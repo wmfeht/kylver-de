@@ -575,15 +575,43 @@ fn apply_scaled_x11_cursor(wm: &mut X11Wm, scale_120: u32, theme: &str, size: u3
     }
 }
 
+/// Maximum accepted byte length for a cursor theme identifier.
+pub const MAX_CURSOR_THEME_BYTES: usize = 128;
+
+/// Returns `true` if `theme` (after trimming surrounding whitespace) is a safe, valid XCursor
+/// theme identifier: non-empty, at most [`MAX_CURSOR_THEME_BYTES`] bytes, containing no control
+/// characters, `'='`, `'/'`, or `'\\'`, and not `"."` or `".."`.
+#[must_use]
+pub fn is_valid_cursor_theme(theme: &str) -> bool {
+    let trimmed = theme.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CURSOR_THEME_BYTES
+        || trimmed == "."
+        || trimmed == ".."
+    {
+        return false;
+    }
+    !trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '=' | '/' | '\\'))
+}
+
+/// Sanitizes a cursor theme identifier, returning the trimmed value when valid under
+/// [`is_valid_cursor_theme`] or `"default"` otherwise.
+#[must_use]
+pub fn sanitize_cursor_theme(theme: &str) -> &str {
+    let trimmed = theme.trim();
+    if is_valid_cursor_theme(trimmed) {
+        trimmed
+    } else {
+        "default"
+    }
+}
+
 /// Asynchronously updates `XCURSOR_THEME` and `XCURSOR_SIZE` in the D-Bus and `systemd --user`
 /// activation environments without blocking the compositor event loop.
 pub fn sync_cursor_activation_environment(theme: &str, size: u32) {
-    let trimmed = theme.trim();
-    let effective_theme = if trimmed.is_empty() {
-        "default"
-    } else {
-        trimmed
-    };
+    let effective_theme = sanitize_cursor_theme(theme);
     let size_str = size.to_string();
     let mut envs = std::collections::BTreeMap::new();
     envs.insert("XCURSOR_THEME".to_owned(), effective_theme.to_owned());
@@ -1417,6 +1445,9 @@ impl KylverState {
 
     fn remove_x11_window(&mut self, window: &X11Surface) {
         let x11_id = window.window_id();
+        if let Some(wl) = window.wl_surface() {
+            self.prune_touch_points_for_surface(&wl.id());
+        }
         let prev_or_len = self.override_redirect_windows.len();
         self.override_redirect_windows
             .retain(|w| w.window_id() != x11_id);
@@ -1432,6 +1463,7 @@ impl KylverState {
             if let Some(win) = self.windows.remove(&id)
                 && let Some(wl) = win.wl_surface()
             {
+                self.prune_touch_points_for_surface(&wl.id());
                 self.surface_to_window.remove(&wl.id());
             }
             info!(?id, x11_id, "unmapped/destroyed X11 window");

@@ -677,17 +677,20 @@ impl ShellProtocolState {
         }
     }
 
-    fn remove_panels_for_client(&mut self, client_id: &ClientId) -> Vec<PanelId> {
+    fn remove_panels_for_client(&mut self, client_id: &ClientId) -> Vec<ShellPanelRecord> {
         let stale: Vec<PanelId> = self
             .panels
             .iter()
             .filter_map(|(&id, panel)| (&panel.client_id == client_id).then_some(id))
             .collect();
-        for &id in &stale {
-            self.panels.remove(&id);
-            self.removed_panel_ids.push(id);
+        let mut removed = Vec::with_capacity(stale.len());
+        for id in stale {
+            if let Some(record) = self.panels.remove(&id) {
+                self.removed_panel_ids.push(id);
+                removed.push(record);
+            }
         }
-        stale
+        removed
     }
 
     fn insert_panel(&mut self, record: ShellPanelRecord) {
@@ -1038,9 +1041,14 @@ pub fn spawn_trusted_shell_for_state(
 ) -> anyhow::Result<(Client, Child)> {
     let (cursor_theme, cursor_size) = state.effective_cursor_config();
     let mut merged_env: Vec<(String, String)> = Vec::with_capacity(extra_env.len() + 2);
+    merged_env.extend(
+        extra_env
+            .iter()
+            .filter(|(k, _)| k != "XCURSOR_THEME" && k != "XCURSOR_SIZE")
+            .cloned(),
+    );
     merged_env.push(("XCURSOR_THEME".to_owned(), cursor_theme));
     merged_env.push(("XCURSOR_SIZE".to_owned(), cursor_size.to_string()));
-    merged_env.extend(extra_env.iter().cloned());
     spawn_trusted_shell_with_args(
         &state.display_handle,
         binary_hint,
@@ -1077,10 +1085,9 @@ pub fn spawn_trusted_shell_with_args(
         .context("failed to clear FD_CLOEXEC on kylver-shell WAYLAND_SOCKET")?;
     let child_fd = child_stream.as_raw_fd();
 
-    let has_explicit_cursor = extra_env
-        .iter()
-        .any(|(k, _)| k == "XCURSOR_THEME" || k == "XCURSOR_SIZE");
-    let (xcursor_theme, cursor_size_px) = if has_explicit_cursor {
+    let has_explicit_theme = extra_env.iter().any(|(k, _)| k == "XCURSOR_THEME");
+    let has_explicit_size = extra_env.iter().any(|(k, _)| k == "XCURSOR_SIZE");
+    let (xcursor_theme, cursor_size_px) = if has_explicit_theme && has_explicit_size {
         crate::cursor_theme::effective_cursor_config(&kylver_tokens::CursorConfig::default())
     } else {
         #[cfg(test)]
@@ -1092,6 +1099,7 @@ pub fn spawn_trusted_shell_with_args(
             .cursor;
         crate::cursor_theme::effective_cursor_config(&cfg)
     };
+    let xcursor_theme = crate::xwayland::sanitize_cursor_theme(&xcursor_theme).to_owned();
     let xcursor_size = cursor_size_px.to_string();
     let mut cmd = Command::new(&binary);
     cmd.args(args)
@@ -1497,6 +1505,9 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
         state.shell.remove_manager(resource);
         let pruned = state.shell.remove_panels_for_client(&client_id);
         if !pruned.is_empty() {
+            for panel in &pruned {
+                state.prune_touch_points_for_surface(&panel.surface.id());
+            }
             info!(
                 ?client_id,
                 pruned_panels = pruned.len(),

@@ -891,6 +891,10 @@ pub struct KylverState {
     /// Active touch slots with events not yet finalized by `wl_touch::frame` (used to guarantee
     /// `wl_touch::cancel` delivery after `touch.frame()` in Smithay 0.7).
     touch_unframed_slots: HashSet<TouchSlot>,
+    /// Tracks whether at least one lock-surface touch event was delivered since lock entry so
+    /// `handle_touch_frame` never forwards stale pre-lock `wl_touch::frame` events to background
+    /// clients while locked.
+    lock_touch_frame_pending: bool,
     /// Active multi-finger touchpad gesture ownership (compositor vs. focused Wayland client).
     pub active_gesture_owner: Option<ActiveGestureOwner>,
     /// Ref-counted clients currently holding a live `zwp_tablet_seat_v2` object.
@@ -898,6 +902,9 @@ pub struct KylverState {
     /// Tracks whether a synthetic fallback left-mouse button is currently held by a tablet stylus
     /// tip targeting a surface whose client has not bound `zwp_tablet_v2`.
     tablet_fallback_tip_down: bool,
+    /// Active synthetic pointer button codes currently pressed via tablet stylus fallback so
+    /// releases always match prior presses across surface transitions.
+    tablet_fallback_buttons: HashSet<u32>,
     /// Tablet tools currently in proximity so session lock / VT pause can cleanly emit
     /// `proximity_out`.
     active_tablet_tools: Vec<TabletToolDescriptor>,
@@ -1169,8 +1176,12 @@ impl KylverState {
         let input_watcher = build_input_watcher(&input_store);
         let initial_input_cfg = input_store.snapshot().config;
         let initial_kb_cfg = initial_input_cfg.keyboard.clone().normalized();
-        let initial_cursor =
+        let (raw_initial_cursor_theme, initial_cursor_size) =
             crate::cursor_theme::effective_cursor_config(&initial_input_cfg.cursor);
+        let initial_cursor = (
+            crate::xwayland::sanitize_cursor_theme(&raw_initial_cursor_theme).to_owned(),
+            initial_cursor_size,
+        );
 
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat-0");
         let initial_xkb_options =
@@ -1396,9 +1407,11 @@ impl KylverState {
             active_touch_points: HashMap::new(),
             active_touch_origins: HashMap::new(),
             touch_unframed_slots: HashSet::new(),
+            lock_touch_frame_pending: false,
             active_gesture_owner: None,
             tablet_seat_clients: HashMap::new(),
             tablet_fallback_tip_down: false,
+            tablet_fallback_buttons: HashSet::new(),
             active_tablet_tools: Vec::new(),
             cursor_status: CursorImageStatus::default_named(),
             dnd_active: false,
@@ -2243,7 +2256,11 @@ impl KylverState {
     #[must_use]
     pub fn effective_cursor_config(&self) -> (String, u32) {
         let cfg = self.input_store.snapshot().config;
-        crate::cursor_theme::effective_cursor_config(&cfg.cursor)
+        let (theme, size) = crate::cursor_theme::effective_cursor_config(&cfg.cursor);
+        (
+            crate::xwayland::sanitize_cursor_theme(&theme).to_owned(),
+            size,
+        )
     }
 
     /// Returns the monotonically increasing cursor reload generation counter (bumped whenever
@@ -2405,12 +2422,12 @@ impl KylverState {
 
         self.pending_device_reconfig = true;
 
-        let effective_cursor = crate::cursor_theme::effective_cursor_config(&cfg.cursor);
+        let effective_cursor = self.effective_cursor_config();
         if effective_cursor != self.last_applied_cursor {
             self.last_applied_cursor = effective_cursor.clone();
             self.cursor_generation = self.cursor_generation.saturating_add(1);
             self.sync_xwayland_cursor();
-            if !self.headless_mode {
+            if !self.headless_mode && !cfg!(test) {
                 crate::xwayland::sync_cursor_activation_environment(
                     &effective_cursor.0,
                     effective_cursor.1,
@@ -2968,7 +2985,8 @@ impl KylverState {
     /// Removes a destroyed or disconnected shell panel and synchronizes exclusive zones, keyboard
     /// focus, and state snapshots.
     pub fn remove_shell_panel(&mut self, id: PanelId) {
-        if self.shell.remove_panel(id).is_some() {
+        if let Some(removed) = self.shell.remove_panel(id) {
+            self.prune_touch_points_for_surface(&removed.surface.id());
             self.sync_shell_exclusive_zone();
             self.sync_shell_keyboard_focus();
             let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
@@ -5665,16 +5683,13 @@ impl KylverState {
         self.overview_pan_drag = false;
     }
 
-    /// Cancels all active `wl_touch` contact points and clears tracked slot state.
+    /// Cancels all active `wl_touch` contact points, clears tracked slot state, and unsets any
+    /// active Smithay touch grab (including `frame_pending` slots after a pre-lock `TouchUp`).
     fn cancel_active_touches(&mut self) {
         let active_slots = std::mem::take(&mut self.active_touch_points);
         let unframed_slots = std::mem::take(&mut self.touch_unframed_slots);
-        let had_origins = !self.active_touch_origins.is_empty();
         self.active_touch_origins.clear();
-
-        if active_slots.is_empty() && !had_origins {
-            return;
-        }
+        self.lock_touch_frame_pending = false;
 
         let mut already_cancelled_clients: HashSet<ClientId> = HashSet::new();
         for (&slot, target) in &active_slots {
@@ -5685,35 +5700,71 @@ impl KylverState {
             }
         }
 
-        // First invoke Smithay's `TouchHandle::cancel` to clear any unframed slots.
+        // Unconditionally invoke Smithay's `TouchHandle::cancel` and clear any active touch grab
+        // so `TouchDownGrab` and any `frame_pending` slots (e.g. `TouchUp` immediately before
+        // session lock) are always cleared cleanly.
         let touch = self.touch.clone();
         touch.cancel(self);
+        if touch.is_grabbed() {
+            touch.unset_grab(self);
+        }
 
         // Smithay 0.7's `TouchInternal::cancel` skips slots whose `current >= pending` (i.e. any
         // slot finalized by `touch.frame()`, which is the common case on VT pause / session lock).
         // Emit `TouchTarget::cancel` directly for any active target whose client was not already
         // cancelled above, sharing one `seq` so Smithay deduplicates per `wl_touch` resource.
-        let seat = self.seat.clone();
-        let cancel_seq = SERIAL_COUNTER.next_serial();
-        for (slot, target) in active_slots {
-            if unframed_slots.contains(&slot) {
-                continue;
-            }
-            let cid = target.wl_surface().and_then(|s| s.client()).map(|c| c.id());
-            if let Some(ref cid) = cid
-                && already_cancelled_clients.contains(cid)
-            {
-                continue;
-            }
-            TouchTarget::cancel(&target, &seat, self, cancel_seq);
-            if let Some(cid) = cid {
-                already_cancelled_clients.insert(cid);
+        if !active_slots.is_empty() {
+            let seat = self.seat.clone();
+            let cancel_seq = SERIAL_COUNTER.next_serial();
+            for (slot, target) in active_slots {
+                if unframed_slots.contains(&slot) {
+                    continue;
+                }
+                let cid = target.wl_surface().and_then(|s| s.client()).map(|c| c.id());
+                if let Some(ref cid) = cid
+                    && already_cancelled_clients.contains(cid)
+                {
+                    continue;
+                }
+                TouchTarget::cancel(&target, &seat, self, cancel_seq);
+                if let Some(cid) = cid {
+                    already_cancelled_clients.insert(cid);
+                }
             }
         }
     }
 
+    /// Prunes tracked `wl_touch` slots and unsets any active touch grab targeting `surface_id`
+    /// when that surface is destroyed, unmapped, or disconnected.
+    pub(crate) fn prune_touch_points_for_surface(&mut self, surface_id: &ObjectId) {
+        let stale_slots: Vec<TouchSlot> = self
+            .active_touch_points
+            .iter()
+            .filter_map(|(&slot, target)| {
+                target
+                    .wl_surface()
+                    .is_some_and(|s| s.id() == *surface_id)
+                    .then_some(slot)
+            })
+            .collect();
+        for slot in stale_slots {
+            self.active_touch_points.remove(&slot);
+            self.active_touch_origins.remove(&slot);
+            self.touch_unframed_slots.remove(&slot);
+        }
+        let grab_matches = self
+            .touch
+            .grab_start_data()
+            .and_then(|data| data.focus)
+            .is_some_and(|(target, _)| target.wl_surface().is_some_and(|s| s.id() == *surface_id));
+        if grab_matches {
+            let touch = self.touch.clone();
+            touch.unset_grab(self);
+        }
+    }
+
     /// Emits `proximity_out` for all tablet tools currently in proximity and clears any synthetic
-    /// fallback stylus button press.
+    /// fallback stylus tip or side button presses.
     fn cancel_active_tablet_tools(&mut self, time_ms: u32, send_fallback_release: bool) {
         let tablet_seat = self.seat.tablet_seat();
         for tool_desc in std::mem::take(&mut self.active_tablet_tools) {
@@ -5721,10 +5772,16 @@ impl KylverState {
                 tool.proximity_out(time_ms);
             }
         }
-        if self.tablet_fallback_tip_down {
-            self.tablet_fallback_tip_down = false;
-            if send_fallback_release && !self.core.is_locked() {
-                self.apply_pointer_button(0x110, ButtonState::Released, time_ms);
+        if std::mem::take(&mut self.tablet_fallback_tip_down)
+            && send_fallback_release
+            && !self.core.is_locked()
+        {
+            self.apply_pointer_button(0x110, ButtonState::Released, time_ms);
+        }
+        let held_buttons: Vec<u32> = self.tablet_fallback_buttons.drain().collect();
+        if send_fallback_release && !self.core.is_locked() {
+            for button in held_buttons {
+                self.apply_pointer_button(button, ButtonState::Released, time_ms);
             }
         }
     }
@@ -7066,19 +7123,33 @@ impl KylverState {
     }
 
     /// Delivers a logical `wl_touch` contact-down event at `pos`, enforcing lock-screen isolation,
-    /// focus updates, slot tracking, and `xdg_activation_v1` input serial recording for the
-    /// receiving client.
+    /// overview isolation, multi-finger grab attribution, focus updates, slot tracking, and
+    /// `xdg_activation_v1` input serial recording strictly for the actual receiving client.
     pub fn handle_touch_down(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, time_msec: u32) {
         self.notify_user_activity(Instant::now());
         let serial = SERIAL_COUNTER.next_serial();
 
         if self.core.is_locked() {
             let _ = self.poll_session_lock();
-            if let Some((FocusTarget::LockSurface(lock_surf), origin)) =
-                self.lock_surface_under_point(pos)
-            {
-                let target = FocusTarget::LockSurface(lock_surf);
-                if self.keyboard.current_focus().as_ref() != Some(&target) {
+            let lock_under = if let Some(grab_data) = self.touch.grab_start_data() {
+                match grab_data.focus {
+                    Some((FocusTarget::LockSurface(lock_surf), origin)) => {
+                        Some((FocusTarget::LockSurface(lock_surf), origin))
+                    }
+                    _ => None,
+                }
+            } else {
+                match self.lock_surface_under_point(pos) {
+                    Some((FocusTarget::LockSurface(lock_surf), origin)) => {
+                        Some((FocusTarget::LockSurface(lock_surf), origin))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((target, origin)) = lock_under {
+                if !self.touch.is_grabbed()
+                    && self.keyboard.current_focus().as_ref() != Some(&target)
+                {
                     let keyboard = self.keyboard.clone();
                     if keyboard.is_grabbed() {
                         keyboard.unset_grab(self);
@@ -7088,6 +7159,7 @@ impl KylverState {
                 self.active_touch_points.insert(slot, target.clone());
                 self.active_touch_origins.insert(slot, origin);
                 self.touch_unframed_slots.insert(slot);
+                self.lock_touch_frame_pending = true;
                 let touch = self.touch.clone();
                 touch.down(
                     self,
@@ -7103,23 +7175,135 @@ impl KylverState {
             return;
         }
 
-        let hit = self.surface_under_point_with_window(pos);
-        self.focus_surface_on_direct_contact(pos, hit.as_ref(), serial);
+        if self.core.is_overview_active() {
+            if let Some(grab_data) = self.touch.grab_start_data() {
+                if let Some((target @ FocusTarget::ShellPanel(_), origin)) = grab_data.focus {
+                    let receiving_client =
+                        target.wl_surface().and_then(|s| s.client()).map(|c| c.id());
+                    self.active_touch_points.insert(slot, target.clone());
+                    self.active_touch_origins.insert(slot, origin);
+                    self.touch_unframed_slots.insert(slot);
+                    let touch = self.touch.clone();
+                    touch.down(
+                        self,
+                        Some((target, origin)),
+                        &TouchDownEventData {
+                            slot,
+                            location: pos,
+                            serial,
+                            time: time_msec,
+                        },
+                    );
+                    if let Some(client_id) = receiving_client {
+                        self.record_input_serial(serial, client_id, Instant::now());
+                    }
+                }
+                return;
+            }
 
-        let under = hit.map(|(target, origin, _)| (target, origin));
-        let receiving_client = under
-            .as_ref()
-            .and_then(|(target, _)| target.wl_surface().and_then(|s| s.client()).map(|c| c.id()));
-        if let Some((ref target, origin)) = under {
-            self.active_touch_points.insert(slot, target.clone());
-            self.active_touch_origins.insert(slot, origin);
-            self.touch_unframed_slots.insert(slot);
+            if let Some((FocusTarget::ShellPanel(panel_surface), origin)) = self
+                .shell_panel_under_point_in_layers(
+                    pos,
+                    panel_layer_rank(PanelLayer::Bar),
+                    panel_layer_rank(PanelLayer::Overlay),
+                )
+            {
+                if self.shell.exclusive_keyboard_surface().is_none()
+                    && self
+                        .shell
+                        .panel_for_surface(&panel_surface)
+                        .is_some_and(|p| {
+                            p.keyboard_interactivity == KeyboardInteractivity::OnDemand
+                        })
+                {
+                    let keyboard = self.keyboard.clone();
+                    keyboard.set_focus(
+                        self,
+                        Some(FocusTarget::ShellPanel(panel_surface.clone())),
+                        serial,
+                    );
+                }
+                let target = FocusTarget::ShellPanel(panel_surface);
+                let receiving_client = target.wl_surface().and_then(|s| s.client()).map(|c| c.id());
+                self.active_touch_points.insert(slot, target.clone());
+                self.active_touch_origins.insert(slot, origin);
+                self.touch_unframed_slots.insert(slot);
+                let touch = self.touch.clone();
+                touch.down(
+                    self,
+                    Some((target, origin)),
+                    &TouchDownEventData {
+                        slot,
+                        location: pos,
+                        serial,
+                        time: time_msec,
+                    },
+                );
+                if let Some(client_id) = receiving_client {
+                    self.record_input_serial(serial, client_id, Instant::now());
+                }
+                return;
+            }
+
+            if let Some(win_id) = self.overview_window_at(pos.x as f32, pos.y as f32) {
+                self.dispatch(Action::OverviewSelectWindow(win_id));
+                self.dispatch(Action::CloseOverview { confirm: true });
+            } else {
+                self.dispatch(Action::CloseOverview { confirm: false });
+            }
+            self.refresh_pointer_focus(time_msec);
+            return;
         }
+
+        // If a Smithay `TouchDownGrab` is already active, secondary fingers belong to the
+        // existing grab target (do NOT focus another window mid-gesture or attribute the
+        // activation serial to an unrelated client).
+        if let Some(grab_data) = self.touch.grab_start_data() {
+            let Some((grab_target, grab_origin)) = grab_data.focus else {
+                return;
+            };
+            let receiving_client = grab_target
+                .wl_surface()
+                .and_then(|s| s.client())
+                .map(|c| c.id());
+            self.active_touch_points.insert(slot, grab_target.clone());
+            self.active_touch_origins.insert(slot, grab_origin);
+            self.touch_unframed_slots.insert(slot);
+            let touch = self.touch.clone();
+            touch.down(
+                self,
+                Some((grab_target, grab_origin)),
+                &TouchDownEventData {
+                    slot,
+                    location: pos,
+                    serial,
+                    time: time_msec,
+                },
+            );
+            if let Some(client_id) = receiving_client {
+                self.record_input_serial(serial, client_id, Instant::now());
+            }
+            return;
+        }
+
+        // First finger down with no active grab: if empty desktop is tapped (`hit.is_none()`),
+        // return early WITHOUT calling `touch.down(self, None, ...)` so Smithay 0.7 does not
+        // install an un-releasable `TouchDownGrab { focus: None }`.
+        let Some((target, origin, hit_window)) = self.surface_under_point_with_window(pos) else {
+            return;
+        };
+        let hit_ref = (target.clone(), origin, hit_window);
+        self.focus_surface_on_direct_contact(pos, Some(&hit_ref), serial);
+
+        let receiving_client = target.wl_surface().and_then(|s| s.client()).map(|c| c.id());
+        self.active_touch_points.insert(slot, target.clone());
+        self.active_touch_origins.insert(slot, origin);
+        self.touch_unframed_slots.insert(slot);
 
         let touch = self.touch.clone();
         touch.down(
             self,
-            under,
+            Some((target, origin)),
             &TouchDownEventData {
                 slot,
                 location: pos,
@@ -7149,6 +7333,7 @@ impl KylverState {
                 return;
             }
             self.touch_unframed_slots.insert(slot);
+            self.lock_touch_frame_pending = true;
             let under = self.lock_surface_under_point(pos);
             let touch = self.touch.clone();
             touch.motion(
@@ -7190,8 +7375,11 @@ impl KylverState {
         let Some(prev) = prev else {
             return;
         };
-        if self.core.is_locked() && !matches!(prev, FocusTarget::LockSurface(_)) {
-            return;
+        if self.core.is_locked() {
+            if !matches!(prev, FocusTarget::LockSurface(_)) {
+                return;
+            }
+            self.lock_touch_frame_pending = true;
         }
         let serial = SERIAL_COUNTER.next_serial();
         let touch = self.touch.clone();
@@ -7210,8 +7398,12 @@ impl KylverState {
         self.cancel_active_touches();
     }
 
-    /// Emits `wl_touch::frame` to finalize the current batch of touch events.
+    /// Emits `wl_touch::frame` to finalize the current batch of touch events, suppressing frames
+    /// while locked unless a lock-surface touch event occurred since lock entry.
     pub fn handle_touch_frame(&mut self) {
+        if self.core.is_locked() && !std::mem::take(&mut self.lock_touch_frame_pending) {
+            return;
+        }
         self.touch_unframed_slots.clear();
         let touch = self.touch.clone();
         touch.frame(self);
@@ -7226,6 +7418,9 @@ impl KylverState {
         }
         if !self.input_store.snapshot().config.gestures.pinch_to_client {
             return;
+        }
+        if self.active_gesture_owner.is_some() {
+            self.cancel_active_gestures(SERIAL_COUNTER.next_serial(), time_msec);
         }
         let serial = SERIAL_COUNTER.next_serial();
         self.active_gesture_owner = Some(ActiveGestureOwner::ClientPinch);
@@ -7297,6 +7492,9 @@ impl KylverState {
         }
         if !self.input_store.snapshot().config.gestures.pinch_to_client {
             return;
+        }
+        if self.active_gesture_owner.is_some() {
+            self.cancel_active_gestures(SERIAL_COUNTER.next_serial(), time_msec);
         }
         let serial = SERIAL_COUNTER.next_serial();
         self.active_gesture_owner = Some(ActiveGestureOwner::ClientHold);
@@ -7392,15 +7590,21 @@ impl KylverState {
                 let source = event.source();
                 let horizontal_v120 = event
                     .amount_v120(Axis::Horizontal)
+                    .filter(|v| v.is_finite())
                     .map(|v| v * scroll_factor);
-                let vertical_v120 = event.amount_v120(Axis::Vertical).map(|v| v * scroll_factor);
+                let vertical_v120 = event
+                    .amount_v120(Axis::Vertical)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v * scroll_factor);
                 let horizontal = event
                     .amount(Axis::Horizontal)
+                    .filter(|v| v.is_finite())
                     .map(|v| v * scroll_factor)
                     .or_else(|| horizontal_v120.map(|v| v * 15.0 / 120.0))
                     .unwrap_or(0.0);
                 let vertical = event
                     .amount(Axis::Vertical)
+                    .filter(|v| v.is_finite())
                     .map(|v| v * scroll_factor)
                     .or_else(|| vertical_v120.map(|v| v * 15.0 / 120.0))
                     .unwrap_or(0.0);
@@ -7506,6 +7710,9 @@ impl KylverState {
                 }
                 let fingers = event.fingers();
                 let time_ms = event.time_msec();
+                if self.active_gesture_owner.is_some() {
+                    self.cancel_active_gestures(SERIAL_COUNTER.next_serial(), time_ms);
+                }
                 let gestures = self.input_store.snapshot().config.gestures;
                 let owner = if self.is_pointer_locked() {
                     ActiveGestureOwner::ClientSwipe
@@ -7520,6 +7727,9 @@ impl KylverState {
                 } else {
                     ActiveGestureOwner::ClientSwipe
                 };
+                if owner == ActiveGestureOwner::ClientSwipe && self.core.is_overview_active() {
+                    return;
+                }
                 self.active_gesture_owner = Some(owner);
 
                 match owner {
@@ -7769,6 +7979,11 @@ impl KylverState {
                         self.track_active_tablet_tool(&tool_desc);
                         self.pointer_location = pos;
                         self.needs_redraw = true;
+                        if self.core.is_overview_active() || self.tablet_fallback_tip_down {
+                            tool.proximity_out(time_ms);
+                            self.apply_pointer_motion(pos, time_ms);
+                            return;
+                        }
                         let hit = self.surface_under_point(pos);
                         let wl_focus = hit.and_then(|(target, origin)| {
                             target.wl_surface().map(|s| (s.into_owned(), origin))
@@ -7784,9 +7999,12 @@ impl KylverState {
                     ProximityState::Out => {
                         self.untrack_active_tablet_tool(&tool_desc);
                         tool.proximity_out(time_ms);
-                        if self.tablet_fallback_tip_down {
-                            self.tablet_fallback_tip_down = false;
+                        if std::mem::take(&mut self.tablet_fallback_tip_down) {
                             self.apply_pointer_button(0x110, ButtonState::Released, time_ms);
+                        }
+                        let held_buttons: Vec<u32> = self.tablet_fallback_buttons.drain().collect();
+                        for button in held_buttons {
+                            self.apply_pointer_button(button, ButtonState::Released, time_ms);
                         }
                     }
                 }
@@ -7815,6 +8033,11 @@ impl KylverState {
 
                 self.pointer_location = pos;
                 self.needs_redraw = true;
+                if self.core.is_overview_active() || self.tablet_fallback_tip_down {
+                    tool.proximity_out(time_ms);
+                    self.apply_pointer_motion(pos, time_ms);
+                    return;
+                }
                 let hit = self.surface_under_point(pos);
                 let wl_focus = hit.and_then(|(target, origin)| {
                     target.wl_surface().map(|s| (s.into_owned(), origin))
@@ -7853,6 +8076,28 @@ impl KylverState {
 
                 self.pointer_location = pos;
                 self.needs_redraw = true;
+
+                // If an active fallback pointer tip-down drag is finishing, always release it on
+                // the fallback pointer path even if the stylus crossed onto a tablet-aware client.
+                if event.tip_state() == TabletToolTipState::Up
+                    && std::mem::take(&mut self.tablet_fallback_tip_down)
+                {
+                    tool.proximity_out(time_ms);
+                    self.apply_pointer_motion(pos, time_ms);
+                    self.apply_pointer_button(0x110, ButtonState::Released, time_ms);
+                    return;
+                }
+
+                if self.core.is_overview_active() {
+                    tool.proximity_out(time_ms);
+                    self.apply_pointer_motion(pos, time_ms);
+                    if event.tip_state() == TabletToolTipState::Down {
+                        self.tablet_fallback_tip_down = true;
+                        self.apply_pointer_button(0x110, ButtonState::Pressed, time_ms);
+                    }
+                    return;
+                }
+
                 let hit = self.surface_under_point_with_window(pos);
                 let wl_focus = hit.as_ref().and_then(|(target, origin, _)| {
                     target.wl_surface().map(|s| (s.into_owned(), *origin))
@@ -7886,8 +8131,8 @@ impl KylverState {
                             self.apply_pointer_button(0x110, ButtonState::Pressed, time_ms);
                         }
                         TabletToolTipState::Up => {
-                            self.tablet_fallback_tip_down = false;
-                            self.apply_pointer_button(0x110, ButtonState::Released, time_ms);
+                            // Only emit a synthetic release if a matching synthetic press occurred
+                            // (already handled above); never synthesize unmatched releases.
                         }
                     }
                 }
@@ -7905,6 +8150,30 @@ impl KylverState {
                 let tool_desc = event.tool();
                 let tool = tablet_seat.add_tool::<Self>(self, &dh, &tool_desc);
                 self.track_active_tablet_tool(&tool_desc);
+                let mapped_button = match event.button() {
+                    0x14b => 0x111, // BTN_STYLUS -> BTN_RIGHT
+                    0x14c => 0x112, // BTN_STYLUS2 -> BTN_MIDDLE
+                    other => other,
+                };
+
+                // Always pair a release with any prior synthetic fallback button press regardless
+                // of which surface is currently under the stylus.
+                if event.button_state() == ButtonState::Released
+                    && self.tablet_fallback_buttons.remove(&mapped_button)
+                {
+                    self.apply_pointer_button(mapped_button, ButtonState::Released, time_ms);
+                    return;
+                }
+
+                if self.core.is_overview_active() {
+                    tool.proximity_out(time_ms);
+                    if event.button_state() == ButtonState::Pressed {
+                        self.tablet_fallback_buttons.insert(mapped_button);
+                        self.apply_pointer_button(mapped_button, ButtonState::Pressed, time_ms);
+                    }
+                    return;
+                }
+
                 let hit = self.surface_under_point(self.pointer_location);
                 let wl_focus =
                     hit.and_then(|(target, _)| target.wl_surface().map(|s| s.into_owned()));
@@ -7917,13 +8186,9 @@ impl KylverState {
                     {
                         self.record_input_serial(serial, client.id(), Instant::now());
                     }
-                } else {
-                    let mapped_button = match event.button() {
-                        0x14b => 0x111, // BTN_STYLUS -> BTN_RIGHT
-                        0x14c => 0x112, // BTN_STYLUS2 -> BTN_MIDDLE
-                        other => other,
-                    };
-                    self.apply_pointer_button(mapped_button, event.button_state(), time_ms);
+                } else if event.button_state() == ButtonState::Pressed {
+                    self.tablet_fallback_buttons.insert(mapped_button);
+                    self.apply_pointer_button(mapped_button, ButtonState::Pressed, time_ms);
                 }
             }
             InputEvent::SwitchToggle { event } => {
@@ -8816,6 +9081,7 @@ impl XdgShellHandler for KylverState {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl_id = surface.wl_surface().id();
+        self.prune_touch_points_for_surface(&wl_id);
         if let Some(id) = self.surface_to_window.get(&wl_id).copied() {
             let was_focused = self.core.focused_window() == Some(id);
             let was_modal = self.modal_windows.remove(&id);
@@ -14381,12 +14647,162 @@ mod tests {
             "TouchDown serial must NOT validate for non-receiving Client B"
         );
 
-        // Lock-screen isolation: engage session lock and touch Client A's coordinates.
+        // Regression 1a: tapping empty desktop (10, 10) must NOT install an un-releasable
+        // Smithay TouchDownGrab that bricks subsequent window touches.
         cli_a.downs.clear();
         cli_a.motions.clear();
         cli_a.ups.clear();
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
+            event: MockTouchPos {
+                dev: dev.clone(),
+                slot,
+                x: 10.0 / 1280.0,
+                y: 10.0 / 720.0,
+                time_us: 32_000,
+            },
+        });
+        assert!(
+            !state.touch.is_grabbed(),
+            "empty-desktop touch must NOT install a Smithay TouchDownGrab"
+        );
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchUp {
+            event: MockTouchUp {
+                dev: dev.clone(),
+                slot,
+                time_us: 33_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchFrame {
+            event: MockTouchFrame {
+                dev: dev.clone(),
+                time_us: 33_000,
+            },
+        });
+        // Subsequent tap on Client A must succeed cleanly!
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
+            event: MockTouchPos {
+                dev: dev.clone(),
+                slot,
+                x: 250.0 / 1280.0,
+                y: 250.0 / 720.0,
+                time_us: 34_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchFrame {
+            event: MockTouchFrame {
+                dev: dev.clone(),
+                time_us: 34_000,
+            },
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert_eq!(
+            cli_a.downs.len(),
+            1,
+            "Client A must receive touch after an empty-desktop tap"
+        );
+
+        // Regression 2a: secondary finger landing over Client B while finger 0 holds Client A
+        // must stay bound to Client A (no focus steal, no serial for Client B, serial for Client A).
+        let slot1 = TouchSlot::from(Some(1));
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
+            event: MockTouchPos {
+                dev: dev.clone(),
+                slot: slot1,
+                x: 800.0 / 1280.0,
+                y: 250.0 / 720.0,
+                time_us: 35_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchFrame {
+            event: MockTouchFrame {
+                dev: dev.clone(),
+                time_us: 35_000,
+            },
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(win_a),
+            "secondary finger over Client B must not steal focus mid-touch"
+        );
+        assert_eq!(
+            cli_a.downs.len(),
+            2,
+            "Client A must receive secondary finger"
+        );
+        assert!(
+            cli_b.downs.is_empty(),
+            "Client B must receive zero touch events"
+        );
+        let second_serial = Serial::from(cli_a.downs[1].0);
+        assert!(
+            state.is_recent_input_serial(second_serial, &server_client_a.id(), Instant::now()),
+            "secondary finger serial must validate for actual receiving Client A"
+        );
+        assert!(
+            !state.is_recent_input_serial(second_serial, &server_client_b.id(), Instant::now()),
+            "secondary finger serial must NOT validate for Client B"
+        );
+
+        // Release both fingers with TouchUp right before lock (WITHOUT sending TouchFrame yet).
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchUp {
+            event: MockTouchUp {
+                dev: dev.clone(),
+                slot: slot1,
+                time_us: 36_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchUp {
+            event: MockTouchUp {
+                dev: dev.clone(),
+                slot,
+                time_us: 36_500,
+            },
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+
+        // Regression 1b & Lock-screen isolation: engage session lock immediately after TouchUp,
+        // then deliver TouchFrame + TouchDown/Motion/Up/Frame while locked -> ZERO frames or
+        // touch events may leak to background Client A.
+        cli_a.downs.clear();
+        cli_a.motions.clear();
+        cli_a.ups.clear();
+        cli_a.frames = 0;
         state.dispatch(Action::LockSession);
         assert!(state.core.is_locked());
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchFrame {
+            event: MockTouchFrame {
+                dev: dev.clone(),
+                time_us: 37_000,
+            },
+        });
         state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
             event: MockTouchPos {
                 dev: dev.clone(),
@@ -14414,7 +14830,7 @@ mod tests {
         });
         state.handle_input_event::<TouchTestBackend>(InputEvent::TouchFrame {
             event: MockTouchFrame {
-                dev,
+                dev: dev.clone(),
                 time_us: 60_000,
             },
         });
@@ -14429,8 +14845,82 @@ mod tests {
             &mut cli_b,
         );
         assert!(
-            cli_a.downs.is_empty() && cli_a.motions.is_empty() && cli_a.ups.is_empty(),
-            "ZERO touch events may leak to background clients while locked"
+            cli_a.downs.is_empty()
+                && cli_a.motions.is_empty()
+                && cli_a.ups.is_empty()
+                && cli_a.frames == 0,
+            "ZERO touch or frame events may leak to background clients while locked (frames={})",
+            cli_a.frames
+        );
+
+        // Regression 3: overview isolation — touch in overview closes/selects overview and NEVER
+        // forwards wl_touch::down to background windows.
+        state.dispatch(Action::SessionUnlocked);
+        assert!(!state.core.is_locked());
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        cli_a.downs.clear();
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
+            event: MockTouchPos {
+                dev: dev.clone(),
+                slot,
+                x: 250.0 / 1280.0,
+                y: 250.0 / 720.0,
+                time_us: 70_000,
+            },
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert!(
+            !state.core.is_overview_active(),
+            "tap in overview must exit/select overview"
+        );
+        assert!(
+            cli_a.downs.is_empty(),
+            "tap in overview must NOT forward wl_touch::down to background window"
+        );
+
+        // Regression 2b: destroying a touched toplevel mid-touch prunes active_touch_points and
+        // unsets Smithay's touch grab so subsequent touches work cleanly.
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
+            event: MockTouchPos {
+                dev,
+                slot,
+                x: 250.0 / 1280.0,
+                y: 250.0 / 720.0,
+                time_us: 80_000,
+            },
+        });
+        assert!(!state.active_touch_points.is_empty());
+        assert!(state.touch.is_grabbed());
+        _win_a_objs.5.destroy();
+        _win_a_objs.4.destroy();
+        _win_a_objs.3.destroy();
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert!(
+            state.active_touch_points.is_empty(),
+            "destroying touched toplevel must prune active_touch_points"
+        );
+        assert!(
+            !state.touch.is_grabbed(),
+            "destroying touched toplevel must unset Smithay touch grab"
         );
     }
 
@@ -16074,6 +16564,207 @@ mod tests {
                     .contains(&(0x110, wl_pointer::ButtonState::Released)),
             "Client B must receive fallback BTN_LEFT press & release: {:?}",
             cli_b.pointer_buttons
+        );
+
+        // Regression 4a & 4b: fallback tip-down drag & side button press started over Client B,
+        // dragged onto tablet-aware Client A, and released over Client A must pair cleanly on the
+        // fallback pointer path without sticking BTN_LEFT/BTN_RIGHT or leaking tablet events to A.
+        cli_a.proximity_ins = 0;
+        cli_a.tool_motions.clear();
+        cli_a.tool_downs.clear();
+        cli_a.tool_ups = 0;
+        cli_b.pointer_buttons.clear();
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                820.0,
+                220.0,
+                ProximityState::In,
+                TabletToolTipState::Down,
+                0,
+                ButtonState::Released,
+                91_000,
+            ),
+        });
+        assert!(state.tablet_fallback_tip_down);
+        // Drag across onto Client A (200, 200) while tip is down.
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolAxis {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Down,
+                0,
+                ButtonState::Released,
+                92_000,
+            ),
+        });
+        // Release tip over Client A.
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                93_000,
+            ),
+        });
+        // Press side button (BTN_STYLUS -> BTN_RIGHT=0x111) over Client B, move onto Client A, release.
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolAxis {
+            event: mk_ev(
+                820.0,
+                220.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                94_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolButton {
+            event: mk_ev(
+                820.0,
+                220.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0x14b,
+                ButtonState::Pressed,
+                95_000,
+            ),
+        });
+        assert!(state.tablet_fallback_buttons.contains(&0x111));
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolAxis {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                96_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolButton {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0x14b,
+                ButtonState::Released,
+                97_000,
+            ),
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert!(
+            !state.tablet_fallback_tip_down,
+            "fallback tip-down must clear after cross-surface tip-up"
+        );
+        assert!(
+            state.tablet_fallback_buttons.is_empty(),
+            "fallback buttons must clear after cross-surface button release"
+        );
+        assert_eq!(
+            cli_a.tool_ups, 0,
+            "Client A must not receive stray tablet tip_up from Client B's fallback drag"
+        );
+        assert!(
+            cli_b
+                .pointer_buttons
+                .contains(&(0x110, wl_pointer::ButtonState::Pressed))
+                && cli_b
+                    .pointer_buttons
+                    .contains(&(0x110, wl_pointer::ButtonState::Released)),
+            "Client B must receive matched BTN_LEFT press & release across surface transition"
+        );
+        assert!(
+            cli_b
+                .pointer_buttons
+                .contains(&(0x111, wl_pointer::ButtonState::Pressed))
+                && cli_b
+                    .pointer_buttons
+                    .contains(&(0x111, wl_pointer::ButtonState::Released)),
+            "Client B must receive matched BTN_RIGHT press & release across surface transition"
+        );
+
+        // Regression 3: overview isolation — tablet events over Client A while overview is active
+        // must NEVER deliver zwp_tablet_tool_v2 events to Client A.
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        cli_a.proximity_ins = 0;
+        cli_a.tool_motions.clear();
+        cli_a.tool_downs.clear();
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolProximity {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                98_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolAxis {
+            event: mk_ev(
+                210.0,
+                210.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                98_500,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                210.0,
+                210.0,
+                ProximityState::In,
+                TabletToolTipState::Down,
+                0,
+                ButtonState::Released,
+                99_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                210.0,
+                210.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                99_500,
+            ),
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert_eq!(
+            cli_a.proximity_ins, 0,
+            "overview must block tablet proximity_in to background Client A"
+        );
+        assert!(
+            cli_a.tool_motions.is_empty() && cli_a.tool_downs.is_empty(),
+            "overview must block tablet motion/down to background Client A"
         );
 
         // 3. Lock-screen isolation: ZERO tablet or fallback pointer events may leak while locked.

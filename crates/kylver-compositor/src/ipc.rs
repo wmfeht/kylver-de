@@ -1032,7 +1032,8 @@ fn handle_input_command(state: &mut KylverState, command: InputCommand) -> Contr
 
             // Validate and live-compile the proposed XKB configuration before persisting so an
             // invalid layout or model never corrupts `~/.config/kylver/input.toml`.
-            let mut candidate = state.input_config().keyboard;
+            let prev_keyboard = state.input_config().keyboard;
+            let mut candidate = prev_keyboard.clone();
             if let Some(ref v) = layout {
                 candidate.layout = v.trim().to_owned();
             }
@@ -1087,7 +1088,11 @@ fn handle_input_command(state: &mut KylverState, command: InputCommand) -> Contr
                         )),
                     }
                 }
-                Err(err) => ControlResponse::err(format!("failed to persist input.toml: {err}")),
+                Err(err) => {
+                    // Roll back live XKB state so live and persisted configs never drift.
+                    let _ = state.apply_keyboard_config_live(&prev_keyboard);
+                    ControlResponse::err(format!("failed to persist input.toml: {err}"))
+                }
             }
         }
         InputCommand::TouchpadSet {
@@ -1203,6 +1208,14 @@ fn handle_input_command(state: &mut KylverState, command: InputCommand) -> Contr
             }
         }
         InputCommand::CursorSet { theme, size } => {
+            if let Some(ref raw_theme) = theme {
+                let trimmed = raw_theme.trim();
+                if !trimmed.is_empty() && !crate::xwayland::is_valid_cursor_theme(trimmed) {
+                    return ControlResponse::err(
+                        "invalid cursor theme name (must be <= 128 bytes and contain no control characters, '=', '/', '\\', or '.'/'..')",
+                    );
+                }
+            }
             if let Some(sz) = size
                 && !(MIN_CURSOR_SIZE..=MAX_CURSOR_SIZE).contains(&sz)
             {
@@ -1213,7 +1226,7 @@ fn handle_input_command(state: &mut KylverState, command: InputCommand) -> Contr
             match state.update_input_override(|ov| {
                 let cur = ov.cursor.get_or_insert_with(CursorConfigOverride::default);
                 if let Some(v) = theme {
-                    cur.theme = Some(v);
+                    cur.theme = Some(v.trim().to_owned());
                 }
                 if let Some(v) = size {
                     cur.size = Some(v);
@@ -3171,15 +3184,55 @@ mod tests {
                 theme: None,
                 size: Some(128),
             },
+            InputCommand::CursorSet {
+                theme: Some("evil\ntheme".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some("foo=bar".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some("../escape".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some("sub/dir".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some("sub\\dir".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some(".".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some("..".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some("a".repeat(129)),
+                size: None,
+            },
         ] {
             assert!(
                 matches!(
                     handle_request(&mut state, ControlRequest::Input { command: bad_cmd }),
                     DispatchOutcome::Immediate(ControlResponse::Err { .. })
                 ),
-                "out-of-range IPC input mutation must be rejected"
+                "out-of-range or invalid IPC input mutation must be rejected"
             );
         }
+        assert_eq!(
+            crate::xwayland::sanitize_cursor_theme("bad\nname"),
+            "default"
+        );
+        assert_eq!(
+            crate::xwayland::sanitize_cursor_theme("breeze_cursors"),
+            "breeze_cursors"
+        );
 
         // 7. External edit on disk + `InputCommand::Reload` applies live.
         std::fs::write(
