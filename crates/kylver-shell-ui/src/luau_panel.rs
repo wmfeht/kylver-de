@@ -1,7 +1,6 @@
 //! Anchored Luau popup panel surface ([`LuauPanelSurface`]) and non-interactive HUD / OSD
 //! overlay surface ([`LuauHudSurface`]).
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -17,8 +16,8 @@ use kylver_shell_core::{
 use rune::{Cx, El, Key, KeyEvent, Tx, el};
 
 use crate::luau_renderer::{
-    ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, default_image_cache,
-    key_event_to_json, render_view_node,
+    ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, TooltipAnchorCache,
+    default_image_cache, key_event_to_json, render_view_node,
 };
 
 /// Slices subscribed to by [`LuauPanelSurface`] and [`LuauHudSurface`].
@@ -30,7 +29,7 @@ pub struct LuauPanelSurface {
     extensions: Arc<Mutex<ExtensionManager>>,
     popups: Arc<Mutex<PopupCoordinator>>,
     bar_anchors: Arc<BarAnchorRegistry>,
-    tooltip_anchors: Arc<Mutex<HashMap<String, LogicalRect>>>,
+    tooltip_anchors: Arc<TooltipAnchorCache>,
     image_pool: Arc<ScaledImagePool>,
     dispatcher: ShellDispatcher,
 }
@@ -54,7 +53,7 @@ impl LuauPanelSurface {
             extensions,
             popups,
             bar_anchors,
-            tooltip_anchors: Arc::new(Mutex::new(HashMap::new())),
+            tooltip_anchors: Arc::new(TooltipAnchorCache::default()),
             image_pool: default_image_cache(),
             dispatcher,
         }
@@ -120,10 +119,7 @@ impl ShellComponent for LuauPanelSurface {
 
     fn on_hide(&mut self) {
         self.image_pool.clear();
-        self.tooltip_anchors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.tooltip_anchors.clear();
     }
 
     fn on_key(

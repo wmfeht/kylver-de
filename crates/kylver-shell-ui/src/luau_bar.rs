@@ -9,7 +9,7 @@
 //!   extensions across all 5 bar zones (`left`, `center-begin`, `center`, `center-end`, `right`),
 //!   falling back gracefully to [`crate::bar::StatusBar`] when no bar extensions are active.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use kylver_kit::look::KylverLook;
@@ -28,7 +28,7 @@ use crate::bar::status_bar::{
 };
 use crate::luau_renderer::{
     ExtensionActionSink, LuauActionSink, LuauHostTarget, RenderViewCtx, ScaledImagePool,
-    default_image_cache, render_view_node_for,
+    TooltipAnchorCache, default_image_cache, render_view_node_for,
 };
 
 /// Slices subscribed to by [`LuauStatusBar`] so bar extensions refresh on any relevant state update.
@@ -40,7 +40,7 @@ pub const LUAU_BAR_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 pub struct LuauBarExtensions {
     extensions: Arc<Mutex<ExtensionManager>>,
     bar_anchors: Arc<BarAnchorRegistry>,
-    tooltip_anchors: Arc<Mutex<HashMap<String, LogicalRect>>>,
+    tooltip_anchors: Arc<TooltipAnchorCache>,
     image_pool: Arc<ScaledImagePool>,
     dispatcher: ShellDispatcher,
 }
@@ -65,7 +65,7 @@ impl LuauBarExtensions {
         Self {
             extensions,
             bar_anchors,
-            tooltip_anchors: Arc::new(Mutex::new(HashMap::new())),
+            tooltip_anchors: Arc::new(TooltipAnchorCache::default()),
             image_pool: default_image_cache(),
             dispatcher,
         }
@@ -388,7 +388,8 @@ impl LuauStatusBar {
     #[must_use]
     pub fn for_output(output: &OutputInfo, composer: LuauBarExtensions) -> Self {
         let panel_id = bar_panel_id(&output.connector_name);
-        let fallback = StatusBar::for_output(output);
+        let fallback =
+            StatusBar::for_output(output).with_bar_anchors(Arc::clone(&composer.bar_anchors));
         Self {
             panel_id,
             composer,
@@ -400,7 +401,9 @@ impl LuauStatusBar {
     #[must_use]
     pub fn new(panel_id: impl Into<String>, composer: LuauBarExtensions) -> Self {
         let id = panel_id.into();
-        let fallback = StatusBar::new().with_panel_id(id.clone());
+        let fallback = StatusBar::new()
+            .with_panel_id(id.clone())
+            .with_bar_anchors(Arc::clone(&composer.bar_anchors));
         Self {
             panel_id: id,
             composer,

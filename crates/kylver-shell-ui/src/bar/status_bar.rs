@@ -108,6 +108,12 @@ pub trait StatusBarActionSink: 'static {
     fn translated_layout_rect(&self, _key: &str) -> Option<LogicalRect> {
         None
     }
+
+    /// Returns `true` when [`Self::record_layout`] already records translated rectangles into any
+    /// attached [`BarAnchorRegistry`].
+    fn handles_bar_anchor_registry(&self) -> bool {
+        false
+    }
 }
 
 impl StatusBarActionSink for ComponentHost {
@@ -149,6 +155,10 @@ impl StatusBarActionSink for StatusBarState {
             .get(key)
             .copied()
             .and_then(|rect| self.translate_local_rect(rect.to_array()))
+    }
+
+    fn handles_bar_anchor_registry(&self) -> bool {
+        true
     }
 }
 
@@ -453,8 +463,41 @@ impl StatusBarState {
         transform.translate_local_rect(rect)
     }
 
+    /// Re-translates all cached panel-local widget rectangles into the attached
+    /// [`BarAnchorRegistry`] using the current bar edge, floating margins, metrics, output size,
+    /// and shadow bleed.
+    pub fn refresh_bar_anchors(&self) {
+        let Some(anchors) = &self.bar_anchors else {
+            return;
+        };
+        if self.layout_rects.is_empty() {
+            return;
+        }
+        let edge = self.effective_edge();
+        let metrics = self.effective_metrics();
+        let transform = BarAnchorTransform::from_context(
+            &self.ctx,
+            &self.look,
+            edge,
+            metrics,
+            self.notch.as_ref(),
+        );
+        for (key, local) in &self.layout_rects {
+            if let Some(translated) = transform.translate_local_rect(local.to_array()) {
+                record_builtin_bar_anchor(
+                    anchors,
+                    key,
+                    translated,
+                    transform.monitor_name.as_deref(),
+                    transform.monitor_global_id,
+                );
+            }
+        }
+    }
+
     /// Updates state from a newly pushed [`SurfaceContext`], refreshing the cached [`KylverLook`]
-    /// when `theme.revision` changes. Returns `true` to trigger a Rune frame rebuild.
+    /// when `theme.revision` changes and re-translating cached built-in bar widget anchors into
+    /// any attached [`BarAnchorRegistry`]. Returns `true` to trigger a Rune frame rebuild.
     pub fn sync_context(&mut self, ctx: &SurfaceContext) -> bool {
         self.panel_id.clone_from(&ctx.panel_id);
         self.visible = ctx.visible;
@@ -466,6 +509,7 @@ impl StatusBarState {
             self.last_scrollbars = ctx.snapshot.config.scrollbars.clone();
         }
         self.ctx = ctx.clone();
+        self.refresh_bar_anchors();
         true
     }
 
@@ -633,6 +677,7 @@ pub fn status_bar_view(state: &StatusBarState, _cx: &mut Cx<StatusBarState>) -> 
         right_indicators: state.right_indicators.as_ref(),
         zone_indicators: state.zone_indicators.as_ref(),
         bar_anchors: state.bar_anchors.as_ref(),
+        local_rects: None,
     };
     render_status_bar::<StatusBarState>(&state.ctx, &state.look, &params)
 }
@@ -656,6 +701,7 @@ pub struct StatusBar {
     right_indicators: Option<RightIndicatorsHook>,
     zone_indicators: Option<ZoneIndicatorsHook>,
     bar_anchors: Option<Arc<BarAnchorRegistry>>,
+    local_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
     explicit_fonts: Option<ShellFonts>,
 }
 
@@ -698,6 +744,7 @@ impl StatusBar {
             right_indicators: None,
             zone_indicators: None,
             bar_anchors: None,
+            local_rects: Arc::new(Mutex::new(HashMap::new())),
             explicit_fonts: None,
         }
     }
@@ -965,6 +1012,24 @@ impl ShellComponent for StatusBar {
             derived.corner_radius = look.round(4.0).min(8.0);
             derived
         };
+        if let Some(anchors) = &self.bar_anchors {
+            let transform =
+                BarAnchorTransform::from_context(ctx, &look, edge, metrics, self.notch.as_ref());
+            let guard = self
+                .local_rects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (key, local) in guard.iter() {
+                let translated = transform.translate_local_logical_rect(*local);
+                record_builtin_bar_anchor(
+                    anchors,
+                    key,
+                    translated,
+                    transform.monitor_name.as_deref(),
+                    transform.monitor_global_id,
+                );
+            }
+        }
         let params = RenderBarParams {
             edge,
             background,
@@ -974,6 +1039,7 @@ impl ShellComponent for StatusBar {
             right_indicators: self.right_indicators.as_ref(),
             zone_indicators: self.zone_indicators.as_ref(),
             bar_anchors: self.bar_anchors.as_ref(),
+            local_rects: Some(&self.local_rects),
         };
         render_status_bar::<ComponentHost>(ctx, &look, &params)
     }
@@ -1243,6 +1309,7 @@ struct RenderBarParams<'a> {
     right_indicators: Option<&'a RightIndicatorsHook>,
     zone_indicators: Option<&'a ZoneIndicatorsHook>,
     bar_anchors: Option<&'a Arc<BarAnchorRegistry>>,
+    local_rects: Option<&'a Arc<Mutex<HashMap<String, LogicalRect>>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1254,6 +1321,13 @@ struct BarAnchorTransform {
     bleed_px: f32,
     monitor_name: Option<String>,
     monitor_global_id: Option<u32>,
+}
+
+fn sanitize_bar_local_rect(rect: [f32; 4]) -> Option<LogicalRect> {
+    if !rect.iter().all(|v| v.is_finite()) || rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return None;
+    }
+    Some(LogicalRect::from_array(rect))
 }
 
 impl BarAnchorTransform {
@@ -1288,19 +1362,26 @@ impl BarAnchorTransform {
         }
     }
 
-    fn translate_local_rect(&self, rect: [f32; 4]) -> Option<LogicalRect> {
-        if !rect.iter().all(|v| v.is_finite()) || rect[2] <= 0.0 || rect[3] <= 0.0 {
-            return None;
-        }
-        Some(translate_bar_rect_to_monitor_with_bleed(
-            LogicalRect::from_array(rect),
+    fn translate_local_logical_rect(&self, local: LogicalRect) -> LogicalRect {
+        translate_bar_rect_to_monitor_with_bleed(
+            local,
             self.edge,
             self.bar_thickness,
             self.floating_margins,
             self.output_size,
             self.bleed_px,
-        ))
+        )
     }
+
+    fn translate_local_rect(&self, rect: [f32; 4]) -> Option<LogicalRect> {
+        sanitize_bar_local_rect(rect).map(|local| self.translate_local_logical_rect(local))
+    }
+}
+
+struct BarAnchorContext<'a> {
+    transform: BarAnchorTransform,
+    bar_anchors: Option<&'a Arc<BarAnchorRegistry>>,
+    local_rects: Option<&'a Arc<Mutex<HashMap<String, LogicalRect>>>>,
 }
 
 fn builtin_bar_anchor_meta(key: &str) -> (BarSection, usize, bool) {
@@ -1345,31 +1426,38 @@ fn attach_bar_control_anchor_and_tooltip<S: StatusBarActionSink>(
     mut node: El,
     key: &str,
     tooltip_text: Option<String>,
-    transform: &BarAnchorTransform,
-    bar_anchors: Option<&Arc<BarAnchorRegistry>>,
+    anchor_ctx: &BarAnchorContext<'_>,
 ) -> El {
-    let initial = bar_anchors
-        .and_then(|reg| {
-            reg.get(
-                transform.monitor_name.as_deref(),
-                transform.monitor_global_id,
-                key,
-            )
-        })
-        .map(|entry| entry.rect);
-    let anchor_cell: Arc<Mutex<Option<LogicalRect>>> = Arc::new(Mutex::new(initial));
+    let initial_local = anchor_ctx.local_rects.and_then(|cache| {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .copied()
+    });
+    let local_cell: Arc<Mutex<Option<LogicalRect>>> = Arc::new(Mutex::new(initial_local));
 
     let key_for_layout = key.to_owned();
-    let cell_for_layout = Arc::clone(&anchor_cell);
-    let transform_for_layout = transform.clone();
-    let anchors_for_layout = bar_anchors.cloned();
+    let cell_for_layout = Arc::clone(&local_cell);
+    let transform_for_layout = anchor_ctx.transform.clone();
+    let anchors_for_layout = anchor_ctx.bar_anchors.cloned();
+    let local_rects_for_layout = anchor_ctx.local_rects.cloned();
     node = node.on_layout(move |sink: &mut S, rect: [f32; 4]| {
         sink.record_layout(&key_for_layout, rect);
-        if let Some(translated) = transform_for_layout.translate_local_rect(rect) {
+        if let Some(local) = sanitize_bar_local_rect(rect) {
             *cell_for_layout
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(translated);
-            if let Some(reg) = &anchors_for_layout {
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(local);
+            if let Some(cache) = &local_rects_for_layout {
+                cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key_for_layout.clone(), local);
+            }
+            if !sink.handles_bar_anchor_registry()
+                && let Some(reg) = &anchors_for_layout
+            {
+                let translated = transform_for_layout.translate_local_logical_rect(local);
                 record_builtin_bar_anchor(
                     reg,
                     &key_for_layout,
@@ -1383,30 +1471,47 @@ fn attach_bar_control_anchor_and_tooltip<S: StatusBarActionSink>(
 
     if let Some(text) = tooltip_text {
         let key_for_hover = key.to_owned();
-        let cell_for_hover = Arc::clone(&anchor_cell);
-        let monitor_name = transform.monitor_name.clone();
-        let monitor_global_id = transform.monitor_global_id;
-        let anchors_for_hover = bar_anchors.cloned();
+        let cell_for_hover = Arc::clone(&local_cell);
+        let transform_for_hover = anchor_ctx.transform.clone();
+        let local_rects_for_hover = anchor_ctx.local_rects.cloned();
+        let anchors_for_hover = anchor_ctx.bar_anchors.cloned();
         node = node.on_hover_change(move |sink: &mut S, hovered: bool, _tx: &mut Tx| {
             if hovered {
-                let anchor_rect = (*cell_for_hover
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner))
-                .or_else(|| sink.translated_layout_rect(&key_for_hover))
-                .or_else(|| {
-                    anchors_for_hover
-                        .as_ref()
-                        .and_then(|reg| {
-                            reg.get(monitor_name.as_deref(), monitor_global_id, &key_for_hover)
-                        })
-                        .map(|entry| entry.rect)
-                });
+                let anchor_rect = sink
+                    .translated_layout_rect(&key_for_hover)
+                    .or_else(|| {
+                        let local = (*cell_for_hover
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner))
+                        .or_else(|| {
+                            local_rects_for_hover.as_ref().and_then(|cache| {
+                                cache
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .get(&key_for_hover)
+                                    .copied()
+                            })
+                        });
+                        local.map(|r| transform_for_hover.translate_local_logical_rect(r))
+                    })
+                    .or_else(|| {
+                        anchors_for_hover
+                            .as_ref()
+                            .and_then(|reg| {
+                                reg.get(
+                                    transform_for_hover.monitor_name.as_deref(),
+                                    transform_for_hover.monitor_global_id,
+                                    &key_for_hover,
+                                )
+                            })
+                            .map(|entry| entry.rect)
+                    });
                 sink.emit_action(ShellAction::ShowTooltip {
                     owner: key_for_hover.clone(),
                     text: text.clone(),
                     anchor_rect,
-                    monitor_name: monitor_name.clone(),
-                    monitor_global_id,
+                    monitor_name: transform_for_hover.monitor_name.clone(),
+                    monitor_global_id: transform_for_hover.monitor_global_id,
                     is_panel: false,
                 });
             } else {
@@ -1427,8 +1532,17 @@ fn render_status_bar<S: StatusBarActionSink>(
 ) -> El {
     let floating = ctx.snapshot.config.bar.floating;
     let bar_cfg = &ctx.snapshot.config.bar;
-    let anchor_transform =
-        BarAnchorTransform::from_context(ctx, look, params.edge, params.metrics, params.notch);
+    let anchor_ctx = BarAnchorContext {
+        transform: BarAnchorTransform::from_context(
+            ctx,
+            look,
+            params.edge,
+            params.metrics,
+            params.notch,
+        ),
+        bar_anchors: params.bar_anchors,
+        local_rects: params.local_rects,
+    };
     let bar_width = if ctx.logical_size.0.is_finite() && ctx.logical_size.0 > 0.0 {
         ctx.logical_size.0
     } else {
@@ -1493,8 +1607,7 @@ fn render_status_bar<S: StatusBarActionSink>(
         look,
         params.edge,
         params.metrics,
-        &anchor_transform,
-        params.bar_anchors,
+        &anchor_ctx,
     )];
     if !luau_provides_workspaces {
         left.push(workspace_strip::<S>(
@@ -1503,8 +1616,7 @@ fn render_status_bar<S: StatusBarActionSink>(
             params.edge,
             params.min_workspaces,
             params.metrics,
-            &anchor_transform,
-            params.bar_anchors,
+            &anchor_ctx,
         ));
     }
     left.extend(left_ext);
@@ -1513,14 +1625,8 @@ fn render_status_bar<S: StatusBarActionSink>(
     if params.edge.is_horizontal()
         && bar_cfg.show_window_title
         && !hide_window_title_for_space
-        && let Some(chip) = active_window_chip::<S>(
-            ctx,
-            look,
-            params.metrics,
-            compact_horizontal,
-            &anchor_transform,
-            params.bar_anchors,
-        )
+        && let Some(chip) =
+            active_window_chip::<S>(ctx, look, params.metrics, compact_horizontal, &anchor_ctx)
     {
         center_begin.push(chip);
     }
@@ -1533,8 +1639,7 @@ fn render_status_bar<S: StatusBarActionSink>(
             look,
             params.edge,
             params.metrics,
-            &anchor_transform,
-            params.bar_anchors,
+            &anchor_ctx,
         ));
     }
     center.extend(center_ext);
@@ -1548,8 +1653,7 @@ fn render_status_bar<S: StatusBarActionSink>(
             params.edge,
             params.metrics,
             compact_horizontal,
-            &anchor_transform,
-            params.bar_anchors,
+            &anchor_ctx,
         ),
         window_count_pill::<S>(
             ctx,
@@ -1557,18 +1661,12 @@ fn render_status_bar<S: StatusBarActionSink>(
             params.edge,
             params.metrics,
             compact_horizontal,
-            &anchor_transform,
-            params.bar_anchors,
+            &anchor_ctx,
         ),
     ];
-    if let Some(float_badge) = floating_indicator_badge::<S>(
-        ctx,
-        look,
-        params.edge,
-        params.metrics,
-        &anchor_transform,
-        params.bar_anchors,
-    ) {
+    if let Some(float_badge) =
+        floating_indicator_badge::<S>(ctx, look, params.edge, params.metrics, &anchor_ctx)
+    {
         right.insert(1, float_badge);
     }
     if let Some(zone_right) = right_ext {
@@ -1630,8 +1728,7 @@ fn brand_launcher_button<S: StatusBarActionSink>(
     look: &KylverLook,
     edge: BarEdge,
     metrics: BarMetrics,
-    transform: &BarAnchorTransform,
-    bar_anchors: Option<&Arc<BarAnchorRegistry>>,
+    anchor_ctx: &BarAnchorContext<'_>,
 ) -> El {
     let launcher_open =
         ctx.is_popout_owner(DEFAULT_LAUNCHER_PANEL_ID) || ctx.is_popout_owner("launcher");
@@ -1658,8 +1755,7 @@ fn brand_launcher_button<S: StatusBarActionSink>(
         btn,
         "bar-launcher-btn",
         Some("Start Menu (Mod+Space)".to_owned()),
-        transform,
-        bar_anchors,
+        anchor_ctx,
     )
 }
 
@@ -1669,8 +1765,7 @@ fn workspace_strip<S: StatusBarActionSink>(
     edge: BarEdge,
     min_workspaces: u32,
     metrics: BarMetrics,
-    transform: &BarAnchorTransform,
-    bar_anchors: Option<&Arc<BarAnchorRegistry>>,
+    anchor_ctx: &BarAnchorContext<'_>,
 ) -> El {
     let kit = &look.kit;
     let compositor = &ctx.snapshot.compositor;
@@ -1788,8 +1883,7 @@ fn workspace_strip<S: StatusBarActionSink>(
             pill,
             &key_str,
             Some(tooltip_text),
-            transform,
-            bar_anchors,
+            anchor_ctx,
         );
 
         strip = strip.child(pill);
@@ -1803,8 +1897,7 @@ fn active_window_chip<S: StatusBarActionSink>(
     look: &KylverLook,
     metrics: BarMetrics,
     compact: bool,
-    transform: &BarAnchorTransform,
-    bar_anchors: Option<&Arc<BarAnchorRegistry>>,
+    anchor_ctx: &BarAnchorContext<'_>,
 ) -> Option<El> {
     let title = focused_window_title(&ctx.snapshot.compositor)?;
     let font_title = TextStyle::new(11.0 * metrics.font_scale, 400.0);
@@ -1835,8 +1928,7 @@ fn active_window_chip<S: StatusBarActionSink>(
         chip,
         "bar-active-window",
         None,
-        transform,
-        bar_anchors,
+        anchor_ctx,
     ))
 }
 
@@ -1845,8 +1937,7 @@ fn clock_chip<S: StatusBarActionSink>(
     look: &KylverLook,
     edge: BarEdge,
     metrics: BarMetrics,
-    transform: &BarAnchorTransform,
-    bar_anchors: Option<&Arc<BarAnchorRegistry>>,
+    anchor_ctx: &BarAnchorContext<'_>,
 ) -> El {
     let kit = &look.kit;
     let clock = &ctx.snapshot.clock;
@@ -1904,7 +1995,7 @@ fn clock_chip<S: StatusBarActionSink>(
         );
     }
 
-    attach_bar_control_anchor_and_tooltip::<S>(chip, "bar-clock", None, transform, bar_anchors)
+    attach_bar_control_anchor_and_tooltip::<S>(chip, "bar-clock", None, anchor_ctx)
 }
 
 fn layout_chip<S: StatusBarActionSink>(
@@ -1913,8 +2004,7 @@ fn layout_chip<S: StatusBarActionSink>(
     edge: BarEdge,
     metrics: BarMetrics,
     compact: bool,
-    transform: &BarAnchorTransform,
-    bar_anchors: Option<&Arc<BarAnchorRegistry>>,
+    anchor_ctx: &BarAnchorContext<'_>,
 ) -> El {
     let kit = &look.kit;
     let raw_layout = ctx.snapshot.compositor.active_layout();
@@ -1973,8 +2063,7 @@ fn layout_chip<S: StatusBarActionSink>(
         chip,
         "bar-layout-chip",
         Some(tooltip_text),
-        transform,
-        bar_anchors,
+        anchor_ctx,
     )
 }
 
@@ -1983,8 +2072,7 @@ fn floating_indicator_badge<S: StatusBarActionSink>(
     look: &KylverLook,
     edge: BarEdge,
     metrics: BarMetrics,
-    transform: &BarAnchorTransform,
-    bar_anchors: Option<&Arc<BarAnchorRegistry>>,
+    anchor_ctx: &BarAnchorContext<'_>,
 ) -> Option<El> {
     let focused = ctx.snapshot.compositor.focused_window()?;
     if !focused.floating {
@@ -2038,8 +2126,7 @@ fn floating_indicator_badge<S: StatusBarActionSink>(
         badge,
         "bar-floating-indicator",
         Some("Focused window is floating — Click to tile".to_owned()),
-        transform,
-        bar_anchors,
+        anchor_ctx,
     ))
 }
 
@@ -2049,8 +2136,7 @@ fn window_count_pill<S: StatusBarActionSink>(
     edge: BarEdge,
     metrics: BarMetrics,
     compact: bool,
-    transform: &BarAnchorTransform,
-    bar_anchors: Option<&Arc<BarAnchorRegistry>>,
+    anchor_ctx: &BarAnchorContext<'_>,
 ) -> El {
     let kit = &look.kit;
     let count = active_workspace_window_count(&ctx.snapshot.compositor);
@@ -2116,8 +2202,7 @@ fn window_count_pill<S: StatusBarActionSink>(
         pill,
         "bar-window-count",
         Some(tooltip_text),
-        transform,
-        bar_anchors,
+        anchor_ctx,
     )
 }
 
@@ -3064,6 +3149,200 @@ mod tests {
         assert!(
             saw_hide,
             "pointer leave must emit HideTooltip for bar-layout-chip"
+        );
+    }
+
+    #[test]
+    fn status_bar_edge_switch_retranslates_anchors_and_tooltips_without_relayout() {
+        let anchors = Arc::new(BarAnchorRegistry::new());
+        let output = OutputInfo::new(42, "DP-1", 1440.0, 900.0, 1.0, 60_000);
+        let mut snap = (*demo_snapshot(1, false, BarBackgroundMode::Opaque)).clone();
+        snap.config.bar.position = BarEdge::Top;
+        let top_ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(snap.clone()),
+            Some(output.clone()),
+            (1440.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+
+        let mut bar = StatusBar::for_output(&output)
+            .with_bar_anchors(Arc::clone(&anchors))
+            .with_shell_fonts(embedded_shell_fonts())
+            .into_rune_component(top_ctx)
+            .expect("create top status bar");
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        // Settle layout on Top edge.
+        let _ = bar.step_frame(0.0, &dispatcher).expect("frame 1");
+        bar.cpu_runtime_mut().mark_dirty();
+        let _ = bar.step_frame(1.0 / 60.0, &dispatcher).expect("frame 2");
+
+        let top_entry = anchors
+            .get(Some("DP-1"), Some(42), "bar-launcher-btn")
+            .expect("top launcher anchor");
+        assert!(
+            top_entry.rect.y.abs() < 1.0,
+            "top bar anchor must start near y=0: {:?}",
+            top_entry.rect
+        );
+
+        // Switch BarEdge::Top -> BarEdge::Bottom with identical panel-local dimensions so Rune
+        // does not re-fire `on_layout` for unchanged controls.
+        snap.config.bar.position = BarEdge::Bottom;
+        let bottom_ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(snap),
+            Some(output),
+            (1440.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+        bar.on_context(&bottom_ctx);
+        let _ = bar
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("step after edge switch");
+
+        // BarAnchorRegistry must be immediately re-translated to Bottom coordinates.
+        let bottom_entry = anchors
+            .get(Some("DP-1"), Some(42), "bar-launcher-btn")
+            .expect("bottom launcher anchor");
+        assert!(
+            bottom_entry.rect.y >= 865.0,
+            "sync_context must re-translate BarAnchorRegistry to bottom edge: {:?}",
+            bottom_entry.rect
+        );
+
+        // Hovering bar-launcher-btn must immediately emit Bottom-translated anchor_rect.
+        let local = bar
+            .cpu_runtime()
+            .runtime()
+            .state
+            .layout_rect("bar-launcher-btn")
+            .expect("local launcher rect");
+        bar.on_pointer_move(local.x + local.width * 0.5, local.y + local.height * 0.5);
+        let _ = bar.step_frame(1.0 / 60.0, &dispatcher).expect("hover step");
+        let mut hovered_rect = None;
+        while let Ok(action) = rx.try_recv() {
+            if let ShellAction::ShowTooltip {
+                owner, anchor_rect, ..
+            } = action
+                && owner == "bar-launcher-btn"
+            {
+                hovered_rect = anchor_rect;
+            }
+        }
+        let rect = hovered_rect.expect("ShowTooltip must carry translated anchor_rect");
+        assert!(
+            rect.y >= 865.0,
+            "hover ShowTooltip must use updated Bottom edge coordinates: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn status_bar_shell_component_preserves_tooltip_anchors_across_rebuilds_without_registry() {
+        let output = OutputInfo::new(7, "eDP-1", 1440.0, 900.0, 1.0, 60_000);
+        let mut snap = (*demo_snapshot(1, false, BarBackgroundMode::Opaque)).clone();
+        snap.config.bar.position = BarEdge::Top;
+        let ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(snap.clone()),
+            Some(output.clone()),
+            (1440.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+
+        // Mount StatusBar as a ShellComponent with bar_anchors: None.
+        let bar = StatusBar::for_output(&output);
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let mut driver =
+            kylver_shell_core::ComponentPanelDriver::new(Box::new(bar), ctx, dispatcher.clone())
+                .expect("mount StatusBar ShellComponent");
+
+        // Frame 1 & 2 capture initial panel-local rects.
+        let _ = driver.step_frame(0.0, &dispatcher).expect("frame 1");
+        let _ = driver.step_frame(1.0 / 60.0, &dispatcher).expect("frame 2");
+
+        // Trigger a Frame 3 rebuild (e.g. 1 Hz clock tick) where panel-local rects do not move.
+        snap.clock.time_seconds = "12:34:57".to_owned();
+        let tick_ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(snap.clone()),
+            Some(output.clone()),
+            (1440.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+        driver.on_context(&tick_ctx);
+        let _ = driver
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("frame 3 clock rebuild");
+
+        // Hover over the leftmost launcher button: must still emit Some(anchor_rect) even without
+        // BarAnchorRegistry attached.
+        driver.on_pointer_move(18.0, 15.0);
+        let _ = driver
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("hover frame after rebuild");
+        let mut top_rect = None;
+        while let Ok(action) = rx.try_recv() {
+            if let ShellAction::ShowTooltip {
+                owner, anchor_rect, ..
+            } = action
+                && owner == "bar-launcher-btn"
+            {
+                top_rect = anchor_rect;
+            }
+        }
+        let rect = top_rect
+            .expect("ShellComponent StatusBar must preserve anchor_rect across rebuilds even when bar_anchors is None");
+        assert!(
+            rect.width > 10.0 && rect.height > 10.0 && rect.y.abs() < 1.0,
+            "expected valid top-edge launcher rect: {rect:?}"
+        );
+
+        // Now switch BarEdge::Top -> BarEdge::Bottom and hover again without relayout: must
+        // dynamically re-translate the persisted panel-local rect to bottom coordinates.
+        driver.on_pointer_leave();
+        let _ = driver.step_frame(1.0 / 60.0, &dispatcher).expect("leave");
+        snap.config.bar.position = BarEdge::Bottom;
+        let bottom_ctx = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(snap),
+            Some(output),
+            (1440.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+        driver.on_context(&bottom_ctx);
+        let _ = driver
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("bottom rebuild");
+
+        while rx.try_recv().is_ok() {}
+        driver.on_pointer_move(18.0, 15.0);
+        let _ = driver
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("bottom hover");
+        let mut bottom_rect = None;
+        while let Ok(action) = rx.try_recv() {
+            if let ShellAction::ShowTooltip {
+                owner, anchor_rect, ..
+            } = action
+                && owner == "bar-launcher-btn"
+            {
+                bottom_rect = anchor_rect;
+            }
+        }
+        let bottom =
+            bottom_rect.expect("ShellComponent StatusBar must emit anchor_rect after edge switch");
+        assert!(
+            bottom.y >= 865.0,
+            "ShellComponent StatusBar must dynamically re-translate to Bottom edge: {bottom:?}"
         );
     }
 }

@@ -53,13 +53,13 @@ pub use luau_bar::{LUAU_BAR_SLICES, LuauBarExtensions, LuauStatusBar};
 pub use luau_modal::{LUAU_MODAL_SLICES, LuauModalSurface, resolve_modal_rect};
 pub use luau_panel::{LUAU_OVERLAY_SLICES, LuauHudSurface, LuauPanelSurface};
 pub use luau_renderer::{
-    CachedPixels, CanvasLayer, DEFAULT_IMAGE_POOL_CAPACITY, DEFAULT_WHEEL_STEP_PX,
-    ExtensionActionSink, LuauActionSink, LuauHostTarget, NoopActionSink, RenderViewCtx,
-    ScaledImagePool, ScaledImageStatus, WheelAccumulator, build_canvas_shape,
-    build_marquee_loop_spec, create_image_cache, default_image_cache, describe_key,
-    key_event_to_json, key_event_to_json_with_repeat, merge_event_payload, parse_hex_color,
-    partition_canvas_layers, render_view_node, render_view_node_for, resolve_color,
-    resolve_font_family, resolve_named_icon, resolve_spring_spec, snap_slider_value,
+    CachedPixels, CanvasLayer, DEFAULT_IMAGE_POOL_CAPACITY, DEFAULT_TOOLTIP_ANCHOR_CAPACITY,
+    DEFAULT_WHEEL_STEP_PX, ExtensionActionSink, LuauActionSink, LuauHostTarget, NoopActionSink,
+    RenderViewCtx, ScaledImagePool, ScaledImageStatus, TooltipAnchorCache, WheelAccumulator,
+    build_canvas_shape, build_marquee_loop_spec, create_image_cache, default_image_cache,
+    describe_key, key_event_to_json, key_event_to_json_with_repeat, merge_event_payload,
+    parse_hex_color, partition_canvas_layers, render_view_node, render_view_node_for,
+    resolve_color, resolve_font_family, resolve_named_icon, resolve_spring_spec, snap_slider_value,
 };
 pub use notifications_overlay::{
     NOTIFICATION_TOAST_SLICES, NotificationToastSurface, notification_toasts_should_be_visible,

@@ -499,6 +499,10 @@ impl TooltipStateMachine {
     }
 }
 
+/// Maximum finite coordinate/dimension accepted by tooltip geometry math so additions and
+/// subtractions can never overflow to `f32::INFINITY` or `NaN`.
+const MAX_SAFE_TOOLTIP_COORD: f32 = 1_000_000.0;
+
 fn sanitize_tooltip_bounds(
     anchor_rect: LogicalRect,
     tooltip_size: (f32, f32),
@@ -506,27 +510,27 @@ fn sanitize_tooltip_bounds(
     offset: f32,
 ) -> (LogicalRect, f32, f32, f32, f32, f32, f32, f32) {
     let tw = if tooltip_size.0.is_finite() {
-        tooltip_size.0.max(24.0)
+        tooltip_size.0.clamp(24.0, MAX_SAFE_TOOLTIP_COORD)
     } else {
         24.0
     };
     let th = if tooltip_size.1.is_finite() {
-        tooltip_size.1.max(20.0)
+        tooltip_size.1.clamp(20.0, MAX_SAFE_TOOLTIP_COORD)
     } else {
         20.0
     };
     let safe_offset = if offset.is_finite() {
-        offset.max(0.0)
+        offset.clamp(0.0, MAX_SAFE_TOOLTIP_COORD)
     } else {
         TOOLTIP_OFFSET_PX
     };
     let mon_w = if monitor_size.0.is_finite() && monitor_size.0 > 0.0 {
-        monitor_size.0
+        monitor_size.0.min(MAX_SAFE_TOOLTIP_COORD)
     } else {
         DEFAULT_OUTPUT_WIDTH
     };
     let mon_h = if monitor_size.1.is_finite() && monitor_size.1 > 0.0 {
-        monitor_size.1
+        monitor_size.1.min(MAX_SAFE_TOOLTIP_COORD)
     } else {
         DEFAULT_OUTPUT_HEIGHT
     };
@@ -535,27 +539,40 @@ fn sanitize_tooltip_bounds(
     let max_y = (mon_h - th - edge_pad).max(edge_pad);
     let safe_anchor = LogicalRect {
         x: if anchor_rect.x.is_finite() {
-            anchor_rect.x
+            anchor_rect
+                .x
+                .clamp(-MAX_SAFE_TOOLTIP_COORD, MAX_SAFE_TOOLTIP_COORD)
         } else {
             0.0
         },
         y: if anchor_rect.y.is_finite() {
-            anchor_rect.y
+            anchor_rect
+                .y
+                .clamp(-MAX_SAFE_TOOLTIP_COORD, MAX_SAFE_TOOLTIP_COORD)
         } else {
             0.0
         },
         width: if anchor_rect.width.is_finite() {
-            anchor_rect.width.max(0.0)
+            anchor_rect.width.clamp(0.0, MAX_SAFE_TOOLTIP_COORD)
         } else {
             0.0
         },
         height: if anchor_rect.height.is_finite() {
-            anchor_rect.height.max(0.0)
+            anchor_rect.height.clamp(0.0, MAX_SAFE_TOOLTIP_COORD)
         } else {
             0.0
         },
     };
     (safe_anchor, tw, th, mon_w, mon_h, safe_offset, max_x, max_y)
+}
+
+#[inline]
+fn clamp_finite_coord(raw: f32, edge_pad: f32, max_bound: f32) -> f32 {
+    if raw.is_finite() {
+        raw.round().clamp(edge_pad, max_bound)
+    } else {
+        edge_pad
+    }
 }
 
 /// Computes the clamped floating tooltip rectangle `offset` px off `anchor_rect`.
@@ -591,8 +608,8 @@ pub fn compute_tooltip_rect(
     };
 
     LogicalRect {
-        x: raw_x.round().clamp(edge_pad, max_x),
-        y: raw_y.round().clamp(edge_pad, max_y),
+        x: clamp_finite_coord(raw_x, edge_pad, max_x),
+        y: clamp_finite_coord(raw_y, edge_pad, max_y),
         width: tw,
         height: th,
     }
@@ -620,8 +637,8 @@ pub fn compute_panel_tooltip_rect(
     };
 
     LogicalRect {
-        x: raw_x.round().clamp(edge_pad, max_x),
-        y: raw_y.round().clamp(edge_pad, max_y),
+        x: clamp_finite_coord(raw_x, edge_pad, max_x),
+        y: clamp_finite_coord(raw_y, edge_pad, max_y),
         width: tw,
         height: th,
     }
@@ -2423,6 +2440,40 @@ mod tests {
         assert!(nan_safe.y.is_finite() && nan_safe.y >= TOOLTIP_OFFSET_PX);
         assert!(nan_safe.width.is_finite() && nan_safe.width >= 24.0);
         assert!(nan_safe.height.is_finite() && nan_safe.height >= 20.0);
+
+        // Extreme f32::MAX inputs never overflow to inf - inf = NaN.
+        let extreme = compute_tooltip_rect(
+            LogicalRect {
+                x: f32::MAX,
+                y: f32::MAX,
+                width: f32::MAX,
+                height: f32::MAX,
+            },
+            (f32::MAX, f32::MAX),
+            BarEdge::Top,
+            (f32::MAX, f32::MAX),
+            f32::MAX,
+        );
+        assert!(extreme.x.is_finite() && extreme.x >= TOOLTIP_OFFSET_PX);
+        assert!(extreme.y.is_finite() && extreme.y >= TOOLTIP_OFFSET_PX);
+        assert!(extreme.width.is_finite() && extreme.width >= 24.0);
+        assert!(extreme.height.is_finite() && extreme.height >= 20.0);
+
+        let extreme_panel = compute_panel_tooltip_rect(
+            LogicalRect {
+                x: f32::MIN,
+                y: f32::MAX,
+                width: f32::MAX,
+                height: f32::MAX,
+            },
+            (f32::MAX, f32::MAX),
+            (f32::MAX, f32::MAX),
+            f32::MAX,
+        );
+        assert!(extreme_panel.x.is_finite() && extreme_panel.x >= TOOLTIP_OFFSET_PX);
+        assert!(extreme_panel.y.is_finite() && extreme_panel.y >= TOOLTIP_OFFSET_PX);
+        assert!(extreme_panel.width.is_finite() && extreme_panel.width >= 24.0);
+        assert!(extreme_panel.height.is_finite() && extreme_panel.height >= 20.0);
     }
 
     #[test]
