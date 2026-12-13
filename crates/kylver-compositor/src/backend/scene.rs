@@ -5002,73 +5002,82 @@ impl StageBSceneHost {
             Vec::new()
         };
 
-        let copy_res = copy_wl_shm_buffer_bytes(&extracted.wl_buffer);
+        let use_damage_upload = prev_shm_commit.is_some()
+            && !damage_rects.is_empty()
+            && self.shm_cache.contains(buffer_id);
+
+        let upload_res = with_wl_shm_buffer_bytes(&extracted.wl_buffer, |validated, pixels| {
+            let imported = if use_damage_upload {
+                self.shm_cache.upload_damage(
+                    ctx,
+                    buffer_id,
+                    validated.width,
+                    validated.height,
+                    validated.stride,
+                    validated.format,
+                    pixels,
+                    &damage_rects,
+                )
+            } else {
+                self.shm_cache.upload_full(
+                    ctx,
+                    buffer_id,
+                    validated.width,
+                    validated.height,
+                    validated.stride,
+                    validated.format,
+                    pixels,
+                )
+            }?;
+            Ok::<_, GpuError>((
+                validated.width,
+                validated.height,
+                imported.format().is_opaque,
+            ))
+        });
+
         // When `track_renderer_buffers == false`, we took `NewBuffer` out of `SurfaceAttributes`
-        // and finished reading the CPU pixels, so release the `wl_buffer` immediately so
-        // single-buffered `wl_shm` clients never stall. When `track_renderer_buffers == true`,
-        // Smithay's `RendererSurfaceState` owns `Arc<InnerBuffer>` and sends `wl_buffer::release`
-        // on replacement/destruction (calling it manually here would emit a duplicate release).
+        // and finished reading the CPU pixels inside `with_wl_shm_buffer_bytes`, so release the
+        // `wl_buffer` immediately so single-buffered `wl_shm` clients never stall. When
+        // `track_renderer_buffers == true`, Smithay's `RendererSurfaceState` owns
+        // `Arc<InnerBuffer>` and sends `wl_buffer::release` on replacement/destruction (calling it
+        // manually here would emit a duplicate release).
         if is_fallback {
             extracted.wl_buffer.release();
         }
 
-        match copy_res {
-            Ok(shm_copy) => {
-                let upload_res = if prev_shm_commit.is_some()
-                    && !damage_rects.is_empty()
-                    && self.shm_cache.contains(buffer_id)
-                {
-                    self.shm_cache.upload_damage(
-                        ctx,
-                        buffer_id,
-                        shm_copy.width,
-                        shm_copy.height,
-                        shm_copy.stride,
-                        shm_copy.format,
-                        &shm_copy.bytes,
-                        &damage_rects,
-                    )
-                } else {
-                    self.shm_cache.upload_full(
-                        ctx,
-                        buffer_id,
-                        shm_copy.width,
-                        shm_copy.height,
-                        shm_copy.stride,
-                        shm_copy.format,
-                        &shm_copy.bytes,
-                    )
-                };
-                match upload_res {
-                    Ok(imported) => {
-                        if let Some(commit) = extracted.commit {
-                            self.shm_commits.insert(shm_key, commit);
-                        }
-                        let resolved = ResolvedSurfaceBuffer {
-                            texture_key: SceneTextureKey::ShmBuffer(buffer_id),
-                            buffer_id: Some(buffer_id),
-                            buffer_size: (shm_copy.width, shm_copy.height),
-                            surface_size: extracted.surface_size,
-                            src_uv: extracted.src_uv,
-                            commit: extracted.commit,
-                            is_dmabuf: false,
-                            dmabuf_format: None,
-                            buffer_transform: extracted.buffer_transform,
-                            is_opaque: extracted.is_opaque || imported.format().is_opaque,
-                            held_buffer: None,
-                        };
-                        if is_fallback {
-                            self.fallback_surfaces.insert(surface_id, resolved.clone());
-                        }
-                        Some(resolved)
-                    }
-                    Err(err) => {
-                        trace!(buffer = %buffer_id, error = %err, "wl_shm upload failed");
-                        None
-                    }
+        match upload_res {
+            Ok(Ok((width, height, format_is_opaque))) => {
+                if let Some(commit) = extracted.commit {
+                    self.shm_commits.insert(shm_key, commit);
                 }
+                let resolved = ResolvedSurfaceBuffer {
+                    texture_key: SceneTextureKey::ShmBuffer(buffer_id),
+                    buffer_id: Some(buffer_id),
+                    buffer_size: (width, height),
+                    surface_size: extracted.surface_size,
+                    src_uv: extracted.src_uv,
+                    commit: extracted.commit,
+                    is_dmabuf: false,
+                    dmabuf_format: None,
+                    buffer_transform: extracted.buffer_transform,
+                    is_opaque: extracted.is_opaque || format_is_opaque,
+                    held_buffer: None,
+                };
+                if is_fallback {
+                    self.fallback_surfaces.insert(surface_id, resolved.clone());
+                }
+                Some(resolved)
+            }
+            Ok(Err(err)) => {
+                trace!(buffer = %buffer_id, error = %err, "wl_shm upload failed");
+                None
             }
             Err(err) => {
+                // If Smithay caught SIGBUS while reading client shared memory inside
+                // `with_buffer_contents`, drop any half-uploaded cache entry for this buffer.
+                self.shm_cache.evict(buffer_id);
+                self.shm_commits.remove(&shm_key);
                 trace!(buffer = %buffer_id, error = %err, "skipping unsupported wl_buffer");
                 None
             }
@@ -6381,14 +6390,7 @@ const fn map_smithay_transform(transform: Transform) -> OutputTransform {
     }
 }
 
-struct CopiedShmBuffer {
-    width: u32,
-    height: u32,
-    stride: u32,
-    format: ShmPixelFormat,
-    bytes: Vec<u8>,
-}
-
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ValidatedShmCopy {
     width: u32,
     height: u32,
@@ -6423,6 +6425,9 @@ fn validate_shm_copy_params(data: BufferData, pool_len: usize) -> Result<Validat
     if end > pool_len {
         return Err("wl_shm buffer exceeds shm pool bounds".to_owned());
     }
+    if isize::try_from(end).is_err() {
+        return Err("wl_shm buffer span exceeds isize::MAX".to_owned());
+    }
     Ok(ValidatedShmCopy {
         width,
         height,
@@ -6433,32 +6438,38 @@ fn validate_shm_copy_params(data: BufferData, pool_len: usize) -> Result<Validat
     })
 }
 
-/// Copies a client `wl_shm` buffer into an owned tightly-bounded `Vec<u8>` without constructing a
-/// `&[u8]` slice over client-mutable shared memory.
+/// Borrows a validated client `wl_shm` pixel slice directly from Smithay's SIGBUS-guarded
+/// `with_buffer_contents` mapping without allocating or copying into an intermediate `Vec<u8>`.
 #[expect(
     unsafe_code,
-    reason = "Smithay 0.7's wl_shm::with_buffer_contents provides a raw *const u8 pointer into client shared memory; raw copy_nonoverlapping into an owned Vec avoids UB from aliased &[u8] slices"
+    reason = "Smithay 0.7's wl_shm::with_buffer_contents exposes a raw *const u8 into the SIGBUS-guarded shm pool mapping; constructing a tightly scoped &[u8] inside the closure enables zero-copy wgpu::Queue::write_texture uploads"
 )]
-fn copy_wl_shm_buffer_bytes(buffer: &WlBuffer) -> Result<CopiedShmBuffer, String> {
+fn with_wl_shm_buffer_bytes<T, F>(buffer: &WlBuffer, f: F) -> Result<T, String>
+where
+    F: FnOnce(ValidatedShmCopy, &[u8]) -> T,
+{
     with_buffer_contents(buffer, |ptr, pool_len, data| {
         let validated = validate_shm_copy_params(data, pool_len)?;
-        let mut bytes = vec![0_u8; validated.byte_len];
-        let src_ptr = ptr.wrapping_add(validated.offset);
-        // SAFETY: `validated.offset + validated.byte_len <= pool_len` was verified by
-        // `validate_shm_copy_params`, `src_ptr` points inside the SIGBUS-guarded shm pool mapping
-        // held for this closure's duration, and `bytes` is a freshly allocated disjoint Rust Vec
-        // of exact length `validated.byte_len`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src_ptr, bytes.as_mut_ptr(), validated.byte_len);
+        if ptr.is_null() {
+            return Err("null wl_shm pool mapping pointer".to_owned());
         }
-
-        Ok(CopiedShmBuffer {
-            width: validated.width,
-            height: validated.height,
-            stride: validated.stride,
-            format: validated.format,
-            bytes,
-        })
+        let src_ptr = ptr.wrapping_add(validated.offset);
+        if src_ptr.is_null() {
+            return Err("null wl_shm buffer slice pointer".to_owned());
+        }
+        // SAFETY:
+        // - `ptr` is non-null and backed by Smithay's `RwLock<MemMap>` read guard + thread-local
+        //   SIGBUS handler for the entire duration of this closure.
+        // - `validate_shm_copy_params` verified `validated.offset + validated.byte_len <= pool_len`
+        //   and `<= isize::MAX`, with `validated.byte_len >= 4`, so `src_ptr` is non-null,
+        //   trivially aligned for `u8` (align = 1), and valid for reads of `validated.byte_len`
+        //   initialized bytes within a single mapped object.
+        // - Per the Wayland `wl_shm` protocol, the client must not mutate this committed buffer
+        //   until the compositor sends `wl_buffer.release` (which happens strictly after this
+        //   closure returns).
+        // - The slice lifetime is strictly confined to `f` inside this closure and never escapes.
+        let pixels = unsafe { std::slice::from_raw_parts(src_ptr, validated.byte_len) };
+        Ok(f(validated, pixels))
     })
     .map_err(|err| format!("wl_shm read error: {err:?}"))?
 }
@@ -7627,21 +7638,28 @@ mod tests {
             .expect("B1 buffer_id");
         assert_eq!(scene_host.shm_commits.len(), 1);
 
-        // Verify `copy_wl_shm_buffer_bytes` directly on the server's committed WlBuffer (non-zero
-        // offset + padded stride).
+        // Verify `with_wl_shm_buffer_bytes` directly on the server's committed WlBuffer (non-zero
+        // offset + padded stride) without allocating an intermediate full-frame `Vec<u8>`.
         let server_surf = state
             .windows
             .values()
             .next()
             .and_then(ManagedWindow::wl_surface)
             .expect("server wl_surface");
-        let copied = with_renderer_surface_state(&server_surf, |rs| {
+        let (validated, first_pixel) = with_renderer_surface_state(&server_surf, |rs| {
             let b = rs.buffer().expect("attached wl_buffer");
-            copy_wl_shm_buffer_bytes(b).expect("copy_wl_shm_buffer_bytes")
+            with_wl_shm_buffer_bytes(b, |validated, pixels| {
+                assert_eq!(pixels.len(), validated.byte_len);
+                (validated, [pixels[0], pixels[1], pixels[2], pixels[3]])
+            })
+            .expect("with_wl_shm_buffer_bytes")
         })
         .expect("renderer surface state");
-        assert_eq!((copied.width, copied.height, copied.stride), (4, 4, 24));
-        assert_eq!(&copied.bytes[0..4], &[255, 0, 0, 255]);
+        assert_eq!(
+            (validated.width, validated.height, validated.stride),
+            (4, 4, 24)
+        );
+        assert_eq!(first_pixel, [255, 0, 0, 255]);
 
         // Commit 2: B2 full buffer (green) with partial damage rect (0, 0, 2, 2).
         surf.attach(Some(&b2), 0, 0);
@@ -7714,6 +7732,314 @@ mod tests {
         assert_eq!(scene_host.shm_commits.len(), 1);
         assert!(!scene_host.shm_cache.contains(b1_id));
         assert!(scene_host.shm_cache.contains(b2_id));
+    }
+
+    #[test]
+    fn direct_wl_shm_upload_fallback_release_order_and_non_shm_rejection() {
+        use std::{fs::File, io::Write, os::fd::AsFd};
+        use wayland_client::protocol::{
+            wl_buffer as c_wl_buffer, wl_shm as c_wl_shm, wl_shm_pool as c_wl_shm_pool,
+        };
+        use wayland_protocols::{
+            wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::{
+                self, WpSinglePixelBufferManagerV1,
+            },
+            xdg::shell::client::{
+                xdg_surface as c_xdg_surface, xdg_toplevel as c_xdg_toplevel,
+                xdg_wm_base as c_xdg_wm_base,
+            },
+        };
+
+        #[derive(Default)]
+        struct FallbackShmClient {
+            compositor: Option<WlCompositor>,
+            shm: Option<c_wl_shm::WlShm>,
+            wm_base: Option<c_xdg_wm_base::XdgWmBase>,
+            spb_mgr: Option<WpSinglePixelBufferManagerV1>,
+            configured: bool,
+            releases: usize,
+        }
+
+        impl Dispatch<WlRegistry, ()> for FallbackShmClient {
+            fn event(
+                s: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            s.compositor = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "wl_shm" => {
+                            s.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            s.wm_base = Some(reg.bind(name, version.min(3), qh, ()));
+                        }
+                        "wp_single_pixel_buffer_manager_v1" => {
+                            s.spb_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_shm::WlShm, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm::WlShm,
+                _: c_wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_shm_pool::WlShmPool, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm_pool::WlShmPool,
+                _: c_wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_wl_buffer::WlBuffer, ()> for FallbackShmClient {
+            fn event(
+                s: &mut Self,
+                _: &c_wl_buffer::WlBuffer,
+                ev: c_wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(ev, c_wl_buffer::Event::Release) {
+                    s.releases += 1;
+                }
+            }
+        }
+        impl Dispatch<WpSinglePixelBufferManagerV1, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                _: &WpSinglePixelBufferManagerV1,
+                _: wp_single_pixel_buffer_manager_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<c_xdg_wm_base::XdgWmBase, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                wm: &c_xdg_wm_base::XdgWmBase,
+                ev: c_xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<c_xdg_surface::XdgSurface, ()> for FallbackShmClient {
+            fn event(
+                s: &mut Self,
+                xs: &c_xdg_surface::XdgSurface,
+                ev: c_xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_xdg_surface::Event::Configure { serial } = ev {
+                    xs.ack_configure(serial);
+                    s.configured = true;
+                }
+            }
+        }
+        impl Dispatch<c_xdg_toplevel::XdgToplevel, ()> for FallbackShmClient {
+            fn event(
+                _: &mut Self,
+                _: &c_xdg_toplevel::XdgToplevel,
+                _: c_xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<FallbackShmClient>,
+                    client: &mut FallbackShmClient| {
+            for _ in 0..6 {
+                conn.flush().expect("flush");
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-shm-fallback-test".to_owned(),
+            Size::new(320, 200),
+            false, // track_renderer_buffers = false -> exercises `is_fallback` release path
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("pair");
+        let _sc = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(client_sock).expect("conn");
+        let mut queue = conn.new_event_queue::<FallbackShmClient>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = FallbackShmClient::default();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let comp = client.compositor.as_ref().expect("compositor").clone();
+        let shm = client.shm.as_ref().expect("wl_shm").clone();
+        let wm = client.wm_base.as_ref().expect("xdg_wm_base").clone();
+        let spb_mgr = client.spb_mgr.as_ref().expect("spb").clone();
+
+        let surf = comp.create_surface(&qh, ());
+        let xdg_surf = wm.get_xdg_surface(&surf, &qh, ());
+        let _toplevel = xdg_surf.get_toplevel(&qh, ());
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(client.configured);
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        // Create an opaque XRGB8888 wl_shm buffer with non-zero offset (16) and padded stride (20).
+        let w = 3_i32;
+        let h = 2_i32;
+        let stride = 20_i32;
+        let offset = 16_usize;
+        let total_pool = offset + (stride * h) as usize;
+        let mut pool_data = vec![0_u8; total_pool];
+        for row in 0..(h as usize) {
+            for col in 0..(w as usize) {
+                let p = offset + row * (stride as usize) + col * 4;
+                // BGRA bytes: B=0x12, G=0x34, R=0x56, X=0xFF
+                pool_data[p..p + 4].copy_from_slice(&[0x12, 0x34, 0x56, 0xFF]);
+            }
+        }
+        let mut shm_file: File = tempfile::tempfile().expect("shm tempfile");
+        shm_file.write_all(&pool_data).expect("write shm pool");
+        shm_file.flush().expect("flush shm pool");
+
+        let pool = shm.create_pool(shm_file.as_fd(), total_pool as i32, &qh, ());
+        let buf = pool.create_buffer(
+            offset as i32,
+            w,
+            h,
+            stride,
+            c_wl_shm::Format::Xrgb8888,
+            &qh,
+            (),
+        );
+
+        surf.attach(Some(&buf), 0, 0);
+        surf.damage_buffer(0, 0, w, h);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            client.releases, 0,
+            "wl_buffer must not be released before sync_surface_buffers reads it"
+        );
+
+        let synced = scene_host.sync_surface_buffers(panel_host.context(), &mut state);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            client.releases, 1,
+            "is_fallback direct wl_shm upload must emit wl_buffer.release after upload completes"
+        );
+
+        let resolved = synced.surfaces.values().next().expect("synced surface");
+        assert!(resolved.is_opaque, "Xrgb8888 buffer must resolve as opaque");
+        assert_eq!(resolved.buffer_size, (3, 2));
+        let buf_id = resolved.buffer_id.expect("SHM buffer_id");
+        let tex = scene_host.shm_cache.get(buf_id).expect("uploaded SHM tex");
+        let readback = readback_texture_rgba(panel_host.context(), tex.texture(), 3, 2)
+            .expect("readback Xrgb8888 texture");
+        assert_eq!(pixel_at(&readback, 3, 2, 1), [0x12, 0x34, 0x56, 0xFF]);
+
+        // Verify `with_wl_shm_buffer_bytes` rejects a non-SHM single-pixel WlBuffer cleanly.
+        let spb_buf = spb_mgr.create_u32_rgba_buffer(0, u32::MAX, 0, u32::MAX, &qh, ());
+        surf.attach(Some(&spb_buf), 0, 0);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let server_surf = state
+            .windows
+            .values()
+            .next()
+            .and_then(ManagedWindow::wl_surface)
+            .expect("server wl_surface");
+        let non_shm_err = smithay::wayland::compositor::with_states(&server_surf, |states| {
+            let mut attrs = states
+                .cached_state
+                .get::<smithay::wayland::compositor::SurfaceAttributes>();
+            match attrs.current().buffer.as_ref() {
+                Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(wl_buf)) => {
+                    with_wl_shm_buffer_bytes(wl_buf, |_, _| ()).is_err()
+                }
+                _ => false,
+            }
+        });
+        assert!(
+            non_shm_err,
+            "with_wl_shm_buffer_bytes must reject non-SHM buffers with Err"
+        );
     }
 
     #[test]
