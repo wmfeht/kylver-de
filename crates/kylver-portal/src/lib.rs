@@ -8,6 +8,8 @@
 //! rules so the `kylver` compositor, `kylver-shell`, `kylver-settings`, and `kylverctl` never link
 //! PipeWire or risk DRM VSync stalls from ScreenCast consumers.
 
+pub mod settings;
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -30,6 +32,11 @@ use zbus::{
     Connection,
     fdo::{DBusProxy, RequestNameFlags, RequestNameReply},
     names::WellKnownName,
+};
+
+pub use settings::{
+    PortalSettingChange, PortalSettingValue, PortalSettings, PortalSettingsBackend,
+    PortalSettingsError, SettingsSyncHandle,
 };
 
 /// Well-known session D-Bus name owned by the Kylver XDG Desktop Portal backend.
@@ -63,6 +70,9 @@ pub const PORTAL_INTERFACES: &[&str] = &[
 
 /// Image encoding format used for ScreenCast source-picker thumbnails and `Screenshot` captures.
 pub const PORTAL_CAPTURE_IMAGE_FORMAT: ImageFormat = ImageFormat::Png;
+
+/// Bitflag set type accepted by [`DBusProxy::request_name`].
+pub type RequestNameFlagSet = <RequestNameFlags as std::ops::BitOr>::Output;
 
 /// Command-line arguments for the `kylver-portal` XDG Desktop Portal backend daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
@@ -109,6 +119,23 @@ impl NameRequestPolicy {
             replace_existing: replace,
             do_not_queue: true,
         }
+    }
+
+    /// Converts every policy field (`allow_replacement`, `replace_existing`, `do_not_queue`)
+    /// into the corresponding D-Bus [`RequestNameFlags`] bitmask.
+    #[must_use]
+    pub fn flags(self) -> RequestNameFlagSet {
+        let mut flags = RequestNameFlagSet::empty();
+        if self.allow_replacement {
+            flags |= RequestNameFlags::AllowReplacement;
+        }
+        if self.replace_existing {
+            flags |= RequestNameFlags::ReplaceExisting;
+        }
+        if self.do_not_queue {
+            flags |= RequestNameFlags::DoNotQueue;
+        }
+        flags
     }
 }
 
@@ -162,13 +189,6 @@ pub async fn run(cli: &Cli) -> Result<()> {
         return Ok(());
     }
 
-    pipewire::init();
-    debug!(
-        capture_protocols = ?required_capture_protocols(),
-        compositor_socket = %compositor_ipc_socket_path().display(),
-        "initialized libpipewire for kylver-portal"
-    );
-
     let connection = Connection::session()
         .await
         .context("failed to connect to session D-Bus")?;
@@ -182,17 +202,23 @@ pub async fn run(cli: &Cli) -> Result<()> {
         .await
         .context("failed to subscribe to org.freedesktop.DBus.NameLost")?;
 
+    // Seed initial appearance settings from disk (falling back cleanly to built-in defaults) and
+    // register org.freedesktop.impl.portal.Settings at /org/freedesktop/portal/desktop BEFORE
+    // claiming the well-known bus name so early callers never race a missing object.
+    let settings_backend = PortalSettingsBackend::from_default_theme_store();
+    settings_backend
+        .register(&connection)
+        .await
+        .with_context(|| {
+            format!("failed to register {PORTAL_SETTINGS_INTERFACE} at {PORTAL_OBJECT_PATH}")
+        })?;
+
     let well_known = WellKnownName::try_from(PORTAL_BUS_NAME)
         .context("invalid portal well-known bus name constant")?;
 
     let policy = NameRequestPolicy::for_cli(cli.replace);
-    let mut flags = RequestNameFlags::AllowReplacement | RequestNameFlags::DoNotQueue;
-    if policy.replace_existing {
-        flags |= RequestNameFlags::ReplaceExisting;
-    }
-
     let reply = dbus_proxy
-        .request_name(well_known, flags)
+        .request_name(well_known, policy.flags())
         .await
         .with_context(|| format!("failed to request D-Bus name {PORTAL_BUS_NAME}"))?;
 
@@ -212,10 +238,21 @@ pub async fn run(cli: &Cli) -> Result<()> {
         }
     }
 
+    // Initialize libpipewire only after claiming the bus name so failed/duplicate launches exit
+    // cleanly without touching PipeWire global state.
+    pipewire::init();
+    debug!(
+        capture_protocols = ?required_capture_protocols(),
+        compositor_socket = %compositor_ipc_socket_path().display(),
+        "initialized libpipewire for kylver-portal"
+    );
+
     let mut sigterm =
         signal(SignalKind::terminate()).context("failed to register SIGTERM signal handler")?;
     let mut sigint =
         signal(SignalKind::interrupt()).context("failed to register SIGINT signal handler")?;
+
+    let sync_handle = settings_backend.spawn_sync_task(connection.clone());
 
     loop {
         tokio::select! {
@@ -253,6 +290,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
         }
     }
 
+    sync_handle.shutdown().await;
     Ok(())
 }
 
@@ -386,22 +424,41 @@ mod tests {
         );
         assert!(!compositor_ipc_socket_path().as_os_str().is_empty());
 
+        let default_policy = NameRequestPolicy::for_cli(false);
         assert_eq!(
-            NameRequestPolicy::for_cli(false),
+            default_policy,
             NameRequestPolicy {
                 allow_replacement: true,
                 replace_existing: false,
                 do_not_queue: true,
             }
         );
+        let default_flags = default_policy.flags();
+        assert!(default_flags.contains(zbus::fdo::RequestNameFlags::AllowReplacement));
+        assert!(!default_flags.contains(zbus::fdo::RequestNameFlags::ReplaceExisting));
+        assert!(default_flags.contains(zbus::fdo::RequestNameFlags::DoNotQueue));
+
+        let replace_policy = NameRequestPolicy::for_cli(true);
         assert_eq!(
-            NameRequestPolicy::for_cli(true),
+            replace_policy,
             NameRequestPolicy {
                 allow_replacement: true,
                 replace_existing: true,
                 do_not_queue: true,
             }
         );
+        let replace_flags = replace_policy.flags();
+        assert!(replace_flags.contains(zbus::fdo::RequestNameFlags::AllowReplacement));
+        assert!(replace_flags.contains(zbus::fdo::RequestNameFlags::ReplaceExisting));
+        assert!(replace_flags.contains(zbus::fdo::RequestNameFlags::DoNotQueue));
+
+        let empty_flags = NameRequestPolicy {
+            allow_replacement: false,
+            replace_existing: false,
+            do_not_queue: false,
+        }
+        .flags();
+        assert!(empty_flags.is_empty());
     }
 
     #[tokio::test]

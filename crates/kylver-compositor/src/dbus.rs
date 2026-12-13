@@ -1,12 +1,15 @@
-//! Session D-Bus control plane (`org.kylver.Compositor`) and XDG Desktop Portal settings
-//! provider (`org.freedesktop.portal.Settings`).
+//! Session D-Bus control plane (`org.kylver.Compositor`).
 //!
 //! Runs a lightweight single-threaded background `tokio` runtime that degrades gracefully to an
 //! offline no-op whenever `DBUS_SESSION_BUS_ADDRESS` is absent or unreachable so headless and
 //! isolated compositor runs never block or fail startup.
+//!
+//! XDG Desktop Portal settings (`org.freedesktop.impl.portal.Settings`) are served out-of-process
+//! by `kylver-portal` (`org.freedesktop.impl.portal.desktop.kylver`), which queries
+//! `org.kylver.Compositor.GetAppearanceSettings` and subscribes to
+//! `org.kylver.Compositor.AppearanceChanged`.
 
 use std::{
-    collections::HashMap,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -20,11 +23,7 @@ use kylver_protocol::ipc::CompositorSnapshot;
 use kylver_tokens::SemanticTokens;
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 use tracing::{debug, info, warn};
-use zbus::{
-    Address, Connection,
-    fdo::RequestNameFlags,
-    zvariant::{OwnedValue, Structure, Value},
-};
+use zbus::{Address, Connection, fdo::RequestNameFlags};
 
 use crate::state::KylverState;
 
@@ -36,12 +35,6 @@ pub const COMPOSITOR_OBJECT_PATH: &str = "/org/kylver/Compositor";
 
 /// D-Bus interface name for native compositor control and status queries.
 pub const COMPOSITOR_INTERFACE_NAME: &str = "org.kylver.Compositor";
-
-/// D-Bus object path serving [`PORTAL_SETTINGS_INTERFACE_NAME`].
-pub const PORTAL_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
-
-/// XDG Desktop Portal Settings interface name.
-pub const PORTAL_SETTINGS_INTERFACE_NAME: &str = "org.freedesktop.portal.Settings";
 
 /// XDG Desktop Portal appearance namespace (`org.freedesktop.appearance`).
 pub const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
@@ -64,53 +57,19 @@ pub const COLOR_SCHEME_PREFER_LIGHT: u32 = 2;
 /// XDG Desktop Portal `contrast` value indicating no elevated-contrast preference.
 pub const CONTRAST_NO_PREFERENCE: u32 = 0;
 
-/// XDG Desktop Portal Settings interface version (`2` supports `ReadOne` + `ReadAll`).
-pub const PORTAL_SETTINGS_VERSION: u32 = 2;
+/// XDG Desktop Portal `contrast` value indicating higher contrast preference.
+pub const CONTRAST_HIGHER: u32 = 1;
 
 /// Upper bound on establishing the background D-Bus session connection.
 const DBUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// D-Bus errors returned by `org.freedesktop.portal.Settings`.
-#[derive(Debug, zbus::DBusError)]
-#[zbus(prefix = "org.freedesktop.portal.Error")]
-pub enum PortalError {
-    /// Underlying `zbus` transport error.
-    #[zbus(error)]
-    ZBus(zbus::Error),
-    /// Requested `(namespace, key)` setting does not exist.
-    NotFound(String),
-}
-
-/// Strongly typed setting value emitted by `org.freedesktop.portal.Settings`.
+/// Strongly typed appearance setting value tracked by [`PortalSettings`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum PortalSettingValue {
     /// Unsigned 32-bit enum setting (`color-scheme`, `contrast`).
     U32(u32),
     /// Normalized sRGB `(r, g, b)` color triple in `[0.0, 1.0]` (`accent-color`).
     Rgb(f64, f64, f64),
-}
-
-impl PortalSettingValue {
-    /// Converts this typed setting into a D-Bus `OwnedValue` (`u` or `(ddd)`).
-    #[must_use]
-    pub fn to_owned_value(&self) -> OwnedValue {
-        match *self {
-            Self::U32(v) => OwnedValue::from(v),
-            Self::Rgb(r, g, b) => {
-                OwnedValue::try_from(Value::Structure(Structure::from((r, g, b))))
-                    .unwrap_or_else(|_| OwnedValue::from(0_u32))
-            }
-        }
-    }
-
-    /// Converts this typed setting into a borrowed `zvariant::Value`.
-    #[must_use]
-    pub fn to_value(&self) -> Value<'static> {
-        match *self {
-            Self::U32(v) => Value::U32(v),
-            Self::Rgb(r, g, b) => Value::Structure(Structure::from((r, g, b))),
-        }
-    }
 }
 
 /// A single key change produced when comparing two [`PortalSettings`] snapshots.
@@ -124,7 +83,8 @@ pub struct PortalSettingChange {
     pub value: PortalSettingValue,
 }
 
-/// Snapshot of XDG Desktop Portal settings derived from [`SemanticTokens`].
+/// Snapshot of appearance settings derived from [`SemanticTokens`] and published over
+/// `org.kylver.Compositor` (`GetAppearanceSettings` / `AppearanceChanged`) for `kylver-portal`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PortalSettings {
     color_scheme: u32,
@@ -145,73 +105,18 @@ impl PortalSettings {
         self.accent_color
     }
 
-    /// Returns the `org.freedesktop.appearance` / `contrast` preference (`0` = no preference).
+    /// Returns the `org.freedesktop.appearance` / `contrast` preference (`0` = no preference,
+    /// `1` = higher contrast).
     #[must_use]
     pub const fn contrast(&self) -> u32 {
         self.contrast
     }
 
-    /// Evaluates `org.freedesktop.portal.Settings.ReadAll(namespaces)` using XDG namespace
-    /// globbing semantics (`""` or empty slice matches all; `"prefix.*"` matches namespaces
-    /// starting with `"prefix."`).
+    /// Returns the wire tuple `(color_scheme, accent_color, contrast)` used by
+    /// `org.kylver.Compositor.GetAppearanceSettings` and `AppearanceChanged`.
     #[must_use]
-    pub fn read_all(&self, namespaces: &[String]) -> HashMap<String, HashMap<String, OwnedValue>> {
-        let mut out = HashMap::new();
-        if namespace_matches_any(APPEARANCE_NAMESPACE, namespaces) {
-            let mut appearance = HashMap::with_capacity(3);
-            appearance.insert(
-                COLOR_SCHEME_KEY.to_owned(),
-                PortalSettingValue::U32(self.color_scheme).to_owned_value(),
-            );
-            appearance.insert(
-                ACCENT_COLOR_KEY.to_owned(),
-                PortalSettingValue::Rgb(
-                    self.accent_color.0,
-                    self.accent_color.1,
-                    self.accent_color.2,
-                )
-                .to_owned_value(),
-            );
-            appearance.insert(
-                CONTRAST_KEY.to_owned(),
-                PortalSettingValue::U32(self.contrast).to_owned_value(),
-            );
-            out.insert(APPEARANCE_NAMESPACE.to_owned(), appearance);
-        }
-        out
-    }
-
-    /// Looks up a single `(namespace, key)` setting as a typed [`PortalSettingValue`].
-    #[must_use]
-    pub fn get(&self, namespace: &str, key: &str) -> Option<PortalSettingValue> {
-        if namespace != APPEARANCE_NAMESPACE {
-            return None;
-        }
-        match key {
-            COLOR_SCHEME_KEY => Some(PortalSettingValue::U32(self.color_scheme)),
-            ACCENT_COLOR_KEY => Some(PortalSettingValue::Rgb(
-                self.accent_color.0,
-                self.accent_color.1,
-                self.accent_color.2,
-            )),
-            CONTRAST_KEY => Some(PortalSettingValue::U32(self.contrast)),
-            _ => None,
-        }
-    }
-
-    /// Evaluates `org.freedesktop.portal.Settings.ReadOne(namespace, key)` returning a single
-    /// D-Bus variant `v`.
-    #[must_use]
-    pub fn read_one(&self, namespace: &str, key: &str) -> Option<OwnedValue> {
-        self.get(namespace, key).map(|value| value.to_owned_value())
-    }
-
-    /// Evaluates legacy `org.freedesktop.portal.Settings.Read(namespace, key)` (v1 spec),
-    /// wrapping the inner value inside a nested variant `v` per the XDG portal v1 contract.
-    #[must_use]
-    pub fn read_v1(&self, namespace: &str, key: &str) -> Option<OwnedValue> {
-        let inner = self.get(namespace, key)?.to_value();
-        OwnedValue::try_from(Value::Value(Box::new(inner))).ok()
+    pub const fn as_dbus_tuple(&self) -> (u32, (f64, f64, f64), u32) {
+        (self.color_scheme, self.accent_color, self.contrast)
     }
 
     /// Computes the minimal list of changed settings between `self` (previous) and `updated`.
@@ -253,7 +158,8 @@ impl PortalSettings {
 ///   `2` (prefer light) when `tokens.is_light`.
 /// - `org.freedesktop.appearance` / `accent-color`: clamped `(r, g, b)` `f64` triple from
 ///   `tokens.surface.accent`.
-/// - `org.freedesktop.appearance` / `contrast`: `0` (no preference).
+/// - `org.freedesktop.appearance` / `contrast`: `1` (higher contrast) when `tokens.name`
+///   explicitly identifies a high-contrast theme preset, otherwise `0` (no preference).
 #[must_use]
 pub fn portal_settings_from_tokens(tokens: &SemanticTokens) -> PortalSettings {
     let color_scheme = if tokens.is_light {
@@ -267,35 +173,32 @@ pub fn portal_settings_from_tokens(tokens: &SemanticTokens) -> PortalSettings {
         normalize_rgb_channel(accent.g),
         normalize_rgb_channel(accent.b),
     );
+    let contrast = if is_high_contrast_theme_name(&tokens.name) {
+        CONTRAST_HIGHER
+    } else {
+        CONTRAST_NO_PREFERENCE
+    };
     PortalSettings {
         color_scheme,
         accent_color,
-        contrast: CONTRAST_NO_PREFERENCE,
+        contrast,
     }
 }
 
-/// Returns `true` when `namespace` matches the XDG Desktop Portal `ReadAll` pattern list.
+/// Returns `true` when `name` explicitly denotes a high-contrast theme preset (e.g.
+/// `"high-contrast"`, `"kylver-high-contrast"`, `"High Contrast"`, `"kylver_hc"`).
 #[must_use]
-pub fn namespace_matches_any(namespace: &str, patterns: &[String]) -> bool {
-    if patterns.is_empty() {
-        return true;
-    }
-    patterns.iter().any(|pattern| {
-        if pattern.is_empty() || pattern == namespace {
-            return true;
-        }
-        if let Some(prefix_with_dot) = pattern.strip_suffix('*')
-            && prefix_with_dot.ends_with('.')
-        {
-            return namespace.starts_with(prefix_with_dot);
-        }
-        false
-    })
+pub fn is_high_contrast_theme_name(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    normalized.contains("high-contrast")
+        || normalized.contains("highcontrast")
+        || normalized.split('-').any(|segment| segment == "hc")
 }
 
 fn normalize_rgb_channel(channel: f32) -> f64 {
     if channel.is_finite() {
-        f64::from(channel.clamp(0.0, 1.0))
+        let clamped = f64::from(channel.clamp(0.0, 1.0));
+        if clamped == 0.0 { 0.0 } else { clamped }
     } else {
         0.0
     }
@@ -333,139 +236,104 @@ pub enum DbusCommand {
 /// main event loop (e.g. a `calloop::ping::Ping` or `winit` event proxy).
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
-struct CompositorDbusInterface {
-    snapshot: Arc<RwLock<CompositorSnapshot>>,
-    cmd_tx: mpsc::Sender<DbusCommand>,
-    waker: Option<WakeCallback>,
-}
+mod compositor_interface {
+    use std::sync::{Arc, RwLock, mpsc};
 
-impl CompositorDbusInterface {
-    fn send_cmd(&self, cmd: DbusCommand) {
-        let _ = self.cmd_tx.send(cmd);
-        if let Some(ref waker) = self.waker {
-            waker();
+    use kylver_protocol::ipc::CompositorSnapshot;
+    use zbus::object_server::SignalEmitter;
+
+    use super::{DbusCommand, PortalSettings, WakeCallback};
+
+    pub(super) struct CompositorDbusInterface {
+        pub(super) snapshot: Arc<RwLock<CompositorSnapshot>>,
+        pub(super) portal_settings: Arc<RwLock<PortalSettings>>,
+        pub(super) cmd_tx: mpsc::Sender<DbusCommand>,
+        pub(super) waker: Option<WakeCallback>,
+    }
+
+    impl CompositorDbusInterface {
+        fn send_cmd(&self, cmd: DbusCommand) {
+            let _ = self.cmd_tx.send(cmd);
+            if let Some(ref waker) = self.waker {
+                waker();
+            }
         }
     }
-}
 
-#[zbus::interface(name = "org.kylver.Compositor")]
-impl CompositorDbusInterface {
-    #[zbus(name = "GetStatusJson")]
-    fn get_status_json(&self) -> String {
-        let snapshot = self
-            .snapshot
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_owned())
-    }
-
-    #[zbus(name = "SwitchWorkspace")]
-    fn switch_workspace(&self, workspace_id: u32) {
-        self.send_cmd(DbusCommand::SwitchWorkspace(workspace_id));
-    }
-
-    #[zbus(name = "CycleLayout")]
-    fn cycle_layout(&self) {
-        self.send_cmd(DbusCommand::CycleLayout);
-    }
-
-    #[zbus(name = "SetLayout")]
-    fn set_layout(&self, layout_id: String) {
-        self.send_cmd(DbusCommand::SetLayout(layout_id));
-    }
-
-    #[zbus(name = "ToggleLauncher")]
-    fn toggle_launcher(&self, route: String) {
-        self.send_cmd(DbusCommand::ToggleLauncher(route));
-    }
-
-    #[zbus(name = "ReloadTheme")]
-    fn reload_theme(&self) {
-        self.send_cmd(DbusCommand::ReloadTheme);
-    }
-
-    #[zbus(name = "LockSession")]
-    fn lock_session(&self) {
-        self.send_cmd(DbusCommand::LockSession);
-    }
-}
-
-mod portal_interface {
-    use std::{
-        collections::HashMap,
-        sync::{Arc, RwLock},
-    };
-
-    use zbus::{
-        object_server::SignalEmitter,
-        zvariant::{OwnedValue, Value},
-    };
-
-    use super::{PORTAL_SETTINGS_VERSION, PortalError, PortalSettings};
-
-    pub(super) struct PortalSettingsInterface {
-        pub(super) settings: Arc<RwLock<PortalSettings>>,
-    }
-
-    #[zbus::interface(name = "org.freedesktop.portal.Settings")]
-    impl PortalSettingsInterface {
-        #[zbus(name = "ReadAll")]
-        fn read_all(
-            &self,
-            namespaces: Vec<String>,
-        ) -> HashMap<String, HashMap<String, OwnedValue>> {
-            let settings = self
-                .settings
+    #[zbus::interface(name = "org.kylver.Compositor")]
+    impl CompositorDbusInterface {
+        #[zbus(name = "GetStatusJson")]
+        pub(super) fn get_status_json(&self) -> String {
+            let snapshot = self
+                .snapshot
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            settings.read_all(&namespaces)
+            serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_owned())
         }
 
-        #[zbus(name = "ReadOne")]
-        fn read_one(&self, namespace: String, key: String) -> Result<OwnedValue, PortalError> {
-            let settings = self
-                .settings
+        /// Returns the active appearance settings `(color_scheme, accent_color, contrast)`
+        /// consumed by the out-of-process `kylver-portal`
+        /// (`org.freedesktop.impl.portal.Settings`) backend.
+        ///
+        /// Deliberately remains readable while the session is locked because polarity, accent
+        /// color, and contrast preference are non-secret theme metadata (matching `theme_name` in
+        /// `GetStatusJson`), while all mutating commands remain blocked in
+        /// [`super::apply_dbus_command`].
+        #[zbus(name = "GetAppearanceSettings")]
+        pub(super) fn get_appearance_settings(&self) -> (u32, (f64, f64, f64), u32) {
+            self.portal_settings
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            settings
-                .read_one(&namespace, &key)
-                .ok_or_else(|| PortalError::NotFound(format!("unknown setting {namespace}/{key}")))
+                .as_dbus_tuple()
         }
 
-        #[zbus(name = "Read")]
-        fn read(&self, namespace: String, key: String) -> Result<OwnedValue, PortalError> {
-            let settings = self
-                .settings
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            settings
-                .read_v1(&namespace, &key)
-                .ok_or_else(|| PortalError::NotFound(format!("unknown setting {namespace}/{key}")))
+        #[zbus(name = "SwitchWorkspace")]
+        pub(super) fn switch_workspace(&self, workspace_id: u32) {
+            self.send_cmd(DbusCommand::SwitchWorkspace(workspace_id));
         }
 
-        #[zbus(property, name = "version")]
-        fn version(&self) -> u32 {
-            PORTAL_SETTINGS_VERSION
+        #[zbus(name = "CycleLayout")]
+        pub(super) fn cycle_layout(&self) {
+            self.send_cmd(DbusCommand::CycleLayout);
         }
 
-        #[zbus(signal, name = "SettingChanged")]
-        pub(super) async fn setting_changed(
+        #[zbus(name = "SetLayout")]
+        pub(super) fn set_layout(&self, layout_id: String) {
+            self.send_cmd(DbusCommand::SetLayout(layout_id));
+        }
+
+        #[zbus(name = "ToggleLauncher")]
+        pub(super) fn toggle_launcher(&self, route: String) {
+            self.send_cmd(DbusCommand::ToggleLauncher(route));
+        }
+
+        #[zbus(name = "ReloadTheme")]
+        pub(super) fn reload_theme(&self) {
+            self.send_cmd(DbusCommand::ReloadTheme);
+        }
+
+        #[zbus(name = "LockSession")]
+        pub(super) fn lock_session(&self) {
+            self.send_cmd(DbusCommand::LockSession);
+        }
+
+        /// Emitted whenever the active theme changes one or more appearance settings
+        /// (`color-scheme`, `accent-color`, or `contrast`).
+        #[zbus(signal, name = "AppearanceChanged")]
+        pub(super) async fn appearance_changed(
             emitter: &SignalEmitter<'_>,
-            namespace: &str,
-            key: &str,
-            value: Value<'_>,
+            color_scheme: u32,
+            accent_color: (f64, f64, f64),
+            contrast: u32,
         ) -> zbus::Result<()>;
     }
 }
 
-use portal_interface::PortalSettingsInterface;
+use compositor_interface::CompositorDbusInterface;
 
-/// Non-blocking session D-Bus bridge hosting `org.kylver.Compositor` and
-/// `org.freedesktop.portal.Settings` on a dedicated 1-thread background `tokio` runtime.
+/// Non-blocking session D-Bus bridge hosting `org.kylver.Compositor` on a dedicated 1-thread
+/// background `tokio` runtime.
 ///
 /// When `DBUS_SESSION_BUS_ADDRESS` is unset or unreachable, the bridge degrades cleanly to an
 /// offline no-op without blocking compositor startup or failing tests.
@@ -674,7 +542,7 @@ impl DbusBridge {
                 .portal_settings
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *guard == next {
+            if guard.diff(&next).is_empty() {
                 false
             } else {
                 *guard = next.clone();
@@ -687,7 +555,7 @@ impl DbusBridge {
     }
 
     /// Drains queued D-Bus commands into `state` and pushes any updated [`CompositorSnapshot`] or
-    /// [`SemanticTokens`] back to the D-Bus interfaces without blocking the compositor loop.
+    /// [`SemanticTokens`] back to `org.kylver.Compositor` without blocking the compositor loop.
     ///
     /// Returns `true` if one or more inbound D-Bus commands were applied.
     pub fn poll(&mut self, state: &mut KylverState) -> bool {
@@ -796,11 +664,9 @@ async fn run_dbus_task(
 ) {
     let compositor_iface = CompositorDbusInterface {
         snapshot,
+        portal_settings,
         cmd_tx,
         waker,
-    };
-    let portal_iface = PortalSettingsInterface {
-        settings: portal_settings,
     };
 
     let builder = match zbus::connection::Builder::address(address) {
@@ -815,14 +681,6 @@ async fn run_dbus_task(
         Ok(b) => b,
         Err(err) => {
             warn!(error = %err, "failed to register org.kylver.Compositor object");
-            startup_settled.store(true, Ordering::Release);
-            return;
-        }
-    };
-    let builder = match builder.serve_at(PORTAL_OBJECT_PATH, portal_iface) {
-        Ok(b) => b,
-        Err(err) => {
-            warn!(error = %err, "failed to register org.freedesktop.portal.Settings object");
             startup_settled.store(true, Ordering::Release);
             return;
         }
@@ -856,7 +714,6 @@ async fn run_dbus_task(
             info!(
                 bus_name = COMPOSITOR_BUS_NAME,
                 compositor_path = COMPOSITOR_OBJECT_PATH,
-                portal_path = PORTAL_OBJECT_PATH,
                 "kylver session D-Bus bridge active"
             );
         }
@@ -882,8 +739,10 @@ async fn run_dbus_task(
                 let Some(next) = maybe_next else {
                     break;
                 };
-                emit_portal_changes(&conn, &last_emitted, &next).await;
-                last_emitted = next;
+                if !last_emitted.diff(&next).is_empty() {
+                    emit_appearance_changed(&conn, &next).await;
+                    last_emitted = next;
+                }
             }
         }
     }
@@ -892,40 +751,27 @@ async fn run_dbus_task(
     drop(conn);
 }
 
-async fn emit_portal_changes(
-    conn: &Connection,
-    previous: &PortalSettings,
-    updated: &PortalSettings,
-) {
-    let changes = previous.diff(updated);
-    if changes.is_empty() {
-        return;
-    }
+async fn emit_appearance_changed(conn: &Connection, updated: &PortalSettings) {
     let Ok(iface_ref) = conn
         .object_server()
-        .interface::<_, PortalSettingsInterface>(PORTAL_OBJECT_PATH)
+        .interface::<_, CompositorDbusInterface>(COMPOSITOR_OBJECT_PATH)
         .await
     else {
-        debug!("portal settings interface not registered when emitting SettingChanged");
+        debug!("compositor interface not registered when emitting AppearanceChanged");
         return;
     };
     let emitter = iface_ref.signal_emitter();
-    for change in changes {
-        if let Err(err) = PortalSettingsInterface::setting_changed(
-            emitter,
-            change.namespace,
-            change.key,
-            change.value.to_value(),
-        )
-        .await
-        {
-            debug!(
-                namespace = change.namespace,
-                key = change.key,
-                error = %err,
-                "failed to emit org.freedesktop.portal.Settings.SettingChanged"
-            );
-        }
+    let (color_scheme, accent_color, contrast) = updated.as_dbus_tuple();
+    if let Err(err) =
+        CompositorDbusInterface::appearance_changed(emitter, color_scheme, accent_color, contrast)
+            .await
+    {
+        debug!(
+            color_scheme,
+            contrast,
+            error = %err,
+            "failed to emit org.kylver.Compositor.AppearanceChanged"
+        );
     }
 }
 
@@ -938,29 +784,13 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use kylver_tokens::{Rgba, kylver_dark, kylver_light, tokyo_night};
+    use kylver_tokens::{Rgba, ThemeOverride, kylver_dark, kylver_light, tokyo_night};
+    use zbus::object_server::Interface;
 
     use super::*;
 
-    fn decode_u32(val: &OwnedValue) -> u32 {
-        val.downcast_ref::<u32>()
-            .expect("expected D-Bus u32 OwnedValue")
-    }
-
-    fn decode_rgb(val: &OwnedValue) -> (f64, f64, f64) {
-        let structure = val
-            .downcast_ref::<Structure<'_>>()
-            .expect("expected D-Bus (ddd) Structure OwnedValue");
-        let fields = structure.fields();
-        assert_eq!(fields.len(), 3, "accent-color must have exactly 3 fields");
-        let r = fields[0].downcast_ref::<f64>().expect("r channel f64");
-        let g = fields[1].downcast_ref::<f64>().expect("g channel f64");
-        let b = fields[2].downcast_ref::<f64>().expect("b channel f64");
-        (r, g, b)
-    }
-
     #[test]
-    fn portal_settings_from_tokens_maps_dark_and_light_schemes_and_accent_rgb() {
+    fn portal_settings_from_tokens_maps_dark_light_contrast_and_accent_rgb() {
         let dark = kylver_dark();
         let dark_portal = portal_settings_from_tokens(&dark);
         assert_eq!(dark_portal.color_scheme(), COLOR_SCHEME_PREFER_DARK);
@@ -969,6 +799,14 @@ mod tests {
         assert!((r - f64::from(dark.surface.accent.r)).abs() < 1e-6);
         assert!((g - f64::from(dark.surface.accent.g)).abs() < 1e-6);
         assert!((b - f64::from(dark.surface.accent.b)).abs() < 1e-6);
+        assert_eq!(
+            dark_portal.as_dbus_tuple(),
+            (
+                COLOR_SCHEME_PREFER_DARK,
+                dark_portal.accent_color(),
+                CONTRAST_NO_PREFERENCE
+            )
+        );
 
         let light = kylver_light();
         let light_portal = portal_settings_from_tokens(&light);
@@ -978,6 +816,36 @@ mod tests {
         assert!((lr - f64::from(light.surface.accent.r)).abs() < 1e-6);
         assert!((lg - f64::from(light.surface.accent.g)).abs() < 1e-6);
         assert!((lb - f64::from(light.surface.accent.b)).abs() < 1e-6);
+
+        // Explicit high-contrast theme presets set contrast = 1; standard presets stay 0.
+        for hc_name in [
+            "high-contrast",
+            "kylver-high-contrast",
+            "High Contrast Dark",
+            "kylver_high_contrast",
+            "highcontrast-light",
+            "kylver-hc",
+            "hc",
+        ] {
+            let mut hc_tokens = kylver_dark();
+            hc_tokens.name = hc_name.to_owned();
+            let hc_portal = portal_settings_from_tokens(&hc_tokens);
+            assert_eq!(
+                hc_portal.contrast(),
+                CONTRAST_HIGHER,
+                "expected contrast = 1 for high-contrast preset `{hc_name}`"
+            );
+        }
+        for standard_name in ["kylver-dark", "tokyo-night", "nord", "custom-sketch"] {
+            let mut std_tokens = kylver_dark();
+            std_tokens.name = standard_name.to_owned();
+            let std_portal = portal_settings_from_tokens(&std_tokens);
+            assert_eq!(
+                std_portal.contrast(),
+                CONTRAST_NO_PREFERENCE,
+                "expected contrast = 0 for standard preset `{standard_name}`"
+            );
+        }
 
         // Non-finite and out-of-range accent channels clamp safely into [0.0, 1.0].
         let mut clamped_tokens = kylver_dark();
@@ -992,108 +860,14 @@ mod tests {
     }
 
     #[test]
-    fn portal_read_all_read_one_read_v1_and_diff_behave_per_xdg_spec() {
+    fn portal_settings_diff_reports_only_changed_keys() {
         let dark_portal = portal_settings_from_tokens(&kylver_dark());
-
-        // Empty slice, empty string, exact namespace, and wildcard prefix all match.
-        for patterns in [
-            vec![],
-            vec![String::new()],
-            vec![APPEARANCE_NAMESPACE.to_owned()],
-            vec!["org.freedesktop.*".to_owned()],
-            vec![
-                "org.example.other".to_owned(),
-                "org.freedesktop.*".to_owned(),
-            ],
-        ] {
-            let map = dark_portal.read_all(&patterns);
-            let appearance = map
-                .get(APPEARANCE_NAMESPACE)
-                .expect("org.freedesktop.appearance must be present");
-            assert_eq!(
-                decode_u32(appearance.get(COLOR_SCHEME_KEY).expect("color-scheme")),
-                COLOR_SCHEME_PREFER_DARK
-            );
-            assert_eq!(
-                decode_u32(appearance.get(CONTRAST_KEY).expect("contrast")),
-                CONTRAST_NO_PREFERENCE
-            );
-            let rgb = decode_rgb(appearance.get(ACCENT_COLOR_KEY).expect("accent-color"));
-            assert_eq!(rgb, dark_portal.accent_color());
-        }
-
-        // Unrelated namespaces or malformed globs return empty map.
-        for non_matching in [
-            vec!["org.example.unknown".to_owned()],
-            vec!["org.freedesktop2.*".to_owned()],
-            vec!["org.freedesktop.appearance.*".to_owned()],
-            vec!["org.freedesktop".to_owned()],
-        ] {
-            assert!(
-                dark_portal.read_all(&non_matching).is_empty(),
-                "expected empty ReadAll result for {non_matching:?}"
-            );
-        }
-
-        // ReadOne returns direct variants and None on unknown namespace/key.
-        assert_eq!(
-            decode_u32(
-                &dark_portal
-                    .read_one(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY)
-                    .expect("color-scheme")
-            ),
-            COLOR_SCHEME_PREFER_DARK
-        );
-        assert_eq!(
-            decode_rgb(
-                &dark_portal
-                    .read_one(APPEARANCE_NAMESPACE, ACCENT_COLOR_KEY)
-                    .expect("accent-color")
-            ),
-            dark_portal.accent_color()
-        );
-        assert_eq!(
-            decode_u32(
-                &dark_portal
-                    .read_one(APPEARANCE_NAMESPACE, CONTRAST_KEY)
-                    .expect("contrast")
-            ),
-            CONTRAST_NO_PREFERENCE
-        );
-        assert!(
-            dark_portal
-                .read_one("org.unknown", COLOR_SCHEME_KEY)
-                .is_none()
-        );
-        assert!(
-            dark_portal
-                .read_one(APPEARANCE_NAMESPACE, "missing")
-                .is_none()
-        );
-
-        // Legacy v1 Read wraps the inner value in a nested variant.
-        let v1_scheme = dark_portal
-            .read_v1(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY)
-            .expect("v1 color-scheme");
-        let inner = v1_scheme
-            .downcast_ref::<Value<'_>>()
-            .expect("Read v1 must wrap inner Value");
-        assert_eq!(
-            inner.downcast_ref::<u32>().expect("inner u32"),
-            COLOR_SCHEME_PREFER_DARK
-        );
-        assert!(
-            dark_portal
-                .read_v1(APPEARANCE_NAMESPACE, "missing")
-                .is_none()
-        );
-
-        // Diff reports only keys that changed.
         assert!(dark_portal.diff(&dark_portal).is_empty());
 
         let tokyo_portal = portal_settings_from_tokens(&tokyo_night());
         let accent_only = dark_portal.diff(&tokyo_portal);
         assert_eq!(accent_only.len(), 1);
+        assert_eq!(accent_only[0].namespace, APPEARANCE_NAMESPACE);
         assert_eq!(accent_only[0].key, ACCENT_COLOR_KEY);
 
         let light_portal = portal_settings_from_tokens(&kylver_light());
@@ -1104,6 +878,19 @@ mod tests {
                 .any(|c| c.key == COLOR_SCHEME_KEY && c.value == PortalSettingValue::U32(2))
         );
         assert!(scheme_and_accent.iter().any(|c| c.key == ACCENT_COLOR_KEY));
+
+        let mut hc_dark = kylver_dark();
+        hc_dark.name = "kylver-high-contrast".to_owned();
+        let hc_portal = portal_settings_from_tokens(&hc_dark);
+        let contrast_only = dark_portal.diff(&hc_portal);
+        assert_eq!(
+            contrast_only,
+            vec![PortalSettingChange {
+                namespace: APPEARANCE_NAMESPACE,
+                key: CONTRAST_KEY,
+                value: PortalSettingValue::U32(CONTRAST_HIGHER),
+            }]
+        );
     }
 
     #[test]
@@ -1154,7 +941,7 @@ mod tests {
     }
 
     #[test]
-    fn compositor_dbus_interface_reads_status_and_queues_all_commands() {
+    fn compositor_dbus_interface_reads_status_appearance_and_queues_all_commands() {
         use std::sync::atomic::AtomicUsize;
 
         let initial = CompositorSnapshot {
@@ -1164,13 +951,16 @@ mod tests {
             theme_name: "tokyo-night".to_owned(),
             ..CompositorSnapshot::default()
         };
+        let initial_appearance = portal_settings_from_tokens(&tokyo_night());
         let snapshot = Arc::new(RwLock::new(initial.clone()));
+        let portal_settings = Arc::new(RwLock::new(initial_appearance.clone()));
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_clone = Arc::clone(&wakes);
 
         let iface = CompositorDbusInterface {
             snapshot,
+            portal_settings,
             cmd_tx,
             waker: Some(Arc::new(move || {
                 wakes_clone.fetch_add(1, Ordering::Relaxed);
@@ -1181,6 +971,29 @@ mod tests {
         let parsed: CompositorSnapshot =
             serde_json::from_str(&status_json).expect("GetStatusJson must return valid JSON");
         assert_eq!(parsed, initial);
+
+        assert_eq!(
+            iface.get_appearance_settings(),
+            initial_appearance.as_dbus_tuple()
+        );
+
+        // Introspect org.kylver.Compositor to verify GetAppearanceSettings + AppearanceChanged
+        // are exported and org.freedesktop.portal.Settings is NOT exported.
+        let mut introspection = String::new();
+        iface.introspect_to_writer(&mut introspection, 0);
+        assert_eq!(CompositorDbusInterface::name(), COMPOSITOR_INTERFACE_NAME);
+        assert!(
+            introspection.contains("GetAppearanceSettings"),
+            "org.kylver.Compositor must expose GetAppearanceSettings: {introspection}"
+        );
+        assert!(
+            introspection.contains("AppearanceChanged"),
+            "org.kylver.Compositor must expose AppearanceChanged signal: {introspection}"
+        );
+        assert!(
+            !introspection.contains("org.freedesktop.portal.Settings"),
+            "org.kylver.Compositor must never export frontend org.freedesktop.portal.Settings"
+        );
 
         iface.switch_workspace(4);
         iface.cycle_layout();
@@ -1245,7 +1058,12 @@ mod tests {
         // ToggleLauncher with no connected shell is a safe no-op.
         apply_dbus_command(&mut state, DbusCommand::ToggleLauncher(String::new()));
 
-        // Theme switch + bridge poll syncs both cached CompositorSnapshot and PortalSettings.
+        // Attach an in-memory theme channel to verify AppearanceChanged emission gating.
+        let (theme_tx, mut theme_rx) = tokio_mpsc::unbounded_channel();
+        bridge.theme_tx = Some(theme_tx);
+
+        // Theme switch + bridge poll syncs both cached CompositorSnapshot and PortalSettings,
+        // and queues an AppearanceChanged notification because color-scheme & accent changed.
         let _ = state
             .set_theme_preset("kylver-light")
             .expect("set light theme");
@@ -1265,6 +1083,31 @@ mod tests {
             .expect("read cached portal settings")
             .clone();
         assert_eq!(cached_portal.color_scheme(), COLOR_SCHEME_PREFER_LIGHT);
+        let queued_light = theme_rx
+            .try_recv()
+            .expect("theme preset change must queue AppearanceChanged update");
+        assert_eq!(queued_light, cached_portal);
+
+        // Non-appearance token revision bump (roundness only) must NOT queue AppearanceChanged.
+        let _ = state.theme_store.apply_override(&ThemeOverride {
+            roundness: Some(1.5),
+            ..ThemeOverride::default()
+        });
+        let _ = bridge.poll(&mut state);
+        assert!(
+            theme_rx.try_recv().is_err(),
+            "non-appearance theme revision must not emit spurious AppearanceChanged"
+        );
+
+        // High-contrast theme switch queues AppearanceChanged with contrast = 1.
+        let mut hc_tokens = kylver_light();
+        hc_tokens.name = "kylver-high-contrast".to_owned();
+        let _ = state.theme_store.replace(hc_tokens);
+        let _ = bridge.poll(&mut state);
+        let queued_hc = theme_rx
+            .try_recv()
+            .expect("contrast change must queue AppearanceChanged update");
+        assert_eq!(queued_hc.contrast(), CONTRAST_HIGHER);
     }
 
     fn parse_ini_sections(raw: &str) -> HashMap<String, Vec<(String, String)>> {
@@ -1612,11 +1455,15 @@ mod tests {
 
         // CompositorDbusInterface::lock_session queues LockSession and invokes wake callback.
         let snapshot = Arc::new(RwLock::new(state.public_compositor_snapshot()));
+        let portal_settings = Arc::new(RwLock::new(portal_settings_from_tokens(
+            &state.theme_store.snapshot().tokens,
+        )));
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_clone = Arc::clone(&wakes);
         let iface = CompositorDbusInterface {
             snapshot,
+            portal_settings,
             cmd_tx,
             waker: Some(Arc::new(move || {
                 wakes_clone.fetch_add(1, Ordering::Relaxed);
