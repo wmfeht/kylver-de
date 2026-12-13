@@ -364,6 +364,78 @@ pub fn open_recent_file_with_env(
     Ok(())
 }
 
+fn build_command_line_with_env_inner(
+    command: &str,
+    terminal: bool,
+    activation_token: Option<&str>,
+    wayland_display: Option<&str>,
+    xwayland_display: Option<&str>,
+    terminal_override: Option<(&str, &[&str])>,
+) -> Result<Command, ServiceError> {
+    let clean_token = activation_token.map(str::trim).filter(|s| !s.is_empty());
+    let mut cmd = build_exec_command(command, terminal, clean_token, terminal_override)?;
+    if let Some(wd) = wayland_display.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    if let Some(xd) = xwayland_display.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("DISPLAY", xd);
+    }
+    Ok(cmd)
+}
+
+/// Builds a detached [`Command`] for an arbitrary command-runner command line with clean
+/// compositor display environment hygiene (`WAYLAND_SOCKET` removed; non-empty `WAYLAND_DISPLAY`,
+/// `DISPLAY`, and `XDG_ACTIVATION_TOKEN` injected).
+///
+/// The command line is tokenized directly via [`parse_exec_argv`] without an implicit shell
+/// wrapper (`bash -c` / `sh -c`). When `terminal == true`, the parsed argv is wrapped inside
+/// [`detect_terminal_command`].
+///
+/// # Errors
+/// Returns [`ServiceError::Launcher`] if `command` tokenizes to an empty argv or blank program
+/// name, or if `terminal == true` and no terminal emulator is available.
+pub fn build_command_line_with_env(
+    command: &str,
+    terminal: bool,
+    activation_token: Option<&str>,
+    wayland_display: Option<&str>,
+    xwayland_display: Option<&str>,
+) -> Result<Command, ServiceError> {
+    build_command_line_with_env_inner(
+        command,
+        terminal,
+        activation_token,
+        wayland_display,
+        xwayland_display,
+        None,
+    )
+}
+
+/// Spawns an arbitrary command-runner command line detached from the shell process with clean
+/// compositor display environment hygiene (`WAYLAND_SOCKET` removed; non-empty `WAYLAND_DISPLAY`,
+/// `DISPLAY`, and `XDG_ACTIVATION_TOKEN` injected), process group isolation, and non-blocking
+/// child reaping.
+///
+/// # Errors
+/// Returns [`ServiceError::Launcher`] if `command` is empty or no terminal emulator is available
+/// when `terminal == true`, or [`ServiceError::Spawn`] if spawning fails.
+pub fn spawn_command_line_with_env(
+    command: &str,
+    terminal: bool,
+    activation_token: Option<&str>,
+    wayland_display: Option<&str>,
+    xwayland_display: Option<&str>,
+) -> Result<(), ServiceError> {
+    let cmd = build_command_line_with_env(
+        command,
+        terminal,
+        activation_token,
+        wayland_display,
+        xwayland_display,
+    )?;
+    spawn_detached_tracked(cmd, command.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
@@ -495,8 +567,14 @@ mod tests {
         );
     }
 
+    static REAP_TEST_GUARD: Mutex<()> = Mutex::new(());
+
     #[test]
     fn spawned_short_lived_child_is_reaped_non_blockingly() {
+        let _guard = REAP_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = reap_exited_children();
         spawn_exec("true", false, None).expect("spawn true");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut reaped = 0;
@@ -507,5 +585,128 @@ mod tests {
             }
         }
         assert!(reaped >= 1, "exited child should be reaped cleanly");
+    }
+
+    #[test]
+    fn build_command_line_with_env_enforces_argv_and_compositor_env_hygiene() {
+        let cmd = build_command_line_with_env(
+            "notify-send 'Hello World' --urgency=low",
+            false,
+            Some("act-tok-42"),
+            Some("wayland-1"),
+            Some(":0"),
+        )
+        .expect("build command line");
+
+        assert_eq!(cmd.get_program(), OsStr::new("notify-send"));
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![OsStr::new("Hello World"), OsStr::new("--urgency=low")]
+        );
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == OsStr::new("WAYLAND_SOCKET") && v.is_none()),
+            "WAYLAND_SOCKET must be stripped"
+        );
+        assert!(cmd.get_envs().any(|(k, v)| {
+            k == OsStr::new("WAYLAND_DISPLAY") && v == Some(OsStr::new("wayland-1"))
+        }));
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == OsStr::new("DISPLAY") && v == Some(OsStr::new(":0")))
+        );
+        assert!(cmd.get_envs().any(|(k, v)| {
+            k == OsStr::new("XDG_ACTIVATION_TOKEN") && v == Some(OsStr::new("act-tok-42"))
+        }));
+
+        // Blank/empty optional env values must not be injected.
+        let clean = build_command_line_with_env("htop", false, Some("   "), Some(""), Some("  "))
+            .expect("build clean command");
+        assert!(
+            !clean
+                .get_envs()
+                .any(|(k, _)| k == OsStr::new("WAYLAND_DISPLAY"))
+        );
+        assert!(!clean.get_envs().any(|(k, _)| k == OsStr::new("DISPLAY")));
+        assert!(
+            !clean
+                .get_envs()
+                .any(|(k, _)| k == OsStr::new("XDG_ACTIVATION_TOKEN"))
+        );
+
+        // Terminal-wrapped execution preserves parsed argv without shell injection.
+        let term_cmd = build_command_line_with_env_inner(
+            "htop -d 10",
+            true,
+            Some("tok-term"),
+            Some("wayland-2"),
+            None,
+            Some(("ghostty", &["-e"])),
+        )
+        .expect("build terminal command");
+        assert_eq!(term_cmd.get_program(), OsStr::new("ghostty"));
+        let term_args: Vec<_> = term_cmd.get_args().collect();
+        assert_eq!(
+            term_args,
+            vec![
+                OsStr::new("-e"),
+                OsStr::new("htop"),
+                OsStr::new("-d"),
+                OsStr::new("10")
+            ]
+        );
+        assert!(term_cmd.get_envs().any(|(k, v)| {
+            k == OsStr::new("WAYLAND_DISPLAY") && v == Some(OsStr::new("wayland-2"))
+        }));
+        assert!(
+            term_cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("WAYLAND_SOCKET") && v.is_none())
+        );
+
+        // Reject empty and blank program names cleanly.
+        assert!(build_command_line_with_env("", false, None, None, None).is_err());
+        assert!(build_command_line_with_env("   \t ", false, None, None, None).is_err());
+        assert!(build_command_line_with_env(r#""""#, false, None, None, None).is_err());
+        assert!(build_command_line_with_env("'' --flag", false, None, None, None).is_err());
+    }
+
+    #[test]
+    fn spawn_command_line_with_env_spawns_detached_and_is_reaped() {
+        let _guard = REAP_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = reap_exited_children();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("env.txt");
+        let command = format!(
+            "sh -c 'printf \"%s|%s|%s|%s\" \"${{WAYLAND_SOCKET-unset}}\" \"$WAYLAND_DISPLAY\" \"$DISPLAY\" \"$XDG_ACTIVATION_TOKEN\" > \"$1\"' _ '{}'",
+            out_path.display()
+        );
+        spawn_command_line_with_env(
+            &command,
+            false,
+            Some("tok-e2e"),
+            Some("wayland-9"),
+            Some(":9"),
+        )
+        .expect("spawn command line");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut reaped = 0;
+        while reaped == 0 && std::time::Instant::now() < deadline {
+            reaped += reap_exited_children();
+            if reaped == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(
+            reaped >= 1,
+            "spawned command-runner child should be reaped cleanly"
+        );
+        let recorded = std::fs::read_to_string(&out_path).expect("read child env output");
+        assert_eq!(recorded, "unset|wayland-9|:9|tok-e2e");
     }
 }

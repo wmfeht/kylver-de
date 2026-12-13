@@ -96,11 +96,16 @@ pub use io_host::{
 };
 pub use launcher::{
     AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, CALCULATOR_PROVIDER_ID,
-    CALCULATOR_PROVIDER_PRIORITY, CALCULATOR_RESULT_SCORE, CalcResult, CalculatorProvider,
-    DEFAULT_PROVIDER_PRIORITY, DesktopApp, DisplayRow, LauncherActionKind, LauncherSnapshot,
-    MAX_EXPRESSION_BYTES, MAX_RECURSION_DEPTH, MenuItem, MenuKind, MenuTree, OpenWindowEntry,
+    CALCULATOR_PROVIDER_PRIORITY, CALCULATOR_RESULT_SCORE, COMMAND_RUNNER_PROVIDER_ID,
+    COMMAND_RUNNER_PROVIDER_PRIORITY, CalcResult, CalculatorProvider, CommandHistoryEntry,
+    CommandHistoryStore, CommandRunnerProvider, DEFAULT_PROVIDER_PRIORITY, DesktopApp, DisplayRow,
+    LauncherActionKind, LauncherSnapshot, MAX_COMMAND_HISTORY, MAX_EXPRESSION_BYTES,
+    MAX_RECURSION_DEPTH, MenuItem, MenuKind, MenuTree, OpenWindowEntry, PathExecutableIndex,
     PinEntry, PinStore, PinTarget, PinnedChild, PowerActionKind, ProviderRegistry, RecentFile,
-    ResolvedRoute, RowSection, SearchContext, SearchProvider, evaluate_expression,
+    ResolvedRoute, RowSection, SearchContext, SearchProvider, build_command_line_with_env,
+    build_command_runner_rows, default_command_history_path, evaluate_expression,
+    parse_command_runner_query, scan_path_executables, scan_path_executables_from,
+    spawn_command_line_with_env,
 };
 pub use media::{MediaService, MediaSnapshot, MprisPlayer, PlaybackStatus};
 pub use monitor::{
