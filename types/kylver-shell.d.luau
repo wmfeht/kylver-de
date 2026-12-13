@@ -1129,6 +1129,11 @@ export type InputSnapshot = {
 	devices: { InputDeviceSummary },
 }
 
+export type KeyboardLockState = {
+	caps_lock: boolean,
+	num_lock: boolean,
+}
+
 export type CompositorSnapshot = {
 	wayland_display: string,
 	active_workspace: number,
@@ -1148,6 +1153,7 @@ export type CompositorSnapshot = {
 	locked: boolean?,
 	dpms_on: boolean?,
 	input: InputSnapshot?,
+	keyboard_locks: KeyboardLockState?,
 }
 
 export type ShellCompositorModule = {

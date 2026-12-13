@@ -4318,6 +4318,7 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
             "brightness_by_connector": snap.brightness_by_connector,
             "monitor": snap.monitor,
             "input": snap.compositor.raw().input,
+            "keyboard_locks": snap.compositor.raw().keyboard_locks,
         })),
         ServiceDomain::Theme => Ok(json!({
             "preset": snap.theme.active_preset,
@@ -7789,6 +7790,30 @@ return M
             ]
         );
 
+        hub.stop();
+    }
+
+    #[test]
+    fn compositor_snapshot_domain_json_includes_keyboard_locks() {
+        let hub = ServiceHub::offline();
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            keyboard_locks: kylver_protocol::ipc::KeyboardLockState {
+                caps_lock: true,
+                num_lock: false,
+            },
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+        let snap = hub.snapshot();
+        let Ok(json) = snapshot_domain_to_json(&snap, ServiceDomain::Compositor) else {
+            panic!("snapshot_domain_to_json(ServiceDomain::Compositor) must succeed");
+        };
+        assert_eq!(
+            json["keyboard_locks"],
+            json!({
+                "caps_lock": true,
+                "num_lock": false,
+            })
+        );
         hub.stop();
     }
 }
