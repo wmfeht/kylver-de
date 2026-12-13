@@ -694,7 +694,7 @@ local function resolve_width_spec(
 	local min_w = math.min(MIN_COL_WIDTH_PX, vp.w)
 	if spec.kind == "proportion" then
 		local p = clamp(spec.value, 0.05, 1.0)
-		local raw_w = round((vp.w + vp.inner) * p - vp.inner)
+		local raw_w = math.floor((vp.w + vp.inner) * p - vp.inner + 1e-6)
 		return clamp(raw_w, min_w, vp.w)
 	elseif spec.kind == "fixed" then
 		return math.max(min_w, round(spec.px))
@@ -703,7 +703,7 @@ local function resolve_width_spec(
 		if committed_w ~= nil and committed_w > 0 then
 			return clamp(round(committed_w), min_w, vp.w)
 		end
-		local fallback_w = round((vp.w + vp.inner) * 0.5 - vp.inner)
+		local fallback_w = math.floor((vp.w + vp.inner) * 0.5 - vp.inner + 1e-6)
 		return clamp(fallback_w, min_w, vp.w)
 	end
 end

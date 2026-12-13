@@ -74,7 +74,7 @@ fn ws_order(state: &CompositorState, reg: &mut LayoutPluginRegistry, ws: u32) ->
 #[test]
 fn window_insertion_right_of_focused_without_shrinking_existing_columns() {
     // Output 1920x1080, outer = 12, inner = 10 => viewport_w = 1896, viewport_h = 1056.
-    // Gap-aware 0.5 column width = round((1896 + 10) * 0.5 - 10) = 943.
+    // Gap-aware 0.5 column width = floor((1896 + 10) * 0.5 - 10 + 1e-6) = 943.
     let (mut state, mut reg) = new_scroll_harness(1920, 1080);
 
     add_win(&mut state, &mut reg, 1);
@@ -146,13 +146,16 @@ fn gap_aware_proportion_math_and_always_center_single_column() {
     assert_eq!(pose(&state, 1).rect.x, 12.0);
     assert_eq!(pose(&state, 2).rect.x, 12.0 + 943.0 + 10.0);
 
-    // Three 0.33333 columns on viewport_w = 1898 (output 1922, outer 12, inner 10):
-    // round((1898 + 10) * 0.33333 - 10) = 626; 626 * 3 + 20 = 1898 exact!
+    // Three 1/3 columns on viewport_w = 1898 (output 1922, outer 12, inner 10):
+    // floor((1898 + 10) * (1/3) - 10 + 1e-6) = 626; 626 * 3 + 20 = 1898 exact!
     let (mut state3, mut reg3) = new_scroll_harness(1922, 1080);
     for id in 1..=3 {
         add_win(&mut state3, &mut reg3, id);
         let mut args = BTreeMap::new();
-        args.insert("spec".to_owned(), LayoutValue::String("0.33333".to_owned()));
+        args.insert(
+            "spec".to_owned(),
+            LayoutValue::String("0.3333333333".to_owned()),
+        );
         cmd(&mut state3, &mut reg3, "set_column_width", args);
     }
     let total = pose(&state3, 1).rect.width
@@ -315,13 +318,13 @@ fn column_width_presets_set_maximize_expand_and_edges() {
     let (mut state, mut reg) = new_scroll_harness(1920, 1080);
     let _ = reduce_with_layout(&mut state, Action::SetTopInset(36), Some(&mut reg));
     // viewport_w = 1896, inner = 10.
-    // Presets: 0.33333 -> 625, 0.5 -> 943, 0.66667 -> 1261.
+    // Presets (floored): 0.33333 -> 625, 0.5 -> 943, 0.66667 -> 1260.
     add_win(&mut state, &mut reg, 1);
     assert_eq!(pose(&state, 1).rect.width, 943.0);
 
     // Forward preset cycle: 0.5 -> 0.66667 -> 0.33333 -> 0.5.
     cmd0(&mut state, &mut reg, "switch_preset_column_width");
-    assert_eq!(pose(&state, 1).rect.width, 1261.0);
+    assert_eq!(pose(&state, 1).rect.width, 1260.0);
     cmd0(&mut state, &mut reg, "switch_preset_column_width");
     assert_eq!(pose(&state, 1).rect.width, 625.0);
 
@@ -329,7 +332,7 @@ fn column_width_presets_set_maximize_expand_and_edges() {
     let mut back = BTreeMap::new();
     back.insert("backwards".to_owned(), LayoutValue::Bool(true));
     cmd(&mut state, &mut reg, "switch_preset_column_width", back);
-    assert_eq!(pose(&state, 1).rect.width, 1261.0);
+    assert_eq!(pose(&state, 1).rect.width, 1260.0);
 
     // `set_column_width` absolute px and relative %.
     let mut px_args = BTreeMap::new();
@@ -1012,7 +1015,7 @@ strut_bottom = 30
     // outer = 12, inner = 10, top_inset = 36, struts L=40, R=60, T=20, B=30.
     // viewport_x0 = 40 + 12 = 52
     // viewport_y0 = 36 + 20 + 12 = 68
-    // viewport_w  = 1920 - 40 - 60 - 24 = 1796 => 0.5 col_w = round((1796 + 10) * 0.5 - 10) = 893
+    // viewport_w  = 1920 - 40 - 60 - 24 = 1796 => 0.5 col_w = floor((1796 + 10) * 0.5 - 10 + 1e-6) = 893
     // viewport_h  = 1080 - 36 - 20 - 30 - 24 = 970
     add_win(&mut state, &mut reg, 1);
     let r = pose(&state, 1).rect;
@@ -1111,7 +1114,7 @@ fn cancelled_resize_drag_preserves_proportion_width_and_auto_height() {
 
     // Resize output from 1920x1080 to 1600x900:
     // If proportion 0.5 and auto height were truly preserved (not converted to fixed px!),
-    // col 1 width becomes round((1576 + 10) * 0.5 - 10) = 783 and heights split 876 evenly!
+    // col 1 width becomes floor((1576 + 10) * 0.5 - 10 + 1e-6) = 783 and heights split 876 evenly!
     let _ = reduce_with_layout(
         &mut state,
         Action::OutputResized(Size::new(1600, 900)),
@@ -1868,4 +1871,295 @@ fn only_floating_window_on_workspace_rejects_column_commands_and_allows_resize()
     );
     assert!((pose(&state, 1).rect.width - (before.width + 80.0)).abs() <= 1.0);
     assert!((pose(&state, 1).rect.height - (before.height - 40.0)).abs() <= 1.0);
+}
+
+#[test]
+fn odd_viewport_two_half_columns_stay_visible_without_camera_shift() {
+    let outer = 12.0_f32;
+    let inner = 10.0_f32;
+
+    let (mut state, mut reg) = new_scroll_harness(1517, 853);
+    let mut next_ws = 1_u32;
+    let mut next_id = 1_u64;
+
+    for (out_w, out_h, expected_col_w) in [
+        (1517, 853, 741.0_f32),
+        (1707, 960, 836.0_f32),
+        (1536, 864, 751.0_f32),
+        (1600, 900, 783.0_f32),
+    ] {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::OutputResized(Size::new(out_w, out_h)),
+            Some(&mut reg),
+        );
+        let vp_left = outer;
+        let vp_w = out_w as f32 - outer * 2.0;
+        let vp_right = vp_left + vp_w;
+
+        for mode in ["on-overflow", "never"] {
+            let ws = next_ws;
+            next_ws += 1;
+            let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(ws), Some(&mut reg));
+
+            let mut mode_args = BTreeMap::new();
+            mode_args.insert("mode".to_owned(), LayoutValue::String(mode.to_owned()));
+            cmd(&mut state, &mut reg, "set_center_focused_column", mode_args);
+
+            let id1 = next_id;
+            let id2 = next_id + 1;
+            next_id += 2;
+            add_win(&mut state, &mut reg, id1);
+            add_win(&mut state, &mut reg, id2);
+
+            let r1_f2 = pose(&state, id1).rect;
+            let r2_f2 = pose(&state, id2).rect;
+            assert_eq!(
+                r1_f2.width, expected_col_w,
+                "{out_w}x{out_h} ({mode}): col 1 width"
+            );
+            assert_eq!(
+                r2_f2.width, expected_col_w,
+                "{out_w}x{out_h} ({mode}): col 2 width"
+            );
+            assert!(
+                r1_f2.width + inner + r2_f2.width <= vp_w,
+                "{out_w}x{out_h} ({mode}): two 0.5 columns must not overflow viewport {vp_w}"
+            );
+            assert!(
+                r1_f2.x >= vp_left && r1_f2.x + r1_f2.width <= vp_right,
+                "{out_w}x{out_h} ({mode}, focus=2): col 1 must be fully visible: {r1_f2:?} in [{vp_left}, {vp_right}]"
+            );
+            assert!(
+                r2_f2.x >= vp_left && r2_f2.x + r2_f2.width <= vp_right,
+                "{out_w}x{out_h} ({mode}, focus=2): col 2 must be fully visible: {r2_f2:?} in [{vp_left}, {vp_right}]"
+            );
+            assert!(pose(&state, id1).hover_focusable);
+            assert!(pose(&state, id2).hover_focusable);
+
+            // Switching focus back to column 1 must keep both columns visible with zero camera shift.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusWindow { id: WindowId(id1) },
+                Some(&mut reg),
+            );
+            let r1_f1 = pose(&state, id1).rect;
+            let r2_f1 = pose(&state, id2).rect;
+            assert_eq!(
+                r1_f1, r1_f2,
+                "{out_w}x{out_h} ({mode}): focusing col 1 must not shift camera"
+            );
+            assert_eq!(
+                r2_f1, r2_f2,
+                "{out_w}x{out_h} ({mode}): focusing col 1 must not shift col 2"
+            );
+
+            // Switching focus back to column 2 must also keep camera completely stationary.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusWindow { id: WindowId(id2) },
+                Some(&mut reg),
+            );
+            assert_eq!(pose(&state, id1).rect, r1_f2);
+            assert_eq!(pose(&state, id2).rect, r2_f2);
+        }
+    }
+
+    // Verify the `"auto"` width fallback (uncommitted client -> 0.5 proportion) at 1517x853.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(1517, 853)),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(next_ws), Some(&mut reg));
+    let mut mode_args = BTreeMap::new();
+    mode_args.insert(
+        "mode".to_owned(),
+        LayoutValue::String("on-overflow".to_owned()),
+    );
+    cmd(&mut state, &mut reg, "set_center_focused_column", mode_args);
+    let auto1 = next_id;
+    let auto2 = next_id + 1;
+    for id in [auto1, auto2] {
+        add_win(&mut state, &mut reg, id);
+        let mut auto_args = BTreeMap::new();
+        auto_args.insert("spec".to_owned(), LayoutValue::String("auto".to_owned()));
+        cmd(&mut state, &mut reg, "set_column_width", auto_args);
+    }
+    let r1 = pose(&state, auto1).rect;
+    let r2 = pose(&state, auto2).rect;
+    assert_eq!(r1.width, 741.0);
+    assert_eq!(r2.width, 741.0);
+    assert!(r1.x >= outer && r2.x + r2.width <= 1517.0 - outer);
+
+    // Verify odd working-area width caused by an odd strut on an even output (1920 -> vp.w = 1895).
+    let tmp = tempfile::tempdir().expect("create temp plugin root");
+    let plugin_dir = tmp.path().join("scroll");
+    std::fs::create_dir_all(&plugin_dir).expect("create scroll override dir");
+    std::fs::copy(
+        layouts_dir().join("scroll/layout.luau"),
+        plugin_dir.join("layout.luau"),
+    )
+    .expect("copy layout.luau");
+    std::fs::write(
+        plugin_dir.join("manifest.toml"),
+        r#"
+id = "kylver.scroll"
+name = "Scroll"
+version = "0.2.0"
+kind = "layout"
+entry = "layout.luau"
+
+[defaults]
+default_column_width = "0.5"
+center_focused_column = "on-overflow"
+strut_left = 1
+"#,
+    )
+    .expect("write manifest with odd strut");
+    let mut strut_reg = LayoutPluginRegistry::discover(
+        vec![tmp.path().to_path_buf()],
+        Some(DEFAULT_SCROLL_LAYOUT_ID),
+    );
+    assert!(strut_reg.is_plugin_loaded());
+    let mut strut_state = CompositorState::new(Size::new(1920, 1080));
+    let _ = reduce_with_layout(
+        &mut strut_state,
+        Action::SetAvailableLayouts {
+            layouts: vec![DEFAULT_SCROLL_LAYOUT_ID.to_owned()],
+            default_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+        },
+        Some(&mut strut_reg),
+    );
+    add_win(&mut strut_state, &mut strut_reg, 1);
+    add_win(&mut strut_state, &mut strut_reg, 2);
+    // vp.x0 = 13, vp.w = 1920 - 1 - 24 = 1895 => floor((1895 + 10) * 0.5 - 10 + 1e-6) = 942.
+    let sr1 = pose(&strut_state, 1).rect;
+    let sr2 = pose(&strut_state, 2).rect;
+    assert_eq!(sr1.width, 942.0);
+    assert_eq!(sr2.width, 942.0);
+    assert!(sr1.x >= 13.0 && sr2.x + sr2.width <= 13.0 + 1895.0);
+    let _ = reduce_with_layout(
+        &mut strut_state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut strut_reg),
+    );
+    assert_eq!(pose(&strut_state, 1).rect, sr1);
+    assert_eq!(pose(&strut_state, 2).rect, sr2);
+}
+
+#[test]
+fn proportional_thirds_and_full_width_never_overflow_across_viewport_widths() {
+    let outer = 12.0_f32;
+    let inner = 10.0_f32;
+
+    let (mut state, mut reg) = new_scroll_harness(1517, 900);
+    let mut next_ws = 1_u32;
+    let mut next_id = 1_u64;
+
+    // Cover all three mod-3 remainders of (vp_w + inner) around odd/fractional-scale widths.
+    for out_w in [1517, 1518, 1519, 1707, 1708, 1709, 1920, 1921, 1922] {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::OutputResized(Size::new(out_w, 900)),
+            Some(&mut reg),
+        );
+        let vp_left = outer;
+        let vp_w = out_w as f32 - outer * 2.0;
+        let vp_right = vp_left + vp_w;
+
+        for spec in ["0.3333333333", "0.33333"] {
+            let ws = next_ws;
+            next_ws += 1;
+            let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(ws), Some(&mut reg));
+
+            let mut mode_args = BTreeMap::new();
+            mode_args.insert(
+                "mode".to_owned(),
+                LayoutValue::String("on-overflow".to_owned()),
+            );
+            cmd(&mut state, &mut reg, "set_center_focused_column", mode_args);
+
+            let ids = [next_id, next_id + 1, next_id + 2];
+            next_id += 3;
+            for id in ids {
+                add_win(&mut state, &mut reg, id);
+                let mut w_args = BTreeMap::new();
+                w_args.insert("spec".to_owned(), LayoutValue::String(spec.to_owned()));
+                cmd(&mut state, &mut reg, "set_column_width", w_args);
+            }
+
+            let total = pose(&state, ids[0]).rect.width
+                + pose(&state, ids[1]).rect.width
+                + pose(&state, ids[2]).rect.width
+                + inner * 2.0;
+            assert!(
+                total <= vp_w,
+                "out_w={out_w} spec={spec}: three 1/3 columns overflowed viewport ({total} > {vp_w})"
+            );
+            if spec == "0.3333333333" && ((out_w - 24 + 10) % 3 == 0) {
+                assert_eq!(
+                    total, vp_w,
+                    "out_w={out_w}: exact 1/3 columns should fill divisible viewport width"
+                );
+            }
+
+            let snap: [Rect; 3] = [
+                pose(&state, ids[0]).rect,
+                pose(&state, ids[1]).rect,
+                pose(&state, ids[2]).rect,
+            ];
+            for r in snap {
+                assert!(
+                    r.x >= vp_left && r.x + r.width <= vp_right,
+                    "out_w={out_w} spec={spec}: column must fit in [{vp_left}, {vp_right}]: {r:?}"
+                );
+            }
+
+            // Cycling focus across all three columns must not shift camera.
+            for id in [ids[0], ids[1], ids[2], ids[0]] {
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::FocusWindow { id: WindowId(id) },
+                    Some(&mut reg),
+                );
+                assert_eq!(
+                    [
+                        pose(&state, ids[0]).rect,
+                        pose(&state, ids[1]).rect,
+                        pose(&state, ids[2]).rect,
+                    ],
+                    snap,
+                    "out_w={out_w} spec={spec}: focusing col {id} must not shift camera"
+                );
+            }
+        }
+    }
+
+    // Single 1.0 (100%) column must still fill the full working area width across odd & even widths.
+    for out_w in [1517, 1707, 1920] {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::OutputResized(Size::new(out_w, 900)),
+            Some(&mut reg),
+        );
+        let vp_w = out_w as f32 - outer * 2.0;
+        for spec in ["1.0", "100%"] {
+            let ws = next_ws;
+            next_ws += 1;
+            let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(ws), Some(&mut reg));
+            let id = next_id;
+            next_id += 1;
+            add_win(&mut state, &mut reg, id);
+            let mut w_args = BTreeMap::new();
+            w_args.insert("spec".to_owned(), LayoutValue::String(spec.to_owned()));
+            cmd(&mut state, &mut reg, "set_column_width", w_args);
+            let r = pose(&state, id).rect;
+            assert_eq!(
+                r.width, vp_w,
+                "out_w={out_w} spec={spec}: 1.0 column must fill full viewport width"
+            );
+            assert_eq!(r.x, outer);
+        }
+    }
 }
