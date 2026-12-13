@@ -2,6 +2,7 @@
 //! `kylverctl`, plus zero-dependency systemd `sd_notify` readiness helpers.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::linux::net::SocketAddrExt;
@@ -13,7 +14,7 @@ use std::time::Duration;
 
 use kylver_tokens::{
     AccelProfile, ClickMethod, DEFAULT_CURSOR_SIZE, DEFAULT_REPEAT_DELAY_MS, DEFAULT_REPEAT_RATE,
-    ScrollMethod, TapButtonMap,
+    ScrollMethod, TapButtonMap, ThemeTone,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -727,6 +728,411 @@ pub enum InputCommand {
     },
 }
 
+/// Activation mode for an external theme and settings sync target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncTargetMode {
+    /// Sync automatically when the target application is detected on the host.
+    #[default]
+    Auto,
+    /// Force-enable syncing for this target regardless of auto-detection.
+    Enabled,
+    /// Disable syncing for this target.
+    Disabled,
+}
+
+impl SyncTargetMode {
+    /// Returns the canonical kebab-case wire/display string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+impl fmt::Display for SyncTargetMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Tone/contrast override value accepted by [`SyncCommand::SetTone`].
+///
+/// Serializes as `"inherit" | "default" | "darker" | "lighter" | "contrast"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncToneOverride {
+    /// Clear a per-target tone override and inherit the global tone.
+    #[default]
+    Inherit,
+    /// Apply [`ThemeTone::Default`] (unmodified base theme tokens).
+    Default,
+    /// Apply [`ThemeTone::Darker`] (deeper surface luminance ramp).
+    Darker,
+    /// Apply [`ThemeTone::Lighter`] (lifted, softer surface luminance ramp).
+    Lighter,
+    /// Apply [`ThemeTone::Contrast`] (boosted WCAG surface/ink/border separation).
+    Contrast,
+}
+
+impl SyncToneOverride {
+    /// Returns the canonical kebab-case wire/display string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Default => "default",
+            Self::Darker => "darker",
+            Self::Lighter => "lighter",
+            Self::Contrast => "contrast",
+        }
+    }
+
+    /// Converts this override into an optional [`ThemeTone`] (`None` for [`Self::Inherit`]).
+    #[must_use]
+    pub const fn as_tone(self) -> Option<ThemeTone> {
+        match self {
+            Self::Inherit => None,
+            Self::Default => Some(ThemeTone::Default),
+            Self::Darker => Some(ThemeTone::Darker),
+            Self::Lighter => Some(ThemeTone::Lighter),
+            Self::Contrast => Some(ThemeTone::Contrast),
+        }
+    }
+
+    /// Constructs a [`SyncToneOverride`] from an optional [`ThemeTone`] (`None` maps to
+    /// [`Self::Inherit`]).
+    #[must_use]
+    pub const fn from_option(tone: Option<ThemeTone>) -> Self {
+        match tone {
+            None => Self::Inherit,
+            Some(ThemeTone::Default) => Self::Default,
+            Some(ThemeTone::Darker) => Self::Darker,
+            Some(ThemeTone::Lighter) => Self::Lighter,
+            Some(ThemeTone::Contrast) => Self::Contrast,
+        }
+    }
+}
+
+impl From<ThemeTone> for SyncToneOverride {
+    fn from(tone: ThemeTone) -> Self {
+        Self::from_option(Some(tone))
+    }
+}
+
+impl From<Option<ThemeTone>> for SyncToneOverride {
+    fn from(tone: Option<ThemeTone>) -> Self {
+        Self::from_option(tone)
+    }
+}
+
+impl fmt::Display for SyncToneOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// External theme and settings sync subcommands dispatched via IPC (`kylverctl sync`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum SyncCommand {
+    /// List all discovered sync targets, detection states, tones, and modes.
+    List,
+    /// Return a full [`SyncStatusSnapshot`] including global tone, context hash, and per-target
+    /// reconciliation states.
+    Status,
+    /// Run reducers in dry-run mode and return a [`SyncPreviewReport`] with unified diffs and
+    /// planned GSettings/reload actions without touching disk.
+    Preview {
+        /// Optional target plugin ID (`None` previews all active targets).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
+    /// Execute sync immediately and return a [`SyncRunReport`].
+    Run {
+        /// Optional target plugin ID (`None` syncs all active targets).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        /// Overwrite conflicting Kylver-owned files instead of pausing with conflict status.
+        #[serde(default)]
+        force: bool,
+    },
+    /// Update a target's activation mode (`auto`, `enabled`, or `disabled`) in `sync.toml` and
+    /// reconcile.
+    SetMode {
+        /// Target plugin ID (e.g. `"kylver.kitty"`).
+        target: String,
+        /// Desired activation mode.
+        mode: SyncTargetMode,
+    },
+    /// Set the global [`ThemeTone`] (when `target` is `None`) or set/clear a per-target tone
+    /// override (when `target` is `Some(id)`, including [`SyncToneOverride::Inherit`]).
+    ///
+    /// Note that [`SyncToneOverride::Inherit`] is only valid when `target` is `Some(_)`; call
+    /// [`SyncCommand::validate`] to enforce this invariant on decoded requests.
+    SetTone {
+        /// Optional target plugin ID (`None` updates the global tone; `Some(id)` updates that
+        /// target's override).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        /// Requested tone or `"inherit"` override.
+        tone: SyncToneOverride,
+    },
+    /// Update a single RuneShell-style per-target plugin setting validated against the target's
+    /// `[[settings_schema]]`.
+    SetSetting {
+        /// Target plugin ID.
+        target: String,
+        /// Setting key declared in the target manifest's `[[settings_schema]]`.
+        key: String,
+        /// New JSON value for `key`.
+        value: serde_json::Value,
+    },
+    /// Reset all user setting overrides for `target` back to manifest `[defaults]`.
+    ResetSettings {
+        /// Target plugin ID whose settings should be reset.
+        target: String,
+    },
+    /// Cleanly revert all Kylver-managed changes for `target` using the state ledger and backups.
+    Revert {
+        /// Target plugin ID to revert.
+        target: String,
+    },
+    /// Re-discover sync manifests, reducers, and templates from disk.
+    Reload,
+}
+
+impl SyncCommand {
+    /// Validates semantic invariants on a [`SyncCommand`] that cannot be expressed solely by JSON
+    /// schema typing.
+    ///
+    /// # Errors
+    /// Returns a static diagnostic string if [`SyncCommand::SetTone`] specifies
+    /// [`SyncToneOverride::Inherit`] without a target ID (`target: None`), because `"inherit"` is
+    /// only valid for a per-target override and not for the global tone.
+    pub const fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::SetTone {
+                target: None,
+                tone: SyncToneOverride::Inherit,
+            } => Err("tone \"inherit\" is only valid for a specific target, not the global tone"),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Last reconciliation or execution state reported for a sync target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncTargetState {
+    /// Target synced cleanly.
+    Ok,
+    /// Target was evaluated and skipped with no changes needed.
+    Skipped,
+    /// One or more Kylver-owned files were manually modified on disk.
+    Conflict,
+    /// Reducer evaluation or execution failed.
+    Error,
+    /// Target is in `auto` mode and the host application was not detected.
+    NotDetected,
+    /// Target is disabled in configuration.
+    Disabled,
+    /// Target has not been executed yet.
+    #[default]
+    NeverRun,
+}
+
+impl SyncTargetState {
+    /// Returns the canonical kebab-case wire/display string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Skipped => "skipped",
+            Self::Conflict => "conflict",
+            Self::Error => "error",
+            Self::NotDetected => "not-detected",
+            Self::Disabled => "disabled",
+            Self::NeverRun => "never-run",
+        }
+    }
+}
+
+impl fmt::Display for SyncTargetState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Summary of a single discovered external sync target in [`SyncStatusSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncTargetSummary {
+    /// Unique reverse-DNS target plugin identifier (e.g. `"kylver.kitty"`).
+    #[serde(default)]
+    pub id: String,
+    /// Human-readable target display name (e.g. `"Kitty Terminal"`).
+    #[serde(default)]
+    pub name: String,
+    /// Target category slug (e.g. `"toolkit"`, `"terminal"`, `"editor"`, `"cli"`).
+    #[serde(default)]
+    pub category: String,
+    /// Discovery layer source (e.g. `"bundled"`, `"user"`).
+    #[serde(default)]
+    pub source: String,
+    /// Configured activation mode (`auto`, `enabled`, or `disabled`).
+    #[serde(default)]
+    pub mode: SyncTargetMode,
+    /// Optional per-target [`ThemeTone`] override (`None` inherits the global tone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_override: Option<ThemeTone>,
+    /// Resolved [`ThemeTone`] applied when evaluating this target.
+    #[serde(default)]
+    pub effective_tone: ThemeTone,
+    /// Whether host application detection rules matched.
+    #[serde(default)]
+    pub detected: bool,
+    /// Whether this target is effectively active under its current `mode` and detection state.
+    #[serde(default)]
+    pub active: bool,
+    /// Most recent reconciliation state for this target.
+    #[serde(default)]
+    pub status: SyncTargetState,
+    /// Unix epoch timestamp in seconds of the most recent sync run, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_unix: Option<u64>,
+    /// Most recent error message for this target, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Filesystem paths currently paused due to manual user edits.
+    #[serde(default)]
+    pub conflict_paths: Vec<String>,
+    /// Number of files currently tracked as Kylver-owned for this target in the state ledger.
+    #[serde(default)]
+    pub owned_file_count: usize,
+}
+
+/// Global external sync status snapshot returned for [`SyncCommand::Status`] and
+/// [`SyncCommand::List`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatusSnapshot {
+    /// Master toggle controlling whether external theme/settings sync is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Whether changes to theme, wallpaper, input, or sync config trigger automatic sync passes.
+    #[serde(default)]
+    pub auto_sync_on_change: bool,
+    /// Global [`ThemeTone`] applied to targets without a per-target override.
+    #[serde(default)]
+    pub global_tone: ThemeTone,
+    /// Content hash of the most recently reconciled `SyncContext`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_context_hash: Option<String>,
+    /// Per-target summaries in deterministic discovery order.
+    #[serde(default)]
+    pub targets: Vec<SyncTargetSummary>,
+}
+
+/// Planned filesystem diff for a single file operation in [`SyncTargetPreview`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncFileDiff {
+    /// Expanded target filesystem path.
+    #[serde(default)]
+    pub path: String,
+    /// Operation kind slug (e.g. `"write"`, `"managed_block"`, `"merge_json"`, `"merge_toml"`,
+    /// `"merge_ini"`, `"symlink"`, `"remove"`).
+    #[serde(default)]
+    pub op_kind: String,
+    /// Whether applying this operation would modify the on-disk file.
+    #[serde(default)]
+    pub changed: bool,
+    /// Whether the on-disk file differs from the ledger hash and requires `--force`.
+    #[serde(default)]
+    pub conflict: bool,
+    /// Unified diff showing planned line changes (empty when unchanged).
+    #[serde(default)]
+    pub unified_diff: String,
+}
+
+/// Dry-run preview output for a single target in [`SyncPreviewReport`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncTargetPreview {
+    /// Target plugin identifier.
+    #[serde(default)]
+    pub target_id: String,
+    /// Whether host application detection rules matched.
+    #[serde(default)]
+    pub detected: bool,
+    /// Whether this target is effectively active.
+    #[serde(default)]
+    pub active: bool,
+    /// Effective [`ThemeTone`] used during preview evaluation.
+    #[serde(default)]
+    pub effective_tone: ThemeTone,
+    /// Planned file diffs for this target.
+    #[serde(default)]
+    pub files: Vec<SyncFileDiff>,
+    /// Planned GSettings mutations formatted as human-readable descriptions.
+    #[serde(default)]
+    pub gsettings: Vec<String>,
+    /// Planned reload signals or allowlisted commands formatted as human-readable descriptions.
+    #[serde(default)]
+    pub reloads: Vec<String>,
+    /// Evaluation or validation error message, if previewing this target failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Structured dry-run preview report returned for [`SyncCommand::Preview`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPreviewReport {
+    /// Active global [`ThemeTone`] used during preview evaluation.
+    #[serde(default)]
+    pub global_tone: ThemeTone,
+    /// Per-target dry-run previews.
+    #[serde(default)]
+    pub targets: Vec<SyncTargetPreview>,
+}
+
+/// Execution result for a single target in [`SyncRunReport`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncTargetRunOutcome {
+    /// Target plugin identifier.
+    #[serde(default)]
+    pub target_id: String,
+    /// Final reconciliation status for this run.
+    #[serde(default)]
+    pub status: SyncTargetState,
+    /// Number of files written, patched, symlinked, or removed.
+    #[serde(default)]
+    pub files_written: usize,
+    /// Number of files skipped because on-disk contents already matched.
+    #[serde(default)]
+    pub files_unchanged: usize,
+    /// Number of GSettings keys updated.
+    #[serde(default)]
+    pub gsettings_changed: usize,
+    /// Number of reload signals or commands dispatched.
+    #[serde(default)]
+    pub reloads_fired: usize,
+    /// Filesystem paths skipped due to manual user edits.
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+    /// Error message if executing this target failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Structured execution report returned for [`SyncCommand::Run`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRunReport {
+    /// Per-target execution outcomes.
+    #[serde(default)]
+    pub targets: Vec<SyncTargetRunOutcome>,
+}
+
 /// Control request sent over the `kylver` Unix domain socket (typically by `kylverctl`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
@@ -887,6 +1293,11 @@ pub enum ControlRequest {
     Input {
         /// Input operation to execute.
         command: InputCommand,
+    },
+    /// Query, preview, execute, configure, or revert external theme/settings sync targets.
+    Sync {
+        /// Sync operation to execute.
+        command: SyncCommand,
     },
     /// Shut down the compositor session cleanly.
     Quit,
@@ -2724,5 +3135,402 @@ mod tests {
         assert_eq!(decoded.keyboard_locks, snap.keyboard_locks);
         assert!(decoded.keyboard_locks.caps_lock);
         assert!(!decoded.keyboard_locks.num_lock);
+    }
+
+    #[test]
+    fn sync_mode_tone_and_state_wire_strings_round_trip() {
+        let modes = [
+            (SyncTargetMode::Auto, "auto"),
+            (SyncTargetMode::Enabled, "enabled"),
+            (SyncTargetMode::Disabled, "disabled"),
+        ];
+        assert_eq!(SyncTargetMode::default(), SyncTargetMode::Auto);
+        for (mode, expected) in modes {
+            assert_eq!(mode.as_str(), expected);
+            assert_eq!(mode.to_string(), expected);
+            let encoded = serde_json::to_string(&mode).expect("serialize SyncTargetMode");
+            assert_eq!(encoded, format!(r#""{expected}""#));
+            let decoded: SyncTargetMode =
+                serde_json::from_str(&encoded).expect("deserialize SyncTargetMode");
+            assert_eq!(decoded, mode);
+        }
+
+        let tones = [
+            (SyncToneOverride::Inherit, "inherit", None),
+            (
+                SyncToneOverride::Default,
+                "default",
+                Some(ThemeTone::Default),
+            ),
+            (SyncToneOverride::Darker, "darker", Some(ThemeTone::Darker)),
+            (
+                SyncToneOverride::Lighter,
+                "lighter",
+                Some(ThemeTone::Lighter),
+            ),
+            (
+                SyncToneOverride::Contrast,
+                "contrast",
+                Some(ThemeTone::Contrast),
+            ),
+        ];
+        assert_eq!(SyncToneOverride::default(), SyncToneOverride::Inherit);
+        for (override_val, expected, expected_tone) in tones {
+            assert_eq!(override_val.as_str(), expected);
+            assert_eq!(override_val.to_string(), expected);
+            assert_eq!(override_val.as_tone(), expected_tone);
+            assert_eq!(SyncToneOverride::from_option(expected_tone), override_val);
+            assert_eq!(SyncToneOverride::from(expected_tone), override_val);
+            if let Some(tone) = expected_tone {
+                assert_eq!(SyncToneOverride::from(tone), override_val);
+            }
+            let encoded = serde_json::to_string(&override_val).expect("serialize SyncToneOverride");
+            assert_eq!(encoded, format!(r#""{expected}""#));
+            let decoded: SyncToneOverride =
+                serde_json::from_str(&encoded).expect("deserialize SyncToneOverride");
+            assert_eq!(decoded, override_val);
+        }
+        assert!(serde_json::from_str::<SyncToneOverride>(r#""neon""#).is_err());
+
+        let states = [
+            (SyncTargetState::Ok, "ok"),
+            (SyncTargetState::Skipped, "skipped"),
+            (SyncTargetState::Conflict, "conflict"),
+            (SyncTargetState::Error, "error"),
+            (SyncTargetState::NotDetected, "not-detected"),
+            (SyncTargetState::Disabled, "disabled"),
+            (SyncTargetState::NeverRun, "never-run"),
+        ];
+        assert_eq!(SyncTargetState::default(), SyncTargetState::NeverRun);
+        for (state, expected) in states {
+            assert_eq!(state.as_str(), expected);
+            assert_eq!(state.to_string(), expected);
+            let encoded = serde_json::to_string(&state).expect("serialize SyncTargetState");
+            assert_eq!(encoded, format!(r#""{expected}""#));
+            let decoded: SyncTargetState =
+                serde_json::from_str(&encoded).expect("deserialize SyncTargetState");
+            assert_eq!(decoded, state);
+        }
+    }
+
+    #[test]
+    fn sync_command_and_control_request_serde_round_trip() {
+        let commands = vec![
+            SyncCommand::List,
+            SyncCommand::Status,
+            SyncCommand::Preview { target: None },
+            SyncCommand::Preview {
+                target: Some("kylver.kitty".to_owned()),
+            },
+            SyncCommand::Run {
+                target: None,
+                force: false,
+            },
+            SyncCommand::Run {
+                target: Some("kylver.gtk".to_owned()),
+                force: true,
+            },
+            SyncCommand::SetMode {
+                target: "kylver.kitty".to_owned(),
+                mode: SyncTargetMode::Auto,
+            },
+            SyncCommand::SetMode {
+                target: "kylver.zed".to_owned(),
+                mode: SyncTargetMode::Disabled,
+            },
+            SyncCommand::SetMode {
+                target: "kylver.ghostty".to_owned(),
+                mode: SyncTargetMode::Enabled,
+            },
+            SyncCommand::SetTone {
+                target: None,
+                tone: SyncToneOverride::Default,
+            },
+            SyncCommand::SetTone {
+                target: None,
+                tone: SyncToneOverride::Darker,
+            },
+            SyncCommand::SetTone {
+                target: None,
+                tone: SyncToneOverride::Lighter,
+            },
+            SyncCommand::SetTone {
+                target: None,
+                tone: SyncToneOverride::Contrast,
+            },
+            SyncCommand::SetTone {
+                target: Some("kylver.kitty".to_owned()),
+                tone: SyncToneOverride::Inherit,
+            },
+            SyncCommand::SetSetting {
+                target: "kylver.kitty".to_owned(),
+                key: "sync_font".to_owned(),
+                value: json!(true),
+            },
+            SyncCommand::SetSetting {
+                target: "kylver.kitty".to_owned(),
+                key: "opacity_override".to_owned(),
+                value: json!(0.85),
+            },
+            SyncCommand::SetSetting {
+                target: "kylver.kitty".to_owned(),
+                key: "palette_style".to_owned(),
+                value: json!("muted"),
+            },
+            SyncCommand::SetSetting {
+                target: "kylver.zed".to_owned(),
+                key: "extra_keys".to_owned(),
+                value: json!(["a", "b"]),
+            },
+            SyncCommand::SetSetting {
+                target: "kylver.zed".to_owned(),
+                key: "overrides".to_owned(),
+                value: json!({ "nested": 42 }),
+            },
+            SyncCommand::ResetSettings {
+                target: "kylver.kitty".to_owned(),
+            },
+            SyncCommand::Revert {
+                target: "kylver.kitty".to_owned(),
+            },
+            SyncCommand::Reload,
+        ];
+
+        for command in commands {
+            assert!(
+                command.validate().is_ok(),
+                "valid SyncCommand must pass validate(): {command:?}"
+            );
+            let cmd_json = serde_json::to_string(&command).expect("serialize SyncCommand");
+            let decoded_cmd: SyncCommand =
+                serde_json::from_str(&cmd_json).expect("deserialize SyncCommand");
+            assert_eq!(decoded_cmd, command);
+
+            let req = ControlRequest::Sync { command };
+            let req_json = serde_json::to_string(&req).expect("serialize ControlRequest::Sync");
+            let decoded_req: ControlRequest =
+                serde_json::from_str(&req_json).expect("deserialize ControlRequest::Sync");
+            assert_eq!(decoded_req, req);
+        }
+
+        // Verify `SyncCommand::validate` rejects global `"inherit"` tone while allowing per-target `"inherit"`.
+        let invalid_global_inherit = SyncCommand::SetTone {
+            target: None,
+            tone: SyncToneOverride::Inherit,
+        };
+        assert!(
+            invalid_global_inherit.validate().is_err(),
+            "global SetTone with Inherit must fail validate()"
+        );
+        let valid_target_inherit = SyncCommand::SetTone {
+            target: Some("kylver.kitty".to_owned()),
+            tone: SyncToneOverride::Inherit,
+        };
+        assert!(
+            valid_target_inherit.validate().is_ok(),
+            "per-target SetTone with Inherit must pass validate()"
+        );
+
+        // Verify exact wire format and optional/default field behavior.
+        assert_eq!(
+            serde_json::to_string(&ControlRequest::Sync {
+                command: SyncCommand::List,
+            })
+            .expect("serialize sync list"),
+            r#"{"cmd":"sync","command":{"op":"list"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ControlRequest::Sync {
+                command: SyncCommand::Preview { target: None },
+            })
+            .expect("serialize sync preview"),
+            r#"{"cmd":"sync","command":{"op":"preview"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ControlRequest::Sync {
+                command: SyncCommand::SetTone {
+                    target: None,
+                    tone: SyncToneOverride::Contrast,
+                },
+            })
+            .expect("serialize global set-tone"),
+            r#"{"cmd":"sync","command":{"op":"set-tone","tone":"contrast"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ControlRequest::Sync {
+                command: SyncCommand::SetTone {
+                    target: Some("kylver.kitty".to_owned()),
+                    tone: SyncToneOverride::Inherit,
+                },
+            })
+            .expect("serialize per-target inherit set-tone"),
+            r#"{"cmd":"sync","command":{"op":"set-tone","target":"kylver.kitty","tone":"inherit"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(r#"{"cmd":"sync","command":{"op":"run"}}"#)
+                .expect("deserialize sync run with omitted defaults"),
+            ControlRequest::Sync {
+                command: SyncCommand::Run {
+                    target: None,
+                    force: false,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn sync_response_dtos_serde_round_trip() {
+        let status_snapshot = SyncStatusSnapshot {
+            enabled: true,
+            auto_sync_on_change: true,
+            global_tone: ThemeTone::Darker,
+            last_context_hash: Some("sha256:abcdef0123456789".to_owned()),
+            targets: vec![
+                SyncTargetSummary {
+                    id: "kylver.kitty".to_owned(),
+                    name: "Kitty Terminal".to_owned(),
+                    category: "terminal".to_owned(),
+                    source: "bundled".to_owned(),
+                    mode: SyncTargetMode::Auto,
+                    tone_override: Some(ThemeTone::Contrast),
+                    effective_tone: ThemeTone::Contrast,
+                    detected: true,
+                    active: true,
+                    status: SyncTargetState::Ok,
+                    last_run_unix: Some(1_797_200_000),
+                    last_error: None,
+                    conflict_paths: Vec::new(),
+                    owned_file_count: 2,
+                },
+                SyncTargetSummary {
+                    id: "kylver.zed".to_owned(),
+                    name: "Zed Editor".to_owned(),
+                    category: "editor".to_owned(),
+                    source: "user".to_owned(),
+                    mode: SyncTargetMode::Enabled,
+                    tone_override: None,
+                    effective_tone: ThemeTone::Darker,
+                    detected: true,
+                    active: true,
+                    status: SyncTargetState::Conflict,
+                    last_run_unix: Some(1_797_200_050),
+                    last_error: Some("manual edit detected".to_owned()),
+                    conflict_paths: vec!["/home/user/.config/zed/settings.json".to_owned()],
+                    owned_file_count: 1,
+                },
+            ],
+        };
+
+        let status_json =
+            serde_json::to_string(&status_snapshot).expect("serialize SyncStatusSnapshot");
+        let parsed_status: SyncStatusSnapshot =
+            serde_json::from_str(&status_json).expect("deserialize SyncStatusSnapshot");
+        assert_eq!(parsed_status, status_snapshot);
+        assert!(
+            !serde_json::to_string(&status_snapshot.targets[0])
+                .expect("serialize first target")
+                .contains("\"last_error\""),
+            "None last_error must be omitted from JSON"
+        );
+        assert!(
+            !serde_json::to_string(&status_snapshot.targets[1])
+                .expect("serialize second target")
+                .contains("\"tone_override\""),
+            "None tone_override must be omitted from JSON"
+        );
+
+        let empty_status: SyncStatusSnapshot =
+            serde_json::from_str("{}").expect("empty SyncStatusSnapshot defaults cleanly");
+        assert_eq!(empty_status, SyncStatusSnapshot::default());
+
+        let preview_report = SyncPreviewReport {
+            global_tone: ThemeTone::Lighter,
+            targets: vec![
+                SyncTargetPreview {
+                    target_id: "kylver.kitty".to_owned(),
+                    detected: true,
+                    active: true,
+                    effective_tone: ThemeTone::Lighter,
+                    files: vec![SyncFileDiff {
+                        path: "/home/user/.config/kitty/kylver-theme.conf".to_owned(),
+                        op_kind: "write".to_owned(),
+                        changed: true,
+                        conflict: false,
+                        unified_diff: "--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n".to_owned(),
+                    }],
+                    gsettings: Vec::new(),
+                    reloads: vec!["signal:kitty:USR1".to_owned()],
+                    error: None,
+                },
+                SyncTargetPreview {
+                    target_id: "kylver.gtk".to_owned(),
+                    detected: true,
+                    active: true,
+                    effective_tone: ThemeTone::Contrast,
+                    files: Vec::new(),
+                    gsettings: vec![
+                        "org.gnome.desktop.interface color-scheme=prefer-dark".to_owned(),
+                    ],
+                    reloads: Vec::new(),
+                    error: Some("sandbox validation failed".to_owned()),
+                },
+            ],
+        };
+
+        let preview_json =
+            serde_json::to_string(&preview_report).expect("serialize SyncPreviewReport");
+        let parsed_preview: SyncPreviewReport =
+            serde_json::from_str(&preview_json).expect("deserialize SyncPreviewReport");
+        assert_eq!(parsed_preview, preview_report);
+
+        let run_report = SyncRunReport {
+            targets: vec![
+                SyncTargetRunOutcome {
+                    target_id: "kylver.kitty".to_owned(),
+                    status: SyncTargetState::Ok,
+                    files_written: 1,
+                    files_unchanged: 1,
+                    gsettings_changed: 0,
+                    reloads_fired: 1,
+                    conflicts: Vec::new(),
+                    error: None,
+                },
+                SyncTargetRunOutcome {
+                    target_id: "kylver.zed".to_owned(),
+                    status: SyncTargetState::Conflict,
+                    files_written: 0,
+                    files_unchanged: 0,
+                    gsettings_changed: 0,
+                    reloads_fired: 0,
+                    conflicts: vec!["/home/user/.config/zed/settings.json".to_owned()],
+                    error: None,
+                },
+            ],
+        };
+
+        let run_json = serde_json::to_string(&run_report).expect("serialize SyncRunReport");
+        let parsed_run: SyncRunReport =
+            serde_json::from_str(&run_json).expect("deserialize SyncRunReport");
+        assert_eq!(parsed_run, run_report);
+
+        // Verify wrapping DTOs inside ControlResponse::ok_data round-trips cleanly.
+        let resp = ControlResponse::ok_data(
+            "sync run complete",
+            serde_json::to_value(&run_report).expect("run report to Value"),
+        );
+        let resp_json = serde_json::to_string(&resp).expect("serialize ControlResponse");
+        let decoded_resp: ControlResponse =
+            serde_json::from_str(&resp_json).expect("deserialize ControlResponse");
+        assert_eq!(decoded_resp, resp);
+        if let ControlResponse::Ok {
+            data: Some(value), ..
+        } = decoded_resp
+        {
+            let round_tripped: SyncRunReport =
+                serde_json::from_value(value).expect("decode SyncRunReport from response data");
+            assert_eq!(round_tripped, run_report);
+        } else {
+            panic!("expected ControlResponse::Ok with data");
+        }
     }
 }

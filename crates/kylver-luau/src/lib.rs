@@ -14,6 +14,10 @@ pub mod layout;
 pub mod layout_config;
 pub mod manifest;
 pub mod sandbox;
+pub mod sync;
+pub mod sync_helpers;
+pub mod sync_manifest;
+pub mod sync_plan;
 pub mod view_node;
 pub mod watcher;
 pub mod workflow;
@@ -24,8 +28,9 @@ pub use decoration::{
 pub use error::{HostError, HostResult, LuauError};
 pub use ext_api::{ExtensionBindings, register_shell_module};
 pub use ext_manifest::{
-    EnumOption, ExtensionCapability, ExtensionKind, ExtensionManifest, ManifestSource, ModalChrome,
-    ModalKeyPolicy, ModalPlacement, ModalSpec, SettingFieldKind, SettingFieldSchema,
+    EnumOption, ExtensionCapability, ExtensionKind, ExtensionManifest, MAX_SCHEMA_DEPTH,
+    ManifestSource, ModalChrome, ModalKeyPolicy, ModalPlacement, ModalSpec, SettingFieldKind,
+    SettingFieldSchema, resolve_and_validate_settings, validate_settings_schema,
 };
 pub use ext_runtime::{
     DEFAULT_INTERRUPT_BUDGET, ExtensionDiagnostics, ExtensionManager, ExtensionStatus,
@@ -49,6 +54,26 @@ pub use layout::{
 pub use layout_config::{WorkspaceLayoutConfig, default_layouts_config_path};
 pub use manifest::{Capability, DefaultValue, FocusPolicy, PluginKind, PluginManifest};
 pub use sandbox::{DEFAULT_DECORATION_BUDGET, DEFAULT_LAYOUT_BUDGET};
+pub use sync::{
+    DEFAULT_SYNC_BUDGET, MAX_MANIFEST_BYTES, MAX_SCRIPT_BYTES, MAX_TEMPLATE_BYTES,
+    MAX_TEMPLATES_PER_PLUGIN, SYNC_VM_MEMORY_LIMIT_BYTES, SyncPlugin, discover_sync_plugins,
+    discover_sync_plugins_with_sources,
+};
+pub use sync_helpers::{
+    MAX_TEMPLATE_FILTERS, MAX_TEMPLATE_OUTPUT_BYTES, MAX_TEMPLATE_PATH_SEGMENTS,
+    MAX_TEMPLATE_PLACEHOLDERS, register_sync_helpers,
+};
+pub use sync_manifest::{
+    MAX_COMMAND_ARGS, SyncCategory, SyncCommandRule, SyncDbusRule, SyncDefaultMode, SyncDetectSpec,
+    SyncManifest, SyncPermissions, SyncSignalKind, SyncSignalRule, is_forbidden_dbus_destination,
+    is_forbidden_shell_program, is_forbidden_sync_path, normalize_sync_logical_path,
+};
+pub use sync_plan::{
+    ColorSchemePreference, MAX_CONTENT_BYTES, MAX_INI_ENTRIES, MAX_JSON_NODES, MAX_RELOAD_ACTIONS,
+    MAX_SYNC_OPS, MAX_TOTAL_PLAN_BYTES, ReloadAction, SyncAppearanceInput, SyncContextInput,
+    SyncInputSettings, SyncOp, SyncPathsInput, SyncPlan, SyncScalar, SyncWallpaperInput,
+    derive_palette_summary,
+};
 pub use view_node::{
     ActionBinding, ActionRef, Align, BarSlotKind, BoxShadowSpec, ButtonVariant, CanvasOp,
     CanvasPoint, ChoiceOption, EdgeInsets, EffectSequencePreset, EffectSequenceSpec, FontWeight,

@@ -74,6 +74,7 @@ rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev =
 rustix = { version = "1.1", default-features = false, features = ["fs", "net", "process"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10.9"
 signal-hook = "0.3"
 smithay = { version = "0.7", default-features = false, features = [
     "wayland_frontend",
@@ -89,6 +90,7 @@ tempfile = "3"
 thiserror = "2.0"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "process", "io-util", "macros"] }
 toml = "1.1"
+toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "3", features = ["json"] }
