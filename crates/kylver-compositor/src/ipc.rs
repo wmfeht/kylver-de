@@ -24,7 +24,12 @@ use kylver_protocol::ipc::{
     LockAction, MonitorCommand, NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand,
     bind_listener, socket_path_for_display,
 };
-use kylver_tokens::WallpaperFit;
+use kylver_tokens::{
+    CursorConfigOverride, KeyboardConfigOverride, MAX_ACCEL_SPEED, MAX_CURSOR_SIZE,
+    MAX_REPEAT_DELAY_MS, MAX_REPEAT_RATE, MAX_SCROLL_FACTOR, MIN_ACCEL_SPEED, MIN_CURSOR_SIZE,
+    MIN_REPEAT_DELAY_MS, MIN_REPEAT_RATE, MIN_SCROLL_FACTOR, PointerConfigOverride,
+    TouchpadConfigOverride, WallpaperFit,
+};
 use serde_json::json;
 use tracing::{debug, info, warn};
 
@@ -887,65 +892,344 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
             DispatchOutcome::Immediate(resp)
         }
         ControlRequest::Input { command } => {
-            let resp = match command {
-                InputCommand::Status => {
-                    let input = state.public_compositor_snapshot().input;
-                    match serde_json::to_value(&input) {
-                        Ok(data) => ControlResponse::ok_data("input-status", data),
-                        Err(err) => {
-                            ControlResponse::err(format!("failed to serialize input status: {err}"))
-                        }
+            DispatchOutcome::Immediate(handle_input_command(state, command))
+        }
+        ControlRequest::Quit => {
+            state.dispatch(Action::Quit);
+            DispatchOutcome::Immediate(ControlResponse::ok("Compositor shutdown requested"))
+        }
+    }
+}
+
+fn validate_accel_speed(value: Option<f64>) -> Result<(), String> {
+    if let Some(v) = value
+        && (!v.is_finite() || !(MIN_ACCEL_SPEED..=MAX_ACCEL_SPEED).contains(&v))
+    {
+        return Err(format!(
+            "accel_speed {v} out of range ({MIN_ACCEL_SPEED}..={MAX_ACCEL_SPEED})"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_scroll_factor(value: Option<f64>) -> Result<(), String> {
+    if let Some(v) = value
+        && (!v.is_finite() || !(MIN_SCROLL_FACTOR..=MAX_SCROLL_FACTOR).contains(&v))
+    {
+        return Err(format!(
+            "scroll_factor {v} out of range ({MIN_SCROLL_FACTOR}..={MAX_SCROLL_FACTOR})"
+        ));
+    }
+    Ok(())
+}
+
+fn handle_input_command(state: &mut KylverState, command: InputCommand) -> ControlResponse {
+    match command {
+        InputCommand::Status => {
+            let input = state.public_compositor_snapshot().input;
+            match serde_json::to_value(&input) {
+                Ok(data) => ControlResponse::ok_data("input-status", data),
+                Err(err) => {
+                    ControlResponse::err(format!("failed to serialize input status: {err}"))
+                }
+            }
+        }
+        InputCommand::Devices => {
+            let devices = state.public_compositor_snapshot().input.devices;
+            match serde_json::to_value(&devices) {
+                Ok(data) => ControlResponse::ok_data("input-devices", data),
+                Err(err) => {
+                    ControlResponse::err(format!("failed to serialize input devices: {err}"))
+                }
+            }
+        }
+        InputCommand::LayoutGet => {
+            let keyboard = state.public_compositor_snapshot().input.keyboard;
+            match serde_json::to_value(&keyboard) {
+                Ok(data) => ControlResponse::ok_data("keyboard-layout", data),
+                Err(err) => {
+                    ControlResponse::err(format!("failed to serialize keyboard layout: {err}"))
+                }
+            }
+        }
+        InputCommand::LayoutNext => {
+            state.dispatch(Action::CycleKeyboardLayout { delta: 1 });
+            let kb = state.public_compositor_snapshot().input.keyboard;
+            let msg = format!(
+                "Active layout: {} [{}] (index {})",
+                kb.active_name, kb.active_short_code, kb.active_index
+            );
+            match serde_json::to_value(&kb) {
+                Ok(data) => ControlResponse::ok_data(msg, data),
+                Err(err) => {
+                    ControlResponse::err(format!("failed to serialize keyboard layout: {err}"))
+                }
+            }
+        }
+        InputCommand::LayoutPrev => {
+            state.dispatch(Action::CycleKeyboardLayout { delta: -1 });
+            let kb = state.public_compositor_snapshot().input.keyboard;
+            let msg = format!(
+                "Active layout: {} [{}] (index {})",
+                kb.active_name, kb.active_short_code, kb.active_index
+            );
+            match serde_json::to_value(&kb) {
+                Ok(data) => ControlResponse::ok_data(msg, data),
+                Err(err) => {
+                    ControlResponse::err(format!("failed to serialize keyboard layout: {err}"))
+                }
+            }
+        }
+        InputCommand::LayoutSet { target } => match state.set_keyboard_layout_by_target(&target) {
+            Ok(kb) => {
+                let msg = format!(
+                    "Active layout: {} [{}] (index {})",
+                    kb.active_name, kb.active_short_code, kb.active_index
+                );
+                match serde_json::to_value(&kb) {
+                    Ok(data) => ControlResponse::ok_data(msg, data),
+                    Err(err) => {
+                        ControlResponse::err(format!("failed to serialize keyboard layout: {err}"))
                     }
                 }
-                InputCommand::Devices => {
-                    let devices = state.public_compositor_snapshot().input.devices;
-                    match serde_json::to_value(&devices) {
-                        Ok(data) => ControlResponse::ok_data("input-devices", data),
-                        Err(err) => ControlResponse::err(format!(
-                            "failed to serialize input devices: {err}"
-                        )),
+            }
+            Err(err) => ControlResponse::err(err),
+        },
+        InputCommand::Reload => match state.reload_input_config() {
+            Ok(_changed) => {
+                let input = state.public_compositor_snapshot().input;
+                match serde_json::to_value(&input) {
+                    Ok(data) => ControlResponse::ok_data("Input configuration reloaded", data),
+                    Err(err) => {
+                        ControlResponse::err(format!("failed to serialize input status: {err}"))
                     }
                 }
-                InputCommand::LayoutGet => {
-                    let keyboard = state.public_compositor_snapshot().input.keyboard;
-                    match serde_json::to_value(&keyboard) {
-                        Ok(data) => ControlResponse::ok_data("keyboard-layout", data),
+            }
+            Err(err) => ControlResponse::err(format!("failed to reload input.toml: {err}")),
+        },
+        InputCommand::KeyboardSet {
+            layout,
+            variant,
+            model,
+            options,
+            repeat_delay,
+            repeat_rate,
+        } => {
+            if let Some(delay) = repeat_delay
+                && !(MIN_REPEAT_DELAY_MS..=MAX_REPEAT_DELAY_MS).contains(&delay)
+            {
+                return ControlResponse::err(format!(
+                    "repeat_delay {delay} out of range ({MIN_REPEAT_DELAY_MS}..={MAX_REPEAT_DELAY_MS})"
+                ));
+            }
+            if let Some(rate) = repeat_rate
+                && !(MIN_REPEAT_RATE..=MAX_REPEAT_RATE).contains(&rate)
+            {
+                return ControlResponse::err(format!(
+                    "repeat_rate {rate} out of range ({MIN_REPEAT_RATE}..={MAX_REPEAT_RATE})"
+                ));
+            }
+
+            // Validate and live-compile the proposed XKB configuration before persisting so an
+            // invalid layout or model never corrupts `~/.config/kylver/input.toml`.
+            let mut candidate = state.input_config().keyboard;
+            if let Some(ref v) = layout {
+                candidate.layout = v.trim().to_owned();
+            }
+            if let Some(ref v) = variant {
+                candidate.variant = v.trim().to_owned();
+            }
+            if let Some(ref v) = model {
+                candidate.model = v.trim().to_owned();
+            }
+            if let Some(ref v) = options {
+                candidate.options = v.trim().to_owned();
+            }
+            if let Some(v) = repeat_delay {
+                candidate.repeat_delay = v;
+            }
+            if let Some(v) = repeat_rate {
+                candidate.repeat_rate = v;
+            }
+            if let Err(err) = state.apply_keyboard_config_live(&candidate) {
+                return ControlResponse::err(err);
+            }
+
+            match state.update_input_override(|ov| {
+                let kb = ov
+                    .keyboard
+                    .get_or_insert_with(KeyboardConfigOverride::default);
+                if let Some(v) = layout {
+                    kb.layout = Some(v);
+                }
+                if let Some(v) = variant {
+                    kb.variant = Some(v);
+                }
+                if let Some(v) = model {
+                    kb.model = Some(v);
+                }
+                if let Some(v) = options {
+                    kb.options = Some(v);
+                }
+                if let Some(v) = repeat_delay {
+                    kb.repeat_delay = Some(v);
+                }
+                if let Some(v) = repeat_rate {
+                    kb.repeat_rate = Some(v);
+                }
+            }) {
+                Ok(_) => {
+                    let kb = state.public_compositor_snapshot().input.keyboard;
+                    match serde_json::to_value(&kb) {
+                        Ok(data) => ControlResponse::ok_data("Keyboard settings updated", data),
                         Err(err) => ControlResponse::err(format!(
                             "failed to serialize keyboard layout: {err}"
                         )),
                     }
                 }
-                InputCommand::LayoutNext => {
-                    state.dispatch(Action::CycleKeyboardLayout { delta: 1 });
-                    ControlResponse::ok("keyboard layout cycle (+1) dispatched")
+                Err(err) => ControlResponse::err(format!("failed to persist input.toml: {err}")),
+            }
+        }
+        InputCommand::TouchpadSet {
+            tap,
+            tap_button_map,
+            natural_scroll,
+            click_method,
+            scroll_method,
+            dwt,
+            accel_speed,
+            accel_profile,
+            middle_emulation,
+            left_handed,
+            scroll_factor,
+        } => {
+            if let Err(err) = validate_accel_speed(accel_speed) {
+                return ControlResponse::err(err);
+            }
+            if let Err(err) = validate_scroll_factor(scroll_factor) {
+                return ControlResponse::err(err);
+            }
+            match state.update_input_override(|ov| {
+                let tp = ov
+                    .touchpad
+                    .get_or_insert_with(TouchpadConfigOverride::default);
+                if let Some(v) = tap {
+                    tp.tap = Some(v);
                 }
-                InputCommand::LayoutPrev => {
-                    state.dispatch(Action::CycleKeyboardLayout { delta: -1 });
-                    ControlResponse::ok("keyboard layout cycle (-1) dispatched")
+                if let Some(v) = tap_button_map {
+                    tp.tap_button_map = Some(v);
                 }
-                InputCommand::LayoutSet { target } => {
-                    if let Ok(index) = target.trim().parse::<u32>() {
-                        state.dispatch(Action::SetKeyboardLayoutIndex(index));
-                        ControlResponse::ok(format!("keyboard layout index {index} dispatched"))
-                    } else {
-                        ControlResponse::err(
-                            "named keyboard layout targeting is not yet wired (WP-04-5)",
-                        )
+                if let Some(v) = natural_scroll {
+                    tp.natural_scroll = Some(v);
+                }
+                if let Some(v) = click_method {
+                    tp.click_method = Some(v);
+                }
+                if let Some(v) = scroll_method {
+                    tp.scroll_method = Some(v);
+                }
+                if let Some(v) = dwt {
+                    tp.dwt = Some(v);
+                }
+                if let Some(v) = accel_speed {
+                    tp.accel_speed = Some(v);
+                }
+                if let Some(v) = accel_profile {
+                    tp.accel_profile = Some(v);
+                }
+                if let Some(v) = middle_emulation {
+                    tp.middle_emulation = Some(v);
+                }
+                if let Some(v) = left_handed {
+                    tp.left_handed = Some(v);
+                }
+                if let Some(v) = scroll_factor {
+                    tp.scroll_factor = Some(v);
+                }
+            }) {
+                Ok(snap) => match serde_json::to_value(&snap.config.touchpad) {
+                    Ok(data) => ControlResponse::ok_data("Touchpad settings updated", data),
+                    Err(err) => {
+                        ControlResponse::err(format!("failed to serialize touchpad config: {err}"))
+                    }
+                },
+                Err(err) => ControlResponse::err(format!("failed to persist input.toml: {err}")),
+            }
+        }
+        InputCommand::PointerSet {
+            accel_speed,
+            accel_profile,
+            natural_scroll,
+            left_handed,
+            middle_emulation,
+            scroll_factor,
+        } => {
+            if let Err(err) = validate_accel_speed(accel_speed) {
+                return ControlResponse::err(err);
+            }
+            if let Err(err) = validate_scroll_factor(scroll_factor) {
+                return ControlResponse::err(err);
+            }
+            match state.update_input_override(|ov| {
+                let ptr = ov
+                    .pointer
+                    .get_or_insert_with(PointerConfigOverride::default);
+                if let Some(v) = accel_speed {
+                    ptr.accel_speed = Some(v);
+                }
+                if let Some(v) = accel_profile {
+                    ptr.accel_profile = Some(v);
+                }
+                if let Some(v) = natural_scroll {
+                    ptr.natural_scroll = Some(v);
+                }
+                if let Some(v) = left_handed {
+                    ptr.left_handed = Some(v);
+                }
+                if let Some(v) = middle_emulation {
+                    ptr.middle_emulation = Some(v);
+                }
+                if let Some(v) = scroll_factor {
+                    ptr.scroll_factor = Some(v);
+                }
+            }) {
+                Ok(snap) => match serde_json::to_value(&snap.config.pointer) {
+                    Ok(data) => ControlResponse::ok_data("Pointer settings updated", data),
+                    Err(err) => {
+                        ControlResponse::err(format!("failed to serialize pointer config: {err}"))
+                    }
+                },
+                Err(err) => ControlResponse::err(format!("failed to persist input.toml: {err}")),
+            }
+        }
+        InputCommand::CursorSet { theme, size } => {
+            if let Some(sz) = size
+                && !(MIN_CURSOR_SIZE..=MAX_CURSOR_SIZE).contains(&sz)
+            {
+                return ControlResponse::err(format!(
+                    "cursor size {sz} out of range ({MIN_CURSOR_SIZE}..={MAX_CURSOR_SIZE})"
+                ));
+            }
+            match state.update_input_override(|ov| {
+                let cur = ov.cursor.get_or_insert_with(CursorConfigOverride::default);
+                if let Some(v) = theme {
+                    cur.theme = Some(v);
+                }
+                if let Some(v) = size {
+                    cur.size = Some(v);
+                }
+            }) {
+                Ok(_) => {
+                    let cursor = state.public_compositor_snapshot().input.cursor;
+                    match serde_json::to_value(&cursor) {
+                        Ok(data) => ControlResponse::ok_data("Cursor settings updated", data),
+                        Err(err) => ControlResponse::err(format!(
+                            "failed to serialize cursor snapshot: {err}"
+                        )),
                     }
                 }
-                InputCommand::Reload
-                | InputCommand::KeyboardSet { .. }
-                | InputCommand::TouchpadSet { .. }
-                | InputCommand::PointerSet { .. }
-                | InputCommand::CursorSet { .. } => {
-                    ControlResponse::err("input runtime reconfiguration is not yet wired (WP-04-5)")
-                }
-            };
-            DispatchOutcome::Immediate(resp)
-        }
-        ControlRequest::Quit => {
-            state.dispatch(Action::Quit);
-            DispatchOutcome::Immediate(ControlResponse::ok("Compositor shutdown requested"))
+                Err(err) => ControlResponse::err(format!("failed to persist input.toml: {err}")),
+            }
         }
     }
 }
@@ -2609,5 +2893,364 @@ mod tests {
         let resp: ControlResponse =
             serde_json::from_str(reply_line.trim()).expect("decode ControlResponse");
         assert!(matches!(resp, ControlResponse::Ok { .. }));
+    }
+
+    #[test]
+    fn input_ipc_round_trip_atomic_persistence_reload_and_lock_policy() {
+        use kylver_protocol::ipc::{InputDeviceSummary, InputSnapshot, KeyboardLayoutSnapshot};
+        use kylver_tokens::{
+            AccelProfile, ClickMethod, InputConfigStore, ScrollMethod, TapButtonMap,
+        };
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("kylver-ipc-input-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let user_input_path = temp_dir.join("input.toml");
+
+        let display = smithay::reexports::wayland_server::Display::<KylverState>::new()
+            .expect("create display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-ipc-input-test".to_owned(),
+            kylver_core::Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+        state.set_input_store(InputConfigStore::load_from_paths(
+            None,
+            Some(user_input_path.clone()),
+        ));
+        let _ = state.take_pending_device_reconfig();
+
+        // Populate a sample device summary so `Devices` and `Status` return structured devices.
+        state.set_input_devices(vec![InputDeviceSummary {
+            sysname: "event4".to_owned(),
+            name: "ELAN Touchscreen".to_owned(),
+            kind: "touch".to_owned(),
+            vendor_id: 0x04f3,
+            product_id: 0x2a1c,
+            tap_supported: false,
+            natural_scroll_supported: false,
+            mapped_output: Some("eDP-1".to_owned()),
+        }]);
+
+        // 1. KeyboardSet persists atomically to `input.toml` and live-applies XKB layouts + repeat.
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(kb_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::KeyboardSet {
+                    layout: Some("us,de,fr".to_owned()),
+                    variant: Some(",nodeadkeys,".to_owned()),
+                    model: Some("pc105".to_owned()),
+                    options: Some("grp:win_space_toggle".to_owned()),
+                    repeat_delay: Some(300),
+                    repeat_rate: Some(45),
+                },
+            },
+        )
+        else {
+            panic!("KeyboardSet must succeed");
+        };
+        let kb: KeyboardLayoutSnapshot = serde_json::from_value(kb_data).expect("decode kb");
+        assert_eq!(kb.layouts.len(), 3);
+        assert_eq!(kb.active_index, 0);
+        assert_eq!(kb.active_short_code, "US");
+        assert_eq!(kb.repeat_delay, 300);
+        assert_eq!(kb.repeat_rate, 45);
+        assert!(
+            user_input_path.is_file(),
+            "input.toml must be written atomically"
+        );
+        let saved_toml = std::fs::read_to_string(&user_input_path).expect("read persisted toml");
+        assert!(saved_toml.contains("layout = \"us,de,fr\""));
+
+        // 2. Invalid XKB layout must fail cleanly WITHOUT corrupting live state or `input.toml`.
+        let DispatchOutcome::Immediate(ControlResponse::Err { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::KeyboardSet {
+                    layout: Some("nonexistent_bogus_layout_xyz".to_owned()),
+                    variant: None,
+                    model: None,
+                    options: None,
+                    repeat_delay: None,
+                    repeat_rate: None,
+                },
+            },
+        ) else {
+            panic!("invalid XKB layout must be rejected");
+        };
+        assert_eq!(state.xkb_runtime.layout_count(), 3);
+        let saved_after_err = std::fs::read_to_string(&user_input_path).expect("read toml");
+        assert!(saved_after_err.contains("layout = \"us,de,fr\""));
+
+        // 3. LayoutNext / LayoutPrev / LayoutSet (by short code, code, and index) + LayoutGet.
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(next_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::LayoutNext,
+            },
+        )
+        else {
+            panic!("LayoutNext must succeed");
+        };
+        let next_kb: KeyboardLayoutSnapshot = serde_json::from_value(next_data).expect("kb");
+        assert_eq!(next_kb.active_index, 1);
+        assert_eq!(next_kb.active_short_code, "DE");
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(fr_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::LayoutSet {
+                    target: "FR".to_owned(),
+                },
+            },
+        )
+        else {
+            panic!("LayoutSet(FR) must succeed");
+        };
+        let fr_kb: KeyboardLayoutSnapshot = serde_json::from_value(fr_data).expect("kb");
+        assert_eq!(fr_kb.active_index, 2);
+        assert_eq!(fr_kb.active_short_code, "FR");
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(prev_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::LayoutPrev,
+            },
+        )
+        else {
+            panic!("LayoutPrev must succeed");
+        };
+        let prev_kb: KeyboardLayoutSnapshot = serde_json::from_value(prev_data).expect("kb");
+        assert_eq!(prev_kb.active_index, 1);
+
+        let DispatchOutcome::Immediate(ControlResponse::Err { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::LayoutSet {
+                    target: "unknown-layout".to_owned(),
+                },
+            },
+        ) else {
+            panic!("unknown LayoutSet target must fail");
+        };
+
+        // 4. TouchpadSet, PointerSet, and CursorSet persist and flag device reconfig / cursor gen.
+        let _ = state.take_pending_device_reconfig();
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::TouchpadSet {
+                    tap: Some(false),
+                    tap_button_map: Some(TapButtonMap::Lmr),
+                    natural_scroll: Some(false),
+                    click_method: Some(ClickMethod::ButtonAreas),
+                    scroll_method: Some(ScrollMethod::Edge),
+                    dwt: Some(false),
+                    accel_speed: Some(0.4),
+                    accel_profile: Some(AccelProfile::Flat),
+                    middle_emulation: Some(true),
+                    left_handed: Some(true),
+                    scroll_factor: Some(1.75),
+                },
+            },
+        ) else {
+            panic!("TouchpadSet must succeed");
+        };
+        assert!(state.take_pending_device_reconfig());
+        let tp = state.input_config().touchpad;
+        assert!(!tp.tap);
+        assert_eq!(tp.tap_button_map, TapButtonMap::Lmr);
+        assert_eq!(tp.click_method, ClickMethod::ButtonAreas);
+        assert_eq!(tp.scroll_method, ScrollMethod::Edge);
+        assert!((tp.scroll_factor - 1.75).abs() < 1e-6);
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::PointerSet {
+                    accel_speed: Some(-0.25),
+                    accel_profile: Some(AccelProfile::Flat),
+                    natural_scroll: Some(true),
+                    left_handed: Some(false),
+                    middle_emulation: Some(true),
+                    scroll_factor: Some(2.25),
+                },
+            },
+        ) else {
+            panic!("PointerSet must succeed");
+        };
+        assert!(state.take_pending_device_reconfig());
+        assert!((state.input_config().pointer.scroll_factor - 2.25).abs() < 1e-6);
+
+        let gen_before = state.cursor_generation();
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::CursorSet {
+                    theme: Some("breeze".to_owned()),
+                    size: Some(32),
+                },
+            },
+        ) else {
+            panic!("CursorSet must succeed");
+        };
+        assert_eq!(state.cursor_generation(), gen_before + 1);
+        assert_eq!(state.effective_cursor_config(), ("breeze".to_owned(), 32));
+
+        // 5. Status & Devices reflect live state.
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(status_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::Status,
+            },
+        )
+        else {
+            panic!("Input::Status must succeed");
+        };
+        let input_snap: InputSnapshot = serde_json::from_value(status_data).expect("decode status");
+        assert_eq!(input_snap.cursor.theme, "breeze");
+        assert_eq!(input_snap.cursor.size, 32);
+        assert_eq!(input_snap.keyboard.active_index, 1);
+        assert_eq!(input_snap.devices.len(), 1);
+        assert_eq!(input_snap.devices[0].sysname, "event4");
+
+        // 6. Range validation rejects out-of-bounds values cleanly.
+        for bad_cmd in [
+            InputCommand::KeyboardSet {
+                layout: None,
+                variant: None,
+                model: None,
+                options: None,
+                repeat_delay: Some(10),
+                repeat_rate: None,
+            },
+            InputCommand::TouchpadSet {
+                tap: None,
+                tap_button_map: None,
+                natural_scroll: None,
+                click_method: None,
+                scroll_method: None,
+                dwt: None,
+                accel_speed: Some(2.0),
+                accel_profile: None,
+                middle_emulation: None,
+                left_handed: None,
+                scroll_factor: None,
+            },
+            InputCommand::PointerSet {
+                accel_speed: None,
+                accel_profile: None,
+                natural_scroll: None,
+                left_handed: None,
+                middle_emulation: None,
+                scroll_factor: Some(50.0),
+            },
+            InputCommand::CursorSet {
+                theme: None,
+                size: Some(128),
+            },
+        ] {
+            assert!(
+                matches!(
+                    handle_request(&mut state, ControlRequest::Input { command: bad_cmd }),
+                    DispatchOutcome::Immediate(ControlResponse::Err { .. })
+                ),
+                "out-of-range IPC input mutation must be rejected"
+            );
+        }
+
+        // 7. External edit on disk + `InputCommand::Reload` applies live.
+        std::fs::write(
+            &user_input_path,
+            "[keyboard]\nlayout = \"us,de\"\n[cursor]\ntheme = \"Adwaita\"\nsize = 48\n",
+        )
+        .expect("write external edit");
+        let gen_pre_reload = state.cursor_generation();
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::Reload,
+            },
+        ) else {
+            panic!("Input::Reload must succeed");
+        };
+        assert_eq!(state.cursor_generation(), gen_pre_reload + 1);
+        assert_eq!(state.effective_cursor_config(), ("Adwaita".to_owned(), 48));
+        assert_eq!(state.xkb_runtime.layout_count(), 2);
+
+        // 8. Lock-screen policy: LayoutGet/Next/Prev/Set remain allowed while locked, while
+        //    Devices/Status/Reload/Set* are strictly denied and public snapshot redacts devices.
+        state.dispatch(Action::LockSession);
+        assert!(state.core.is_locked());
+        assert!(state.public_compositor_snapshot().input.devices.is_empty());
+        assert_eq!(
+            state
+                .public_compositor_snapshot()
+                .input
+                .keyboard
+                .layouts
+                .len(),
+            2
+        );
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(locked_set_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::LayoutSet {
+                    target: "de".to_owned(),
+                },
+            },
+        )
+        else {
+            panic!("LayoutSet(de) must remain allowed while locked");
+        };
+        let locked_kb: KeyboardLayoutSnapshot =
+            serde_json::from_value(locked_set_data).expect("decode locked kb");
+        assert_eq!(locked_kb.active_index, 1);
+        assert_eq!(locked_kb.active_short_code, "DE");
+
+        for denied in [
+            InputCommand::Status,
+            InputCommand::Devices,
+            InputCommand::Reload,
+            InputCommand::CursorSet {
+                theme: Some("breeze".to_owned()),
+                size: Some(24),
+            },
+        ] {
+            let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+                handle_request(&mut state, ControlRequest::Input { command: denied })
+            else {
+                panic!("privileged input command must be denied while locked");
+            };
+            assert_eq!(message, "session is locked");
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

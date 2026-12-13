@@ -1710,7 +1710,7 @@ mod tests {
         let mut shell = HeadlessShellClient::default();
         let _shell_reg = shell_conn.display().get_registry(&shell_qh, ());
         shell_queue.roundtrip(&mut shell).expect("shell roundtrip");
-        assert_eq!(shell.version, Some(4));
+        assert_eq!(shell.version, Some(5));
         let shell_mgr = shell.manager.clone().expect("v4 shell manager");
 
         // Map a toplevel window on workspace 1 and inhibit idle on its surface.
