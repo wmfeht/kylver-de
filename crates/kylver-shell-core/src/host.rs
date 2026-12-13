@@ -30,9 +30,10 @@ use kylver_services::launcher::actions::{
 };
 use kylver_services::polkit::PolkitPromptKind;
 use kylver_services::{
-    IdleAction, IdleNotificationKind, ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions,
+    BarZone, IdleAction, IdleNotificationKind, IncomingNotification, NotificationUrgency,
+    ServiceHub, ServiceSlice, SessionPowerAction, ShellSnapshot, SliceRevisions,
 };
-use rune::KeyEvent;
+use rune::{KeyEvent, PointerButton};
 use thiserror::Error;
 use wayland_client::Connection;
 use wayland_client::backend::ObjectId;
@@ -44,7 +45,9 @@ use crate::luau_host::{
     sync_extensions_config,
 };
 use crate::overlay_host::{
-    BarAnchorRegistry, LogicalRect, PopupCoordinator, TooltipManager, TooltipRequest,
+    BarAnchorRegistry, BarSection, LogicalRect, PopupCoordinator, TOOLTIP_BORDER_WIDTH,
+    TOOLTIP_OFFSET_PX, TooltipCommand, TooltipManager, TooltipRequest,
+    compute_request_tooltip_rect, estimate_tooltip_size, fallback_anchor_for_section,
 };
 use crate::panel_runtime::PanelRuntimeError;
 use crate::signals::ShutdownSignalWatcher;
@@ -52,6 +55,7 @@ use crate::surface::{
     BarEdge, CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, DEFAULT_OUTPUT_HEIGHT,
     DEFAULT_OUTPUT_WIDTH, DpmsMode, KeyboardMode, OutputChangeEvent, OutputInfo, PanelDriver,
     PanelImeState, PanelRole, ShellAction, ShellDispatcher, SurfaceContext, SurfaceLayer,
+    TOOLTIP_SURFACE_ID,
 };
 use crate::wayland::{
     KeyRepeatInfo, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
@@ -66,6 +70,17 @@ pub const POLKIT_MODAL_EXTENSION_ID: &str = "kylver.polkit";
 
 /// Canonical extension ID for Kylver's XDG Desktop Portal ScreenCast source picker modal.
 pub const PORTAL_PICKER_MODAL_EXTENSION_ID: &str = "kylver.portal-picker";
+
+/// Canonical modal command alias for Kylver's unified session confirmation dialog
+/// (`kylver.menu-dialog`).
+pub const MENU_CONFIRM_MODAL_ID: &str = "menu.confirm";
+
+/// Default countdown duration in seconds for destructive session confirmations (`0` disables
+/// automatic countdown).
+const DEFAULT_SESSION_CONFIRM_COUNTDOWN_SECS: u64 = 0;
+
+/// Upper bound on configurable session confirmation countdown durations in seconds.
+const MAX_SESSION_CONFIRM_COUNTDOWN_SECS: u64 = 300;
 
 /// Canonical executable name for the standalone Kylver Desktop Settings application.
 const SETTINGS_BIN_NAME: &str = "kylver-settings";
@@ -367,6 +382,7 @@ pub struct ShellHost {
     cutouts: DisplayCutouts,
     bar_anchors: Arc<BarAnchorRegistry>,
     popups: Arc<Mutex<PopupCoordinator>>,
+    tooltips: Arc<TooltipManager>,
     active_modal: ActiveModalState,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
     launcher_panel_id: String,
@@ -386,6 +402,7 @@ impl ShellHost {
             cutouts: DisplayCutouts::load_default(),
             bar_anchors: Arc::new(BarAnchorRegistry::new()),
             popups: Arc::new(Mutex::new(PopupCoordinator::new())),
+            tooltips: Arc::new(TooltipManager::new()),
             active_modal: ActiveModalState::new(),
             extensions: None,
             launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
@@ -416,6 +433,12 @@ impl ShellHost {
     #[must_use]
     pub fn popups(&self) -> Arc<Mutex<PopupCoordinator>> {
         Arc::clone(&self.popups)
+    }
+
+    /// Returns the shared [`TooltipManager`] coordinating floating bar and panel tooltips.
+    #[must_use]
+    pub fn tooltips(&self) -> Arc<TooltipManager> {
+        Arc::clone(&self.tooltips)
     }
 
     /// Returns the shared [`ActiveModalState`] for standalone Luau modal overlays.
@@ -643,6 +666,10 @@ impl ShellHost {
             activity_dispatcher.dispatch(ShellAction::SimulateUserActivity);
         });
 
+        let tooltip_radius = (initial_snapshot.theme.tokens.base_radius * 1.5).clamp(0.0, 12.0);
+        self.tooltips
+            .set_style(TOOLTIP_BORDER_WIDTH, tooltip_radius);
+
         let mut runtime = HostRuntime {
             hub: self.hub.clone(),
             wayland: wayland_state,
@@ -653,7 +680,7 @@ impl ShellHost {
             popups: self.popups,
             active_modal: self.active_modal,
             extensions: self.extensions.take(),
-            tooltips: TooltipManager::new(),
+            tooltips: self.tooltips,
             idle_daemon,
             launcher_panel_id: self.launcher_panel_id,
             outputs: initial_outputs.clone(),
@@ -662,6 +689,8 @@ impl ShellHost {
             last_slices: initial_slices,
             bar_hidden: false,
             held_repeat: None,
+            hovered_panel_id: None,
+            hovered_panel_surface: None,
             focused_keyboard_panel: None,
             focused_ime_panel: None,
             should_quit: false,
@@ -713,9 +742,9 @@ impl ShellHost {
                 action_rx,
                 move |event, _, rt: &mut HostRuntime<WaylandShellState>| match event {
                     ChannelEvent::Msg(action) => {
-                        let is_quit_session = matches!(action, ShellAction::QuitSession);
+                        let was_quit_requested = rt.session_quit_requested;
                         rt.handle_action(action);
-                        if is_quit_session
+                        if !was_quit_requested
                             && rt.session_quit_requested
                             && let Err(err) = action_conn.flush()
                         {
@@ -1083,7 +1112,7 @@ struct HostRuntime<T: HostTransport> {
     popups: Arc<Mutex<PopupCoordinator>>,
     active_modal: ActiveModalState,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
-    tooltips: TooltipManager,
+    tooltips: Arc<TooltipManager>,
     idle_daemon: IdleDaemon,
     launcher_panel_id: String,
     outputs: BTreeMap<u32, OutputInfo>,
@@ -1092,6 +1121,8 @@ struct HostRuntime<T: HostTransport> {
     last_slices: SliceRevisions,
     bar_hidden: bool,
     held_repeat: Option<HeldRepeatKey>,
+    hovered_panel_id: Option<String>,
+    hovered_panel_surface: Option<SurfaceKey>,
     focused_keyboard_panel: Option<String>,
     focused_ime_panel: Option<String>,
     should_quit: bool,
@@ -1278,6 +1309,11 @@ impl<T: HostTransport> HostRuntime<T> {
         floating: bool,
     ) -> LogicalRect {
         let panel_id = &driver.spec().panel_id;
+        if panel_id == TOOLTIP_SURFACE_ID
+            && let Some(active_rect) = self.tooltips.active_rect()
+        {
+            return active_rect;
+        }
         let mut rect = guard_panel_call(panel_id, "desired_geometry", || {
             driver.desired_geometry(output_size, floating)
         })
@@ -1405,6 +1441,9 @@ impl<T: HostTransport> HostRuntime<T> {
         let config_changed = snapshot
             .slices
             .any_changed(&prev_slices, &[ServiceSlice::Config]);
+        let theme_changed = snapshot
+            .slices
+            .any_changed(&prev_slices, &[ServiceSlice::Theme]);
         let idle_changed = snapshot
             .slices
             .any_changed(&prev_slices, &[ServiceSlice::Idle]);
@@ -1416,6 +1455,11 @@ impl<T: HostTransport> HostRuntime<T> {
             .any_changed(&prev_slices, &[ServiceSlice::Notifications]);
         self.last_slices = snapshot.slices;
         self.latest_snapshot = Arc::clone(&snapshot);
+
+        if theme_changed {
+            let radius = (self.latest_snapshot.theme.tokens.base_radius * 1.5).clamp(0.0, 12.0);
+            self.tooltips.set_style(TOOLTIP_BORDER_WIDTH, radius);
+        }
 
         if config_changed || idle_changed || power_changed {
             let mut idle_actions = Vec::new();
@@ -1640,6 +1684,10 @@ impl<T: HostTransport> HostRuntime<T> {
                     if self.focused_ime_panel.as_deref() == Some(panel_id.as_str()) {
                         self.focused_ime_panel = None;
                     }
+                    if self.hovered_panel_id.as_deref() == Some(panel_id.as_str()) {
+                        self.hovered_panel_id = None;
+                        self.hovered_panel_surface = None;
+                    }
                     if let Some(panel) = self.panels.remove(&panel_id) {
                         let surface_key = panel.wayland.surface_key();
                         self.clear_held_repeat_for_surface(&surface_key);
@@ -1648,30 +1696,15 @@ impl<T: HostTransport> HostRuntime<T> {
                     }
                 }
                 WaylandEvent::PointerMove { surface_id, x, y } => {
-                    let key = SurfaceKey::Wayland(surface_id);
-                    if let Some(panel_id) =
-                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
-                        && let Some(panel) = self.panels.get_mut(&panel_id)
-                        && guard_panel_call(&panel_id, "on_pointer_move", || {
-                            panel.driver.on_pointer_move(x, y);
-                        })
-                        .is_none()
-                    {
-                        self.recover_from_panel_panic(&panel_id);
-                    }
+                    self.handle_pointer_move_at(
+                        SurfaceKey::Wayland(surface_id),
+                        x,
+                        y,
+                        Instant::now(),
+                    );
                 }
                 WaylandEvent::PointerLeave { surface_id } => {
-                    let key = SurfaceKey::Wayland(surface_id);
-                    if let Some(panel_id) =
-                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
-                        && let Some(panel) = self.panels.get_mut(&panel_id)
-                        && guard_panel_call(&panel_id, "on_pointer_leave", || {
-                            panel.driver.on_pointer_leave();
-                        })
-                        .is_none()
-                    {
-                        self.recover_from_panel_panic(&panel_id);
-                    }
+                    self.handle_pointer_leave_at(SurfaceKey::Wayland(surface_id), Instant::now());
                 }
                 WaylandEvent::PointerButton {
                     surface_id,
@@ -1680,17 +1713,14 @@ impl<T: HostTransport> HostRuntime<T> {
                     button,
                     pressed,
                 } => {
-                    let key = SurfaceKey::Wayland(surface_id);
-                    if let Some(panel_id) =
-                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
-                        && let Some(panel) = self.panels.get_mut(&panel_id)
-                        && guard_panel_call(&panel_id, "on_pointer_button", || {
-                            panel.driver.on_pointer_button(x, y, button, pressed);
-                        })
-                        .is_none()
-                    {
-                        self.recover_from_panel_panic(&panel_id);
-                    }
+                    self.handle_pointer_button_at(
+                        SurfaceKey::Wayland(surface_id),
+                        x,
+                        y,
+                        button,
+                        pressed,
+                        Instant::now(),
+                    );
                 }
                 WaylandEvent::PointerScroll {
                     surface_id,
@@ -1879,6 +1909,332 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
+    fn handle_pointer_move_at(&mut self, key: SurfaceKey, x: f32, y: f32, now: Instant) {
+        if let Some(panel_id) = self.wayland.panel_id_for_surface(&key).map(str::to_owned) {
+            if panel_id != TOOLTIP_SURFACE_ID {
+                self.hovered_panel_id = Some(panel_id.clone());
+                self.hovered_panel_surface = Some(key);
+                if let Some(req) = self.tooltips.pending_or_visible_request() {
+                    self.tooltips.hover_heartbeat(&req.owner_id, now);
+                }
+            }
+            if let Some(panel) = self.panels.get_mut(&panel_id)
+                && guard_panel_call(&panel_id, "on_pointer_move", || {
+                    panel.driver.on_pointer_move(x, y);
+                })
+                .is_none()
+            {
+                self.recover_from_panel_panic(&panel_id);
+            }
+        }
+    }
+
+    fn handle_pointer_leave_at(&mut self, key: SurfaceKey, now: Instant) {
+        let matched_panel_id = self.wayland.panel_id_for_surface(&key).map(str::to_owned);
+        let is_tooltip_surface = matched_panel_id.as_deref() == Some(TOOLTIP_SURFACE_ID);
+        let matches_hovered = self.hovered_panel_surface.as_ref() == Some(&key)
+            || (matched_panel_id.is_some() && self.hovered_panel_id == matched_panel_id);
+        if !is_tooltip_surface && matches_hovered {
+            self.hovered_panel_id = None;
+            self.hovered_panel_surface = None;
+        }
+        if !is_tooltip_surface {
+            let cmd = self.tooltips.dismiss(now, true);
+            self.apply_tooltip_command(cmd);
+        }
+        if let Some(panel_id) = matched_panel_id
+            && let Some(panel) = self.panels.get_mut(&panel_id)
+            && guard_panel_call(&panel_id, "on_pointer_leave", || {
+                panel.driver.on_pointer_leave();
+            })
+            .is_none()
+        {
+            self.recover_from_panel_panic(&panel_id);
+        }
+    }
+
+    fn handle_pointer_button_at(
+        &mut self,
+        key: SurfaceKey,
+        x: f32,
+        y: f32,
+        button: PointerButton,
+        pressed: bool,
+        now: Instant,
+    ) {
+        if pressed {
+            let cmd = self.tooltips.dismiss(now, false);
+            self.apply_tooltip_command(cmd);
+        }
+        if let Some(panel_id) = self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+            && let Some(panel) = self.panels.get_mut(&panel_id)
+            && guard_panel_call(&panel_id, "on_pointer_button", || {
+                panel.driver.on_pointer_button(x, y, button, pressed);
+            })
+            .is_none()
+        {
+            self.recover_from_panel_panic(&panel_id);
+        }
+    }
+
+    fn handle_show_tooltip_at(&mut self, params: ShowTooltipParams, now: Instant) {
+        let ShowTooltipParams {
+            owner,
+            text,
+            anchor_rect,
+            monitor_name,
+            monitor_global_id,
+            is_panel,
+        } = params;
+        let recorded_anchor = self
+            .bar_anchors
+            .get(monitor_name.as_deref(), monitor_global_id, &owner)
+            .or_else(|| self.bar_anchors.any_for_owner(&owner));
+
+        let effective_gid = monitor_global_id
+            .or_else(|| recorded_anchor.as_ref().and_then(|a| a.monitor_global_id));
+        let effective_name = monitor_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                recorded_anchor
+                    .as_ref()
+                    .map(|a| a.monitor_name.as_str())
+                    .filter(|s| !s.is_empty() && *s != "primary")
+            });
+
+        let resolved_output = effective_gid
+            .and_then(|gid| self.outputs.get(&gid).cloned())
+            .or_else(|| {
+                effective_name.and_then(|name| {
+                    self.outputs
+                        .values()
+                        .find(|o| o.connector_name == name)
+                        .cloned()
+                })
+            })
+            .or_else(|| {
+                self.hovered_panel_id
+                    .as_deref()
+                    .and_then(|id| self.panels.get(id))
+                    .and_then(|p| p.output.clone())
+            })
+            .or_else(|| {
+                self.latest_snapshot
+                    .compositor
+                    .focused_output()
+                    .and_then(|focused| {
+                        self.outputs
+                            .values()
+                            .find(|o| o.connector_name == focused.name)
+                            .cloned()
+                    })
+            })
+            .or_else(|| self.outputs.values().next().cloned());
+
+        let monitor_size = resolved_output
+            .as_ref()
+            .map(OutputInfo::logical_size)
+            .or_else(|| {
+                self.latest_snapshot
+                    .compositor
+                    .focused_output()
+                    .filter(|o| o.width > 0 && o.height > 0)
+                    .map(|o| {
+                        let scale = if o.scale_120 > 0 {
+                            (o.scale_120 as f32) / 120.0
+                        } else {
+                            1.0
+                        };
+                        let (phys_w, phys_h) = if matches!(o.transform, 1 | 3) {
+                            (o.height as f32, o.width as f32)
+                        } else {
+                            (o.width as f32, o.height as f32)
+                        };
+                        (phys_w / scale, phys_h / scale)
+                    })
+            })
+            .unwrap_or((DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT));
+        let resolved_gid = resolved_output
+            .as_ref()
+            .map(|o| o.global_name)
+            .or(effective_gid);
+
+        let bar_cfg = &self.latest_snapshot.config.bar;
+        let bar_edge = bar_cfg.position;
+        let floating_margins = bar_cfg
+            .floating
+            .then_some((bar_cfg.floating_margin_x, bar_cfg.floating_margin_y));
+        let bar_thickness = self
+            .panels
+            .values()
+            .find(|p| {
+                p.driver.spec().role == PanelRole::Bar
+                    && (resolved_gid.is_none() || p.output_global_name == resolved_gid)
+            })
+            .map(|p| {
+                if bar_edge.is_horizontal() {
+                    p.logical_size.1
+                } else {
+                    p.logical_size.0
+                }
+            })
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .unwrap_or(30.0 * bar_cfg.bar_height_scale);
+        let section = recorded_anchor
+            .as_ref()
+            .map(|a| a.section)
+            .or_else(|| {
+                bar_cfg
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| layout.contains(&owner))
+                    .map(|zone| match zone {
+                        BarZone::Left => BarSection::Left,
+                        BarZone::CenterBegin => BarSection::CenterBegin,
+                        BarZone::Center => BarSection::Center,
+                        BarZone::CenterEnd => BarSection::CenterEnd,
+                        BarZone::Right => BarSection::Right,
+                    })
+            })
+            .unwrap_or(BarSection::Center);
+        let resolved_anchor = anchor_rect
+            .filter(|r| is_valid_anchor_rect(*r))
+            .or_else(|| recorded_anchor.as_ref().map(|a| a.rect))
+            .unwrap_or_else(|| {
+                fallback_anchor_for_section(
+                    section,
+                    bar_edge,
+                    bar_thickness,
+                    floating_margins,
+                    8.0,
+                    monitor_size,
+                )
+            });
+
+        let radius = (self.latest_snapshot.theme.tokens.base_radius * 1.5).clamp(0.0, 12.0);
+        self.tooltips.set_style(TOOLTIP_BORDER_WIDTH, radius);
+
+        let request = TooltipRequest {
+            owner_id: owner,
+            text,
+            anchor_rect: resolved_anchor,
+            bar_edge,
+            is_panel,
+            monitor_size,
+            monitor_global_id: resolved_gid,
+        };
+        let cmd = self.tooltips.hover_enter(request, now);
+        self.apply_tooltip_command(cmd);
+    }
+
+    fn handle_hide_tooltip_at(&mut self, owner: Option<String>, now: Instant) {
+        let cmd = match owner {
+            Some(owner_id) => self.tooltips.hover_leave(&owner_id, now),
+            None => self.tooltips.dismiss(now, false),
+        };
+        self.apply_tooltip_command(cmd);
+    }
+
+    fn apply_tooltip_command(&mut self, cmd: TooltipCommand) {
+        match cmd {
+            TooltipCommand::Show(req) => {
+                let rect = self.tooltips.active_rect().unwrap_or_else(|| {
+                    let est = estimate_tooltip_size(&req.text);
+                    compute_request_tooltip_rect(&req, est, TOOLTIP_OFFSET_PX)
+                });
+                let target_output = req
+                    .monitor_global_id
+                    .and_then(|gid| self.outputs.get(&gid).cloned());
+                if let Some(mut panel) = self.panels.remove(TOOLTIP_SURFACE_ID) {
+                    if !panel.driver.is_visible() {
+                        panel.in_flight_seq = None;
+                    }
+                    if let Some(out) = target_output {
+                        panel.scale = out.scale;
+                        panel.output = Some(out);
+                    }
+                    let next_size = (rect.width.max(1.0), rect.height.max(1.0));
+                    panel.logical_size = next_size;
+                    let _ = guard_panel_call(TOOLTIP_SURFACE_ID, "set_viewport", || {
+                        panel.driver.set_viewport(next_size, panel.scale);
+                    });
+                    panel.driver.set_visible(true);
+                    let ctx = self.build_context(
+                        TOOLTIP_SURFACE_ID,
+                        panel.output.clone(),
+                        panel.logical_size,
+                        panel.scale,
+                        true,
+                    );
+                    let panicked = guard_panel_call(TOOLTIP_SURFACE_ID, "on_context", || {
+                        panel.driver.on_context(&ctx);
+                    })
+                    .is_none();
+                    self.sync_panel_properties(&mut panel, rect);
+                    self.panels.insert(TOOLTIP_SURFACE_ID.to_owned(), panel);
+                    if panicked {
+                        self.recover_from_panel_panic(TOOLTIP_SURFACE_ID);
+                    }
+                }
+            }
+            TooltipCommand::Hide => {
+                self.set_panel_visibility(TOOLTIP_SURFACE_ID, false);
+            }
+            TooltipCommand::ScheduleTick(_) | TooltipCommand::Noop => {}
+        }
+    }
+
+    fn dismiss_overlays_for_modal(&mut self) {
+        let _ = self
+            .popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dismiss();
+        if self.panels.contains_key(LUAU_PANEL_SURFACE_ID) {
+            self.set_panel_visibility(LUAU_PANEL_SURFACE_ID, false);
+        } else {
+            self.refresh_bar_popout_owners();
+        }
+        let launcher_id = self.launcher_panel_id.clone();
+        if self
+            .panels
+            .get(&launcher_id)
+            .is_some_and(|p| p.driver.is_visible())
+        {
+            self.handle_launcher_command("close", None);
+        }
+        let cmd = self.tooltips.dismiss(Instant::now(), false);
+        self.apply_tooltip_command(cmd);
+    }
+
+    fn confirm_power_actions_enabled(&self) -> bool {
+        let ext_cfg = &self.latest_snapshot.config.extensions;
+        for ext_id in ["kylver.menu-dialog", "kylver.power"] {
+            if let Some(enabled) = ext_cfg
+                .extension_settings_json(ext_id)
+                .get("confirm_power_actions")
+                .and_then(serde_json::Value::as_bool)
+            {
+                return enabled;
+            }
+        }
+        true
+    }
+
+    fn confirm_countdown_secs(&self) -> u64 {
+        let ext_cfg = &self.latest_snapshot.config.extensions;
+        for ext_id in ["kylver.menu-dialog", "kylver.power"] {
+            let settings = ext_cfg.extension_settings_json(ext_id);
+            for key in ["confirm_countdown_secs", "countdown_secs"] {
+                if let Some(secs) = settings.get(key).and_then(serde_json::Value::as_u64) {
+                    return secs.min(MAX_SESSION_CONFIRM_COUNTDOWN_SECS);
+                }
+            }
+        }
+        DEFAULT_SESSION_CONFIRM_COUNTDOWN_SECS
+    }
+
     fn handle_keyboard_key(
         &mut self,
         surface_key: SurfaceKey,
@@ -1974,6 +2330,22 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.outputs.remove(&global_name);
                 self.bar_anchors.clear_monitor(&connector_name);
                 self.bar_anchors.clear_monitor_global_id(global_name);
+                if self
+                    .tooltips
+                    .pending_or_visible_request()
+                    .is_some_and(|req| req.monitor_global_id == Some(global_name))
+                {
+                    let cmd = self.tooltips.dismiss(Instant::now(), false);
+                    self.apply_tooltip_command(cmd);
+                }
+                if let Some(tooltip_panel) = self.panels.get_mut(TOOLTIP_SURFACE_ID)
+                    && tooltip_panel
+                        .output
+                        .as_ref()
+                        .is_some_and(|o| o.global_name == global_name)
+                {
+                    tooltip_panel.output = None;
+                }
                 {
                     let mut popups = self
                         .popups
@@ -1990,6 +2362,10 @@ impl<T: HostTransport> HostRuntime<T> {
                     .map(|(id, _)| id.clone())
                     .collect();
                 for id in doomed {
+                    if self.hovered_panel_id.as_deref() == Some(id.as_str()) {
+                        self.hovered_panel_id = None;
+                        self.hovered_panel_surface = None;
+                    }
                     if let Some(panel) = self.panels.remove(&id) {
                         let surface_key = panel.wayland.surface_key();
                         self.clear_held_repeat_for_surface(&surface_key);
@@ -2169,26 +2545,52 @@ impl<T: HostTransport> HostRuntime<T> {
                 }
             },
             ShellAction::OpenModal { modal_id, args } => {
-                if let Some(panel) = self.panels.get_mut(LUAU_MODAL_SURFACE_ID) {
-                    let cmd_args = if args.is_null() {
-                        vec![modal_id.clone()]
+                if self.panels.contains_key(LUAU_MODAL_SURFACE_ID) {
+                    self.dismiss_overlays_for_modal();
+                    let args_json = if args.is_null() {
+                        "{}".to_owned()
                     } else {
-                        vec![modal_id.clone(), args.to_string()]
+                        args.to_string()
                     };
-                    match guard_panel_call(LUAU_MODAL_SURFACE_ID, "on_command(open)", || {
-                        panel.driver.on_command("open", &cmd_args, &self.dispatcher)
-                    }) {
-                        Some(Ok(_)) => {}
-                        Some(Err(err)) => {
+                    let cmd_args = vec![modal_id.clone(), args_json];
+                    let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+                    let local_dispatcher = ShellDispatcher::from_mpsc(queued_tx);
+                    let open_result = self.panels.get_mut(LUAU_MODAL_SURFACE_ID).map(|panel| {
+                        guard_panel_call(LUAU_MODAL_SURFACE_ID, "on_command(open)", || {
+                            panel
+                                .driver
+                                .on_command("open", &cmd_args, &local_dispatcher)
+                        })
+                    });
+                    drop(local_dispatcher);
+                    match open_result {
+                        Some(Some(Ok(val))) => {
+                            while let Ok(queued_action) = queued_rx.try_recv() {
+                                self.handle_action(queued_action);
+                            }
+                            let should_show =
+                                val.get("visible").and_then(serde_json::Value::as_bool)
+                                    != Some(false);
+                            if should_show
+                                && !self
+                                    .panels
+                                    .get(LUAU_MODAL_SURFACE_ID)
+                                    .is_some_and(|p| p.driver.is_visible())
+                            {
+                                self.set_panel_visibility(LUAU_MODAL_SURFACE_ID, true);
+                            }
+                        }
+                        Some(Some(Err(err))) => {
                             tracing::warn!(
                                 modal_id = %modal_id,
                                 error = %err,
                                 "failed to open Luau modal"
                             );
                         }
-                        None => {
+                        Some(None) => {
                             self.recover_from_panel_panic(LUAU_MODAL_SURFACE_ID);
                         }
+                        None => {}
                     }
                 } else {
                     tracing::warn!(
@@ -2251,27 +2653,24 @@ impl<T: HostTransport> HostRuntime<T> {
                 owner,
                 text,
                 anchor_rect,
-                monitor_name: _,
+                monitor_name,
                 monitor_global_id,
                 is_panel,
             } => {
-                let request = TooltipRequest {
-                    owner_id: owner,
-                    text,
-                    anchor_rect: anchor_rect
-                        .unwrap_or_else(|| LogicalRect::from_array([0.0, 0.0, 1.0, 1.0])),
-                    bar_edge: self.latest_snapshot.config.bar.position,
-                    monitor_size: (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
-                    monitor_global_id,
-                    is_panel,
-                };
-                let _ = self.tooltips.hover_enter(request, Instant::now());
+                self.handle_show_tooltip_at(
+                    ShowTooltipParams {
+                        owner,
+                        text,
+                        anchor_rect,
+                        monitor_name,
+                        monitor_global_id,
+                        is_panel,
+                    },
+                    Instant::now(),
+                );
             }
             ShellAction::HideTooltip { owner } => {
-                let _ = match owner {
-                    Some(owner_id) => self.tooltips.hover_leave(&owner_id, Instant::now()),
-                    None => self.tooltips.dismiss(Instant::now(), false),
-                };
+                self.handle_hide_tooltip_at(owner, Instant::now());
             }
             ShellAction::OpenCaptureOverlay(mode) => {
                 let args_json = mode
@@ -2308,33 +2707,64 @@ impl<T: HostTransport> HostRuntime<T> {
                 action,
                 skip_confirm,
             } => {
-                tracing::debug!(
-                    ?action,
-                    skip_confirm,
-                    "received ShellAction::RequestSessionAction (confirmation modal wired in WP-07-5)"
-                );
-                if matches!(action, kylver_services::SessionPowerAction::Lock) || skip_confirm {
-                    self.handle_action(ShellAction::ExecuteSessionAction(action));
+                if action == SessionPowerAction::Lock {
+                    self.handle_action(ShellAction::RequestLock);
+                    return;
                 }
+                if skip_confirm || !self.confirm_power_actions_enabled() {
+                    self.handle_action(ShellAction::ExecuteSessionAction(action));
+                    return;
+                }
+                self.dismiss_overlays_for_modal();
+                let countdown_secs = self.confirm_countdown_secs();
+                let args = serde_json::json!({
+                    "mode": "confirm",
+                    "session_action": action.as_str(),
+                    "countdown_secs": countdown_secs,
+                });
+                self.handle_action(ShellAction::OpenModal {
+                    modal_id: MENU_CONFIRM_MODAL_ID.to_owned(),
+                    args,
+                });
             }
             ShellAction::ExecuteSessionAction(action) => match action {
-                kylver_services::SessionPowerAction::Lock => {
+                SessionPowerAction::Lock => {
                     let _ = self.wayland.request_lock();
                 }
-                kylver_services::SessionPowerAction::Logout => {
+                SessionPowerAction::Logout => {
                     self.handle_action(ShellAction::QuitSession);
                 }
-                kylver_services::SessionPowerAction::Suspend
-                | kylver_services::SessionPowerAction::Reboot
-                | kylver_services::SessionPowerAction::Shutdown => {
-                    let power = self.hub.power().clone();
-                    drop(self.hub.spawn_task(async move {
+                SessionPowerAction::Suspend
+                | SessionPowerAction::Reboot
+                | SessionPowerAction::Shutdown => {
+                    let hub = self.hub.clone();
+                    let power = hub.power().clone();
+                    drop(hub.runtime_handle().spawn(async move {
                         if let Err(err) = power.execute_session_action(action).await {
                             tracing::warn!(
                                 action = action.as_str(),
                                 error = %err,
                                 "failed to execute session power action via logind"
                             );
+                            let action_label = match action {
+                                SessionPowerAction::Suspend => "Suspend",
+                                SessionPowerAction::Reboot => "Reboot",
+                                SessionPowerAction::Shutdown => "Shut Down",
+                                SessionPowerAction::Lock => "Lock",
+                                SessionPowerAction::Logout => "Log Out",
+                            };
+                            let _ = hub.notifications().ingest(IncomingNotification {
+                                app_name: "Kylver Session".to_owned(),
+                                app_icon: "dialog-error-symbolic".to_owned(),
+                                summary: format!("{action_label} Failed"),
+                                body: err.to_string(),
+                                urgency: NotificationUrgency::Critical,
+                                expire_timeout: 6000,
+                                transient: true,
+                                category: Some("system.power.error".to_owned()),
+                                ..IncomingNotification::default()
+                            });
+                            hub.sync_service_snapshots();
                         }
                     }));
                 }
@@ -2411,6 +2841,10 @@ impl<T: HostTransport> HostRuntime<T> {
         if !visible {
             let surface_key = panel.wayland.surface_key();
             self.clear_held_repeat_for_surface(&surface_key);
+            if self.hovered_panel_id.as_deref() == Some(panel_id) {
+                self.hovered_panel_id = None;
+                self.hovered_panel_surface = None;
+            }
             if panel_id == LUAU_PANEL_SURFACE_ID {
                 let _ = self
                     .popups
@@ -2427,8 +2861,19 @@ impl<T: HostTransport> HostRuntime<T> {
             OutputInfo::logical_size,
         );
         let floating = self.latest_snapshot.config.bar.floating;
-        let rect =
-            self.compute_panel_rect(&*panel.driver, panel.output.as_ref(), output_size, floating);
+        let rect = if !visible
+            && panel_id == TOOLTIP_SURFACE_ID
+            && let Some((x, y, w, h)) = panel.last_geometry
+        {
+            LogicalRect {
+                x: x as f32,
+                y: y as f32,
+                width: w as f32,
+                height: h as f32,
+            }
+        } else {
+            self.compute_panel_rect(&*panel.driver, panel.output.as_ref(), output_size, floating)
+        };
         let ctx = self.build_context(
             panel_id,
             panel.output.clone(),
@@ -2625,6 +3070,22 @@ impl<T: HostTransport> HostRuntime<T> {
             "portal-picker" | PORTAL_PICKER_MODAL_EXTENSION_ID => {
                 self.handle_portal_picker_command(action, &args)
             }
+            t if crate::hardware_dispatch::is_hardware_command_target(t) => {
+                let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+                let local_dispatcher = ShellDispatcher::from_mpsc(queued_tx);
+                let res = crate::hardware_dispatch::dispatch_hardware_command(
+                    &self.hub,
+                    &local_dispatcher,
+                    t,
+                    action,
+                    &args,
+                );
+                drop(local_dispatcher);
+                while let Ok(queued_action) = queued_rx.try_recv() {
+                    self.handle_action(queued_action);
+                }
+                res
+            }
             t if t == self.launcher_panel_id => {
                 self.handle_launcher_command(action, args.first().map(String::as_str));
                 let visible = self
@@ -2650,6 +3111,18 @@ impl<T: HostTransport> HostRuntime<T> {
                 None => Err(format!("unknown shell panel `{panel_id}`")),
             },
         };
+
+        if seq == 0 {
+            if let Err(err_msg) = result {
+                tracing::debug!(
+                    target,
+                    action,
+                    error = %err_msg,
+                    "fire-and-forget shell_command failed"
+                );
+            }
+            return;
+        }
 
         match result {
             Ok(val) => {
@@ -3207,6 +3680,10 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn tick_timers(&mut self, now: Instant) {
+        self.tick_timers_at(now);
+    }
+
+    fn tick_timers_at(&mut self, now: Instant) {
         if let Some(held) = &mut self.held_repeat
             && now >= held.next_fire
         {
@@ -3246,14 +3723,21 @@ impl<T: HostTransport> HostRuntime<T> {
             }
         }
 
-        if let Some(tt_deadline) = self.tooltips.next_deadline()
+        let hover_alive = self.hovered_panel_id.is_some();
+        if self.tooltips.is_visible() {
+            let due = self
+                .tooltips
+                .next_deadline()
+                .is_some_and(|deadline| now >= deadline);
+            if !hover_alive || due {
+                let cmd = self.tooltips.watchdog_tick(now, hover_alive);
+                self.apply_tooltip_command(cmd);
+            }
+        } else if let Some(tt_deadline) = self.tooltips.next_deadline()
             && now >= tt_deadline
         {
-            if self.tooltips.is_visible() {
-                let _ = self.tooltips.watchdog_tick(now, true);
-            } else {
-                let _ = self.tooltips.tick(now);
-            }
+            let cmd = self.tooltips.tick(now);
+            self.apply_tooltip_command(cmd);
         }
     }
 
@@ -3345,6 +3829,8 @@ impl<T: HostTransport> HostRuntime<T> {
 
     fn shutdown(&mut self) {
         self.held_repeat = None;
+        self.hovered_panel_id = None;
+        self.hovered_panel_surface = None;
         self.focused_keyboard_panel = None;
         self.focused_ime_panel = None;
         self.hub.stop();
@@ -3355,6 +3841,24 @@ impl<T: HostTransport> HostRuntime<T> {
             drop(panel.wayland);
         }
     }
+}
+
+struct ShowTooltipParams {
+    owner: String,
+    text: String,
+    anchor_rect: Option<LogicalRect>,
+    monitor_name: Option<String>,
+    monitor_global_id: Option<u32>,
+    is_panel: bool,
+}
+
+fn is_valid_anchor_rect(rect: LogicalRect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width > 0.0
+        && rect.height > 0.0
 }
 
 fn parse_bool_arg(raw: Option<&str>) -> Option<bool> {
@@ -3883,7 +4387,7 @@ mod tests {
             popups: Arc::new(Mutex::new(PopupCoordinator::new())),
             active_modal: ActiveModalState::new(),
             extensions: None,
-            tooltips: TooltipManager::new(),
+            tooltips: Arc::new(TooltipManager::new()),
             idle_daemon,
             launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
             outputs: BTreeMap::new(),
@@ -3892,6 +4396,8 @@ mod tests {
             last_slices: slices,
             bar_hidden: false,
             held_repeat: None,
+            hovered_panel_id: None,
+            hovered_panel_surface: None,
             focused_keyboard_panel: None,
             focused_ime_panel: None,
             should_quit: false,
@@ -4313,7 +4819,7 @@ kinds = ["service"]
             popups: Arc::new(Mutex::new(PopupCoordinator::new())),
             active_modal: ActiveModalState::new(),
             extensions: Some(Arc::clone(&ext_mgr)),
-            tooltips: TooltipManager::new(),
+            tooltips: Arc::new(TooltipManager::new()),
             idle_daemon,
             launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
             outputs: BTreeMap::new(),
@@ -4322,6 +4828,8 @@ kinds = ["service"]
             last_slices: slices,
             bar_hidden: false,
             held_repeat: None,
+            hovered_panel_id: None,
+            hovered_panel_surface: None,
             focused_keyboard_panel: None,
             focused_ime_panel: None,
             should_quit: false,
@@ -5649,5 +6157,609 @@ return M
         let rec = records.lock().expect("records");
         assert_eq!(rec.keyboard_layout_switches, vec![1, -1]);
         assert_eq!(rec.keyboard_layout_indices, vec![2]);
+    }
+
+    #[test]
+    fn host_runtime_tooltip_lifecycle_uses_real_output_anchors_warm_handoff_click_and_watchdog() {
+        // Verify ShellHost::tooltips() returns the exact shared Arc<TooltipManager>.
+        let host_builder = ShellHost::new(ServiceHub::offline());
+        let shared_tt_a = host_builder.tooltips();
+        let shared_tt_b = host_builder.tooltips();
+        assert!(Arc::ptr_eq(&shared_tt_a, &shared_tt_b));
+
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+        let dp1 = OutputInfo::new(7, "DP-1", 2560.0, 1440.0, 1.5, 144_000);
+        runtime
+            .wayland
+            .push_event(WaylandEvent::OutputChanged(OutputChangeEvent::Added(
+                dp1.clone(),
+            )));
+        runtime.process_wayland_events();
+        runtime
+            .mount_panel(build_mock_panel(SurfaceSpec::tooltip(), "Tooltip"), None)
+            .expect("mount bar-tooltip");
+
+        assert!(
+            !runtime.panels[TOOLTIP_SURFACE_ID].driver.is_visible(),
+            "bar-tooltip must start hidden"
+        );
+
+        let bar_key = runtime.panels["bar:DP-1"].wayland.surface_key();
+        // Record two real bar anchors near the right edge of the 2560x1440 monitor so clamping
+        // proves real output dimensions are used instead of hardcoded 1440x900.
+        let right_anchor = LogicalRect {
+            x: 2470.0,
+            y: 0.0,
+            width: 72.0,
+            height: 30.0,
+        };
+        let neighbor_anchor = LogicalRect {
+            x: 2390.0,
+            y: 0.0,
+            width: 72.0,
+            height: 30.0,
+        };
+        runtime.bar_anchors.record(BarWidgetAnchor {
+            owner_id: "kylver.power".to_owned(),
+            monitor_name: "DP-1".to_owned(),
+            monitor_global_id: Some(7),
+            section: BarSection::Right,
+            order: 1,
+            rect: right_anchor,
+            has_panel: true,
+        });
+        runtime.bar_anchors.record(BarWidgetAnchor {
+            owner_id: "kylver.audio".to_owned(),
+            monitor_name: "DP-1".to_owned(),
+            monitor_global_id: Some(7),
+            section: BarSection::Right,
+            order: 0,
+            rect: neighbor_anchor,
+            has_panel: true,
+        });
+
+        let t0 = Instant::now();
+        runtime.handle_pointer_move_at(bar_key.clone(), 2500.0, 15.0, t0);
+        assert_eq!(runtime.hovered_panel_id.as_deref(), Some("bar:DP-1"));
+
+        // 1. ShowTooltip schedules the 400ms initial delay — must NOT become visible immediately.
+        runtime.handle_show_tooltip_at(
+            ShowTooltipParams {
+                owner: "kylver.power".to_owned(),
+                text: "Power & Battery (92%)".to_owned(),
+                anchor_rect: None,
+                monitor_name: Some("DP-1".to_owned()),
+                monitor_global_id: Some(7),
+                is_panel: false,
+            },
+            t0,
+        );
+        assert!(!runtime.tooltips.is_visible());
+        assert!(!runtime.panels[TOOLTIP_SURFACE_ID].driver.is_visible());
+        assert_eq!(runtime.next_timeout(t0), Some(TOOLTIP_INITIAL_DELAY));
+
+        // 2. Advancing to t0 + 400ms shows bar-tooltip at the exact clamped 2560x1440 geometry.
+        let t_show = t0 + TOOLTIP_INITIAL_DELAY;
+        runtime.tick_timers_at(t_show);
+        assert!(runtime.tooltips.is_visible());
+        assert!(runtime.panels[TOOLTIP_SURFACE_ID].driver.is_visible());
+
+        let expected_req = TooltipRequest {
+            owner_id: "kylver.power".to_owned(),
+            text: "Power & Battery (92%)".to_owned(),
+            anchor_rect: right_anchor,
+            bar_edge: BarEdge::Top,
+            is_panel: false,
+            monitor_size: (2560.0, 1440.0),
+            monitor_global_id: Some(7),
+        };
+        let expected_rect = compute_request_tooltip_rect(
+            &expected_req,
+            estimate_tooltip_size(&expected_req.text),
+            TOOLTIP_OFFSET_PX,
+        );
+        assert!(
+            expected_rect.x > 2000.0,
+            "tooltip on 2560x1440 right-edge anchor must stay past 2000px (not clamped to 1440)"
+        );
+        let expected_geom = expected_rect.to_protocol_geometry();
+        {
+            let rec = records.lock().expect("records");
+            let last_tt_geom = rec
+                .geometries
+                .iter()
+                .rev()
+                .find(|(id, _)| id == TOOLTIP_SURFACE_ID)
+                .map(|(_, g)| *g);
+            assert_eq!(last_tt_geom, Some(expected_geom));
+            let last_tt_vis = rec
+                .visibilities
+                .iter()
+                .rev()
+                .find(|(id, _)| id == TOOLTIP_SURFACE_ID)
+                .map(|(_, v)| *v);
+            assert_eq!(last_tt_vis, Some(true));
+        }
+        assert_eq!(
+            runtime.panels[TOOLTIP_SURFACE_ID].logical_size,
+            (expected_rect.width, expected_rect.height)
+        );
+        assert_eq!(runtime.panels[TOOLTIP_SURFACE_ID].scale, 1.5);
+
+        // 3. PointerMove heartbeat keeps the visible tooltip alive past the first 100ms window.
+        let t_beat = t_show + Duration::from_millis(60);
+        runtime.handle_pointer_move_at(bar_key.clone(), 2502.0, 15.0, t_beat);
+        runtime.tick_timers_at(t_show + TOOLTIP_WATCHDOG_INTERVAL);
+        assert!(
+            runtime.tooltips.is_visible(),
+            "hover heartbeat on PointerMove must extend watchdog deadline"
+        );
+
+        // 4. Warm handoff: PointerLeave hides bar-tooltip while keeping the 400ms warm window,
+        // then hovering neighbor widget within 400ms reveals immediately in 0ms!
+        let t_leave = t_show + Duration::from_millis(120);
+        runtime.handle_pointer_leave_at(bar_key.clone(), t_leave);
+        assert!(!runtime.tooltips.is_visible());
+        assert!(!runtime.panels[TOOLTIP_SURFACE_ID].driver.is_visible());
+        assert!(runtime.hovered_panel_id.is_none());
+
+        let t_neighbor = t_leave + Duration::from_millis(150);
+        runtime.handle_pointer_move_at(bar_key.clone(), 2420.0, 15.0, t_neighbor);
+        runtime.handle_show_tooltip_at(
+            ShowTooltipParams {
+                owner: "kylver.audio".to_owned(),
+                text: "Volume 65%".to_owned(),
+                anchor_rect: None,
+                monitor_name: Some("DP-1".to_owned()),
+                monitor_global_id: Some(7),
+                is_panel: false,
+            },
+            t_neighbor,
+        );
+        assert!(
+            runtime.tooltips.is_visible(),
+            "warm handoff within 400ms must reveal neighbor tooltip in 0ms"
+        );
+        assert!(runtime.panels[TOOLTIP_SURFACE_ID].driver.is_visible());
+        let neighbor_expected = compute_request_tooltip_rect(
+            &TooltipRequest {
+                owner_id: "kylver.audio".to_owned(),
+                text: "Volume 65%".to_owned(),
+                anchor_rect: neighbor_anchor,
+                bar_edge: BarEdge::Top,
+                is_panel: false,
+                monitor_size: (2560.0, 1440.0),
+                monitor_global_id: Some(7),
+            },
+            estimate_tooltip_size("Volume 65%"),
+            TOOLTIP_OFFSET_PX,
+        )
+        .to_protocol_geometry();
+        {
+            let rec = records.lock().expect("records");
+            let last_tt_geom = rec
+                .geometries
+                .iter()
+                .rev()
+                .find(|(id, _)| id == TOOLTIP_SURFACE_ID)
+                .map(|(_, g)| *g);
+            assert_eq!(last_tt_geom, Some(neighbor_expected));
+        }
+
+        // 5. PointerButton { pressed: true } dismisses immediately and clears warm handoff.
+        let t_click = t_neighbor + Duration::from_millis(20);
+        runtime.handle_pointer_button_at(
+            bar_key.clone(),
+            2420.0,
+            15.0,
+            PointerButton::Primary,
+            true,
+            t_click,
+        );
+        assert!(!runtime.tooltips.is_visible());
+        assert!(!runtime.panels[TOOLTIP_SURFACE_ID].driver.is_visible());
+
+        // 6. Stale hover watchdog: after revealing, if hovered_panel_id becomes None, watchdog
+        // hides bar-tooltip at +100ms.
+        let t_rehover = t_click + Duration::from_millis(50);
+        runtime.handle_pointer_move_at(bar_key, 2420.0, 15.0, t_rehover);
+        runtime.handle_show_tooltip_at(
+            ShowTooltipParams {
+                owner: "kylver.audio".to_owned(),
+                text: "Volume 65%".to_owned(),
+                anchor_rect: None,
+                monitor_name: Some("DP-1".to_owned()),
+                monitor_global_id: Some(7),
+                is_panel: false,
+            },
+            t_rehover,
+        );
+        let t_reopen = t_rehover + TOOLTIP_INITIAL_DELAY;
+        runtime.tick_timers_at(t_reopen);
+        assert!(runtime.panels[TOOLTIP_SURFACE_ID].driver.is_visible());
+
+        runtime.hovered_panel_id = None;
+        runtime.hovered_panel_surface = None;
+        runtime.tick_timers_at(t_reopen + TOOLTIP_WATCHDOG_INTERVAL);
+        assert!(
+            !runtime.tooltips.is_visible(),
+            "stale hover watchdog must hide tooltip when hovered_panel_id is None"
+        );
+        assert!(!runtime.panels[TOOLTIP_SURFACE_ID].driver.is_visible());
+    }
+
+    #[test]
+    fn host_runtime_hardware_shell_commands_suppress_seq0_reply_and_drain_session_actions() {
+        use kylver_services::{AudioDevice, PipeWireSnapshot};
+
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+        runtime.hub.pipewire().set_snapshot(PipeWireSnapshot {
+            available: true,
+            sinks: vec![AudioDevice {
+                id: 11,
+                name: "alsa_output.test".to_owned(),
+                description: "Speakers".to_owned(),
+                volume: 0.50,
+                volume_pct: 50,
+                muted: false,
+                is_default: true,
+                active_port: None,
+                profile: None,
+                state: "running".to_owned(),
+            }],
+            default_sink_id: Some(11),
+            ..PipeWireSnapshot::default()
+        });
+        runtime.hub.sync_service_snapshots();
+
+        // Mount a mock `luau-modal` surface that captures `(action, args)` passed to `on_command`.
+        type ModalCommandRecord = (String, Vec<String>);
+        let modal_calls: Arc<Mutex<Vec<ModalCommandRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let modal_calls_cb = Arc::clone(&modal_calls);
+        let modal_spec = SurfaceSpec::rect(
+            LUAU_MODAL_SURFACE_ID,
+            PanelRole::Modal,
+            SurfaceLayer::Overlay,
+            LogicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
+            },
+        );
+        let modal_driver = RunePanelComponent::new(
+            modal_spec,
+            MockPanelState {
+                label: "modal".to_owned(),
+                commands: Vec::new(),
+                key_hits: 0,
+            },
+            mock_panel_view,
+        )
+        .expect("build modal")
+        .with_on_command(move |_s, action, args, _disp| {
+            modal_calls_cb
+                .lock()
+                .expect("modal_calls")
+                .push((action.to_owned(), args.to_vec()));
+            Ok(serde_json::json!({ "visible": true }))
+        });
+        runtime
+            .mount_panel(Box::new(modal_driver), None)
+            .expect("mount luau-modal");
+
+        // 1. Fire-and-forget seq=0 hardware audio step updates PipeWire with ZERO shell_reply.
+        runtime.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 0,
+            target: "audio".to_owned(),
+            action: "volume-step".to_owned(),
+            args_json: "[5]".to_owned(),
+        });
+        runtime.process_wayland_events();
+        assert_eq!(
+            runtime
+                .hub
+                .snapshot()
+                .pipewire
+                .default_sink()
+                .map(|s| s.volume_pct),
+            Some(55)
+        );
+        assert!(
+            records.lock().expect("records").shell_replies.is_empty(),
+            "seq=0 fire-and-forget hardware command must not send shell_reply"
+        );
+
+        // 2. Non-zero seq=42 sends full JSON shell_reply while mutating PipeWire.
+        runtime.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 42,
+            target: "audio".to_owned(),
+            action: "volume-step".to_owned(),
+            args_json: "[5]".to_owned(),
+        });
+        runtime.process_wayland_events();
+        assert_eq!(
+            runtime
+                .hub
+                .snapshot()
+                .pipewire
+                .default_sink()
+                .map(|s| s.volume_pct),
+            Some(60)
+        );
+        {
+            let rec = records.lock().expect("records");
+            assert_eq!(rec.shell_replies.len(), 1);
+            assert_eq!(rec.shell_replies[0].0, 42);
+            assert!(rec.shell_replies[0].1);
+            let parsed: serde_json::Value =
+                serde_json::from_str(&rec.shell_replies[0].2).expect("valid json reply");
+            assert_eq!(parsed["volume_pct"], serde_json::json!(60));
+        }
+
+        // 3. seq=0 `session` `logout` drains its enqueued RequestSessionAction immediately on the
+        // same turn and opens `menu.confirm` with structured JSON args (with ZERO shell_reply).
+        records.lock().expect("records").shell_replies.clear();
+        runtime.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 0,
+            target: "session".to_owned(),
+            action: "logout".to_owned(),
+            args_json: "[]".to_owned(),
+        });
+        runtime.process_wayland_events();
+        assert!(
+            records.lock().expect("records").shell_replies.is_empty(),
+            "seq=0 session logout must not emit shell_reply"
+        );
+        assert!(
+            runtime.panels[LUAU_MODAL_SURFACE_ID].driver.is_visible(),
+            "luau-modal must be shown immediately on same turn"
+        );
+        {
+            let calls = modal_calls.lock().expect("modal_calls");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "open");
+            assert_eq!(calls[0].1.len(), 2);
+            assert_eq!(calls[0].1[0], MENU_CONFIRM_MODAL_ID);
+            let modal_args: serde_json::Value =
+                serde_json::from_str(&calls[0].1[1]).expect("valid modal args JSON");
+            assert_eq!(modal_args["mode"], serde_json::json!("confirm"));
+            assert_eq!(modal_args["session_action"], serde_json::json!("logout"));
+            assert_eq!(modal_args["countdown_secs"], serde_json::json!(0));
+        }
+
+        // 4. seq=0 `session` `lock` drains RequestLock immediately and calls request_lock().
+        runtime.wayland.push_event(WaylandEvent::ShellCommand {
+            seq: 0,
+            target: "session".to_owned(),
+            action: "lock".to_owned(),
+            args_json: "[]".to_owned(),
+        });
+        runtime.process_wayland_events();
+        assert_eq!(records.lock().expect("records").lock_calls, 1);
+        assert!(records.lock().expect("records").shell_replies.is_empty());
+    }
+
+    #[test]
+    fn host_runtime_session_actions_dismiss_overlays_open_confirm_modal_lock_and_logout() {
+        use crate::overlay_host::{PopoutKind, PopupCardSpec};
+
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+
+        // Mount StartMenu (visible), luau-panel (visible + active popout), and luau-modal (hidden).
+        let mut launcher_spec = SurfaceSpec::launcher(DEFAULT_LAUNCHER_PANEL_ID);
+        launcher_spec.initially_visible = true;
+        runtime
+            .mount_panel(build_mock_panel(launcher_spec, "StartMenu"), None)
+            .expect("mount launcher");
+
+        let mut popout_spec = SurfaceSpec::rect(
+            LUAU_PANEL_SURFACE_ID,
+            PanelRole::Panel,
+            SurfaceLayer::Overlay,
+            LogicalRect {
+                x: 1000.0,
+                y: 36.0,
+                width: 320.0,
+                height: 240.0,
+            },
+        );
+        popout_spec.initially_visible = true;
+        runtime
+            .mount_panel(build_mock_panel(popout_spec, "Popout"), None)
+            .expect("mount luau-panel");
+        let _ = runtime.popups.lock().expect("popups lock").request_popout(
+            PopoutKind::Card(PopupCardSpec {
+                owner_id: "kylver.power".to_owned(),
+                panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+                section: BarSection::Right,
+                anchor_rect: LogicalRect {
+                    x: 1360.0,
+                    y: 0.0,
+                    width: 48.0,
+                    height: 30.0,
+                },
+                size: (320.0, 240.0),
+                max_height: None,
+                bar_edge: BarEdge::Top,
+                bar_thickness: 30.0,
+                gaps_out: 8.0,
+                monitor_size: (1440.0, 900.0),
+                monitor_global_id: None,
+                outside_click_dismiss: true,
+            }),
+            false,
+            Instant::now(),
+        );
+
+        type ModalCommandRecord = (String, Vec<String>);
+        let modal_calls: Arc<Mutex<Vec<ModalCommandRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let modal_calls_cb = Arc::clone(&modal_calls);
+        let modal_spec = SurfaceSpec::rect(
+            LUAU_MODAL_SURFACE_ID,
+            PanelRole::Modal,
+            SurfaceLayer::Overlay,
+            LogicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
+            },
+        );
+        let modal_driver = RunePanelComponent::new(
+            modal_spec,
+            MockPanelState {
+                label: "modal".to_owned(),
+                commands: Vec::new(),
+                key_hits: 0,
+            },
+            mock_panel_view,
+        )
+        .expect("build modal")
+        .with_on_command(move |_s, action, args, _disp| {
+            modal_calls_cb
+                .lock()
+                .expect("modal_calls")
+                .push((action.to_owned(), args.to_vec()));
+            Ok(serde_json::json!({ "visible": true }))
+        });
+        runtime
+            .mount_panel(Box::new(modal_driver), None)
+            .expect("mount luau-modal");
+
+        assert!(
+            runtime.panels[DEFAULT_LAUNCHER_PANEL_ID]
+                .driver
+                .is_visible()
+        );
+        assert!(runtime.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible());
+        assert!(
+            runtime
+                .popups
+                .lock()
+                .expect("popups")
+                .active_popout_owner()
+                .is_some()
+        );
+
+        // 1. RequestSessionAction(Reboot, false) dismisses StartMenu + popout and opens
+        // `menu.confirm` with structured JSON args.
+        runtime.handle_action(ShellAction::RequestSessionAction {
+            action: SessionPowerAction::Reboot,
+            skip_confirm: false,
+        });
+        assert!(
+            !runtime.panels[DEFAULT_LAUNCHER_PANEL_ID]
+                .driver
+                .is_visible(),
+            "StartMenu must be dismissed before opening confirmation modal"
+        );
+        assert!(
+            !runtime.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible(),
+            "active bar popout must be dismissed before opening confirmation modal"
+        );
+        assert!(
+            runtime
+                .popups
+                .lock()
+                .expect("popups")
+                .active_popout_owner()
+                .is_none(),
+            "PopupCoordinator must be cleared before opening confirmation modal"
+        );
+        assert!(
+            runtime.panels[LUAU_MODAL_SURFACE_ID].driver.is_visible(),
+            "luau-modal must become visible"
+        );
+        {
+            let calls = modal_calls.lock().expect("modal_calls");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "open");
+            assert_eq!(calls[0].1[0], MENU_CONFIRM_MODAL_ID);
+            let parsed: serde_json::Value =
+                serde_json::from_str(&calls[0].1[1]).expect("valid confirm args JSON");
+            assert_eq!(parsed["mode"], serde_json::json!("confirm"));
+            assert_eq!(parsed["session_action"], serde_json::json!("reboot"));
+            assert_eq!(parsed["countdown_secs"], serde_json::json!(0));
+        }
+
+        // 2. RequestSessionAction(Lock, false) calls request_lock() directly without opening a modal.
+        runtime.handle_action(ShellAction::RequestSessionAction {
+            action: SessionPowerAction::Lock,
+            skip_confirm: false,
+        });
+        assert_eq!(records.lock().expect("records").lock_calls, 1);
+        assert_eq!(
+            modal_calls.lock().expect("modal_calls").len(),
+            1,
+            "Lock must never open a confirmation modal"
+        );
+
+        // 3. ExecuteSessionAction(Logout) invokes quit_session() via compositor protocol.
+        runtime.handle_action(ShellAction::ExecuteSessionAction(
+            SessionPowerAction::Logout,
+        ));
+        assert_eq!(records.lock().expect("records").quit_session_calls, 1);
+        assert!(runtime.session_quit_requested);
+
+        // 4. RequestSessionAction(Logout, skip_confirm: true) bypasses confirmation modal.
+        runtime.handle_action(ShellAction::RequestSessionAction {
+            action: SessionPowerAction::Logout,
+            skip_confirm: true,
+        });
+        assert_eq!(records.lock().expect("records").quit_session_calls, 2);
+        assert_eq!(modal_calls.lock().expect("modal_calls").len(), 1);
+
+        // 5. Configuring `confirm_countdown_secs` forwards it into `menu.confirm` JSON args.
+        let mut cfg_snap = (*runtime.latest_snapshot).clone();
+        let _ = cfg_snap.config.extensions.set_extension_setting(
+            "kylver.menu-dialog",
+            "confirm_countdown_secs",
+            serde_json::json!(15),
+        );
+        cfg_snap.slices.config += 1;
+        runtime.apply_service_snapshot(Arc::new(cfg_snap));
+        runtime.handle_action(ShellAction::RequestSessionAction {
+            action: SessionPowerAction::Shutdown,
+            skip_confirm: false,
+        });
+        {
+            let calls = modal_calls.lock().expect("modal_calls");
+            assert_eq!(calls.len(), 2);
+            let parsed: serde_json::Value =
+                serde_json::from_str(&calls[1].1[1]).expect("valid shutdown confirm JSON");
+            assert_eq!(parsed["mode"], serde_json::json!("confirm"));
+            assert_eq!(parsed["session_action"], serde_json::json!("shutdown"));
+            assert_eq!(parsed["countdown_secs"], serde_json::json!(15));
+        }
+
+        // 6. Setting `confirm_power_actions = false` executes destructive actions immediately.
+        let mut no_confirm_snap = (*runtime.latest_snapshot).clone();
+        let _ = no_confirm_snap.config.extensions.set_extension_setting(
+            "kylver.menu-dialog",
+            "confirm_power_actions",
+            serde_json::json!(false),
+        );
+        no_confirm_snap.slices.config += 1;
+        runtime.apply_service_snapshot(Arc::new(no_confirm_snap));
+        runtime.handle_action(ShellAction::RequestSessionAction {
+            action: SessionPowerAction::Reboot,
+            skip_confirm: false,
+        });
+        assert_eq!(
+            modal_calls.lock().expect("modal_calls").len(),
+            2,
+            "confirm_power_actions=false must bypass confirmation modal"
+        );
+        // Wait briefly for the spawned Tokio task to record the offline power action.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.hub.power().recorded_session_actions().is_empty() && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            runtime.hub.power().take_recorded_session_actions(),
+            vec![SessionPowerAction::Reboot]
+        );
     }
 }
