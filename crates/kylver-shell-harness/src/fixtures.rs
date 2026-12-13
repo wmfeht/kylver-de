@@ -682,6 +682,7 @@ fn build_network_snapshot(profile: FixtureProfile) -> NetworkSnapshot {
             }],
             access_points: Vec::new(),
             stats: None,
+            ..NetworkSnapshot::default()
         },
         FixtureProfile::Rich | FixtureProfile::Stress | FixtureProfile::Recording => {
             NetworkSnapshot {
@@ -762,6 +763,7 @@ fn build_network_snapshot(profile: FixtureProfile) -> NetworkSnapshot {
                     rx_bytes: 1_450_000_000,
                     tx_bytes: 310_000_000,
                 }),
+                ..NetworkSnapshot::default()
             }
         }
     }
