@@ -64,22 +64,20 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         && let Some(add_card) =
             add_startup_app_card(state, look, cached_installed_apps(), menu_layer)
     {
-        out.push(section_heading(
-            look,
-            "ADD STARTUP APPLICATION",
-            first_section,
-        ));
+        out.push(
+            section_heading(look, "ADD STARTUP APPLICATION", first_section)
+                .key("startup-add-heading"),
+        );
         first_section = false;
-        out.push(add_card);
+        out.push(add_card.key("startup-add-card"));
     }
 
     if let Some(entries_card) = autostart_entries_card(state, look, &needle) {
-        out.push(section_heading(
-            look,
-            "AUTOSTART APPLICATIONS",
-            first_section,
-        ));
-        out.push(entries_card);
+        out.push(
+            section_heading(look, "AUTOSTART APPLICATIONS", first_section)
+                .key("startup-entries-heading"),
+        );
+        out.push(entries_card.key("startup-entries-card"));
     }
 
     out
@@ -462,6 +460,7 @@ fn autostart_entry_row(look: &KylverLook, entry: &AutostartEntry) -> El {
     if !entry.comment.trim().is_empty() {
         meta_col = meta_col.child(
             text(entry.comment.clone())
+                .key(format!("startup-entry-{}-comment", entry.id))
                 .font(row_desc_font(look))
                 .color(c.text_muted)
                 .truncate(),
