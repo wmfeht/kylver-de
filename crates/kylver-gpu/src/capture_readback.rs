@@ -1425,7 +1425,16 @@ impl DmabufCaptureBlitter {
             )));
         }
 
-        let acquire_cmd = encode_capture_target_acquire(ctx, &target);
+        let acquire_cmd = encode_capture_target_acquire(ctx, &target).ok_or_else(|| {
+            if ctx.gpu_lost() {
+                GpuError::DeviceLost
+            } else {
+                GpuError::DmabufImport(
+                    "failed to encode Vulkan foreign-queue acquire barrier for capture destination DMA-BUF"
+                        .to_owned(),
+                )
+            }
+        })?;
         let blit_cmd = self.encode_blit_commands(
             ctx,
             src_texture,
@@ -1436,18 +1445,18 @@ impl DmabufCaptureBlitter {
             dst_format.wgpu_format,
             plan,
         )?;
-        let release_cmd = encode_capture_target_release(ctx, &target);
+        let release_cmd = encode_capture_target_release(ctx, &target).ok_or_else(|| {
+            if ctx.gpu_lost() {
+                GpuError::DeviceLost
+            } else {
+                GpuError::DmabufImport(
+                    "failed to encode Vulkan foreign-queue release barrier for capture destination DMA-BUF"
+                        .to_owned(),
+                )
+            }
+        })?;
 
-        let mut cmds: Vec<wgpu::CommandBuffer> = Vec::with_capacity(3);
-        if let Some(cmd) = acquire_cmd {
-            cmds.push(cmd);
-        }
-        cmds.push(blit_cmd);
-        if let Some(cmd) = release_cmd {
-            cmds.push(cmd);
-        }
-
-        let submission = ctx.queue().submit(cmds);
+        let submission = ctx.queue().submit([acquire_cmd, blit_cmd, release_cmd]);
         ctx.device()
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
@@ -3236,6 +3245,195 @@ mod tests {
                 64,
             ]
         );
+    }
+
+    #[test]
+    fn dmabuf_capture_blitter_srgb_source_encodes_iec_61966_to_unorm_within_one_lsb() {
+        use crate::dmabuf_bridge::DRM_FORMAT_ARGB8888;
+        use crate::format_table::{DRM_FORMAT_XRGB8888, fourcc_to_client_format};
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let src_w = 32_u32;
+        let src_h = 16_u32;
+        let crop = CaptureCropRect::new(4, 2, 16, 12);
+
+        // Build deterministic sRGB test ramp covering the full [0, 255] dynamic range including
+        // the linear IEC 61966-2-1 toe (<= 10), midtones, and highlights, with non-opaque alpha.
+        let mut rgba_srgb_bytes = vec![0_u8; (src_w * src_h * 4) as usize];
+        let mut bgra_srgb_bytes = vec![0_u8; (src_w * src_h * 4) as usize];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let idx = ((y * src_w + x) * 4) as usize;
+                let r = ((x * 8 + (y & 7)) & 0xFF) as u8;
+                let g = ((y * 16 + (x & 15)) & 0xFF) as u8;
+                let b = (((x + y) * 11) & 0xFF) as u8;
+                let a = 96_u8;
+                rgba_srgb_bytes[idx] = r;
+                rgba_srgb_bytes[idx + 1] = g;
+                rgba_srgb_bytes[idx + 2] = b;
+                rgba_srgb_bytes[idx + 3] = a;
+
+                bgra_srgb_bytes[idx] = b;
+                bgra_srgb_bytes[idx + 1] = g;
+                bgra_srgb_bytes[idx + 2] = r;
+                bgra_srgb_bytes[idx + 3] = a;
+            }
+        }
+
+        let make_src = |label: &str, format: wgpu::TextureFormat, bytes: &[u8]| {
+            let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: src_w,
+                    height: src_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            ctx.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(src_w * 4),
+                    rows_per_image: Some(src_h),
+                },
+                wgpu::Extent3d {
+                    width: src_w,
+                    height: src_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            tex
+        };
+
+        let src_bgra_srgb = make_src(
+            "capture-blit-src-bgra8-srgb",
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            &bgra_srgb_bytes,
+        );
+        let src_rgba_srgb = make_src(
+            "capture-blit-src-rgba8-srgb",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &rgba_srgb_bytes,
+        );
+
+        let dst_bgra = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("capture-blit-dst-bgra8-unorm-srgb-test"),
+            size: wgpu::Extent3d {
+                width: crop.width,
+                height: crop.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+
+        let mut blitter = super::DmabufCaptureBlitter::new();
+
+        // 1. Bgra8UnormSrgb -> XRGB8888 (Bgra8Unorm + encode_srgb + force_opaque).
+        let xrgb_info = fourcc_to_client_format(DRM_FORMAT_XRGB8888).expect("XR24");
+        let plan_bgra = blitter
+            .blit_to_texture(
+                &ctx,
+                &src_bgra_srgb,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                (src_w, src_h),
+                crop,
+                &dst_bgra,
+                xrgb_info,
+            )
+            .expect("Bgra8UnormSrgb -> XRGB8888 ShaderBlit");
+        assert_eq!(plan_bgra.strategy, super::CaptureBlitStrategy::ShaderBlit);
+        assert!(plan_bgra.encode_srgb);
+        assert!(plan_bgra.force_opaque);
+
+        let out_bgra = read_raw_texture_bytes(&ctx, &dst_bgra, crop.width, crop.height);
+        for dy in 0..crop.height {
+            for dx in 0..crop.width {
+                let sx = crop.x + dx;
+                let sy = crop.y + dy;
+                let s_idx = ((sy * src_w + sx) * 4) as usize;
+                let d_idx = ((dy * crop.width + dx) * 4) as usize;
+                for ch in 0..3 {
+                    let expected = bgra_srgb_bytes[s_idx + ch];
+                    let actual = out_bgra[d_idx + ch];
+                    assert!(
+                        actual.abs_diff(expected) <= 1,
+                        "Bgra8UnormSrgb -> XRGB8888 channel {ch} mismatch at ({dx}, {dy}): got {actual}, expected {expected}"
+                    );
+                }
+                assert_eq!(
+                    out_bgra[d_idx + 3],
+                    255,
+                    "XRGB8888 alpha must be forced opaque at ({dx}, {dy})"
+                );
+            }
+        }
+
+        // 2. Rgba8UnormSrgb -> ARGB8888 (Bgra8Unorm + encode_srgb + preserves alpha = 96).
+        let argb_info = fourcc_to_client_format(DRM_FORMAT_ARGB8888).expect("AR24");
+        let plan_rgba = blitter
+            .blit_to_texture(
+                &ctx,
+                &src_rgba_srgb,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                (src_w, src_h),
+                crop,
+                &dst_bgra,
+                argb_info,
+            )
+            .expect("Rgba8UnormSrgb -> ARGB8888 ShaderBlit");
+        assert_eq!(plan_rgba.strategy, super::CaptureBlitStrategy::ShaderBlit);
+        assert!(plan_rgba.encode_srgb);
+        assert!(!plan_rgba.force_opaque);
+
+        let out_rgba = read_raw_texture_bytes(&ctx, &dst_bgra, crop.width, crop.height);
+        for dy in 0..crop.height {
+            for dx in 0..crop.width {
+                let sx = crop.x + dx;
+                let sy = crop.y + dy;
+                let s_idx = ((sy * src_w + sx) * 4) as usize;
+                let d_idx = ((dy * crop.width + dx) * 4) as usize;
+                // Output is Bgra8Unorm ([B, G, R, A]); input is Rgba8UnormSrgb ([R, G, B, A]).
+                let expected_bgra = [
+                    rgba_srgb_bytes[s_idx + 2],
+                    rgba_srgb_bytes[s_idx + 1],
+                    rgba_srgb_bytes[s_idx],
+                ];
+                for ch in 0..3 {
+                    let expected = expected_bgra[ch];
+                    let actual = out_rgba[d_idx + ch];
+                    assert!(
+                        actual.abs_diff(expected) <= 1,
+                        "Rgba8UnormSrgb -> ARGB8888 channel {ch} mismatch at ({dx}, {dy}): got {actual}, expected {expected}"
+                    );
+                }
+                assert_eq!(
+                    out_rgba[d_idx + 3],
+                    96,
+                    "ARGB8888 alpha must be preserved at ({dx}, {dy})"
+                );
+            }
+        }
     }
 
     fn read_raw_texture_bytes(

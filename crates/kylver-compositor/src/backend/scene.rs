@@ -4046,14 +4046,23 @@ impl StageBSceneHost {
                 dst.fourcc,
             );
         if can_reuse_rendered && let Some((tex, fmt, size)) = rendered_output {
-            return self.dmabuf_capture_blitter.blit_to_dmabuf(
+            match self.dmabuf_capture_blitter.blit_to_dmabuf(
                 panel_host.context(),
                 tex,
                 fmt,
                 size,
                 crop,
                 dst,
-            );
+            ) {
+                Ok(report) => return Ok(report),
+                Err(GpuError::DeviceLost) => return Err(GpuError::DeviceLost),
+                Err(_) if !tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) => {
+                    // Rendered scanout/swapchain texture lacked `TEXTURE_BINDING` while the
+                    // client DMA-BUF modifier required `ShaderBlit`; fall through to the pooled
+                    // offscreen capture target (`RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC`).
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         // Render capture-filtered scene for `target_spec` into pooled offscreen capture target

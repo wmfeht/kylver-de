@@ -30,10 +30,10 @@ use std::{
 
 use chrono::Local;
 use image::{ImageBuffer, ImageFormat, Rgba};
-use kylver_core::{OutputId, Size as CoreSize, WindowId};
+use kylver_core::{OutputId, Rect as CoreRect, Size as CoreSize, WindowId};
 use kylver_gpu::{
     CaptureCropRect, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DmabufPlaneDesc, MAX_DMABUF_PLANES,
-    MemfdPanelHost, OutputTransform, ScanoutDmabufDesc,
+    MemfdPanelHost, OutputTransform, ScanoutDmabufDesc, logical_rect_to_physical_transformed,
 };
 use kylver_protocol::ipc::{
     CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode,
@@ -102,6 +102,7 @@ struct ScreencopyFrameSpec {
     target_output_id: OutputId,
     target_output_name: String,
     output_size: (u32, u32),
+    output_transform: OutputTransform,
     region: [i32; 4],
     overlay_cursor: bool,
     pending_buffer: Option<WlBuffer>,
@@ -740,13 +741,16 @@ impl CaptureManager {
                 continue;
             }
             if let Some(registry) = outputs
-                && registry
-                    .get(spec.target_output_id)
-                    .is_none_or(|out| !out.enabled)
+                && registry.get(spec.target_output_id).is_none_or(|out| {
+                    !out.enabled
+                        || (out.info.width.max(1), out.info.height.max(1)) != spec.output_size
+                        || OutputTransform::from_quarter_turns(out.info.transform)
+                            != spec.output_transform
+                })
             {
                 debug!(
                     output = %spec.target_output_name,
-                    "failing headless zwlr_screencopy frame: target output is no longer active"
+                    "failing headless zwlr_screencopy frame: target output is no longer active or changed geometry/transform"
                 );
                 spec.resource.failed();
                 continue;
@@ -1067,12 +1071,16 @@ impl CaptureManager {
             };
 
             let (target_w, target_h) = target_spec.physical_size;
-            if (target_w, target_h) != spec.output_size {
+            if (target_w, target_h) != spec.output_size
+                || target_spec.transform != spec.output_transform
+            {
                 debug!(
                     output = %spec.target_output_name,
-                    expected = ?spec.output_size,
-                    actual = ?(target_w, target_h),
-                    "failing zwlr_screencopy frame: target output resized before copy"
+                    expected_size = ?spec.output_size,
+                    actual_size = ?(target_w, target_h),
+                    expected_transform = ?spec.output_transform,
+                    actual_transform = ?target_spec.transform,
+                    "failing zwlr_screencopy frame: target output geometry or transform changed before copy"
                 );
                 spec.resource.failed();
                 continue;
@@ -1670,19 +1678,20 @@ fn output_render_target_spec(managed: &ManagedOutput) -> OutputRenderTargetSpec 
 }
 
 /// Validates an output-local logical capture region `(x, y, width, height)` against
-/// `logical_size` and scales it into output-local physical pixels within `physical_size`.
+/// `logical_size` and maps it into output-local physical pixels within `physical_size` under
+/// `scale` and `transform` (matching [`kylver_gpu::logical_rect_to_physical_transformed`]).
 ///
 /// Returns `None` if `width <= 0 || height <= 0`, if `(x, y)` is negative, or if the region
 /// extends outside `[0..logical_size.width, 0..logical_size.height]` (including overflow).
 #[must_use]
 pub(crate) fn validate_and_scale_screencopy_region(
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
+    region: [i32; 4],
     logical_size: CoreSize,
     physical_size: (u32, u32),
+    scale: f32,
+    transform: OutputTransform,
 ) -> Option<[i32; 4]> {
+    let [x, y, width, height] = region;
     if width <= 0 || height <= 0 {
         return None;
     }
@@ -1698,14 +1707,27 @@ pub(crate) fn validate_and_scale_screencopy_region(
 
     let phys_w = i64::from(physical_size.0.max(1));
     let phys_h = i64::from(physical_size.1.max(1));
-    if phys_w == log_w && phys_h == log_h {
+    if transform == OutputTransform::Normal && phys_w == log_w && phys_h == log_h {
         return Some([x, y, width, height]);
     }
 
-    let px0 = ((x0 * phys_w) / log_w).clamp(0, phys_w - 1);
-    let py0 = ((y0 * phys_h) / log_h).clamp(0, phys_h - 1);
-    let px1 = ((x1 * phys_w + log_w - 1) / log_w).clamp(px0 + 1, phys_w);
-    let py1 = ((y1 * phys_h + log_h - 1) / log_h).clamp(py0 + 1, phys_h);
+    let phys_rect = logical_rect_to_physical_transformed(
+        CoreRect::new(x as f32, y as f32, width as f32, height as f32),
+        [log_w as f32, log_h as f32],
+        (physical_size.0.max(1), physical_size.1.max(1)),
+        scale,
+        transform,
+    );
+    if phys_rect.width <= 0.0 || phys_rect.height <= 0.0 {
+        return None;
+    }
+    // Absorb minor f32 rounding noise (< 1e-3 px up to 8K) without altering genuine fractional
+    // pixel coverage (minimum scale_120 step is 1/120 ~= 0.0083 px).
+    const EPS: f32 = 1e-3;
+    let px0 = ((phys_rect.x + EPS).floor() as i64).clamp(0, phys_w - 1);
+    let py0 = ((phys_rect.y + EPS).floor() as i64).clamp(0, phys_h - 1);
+    let px1 = ((phys_rect.x + phys_rect.width - EPS).ceil() as i64).clamp(px0 + 1, phys_w);
+    let py1 = ((phys_rect.y + phys_rect.height - EPS).ceil() as i64).clamp(py0 + 1, phys_h);
     Some([
         i32::try_from(px0).ok()?,
         i32::try_from(py0).ok()?,
@@ -1737,6 +1759,18 @@ fn emit_screencopy_ready(
     resource.ready(tv_sec_hi, tv_sec_lo, tv_nsec);
 }
 
+/// Returns `true` when `dmabuf` has compatible orientation/layout flags for top-down zero-copy
+/// `zwlr_screencopy_v1` blits.
+///
+/// Smithay 0.7 exposes `DmabufFlags::Y_INVERT` via [`smithay::backend::allocator::dmabuf::Dmabuf::y_inverted`]
+/// (other `DmabufInternal::flags` bits are crate-private in smithay 0.7). Because
+/// [`kylver_gpu::DmabufCaptureBlitter`] writes top-down frames and signals
+/// `ScreencopyFlags::empty()`, Y-inverted destination buffers are rejected cleanly.
+#[must_use]
+fn screencopy_dmabuf_flags_supported(dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf) -> bool {
+    !dmabuf.y_inverted()
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "zero-copy DMA-BUF screencopy fulfillment threads compositor state, scene host, panel host, rendered output, target spec, crop, options, cursor flag, frame spec, and validated Dmabuf"
@@ -1754,6 +1788,16 @@ fn fulfill_screencopy_dmabuf_frame(
     spec: &ScreencopyFrameSpec,
     dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf,
 ) {
+    if !screencopy_dmabuf_flags_supported(dmabuf) {
+        warn!(
+            output = %spec.target_output_name,
+            y_inverted = dmabuf.y_inverted(),
+            "failing zwlr_screencopy DMA-BUF frame: unsupported Y_INVERT DMA-BUF flag"
+        );
+        spec.resource.failed();
+        return;
+    }
+
     let Ok(buf_w) = u32::try_from(dmabuf.size().w) else {
         spec.resource.failed();
         return;
@@ -2000,9 +2044,12 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for KylverState {
             return;
         };
 
+        let target_spec = output_render_target_spec(managed);
         let target_output_id = managed.id;
         let target_output_name = managed.info.name.clone();
-        let output_size = (managed.info.width.max(1), managed.info.height.max(1));
+        let output_size = target_spec.physical_size;
+        let output_scale = target_spec.scale;
+        let output_transform = target_spec.transform;
         let logical_size = managed.logical_size();
         let region = match requested_region {
             None => {
@@ -2018,12 +2065,11 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for KylverState {
             }
             Some((x, y, width, height)) => {
                 let Some(validated) = validate_and_scale_screencopy_region(
-                    x,
-                    y,
-                    width,
-                    height,
+                    [x, y, width, height],
                     logical_size,
                     output_size,
+                    output_scale,
+                    output_transform,
                 ) else {
                     debug!(
                         output = %target_output_name,
@@ -2032,6 +2078,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for KylverState {
                         width,
                         height,
                         ?logical_size,
+                        ?output_transform,
                         "rejecting zwlr_screencopy_v1 request: region is invalid or out of bounds"
                     );
                     frame_res.failed();
@@ -2043,7 +2090,15 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for KylverState {
 
         let width = u32::try_from(region[2].max(1)).unwrap_or(1);
         let height = u32::try_from(region[3].max(1)).unwrap_or(1);
-        let stride = width.saturating_mul(4);
+        let Some(stride) = width.checked_mul(4) else {
+            debug!(
+                output = %target_output_name,
+                width,
+                "rejecting zwlr_screencopy_v1 request: stride overflow"
+            );
+            frame_res.failed();
+            return;
+        };
 
         frame_res.buffer(wl_shm::Format::Argb8888, width, height, stride);
         if frame_res.version() >= 3 {
@@ -2062,6 +2117,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for KylverState {
                 target_output_id,
                 target_output_name,
                 output_size,
+                output_transform,
                 region,
                 overlay_cursor,
                 pending_buffer: None,
@@ -2087,6 +2143,14 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameId> for KylverState {
                     state.capture.screencopy_frames.remove(id);
                     resource.failed();
                 } else if let Some(spec) = state.capture.screencopy_frames.get_mut(id) {
+                    if spec.pending_buffer.is_some() {
+                        state.capture.screencopy_frames.remove(id);
+                        resource.post_error(
+                            zwlr_screencopy_frame_v1::Error::AlreadyUsed,
+                            "copy has already been requested on this screencopy frame",
+                        );
+                        return;
+                    }
                     spec.pending_buffer = Some(buffer);
                     spec.with_damage = false;
                     state.needs_redraw = true;
@@ -2099,6 +2163,14 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameId> for KylverState {
                     state.capture.screencopy_frames.remove(id);
                     resource.failed();
                 } else if let Some(spec) = state.capture.screencopy_frames.get_mut(id) {
+                    if spec.pending_buffer.is_some() {
+                        state.capture.screencopy_frames.remove(id);
+                        resource.post_error(
+                            zwlr_screencopy_frame_v1::Error::AlreadyUsed,
+                            "copy has already been requested on this screencopy frame",
+                        );
+                        return;
+                    }
                     spec.pending_buffer = Some(buffer);
                     spec.with_damage = true;
                     state.needs_redraw = true;
@@ -2225,83 +2297,146 @@ mod tests {
 
     #[test]
     fn validate_and_scale_screencopy_region_checks_bounds_and_scales_hidpi() {
-        // 1x scale exact match.
+        // 1x Normal exact match.
         assert_eq!(
             validate_and_scale_screencopy_region(
-                10,
-                20,
-                100,
-                50,
+                [10, 20, 100, 50],
                 CoreSize::new(1920, 1080),
                 (1920, 1080),
+                1.0,
+                OutputTransform::Normal,
             ),
             Some([10, 20, 100, 50])
         );
         // 2x HiDPI scale maps logical region into physical pixels.
         assert_eq!(
             validate_and_scale_screencopy_region(
-                10,
-                20,
-                100,
-                50,
+                [10, 20, 100, 50],
                 CoreSize::new(1920, 1080),
                 (3840, 2160),
+                2.0,
+                OutputTransform::Normal,
             ),
             Some([20, 40, 200, 100])
+        );
+        // 1.5x fractional HiDPI scale (1280x720 logical -> 1920x1080 physical).
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                [10, 20, 100, 50],
+                CoreSize::new(1280, 720),
+                (1920, 1080),
+                1.5,
+                OutputTransform::Normal,
+            ),
+            Some([15, 30, 150, 75])
+        );
+        // 1.25x fractional HiDPI scale (1536x864 logical -> 1920x1080 physical), non-integer origin/extent.
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                [10, 20, 100, 50],
+                CoreSize::new(1536, 864),
+                (1920, 1080),
+                1.25,
+                OutputTransform::Normal,
+            ),
+            Some([12, 25, 126, 63])
+        );
+        // Rotate90: physical 1920x1080 -> logical 1080x1920.
+        // Logical (10, 20, 100, 50) -> physical x=[20..70], y=[1080-110..1080-10]=[970..1070].
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                [10, 20, 100, 50],
+                CoreSize::new(1080, 1920),
+                (1920, 1080),
+                1.0,
+                OutputTransform::Rotate90,
+            ),
+            Some([20, 970, 50, 100])
+        );
+        // Rotate180: physical 1920x1080 -> logical 1920x1080.
+        // Logical (10, 20, 100, 50) -> physical x=[1810..1910], y=[1010..1060].
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                [10, 20, 100, 50],
+                CoreSize::new(1920, 1080),
+                (1920, 1080),
+                1.0,
+                OutputTransform::Rotate180,
+            ),
+            Some([1810, 1010, 100, 50])
+        );
+        // Rotate270: physical 1920x1080 -> logical 1080x1920.
+        // Logical (10, 20, 100, 50) -> physical x=[1920-70..1920-20]=[1850..1900], y=[10..110].
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                [10, 20, 100, 50],
+                CoreSize::new(1080, 1920),
+                (1920, 1080),
+                1.0,
+                OutputTransform::Rotate270,
+            ),
+            Some([1850, 10, 50, 100])
+        );
+        // Rotate90 + 1.5x fractional HiDPI: physical 1920x1080 -> logical 720x1280.
+        // Logical (10, 20, 100, 50) -> physical x=[30..105], y=[915..1065].
+        assert_eq!(
+            validate_and_scale_screencopy_region(
+                [10, 20, 100, 50],
+                CoreSize::new(720, 1280),
+                (1920, 1080),
+                1.5,
+                OutputTransform::Rotate90,
+            ),
+            Some([30, 915, 75, 150])
         );
         // Zero/negative sizes, negative origin, out-of-bounds, and overflow all return None.
         assert_eq!(
             validate_and_scale_screencopy_region(
-                0,
-                0,
-                0,
-                10,
+                [0, 0, 0, 10],
                 CoreSize::new(1280, 720),
-                (1280, 720)
+                (1280, 720),
+                1.0,
+                OutputTransform::Normal,
             ),
             None
         );
         assert_eq!(
             validate_and_scale_screencopy_region(
-                0,
-                0,
-                10,
-                -5,
+                [0, 0, 10, -5],
                 CoreSize::new(1280, 720),
-                (1280, 720)
+                (1280, 720),
+                1.0,
+                OutputTransform::Normal,
             ),
             None
         );
         assert_eq!(
             validate_and_scale_screencopy_region(
-                -1,
-                0,
-                10,
-                10,
+                [-1, 0, 10, 10],
                 CoreSize::new(1280, 720),
-                (1280, 720)
+                (1280, 720),
+                1.0,
+                OutputTransform::Normal,
             ),
             None
         );
         assert_eq!(
             validate_and_scale_screencopy_region(
-                1200,
-                0,
-                100,
-                10,
+                [1200, 0, 100, 10],
                 CoreSize::new(1280, 720),
-                (1280, 720)
+                (1280, 720),
+                1.0,
+                OutputTransform::Normal,
             ),
             None
         );
         assert_eq!(
             validate_and_scale_screencopy_region(
-                i32::MAX,
-                0,
-                10,
-                10,
+                [i32::MAX, 0, 10, 10],
                 CoreSize::new(1280, 720),
-                (1280, 720)
+                (1280, 720),
+                1.0,
+                OutputTransform::Normal,
             ),
             None
         );
@@ -3153,5 +3288,260 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn zwlr_screencopy_duplicate_copy_posts_already_used_protocol_error() {
+        use std::os::{fd::AsFd, unix::net::UnixStream};
+
+        use smithay::reexports::wayland_server::{Display, Resource as _};
+        use wayland_client::{
+            Connection, Dispatch as ClientDispatch, Proxy, QueueHandle,
+            backend::{
+                Backend, ObjectData, ObjectId as ClientObjectId,
+                protocol::{Argument, Message},
+            },
+            protocol::{
+                wl_buffer as c_wl_buffer, wl_output as c_wl_output, wl_registry,
+                wl_shm as c_wl_shm, wl_shm_pool as c_wl_shm_pool,
+            },
+        };
+
+        use crate::state::ClientState;
+
+        struct NoopObjData;
+        impl ObjectData for NoopObjData {
+            fn event(
+                self: Arc<Self>,
+                _: &Backend,
+                _: Message<ClientObjectId, std::os::fd::OwnedFd>,
+            ) -> Option<Arc<dyn ObjectData>> {
+                None
+            }
+            fn destroyed(&self, _: ClientObjectId) {}
+        }
+
+        #[derive(Default)]
+        struct Probe {
+            shm: Option<c_wl_shm::WlShm>,
+            output: Option<c_wl_output::WlOutput>,
+            sc_global: Option<(u32, u32)>,
+        }
+        impl ClientDispatch<wl_registry::WlRegistry, ()> for Probe {
+            fn event(
+                s: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_shm" => s.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                        "wl_output" if s.output.is_none() => {
+                            s.output = Some(reg.bind(name, version.min(4), qh, ()));
+                        }
+                        "zwlr_screencopy_manager_v1" => s.sc_global = Some((name, version.min(3))),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl ClientDispatch<c_wl_shm::WlShm, ()> for Probe {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm::WlShm,
+                _: c_wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<c_wl_shm_pool::WlShmPool, ()> for Probe {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm_pool::WlShmPool,
+                _: c_wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<c_wl_buffer::WlBuffer, ()> for Probe {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_buffer::WlBuffer,
+                _: c_wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<c_wl_output::WlOutput, ()> for Probe {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_output::WlOutput,
+                _: c_wl_output::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-sc-already-used".to_owned(),
+            CoreSize::new(640, 480),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        state.headless_mode = true;
+
+        let (srv_sock, cli_sock) = UnixStream::pair().expect("pair");
+        let _cli = display
+            .handle()
+            .insert_client(srv_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(cli_sock).expect("conn");
+        let mut queue = conn.new_event_queue::<Probe>();
+        let qh = queue.handle();
+        let reg = conn.display().get_registry(&qh, ());
+        let mut probe = Probe::default();
+
+        for _ in 0..8 {
+            let _ = conn.flush();
+            display.dispatch_clients(&mut state).expect("srv dispatch");
+            display.flush_clients().expect("srv flush");
+            if let Some(g) = conn.prepare_read() {
+                let _ = g.read();
+            }
+            queue.dispatch_pending(&mut probe).expect("cli dispatch");
+        }
+
+        let (sc_name, sc_ver) = probe.sc_global.expect("screencopy global");
+        let out = probe.output.as_ref().expect("wl_output").clone();
+        let shm = probe.shm.as_ref().expect("wl_shm").clone();
+        let backend = conn.backend();
+
+        let mgr_id = backend
+            .send_request(
+                Message {
+                    sender_id: reg.id(),
+                    opcode: 0,
+                    args: [
+                        Argument::Uint(sc_name),
+                        Argument::Str(Some(Box::new(
+                            std::ffi::CString::new("zwlr_screencopy_manager_v1").expect("cstr"),
+                        ))),
+                        Argument::Uint(sc_ver),
+                        Argument::NewId(ClientObjectId::null()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(Arc::new(NoopObjData)),
+                Some((ZwlrScreencopyManagerV1::interface(), sc_ver)),
+            )
+            .expect("bind manager");
+
+        let frame_id = backend
+            .send_request(
+                Message {
+                    sender_id: mgr_id,
+                    opcode: 1, // capture_output_region
+                    args: [
+                        Argument::NewId(ClientObjectId::null()),
+                        Argument::Int(0),
+                        Argument::Object(out.id()),
+                        Argument::Int(0),
+                        Argument::Int(0),
+                        Argument::Int(32),
+                        Argument::Int(24),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(Arc::new(NoopObjData)),
+                Some((ZwlrScreencopyFrameV1::interface(), sc_ver)),
+            )
+            .expect("capture_output_region");
+
+        let buf_len = (32 * 24 * 4) as usize;
+        let mut shm_file = tempfile::tempfile().expect("shm file");
+        shm_file.write_all(&vec![0_u8; buf_len]).expect("zero shm");
+        let pool = shm.create_pool(shm_file.as_fd(), buf_len as i32, &qh, ());
+        let buf = pool.create_buffer(0, 32, 24, 32 * 4, c_wl_shm::Format::Argb8888, &qh, ());
+
+        // Send two Copy requests on the same frame before capture fulfillment.
+        for opcode in [0_u16, 2_u16] {
+            let _ = backend
+                .send_request(
+                    Message {
+                        sender_id: frame_id.clone(),
+                        opcode, // 0 = copy, 2 = copy_with_damage
+                        args: [Argument::Object(buf.id())].into_iter().collect(),
+                    },
+                    None,
+                    None,
+                )
+                .expect("send copy");
+        }
+
+        for _ in 0..8 {
+            let _ = conn.flush();
+            let _ = display.dispatch_clients(&mut state);
+            let _ = display.flush_clients();
+            if let Some(g) = conn.prepare_read() {
+                let _ = g.read();
+            }
+            let _ = queue.dispatch_pending(&mut probe);
+        }
+
+        let proto_err = conn
+            .protocol_error()
+            .expect("duplicate copy must trigger zwlr_screencopy_frame_v1 AlreadyUsed error");
+        assert_eq!(
+            proto_err.code,
+            zwlr_screencopy_frame_v1::Error::AlreadyUsed as u32
+        );
+        assert_eq!(proto_err.object_interface, "zwlr_screencopy_frame_v1");
+    }
+
+    #[test]
+    fn screencopy_dmabuf_flags_rejects_y_invert() {
+        use std::os::fd::OwnedFd;
+
+        use smithay::backend::allocator::{
+            Fourcc, Modifier,
+            dmabuf::{Dmabuf, DmabufFlags},
+        };
+
+        let make_dmabuf = |flags: DmabufFlags| {
+            let file = tempfile::tempfile().expect("temp dmabuf fd");
+            file.set_len(32 * 4 * 24).expect("size temp dmabuf");
+            let mut builder = Dmabuf::builder((32, 24), Fourcc::Argb8888, Modifier::Linear, flags);
+            assert!(builder.add_plane(OwnedFd::from(file), 0, 0, 32 * 4));
+            builder.build().expect("build dmabuf")
+        };
+
+        let normal = make_dmabuf(DmabufFlags::empty());
+        assert!(screencopy_dmabuf_flags_supported(&normal));
+
+        let inverted = make_dmabuf(DmabufFlags::Y_INVERT);
+        assert!(!screencopy_dmabuf_flags_supported(&inverted));
     }
 }

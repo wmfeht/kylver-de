@@ -2919,7 +2919,12 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         {
                             let _ = rt.logind.poll(&mut rt.state, true, Instant::now());
                         }
-                    } else if rt.state.capture.has_work_due()
+                    }
+
+                    // Drain any remaining capture work bypassed by Direct Scanout, `RetryLater`,
+                    // or multi-output VBlank skew (O(1) no-op when composited slots already
+                    // fulfilled all due captures).
+                    if rt.state.capture.has_work_due()
                         || rt.scene.capture_readback.in_flight_count() > 0
                     {
                         let any_hw_cursor_active = rt
