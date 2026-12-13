@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
 Name=Kylver Settings
-Comment=Configure Kylver appearance, bar, launcher, notifications, keybinds, and extensions
+Comment=Configure Kylver appearance, workspace, displays, input, audio, network, Bluetooth, power, and system settings
 Exec=kylver-settings
 Icon=preferences-system
 Terminal=false
 Categories=Settings;DesktopSettings;
 StartupWMClass=org.kylver.Settings
-Keywords=settings;preferences;theme;appearance;bar;launcher;notifications;keybinds;extensions;
+Keywords=settings;preferences;theme;appearance;bar;launcher;notifications;keybinds;extensions;display;monitor;night light;input;keyboard;mouse;touchpad;network;wifi;vpn;bluetooth;audio;sound;volume;power;battery;lock;startup;autostart;

@@ -2195,6 +2195,7 @@ mod tests {
         let mut calc_rt =
             CpuPanelRuntime::new(START_MENU_ID, calc_state, view::view, (1440.0, 900.0), 1.0)
                 .expect("create calculator cpu runtime");
+        assert_eq!(calc_rt.font_smoothing(), FontSmoothing::Off);
         let spec = StartMenu::surface_spec();
         let glass = calc_rt.runtime().state.glass_spec(&spec);
         let calc_meta = calc_rt
@@ -2202,6 +2203,14 @@ mod tests {
             .expect("step calculator frame")
             .expect("calculator frame commit");
         assert!(calc_meta.instance_count > 10);
+        assert!(
+            calc_rt.max_seen_atlas_row() > 0,
+            "calculator hero card must populate R8 CPU glyph atlas rows"
+        );
+        assert!(
+            calc_meta.atlas_dirty_y_end > calc_meta.atlas_dirty_y_start,
+            "calculator hero card must emit dirty R8 glyph atlas rows"
+        );
         assert!(
             calc_rt
                 .runtime()
@@ -2213,6 +2222,7 @@ mod tests {
             calc_rt.runtime().find(&row_element_key(0)).is_some(),
             "calculator card row must be laid out"
         );
+        calc_rt.on_frame_done(calc_meta.slot_idx, calc_meta.frame_seq);
 
         // 2. Command runner mode active (`> fir`) with header Run Command pill + completions.
         let mut cmd_state = StartMenuState::new(
@@ -2231,12 +2241,21 @@ mod tests {
         let mut cmd_rt =
             CpuPanelRuntime::new(START_MENU_ID, cmd_state, view::view, (1440.0, 900.0), 1.0)
                 .expect("create command-mode cpu runtime");
+        assert_eq!(cmd_rt.font_smoothing(), FontSmoothing::Off);
         let cmd_glass = cmd_rt.runtime().state.glass_spec(&spec);
         let cmd_meta = cmd_rt
             .step_frame(0.0, cmd_glass)
             .expect("step command-mode frame")
             .expect("command-mode frame commit");
         assert!(cmd_meta.instance_count > 10);
+        assert!(
+            cmd_rt.max_seen_atlas_row() > 0,
+            "command runner list must populate R8 CPU glyph atlas rows"
+        );
+        assert!(
+            cmd_meta.atlas_dirty_y_end > cmd_meta.atlas_dirty_y_start,
+            "command runner list must emit dirty R8 glyph atlas rows"
+        );
         assert!(
             cmd_rt
                 .runtime()
@@ -2248,6 +2267,7 @@ mod tests {
             cmd_rt.runtime().find(&row_element_key(0)).is_some(),
             "primary command row must be laid out"
         );
+        cmd_rt.on_frame_done(cmd_meta.slot_idx, cmd_meta.frame_seq);
     }
 
     #[test]
