@@ -528,6 +528,15 @@ impl ShellProtocolState {
         }
     }
 
+    /// Sends a fire-and-forget hardware or shell-modal command (`seq = 0`) to all live shell
+    /// managers over `kylver_shell_manager_v1.shell_command`.
+    ///
+    /// Using `seq = 0` instructs `kylver-shell` to execute the action natively without emitting a
+    /// `shell_reply` round-trip.
+    pub fn send_hardware_command(&mut self, target: &str, action: &str, args_json: &str) {
+        self.send_shell_command(0, target, action, args_json);
+    }
+
     /// Sends `gpu_reset()` to all live shell managers after host GPU recovery.
     pub fn send_gpu_reset(&mut self) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
@@ -3495,5 +3504,305 @@ mod tests {
         let after_locked_prev = client.snapshots.last().expect("snapshot after locked -1");
         assert_eq!(after_locked_prev.input.keyboard.active_index, 1);
         assert_eq!(after_locked_prev.input.keyboard.active_short_code, "DE");
+    }
+
+    #[test]
+    fn hardware_keys_lockscreen_allowlist_repeat_filtering_workspaces_and_keyboard_locks() {
+        use kylver_core::{Action, WindowId};
+        use kylver_luau::{KeybindOverrides, LockscreenKeybindPolicy};
+        use kylver_protocol::ipc::CompositorSnapshot;
+        use smithay::backend::input::{KeyState, Keycode};
+
+        #[derive(Default)]
+        struct HardwareShellClient {
+            manager: Option<ClientManager>,
+            shell_commands: Vec<(u32, String, String, String)>,
+            bar_commands: Vec<String>,
+            snapshots: Vec<CompositorSnapshot>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for HardwareShellClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                    && interface == "kylver_shell_manager_v1"
+                {
+                    state.manager =
+                        Some(registry.bind::<ClientManager, _, _>(name, version.min(5), qh, ()));
+                }
+            }
+        }
+
+        impl Dispatch<ClientManager, ()> for HardwareShellClient {
+            fn event(
+                state: &mut Self,
+                _: &ClientManager,
+                event: ClientManagerEvent,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    ClientManagerEvent::ShellCommand {
+                        seq,
+                        target,
+                        action,
+                        args_json,
+                    } => {
+                        state.shell_commands.push((seq, target, action, args_json));
+                    }
+                    ClientManagerEvent::BarCommand { action } => {
+                        state.bar_commands.push(action);
+                    }
+                    ClientManagerEvent::StateSnapshot { json_payload } => {
+                        if let Ok(snap) = serde_json::from_str::<CompositorSnapshot>(&json_payload)
+                        {
+                            state.snapshots.push(snap);
+                        }
+                    }
+                    ClientManagerEvent::StateSnapshotFd { memfd, byte_size } => {
+                        if let Ok(json_payload) = super::read_shell_reply_memfd(memfd, byte_size)
+                            && let Ok(snap) =
+                                serde_json::from_str::<CompositorSnapshot>(&json_payload)
+                        {
+                            state.snapshots.push(snap);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let workflows_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+        let mut display = Display::<KylverState>::new().expect("create display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-hw-keys-test".to_owned(),
+            kylver_core::Size::new(1280, 720),
+            false,
+            None,
+            Some(&workflows_root),
+            None,
+        )
+        .expect("init KylverState");
+        state.headless_mode = true;
+
+        let (srv, cli) = UnixStream::pair().expect("socket pair");
+        let _handle = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell");
+        let conn = Connection::from_socket(cli).expect("connect shell");
+        let mut queue = conn.new_event_queue::<HardwareShellClient>();
+        let qh = queue.handle();
+        let mut client = HardwareShellClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<HardwareShellClient>,
+                    client: &mut HardwareShellClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(client.manager.is_some(), "shell manager must bind");
+
+        // Linux evdev + 8 = XKB keycodes:
+        // Super_L = 125+8=133, Shift_L = 42+8=50, Return = 28+8=36, V = 47+8=55,
+        // '6'..'9' = 7..=10 + 8 = 15..=18,
+        // XF86AudioMute = 113+8=121, XF86AudioRaiseVolume = 115+8=123,
+        // XF86MonBrightnessUp = 225+8=233, CapsLock = 58+8=66, NumLock = 69+8=77.
+        const KEY_SUPER_L: u32 = 125 + 8;
+        const KEY_SHIFT_L: u32 = 42 + 8;
+        const KEY_RETURN: u32 = 28 + 8;
+        const KEY_V: u32 = 47 + 8;
+        const KEY_B: u32 = 48 + 8;
+        const KEY_P: u32 = 25 + 8;
+        const KEY_1: u32 = 2 + 8;
+        const KEY_6: u32 = 7 + 8;
+        const KEY_9: u32 = 10 + 8;
+        const KEY_MUTE: u32 = 113 + 8;
+        const KEY_VOL_UP: u32 = 115 + 8;
+        const KEY_BRIGHT_UP: u32 = 225 + 8;
+        const KEY_CAPSLOCK: u32 = 58 + 8;
+        const KEY_NUMLOCK: u32 = 69 + 8;
+
+        // 1. Mod+6..9 and Mod+Shift+9 work via handle_key_event on bundled workflows/keybinds.
+        let win_id = WindowId(42);
+        state.dispatch(Action::WindowAdded { id: win_id });
+        assert_eq!(state.core.active_workspace(), 1);
+        state.handle_key_event(Keycode::new(KEY_SUPER_L), KeyState::Pressed, 10);
+        state.handle_key_event(Keycode::new(KEY_6), KeyState::Pressed, 11);
+        state.handle_key_event(Keycode::new(KEY_6), KeyState::Released, 12);
+        assert_eq!(state.core.active_workspace(), 6);
+        state.handle_key_event(Keycode::new(KEY_1), KeyState::Pressed, 13);
+        state.handle_key_event(Keycode::new(KEY_1), KeyState::Released, 14);
+        assert_eq!(state.core.active_workspace(), 1);
+        state.handle_key_event(Keycode::new(KEY_SHIFT_L), KeyState::Pressed, 15);
+        state.handle_key_event(Keycode::new(KEY_9), KeyState::Pressed, 16);
+        state.handle_key_event(Keycode::new(KEY_9), KeyState::Released, 17);
+        state.handle_key_event(Keycode::new(KEY_SHIFT_L), KeyState::Released, 18);
+        state.handle_key_event(Keycode::new(KEY_SUPER_L), KeyState::Released, 19);
+        assert_eq!(state.core.workspace_window_order(9), vec![win_id]);
+
+        // 2. Hardware XF86 keys + Mod+Shift+B/P/V emit shell_command(seq=0) / bar_command with ZERO process spawns.
+        client.shell_commands.clear();
+        client.bar_commands.clear();
+        state.spawned_commands.clear();
+
+        // Press XF86AudioRaiseVolume + repeat while held (both must fire).
+        state.handle_key_event(Keycode::new(KEY_VOL_UP), KeyState::Pressed, 20);
+        state.handle_key_event(Keycode::new(KEY_VOL_UP), KeyState::Pressed, 21);
+        state.handle_key_event(Keycode::new(KEY_VOL_UP), KeyState::Released, 22);
+
+        // Press XF86AudioMute + repeat while held (only initial press fires).
+        state.handle_key_event(Keycode::new(KEY_MUTE), KeyState::Pressed, 23);
+        state.handle_key_event(Keycode::new(KEY_MUTE), KeyState::Pressed, 24);
+        state.handle_key_event(Keycode::new(KEY_MUTE), KeyState::Released, 25);
+
+        // Press XF86MonBrightnessUp.
+        state.handle_key_event(Keycode::new(KEY_BRIGHT_UP), KeyState::Pressed, 26);
+        state.handle_key_event(Keycode::new(KEY_BRIGHT_UP), KeyState::Released, 27);
+
+        // Press Mod+Shift+B (bar toggle) and Mod+Shift+P (power menu).
+        state.handle_key_event(Keycode::new(KEY_SUPER_L), KeyState::Pressed, 28);
+        state.handle_key_event(Keycode::new(KEY_SHIFT_L), KeyState::Pressed, 29);
+        state.handle_key_event(Keycode::new(KEY_B), KeyState::Pressed, 30);
+        state.handle_key_event(Keycode::new(KEY_B), KeyState::Released, 31);
+        state.handle_key_event(Keycode::new(KEY_P), KeyState::Pressed, 32);
+        state.handle_key_event(Keycode::new(KEY_P), KeyState::Released, 33);
+        state.handle_key_event(Keycode::new(KEY_SHIFT_L), KeyState::Released, 34);
+        state.handle_key_event(Keycode::new(KEY_SUPER_L), KeyState::Released, 35);
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            state.spawned_commands.is_empty(),
+            "hardware & shell keys must NEVER spawn OS processes: {:?}",
+            state.spawned_commands
+        );
+        assert_eq!(client.bar_commands, vec!["toggle".to_owned()]);
+        assert_eq!(
+            client.shell_commands,
+            vec![
+                (
+                    0,
+                    "audio".to_owned(),
+                    "volume-step".to_owned(),
+                    "[5]".to_owned()
+                ),
+                (
+                    0,
+                    "audio".to_owned(),
+                    "volume-step".to_owned(),
+                    "[5]".to_owned()
+                ),
+                (
+                    0,
+                    "audio".to_owned(),
+                    "toggle-mute".to_owned(),
+                    "[]".to_owned()
+                ),
+                (
+                    0,
+                    "brightness".to_owned(),
+                    "display-step".to_owned(),
+                    "[5]".to_owned()
+                ),
+                (
+                    0,
+                    "luau-modal".to_owned(),
+                    "open".to_owned(),
+                    r#"["menu.power",{}]"#.to_owned()
+                ),
+            ]
+        );
+
+        // 3. Caps Lock & Num Lock toggles update CompositorSnapshot.keyboard_locks and push snapshots.
+        assert!(!state.keyboard_locks.caps_lock && !state.keyboard_locks.num_lock);
+        state.handle_key_event(Keycode::new(KEY_CAPSLOCK), KeyState::Pressed, 40);
+        state.handle_key_event(Keycode::new(KEY_CAPSLOCK), KeyState::Released, 41);
+        state.handle_key_event(Keycode::new(KEY_NUMLOCK), KeyState::Pressed, 42);
+        state.handle_key_event(Keycode::new(KEY_NUMLOCK), KeyState::Released, 43);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.keyboard_locks.caps_lock);
+        assert!(state.keyboard_locks.num_lock);
+        let latest_snap = client.snapshots.last().expect("snapshot after lock keys");
+        assert!(latest_snap.keyboard_locks.caps_lock);
+        assert!(latest_snap.keyboard_locks.num_lock);
+
+        // 4. Locked session: XF86AudioMute passes when enabled, blocked when allow_audio_keys = false,
+        //    while Mod+Return and Mod+Shift+V are strictly blocked.
+        state.dispatch(Action::LockSession);
+        assert!(state.is_session_locked());
+        client.shell_commands.clear();
+        state.spawned_commands.clear();
+
+        // Allowed audio mute while locked.
+        state.handle_key_event(Keycode::new(KEY_MUTE), KeyState::Pressed, 50);
+        state.handle_key_event(Keycode::new(KEY_MUTE), KeyState::Released, 51);
+
+        // Blocked Mod+Return and Mod+Shift+V while locked.
+        state.handle_key_event(Keycode::new(KEY_SUPER_L), KeyState::Pressed, 52);
+        state.handle_key_event(Keycode::new(KEY_RETURN), KeyState::Pressed, 53);
+        state.handle_key_event(Keycode::new(KEY_RETURN), KeyState::Released, 54);
+        state.handle_key_event(Keycode::new(KEY_SHIFT_L), KeyState::Pressed, 55);
+        state.handle_key_event(Keycode::new(KEY_V), KeyState::Pressed, 56);
+        state.handle_key_event(Keycode::new(KEY_V), KeyState::Released, 57);
+        state.handle_key_event(Keycode::new(KEY_SHIFT_L), KeyState::Released, 58);
+        state.handle_key_event(Keycode::new(KEY_SUPER_L), KeyState::Released, 59);
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            state.spawned_commands.is_empty(),
+            "Mod+Return must be blocked while locked"
+        );
+        assert_eq!(
+            client.shell_commands,
+            vec![(
+                0,
+                "audio".to_owned(),
+                "toggle-mute".to_owned(),
+                "[]".to_owned()
+            )],
+            "only allowlisted XF86AudioMute should dispatch while locked"
+        );
+
+        // Disable allow_audio_keys in workflow overrides -> XF86AudioMute must now be blocked too!
+        client.shell_commands.clear();
+        state.workflow_registry.set_overrides(KeybindOverrides {
+            lockscreen: LockscreenKeybindPolicy {
+                allow_audio_keys: false,
+                allow_media_keys: true,
+                allow_brightness_keys: true,
+            },
+            ..KeybindOverrides::default()
+        });
+        state.handle_key_event(Keycode::new(KEY_MUTE), KeyState::Pressed, 60);
+        state.handle_key_event(Keycode::new(KEY_MUTE), KeyState::Released, 61);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            client.shell_commands.is_empty(),
+            "XF86AudioMute must be blocked while locked when allow_audio_keys = false"
+        );
     }
 }

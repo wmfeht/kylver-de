@@ -11,12 +11,13 @@ use rune::{El, row, text};
 use crate::controls::{
     BadgeTone, Range, RowSpec, action_button, badge_pill, group_card, icon_button,
     keybind_capture_button, keyed_number_stepper, mono_font, option_row, section_heading,
+    switch_row,
 };
 use crate::host::KeybindEntry;
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the Keybinds page.
-pub const SEARCH_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind resize step pixels keybinds.toml keybinds.luau workflow shell apps windows layout workspaces session conflict reset reload";
+pub const SEARCH_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind resize step pixels keybinds.toml keybinds.luau workflow shell apps windows layout workspaces session conflict reset reload hardware media audio volume mute mic brightness keyboard backlight system overlays lock lockscreen clipboard emoji theme power menu bar toggle notifications dnd cheatsheet";
 
 const PAGE_WIDE_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind conflict";
 
@@ -81,7 +82,8 @@ pub fn build(state: &SettingsState) -> Vec<El> {
 
     if matches("reset all keybinds defaults restore keybinds.toml") {
         let has_overrides = state.keybinds.iter().any(|kb| kb.overridden)
-            || state.resize_step_px != DEFAULT_RESIZE_STEP_PX;
+            || state.resize_step_px != DEFAULT_RESIZE_STEP_PX
+            || !state.lockscreen_keybind_policy.is_default();
         out.push(
             row()
                 .w_full()
@@ -169,6 +171,30 @@ fn category_section(
                 "Switch to workspace 1–9 or move the focused window with Shift. Customize in keybinds.luau.",
             ),
             summary,
+        )));
+    }
+
+    if category == KeybindCategory::HardwareMedia
+        && matches(
+            "hardware media audio volume mute mic brightness keyboard backlight lock screen lockscreen allow keys keybinds.toml",
+        )
+    {
+        let policy = state.lockscreen_keybind_policy;
+        let checked =
+            policy.allow_audio_keys || policy.allow_media_keys || policy.allow_brightness_keys;
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "keybinds-lockscreen-hardware-keys",
+                "Allow media & brightness keys on lock screen",
+                "Permit volume, mute, media transport, and backlight keys while the session is locked.",
+            )
+            .overridden(!policy.is_default()),
+            checked,
+            |s, enabled, _| {
+                s.cancel_recording_keybind();
+                s.set_lockscreen_hardware_keys_allowed(enabled);
+            },
         )));
     }
 

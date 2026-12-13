@@ -1732,8 +1732,15 @@ mod tests {
             assert_eq!(trigger("Mod+Shift+F", ctx), vec![Action::ToggleFullscreen]);
             assert_eq!(trigger("Mod+V", ctx), vec![Action::ToggleFocusedFloating]);
             assert_eq!(
-                trigger("Mod+Shift+V", ctx),
+                trigger("Mod+Ctrl+V", ctx),
                 vec![Action::SwitchFocusBetweenFloatingAndTiling]
+            );
+            assert_eq!(
+                trigger("Mod+Shift+V", ctx),
+                vec![Action::OpenShellModal {
+                    modal_id: "kylver.clipboard".to_owned(),
+                    args_json: None,
+                }]
             );
             assert_eq!(
                 trigger("Mod+Prior", ctx),
@@ -1775,14 +1782,25 @@ mod tests {
                 }]
             );
             assert_eq!(trigger("Mod+1", ctx), vec![Action::SwitchWorkspace(1)]);
+            assert_eq!(trigger("Mod+9", ctx), vec![Action::SwitchWorkspace(9)]);
             assert_eq!(
                 trigger("Mod+Shift+3", ctx),
                 vec![Action::MoveFocusedToWorkspace(3)]
             );
+            assert_eq!(
+                trigger("Mod+Shift+9", ctx),
+                vec![Action::MoveFocusedToWorkspace(9)]
+            );
             assert_eq!(trigger("Mod+Tab", ctx), vec![Action::FocusNext]);
             assert_eq!(trigger("Mod+Shift+Tab", ctx), vec![Action::FocusPrev]);
             assert_eq!(trigger("Mod+Shift+Return", ctx), vec![Action::SwapMaster]);
-            assert_eq!(trigger("Mod+Shift+E", ctx), vec![Action::Quit]);
+            assert_eq!(
+                trigger("Mod+Shift+E", ctx),
+                vec![Action::OpenShellModal {
+                    modal_id: "menu.confirm".to_owned(),
+                    args_json: Some(r#"{"action":"logout"}"#.to_owned()),
+                }]
+            );
         }
 
         // Layout-aware arrows & Mod+F

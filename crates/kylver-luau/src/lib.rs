@@ -58,6 +58,7 @@ pub use view_node::{
 pub use watcher::{PluginWatcher, ReloadEvent};
 pub use workflow::{
     DEFAULT_KEYBINDS_WORKFLOW_ID, LuauWorkflowPlugin, WorkflowContext, WorkflowRegistry,
+    action_allowed_when_locked, action_allowed_when_locked_with_policy, action_is_repeatable,
 };
 
 #[cfg(test)]
