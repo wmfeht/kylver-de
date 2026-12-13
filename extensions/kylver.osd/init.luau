@@ -1,6 +1,9 @@
 --!strict
 -- kylver.osd
--- Transient bottom-center floating HUD pill for volume, brightness, and OSD events.
+-- Transient bottom-center floating HUD pill for multi-domain reactive OSD
+-- feedback (speaker volume, microphone, display & keyboard brightness, XKB
+-- keyboard layout, Caps/Num Lock, power profile, and Night Light) plus
+-- imperative OSD topics and IPC actions.
 -- Returns `nil` from `render_hud` while inactive for zero idle HUD overhead.
 
 local TOPIC_SHOW = "osd.show"
@@ -9,9 +12,38 @@ local TOPIC_BRIGHTNESS = "osd.brightness"
 local TOPIC_CLOSE = "osd.close"
 local TOPIC_HIDE = "osd.hide"
 
+local NIGHT_LIGHT_MIN_K = 2000
+local NIGHT_LIGHT_MAX_K = 6500
+
 type OsdConfig = {
 	timeout_ms: number,
 	bottom_margin: number,
+	show_volume: boolean,
+	show_mic: boolean,
+	show_brightness: boolean,
+	show_kbd_brightness: boolean,
+	show_kbd_layout: boolean,
+	show_lock_keys: boolean,
+	show_power_profile: boolean,
+	show_night_light: boolean,
+}
+
+type DomainTracker = {
+	hydrated: boolean,
+	last_fingerprint: string?,
+	was_available: boolean,
+}
+
+type DomainTrackers = {
+	volume: DomainTracker,
+	mic: DomainTracker,
+	brightness: DomainTracker,
+	kbd_brightness: DomainTracker,
+	kbd_layout: DomainTracker,
+	caps_lock: DomainTracker,
+	num_lock: DomainTracker,
+	power_profile: DomainTracker,
+	night_light: DomainTracker,
 }
 
 type OsdState = {
@@ -26,9 +58,7 @@ type OsdState = {
 	muted: boolean,
 	timeout_ms: number,
 	timer_id: string?,
-	audio_initialized: boolean,
-	last_sink_pct: number?,
-	last_sink_muted: boolean?,
+	trackers: DomainTrackers,
 }
 
 local M = {}
@@ -50,6 +80,14 @@ local ICON_MAP: { [string]: string } = {
 	["display"] = "󰍹",
 	["keyboard-brightness"] = "󰌌",
 	["keyboard"] = "󰌌",
+	["caps-lock"] = "󰪛",
+	["num-lock"] = "󰎠",
+	["power-saver"] = "󰌪",
+	["power-balanced"] = "󰾅",
+	["power-performance"] = "󰓅",
+	["power-profile"] = "󰾅",
+	["night-light"] = "󰖔",
+	["night_light"] = "󰖔",
 	["touchpad"] = "󰟸",
 	["audio-output"] = "󰓃",
 	["headphones"] = "󰋋",
@@ -61,6 +99,32 @@ local ICON_MAP: { [string]: string } = {
 	["media-previous"] = "󰒮",
 	["power"] = "󰐥",
 }
+
+local function new_tracker(): DomainTracker
+	return {
+		hydrated = false,
+		last_fingerprint = nil,
+		was_available = false,
+	}
+end
+
+local function update_domain(tracker: DomainTracker, available: boolean, fingerprint: string): boolean
+	if not available then
+		tracker.was_available = false
+		return false
+	end
+	if not tracker.hydrated or not tracker.was_available then
+		tracker.hydrated = true
+		tracker.was_available = true
+		tracker.last_fingerprint = fingerprint
+		return false
+	end
+	if tracker.last_fingerprint == fingerprint then
+		return false
+	end
+	tracker.last_fingerprint = fingerprint
+	return true
+end
 
 local function is_muted_icon_key(key: string): boolean
 	return key == "volume-muted"
@@ -95,6 +159,14 @@ local function resolve_glyph(
 	if lower == "mic" or lower == "microphone" then
 		return if muted then "󰍭" else "󰍬"
 	end
+	if lower == "brightness" then
+		if has_progress and percent <= 33 then
+			return "󰃞"
+		elseif has_progress and percent <= 66 then
+			return "󰃟"
+		end
+		return "󰃠"
+	end
 	local mapped = ICON_MAP[lower]
 	if mapped ~= nil then
 		return mapped
@@ -127,12 +199,28 @@ local function parse_number(v: any): number?
 	return nil
 end
 
+local function parse_bool(v: any, default_val: boolean): boolean
+	if type(v) == "boolean" then
+		return v
+	end
+	return default_val
+end
+
 local function normalize_config(raw: any, base: OsdConfig?): OsdConfig
-	local cfg = if type(raw) == "table" then raw else {}
-	local b: OsdConfig = base or {
-		timeout_ms = 1500,
-		bottom_margin = 67,
-	}
+	local cfg: { [string]: any } = if type(raw) == "table" then (raw :: { [string]: any }) else {}
+	local b: OsdConfig = base
+		or {
+			timeout_ms = 1500,
+			bottom_margin = 67,
+			show_volume = true,
+			show_mic = true,
+			show_brightness = true,
+			show_kbd_brightness = true,
+			show_kbd_layout = true,
+			show_lock_keys = true,
+			show_power_profile = true,
+			show_night_light = true,
+		}
 	local timeout_ms = parse_number(cfg.timeout_ms)
 	local bottom_margin = parse_number(cfg.bottom_margin)
 	return {
@@ -140,6 +228,14 @@ local function normalize_config(raw: any, base: OsdConfig?): OsdConfig
 		bottom_margin = if bottom_margin ~= nil
 			then math.clamp(math.floor(bottom_margin + 0.5), 0, 400)
 			else b.bottom_margin,
+		show_volume = parse_bool(cfg.show_volume, b.show_volume),
+		show_mic = parse_bool(cfg.show_mic, b.show_mic),
+		show_brightness = parse_bool(cfg.show_brightness, b.show_brightness),
+		show_kbd_brightness = parse_bool(cfg.show_kbd_brightness, b.show_kbd_brightness),
+		show_kbd_layout = parse_bool(cfg.show_kbd_layout, b.show_kbd_layout),
+		show_lock_keys = parse_bool(cfg.show_lock_keys, b.show_lock_keys),
+		show_power_profile = parse_bool(cfg.show_power_profile, b.show_power_profile),
+		show_night_light = parse_bool(cfg.show_night_light, b.show_night_light),
 	}
 end
 
@@ -242,24 +338,24 @@ local function show_osd(state: OsdState, raw_payload: any, default_icon: string?
 	end
 end
 
-local function extract_default_sink_reading(snap: any): (number?, boolean?)
-	if type(snap) ~= "table" or type(snap.sinks) ~= "table" then
+local function extract_audio_device_reading(list: any, default_id_raw: any): (number?, boolean?)
+	if type(list) ~= "table" then
 		return nil, nil
 	end
-	local target_id = if type(snap.default_sink_id) == "number" then math.floor(snap.default_sink_id) else nil
+	local target_id = if type(default_id_raw) == "number" then math.floor(default_id_raw) else nil
 	local chosen: any = nil
-	for _, s in ipairs(snap.sinks) do
-		if type(s) == "table" then
-			if target_id ~= nil and s.id == target_id then
-				chosen = s
+	for _, dev in ipairs(list :: { any }) do
+		if type(dev) == "table" then
+			if target_id ~= nil and dev.id == target_id then
+				chosen = dev
 				break
-			elseif s.is_default == true and chosen == nil then
-				chosen = s
+			elseif dev.is_default == true and chosen == nil then
+				chosen = dev
 			end
 		end
 	end
 	if chosen == nil then
-		chosen = snap.sinks[1]
+		chosen = (list :: { any })[1]
 	end
 	if type(chosen) ~= "table" then
 		return nil, nil
@@ -273,9 +369,408 @@ local function extract_default_sink_reading(snap: any): (number?, boolean?)
 	return pct, chosen.muted == true
 end
 
+local function extract_default_sink_reading(snap: any): (number?, boolean?)
+	if type(snap) ~= "table" then
+		return nil, nil
+	end
+	return extract_audio_device_reading((snap :: any).sinks, (snap :: any).default_sink_id)
+end
+
+local function extract_default_source_reading(snap: any): (number?, boolean?)
+	if type(snap) ~= "table" then
+		return nil, nil
+	end
+	return extract_audio_device_reading((snap :: any).sources, (snap :: any).default_source_id)
+end
+
+local function handle_pipewire_snapshot(state: OsdState, raw_snap: any, emit: boolean): boolean
+	if type(raw_snap) ~= "table" then
+		return false
+	end
+	local snap = raw_snap :: { [string]: any }
+	if snap.available == false then
+		update_domain(state.trackers.volume, false, "")
+		update_domain(state.trackers.mic, false, "")
+		return false
+	end
+
+	local showed = false
+	if type(snap.sinks) == "table" then
+		local sink_pct, sink_muted = extract_default_sink_reading(snap)
+		if sink_pct ~= nil then
+			local muted_bool = sink_muted == true
+			local fp = string.format("%d:%d", sink_pct, if muted_bool then 1 else 0)
+			if update_domain(state.trackers.volume, true, fp) and emit and state.config.show_volume then
+				show_osd(state, {
+					icon = "volume",
+					label = if muted_bool then "Muted" else "Volume",
+					percent = sink_pct,
+					muted = muted_bool,
+				}, "volume")
+				showed = true
+			end
+		else
+			update_domain(state.trackers.volume, false, "")
+		end
+	end
+
+	if type(snap.sources) == "table" then
+		local src_pct, src_muted = extract_default_source_reading(snap)
+		if src_pct ~= nil then
+			local muted_bool = src_muted == true
+			local fp = string.format("%d:%d", src_pct, if muted_bool then 1 else 0)
+			if update_domain(state.trackers.mic, true, fp) and emit and state.config.show_mic then
+				show_osd(state, {
+					icon = "mic",
+					label = if muted_bool then "Mic Muted" else "Microphone",
+					percent = src_pct,
+					muted = muted_bool,
+				}, "mic")
+				showed = true
+			end
+		else
+			update_domain(state.trackers.mic, false, "")
+		end
+	end
+
+	return showed
+end
+
+local function handle_night_light_reading(
+	state: OsdState,
+	available: boolean,
+	enabled: boolean,
+	kelvin_raw: any,
+	emit: boolean
+): boolean
+	if not available then
+		update_domain(state.trackers.night_light, false, "")
+		return false
+	end
+	local kelvin_num = parse_number(kelvin_raw)
+	local kelvin = if kelvin_num ~= nil then math.clamp(math.floor(kelvin_num + 0.5), 1000, 10000) else 4000
+	local fp = if enabled then string.format("on:%d", kelvin) else "off"
+	if update_domain(state.trackers.night_light, true, fp) and emit and state.config.show_night_light then
+		if enabled then
+			local clamped_k = math.clamp(kelvin, NIGHT_LIGHT_MIN_K, NIGHT_LIGHT_MAX_K)
+			local pct = math.clamp(
+				math.floor(
+					((clamped_k - NIGHT_LIGHT_MIN_K) * 100 / (NIGHT_LIGHT_MAX_K - NIGHT_LIGHT_MIN_K)) + 0.5
+				),
+				0,
+				100
+			)
+			show_osd(state, {
+				icon = "night-light",
+				label = "Night Light",
+				percent = pct,
+				progress_text = string.format("%dK", kelvin),
+				muted = false,
+			}, "night-light")
+		else
+			show_osd(state, {
+				icon = "night-light",
+				label = "Night Light Off",
+				muted = true,
+			}, "night-light")
+		end
+		return true
+	end
+	return false
+end
+
+local function handle_monitor_snapshot(state: OsdState, raw_snap: any, emit: boolean): boolean
+	if type(raw_snap) ~= "table" then
+		return false
+	end
+	local snap = raw_snap :: { [string]: any }
+	if snap.available == false then
+		update_domain(state.trackers.brightness, false, "")
+		update_domain(state.trackers.kbd_brightness, false, "")
+		update_domain(state.trackers.night_light, false, "")
+		return false
+	end
+
+	local showed = false
+	if type(snap.display_backlight) == "table" then
+		local db = snap.display_backlight :: { [string]: any }
+		local pct_num = parse_number(db.percent)
+		if db.available == true and pct_num ~= nil then
+			local pct = math.clamp(math.floor(pct_num + 0.5), 0, 100)
+			if update_domain(state.trackers.brightness, true, tostring(pct)) and emit and state.config.show_brightness then
+				show_osd(state, {
+					icon = "brightness",
+					label = "Brightness",
+					percent = pct,
+					muted = false,
+				}, "brightness")
+				showed = true
+			end
+		else
+			update_domain(state.trackers.brightness, false, "")
+		end
+	end
+
+	if type(snap.kbd_backlight) == "table" then
+		local kb = snap.kbd_backlight :: { [string]: any }
+		local pct_num = parse_number(kb.percent)
+		if kb.available == true and pct_num ~= nil then
+			local pct = math.clamp(math.floor(pct_num + 0.5), 0, 100)
+			if
+				update_domain(state.trackers.kbd_brightness, true, tostring(pct))
+				and emit
+				and state.config.show_kbd_brightness
+			then
+				show_osd(state, {
+					icon = "keyboard-brightness",
+					label = "Keyboard",
+					percent = pct,
+					muted = false,
+				}, "keyboard-brightness")
+				showed = true
+			end
+		else
+			update_domain(state.trackers.kbd_brightness, false, "")
+		end
+	end
+
+	if snap.night_light_available == false then
+		update_domain(state.trackers.night_light, false, "")
+	elseif type(snap.night_light_enabled) == "boolean" then
+		if handle_night_light_reading(state, true, snap.night_light_enabled, snap.night_light_kelvin, emit) then
+			showed = true
+		end
+	end
+
+	return showed
+end
+
+local function handle_kbd_layout(state: OsdState, raw_kb: any, available: boolean, emit: boolean): boolean
+	if not available then
+		update_domain(state.trackers.kbd_layout, false, "")
+		return false
+	end
+	if type(raw_kb) ~= "table" then
+		return false
+	end
+	local kb = raw_kb :: { [string]: any }
+	if kb.available == false then
+		update_domain(state.trackers.kbd_layout, false, "")
+		return false
+	end
+
+	local short = if type(kb.active_short_code) == "string"
+		then kb.active_short_code
+		elseif type(kb.short) == "string" then kb.short
+		else ""
+	local name = if type(kb.active_name) == "string"
+		then kb.active_name
+		elseif type(kb.name) == "string" then kb.name
+		else ""
+	local idx = parse_number(kb.active_index)
+	if idx == nil then
+		idx = parse_number(kb.index)
+	end
+
+	if short == "" and name == "" and idx ~= nil and type(kb.layouts) == "table" then
+		local target = math.floor(idx)
+		local layouts = kb.layouts :: { any }
+		local entry: any = layouts[target + 1]
+		if type(entry) ~= "table" then
+			for _, item in ipairs(layouts) do
+				if type(item) == "table" and item.index == target then
+					entry = item
+					break
+				end
+			end
+		end
+		if type(entry) == "table" then
+			if type(entry.short_code) == "string" then
+				short = entry.short_code
+			elseif type(entry.short) == "string" then
+				short = entry.short
+			end
+			if type(entry.name) == "string" then
+				name = entry.name
+			end
+		end
+	end
+
+	if short == "" and name == "" and idx == nil then
+		return false
+	end
+
+	local fp = string.format("%s|%s|%s", if idx ~= nil then tostring(math.floor(idx)) else "", short, name)
+	if update_domain(state.trackers.kbd_layout, true, fp) and emit and state.config.show_kbd_layout then
+		local label: string
+		if short ~= "" and name ~= "" and string.lower(short) ~= string.lower(name) then
+			label = short .. " · " .. name
+		elseif name ~= "" then
+			label = name
+		elseif short ~= "" then
+			label = short
+		else
+			label = "Layout " .. tostring(if idx ~= nil then math.floor(idx) + 1 else 1)
+		end
+		show_osd(state, {
+			icon = "keyboard",
+			label = label,
+			muted = false,
+		}, "keyboard")
+		return true
+	end
+	return false
+end
+
+local function handle_compositor_snapshot(state: OsdState, raw_snap: any, emit: boolean): boolean
+	if type(raw_snap) ~= "table" then
+		return false
+	end
+	local snap = raw_snap :: { [string]: any }
+	if snap.connected == false or snap.shell_connected == false then
+		update_domain(state.trackers.kbd_layout, false, "")
+		update_domain(state.trackers.caps_lock, false, "")
+		update_domain(state.trackers.num_lock, false, "")
+		update_domain(state.trackers.night_light, false, "")
+		return false
+	end
+
+	local showed = false
+	local kb: any = nil
+	if type(snap.input) == "table" and type((snap.input :: any).keyboard) == "table" then
+		kb = (snap.input :: any).keyboard
+	elseif type(snap.xkb_layout) == "table" then
+		kb = snap.xkb_layout
+	end
+	if kb ~= nil then
+		if handle_kbd_layout(state, kb, true, emit) then
+			showed = true
+		end
+	end
+
+	if type(snap.keyboard_locks) == "table" then
+		local locks = snap.keyboard_locks :: { [string]: any }
+		if type(locks.caps_lock) == "boolean" then
+			local caps_on: boolean = locks.caps_lock
+			if
+				update_domain(state.trackers.caps_lock, true, if caps_on then "1" else "0")
+				and emit
+				and state.config.show_lock_keys
+			then
+				show_osd(state, {
+					icon = "caps-lock",
+					label = if caps_on then "Caps Lock On" else "Caps Lock Off",
+					muted = not caps_on,
+				}, "caps-lock")
+				showed = true
+			end
+		end
+		if type(locks.num_lock) == "boolean" then
+			local num_on: boolean = locks.num_lock
+			if
+				update_domain(state.trackers.num_lock, true, if num_on then "1" else "0")
+				and emit
+				and state.config.show_lock_keys
+			then
+				show_osd(state, {
+					icon = "num-lock",
+					label = if num_on then "Num Lock On" else "Num Lock Off",
+					muted = not num_on,
+				}, "num-lock")
+				showed = true
+			end
+		end
+	end
+
+	if type(snap.night_light) == "table" then
+		local nl = snap.night_light :: { [string]: any }
+		if nl.available == false then
+			update_domain(state.trackers.night_light, false, "")
+		elseif type(nl.enabled) == "boolean" then
+			local nl_kelvin: any = if nl.enabled
+				then (nl.effective_kelvin or nl.target_night_kelvin or nl.kelvin)
+				else (nl.target_night_kelvin or nl.effective_kelvin or nl.kelvin)
+			if handle_night_light_reading(state, true, nl.enabled, nl_kelvin, emit) then
+				showed = true
+			end
+		end
+	elseif type(snap.monitor) == "table" then
+		local mon = snap.monitor :: { [string]: any }
+		if type(mon.night_light_enabled) == "boolean" then
+			if handle_night_light_reading(state, true, mon.night_light_enabled, mon.night_light_kelvin, emit) then
+				showed = true
+			end
+		end
+	end
+
+	return showed
+end
+
+local function resolve_power_profile_display(profile: string): (string, string, string)
+	local lower = string.lower(profile)
+	if lower == "power-saver" then
+		return "power-saver", "󰌪", "Power Saver"
+	elseif lower == "balanced" then
+		return "power-balanced", "󰾅", "Balanced"
+	elseif lower == "performance" then
+		return "power-performance", "󰓅", "Performance"
+	end
+	return "power-profile", "󰾅", profile
+end
+
+local function handle_power_snapshot(state: OsdState, raw_snap: any, emit: boolean): boolean
+	if type(raw_snap) ~= "table" then
+		return false
+	end
+	local snap = raw_snap :: { [string]: any }
+	if snap.available == false then
+		update_domain(state.trackers.power_profile, false, "")
+		return false
+	end
+
+	local active: string? = nil
+	local prof_available = true
+	if type(snap.power_profiles) == "table" then
+		local pp = snap.power_profiles :: { [string]: any }
+		if pp.available == false then
+			prof_available = false
+		elseif type(pp.active_profile) == "string" and pp.active_profile ~= "" then
+			active = pp.active_profile
+		else
+			prof_available = false
+		end
+	elseif type(snap.active_profile) == "string" and snap.active_profile ~= "" then
+		active = snap.active_profile
+	else
+		return false
+	end
+
+	if not prof_available or active == nil then
+		update_domain(state.trackers.power_profile, false, "")
+		return false
+	end
+
+	local fp = string.lower(active)
+	if update_domain(state.trackers.power_profile, true, fp) and emit and state.config.show_power_profile then
+		local icon, glyph, label = resolve_power_profile_display(active)
+		show_osd(state, {
+			icon = icon,
+			glyph = glyph,
+			label = label,
+			muted = false,
+		}, icon)
+		return true
+	end
+	return false
+end
+
 function M.init(ctx: InitCtx): OsdState
 	pcall(shell.on, "osd.*")
 	pcall(shell.pipewire.on_change)
+	pcall(shell.on, "monitor.changed")
+	pcall(shell.compositor.on_change)
+	pcall(shell.on, "compositor.keyboard_layout_changed")
+	pcall(shell.power.on_change)
 	pcall(shell.ipc.register, "osd")
 	pcall(shell.ui.set_input_mode, "none")
 
@@ -292,19 +787,90 @@ function M.init(ctx: InitCtx): OsdState
 		muted = false,
 		timeout_ms = cfg.timeout_ms,
 		timer_id = nil,
-		audio_initialized = false,
-		last_sink_pct = nil,
-		last_sink_muted = nil,
+		trackers = {
+			volume = new_tracker(),
+			mic = new_tracker(),
+			brightness = new_tracker(),
+			kbd_brightness = new_tracker(),
+			kbd_layout = new_tracker(),
+			caps_lock = new_tracker(),
+			num_lock = new_tracker(),
+			power_profile = new_tracker(),
+			night_light = new_tracker(),
+		},
 	}
 
-	local ok_pw, snap = pcall(shell.pipewire.audio_status)
-	if ok_pw and type(snap) == "table" then
-		local pct, muted = extract_default_sink_reading(snap)
-		if pct ~= nil then
-			state.last_sink_pct = pct
-			state.last_sink_muted = muted
-			state.audio_initialized = true
+	-- Seed initial baselines synchronously without emitting startup OSD pills.
+	local ok_pw, pw_snap = pcall(shell.pipewire.audio_status)
+	if ok_pw then
+		handle_pipewire_snapshot(state, pw_snap, false)
+	end
+
+	local ok_bri, bri_info = pcall(shell.compositor.brightness_get)
+	if ok_bri and type(bri_info) == "table" then
+		local info = bri_info :: { [string]: any }
+		local pct_num = parse_number(info.percent)
+		if info.available == true and pct_num ~= nil then
+			local pct = math.clamp(math.floor(pct_num + 0.5), 0, 100)
+			update_domain(state.trackers.brightness, true, tostring(pct))
 		end
+	end
+
+	local ok_kbd, kbd_info = pcall(shell.compositor.kbd_brightness_get)
+	if ok_kbd and type(kbd_info) == "table" then
+		local info = kbd_info :: { [string]: any }
+		local pct_num = parse_number(info.percent)
+		if info.available == true and pct_num ~= nil then
+			local pct = math.clamp(math.floor(pct_num + 0.5), 0, 100)
+			update_domain(state.trackers.kbd_brightness, true, tostring(pct))
+		end
+	end
+
+	local ok_nl, nl_info = pcall(shell.compositor.night_light_get)
+	if ok_nl and type(nl_info) == "table" then
+		local info = nl_info :: { [string]: any }
+		if type(info.enabled) == "boolean" and info.available ~= false then
+			local nl_kelvin: any = if info.enabled
+				then (info.effective_kelvin or info.target_night_kelvin or info.kelvin)
+				else (info.target_night_kelvin or info.effective_kelvin or info.kelvin)
+			handle_night_light_reading(state, true, info.enabled, nl_kelvin, false)
+		end
+	end
+
+	local ok_comp, comp_snap = pcall(shell.compositor.snapshot)
+	if ok_comp and type(comp_snap) == "table" then
+		handle_compositor_snapshot(state, comp_snap, false)
+		local cs = comp_snap :: { [string]: any }
+		if type(cs.monitor) == "table" then
+			local mon = cs.monitor :: { [string]: any }
+			if not state.trackers.brightness.hydrated and type(mon.display_backlight) == "table" then
+				local db = mon.display_backlight :: { [string]: any }
+				local pct_num = parse_number(db.percent)
+				if db.available == true and pct_num ~= nil then
+					update_domain(
+						state.trackers.brightness,
+						true,
+						tostring(math.clamp(math.floor(pct_num + 0.5), 0, 100))
+					)
+				end
+			end
+			if not state.trackers.kbd_brightness.hydrated and type(mon.kbd_backlight) == "table" then
+				local kb = mon.kbd_backlight :: { [string]: any }
+				local pct_num = parse_number(kb.percent)
+				if kb.available == true and pct_num ~= nil then
+					update_domain(
+						state.trackers.kbd_brightness,
+						true,
+						tostring(math.clamp(math.floor(pct_num + 0.5), 0, 100))
+					)
+				end
+			end
+		end
+	end
+
+	local ok_pow, pow_snap = pcall(shell.power.state)
+	if ok_pow then
+		handle_power_snapshot(state, pow_snap, false)
 	end
 
 	return state
@@ -345,28 +911,15 @@ function M.on_event(state: OsdState, topic: string, payload: JsonValue): boolean
 		hide_osd(state)
 		return true
 	elseif topic == "pipewire.changed" then
-		local pct, muted = extract_default_sink_reading(payload)
-		if pct == nil then
-			return false
-		end
-		if not state.audio_initialized then
-			state.audio_initialized = true
-			state.last_sink_pct = pct
-			state.last_sink_muted = muted
-			return false
-		end
-		if pct ~= state.last_sink_pct or muted ~= state.last_sink_muted then
-			state.last_sink_pct = pct
-			state.last_sink_muted = muted
-			show_osd(state, {
-				icon = "volume",
-				label = if muted then "Muted" else "Volume",
-				percent = pct,
-				muted = muted == true,
-			}, "volume")
-			return true
-		end
-		return false
+		return handle_pipewire_snapshot(state, payload, true)
+	elseif topic == "monitor.changed" then
+		return handle_monitor_snapshot(state, payload, true)
+	elseif topic == "compositor.changed" then
+		return handle_compositor_snapshot(state, payload, true)
+	elseif topic == "compositor.keyboard_layout_changed" then
+		return handle_kbd_layout(state, payload, true, true)
+	elseif topic == "power.changed" then
+		return handle_power_snapshot(state, payload, true)
 	end
 	return false
 end
@@ -419,7 +972,10 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 		else 1080
 	local reduce_motion: boolean = overlay_ctx.reduce_motion == true
 
-	local accent_or_muted = if state.muted then "muted" else "accent"
+	local is_overamp = state.has_progress and state.percent > 100 and not state.muted
+	local bar_color = if state.muted then "muted" elseif is_overamp then "warning" else "accent"
+	local pill_border = if state.muted then "popup.border" elseif is_overamp then "warning" else "accent"
+
 	local pill_children: { ViewNode } = {
 		ui.text(state.glyph, {
 			key = "osd-icon",
@@ -450,7 +1006,7 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 				fraction = math.clamp(state.percent / 100, 0, 1),
 				width = 148,
 				height = 6,
-				color = accent_or_muted,
+				color = bar_color,
 				track_color = "border",
 				radius = 3,
 			})
@@ -474,7 +1030,7 @@ function M.render_hud(state: OsdState, overlay_ctx: OverlayCtx): ViewNode?
 	local pill_props: ContainerProps = {
 		key = "osd-pill",
 		bg = "popup.bg",
-		border_color = if state.muted then "popup.border" else "accent",
+		border_color = pill_border,
 		border_width = 2,
 		radius = 16,
 		padding = { v = 12, h = 18 },
