@@ -1,6 +1,7 @@
 --!strict
 -- kylver.power
--- Battery indicator, 24h usage chart, charge limit controls, and power profile selector.
+-- Battery indicator, 24h usage chart, hardware-gated charge limit controls,
+-- power profile selector, and session power actions.
 
 local Panel = require("panel")
 
@@ -8,8 +9,37 @@ type PowerState = Panel.PowerState
 
 local EXT_ID = "kylver.power"
 local PROFILE_ORDER = { "power-saver", "balanced", "performance" }
+local DEFAULT_CHARGE_LIMIT_MIN = 50
+local DEFAULT_CHARGE_LIMIT_MAX = 95
+local DEFAULT_CHARGE_LIMIT_PERCENT = 80
 
 local M = {}
+
+local function as_table(val: any): { [string]: any }
+	if type(val) == "table" then
+		return val
+	end
+	return {}
+end
+
+local function extract_error_message(ok: boolean, res: any, fallback: string): string?
+	if not ok then
+		local cleaned = string.gsub(tostring(res or ""), "^%s*", "")
+		if cleaned ~= "" then
+			return cleaned
+		end
+		return fallback
+	end
+	if type(res) == "table" and res.ok == false then
+		if type(res.error) == "string" and res.error ~= "" then
+			return res.error
+		elseif type(res.message) == "string" and res.message ~= "" then
+			return res.message
+		end
+		return fallback
+	end
+	return nil
+end
 
 local function apply_capabilities(state: PowerState, caps: any)
 	if type(caps) ~= "table" then
@@ -54,6 +84,47 @@ local function is_session_action_allowed(state: PowerState, action: SessionPower
 		return state.capabilities.can_poweroff == true
 	end
 	return true
+end
+
+local function apply_charge_limit_snapshot(state: PowerState, cl: any)
+	if type(cl) ~= "table" then
+		return
+	end
+	if cl.supported ~= nil then
+		state.charge_limit_supported = cl.supported == true
+	end
+	if type(cl.writable) == "boolean" then
+		state.charge_limit_writable = cl.writable
+	elseif cl.supported == false then
+		state.charge_limit_writable = false
+	elseif cl.supported == true then
+		state.charge_limit_writable = true
+	end
+	if cl.enabled ~= nil then
+		state.charge_limit_enabled = cl.enabled == true
+	end
+	if type(cl.min_percent) == "number" and cl.min_percent > 0 then
+		state.charge_limit_min_percent = math.clamp(math.floor(cl.min_percent + 0.5), 1, 100)
+	end
+	if type(cl.max_percent) == "number" and cl.max_percent > 0 then
+		state.charge_limit_max_percent =
+			math.clamp(math.floor(cl.max_percent + 0.5), state.charge_limit_min_percent, 100)
+	end
+	if type(cl.percent) == "number" and cl.percent > 0 then
+		state.charge_limit_percent = math.clamp(
+			math.floor(cl.percent + 0.5),
+			state.charge_limit_min_percent,
+			state.charge_limit_max_percent
+		)
+	end
+	if cl.top_up_active ~= nil then
+		state.top_up_once = cl.top_up_active == true
+	end
+	if type(cl.device) == "string" and cl.device ~= "" then
+		state.charge_limit_device = cl.device
+	elseif cl.supported == false then
+		state.charge_limit_device = nil
+	end
 end
 
 local function apply_power_snapshot(state: PowerState, snap: any)
@@ -107,12 +178,43 @@ local function apply_power_snapshot(state: PowerState, snap: any)
 		state.battery.capacity = b.capacity
 	end
 
-	if snap.charge_limit_enabled ~= nil then
-		state.charge_limit_enabled = snap.charge_limit_enabled == true
+	if type(snap.charge_limit) == "table" then
+		apply_charge_limit_snapshot(state, snap.charge_limit)
+	else
+		if snap.charge_limit_supported ~= nil then
+			state.charge_limit_supported = snap.charge_limit_supported == true
+			if not state.charge_limit_supported then
+				state.charge_limit_writable = false
+			elseif type(snap.charge_limit_writable) == "boolean" then
+				state.charge_limit_writable = snap.charge_limit_writable
+			else
+				state.charge_limit_writable = true
+			end
+		elseif snap.charge_limit_enabled == true then
+			-- Backwards-compatible fallback for legacy mocks that only expose
+			-- top-level charge_limit_enabled/charge_limit_percent fields.
+			state.charge_limit_supported = true
+			if type(snap.charge_limit_writable) == "boolean" then
+				state.charge_limit_writable = snap.charge_limit_writable
+			else
+				state.charge_limit_writable = true
+			end
+		end
+		if snap.charge_limit_enabled ~= nil then
+			state.charge_limit_enabled = snap.charge_limit_enabled == true
+		end
+		if type(snap.charge_limit_percent) == "number" and snap.charge_limit_percent > 0 then
+			state.charge_limit_percent = math.clamp(
+				math.floor(snap.charge_limit_percent + 0.5),
+				state.charge_limit_min_percent,
+				state.charge_limit_max_percent
+			)
+		end
+		if snap.top_up_active ~= nil then
+			state.top_up_once = snap.top_up_active == true
+		end
 	end
-	if type(snap.charge_limit_percent) == "number" and snap.charge_limit_percent > 0 then
-		state.charge_limit_percent = snap.charge_limit_percent
-	end
+
 	if type(snap.usage_24h) == "table" and #snap.usage_24h > 0 then
 		state.usage_24h = snap.usage_24h
 	end
@@ -123,7 +225,7 @@ local function apply_power_snapshot(state: PowerState, snap: any)
 		if type(snap.power_profiles.active_profile) == "string" and snap.power_profiles.active_profile ~= "" then
 			state.active_profile = snap.power_profiles.active_profile
 		end
-		if type(snap.power_profiles.profiles) == "table" and #snap.power_profiles.profiles > 0 then
+		if type(snap.power_profiles.profiles) == "table" then
 			state.profiles = snap.power_profiles.profiles
 		end
 	end
@@ -152,9 +254,13 @@ local function refresh_power(state: PowerState)
 	end
 
 	local ok_list, list = pcall(shell.power.profiles)
-	if ok_list and type(list) == "table" and #list > 0 then
-		state.profiles = list
-		state.profiles_available = true
+	if ok_list and type(list) == "table" then
+		if #list > 0 then
+			state.profiles = list
+			state.profiles_available = true
+		elseif not state.profiles_available then
+			state.profiles = {}
+		end
 	end
 
 	refresh_capabilities(state)
@@ -164,12 +270,13 @@ local function sync_toggle_panel(state: PowerState, monitor: string?)
 	local ok_t, res = pcall(shell.ui.toggle_panel, EXT_ID, monitor)
 	local next_open = not state.panel_open
 	if ok_t and type(res) == "table" then
-		local res_tbl: { [string]: any } = res :: any
+		local res_tbl = as_table(res)
 		if type(res_tbl.visible) == "boolean" then
 			next_open = res_tbl.visible
 		end
 	end
 	if next_open then
+		state.status_message = nil
 		state.panel_open = true
 		state.panel_open_by_monitor[monitor or "primary"] = true
 		refresh_power(state)
@@ -183,8 +290,81 @@ local function set_profile(state: PowerState, profile: string)
 	if profile == "" then
 		return
 	end
+	local ok, res = pcall(shell.power.set_profile, profile)
+	local err_msg = extract_error_message(ok, res, "Failed to change power profile")
+	if err_msg ~= nil then
+		state.status_message = err_msg
+		return
+	end
+	state.status_message = nil
 	state.active_profile = profile
-	pcall(shell.power.set_profile, profile)
+end
+
+local function apply_charge_limit_change(state: PowerState, enabled: boolean, percent: number): boolean
+	if not state.charge_limit_supported or not state.charge_limit_writable then
+		return false
+	end
+	local clamped = math.clamp(
+		math.floor(percent + 0.5),
+		state.charge_limit_min_percent,
+		state.charge_limit_max_percent
+	)
+	local ok, res = pcall(shell.power.set_charge_limit, enabled, clamped)
+	local err_msg = extract_error_message(ok, res, "Failed to update battery charge limit")
+	if err_msg ~= nil then
+		state.status_message = err_msg
+		return false
+	end
+	state.status_message = nil
+	state.charge_limit_enabled = enabled
+	state.charge_limit_percent = clamped
+	if not enabled then
+		state.top_up_once = false
+	end
+	if type(res) == "table" then
+		local res_tbl = as_table(res)
+		if type(res_tbl.charge_limit) == "table" then
+			apply_charge_limit_snapshot(state, res_tbl.charge_limit)
+		else
+			apply_charge_limit_snapshot(state, res_tbl)
+		end
+	end
+	return true
+end
+
+local function apply_top_up_change(state: PowerState, desired: boolean): boolean
+	if not state.charge_limit_supported or not state.charge_limit_writable then
+		return false
+	end
+	if desired and not state.charge_limit_enabled then
+		return false
+	end
+	local ok: boolean
+	local res: any
+	local fallback: string
+	if desired then
+		ok, res = pcall(shell.power.top_up_once)
+		fallback = "Failed to start one-time 100% top-up"
+	else
+		ok, res = pcall(shell.power.cancel_top_up)
+		fallback = "Failed to cancel one-time 100% top-up"
+	end
+	local err_msg = extract_error_message(ok, res, fallback)
+	if err_msg ~= nil then
+		state.status_message = err_msg
+		return false
+	end
+	state.status_message = nil
+	state.top_up_once = desired
+	if type(res) == "table" then
+		local res_tbl = as_table(res)
+		if type(res_tbl.charge_limit) == "table" then
+			apply_charge_limit_snapshot(state, res_tbl.charge_limit)
+		else
+			apply_charge_limit_snapshot(state, res_tbl)
+		end
+	end
+	return true
 end
 
 function M.init(ctx: InitCtx): PowerState
@@ -208,10 +388,16 @@ function M.init(ctx: InitCtx): PowerState
 		},
 		profiles_available = false,
 		active_profile = "balanced",
-		profiles = { "power-saver", "balanced", "performance" },
+		profiles = {},
+		charge_limit_supported = false,
+		charge_limit_writable = false,
 		charge_limit_enabled = false,
-		charge_limit_percent = 80,
+		charge_limit_percent = DEFAULT_CHARGE_LIMIT_PERCENT,
+		charge_limit_min_percent = DEFAULT_CHARGE_LIMIT_MIN,
+		charge_limit_max_percent = DEFAULT_CHARGE_LIMIT_MAX,
+		charge_limit_device = nil,
 		top_up_once = false,
+		status_message = nil,
 		usage_24h = {},
 		hovered_bucket_idx = nil,
 		capabilities = {
@@ -230,10 +416,6 @@ function M.init(ctx: InitCtx): PowerState
 end
 
 function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
-	if not state.battery.is_present and not state.profiles_available then
-		return nil
-	end
-
 	local mon = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
 		then monitor_ctx.monitor_name
 		else "primary"
@@ -249,14 +431,23 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 	end
 	state.panel_open = any_open
 	if any_open and not was_open then
+		state.status_message = nil
 		refresh_capabilities(state)
 	end
 
 	if not state.battery.is_present then
+		local has_profiles = state.profiles_available and #state.profiles > 0
+		local glyph = if has_profiles then Panel.profile_glyph(state.active_profile) else "󰐥"
+		local bar_w: number? = if monitor_ctx.vertical == true
+			then (if type(monitor_ctx.bar_thickness) == "number" and monitor_ctx.bar_thickness > 0
+				then monitor_ctx.bar_thickness
+				else 32)
+			else nil
 		return ui.bar_icon_button({
 			key = "power_bar_btn",
-			glyph = Panel.profile_glyph(state.active_profile),
+			glyph = glyph,
 			slot = "icon",
+			width = bar_w,
 			active = mon_open,
 			tooltip = Panel.bar_tooltip(state),
 			on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
@@ -325,7 +516,7 @@ function M.render_panel(state: PowerState, panel_ctx: PanelCtx): ViewNode
 end
 
 function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
-	local p: { [string]: any } = if type(payload) == "table" then payload :: { [string]: any } else {}
+	local p = as_table(payload)
 
 	if action_id == "toggle_panel" then
 		local monitor: string? = if type(p.monitor) == "string" and p.monitor ~= "" then p.monitor else nil
@@ -343,27 +534,22 @@ function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
 		elseif type(p.checked) == "boolean" then
 			next_enabled = p.checked
 		end
-		state.charge_limit_enabled = next_enabled
-		if not next_enabled then
-			state.top_up_once = false
+		local pct = if type(p.percent) == "number" then p.percent else state.charge_limit_percent
+		apply_charge_limit_change(state, next_enabled, pct)
+	elseif action_id == "set_charge_limit_percent" then
+		local raw_pct: any = if type(payload) == "table" then (p.value or p.selected or p.percent) else payload
+		local pct = tonumber(raw_pct)
+		if pct ~= nil then
+			apply_charge_limit_change(state, true, pct)
 		end
-		pcall(shell.power.set_charge_limit, next_enabled, state.charge_limit_percent)
 	elseif action_id == "top_up_once" then
-		local desired = true
+		local desired = not state.top_up_once
 		if type(payload) == "boolean" then
 			desired = payload
 		elseif type(p.checked) == "boolean" then
 			desired = p.checked
 		end
-		if desired then
-			state.top_up_once = true
-			pcall(shell.power.top_up_once)
-		else
-			state.top_up_once = false
-			if state.charge_limit_enabled then
-				pcall(shell.power.set_charge_limit, true, state.charge_limit_percent)
-			end
-		end
+		apply_top_up_change(state, desired)
 	elseif action_id == "set_power_profile" then
 		local prof = if type(payload) == "table" then (p.value or p.selected or p.profile) else payload
 		if type(prof) == "string" and prof ~= "" then
@@ -386,35 +572,37 @@ function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
 		end
 	elseif action_id == "panel_key" or action_id == "key" then
 		local key = if type(payload) == "table" then tostring(p.key or "") else tostring(payload or "")
-		local list = if #state.profiles > 0 then state.profiles else PROFILE_ORDER
-		if key == "h" or key == "Left" then
-			local idx = 1
-			for i, prof in ipairs(list) do
-				if prof == state.active_profile then
-					idx = i
-					break
-				end
-			end
-			set_profile(state, list[if idx <= 1 then #list else idx - 1])
-		elseif key == "l" or key == "Right" then
-			local idx = 1
-			for i, prof in ipairs(list) do
-				if prof == state.active_profile then
-					idx = i
-					break
-				end
-			end
-			set_profile(state, list[if idx >= #list then 1 else idx + 1])
-		elseif key == "1" then
-			set_profile(state, "power-saver")
-		elseif key == "2" then
-			set_profile(state, "balanced")
-		elseif key == "3" then
-			set_profile(state, "performance")
-		elseif key == "Escape" then
+		if key == "Escape" then
 			state.panel_open = false
 			state.panel_open_by_monitor = {}
 			pcall(shell.ui.close_panel, EXT_ID)
+		elseif state.profiles_available or #state.profiles > 0 then
+			local list = if #state.profiles > 0 then state.profiles else PROFILE_ORDER
+			if key == "h" or key == "Left" then
+				local idx = 1
+				for i, prof in ipairs(list) do
+					if prof == state.active_profile then
+						idx = i
+						break
+					end
+				end
+				set_profile(state, list[if idx <= 1 then #list else idx - 1])
+			elseif key == "l" or key == "Right" then
+				local idx = 1
+				for i, prof in ipairs(list) do
+					if prof == state.active_profile then
+						idx = i
+						break
+					end
+				end
+				set_profile(state, list[if idx >= #list then 1 else idx + 1])
+			elseif key == "1" then
+				set_profile(state, "power-saver")
+			elseif key == "2" then
+				set_profile(state, "balanced")
+			elseif key == "3" then
+				set_profile(state, "performance")
+			end
 		end
 	end
 end
@@ -439,23 +627,43 @@ function M.on_ipc(state: PowerState, action: string, args: { JsonValue }): JsonV
 			state = state.battery.state,
 			on_battery = state.on_battery,
 			active_profile = state.active_profile,
+			charge_limit_supported = state.charge_limit_supported,
+			charge_limit_writable = state.charge_limit_writable,
 			charge_limit_enabled = state.charge_limit_enabled,
 			charge_limit_percent = state.charge_limit_percent,
+			top_up_active = state.top_up_once,
+			status_message = state.status_message,
 			show_percentage = state.show_percentage,
 		}
 	elseif action == "toggle" then
 		sync_toggle_panel(state, nil)
 		return { open = state.panel_open }
-	elseif action == "profile" and type(args[1]) == "string" then
-		set_profile(state, args[1])
-		return { active_profile = state.active_profile }
+	elseif action == "profile" then
+		local arg1 = args[1]
+		if type(arg1) == "string" then
+			set_profile(state, arg1)
+			return { active_profile = state.active_profile }
+		end
 	elseif action == "charge_limit" then
-		local enabled = if type(args[1]) == "boolean" then args[1] else not state.charge_limit_enabled
-		local pct = if type(args[2]) == "number" then args[2] else state.charge_limit_percent
-		state.charge_limit_enabled = enabled
-		state.charge_limit_percent = pct
-		pcall(shell.power.set_charge_limit, enabled, pct)
-		return { charge_limit_enabled = state.charge_limit_enabled, charge_limit_percent = state.charge_limit_percent }
+		if not state.charge_limit_supported or not state.charge_limit_writable then
+			return {
+				ok = false,
+				error = if not state.charge_limit_supported
+					then "charge limit is not supported by this hardware"
+					else "charge limit is read-only; configure udev permissions to edit",
+			}
+		end
+		local arg1 = args[1]
+		local arg2 = args[2]
+		local enabled = if type(arg1) == "boolean" then arg1 else not state.charge_limit_enabled
+		local pct = if type(arg2) == "number" then arg2 else state.charge_limit_percent
+		local ok = apply_charge_limit_change(state, enabled, pct)
+		return {
+			ok = ok,
+			error = state.status_message,
+			charge_limit_enabled = state.charge_limit_enabled,
+			charge_limit_percent = state.charge_limit_percent,
+		}
 	end
 	return { ok = false, error = "unknown action: " .. tostring(action) }
 end
