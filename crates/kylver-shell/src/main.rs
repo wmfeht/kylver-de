@@ -16,19 +16,21 @@ use kylver_services::{
     BatterySnapshot, BatteryState, PamAuthenticator, ServiceHub, ServicePaths, ShellConfig,
     SystemPamAuthenticator, ThemeService,
 };
+#[cfg(test)]
+use kylver_shell_core::PanelDriver;
 use kylver_shell_core::{
     CAPTURE_HUD_SURFACE_ID, ComponentPanelDriver, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH,
     DisplayCutouts, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
     LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, LockRuntimeConfig, NOTIFICATION_TOAST_SURFACE_ID,
     NativeSessionLocker, RealHostBridge, ShellComponent, ShellDispatcher, ShellHost,
-    SurfaceContext, discover_bundled_extensions_dir, discover_user_extensions_dir,
-    spawn_extension_hot_reload_with_bridge, sync_extensions_config,
+    SurfaceContext, TOOLTIP_SURFACE_ID, discover_bundled_extensions_dir,
+    discover_user_extensions_dir, spawn_extension_hot_reload_with_bridge, sync_extensions_config,
     wire_service_events_to_extensions,
 };
 use kylver_shell_ui::{
     CaptureHudSurface, CaptureOverlay, LuauBarExtensions, LuauHudSurface, LuauModalSurface,
-    LuauPanelSurface, NotificationToastSurface, StartMenu, ZoneIndicatorsHook,
-    lock_screen_font_setup, lock_screen_view, status_bar_factory_with_zone_indicators,
+    LuauPanelSurface, NotificationToastSurface, StartMenu, TooltipSurface, ZoneIndicatorsHook,
+    lock_screen_font_setup, lock_screen_view, status_bar_factory_with_zone_indicators_and_anchors,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -122,6 +124,10 @@ struct ShellRuntimeBundle {
     _ext_event_guard: Option<ExtensionEventGuard>,
     _ext_hot_reload_guard: Option<ExtensionHotReloadGuard>,
     loaded_extension_count: usize,
+    #[cfg(test)]
+    mounted_panel_ids: Vec<String>,
+    #[cfg(test)]
+    loaded_extension_ids: Vec<String>,
 }
 
 fn init_tracing() {
@@ -209,6 +215,8 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
     let launcher = StartMenu::new()
         .into_panel_driver()
         .context("failed to initialize Start Menu panel runtime")?;
+    #[cfg(test)]
+    let mut mounted_panel_ids = vec![launcher.spec().panel_id.clone()];
 
     let mut host = ShellHost::new(hub.clone())
         .with_cutouts(cutouts.clone())
@@ -224,10 +232,14 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         &hub,
         &dispatcher,
     )?;
+    #[cfg(test)]
+    mounted_panel_ids.push(NOTIFICATION_TOAST_SURFACE_ID.to_owned());
 
     // Mount the interactive screen/video capture overlay and click-through recording border HUD.
     let capture_overlay = CaptureOverlay::new(dispatcher.clone())
         .context("failed to initialize capture overlay panel runtime")?;
+    #[cfg(test)]
+    mounted_panel_ids.push(capture_overlay.spec().panel_id.clone());
     host.register_panel(Box::new(capture_overlay));
     mount_component(
         &mut host,
@@ -236,11 +248,28 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         &hub,
         &dispatcher,
     )?;
+    #[cfg(test)]
+    mounted_panel_ids.push(CAPTURE_HUD_SURFACE_ID.to_owned());
+
+    // Always mount the click-through floating tooltip surface outside `--no-extensions` so
+    // built-in StatusBar buttons always have live floating tooltips.
+    let tooltips = host.tooltips();
+    mount_component(
+        &mut host,
+        Box::new(TooltipSurface::new(tooltips)),
+        TOOLTIP_SURFACE_ID,
+        &hub,
+        &dispatcher,
+    )?;
+    #[cfg(test)]
+    mounted_panel_ids.push(TOOLTIP_SURFACE_ID.to_owned());
 
     let mut zone_indicators: Option<ZoneIndicatorsHook> = None;
     let mut ext_event_guard = None;
     let mut ext_hot_reload_guard = None;
     let mut loaded_extension_count = 0usize;
+    #[cfg(test)]
+    let mut loaded_extension_ids: Vec<String> = Vec::new();
 
     if !cli.no_extensions {
         let bundled_dir = cli
@@ -296,7 +325,16 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                     warn!(error = %err, "isolated Luau extension load error");
                 }
                 let _ = sync_extensions_config(&mut mgr, &hub.snapshot().config.extensions);
-                loaded_extension_count = mgr.list_extensions().len();
+                let loaded = mgr.list_extensions();
+                loaded_extension_count = loaded.len();
+                #[cfg(test)]
+                {
+                    loaded_extension_ids = loaded
+                        .into_iter()
+                        .filter(|ext| ext.status == kylver_luau::ExtensionStatus::Active)
+                        .map(|ext| ext.id)
+                        .collect();
+                }
                 bridge.refresh_modal_cache_from(&mgr);
             }
 
@@ -355,6 +393,8 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                 &hub,
                 &dispatcher,
             )?;
+            #[cfg(test)]
+            mounted_panel_ids.push(LUAU_PANEL_SURFACE_ID.to_owned());
             mount_component(
                 &mut host,
                 Box::new(LuauModalSurface::new(
@@ -366,6 +406,8 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                 &hub,
                 &dispatcher,
             )?;
+            #[cfg(test)]
+            mounted_panel_ids.push(LUAU_MODAL_SURFACE_ID.to_owned());
             mount_component(
                 &mut host,
                 Box::new(LuauHudSurface::new(
@@ -376,13 +418,17 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                 &hub,
                 &dispatcher,
             )?;
+            #[cfg(test)]
+            mounted_panel_ids.push(LUAU_HUD_SURFACE_ID.to_owned());
         }
     }
 
-    let host = host.with_bar_factory(status_bar_factory_with_zone_indicators(
+    let bar_anchors = host.bar_anchors();
+    let host = host.with_bar_factory(status_bar_factory_with_zone_indicators_and_anchors(
         hub,
         cutouts,
         zone_indicators,
+        Some(bar_anchors),
     ));
 
     Ok(ShellRuntimeBundle {
@@ -391,6 +437,10 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         _ext_event_guard: ext_event_guard,
         _ext_hot_reload_guard: ext_hot_reload_guard,
         loaded_extension_count,
+        #[cfg(test)]
+        mounted_panel_ids,
+        #[cfg(test)]
+        loaded_extension_ids,
     })
 }
 
@@ -754,6 +804,96 @@ return ext
         assert!(
             timer_id.starts_with("timer:test.init-timer:"),
             "init() timer must schedule on RealHostBridge, got `{timer_id}`"
+        );
+    }
+
+    #[test]
+    fn build_shell_bundle_mounts_bar_tooltip_in_default_and_no_extensions_modes() {
+        let bundled_extensions = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+        assert!(
+            bundled_extensions.is_dir(),
+            "expected bundled extensions directory at {}",
+            bundled_extensions.display()
+        );
+
+        let default_cli = Cli {
+            locker: false,
+            pam_service: None,
+            floating: false,
+            no_watchers: true,
+            cutouts: None,
+            extensions_dir: Some(bundled_extensions),
+            no_extensions: false,
+        };
+        let default_bundle =
+            build_shell_bundle(&default_cli).expect("build default shell bundle with extensions");
+        assert!(
+            default_bundle
+                .mounted_panel_ids
+                .iter()
+                .any(|id| id == TOOLTIP_SURFACE_ID),
+            "default shell bundle must mount `{TOOLTIP_SURFACE_ID}`: {:?}",
+            default_bundle.mounted_panel_ids
+        );
+        assert!(
+            default_bundle
+                .mounted_panel_ids
+                .iter()
+                .any(|id| id == LUAU_MODAL_SURFACE_ID),
+            "default shell bundle must mount `{LUAU_MODAL_SURFACE_ID}`"
+        );
+        assert!(
+            default_bundle
+                .mounted_panel_ids
+                .iter()
+                .any(|id| id == LUAU_HUD_SURFACE_ID),
+            "default shell bundle must mount `{LUAU_HUD_SURFACE_ID}`"
+        );
+        assert!(
+            default_bundle
+                .loaded_extension_ids
+                .iter()
+                .any(|id| id == "kylver.menu-dialog"),
+            "bundled `kylver.menu-dialog` must be discovered and active: {:?}",
+            default_bundle.loaded_extension_ids
+        );
+        assert!(
+            default_bundle
+                .loaded_extension_ids
+                .iter()
+                .any(|id| id == "kylver.osd"),
+            "bundled `kylver.osd` must be discovered and active: {:?}",
+            default_bundle.loaded_extension_ids
+        );
+        assert!(!default_bundle.host.tooltips().is_visible());
+
+        let no_ext_cli = Cli {
+            locker: false,
+            pam_service: None,
+            floating: false,
+            no_watchers: true,
+            cutouts: None,
+            extensions_dir: None,
+            no_extensions: true,
+        };
+        let no_ext_bundle =
+            build_shell_bundle(&no_ext_cli).expect("build --no-extensions shell bundle");
+        assert_eq!(no_ext_bundle.loaded_extension_count, 0);
+        assert!(no_ext_bundle.loaded_extension_ids.is_empty());
+        assert!(
+            no_ext_bundle
+                .mounted_panel_ids
+                .iter()
+                .any(|id| id == TOOLTIP_SURFACE_ID),
+            "`--no-extensions` bundle must STILL mount `{TOOLTIP_SURFACE_ID}`: {:?}",
+            no_ext_bundle.mounted_panel_ids
+        );
+        assert!(
+            !no_ext_bundle
+                .mounted_panel_ids
+                .iter()
+                .any(|id| id == LUAU_MODAL_SURFACE_ID || id == LUAU_HUD_SURFACE_ID),
+            "`--no-extensions` bundle must not mount Luau overlay surfaces"
         );
     }
 }
