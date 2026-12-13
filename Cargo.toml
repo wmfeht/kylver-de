@@ -67,7 +67,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 libc = "0.2"
 mlua = { version = "0.11", features = ["luau", "vendored", "serialize", "send"] }
 notify = "8.2"
-pipewire = "0.8"
+pipewire = "0.9"
 # Rune is pinned to one git rev across the workspace alongside its required [patch.crates-io] below.
 rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297", default-features = false, features = ["embedded-fonts", "svg"] }
 rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "8e6cdc0de7ca666721a72689acdd41b33cf7a297" }

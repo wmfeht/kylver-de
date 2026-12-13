@@ -299,3 +299,17 @@ run = "./packaging/arch/build-arch-pkg.sh"
 description = "Verify a built Arch Linux .pkg.tar.* archive's .PKGINFO, .INSTALL, permissions, and FHS payload"
 raw_args = true
 run = "cargo run -p xtask -- verify-arch-pkg"
+
+[tasks."qemu:arch"]
+description = "Build/install kylver-de onto strata-qemu-testing's Arch Linux VM and launch an interactive session at login (test/password)"
+interactive = true
+raw_args = true
+output = "interleave"
+run = "./packaging/arch/qemu/launch-arch-vm.py"
+
+[tasks."qemu:arch:verify"]
+description = "Build/install kylver-de onto strata-qemu-testing's Arch Linux VM and verify test/password login headlessly via QMP"
+interactive = true
+raw_args = true
+output = "interleave"
+run = "./packaging/arch/qemu/launch-arch-vm.py --verify-login"

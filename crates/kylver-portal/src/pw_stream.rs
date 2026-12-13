@@ -31,10 +31,10 @@ use std::{
 
 use pipewire::{
     channel as pw_channel,
-    context::Context,
-    core::Core,
-    main_loop::MainLoop,
-    properties::Properties,
+    context::ContextRc,
+    core::CoreRc,
+    main_loop::MainLoopRc,
+    properties::PropertiesBox,
     spa::{
         buffer::DataType,
         param::{
@@ -49,7 +49,7 @@ use pipewire::{
         sys as spa_sys,
         utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle, SpaTypes},
     },
-    stream::{Stream, StreamFlags, StreamListener, StreamRef, StreamState},
+    stream::{Stream, StreamFlags, StreamListener, StreamRc, StreamState},
     sys as pw_sys,
 };
 use thiserror::Error;
@@ -320,8 +320,8 @@ impl StreamConfig {
 
 /// Builds the PipeWire stream property map required for XDG Desktop Portal ScreenCast nodes.
 #[must_use]
-pub fn build_stream_properties(cfg: &StreamConfig) -> Properties {
-    let mut props = Properties::new();
+pub fn build_stream_properties(cfg: &StreamConfig) -> PropertiesBox {
+    let mut props = PropertiesBox::new();
     props.insert("media.type", "Video");
     props.insert("media.category", "Capture");
     props.insert("media.role", "Screen");
@@ -1251,7 +1251,7 @@ struct SharedStreamState {
 }
 
 struct ActivePwStream {
-    stream: Stream,
+    stream: StreamRc,
     _listener: StreamListener<Rc<RefCell<SharedStreamState>>>,
     shared: Rc<RefCell<SharedStreamState>>,
 }
@@ -1278,21 +1278,21 @@ fn run_pw_thread(
     cmd_rx: pw_channel::Receiver<PwCommand>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), PwError>>,
 ) {
-    let mainloop = match MainLoop::new(None) {
+    let mainloop = match MainLoopRc::new(None) {
         Ok(ml) => ml,
         Err(err) => {
             let _ = ready_tx.send(Err(PwError::EngineInit(err.to_string())));
             return;
         }
     };
-    let context = match Context::new(&mainloop) {
+    let context = match ContextRc::new(&mainloop, None) {
         Ok(ctx) => ctx,
         Err(err) => {
             let _ = ready_tx.send(Err(PwError::EngineInit(err.to_string())));
             return;
         }
     };
-    let core = match context.connect(None) {
+    let core = match context.connect_rc(None) {
         Ok(core) => core,
         Err(err) => {
             let _ = ready_tx.send(Err(PwError::EngineInit(err.to_string())));
@@ -1337,7 +1337,7 @@ fn run_pw_thread(
 }
 
 fn handle_create_stream(
-    core: &Core,
+    core: &CoreRc,
     streams: &mut HashMap<u64, ActivePwStream>,
     config: StreamConfig,
     event_tx: mpsc::UnboundedSender<PwStreamEvent>,
@@ -1348,7 +1348,7 @@ fn handle_create_stream(
     }
 
     let props = build_stream_properties(&config);
-    let stream = match Stream::new(core, &config.node_name(), props) {
+    let stream = match StreamRc::new(core.clone(), &config.node_name(), props) {
         Ok(s) => s,
         Err(err) => {
             let _ = event_tx.send(PwStreamEvent::Error {
@@ -1648,17 +1648,17 @@ mod ffi {
 
     /// Lifetime-tied RAII wrapper around a dequeued PipeWire `pw_buffer`.
     ///
-    /// Borrows `&'a StreamRef` exclusively for the duration between `pw_stream_dequeue_buffer`
+    /// Borrows `&'a Stream` exclusively for the duration between `pw_stream_dequeue_buffer`
     /// and `pw_stream_queue_buffer`, guaranteeing the buffer is returned to PipeWire on [`Self::queue`]
     /// or [`Drop`] without exposing raw pointers or unbounded lifetimes to callers.
     pub(super) struct DequeuedBuffer<'a> {
-        stream: &'a StreamRef,
+        stream: &'a Stream,
         raw: NonNull<pw_sys::pw_buffer>,
     }
 
     impl<'a> DequeuedBuffer<'a> {
         /// Dequeues the next available PipeWire buffer from `stream`.
-        pub(super) fn dequeue(stream: &'a StreamRef) -> Option<Self> {
+        pub(super) fn dequeue(stream: &'a Stream) -> Option<Self> {
             #[expect(
                 unsafe_code,
                 reason = "pipewire 0.8 requires dequeue_raw_buffer to access spa_buffer metadata and mapped plane pointers"
@@ -1886,10 +1886,10 @@ mod ffi {
     }
 
     /// Returns `true` when `stream` is currently driving the PipeWire graph (`PW_STREAM_FLAG_DRIVER`).
-    pub(super) fn stream_is_driving(stream: &StreamRef) -> bool {
+    pub(super) fn stream_is_driving(stream: &Stream) -> bool {
         #[expect(
             unsafe_code,
-            reason = "pipewire 0.8 gates StreamRef::is_driving behind feature v0_3_34; calling pw_stream_is_driving directly"
+            reason = "pipewire 0.9 gates Stream::is_driving behind feature v0_3_34; calling pw_stream_is_driving directly"
         )]
         // SAFETY: `stream.as_raw_ptr()` is a live `pw_stream` accessed on the `pw-screencast`
         // main-loop thread.
@@ -1899,10 +1899,10 @@ mod ffi {
     }
 
     /// Triggers a PipeWire graph processing cycle on a driving output stream after queueing a frame.
-    pub(super) fn stream_trigger_process(stream: &StreamRef) {
+    pub(super) fn stream_trigger_process(stream: &Stream) {
         #[expect(
             unsafe_code,
-            reason = "pipewire 0.8 gates StreamRef::trigger_process behind feature v0_3_34; calling pw_stream_trigger_process directly"
+            reason = "pipewire 0.9 gates Stream::trigger_process behind feature v0_3_34; calling pw_stream_trigger_process directly"
         )]
         // SAFETY: `stream.as_raw_ptr()` is a live `pw_stream` accessed on the `pw-screencast`
         // main-loop thread.

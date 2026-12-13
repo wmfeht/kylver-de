@@ -1558,4 +1558,49 @@ fn arch_dockerfile_qemu_templates_and_mise_container_task_stay_in_sync() {
             && mise.contains("run = \"./packaging/arch/build-arch-pkg.sh\""),
         "mise.toml `pkg:arch:container` must invoke `./packaging/arch/build-arch-pkg.sh`"
     );
+    assert!(
+        mise.contains("[tasks.\"qemu:arch\"]")
+            && mise.contains("interactive = true")
+            && mise.contains("run = \"./packaging/arch/qemu/launch-arch-vm.py\""),
+        "mise.toml `qemu:arch` must be interactive and invoke `./packaging/arch/qemu/launch-arch-vm.py`"
+    );
+    assert!(
+        mise.contains("[tasks.\"qemu:arch:verify\"]")
+            && mise.contains("run = \"./packaging/arch/qemu/launch-arch-vm.py --verify-login\""),
+        "mise.toml `qemu:arch:verify` must invoke `./packaging/arch/qemu/launch-arch-vm.py --verify-login`"
+    );
+
+    let launcher = root.join("packaging/arch/qemu/launch-arch-vm.py");
+    assert!(launcher.is_file(), "missing {}", launcher.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&launcher)
+            .expect("stat launch-arch-vm.py")
+            .permissions()
+            .mode();
+        assert_ne!(
+            mode & 0o111,
+            0,
+            "launch-arch-vm.py must have executable permission bits set"
+        );
+    }
+    if Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        let py_test = Command::new("python3")
+            .arg("-B")
+            .arg(root.join("packaging/arch/qemu/test_launch_arch_vm.py"))
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .expect("run test_launch_arch_vm.py");
+        assert!(
+            py_test.status.success(),
+            "test_launch_arch_vm.py failed:\n{}\n{}",
+            String::from_utf8_lossy(&py_test.stdout),
+            String::from_utf8_lossy(&py_test.stderr)
+        );
+    }
 }

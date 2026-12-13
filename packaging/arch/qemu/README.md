@@ -6,6 +6,36 @@ Linux QEMU QCOW2 image, and verifying the installation in a booted VM.
 
 ---
 
+## Quick Start: Automated Arch VM via `strata-qemu-testing`
+
+If [`~/dev/strata-qemu-testing`](~/dev/strata-qemu-testing) is available on your
+host, one command builds `kylver-de`, installs it onto a throwaway CoW overlay
+of `strata-qemu-testing`'s read-only `arch` golden image, configures `greetd` +
+`agreety` on VT1 so logging in as `test` / `password` launches
+`kylver --session`, and opens an interactive graphical QEMU window:
+
+```bash
+mise run qemu:arch
+# Automated headless login verification (types test/password via QMP):
+mise run qemu:arch:verify
+# Equivalent direct command:
+./packaging/arch/qemu/launch-arch-vm.py
+```
+
+Useful flags:
+- `--skip-build`: reuse an already-built `target/arch-pkg` repository.
+- `--nocheck`: pass `--nocheck` to `makepkg` for faster inner-loop rebuilds.
+- `--build-mode auto|native|container|skip`: override automatic builder selection.
+- `--user <USER> --password <PASS>`: override login credentials (default: `test` / `password`).
+- `--autologin`: auto-login into `kylver --session` on first boot instead of stopping at the login prompt.
+- `--gpu virgl|venus|swrast`: select VirtIO-GPU mode (default: `virgl`).
+- `--verify-login`: headless automated check that types login credentials over QMP `send-key` and verifies `kylverctl ping`, `kylver-shell`, and `kylver-portal`.
+- `--keep` / `--provision-only` / `--overlay <QCOW2>`: retain and re-boot a provisioned overlay without re-installing.
+- `--build-golden`: automatically build `strata-qemu-testing`'s `arch` golden image if it is missing.
+- `--dry-run`: print planned build, provisioning, and launch steps without mutating disk.
+
+---
+
 ## 1. Build the Arch Package & Local Pacman Repository
 
 ### Option A: Native Arch Linux Host
