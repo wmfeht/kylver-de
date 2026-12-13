@@ -2387,6 +2387,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 needs_redraw = true;
             }
             state.poll_idle_notifications(poll_now);
+            if state.poll_key_repeat(poll_now) {
+                needs_redraw = true;
+            }
             if !state.is_session_lock_secure() {
                 locked_frame_submitted = false;
             }
@@ -2789,6 +2792,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)),
                     state.night_light.next_wakeup(now),
                     state.next_idle_deadline(now),
+                    state.next_key_repeat_deadline(now),
                     logind.next_deadline(now),
                     locker_supervisor.next_deadline(now),
                 ],

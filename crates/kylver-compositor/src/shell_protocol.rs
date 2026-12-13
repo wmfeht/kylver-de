@@ -713,6 +713,9 @@ impl ShellProtocolState {
     }
 
     fn record_shell_reply(&mut self, seq: u32, ok: bool, json_payload: String) {
+        if seq == 0 {
+            return;
+        }
         self.completed_replies.push(ShellCommandReply {
             seq,
             ok,
@@ -3803,6 +3806,228 @@ mod tests {
         assert!(
             client.shell_commands.is_empty(),
             "XF86AudioMute must be blocked while locked when allow_audio_keys = false"
+        );
+    }
+
+    #[test]
+    fn compositor_key_repeat_timer_repeats_held_volume_stops_on_release_or_lock_policy_and_ignores_seq_zero_replies()
+     {
+        use kylver_core::Action;
+        use kylver_luau::{KeybindOverrides, LockscreenKeybindPolicy};
+        use kylver_tokens::{InputConfig, InputConfigStore, KeyboardConfig};
+        use smithay::backend::input::{KeyState, Keycode};
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct RepeatShellClient {
+            manager: Option<ClientManager>,
+            shell_commands: Vec<(u32, String, String, String)>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for RepeatShellClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                    && interface == "kylver_shell_manager_v1"
+                {
+                    state.manager =
+                        Some(registry.bind::<ClientManager, _, _>(name, version.min(5), qh, ()));
+                }
+            }
+        }
+
+        impl Dispatch<ClientManager, ()> for RepeatShellClient {
+            fn event(
+                state: &mut Self,
+                _: &ClientManager,
+                event: ClientManagerEvent,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ClientManagerEvent::ShellCommand {
+                    seq,
+                    target,
+                    action,
+                    args_json,
+                } = event
+                {
+                    state.shell_commands.push((seq, target, action, args_json));
+                }
+            }
+        }
+
+        let workflows_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+        let mut display = Display::<KylverState>::new().expect("create display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-key-repeat-timer-test".to_owned(),
+            kylver_core::Size::new(1280, 720),
+            false,
+            None,
+            Some(&workflows_root),
+            None,
+        )
+        .expect("init KylverState");
+        state.headless_mode = true;
+        // Configure deterministic repeat_delay = 250ms, repeat_rate = 20 Hz (50ms interval).
+        state.set_input_store(InputConfigStore::in_memory(InputConfig {
+            keyboard: KeyboardConfig {
+                repeat_delay: 250,
+                repeat_rate: 20,
+                ..KeyboardConfig::default()
+            },
+            ..InputConfig::default()
+        }));
+
+        let (srv, cli) = UnixStream::pair().expect("socket pair");
+        let _handle = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell");
+        let conn = Connection::from_socket(cli).expect("connect shell");
+        let mut queue = conn.new_event_queue::<RepeatShellClient>();
+        let qh = queue.handle();
+        let mut client = RepeatShellClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<RepeatShellClient>,
+                    client: &mut RepeatShellClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let mgr = client.manager.clone().expect("shell manager bound");
+
+        // Non-blocking hardening check: unsolicited `shell_reply(seq=0, ...)` must be dropped
+        // instead of accumulating in `completed_replies`.
+        mgr.shell_reply(0, 1, "{}".to_owned());
+        mgr.shell_reply(7, 1, r#"{"ok":true}"#.to_owned());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let replies = state.shell.take_shell_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].seq, 7);
+
+        const KEY_MUTE: u32 = 113 + 8;
+        const KEY_VOL_UP: u32 = 115 + 8;
+        let t0 = Instant::now();
+
+        // 1. Holding discrete XF86AudioMute must NEVER arm the repeat timer.
+        state.handle_key_event_at(Keycode::new(KEY_MUTE), KeyState::Pressed, 10, t0);
+        assert_eq!(state.next_key_repeat_deadline(t0), None);
+        assert!(!state.poll_key_repeat(t0 + Duration::from_secs(1)));
+        state.handle_key_event_at(
+            Keycode::new(KEY_MUTE),
+            KeyState::Released,
+            11,
+            t0 + Duration::from_millis(20),
+        );
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            client.shell_commands,
+            vec![(
+                0,
+                "audio".to_owned(),
+                "toggle-mute".to_owned(),
+                "[]".to_owned()
+            )],
+            "discrete XF86AudioMute must fire exactly once with zero repeat ticks"
+        );
+        client.shell_commands.clear();
+
+        // 2. Holding XF86AudioRaiseVolume arms timer at repeat_delay (250ms) and fires at 20 Hz (50ms).
+        let t1 = t0 + Duration::from_millis(50);
+        state.handle_key_event_at(Keycode::new(KEY_VOL_UP), KeyState::Pressed, 20, t1);
+        assert_eq!(
+            state.next_key_repeat_deadline(t1),
+            Some(Duration::from_millis(250))
+        );
+        // Before repeat_delay elapses: no repeat tick.
+        assert!(!state.poll_key_repeat(t1 + Duration::from_millis(249)));
+        // At +250ms: first repeat tick fires, next scheduled in 50ms.
+        assert!(state.poll_key_repeat(t1 + Duration::from_millis(250)));
+        assert_eq!(
+            state.next_key_repeat_deadline(t1 + Duration::from_millis(250)),
+            Some(Duration::from_millis(50))
+        );
+        // At +350ms (+100ms later): two more ticks fire (at +300ms and +350ms).
+        assert!(state.poll_key_repeat(t1 + Duration::from_millis(350)));
+        // Releasing the key disarms the repeat timer immediately.
+        state.handle_key_event_at(
+            Keycode::new(KEY_VOL_UP),
+            KeyState::Released,
+            21,
+            t1 + Duration::from_millis(360),
+        );
+        assert_eq!(
+            state.next_key_repeat_deadline(t1 + Duration::from_millis(360)),
+            None
+        );
+        assert!(!state.poll_key_repeat(t1 + Duration::from_millis(500)));
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        // 1 initial press + 3 repeat ticks = 4 volume-step commands.
+        assert_eq!(client.shell_commands.len(), 4);
+        assert!(client.shell_commands.iter().all(|(seq, tgt, act, args)| {
+            *seq == 0 && tgt == "audio" && act == "volume-step" && args == "[5]"
+        }));
+
+        // 3. Held volume key while locked stops repeating immediately if `allow_audio_keys = false`.
+        client.shell_commands.clear();
+        state.dispatch(Action::LockSession);
+        assert!(state.is_session_locked());
+        let t2 = t1 + Duration::from_millis(600);
+        state.handle_key_event_at(Keycode::new(KEY_VOL_UP), KeyState::Pressed, 30, t2);
+        assert!(state.next_key_repeat_deadline(t2).is_some());
+        // One repeat tick succeeds while allow_audio_keys == true.
+        assert!(state.poll_key_repeat(t2 + Duration::from_millis(250)));
+
+        // Disable allow_audio_keys -> next repeat poll must disarm and emit nothing.
+        state.workflow_registry.set_overrides(KeybindOverrides {
+            lockscreen: LockscreenKeybindPolicy {
+                allow_audio_keys: false,
+                allow_media_keys: true,
+                allow_brightness_keys: true,
+            },
+            ..KeybindOverrides::default()
+        });
+        assert!(!state.poll_key_repeat(t2 + Duration::from_millis(300)));
+        assert_eq!(
+            state.next_key_repeat_deadline(t2 + Duration::from_millis(300)),
+            None
+        );
+        state.handle_key_event_at(
+            Keycode::new(KEY_VOL_UP),
+            KeyState::Released,
+            31,
+            t2 + Duration::from_millis(310),
+        );
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            client.shell_commands.len(),
+            2,
+            "expected initial locked press + 1 repeat before policy disabled audio keys"
         );
     }
 }

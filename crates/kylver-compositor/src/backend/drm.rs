@@ -3047,6 +3047,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)),
                     rt.state.night_light.next_wakeup(now),
                     rt.state.next_idle_deadline(now),
+                    rt.state.next_key_repeat_deadline(now),
                     rt.logind.next_deadline(now),
                     locker_supervisor.next_deadline(now),
                 ],
@@ -3115,6 +3116,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.mark_all_enabled_outputs_dirty();
             }
             rt.state.poll_idle_notifications(poll_now);
+            if rt.state.poll_key_repeat(poll_now) {
+                rt.mark_all_enabled_outputs_dirty();
+            }
             sync_drm_locked_frame_submitted(&mut rt);
             if rt
                 .logind

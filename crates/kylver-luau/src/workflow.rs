@@ -1203,7 +1203,15 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
                     }
                 }
                 Some(Value::Table(args_tbl)) => {
-                    let json_val = lua_table_to_json_strict(plugin_id, &args_tbl, 0)?;
+                    let mut remaining_nodes = MAX_MODAL_ARGS_NODES;
+                    let mut remaining_bytes = MAX_MODAL_ARGS_JSON_BYTES;
+                    let json_val = lua_table_to_json_strict(
+                        plugin_id,
+                        &args_tbl,
+                        0,
+                        &mut remaining_nodes,
+                        &mut remaining_bytes,
+                    )?;
                     let encoded = serde_json::to_string(&json_val).map_err(|err| {
                         mlua::Error::RuntimeError(format!(
                             "workflow `{plugin_id}` open_shell_modal failed to serialize `args`: {err}"
@@ -1235,7 +1243,23 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
 }
 
 const MAX_MODAL_ARGS_DEPTH: usize = 8;
+const MAX_MODAL_ARGS_NODES: usize = 1024;
 const MAX_MODAL_ARGS_JSON_BYTES: usize = 16 * 1024;
+
+fn consume_modal_budget(
+    plugin_id: &str,
+    remaining: &mut usize,
+    cost: usize,
+    label: &str,
+) -> mlua::Result<()> {
+    if cost > *remaining {
+        return Err(mlua::Error::RuntimeError(format!(
+            "workflow `{plugin_id}` open_shell_modal `args` exceeds {label} budget"
+        )));
+    }
+    *remaining -= cost;
+    Ok(())
+}
 
 fn parse_i8_step_arg(fn_name: &str, arg_name: &str, value: f64) -> mlua::Result<i8> {
     if !value.is_finite() || value.fract() != 0.0 || !(-100.0..=100.0).contains(&value) {
@@ -1250,18 +1274,31 @@ fn lua_value_to_json_strict(
     plugin_id: &str,
     value: Value,
     depth: usize,
+    remaining_nodes: &mut usize,
+    remaining_bytes: &mut usize,
 ) -> mlua::Result<serde_json::Value> {
     match value {
-        Value::Nil => Ok(serde_json::Value::Null),
-        Value::Boolean(b) => Ok(serde_json::Value::Bool(b)),
-        Value::Integer(i) => Ok(serde_json::Value::Number(serde_json::Number::from(i))),
+        Value::Nil => {
+            consume_modal_budget(plugin_id, remaining_bytes, 4, "byte")?;
+            Ok(serde_json::Value::Null)
+        }
+        Value::Boolean(b) => {
+            consume_modal_budget(plugin_id, remaining_bytes, if b { 4 } else { 5 }, "byte")?;
+            Ok(serde_json::Value::Bool(b))
+        }
+        Value::Integer(i) => {
+            consume_modal_budget(plugin_id, remaining_bytes, 2, "byte")?;
+            Ok(serde_json::Value::Number(serde_json::Number::from(i)))
+        }
         Value::Number(n) => {
             if !n.is_finite() {
                 return Err(mlua::Error::RuntimeError(format!(
                     "workflow `{plugin_id}` open_shell_modal `args` contains non-finite number {n}"
                 )));
             }
-            if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) {
+            consume_modal_budget(plugin_id, remaining_bytes, 2, "byte")?;
+            // `i64::MAX as f64` rounds up to `2^63`; strict `<` avoids saturating `2^63` to `i64::MAX`.
+            if n.fract() == 0.0 && n >= (i64::MIN as f64) && n < (i64::MAX as f64) {
                 Ok(serde_json::Value::Number(serde_json::Number::from(
                     n as i64,
                 )))
@@ -1275,8 +1312,14 @@ fn lua_value_to_json_strict(
                     })
             }
         }
-        Value::String(s) => Ok(serde_json::Value::String(s.to_str()?.to_owned())),
-        Value::Table(tbl) => lua_table_to_json_strict(plugin_id, &tbl, depth + 1),
+        Value::String(s) => {
+            let borrowed = s.to_str()?;
+            consume_modal_budget(plugin_id, remaining_bytes, borrowed.len() + 2, "byte")?;
+            Ok(serde_json::Value::String(borrowed.to_owned()))
+        }
+        Value::Table(tbl) => {
+            lua_table_to_json_strict(plugin_id, &tbl, depth + 1, remaining_nodes, remaining_bytes)
+        }
         other => Err(mlua::Error::RuntimeError(format!(
             "workflow `{plugin_id}` open_shell_modal `args` contains unsupported value type {}",
             other.type_name()
@@ -1288,15 +1331,20 @@ fn lua_table_to_json_strict(
     plugin_id: &str,
     tbl: &Table,
     depth: usize,
+    remaining_nodes: &mut usize,
+    remaining_bytes: &mut usize,
 ) -> mlua::Result<serde_json::Value> {
     if depth > MAX_MODAL_ARGS_DEPTH {
         return Err(mlua::Error::RuntimeError(format!(
             "workflow `{plugin_id}` open_shell_modal `args` exceeds max nesting depth {MAX_MODAL_ARGS_DEPTH}"
         )));
     }
+    consume_modal_budget(plugin_id, remaining_nodes, 1, "node")?;
+    consume_modal_budget(plugin_id, remaining_bytes, 2, "byte")?;
 
     let mut pairs: Vec<(Value, Value)> = Vec::new();
     for entry in tbl.pairs::<Value, Value>() {
+        consume_modal_budget(plugin_id, remaining_nodes, 1, "node")?;
         pairs.push(entry?);
     }
     if pairs.is_empty() {
@@ -1341,7 +1389,13 @@ fn lua_table_to_json_strict(
             ordered.sort_by_key(|(idx, _)| *idx);
             let mut arr = Vec::with_capacity(seq_len);
             for (_, v) in ordered {
-                arr.push(lua_value_to_json_strict(plugin_id, v, depth)?);
+                arr.push(lua_value_to_json_strict(
+                    plugin_id,
+                    v,
+                    depth,
+                    remaining_nodes,
+                    remaining_bytes,
+                )?);
             }
             return Ok(serde_json::Value::Array(arr));
         }
@@ -1350,7 +1404,11 @@ fn lua_table_to_json_strict(
     let mut map = serde_json::Map::new();
     for (k, v) in pairs {
         let key_str = match k {
-            Value::String(s) => s.to_str()?.to_owned(),
+            Value::String(s) => {
+                let borrowed = s.to_str()?;
+                consume_modal_budget(plugin_id, remaining_bytes, borrowed.len() + 3, "byte")?;
+                borrowed.to_owned()
+            }
             other => {
                 return Err(mlua::Error::RuntimeError(format!(
                     "workflow `{plugin_id}` open_shell_modal `args` object keys must be strings, got {}",
@@ -1358,7 +1416,10 @@ fn lua_table_to_json_strict(
                 )));
             }
         };
-        map.insert(key_str, lua_value_to_json_strict(plugin_id, v, depth)?);
+        map.insert(
+            key_str,
+            lua_value_to_json_strict(plugin_id, v, depth, remaining_nodes, remaining_bytes)?,
+        );
     }
     Ok(serde_json::Value::Object(map))
 }
@@ -2066,5 +2127,96 @@ return M
                 "{chord_str} must reject invalid argument"
             );
         }
+    }
+
+    #[test]
+    fn modal_args_json_enforces_dag_node_budget_and_preserves_two_pow_63_float() {
+        let ctx = sample_ctx();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("manifest.toml"),
+            r#"
+id = "test.modal_args_bounds"
+name = "Modal Args Bounds"
+version = "0.1.0"
+kind = "workflow"
+entry = "init.luau"
+capabilities = ["shell.control"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            tmp.path().join("init.luau"),
+            r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+Ctrl+1", function(_ctx)
+        -- Shared-reference DAG of depth 7 (within depth limit 8) with 2^8 = 256 leaf tables
+        -- and 6 entries per leaf = 1536+ nodes, exceeding MAX_MODAL_ARGS_NODES (1024).
+        local t: any = { a = 1, b = 2, c = 3, d = 4, e = 5, f = 6 }
+        for _ = 1, 7 do
+            t = { l = t, r = t }
+        end
+        return { kylver.action.open_shell_modal("menu.confirm", t) }
+    end)
+    kylver.bind("Mod+Ctrl+2", function(_ctx)
+        local wide: { [string]: number } = {}
+        for i = 1, 2000 do
+            wide["k" .. tostring(i)] = i
+        end
+        return { kylver.action.open_shell_modal("menu.confirm", wide) }
+    end)
+    kylver.bind("Mod+Ctrl+3", function(_ctx)
+        return { kylver.action.open_shell_modal("menu.confirm", { big = 2 ^ 63, neg = -(2 ^ 63) }) }
+    end)
+end
+return M
+"#,
+        )
+        .expect("write init.luau");
+
+        let plugin = LuauWorkflowPlugin::load_dir(tmp.path()).expect("load modal args test plugin");
+
+        let dag_err = plugin
+            .trigger(&KeyChord::parse("Mod+Ctrl+1").expect("parse"), &ctx)
+            .expect_err("shared-reference DAG exceeding node budget must fail fast");
+        assert!(
+            dag_err.to_string().contains("budget"),
+            "unexpected DAG error: {dag_err}"
+        );
+
+        let wide_err = plugin
+            .trigger(&KeyChord::parse("Mod+Ctrl+2").expect("parse"), &ctx)
+            .expect_err("wide flat table exceeding node budget must fail fast");
+        assert!(
+            wide_err.to_string().contains("budget"),
+            "unexpected wide table error: {wide_err}"
+        );
+
+        let big_actions = plugin
+            .trigger(&KeyChord::parse("Mod+Ctrl+3").expect("parse"), &ctx)
+            .expect("trigger 2^63 args")
+            .expect("action list");
+        let Some(Action::OpenShellModal {
+            modal_id,
+            args_json: Some(json_str),
+        }) = big_actions.first()
+        else {
+            panic!("expected OpenShellModal with args_json, got {big_actions:?}");
+        };
+        assert_eq!(modal_id, "menu.confirm");
+        let parsed: serde_json::Value =
+            serde_json::from_str(json_str).expect("parse encoded modal args JSON");
+        assert_eq!(
+            parsed["big"].as_f64(),
+            Some(9_223_372_036_854_775_808.0_f64),
+            "2^63 must remain exact float 2^63, NOT saturate to i64::MAX (json={json_str})"
+        );
+        assert_ne!(
+            parsed["big"].as_i64(),
+            Some(i64::MAX),
+            "2^63 must NOT saturate to i64::MAX"
+        );
+        assert_eq!(parsed["neg"].as_i64(), Some(i64::MIN));
     }
 }

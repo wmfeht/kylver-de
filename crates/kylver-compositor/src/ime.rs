@@ -378,6 +378,9 @@ pub fn compute_ime_popup_position(
 /// - Linux VT switch chords (`Ctrl+Alt+F1..F12` and `XF86_Switch_VT_1..=12`) ALWAYS execute.
 /// - Global overview navigation (`overview_active == true`) ALWAYS executes.
 /// - Drag-and-drop cancellation (`dnd_active && keysym == Escape`) ALWAYS executes.
+/// - Hardware audio, MPRIS2 media transport, display/keyboard brightness, lock, and power/sleep
+///   keys (`XF86Audio*`, `XF86MonBrightness*`, `XF86KbdBrightness*`, `XF86ScreenSaver`,
+///   `XF86PowerOff`/`Sleep`/`Suspend`/`Hibernate`) ALWAYS bypass IME grabs.
 /// - Compositor `Super` (`Logo`) chords and `Alt+Tab` / `Alt+Shift+Tab` ALWAYS execute.
 #[must_use]
 pub const fn should_bypass_ime_grab(
@@ -410,7 +413,20 @@ pub const fn should_bypass_ime_grab(
     }
     if matches!(
         raw,
-        xkb::keysyms::KEY_XF86ScreenSaver
+        xkb::keysyms::KEY_XF86AudioRaiseVolume
+            | xkb::keysyms::KEY_XF86AudioLowerVolume
+            | xkb::keysyms::KEY_XF86AudioMute
+            | xkb::keysyms::KEY_XF86AudioMicMute
+            | xkb::keysyms::KEY_XF86AudioPlay
+            | xkb::keysyms::KEY_XF86AudioPause
+            | xkb::keysyms::KEY_XF86AudioNext
+            | xkb::keysyms::KEY_XF86AudioPrev
+            | xkb::keysyms::KEY_XF86AudioStop
+            | xkb::keysyms::KEY_XF86MonBrightnessUp
+            | xkb::keysyms::KEY_XF86MonBrightnessDown
+            | xkb::keysyms::KEY_XF86KbdBrightnessUp
+            | xkb::keysyms::KEY_XF86KbdBrightnessDown
+            | xkb::keysyms::KEY_XF86ScreenSaver
             | xkb::keysyms::KEY_XF86PowerOff
             | xkb::keysyms::KEY_XF86Sleep
             | xkb::keysyms::KEY_XF86Suspend
@@ -2800,5 +2816,201 @@ mod tests {
         assert_eq!(resolved_out, out2);
         assert_eq!(local_rect.loc.x, (global_content.x - 1920.0).round() as i32);
         assert_eq!(local_rect.loc.y, global_content.y.round() as i32);
+    }
+
+    #[test]
+    fn xf86_hardware_keys_bypass_active_ime_keyboard_grab_and_dispatch_to_shell() {
+        use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
+            Event as ShellManagerEvent, KylverShellManagerV1 as ClientShellManager,
+        };
+        use smithay::backend::input::{KeyState, Keycode};
+        use std::path::PathBuf;
+
+        // 1. Unit-check all 13 audio/media/brightness XF86 keysyms in `should_bypass_ime_grab`.
+        let plain = ModifiersState::default();
+        for raw_key in [
+            xkb::keysyms::KEY_XF86AudioRaiseVolume,
+            xkb::keysyms::KEY_XF86AudioLowerVolume,
+            xkb::keysyms::KEY_XF86AudioMute,
+            xkb::keysyms::KEY_XF86AudioMicMute,
+            xkb::keysyms::KEY_XF86AudioPlay,
+            xkb::keysyms::KEY_XF86AudioPause,
+            xkb::keysyms::KEY_XF86AudioNext,
+            xkb::keysyms::KEY_XF86AudioPrev,
+            xkb::keysyms::KEY_XF86AudioStop,
+            xkb::keysyms::KEY_XF86MonBrightnessUp,
+            xkb::keysyms::KEY_XF86MonBrightnessDown,
+            xkb::keysyms::KEY_XF86KbdBrightnessUp,
+            xkb::keysyms::KEY_XF86KbdBrightnessDown,
+        ] {
+            assert!(
+                should_bypass_ime_grab(&plain, Keysym::from(raw_key), false, false, false),
+                "XF86 hardware key {raw_key:#x} must bypass active IME keyboard grab"
+            );
+        }
+
+        // 2. Live Wayland test: active `zwp_input_method_v2.grab_keyboard` + trusted `kylver-shell`.
+        #[derive(Default)]
+        struct ShellCmdProbe {
+            manager: Option<ClientShellManager>,
+            commands: Vec<(u32, String, String, String)>,
+        }
+
+        impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for ShellCmdProbe {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                    && interface == "kylver_shell_manager_v1"
+                {
+                    state.manager = Some(registry.bind::<ClientShellManager, _, _>(
+                        name,
+                        version.min(5),
+                        qh,
+                        (),
+                    ));
+                }
+            }
+        }
+
+        impl wayland_client::Dispatch<ClientShellManager, ()> for ShellCmdProbe {
+            fn event(
+                state: &mut Self,
+                _: &ClientShellManager,
+                event: ShellManagerEvent,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ShellManagerEvent::ShellCommand {
+                    seq,
+                    target,
+                    action,
+                    args_json,
+                } = event
+                {
+                    state.commands.push((seq, target, action, args_json));
+                }
+            }
+        }
+
+        let workflows_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = KylverState::new(
+            dh.clone(),
+            "kylver-ime-xf86-bypass-test".to_owned(),
+            CoreSize::new(1280, 720),
+            false,
+            None,
+            Some(&workflows_root),
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        // Connect a trusted shell client to receive `shell_command`.
+        let (shell_srv, shell_cli) = UnixStream::pair().expect("shell socket pair");
+        let _shell_client = dh
+            .insert_client(shell_srv, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell");
+        let shell_conn = Connection::from_socket(shell_cli).expect("connect shell");
+        let mut shell_queue = shell_conn.new_event_queue::<ShellCmdProbe>();
+        let shell_qh = shell_queue.handle();
+        let mut shell_probe = ShellCmdProbe::default();
+        let _reg = shell_conn.display().get_registry(&shell_qh, ());
+        for _ in 0..4 {
+            let _ = shell_conn.flush();
+            display.dispatch_clients(&mut state).expect("dispatch");
+            display.flush_clients().expect("flush");
+            if let Some(guard) = shell_queue.prepare_read() {
+                let _ = guard.read();
+            }
+            shell_queue
+                .dispatch_pending(&mut shell_probe)
+                .expect("dispatch shell probe");
+        }
+        assert!(shell_probe.manager.is_some(), "shell manager must bind");
+
+        // Connect an unsandboxed IME client and install an active `grab_keyboard`.
+        let (ime_srv, mut ime_cli) = UnixStream::pair().expect("ime socket pair");
+        let _ime_client = dh
+            .insert_client(ime_srv, Arc::new(ClientState::default()))
+            .expect("insert ime client");
+        let get_reg = wl_msg_u32s(1, 1, &[2]);
+        raw_write_and_dispatch(&mut ime_cli, &get_reg, &mut display, &mut state);
+        let globals = parse_registry_globals(&drain_raw_events(&mut ime_cli), 2);
+        let (seat_name, _) = *globals.get("wl_seat").expect("wl_seat");
+        let (im_mgr_name, _) = *globals
+            .get("zwp_input_method_manager_v2")
+            .expect("zwp_input_method_manager_v2");
+
+        let mut setup = Vec::new();
+        setup.extend_from_slice(&wl_bind_msg(2, seat_name, "wl_seat", 7, 3));
+        setup.extend_from_slice(&wl_bind_msg(
+            2,
+            im_mgr_name,
+            "zwp_input_method_manager_v2",
+            1,
+            4,
+        ));
+        setup.extend_from_slice(&wl_msg_u32s(4, 0, &[3, 5])); // get_input_method(seat=3, id=5)
+        setup.extend_from_slice(&wl_msg_u32s(5, 5, &[6])); // grab_keyboard(id=6)
+        raw_write_and_dispatch(&mut ime_cli, &setup, &mut display, &mut state);
+        let _ = drain_raw_events(&mut ime_cli);
+        assert!(
+            super::has_ime_keyboard_grab(&state),
+            "IME keyboard grab must be active before XF86 key injection"
+        );
+
+        // Press plain 'a' (evdev 30 -> XKB 38): must go to IME grab (not shell).
+        state.handle_key_event(Keycode::new(30 + 8), KeyState::Pressed, 10);
+        state.handle_key_event(Keycode::new(30 + 8), KeyState::Released, 11);
+
+        // Press unmodified XF86AudioRaiseVolume (evdev 115 -> XKB 123) and
+        // XF86MonBrightnessUp (evdev 225 -> XKB 233): must bypass IME grab & dispatch to shell!
+        state.handle_key_event(Keycode::new(115 + 8), KeyState::Pressed, 20);
+        state.handle_key_event(Keycode::new(115 + 8), KeyState::Released, 21);
+        state.handle_key_event(Keycode::new(225 + 8), KeyState::Pressed, 22);
+        state.handle_key_event(Keycode::new(225 + 8), KeyState::Released, 23);
+
+        for _ in 0..4 {
+            let _ = shell_conn.flush();
+            display.dispatch_clients(&mut state).expect("dispatch");
+            display.flush_clients().expect("flush");
+            if let Some(guard) = shell_queue.prepare_read() {
+                let _ = guard.read();
+            }
+            shell_queue
+                .dispatch_pending(&mut shell_probe)
+                .expect("dispatch shell probe");
+        }
+        assert_eq!(
+            shell_probe.commands,
+            vec![
+                (
+                    0,
+                    "audio".to_owned(),
+                    "volume-step".to_owned(),
+                    "[5]".to_owned()
+                ),
+                (
+                    0,
+                    "brightness".to_owned(),
+                    "display-step".to_owned(),
+                    "[5]".to_owned()
+                ),
+            ],
+            "unmodified XF86AudioRaiseVolume and XF86MonBrightnessUp must bypass active IME grab"
+        );
     }
 }

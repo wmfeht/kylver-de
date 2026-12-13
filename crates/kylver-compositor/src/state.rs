@@ -627,6 +627,20 @@ impl ClientData for ClientState {
     }
 }
 
+/// Upper bound on catch-up key-repeat dispatches executed within a single event-loop poll so a
+/// transient stall or suspend/resume gap cannot flood `kylver-shell` with a burst of steps.
+const MAX_KEY_REPEAT_TICKS_PER_POLL: usize = 8;
+
+/// Active compositor-side auto-repeat schedule for a held repeatable hardware or compositor key
+/// (e.g. `XF86AudioRaiseVolume`, `XF86MonBrightnessUp`, `XF86KbdBrightnessUp`, `ResizeFocused`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveKeyRepeat {
+    keycode: Keycode,
+    chord: KeyChord,
+    next_fire: Instant,
+    interval: Duration,
+}
+
 /// Unified Smithay + [`kylver_core`] compositor state shared by nested and headless backends.
 pub struct KylverState {
     /// Pure Elm compositor model.
@@ -740,6 +754,8 @@ pub struct KylverState {
     /// Latest XKB locked modifier flags (`Caps Lock`, `Num Lock`) mirrored into
     /// [`CompositorSnapshot::keyboard_locks`].
     pub keyboard_locks: KeyboardLockState,
+    /// Active compositor-side key-repeat timer for a held repeatable hardware/compositor shortcut.
+    active_key_repeat: Option<ActiveKeyRepeat>,
     /// Wayland display handle for flushing and globals.
     pub display_handle: DisplayHandle,
     /// Socket name (`WAYLAND_DISPLAY`) bound by this compositor instance.
@@ -1356,6 +1372,7 @@ impl KylverState {
             last_output_refresh_mhz: 60_000,
             modifiers: ModifiersState::default(),
             keyboard_locks: KeyboardLockState::default(),
+            active_key_repeat: None,
             display_handle,
             socket_name,
             compositor_state,
@@ -5813,6 +5830,7 @@ impl KylverState {
     /// depressed/latched modifier state while preserving locked CapsLock/NumLock and the active
     /// XKB layout group.
     pub fn reset_keyboard_modifiers(&mut self) {
+        self.active_key_repeat = None;
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.elapsed_ms();
         let mut xkb_runtime = std::mem::take(&mut self.xkb_runtime);
@@ -5992,6 +6010,7 @@ impl KylverState {
     /// - Emits `proximity_out` for any in-proximity tablet tools.
     /// - Cancels active drag-and-drop and unsets active pointer/keyboard/touch grabs.
     pub fn reset_input_state_for_session_pause(&mut self) {
+        self.active_key_repeat = None;
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.elapsed_ms();
 
@@ -6049,6 +6068,7 @@ impl KylverState {
     }
 
     pub(crate) fn clear_lock_transient_input_state(&mut self) {
+        self.active_key_repeat = None;
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.elapsed_ms();
         self.cancel_active_touches();
@@ -7022,7 +7042,10 @@ impl KylverState {
     /// Returns `true` if an XKB keysym name belongs to the hardware `XF86*` family.
     #[must_use]
     fn is_xf86_hardware_key_name(key_name: &str) -> bool {
-        key_name.len() >= 4 && key_name[..4].eq_ignore_ascii_case("xf86")
+        key_name
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"xf86"))
     }
 
     /// Builds a canonical [`KeyChord`] from live XKB modifier flags and a resolved keysym name.
@@ -7046,12 +7069,142 @@ impl KylverState {
         )
     }
 
+    /// Arms the compositor-side auto-repeat timer for a held repeatable shortcut or hardware key
+    /// using the live XKB `repeat_delay` / `repeat_rate` configuration (no-op when
+    /// `repeat_rate <= 0`).
+    fn arm_key_repeat(&mut self, keycode: Keycode, chord: KeyChord, now: Instant) {
+        let kb = self.xkb_runtime.snapshot();
+        let Ok(rate) = u32::try_from(kb.repeat_rate) else {
+            self.active_key_repeat = None;
+            return;
+        };
+        if rate == 0 {
+            self.active_key_repeat = None;
+            return;
+        }
+        let delay_ms = u64::try_from(kb.repeat_delay).unwrap_or(0);
+        let interval_us = (1_000_000_u64 / u64::from(rate)).max(1_000);
+        self.active_key_repeat = Some(ActiveKeyRepeat {
+            keycode,
+            chord,
+            next_fire: now + Duration::from_millis(delay_ms),
+            interval: Duration::from_micros(interval_us),
+        });
+    }
+
+    /// Returns the remaining duration until the next scheduled compositor-side key repeat tick,
+    /// or `None` when no repeatable hardware/compositor key is currently held.
+    #[must_use]
+    pub fn next_key_repeat_deadline(&self, now: Instant) -> Option<Duration> {
+        let repeat = self.active_key_repeat.as_ref()?;
+        Some(repeat.next_fire.saturating_duration_since(now))
+    }
+
+    /// Advances the compositor-side key-repeat timer at `now`, dispatching repeatable actions for
+    /// any due ticks while re-evaluating live session-lock and workflow keybind policies on every
+    /// tick. Returns `true` if at least one repeat tick fired.
+    pub fn poll_key_repeat(&mut self, now: Instant) -> bool {
+        let mut fired_any = false;
+        let mut ticks = 0_usize;
+
+        while ticks < MAX_KEY_REPEAT_TICKS_PER_POLL {
+            let Some(repeat) = self.active_key_repeat.clone() else {
+                break;
+            };
+            if now < repeat.next_fire {
+                break;
+            }
+            if !self
+                .xkb_runtime
+                .pressed_keycodes()
+                .contains(&repeat.keycode)
+            {
+                self.active_key_repeat = None;
+                break;
+            }
+
+            let locked = self.is_session_locked();
+            if locked && !self.session_lock.policy.allow_media_keys {
+                self.active_key_repeat = None;
+                break;
+            }
+
+            let ctx = self.workflow_context();
+            let Some(actions) =
+                self.workflow_registry
+                    .dispatch_key_with_policy(&repeat.chord, &ctx, locked, true)
+            else {
+                self.active_key_repeat = None;
+                break;
+            };
+            if actions.is_empty() {
+                self.active_key_repeat = None;
+                break;
+            }
+
+            for action in actions {
+                self.dispatch(action);
+            }
+            self.notify_user_activity(now);
+            fired_any = true;
+            ticks += 1;
+
+            if let Some(active) = self.active_key_repeat.as_mut() {
+                if active.keycode == repeat.keycode {
+                    active.next_fire = repeat.next_fire + repeat.interval;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        // If the host stalled past `MAX_KEY_REPEAT_TICKS_PER_POLL`, snap the schedule forward
+        // instead of carrying stale catch-up debt into subsequent frames.
+        if ticks == MAX_KEY_REPEAT_TICKS_PER_POLL
+            && let Some(active) = self.active_key_repeat.as_mut()
+            && active.next_fire <= now
+        {
+            active.next_fire = now + active.interval;
+        }
+
+        fired_any
+    }
+
     /// Processes a raw XKB keycode press or release through held-key tracking, the Wayland IME
     /// grab arbitration layer, VT switcher, overview keyboard interceptor, and Luau workflow
     /// keybind registry.
     pub fn handle_key_event(&mut self, keycode: Keycode, key_state: KeyState, time: u32) {
+        self.handle_key_event_at(keycode, key_state, time, Instant::now());
+    }
+
+    /// Clock-injected implementation of [`Self::handle_key_event`] used by production input
+    /// dispatch and deterministic key-repeat unit tests.
+    pub fn handle_key_event_at(
+        &mut self,
+        keycode: Keycode,
+        key_state: KeyState,
+        time: u32,
+        now: Instant,
+    ) {
         let is_repeat = key_state == KeyState::Pressed
             && self.xkb_runtime.pressed_keycodes().contains(&keycode);
+        match key_state {
+            KeyState::Released => {
+                if self
+                    .active_key_repeat
+                    .as_ref()
+                    .is_some_and(|repeat| repeat.keycode == keycode)
+                {
+                    self.active_key_repeat = None;
+                }
+            }
+            KeyState::Pressed if !is_repeat => {
+                self.active_key_repeat = None;
+            }
+            KeyState::Pressed => {}
+        }
         self.xkb_runtime.record_key_transition(keycode, key_state);
         if self.core.is_locked() {
             let _ = self.poll_session_lock();
@@ -7060,6 +7213,7 @@ impl KylverState {
         let serial = SERIAL_COUNTER.next_serial();
         let mut cancel_dnd = false;
         let mut overview_close_window: Option<WindowId> = None;
+        let mut matched_chord: Option<KeyChord> = None;
         let mut suppress_idle_wake = matches!(keycode.raw(), 124 | 150 | 213);
 
         let routing = crate::ime::route_hardware_key_with_ime::<Vec<Action>, _>(
@@ -7132,6 +7286,7 @@ impl KylverState {
                                             state.session_lock.record_media_key(key);
                                         }
                                     }
+                                    matched_chord = Some(chord);
                                     return FilterResult::Intercept(actions);
                                 }
                             }
@@ -7204,6 +7359,7 @@ impl KylverState {
                             .workflow_registry
                             .dispatch_key_with_policy(&chord, &ctx, false, is_repeat)
                         {
+                            matched_chord = Some(chord);
                             return FilterResult::Intercept(actions);
                         }
                     }
@@ -7211,6 +7367,21 @@ impl KylverState {
                 FilterResult::Forward
             },
         );
+
+        // If a modifier required by an armed key-repeat chord was released (e.g. releasing `Mod`
+        // while holding `H` during `Mod+Shift+H` resize), disarm the repeat immediately.
+        if key_state == KeyState::Released
+            && let Some(ref repeat) = self.active_key_repeat
+        {
+            let mods = self.keyboard.modifier_state();
+            let req = repeat.chord.modifiers;
+            if (req.mod_key && !mods.logo && !mods.alt)
+                || (req.shift && !mods.shift)
+                || (req.ctrl && !mods.ctrl)
+            {
+                self.active_key_repeat = None;
+            }
+        }
 
         // Keep cached XKB layout and locked modifier flags (`Caps Lock`, `Num Lock`) in sync so
         // `kylver.osd` and `kylver-shell` immediately receive `compositor.changed`.
@@ -7229,7 +7400,7 @@ impl KylverState {
         }
 
         if key_state == KeyState::Pressed && !suppress_idle_wake {
-            self.notify_user_activity(Instant::now());
+            self.notify_user_activity(now);
         }
 
         let intercepted_actions = match routing {
@@ -7247,7 +7418,7 @@ impl KylverState {
                 .current_focus()
                 .and_then(|f| f.wl_surface().and_then(|s| s.client()).map(|c| c.id()))
         {
-            self.record_input_serial(serial, client_id, Instant::now());
+            self.record_input_serial(serial, client_id, now);
         }
 
         if cancel_dnd {
@@ -7255,6 +7426,13 @@ impl KylverState {
         } else if let Some(win_id) = overview_close_window {
             let _ = self.close_window(win_id);
         } else if let Some(actions) = intercepted_actions {
+            if key_state == KeyState::Pressed
+                && !is_repeat
+                && let Some(chord) = matched_chord
+                && actions.iter().any(kylver_luau::action_is_repeatable)
+            {
+                self.arm_key_repeat(keycode, chord, now);
+            }
             for action in actions {
                 self.dispatch(action);
             }
