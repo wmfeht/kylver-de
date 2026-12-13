@@ -930,6 +930,19 @@ local function resolve_focused_location(
 	return nil, nil
 end
 
+local function resolve_focused_tiled_location(
+	state: ScrollWorkspaceState,
+	ctx: LayoutContext
+): (number?, number?)
+	local fid = get_ctx_focused_id(ctx)
+	if fid ~= nil then
+		-- When a specific window is focused (e.g. a floating window), only target it
+		-- if it actually lives in the tiled strip; never fall back to a background column.
+		return find_window(state, fid)
+	end
+	return resolve_focused_location(state, ctx)
+end
+
 local function remove_window_from_column(
 	col: ScrollColumn,
 	removed_idx: number,
@@ -1357,9 +1370,9 @@ local function step_move_direction(
 	cfg: ScrollConfig,
 	win_map: { [number]: LayoutWindow }
 ): LayoutEffects
-	local col_idx, win_idx = resolve_focused_location(state, ctx)
+	local col_idx, win_idx = resolve_focused_tiled_location(state, ctx)
 	if col_idx == nil or win_idx == nil then
-		return { handled = true }
+		return { handled = false }
 	end
 
 	local col = state.columns[col_idx]
@@ -1925,7 +1938,7 @@ function ScrollLayout.on_event(
 			return state, { handled = false }
 		end
 		local win_map = reconcile_windows(state, ctx, cfg, nil)
-		local col_idx, win_idx = resolve_focused_location(state, ctx)
+		local col_idx, win_idx = resolve_focused_tiled_location(state, ctx)
 		if col_idx == nil or win_idx == nil then
 			return state, { handled = false }
 		end
@@ -2249,13 +2262,42 @@ function ScrollLayout.on_command(
 		return state, { handled = false }
 	end
 
-	if #state.columns == 0 then
-		return state, { handled = true }
+	if command == "focus_column_first" then
+		if #state.columns == 0 then
+			return state, { handled = true }
+		end
+		local target = state.columns[1]
+		local tidx = clamp(target.active_window_idx, 1, #target.windows)
+		return state, { handled = true, focus = target.windows[tidx].id }
+
+	elseif command == "focus_column_last" then
+		if #state.columns == 0 then
+			return state, { handled = true }
+		end
+		local target = state.columns[#state.columns]
+		local tidx = clamp(target.active_window_idx, 1, #target.windows)
+		return state, { handled = true, focus = target.windows[tidx].id }
+
+	elseif command == "focus_column_index" then
+		if not is_finite(args.index) then
+			return state, { handled = false }
+		end
+		if #state.columns == 0 then
+			return state, { handled = true }
+		end
+		local idx = clamp(round(args.index), 1, #state.columns)
+		local target = state.columns[idx]
+		local tidx = clamp(target.active_window_idx, 1, #target.windows)
+		return state, { handled = true, focus = target.windows[tidx].id }
 	end
 
-	local col_idx, win_idx = resolve_focused_location(state, ctx)
+	if #state.columns == 0 then
+		return state, { handled = false }
+	end
+
+	local col_idx, win_idx = resolve_focused_tiled_location(state, ctx)
 	if col_idx == nil or win_idx == nil then
-		return state, { handled = true }
+		return state, { handled = false }
 	end
 	local col = state.columns[col_idx]
 	local sw = col.windows[win_idx]
@@ -2585,25 +2627,6 @@ function ScrollLayout.on_command(
 		state.camera_x = round(group_left + (group_w - vp.w) * 0.5)
 		state.manual_camera = true
 		return state, { handled = true }
-
-	elseif command == "focus_column_first" then
-		local target = state.columns[1]
-		local tidx = clamp(target.active_window_idx, 1, #target.windows)
-		return state, { handled = true, focus = target.windows[tidx].id }
-
-	elseif command == "focus_column_last" then
-		local target = state.columns[#state.columns]
-		local tidx = clamp(target.active_window_idx, 1, #target.windows)
-		return state, { handled = true, focus = target.windows[tidx].id }
-
-	elseif command == "focus_column_index" then
-		if is_finite(args.index) then
-			local idx = clamp(round(args.index), 1, #state.columns)
-			local target = state.columns[idx]
-			local tidx = clamp(target.active_window_idx, 1, #target.windows)
-			return state, { handled = true, focus = target.windows[tidx].id }
-		end
-		return state, { handled = false }
 
 	elseif command == "move_column_to_first" then
 		if col_idx > 1 then
