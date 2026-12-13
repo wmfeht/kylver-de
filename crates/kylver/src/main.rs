@@ -150,6 +150,7 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    kylver_compositor::rlimit::raise_nofile_rlimit();
     kylver_compositor::run(cli.into_compositor_config())
 }
 

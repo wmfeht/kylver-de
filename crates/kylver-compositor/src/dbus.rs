@@ -1224,6 +1224,10 @@ mod tests {
             vec!["on-failure"]
         );
         assert_eq!(ini_values(&compositor, "Service", "RestartSec"), vec!["1s"]);
+        assert_eq!(
+            ini_values(&compositor, "Service", "LimitNOFILE"),
+            vec!["1024:524288"]
+        );
 
         // 3. systemd/kylver-shell.service
         let shell_raw = fs::read_to_string(repo_root.join("systemd/kylver-shell.service"))
