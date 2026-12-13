@@ -1,0 +1,45 @@
+id = "kylver.emojis"
+name = "Emoji Picker"
+version = "1.0.0"
+description = "Searchable emoji picker modal with category tabs, persisted recents, and instant clipboard copy"
+entry = "init.luau"
+kinds = ["bar", "modal"]
+capabilities = ["fs", "clipboard", "ui", "ipc"]
+
+[modal]
+placement = "center"
+width = 480.0
+max_width_fraction = 0.90
+max_height_fraction = 0.85
+keys = "exclusive"
+backdrop_dim = true
+dismiss_on_outside_click = true
+dismiss_on_escape = false
+chrome = "card"
+preload_on_start = false
+commands = ["emojis", "emoji-picker", "picker.emoji"]
+
+[defaults]
+emojis_path = ""
+columns = 8
+max_recents = 32
+
+[[settings_schema]]
+key = "columns"
+label = "Grid columns"
+description = "Number of emoji columns displayed per row."
+section = "Layout"
+type = "int"
+min = 4
+max = 12
+step = 1
+
+[[settings_schema]]
+key = "max_recents"
+label = "Recent history size"
+description = "Maximum number of recently used emojis remembered across sessions."
+section = "Behavior"
+type = "int"
+min = 8
+max = 64
+step = 4
