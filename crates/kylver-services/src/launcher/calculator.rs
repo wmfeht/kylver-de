@@ -200,8 +200,7 @@ pub fn evaluate_expression(query: &str) -> Option<CalcResult> {
             })
         }
         Some(ConversionClause::Base(target_base)) => {
-            let (norm_val, _) = normalize_and_format_number(raw_value)?;
-            let int_val = f64_to_exact_i64(norm_val)?;
+            let (norm_val, int_val) = base_conversion_int(raw_value)?;
             let formatted = format_radix(int_val, target_base);
             let alternate = Some(format_base_conversion_alternate(int_val, target_base));
             Some(CalcResult {
@@ -671,9 +670,8 @@ fn scan_number(chars: &[char], start: usize) -> Option<(f64, NumberBase, usize)>
     let len = chars.len();
 
     // Check radix literals: `0x...`, `0b...`, `0o...`.
-    // Keep `0b to kb` (0 bytes) working by only entering binary-radix mode when the character
-    // immediately following `0b` is alphanumeric or `_` (so `0` followed by standalone unit `b`
-    // scans as decimal `0` + ident `b`).
+    // Keep `0b to kb` (0 bytes) and `0oz to g` (0 ounces) working by avoiding radix mode when
+    // `0` is followed directly by standalone unit `b` or `oz`.
     if chars[start] == '0' && start + 1 < len {
         let prefix = chars[start + 1].to_ascii_lowercase();
         let radix_opt = match prefix {
@@ -683,7 +681,13 @@ fn scan_number(chars: &[char], start: usize) -> Option<(f64, NumberBase, usize)>
                     && (chars[start + 2].is_ascii_alphanumeric() || chars[start + 2] == '_');
                 is_radix.then_some(2u32)
             }
-            'o' => Some(8u32),
+            'o' => {
+                let is_oz_unit = start + 2 < len
+                    && matches!(chars[start + 2], 'z' | 'Z')
+                    && !(start + 3 < len
+                        && (chars[start + 3].is_ascii_alphanumeric() || chars[start + 3] == '_'));
+                (!is_oz_unit).then_some(8u32)
+            }
             _ => None,
         };
         if let Some(radix) = radix_opt {
@@ -1378,6 +1382,27 @@ fn normalize_and_format_number(raw: f64) -> Option<(f64, String)> {
     Some((normalized, formatted))
 }
 
+fn base_conversion_int(raw_value: f64) -> Option<(f64, i64)> {
+    if !raw_value.is_finite() {
+        return None;
+    }
+    let cleaned = if raw_value == 0.0 { 0.0 } else { raw_value };
+    let integral = if cleaned.fract() == 0.0 {
+        cleaned
+    } else if cleaned.abs() <= MAX_EXACT_F64_INT {
+        let rounded = cleaned.round();
+        if (cleaned - rounded).abs() <= 1e-9 {
+            if rounded == 0.0 { 0.0 } else { rounded }
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let int_val = f64_to_exact_i64(integral)?;
+    Some((integral, int_val))
+}
+
 fn f64_to_exact_i64(val: f64) -> Option<i64> {
     if !val.is_finite() || val.fract() != 0.0 {
         return None;
@@ -1601,7 +1626,14 @@ mod tests {
         assert_eq!(eval("-42 to bin").formatted, "-0b101010");
         assert_eq!(eval("(16 + 16) in hex").formatted, "0x20");
 
+        // Exact `f64` integers above 2^53 up to `i64::MIN` / `< 2^63`, plus FP noise snapping.
+        assert_eq!(eval("2^60 to hex").formatted, "0x1000000000000000");
+        assert_eq!(eval("-2^63 to hex").formatted, "-0x8000000000000000");
+        assert_eq!(eval("(0.1 + 0.2) * 10 to hex").formatted, "0x3");
+
         // Non-integers or out-of-range values rejected for base conversions.
+        assert!(evaluate_expression("2^63 to hex").is_none());
+        assert!(evaluate_expression("1000000000000.1 to hex").is_none());
         assert!(evaluate_expression("3.5 to hex").is_none());
         assert!(evaluate_expression("1e30 to hex").is_none());
         assert!(evaluate_expression("0x").is_none());
@@ -1628,6 +1660,7 @@ mod tests {
         assert_eq!(eval("16 oz to lb").formatted, "1 lb");
         assert_eq!(eval("1000 g to kg").formatted, "1 kg");
         assert_eq!(eval("1 lb to g").formatted, "453.59237 g");
+        assert_eq!(eval("0oz to g").formatted, "0 g");
 
         assert_eq!(eval("32 f to c").formatted, "0 °C");
         assert_eq!(eval("100 c to f").formatted, "212 °F");
