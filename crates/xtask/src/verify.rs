@@ -112,8 +112,9 @@ pub fn run_verify_staging(args: &VerifyStagingArgs, out: &mut dyn Write) -> Resu
         check_staged_file(&path, MODE_EXECUTABLE, true, &mut errors);
     }
 
-    // 2. All 7 bundled asset directories under `<destdir>/<prefix>/share/kylver/<dest>`,
-    //    bundled `extensions/kylver.*/manifest.toml`, `emojis/emojis.json`, and `input.toml`.
+    // 2. All bundled asset directories under `<destdir>/<prefix>/share/kylver/<dest>`,
+    //    bundled `extensions/kylver.*/manifest.toml`, `sync/kylver.*/{manifest.toml,sync.luau}`,
+    //    `emojis/emojis.json`, and `input.toml`.
     let kylver_share = staged_prefix.join("share/kylver");
     for (_, dest_subdir) in BUNDLED_ASSET_DIRS {
         let dir = kylver_share.join(dest_subdir);
@@ -125,6 +126,15 @@ pub fn run_verify_staging(args: &VerifyStagingArgs, out: &mut dyn Write) -> Resu
     let verified_ext_count = check_staged_extensions(
         &staged_extensions_dir,
         expected_extensions.as_deref(),
+        &mut errors,
+    );
+
+    let expected_sync_targets =
+        resolve_expected_sync_targets(args.repo_root.as_deref(), &mut errors);
+    let staged_sync_dir = kylver_share.join("sync");
+    let verified_sync_count = check_staged_sync_targets(
+        &staged_sync_dir,
+        expected_sync_targets.as_deref(),
         &mut errors,
     );
 
@@ -208,12 +218,13 @@ pub fn run_verify_staging(args: &VerifyStagingArgs, out: &mut dyn Write) -> Resu
 
     writeln!(
         out,
-        "Staging verification passed for {} (prefix {}): {} binaries, {} asset dirs, {} extensions, {} systemd units, {} D-Bus services, portal/desktop entries, and PAM policy verified.",
+        "Staging verification passed for {} (prefix {}): {} binaries, {} asset dirs, {} extensions, {} sync targets, {} systemd units, {} D-Bus services, portal/desktop entries, and PAM policy verified.",
         args.destdir.display(),
         runtime_prefix.display(),
         BINARIES.len(),
         BUNDLED_ASSET_DIRS.len(),
         verified_ext_count,
+        verified_sync_count,
         SYSTEMD_UNITS.len(),
         DBUS_TEMPLATES.len()
     )?;
@@ -239,6 +250,8 @@ pub fn run_verify_arch_pkg(args: &VerifyArchPkgArgs, out: &mut dyn Write) -> Res
     let entries = list_tar_archive(&args.package)?;
     let mut errors = Vec::new();
     let expected_extensions = resolve_expected_extensions(args.repo_root.as_deref(), &mut errors);
+    let expected_sync_targets =
+        resolve_expected_sync_targets(args.repo_root.as_deref(), &mut errors);
 
     // 1. `.PKGINFO` metadata verification.
     if let Some(pkginfo) =
@@ -373,6 +386,12 @@ pub fn run_verify_arch_pkg(args: &VerifyArchPkgArgs, out: &mut dyn Write) -> Res
 
     let verified_ext_count =
         check_archive_extensions(&entries, expected_extensions.as_deref(), &mut errors);
+    let verified_sync_count = check_archive_sync_targets(
+        &args.package,
+        &entries,
+        expected_sync_targets.as_deref(),
+        &mut errors,
+    );
 
     if !errors.is_empty() {
         bail!(
@@ -383,11 +402,12 @@ pub fn run_verify_arch_pkg(args: &VerifyArchPkgArgs, out: &mut dyn Write) -> Res
 
     writeln!(
         out,
-        "Arch package verification passed for {}: .PKGINFO, .INSTALL, {} binaries, {} asset dirs, {} extensions, {} systemd units, {} D-Bus services, portal/desktop entries, and PAM policy verified.",
+        "Arch package verification passed for {}: .PKGINFO, .INSTALL, {} binaries, {} asset dirs, {} extensions, {} sync targets, {} systemd units, {} D-Bus services, portal/desktop entries, and PAM policy verified.",
         args.package.display(),
         BINARIES.len(),
         BUNDLED_ASSET_DIRS.len(),
         verified_ext_count,
+        verified_sync_count,
         SYSTEMD_UNITS.len(),
         DBUS_TEMPLATES.len()
     )?;
@@ -544,13 +564,32 @@ fn resolve_expected_extensions(
     explicit_repo_root: Option<&Path>,
     errors: &mut Vec<String>,
 ) -> Option<Vec<String>> {
+    resolve_expected_kylver_packages(explicit_repo_root, "extensions", "extensions", errors)
+}
+
+fn resolve_expected_sync_targets(
+    explicit_repo_root: Option<&Path>,
+    errors: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    resolve_expected_kylver_packages(explicit_repo_root, "sync", "sync targets", errors)
+}
+
+fn resolve_expected_kylver_packages(
+    explicit_repo_root: Option<&Path>,
+    subdir: &str,
+    label: &str,
+    errors: &mut Vec<String>,
+) -> Option<Vec<String>> {
     let repo_root = match explicit_repo_root {
         Some(path) => {
             if !path.is_dir() {
-                errors.push(format!(
+                let msg = format!(
                     "explicit --repo-root does not exist or is not a directory: {}",
                     path.display()
-                ));
+                );
+                if !errors.iter().any(|existing| existing == &msg) {
+                    errors.push(msg);
+                }
                 return None;
             }
             path.to_path_buf()
@@ -561,23 +600,23 @@ fn resolve_expected_extensions(
         },
     };
 
-    let ext_root = repo_root.join("extensions");
-    if !ext_root.is_dir() {
+    let pkg_root = repo_root.join(subdir);
+    if !pkg_root.is_dir() {
         if explicit_repo_root.is_some() {
             errors.push(format!(
-                "explicit --repo-root is missing extensions directory: {}",
-                ext_root.display()
+                "explicit --repo-root is missing {subdir} directory: {}",
+                pkg_root.display()
             ));
         }
         return None;
     }
 
-    let entries = match fs::read_dir(&ext_root) {
+    let entries = match fs::read_dir(&pkg_root) {
         Ok(entries) => entries,
         Err(err) => {
             errors.push(format!(
-                "failed to read repository extensions directory {}: {err}",
-                ext_root.display()
+                "failed to read repository {subdir} directory {}: {err}",
+                pkg_root.display()
             ));
             return None;
         }
@@ -589,8 +628,8 @@ fn resolve_expected_extensions(
             Ok(entry) => entry,
             Err(err) => {
                 errors.push(format!(
-                    "failed to iterate repository extensions directory {}: {err}",
-                    ext_root.display()
+                    "failed to iterate repository {subdir} directory {}: {err}",
+                    pkg_root.display()
                 ));
                 continue;
             }
@@ -611,8 +650,8 @@ fn resolve_expected_extensions(
 
     if names.is_empty() {
         errors.push(format!(
-            "no `kylver.*` bundled extensions discovered under {}",
-            ext_root.display()
+            "no `kylver.*` bundled {label} discovered under {}",
+            pkg_root.display()
         ));
         return None;
     }
@@ -854,55 +893,447 @@ fn check_staged_extensions(
 }
 
 fn check_staged_manifest_file(path: &Path, errors: &mut Vec<String>) {
+    check_staged_plugin_file(path, "extension manifest", errors);
+}
+
+fn check_staged_plugin_file(path: &Path, label: &str, errors: &mut Vec<String>) -> bool {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            errors.push(format!("missing extension manifest: {}", path.display()));
-            return;
+            errors.push(format!("missing {label}: {}", path.display()));
+            return false;
         }
         Err(err) => {
-            errors.push(format!(
-                "failed to stat extension manifest {}: {err}",
-                path.display()
-            ));
-            return;
+            errors.push(format!("failed to stat {label} {}: {err}", path.display()));
+            return false;
         }
     };
 
     if meta.file_type().is_symlink() || !meta.is_file() {
         errors.push(format!(
-            "extension manifest must be a regular file: {}",
+            "{label} must be a regular file: {}",
             path.display()
         ));
-        return;
+        return false;
     }
 
     if meta.len() == 0 {
-        errors.push(format!("extension manifest is empty: {}", path.display()));
+        errors.push(format!("{label} is empty: {}", path.display()));
     }
 
     let mode = meta.permissions().mode() & 0o7777;
     if (mode & 0o002) != 0 {
         errors.push(format!(
-            "extension manifest {} is world-writable (mode {:04o})",
+            "{label} {} is world-writable (mode {:04o})",
             path.display(),
             mode
         ));
     }
     if (mode & 0o7000) != 0 {
         errors.push(format!(
-            "extension manifest {} has special permission bits set (mode {:04o})",
+            "{label} {} has special permission bits set (mode {:04o})",
             path.display(),
             mode
         ));
     }
     if (mode & 0o444) != 0o444 {
         errors.push(format!(
-            "extension manifest {} is not world-readable (mode {:04o})",
+            "{label} {} is not world-readable (mode {:04o})",
             path.display(),
             mode
         ));
     }
+    true
+}
+
+fn check_staged_sync_targets(
+    staged_sync_dir: &Path,
+    expected_sync_targets: Option<&[String]>,
+    errors: &mut Vec<String>,
+) -> usize {
+    let Ok(dir_meta) = fs::symlink_metadata(staged_sync_dir) else {
+        return 0;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return 0;
+    }
+
+    let mut discovered = BTreeSet::new();
+    if let Ok(entries) = fs::read_dir(staged_sync_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("kylver.") {
+                discovered.insert(name);
+            }
+        }
+    }
+
+    let to_verify: BTreeSet<String> = match expected_sync_targets {
+        Some(expected) => {
+            let mut merged: BTreeSet<String> = expected.iter().cloned().collect();
+            merged.extend(discovered.iter().cloned());
+            merged
+        }
+        None => {
+            if discovered.is_empty() {
+                errors.push(format!(
+                    "no `kylver.*` sync target directories found under {}",
+                    staged_sync_dir.display()
+                ));
+            }
+            discovered
+        }
+    };
+
+    for target_name in &to_verify {
+        let target_dir = staged_sync_dir.join(target_name);
+        let meta = match fs::symlink_metadata(&target_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                errors.push(format!(
+                    "missing bundled sync target directory: {}",
+                    target_dir.display()
+                ));
+                continue;
+            }
+            Err(err) => {
+                errors.push(format!(
+                    "failed to stat bundled sync target directory {}: {err}",
+                    target_dir.display()
+                ));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            errors.push(format!(
+                "bundled sync target path must be a real directory (not symlink or file): {}",
+                target_dir.display()
+            ));
+            continue;
+        }
+
+        let manifest_path = target_dir.join("manifest.toml");
+        let assets = if check_staged_plugin_file(&manifest_path, "sync manifest", errors) {
+            match fs::read_to_string(&manifest_path) {
+                Ok(content) => parse_sync_manifest_assets(
+                    &manifest_path.display().to_string(),
+                    &content,
+                    errors,
+                ),
+                Err(err) => {
+                    errors.push(format!(
+                        "failed to read sync manifest {}: {err}",
+                        manifest_path.display()
+                    ));
+                    SyncManifestAssets::default_entry()
+                }
+            }
+        } else {
+            SyncManifestAssets::default_entry()
+        };
+
+        if let Some(entry_rel) = assets.entry {
+            let entry_path = target_dir.join(entry_rel);
+            check_staged_plugin_file(&entry_path, "sync entry reducer", errors);
+        }
+        for tmpl_rel in assets.templates {
+            let tmpl_path = target_dir.join(tmpl_rel);
+            check_staged_plugin_file(&tmpl_path, "sync template", errors);
+        }
+    }
+
+    to_verify.len()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncManifestAssets {
+    entry: Option<String>,
+    templates: Vec<String>,
+}
+
+impl SyncManifestAssets {
+    fn default_entry() -> Self {
+        Self {
+            entry: Some("sync.luau".to_owned()),
+            templates: Vec::new(),
+        }
+    }
+}
+
+/// Validates a canonical relative plugin file path (rejecting absolute paths, `..` traversal,
+/// `./` current-dir components, backslashes, redundant slashes, and NUL bytes).
+fn validate_canonical_plugin_rel_path(
+    label: &str,
+    field: &str,
+    raw: &str,
+    errors: &mut Vec<String>,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    let path = Path::new(raw);
+    let has_disallowed_component = path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::CurDir
+                | std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    });
+    let has_normal = path
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)));
+
+    if trimmed.is_empty()
+        || trimmed != raw
+        || raw.contains('\0')
+        || raw.contains('\\')
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains("//")
+        || path.is_absolute()
+        || has_disallowed_component
+        || !has_normal
+    {
+        errors.push(format!(
+            "{label}: sync manifest `{field}` path `{raw}` must be a canonical relative path inside the plugin directory"
+        ));
+        return None;
+    }
+
+    Some(raw.to_owned())
+}
+
+fn unquote_toml_string(raw: &str) -> Option<&str> {
+    raw.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+}
+
+/// Extracts and validates root-level `entry` (defaulting to `"sync.luau"`) and `templates = [...]`
+/// paths from a sync plugin `manifest.toml`.
+fn parse_sync_manifest_assets(
+    label: &str,
+    manifest_content: &str,
+    errors: &mut Vec<String>,
+) -> SyncManifestAssets {
+    let mut in_root = true;
+    let mut entry_value: Option<String> = None;
+    let mut entry_invalid = false;
+    let mut templates_raw_buf: Option<String> = None;
+    let mut templates_done = false;
+    let mut templates = Vec::new();
+
+    for raw_line in manifest_content.lines() {
+        if let Some(buf) = templates_raw_buf.as_mut() {
+            let cleaned = strip_toml_inline_comment(raw_line).trim();
+            if !cleaned.is_empty() {
+                buf.push(' ');
+                buf.push_str(cleaned);
+            }
+            if contains_unquoted_char(cleaned, ']') {
+                let completed = templates_raw_buf.take().unwrap_or_default();
+                parse_templates_array(label, &completed, &mut templates, errors);
+                templates_done = true;
+            }
+            continue;
+        }
+
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_root = false;
+            continue;
+        }
+        if !in_root {
+            continue;
+        }
+
+        let Some((key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let without_comment = strip_toml_inline_comment(raw_val).trim();
+
+        if key == "entry" && entry_value.is_none() && !entry_invalid {
+            match unquote_toml_string(without_comment) {
+                Some(val) if !val.trim().is_empty() => {
+                    entry_value = Some(val.to_owned());
+                }
+                _ => {
+                    errors.push(format!(
+                        "{label}: invalid `entry` value `{without_comment}`"
+                    ));
+                    entry_invalid = true;
+                }
+            }
+        } else if key == "templates" && !templates_done {
+            if !without_comment.starts_with('[') {
+                errors.push(format!(
+                    "{label}: `templates` must be a TOML array of strings, found `{without_comment}`"
+                ));
+                templates_done = true;
+            } else if contains_unquoted_char(without_comment, ']') {
+                parse_templates_array(label, without_comment, &mut templates, errors);
+                templates_done = true;
+            } else {
+                templates_raw_buf = Some(without_comment.to_owned());
+            }
+        }
+    }
+
+    if templates_raw_buf.is_some() {
+        errors.push(format!("{label}: unterminated `templates` array"));
+    }
+
+    let entry = if entry_invalid {
+        None
+    } else {
+        let raw_entry = entry_value.unwrap_or_else(|| "sync.luau".to_owned());
+        validate_canonical_plugin_rel_path(label, "entry", &raw_entry, errors)
+    };
+
+    SyncManifestAssets { entry, templates }
+}
+
+fn contains_unquoted_char(raw: &str, target: char) -> bool {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if ch == '"' {
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
+        } else if ch == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_templates_array(
+    label: &str,
+    raw_array: &str,
+    out: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    let trimmed = raw_array.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        errors.push(format!("{label}: invalid `templates` array `{trimmed}`"));
+        return;
+    };
+
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ',' => {
+                    items.push(inner[start..idx].trim());
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    items.push(inner[start..].trim());
+
+    for item in items {
+        if item.is_empty() {
+            continue;
+        }
+        match unquote_toml_string(item) {
+            Some(val) => {
+                if let Some(valid) =
+                    validate_canonical_plugin_rel_path(label, "templates", val, errors)
+                {
+                    out.push(valid);
+                }
+            }
+            None => {
+                errors.push(format!(
+                    "{label}: invalid non-string `templates` entry `{item}`"
+                ));
+            }
+        }
+    }
+}
+
+/// Extracts the relative `entry` path declared in a sync plugin `manifest.toml` (defaulting to
+/// `"sync.luau"` when omitted) and verifies it stays safely within the plugin directory.
+#[cfg(test)]
+fn parse_sync_manifest_entry(
+    label: &str,
+    manifest_content: &str,
+    errors: &mut Vec<String>,
+) -> Option<String> {
+    parse_sync_manifest_assets(label, manifest_content, errors).entry
+}
+
+fn strip_toml_inline_comment(raw: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &raw[..idx],
+                _ => {}
+            }
+        }
+    }
+    raw
 }
 
 fn check_path_leaks(
@@ -1794,23 +2225,97 @@ fn check_archive_extensions(
     for ext_name in &to_verify {
         let member = format!("usr/share/kylver/extensions/{ext_name}/manifest.toml");
         if let Some(entry) = check_archive_regular_file(entries, &member, None, errors) {
-            if entry.is_world_writable() {
-                errors.push(format!(
-                    "archive member `{member}` is world-writable (`{}`)",
-                    entry.mode
-                ));
+            check_archive_plugin_file_perms(&member, entry, errors);
+        }
+    }
+
+    to_verify.len()
+}
+
+fn check_archive_plugin_file_perms(member: &str, entry: &ArchiveEntry, errors: &mut Vec<String>) {
+    if entry.is_world_writable() {
+        errors.push(format!(
+            "archive member `{member}` is world-writable (`{}`)",
+            entry.mode
+        ));
+    }
+    if entry.has_special_mode_bits() {
+        errors.push(format!(
+            "archive member `{member}` has special permission bits set (`{}`)",
+            entry.mode
+        ));
+    }
+    if !entry.is_world_readable() {
+        errors.push(format!(
+            "archive member `{member}` is not world-readable (`{}`)",
+            entry.mode
+        ));
+    }
+}
+
+fn check_archive_sync_targets(
+    archive: &Path,
+    entries: &BTreeMap<String, ArchiveEntry>,
+    expected_sync_targets: Option<&[String]>,
+    errors: &mut Vec<String>,
+) -> usize {
+    let mut discovered = BTreeSet::new();
+    for (path, entry) in entries {
+        if let Some(rest) = path.strip_prefix("usr/share/kylver/sync/")
+            && let Some((target_name, file_part)) = rest.split_once('/')
+            && target_name.starts_with("kylver.")
+            && file_part == "manifest.toml"
+            && entry.is_regular_file()
+        {
+            discovered.insert(target_name.to_owned());
+        }
+    }
+
+    let to_verify: BTreeSet<String> = match expected_sync_targets {
+        Some(expected) => {
+            let mut merged: BTreeSet<String> = expected.iter().cloned().collect();
+            merged.extend(discovered.iter().cloned());
+            merged
+        }
+        None => {
+            if discovered.is_empty() {
+                errors.push(
+                    "archive missing bundled `usr/share/kylver/sync/kylver.*/manifest.toml` entries"
+                        .to_owned(),
+                );
             }
-            if entry.has_special_mode_bits() {
-                errors.push(format!(
-                    "archive member `{member}` has special permission bits set (`{}`)",
-                    entry.mode
-                ));
+            discovered
+        }
+    };
+
+    for target_name in &to_verify {
+        let manifest_member = format!("usr/share/kylver/sync/{target_name}/manifest.toml");
+        let assets = if let Some(entry) =
+            check_archive_regular_file(entries, &manifest_member, None, errors)
+        {
+            check_archive_plugin_file_perms(&manifest_member, entry, errors);
+            match extract_tar_member(archive, &entry.raw_path) {
+                Ok(content) => parse_sync_manifest_assets(&manifest_member, &content, errors),
+                Err(err) => {
+                    errors.push(err.to_string());
+                    SyncManifestAssets::default_entry()
+                }
             }
-            if !entry.is_world_readable() {
-                errors.push(format!(
-                    "archive member `{member}` is not world-readable (`{}`)",
-                    entry.mode
-                ));
+        } else {
+            SyncManifestAssets::default_entry()
+        };
+
+        if let Some(entry_rel) = assets.entry {
+            let entry_member = format!("usr/share/kylver/sync/{target_name}/{entry_rel}");
+            if let Some(entry) = check_archive_regular_file(entries, &entry_member, None, errors) {
+                check_archive_plugin_file_perms(&entry_member, entry, errors);
+            }
+        }
+
+        for tmpl_rel in assets.templates {
+            let tmpl_member = format!("usr/share/kylver/sync/{target_name}/{tmpl_rel}");
+            if let Some(entry) = check_archive_regular_file(entries, &tmpl_member, None, errors) {
+                check_archive_plugin_file_perms(&tmpl_member, entry, errors);
             }
         }
     }
@@ -2143,6 +2648,126 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("leaks staging destdir `/opt`")),
             "expected `/opt` leak error, got: {sibling_leak:?}"
+        );
+    }
+
+    #[test]
+    fn parse_sync_manifest_entry_defaults_and_rejects_traversal_and_curdir() {
+        let mut errors = Vec::new();
+        assert_eq!(
+            parse_sync_manifest_entry(
+                "manifest.toml",
+                "id = \"kylver.kitty\"\nkind = \"sync\"\n",
+                &mut errors,
+            ),
+            Some("sync.luau".to_owned())
+        );
+        assert!(errors.is_empty());
+
+        assert_eq!(
+            parse_sync_manifest_entry(
+                "manifest.toml",
+                "id = \"kylver.kitty\"\nentry = \"custom/reducer.luau\" # comment\n[defaults]\nentry = \"ignored\"\n",
+                &mut errors,
+            ),
+            Some("custom/reducer.luau".to_owned())
+        );
+        assert!(errors.is_empty());
+
+        assert_eq!(
+            parse_sync_manifest_entry("manifest.toml", "entry = \"../escape.luau\"\n", &mut errors),
+            None
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("must be a canonical relative path")),
+            "expected traversal error, got: {errors:?}"
+        );
+
+        let mut curdir_errors = Vec::new();
+        assert_eq!(
+            parse_sync_manifest_entry(
+                "manifest.toml",
+                "entry = \"./sync.luau\"\n",
+                &mut curdir_errors,
+            ),
+            None
+        );
+        assert!(
+            curdir_errors
+                .iter()
+                .any(|e| e.contains("must be a canonical relative path")),
+            "expected `./` CurDir rejection error, got: {curdir_errors:?}"
+        );
+    }
+
+    #[test]
+    fn parse_sync_manifest_templates_parses_multiline_and_rejects_curdir_or_traversal() {
+        let mut errors = Vec::new();
+        let manifest = r#"
+id = "kylver.demo"
+kind = "sync"
+entry = "sync.luau"
+templates = [
+    "templates/a.tmpl", # first
+    "templates/b.tmpl",
+]
+[permissions]
+writes = ["$XDG_CONFIG_HOME/demo/out"]
+"#;
+        let assets = parse_sync_manifest_assets("manifest.toml", manifest, &mut errors);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(assets.entry.as_deref(), Some("sync.luau"));
+        assert_eq!(
+            assets.templates,
+            vec!["templates/a.tmpl".to_owned(), "templates/b.tmpl".to_owned()]
+        );
+
+        let mut bad_errors = Vec::new();
+        let bad_manifest = r#"
+id = "kylver.demo"
+kind = "sync"
+templates = ["./templates/a.tmpl", "../escape.tmpl"]
+"#;
+        let bad_assets = parse_sync_manifest_assets("manifest.toml", bad_manifest, &mut bad_errors);
+        assert!(bad_assets.templates.is_empty());
+        assert_eq!(
+            bad_errors.len(),
+            2,
+            "expected errors for both `./` and `..` template paths, got: {bad_errors:?}"
+        );
+    }
+
+    #[test]
+    fn check_staged_sync_targets_catches_missing_declared_template() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let sync_dir = temp.path().join("sync");
+        let target_dir = sync_dir.join("kylver.demo");
+        fs::create_dir_all(&target_dir).expect("create sync target dir");
+
+        let manifest_path = target_dir.join("manifest.toml");
+        fs::write(
+            &manifest_path,
+            "id = \"kylver.demo\"\nkind = \"sync\"\nentry = \"sync.luau\"\ntemplates = [\n    \"templates/missing.tmpl\",\n]\n",
+        )
+        .expect("write manifest");
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(MODE_DATA_FILE))
+            .expect("chmod manifest");
+
+        let entry_path = target_dir.join("sync.luau");
+        fs::write(&entry_path, "--!strict\nreturn {}\n").expect("write sync.luau");
+        fs::set_permissions(&entry_path, fs::Permissions::from_mode(MODE_DATA_FILE))
+            .expect("chmod sync.luau");
+
+        let mut errors = Vec::new();
+        let count = check_staged_sync_targets(&sync_dir, None, &mut errors);
+        assert_eq!(count, 1);
+        assert!(
+            errors.iter().any(
+                |e| e.contains("missing sync template") && e.contains("templates/missing.tmpl")
+            ),
+            "expected missing sync template error, got: {errors:?}"
         );
     }
 }

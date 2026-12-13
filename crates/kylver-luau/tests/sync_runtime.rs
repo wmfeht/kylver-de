@@ -10,18 +10,19 @@ use std::{
 };
 
 use kylver_luau::{
-    ColorSchemePreference, DEFAULT_SYNC_BUDGET, EnumOption, LuauError, MAX_COMMAND_ARGS,
-    MAX_CONTENT_BYTES, MAX_INI_ENTRIES, MAX_RELOAD_ACTIONS, MAX_SCHEMA_DEPTH, MAX_SCRIPT_BYTES,
-    MAX_SYNC_OPS, MAX_TEMPLATE_BYTES, MAX_TEMPLATE_FILTERS, MAX_TEMPLATE_PATH_SEGMENTS,
-    MAX_TEMPLATE_PLACEHOLDERS, MAX_TEMPLATES_PER_PLUGIN, ManifestSource, PluginKind, ReloadAction,
-    SettingFieldKind, SettingFieldSchema, SyncCategory, SyncCommandRule, SyncContextInput,
-    SyncDbusRule, SyncDefaultMode, SyncManifest, SyncOp, SyncPathsInput, SyncPermissions,
-    SyncPlan, SyncPlugin, SyncScalar, SyncSignalKind, SyncSignalRule, discover_sync_plugins,
+    ColorSchemePreference, DEFAULT_SYNC_BUDGET, EnumOption, LuauError, MAX_APPEND_ARRAYS,
+    MAX_COMMAND_ARGS, MAX_CONTENT_BYTES, MAX_INI_ENTRIES, MAX_RELOAD_ACTIONS, MAX_SCHEMA_DEPTH,
+    MAX_SCRIPT_BYTES, MAX_SYNC_OPS, MAX_TEMPLATE_BYTES, MAX_TEMPLATE_FILTERS,
+    MAX_TEMPLATE_PATH_SEGMENTS, MAX_TEMPLATE_PLACEHOLDERS, MAX_TEMPLATES_PER_PLUGIN,
+    ManagedBlockPlacement, ManifestSource, PluginKind, ReloadAction, SettingFieldKind,
+    SettingFieldSchema, SyncCategory, SyncCommandRule, SyncContextInput, SyncDbusRule,
+    SyncDefaultMode, SyncManifest, SyncOp, SyncPathsInput, SyncPermissions, SyncPlan, SyncPlugin,
+    SyncScalar, SyncSignalKind, SyncSignalRule, classify_sync_dir_source, discover_sync_plugins,
     discover_sync_plugins_with_sources, is_forbidden_dbus_destination, is_forbidden_shell_program,
     is_forbidden_sync_path, normalize_sync_logical_path, register_sync_helpers,
     resolve_and_validate_settings, validate_settings_schema,
 };
-use kylver_tokens::{InputConfig, SemanticTokens, ThemeTone, tokyo_night};
+use kylver_tokens::{InputConfig, SemanticTokens, ThemeTone, XdgEnv, tokyo_night};
 use mlua::Lua;
 use serde_json::{Map, json};
 use tempfile::TempDir;
@@ -187,7 +188,13 @@ fn manifest_rejects_traversal_expanded_denylist_globs_shells_and_invalid_schemas
         "$HOME/.config/kylver/theme.toml",
         "$XDG_CONFIG_HOME/kylver/theme.toml",
         "$XDG_CONFIG_HOME//./kylver/./sync.toml",
+        "$HOME/.local/share/kylver/sync/evil/sync.luau",
+        "$XDG_DATA_HOME/kylver/sync/evil/sync.luau",
+        "$HOME/.local/state/kylver/sync-state.json",
+        "$XDG_STATE_HOME/kylver/sync-state.json",
         ".config/kylver/theme.toml",
+        ".local/share/kylver/sync/evil/sync.luau",
+        ".local/state/kylver/sync-state.json",
         ".ssh/id_ed25519",
         // [EDGE-CASE-6] Bare anchors & tilde paths must return true.
         "$HOME",
@@ -1106,6 +1113,7 @@ commands = [{ program = "xrdb", args_prefix = ["-merge"] }]
                 comment: "#".to_owned(),
                 content: bad_content.to_owned(),
                 create_if_missing: true,
+                placement: ManagedBlockPlacement::Bottom,
             }],
             reload: Vec::new(),
         };
@@ -1705,9 +1713,10 @@ function Sync.reduce(ctx)
                 kind = "managed_block",
                 path = "$XDG_CONFIG_HOME/demo/app.conf",
                 marker = "kylver.kitchensink",
-                comment = "#",
+                comment = "/*",
                 create_if_missing = true,
-                content = "include theme.conf",
+                placement = "top",
+                content = "@import url('kylver-colors.css');",
             },
             {
                 kind = "merge_json",
@@ -1726,7 +1735,11 @@ function Sync.reduce(ctx)
                 kind = "merge_toml",
                 path = "$XDG_CONFIG_HOME/demo/config.toml",
                 create_if_missing = false,
+                append_arrays = { "general.import" },
                 patch = {
+                    general = {
+                        import = { "kylver-theme.toml" },
+                    },
                     colors = {
                         primary = t.surface.base,
                         readable = kylver.color.readable_on(t.surface.accent),
@@ -1826,8 +1839,9 @@ return Sync
             marker,
             comment,
             create_if_missing: true,
+            placement: ManagedBlockPlacement::Top,
             ..
-        } if marker == "kylver.kitchensink" && comment == "#"
+        } if marker == "kylver.kitchensink" && comment == "/*"
     ));
 
     match &plan.ops[2] {
@@ -1845,7 +1859,17 @@ return Sync
         other => panic!("expected MergeJson, got {other:?}"),
     }
 
-    assert!(matches!(&plan.ops[3], SyncOp::MergeToml { .. }));
+    match &plan.ops[3] {
+        SyncOp::MergeToml {
+            append_arrays,
+            patch,
+            ..
+        } => {
+            assert_eq!(append_arrays, &vec!["general.import".to_owned()]);
+            assert_eq!(patch["general"]["import"], json!(["kylver-theme.toml"]));
+        }
+        other => panic!("expected MergeToml, got {other:?}"),
+    }
 
     match &plan.ops[4] {
         SyncOp::MergeIni {
@@ -2015,15 +2039,175 @@ writes = ["$HOME/.ssh/authorized_keys"]
         }
     );
 
+    // Fail-closed: temporary directories outside /usr/share, /usr/local/share, /opt are User.
     let beta = &loaded["kylver.beta"];
-    assert_eq!(beta.source(), ManifestSource::Bundled);
+    assert_eq!(beta.source(), ManifestSource::User);
 
     let explicit = discover_sync_plugins_with_sources(&[
         (sys_dir, ManifestSource::Bundled),
         (user_dir, ManifestSource::User),
     ]);
-    assert_eq!(explicit.iter().filter(|r| r.is_ok()).count(), 2);
-    assert_eq!(explicit.iter().filter(|r| r.is_err()).count(), 1);
+    let mut explicit_map = BTreeMap::new();
+    for plugin in explicit.into_iter().flatten() {
+        explicit_map.insert(plugin.manifest().id.clone(), plugin.source());
+    }
+    assert_eq!(explicit_map["kylver.alpha"], ManifestSource::User);
+    assert_eq!(explicit_map["kylver.beta"], ManifestSource::Bundled);
+}
+
+#[test]
+fn classify_sync_dir_source_is_fail_closed() {
+    let xdg = XdgEnv {
+        home: Some(PathBuf::from("/home/alice")),
+        xdg_config_home: Some(PathBuf::from("/home/alice/.config")),
+        xdg_data_home: Some(PathBuf::from("/home/alice/.local/share")),
+        xdg_cache_home: Some(PathBuf::from("/home/alice/.cache")),
+        xdg_state_home: Some(PathBuf::from("/home/alice/.local/state")),
+        ..XdgEnv::default()
+    };
+
+    // Only read-only system installation prefixes outside $HOME are Bundled.
+    for bundled in [
+        "/usr/share/kylver/sync",
+        "/usr/local/share/kylver/sync",
+        "/opt/kylver/sync",
+    ] {
+        assert_eq!(
+            classify_sync_dir_source(Path::new(bundled), &xdg),
+            ManifestSource::Bundled,
+            "expected `{bundled}` to classify as Bundled"
+        );
+    }
+
+    // Everything under $HOME, XDG user roots, CWD, /tmp, traversal, or bogus prefixes is User.
+    for user_path in [
+        "/home/alice/.config/kylver/sync",
+        "/home/alice/.local/share/kylver/sync",
+        "/home/alice/dev/kylver-de/sync",
+        "/tmp/kylver-sync",
+        "./sync",
+        "sync",
+        "/usr/share-evil/kylver/sync",
+        "/usr/share/kylver/../../../home/alice/sync",
+        "/etc/kylver/sync",
+    ] {
+        assert_eq!(
+            classify_sync_dir_source(Path::new(user_path), &xdg),
+            ManifestSource::User,
+            "expected `{user_path}` to classify fail-closed as User"
+        );
+    }
+
+    // Even if $HOME itself were somehow placed under /opt, it must still classify as User.
+    let home_in_opt = XdgEnv {
+        home: Some(PathBuf::from("/opt/users/alice")),
+        ..XdgEnv::default()
+    };
+    assert_eq!(
+        classify_sync_dir_source(Path::new("/opt/users/alice/.local/share/kylver/sync"), &home_in_opt),
+        ManifestSource::User
+    );
+}
+
+#[test]
+fn managed_block_placement_and_merge_toml_append_arrays_validation() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Invalid ManagedBlock placement value rejected with InvalidOutput.
+    let bad_placement_dir = tmp.path().join("bad_placement");
+    write_plugin(
+        &bad_placement_dir,
+        r#"
+id = "test.badplace"
+name = "BadPlace"
+kind = "sync"
+[permissions]
+writes = ["$XDG_CONFIG_HOME/demo/gtk.css"]
+"#,
+        r#"
+return {
+    reduce = function(_ctx)
+        return {
+            ops = {
+                {
+                    kind = "managed_block",
+                    path = "$XDG_CONFIG_HOME/demo/gtk.css",
+                    marker = "test",
+                    comment = "/*",
+                    placement = "middle",
+                    content = "@import url('a.css');",
+                }
+            }
+        }
+    end
+}
+"#,
+    );
+    let plugin =
+        SyncPlugin::load_from_dir(&bad_placement_dir, ManifestSource::User).expect("load");
+    assert!(matches!(
+        plugin.reduce(&sample_ctx(ThemeTone::Default)),
+        Err(LuauError::InvalidOutput { .. })
+    ));
+
+    // 2. MergeToml.append_arrays validation (valid, empty, NUL, newline, trailing dot, > MAX_APPEND_ARRAYS).
+    let manifest = SyncManifest::from_toml_str(
+        r#"
+id = "kylver.tomltest"
+name = "Toml Test"
+kind = "sync"
+[permissions]
+writes = ["$XDG_CONFIG_HOME/alacritty/alacritty.toml"]
+"#,
+        Path::new("manifest.toml"),
+    )
+    .expect("valid manifest");
+
+    let valid_toml = SyncPlan {
+        ops: vec![SyncOp::MergeToml {
+            path: "$XDG_CONFIG_HOME/alacritty/alacritty.toml".to_owned(),
+            patch: Map::new(),
+            create_if_missing: false,
+            append_arrays: vec!["general.import".to_owned()],
+        }],
+        reload: Vec::new(),
+    };
+    valid_toml
+        .validate_against(&manifest)
+        .expect("valid append_arrays must pass");
+
+    for bad_entry in ["", "   ", "general..import", ".import", "general.", "a\nb", "a\0b"] {
+        let p = SyncPlan {
+            ops: vec![SyncOp::MergeToml {
+                path: "$XDG_CONFIG_HOME/alacritty/alacritty.toml".to_owned(),
+                patch: Map::new(),
+                create_if_missing: false,
+                append_arrays: vec![bad_entry.to_owned()],
+            }],
+            reload: Vec::new(),
+        };
+        assert!(
+            matches!(
+                p.validate_against(&manifest),
+                Err(LuauError::InvalidOutput { .. })
+            ),
+            "append_arrays entry `{bad_entry}` must be rejected"
+        );
+    }
+
+    let too_many = SyncPlan {
+        ops: vec![SyncOp::MergeToml {
+            path: "$XDG_CONFIG_HOME/alacritty/alacritty.toml".to_owned(),
+            patch: Map::new(),
+            create_if_missing: false,
+            append_arrays: (0..=MAX_APPEND_ARRAYS).map(|i| format!("a.k{i}")).collect(),
+        }],
+        reload: Vec::new(),
+    };
+    assert!(matches!(
+        too_many.validate_against(&manifest),
+        Err(LuauError::InvalidOutput { .. })
+    ));
 }
 
 #[test]

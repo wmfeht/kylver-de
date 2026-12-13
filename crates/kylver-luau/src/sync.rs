@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 
@@ -20,8 +20,9 @@ use crate::{
     sync_helpers::register_sync_helpers,
     sync_manifest::{MAX_COMMAND_ARGS, SyncManifest, SyncSignalKind},
     sync_plan::{
-        MAX_CONTENT_BYTES, MAX_INI_ENTRIES, MAX_JSON_NODES, MAX_RELOAD_ACTIONS, MAX_SYNC_OPS,
-        MAX_TOTAL_PLAN_BYTES, ReloadAction, SyncContextInput, SyncOp, SyncPlan, SyncScalar,
+        MAX_APPEND_ARRAYS, MAX_CONTENT_BYTES, MAX_INI_ENTRIES, MAX_JSON_NODES, MAX_RELOAD_ACTIONS,
+        MAX_SYNC_OPS, MAX_TOTAL_PLAN_BYTES, ManagedBlockPlacement, ReloadAction, SyncContextInput,
+        SyncOp, SyncPlan, SyncScalar,
     },
 };
 
@@ -309,41 +310,86 @@ fn read_bounded_regular_file(
     })
 }
 
+const SYSTEM_BUNDLED_PREFIXES: &[&str] = &["/usr/share", "/usr/local/share", "/opt"];
+
+/// Fail-closed classification of a sync plugin search directory into [`ManifestSource::Bundled`]
+/// or [`ManifestSource::User`].
+///
+/// Returns [`ManifestSource::Bundled`] **only** when `dir` (and its canonicalized target, if it
+/// exists on disk):
+/// 1. is strictly outside `xdg.home` and all user XDG roots (`config_home`, `data_home`,
+///    `cache_home`, `state_home`), checked both lexically and after canonicalization, AND
+/// 2. resides under a read-only system installation prefix (`/usr/share/`, `/usr/local/share/`, or
+///    `/opt/`) with no `..` traversal components.
+///
+/// All other directories—including `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME`, `$KYLVER_SYNC_DIR`,
+/// working-tree paths, temporary directories, or symlinks escaping into `$HOME`—default
+/// fail-closed to [`ManifestSource::User`].
+#[must_use]
+pub fn classify_sync_dir_source(dir: &Path, xdg: &kylver_tokens::XdgEnv) -> ManifestSource {
+    if !is_under_system_prefix(dir) {
+        return ManifestSource::User;
+    }
+
+    let canon_dir = std::fs::canonicalize(dir).ok();
+    if let Some(ref canon) = canon_dir
+        && !is_under_system_prefix(canon)
+    {
+        return ManifestSource::User;
+    }
+
+    let user_roots = [
+        xdg.home.clone(),
+        xdg.config_home(),
+        xdg.data_home(),
+        xdg.cache_home(),
+        xdg.state_home(),
+    ];
+
+    for root in user_roots.into_iter().flatten() {
+        if dir.starts_with(&root) {
+            return ManifestSource::User;
+        }
+        if let Some(ref canon) = canon_dir {
+            if canon.starts_with(&root) {
+                return ManifestSource::User;
+            }
+            if let Ok(canon_root) = std::fs::canonicalize(&root)
+                && canon.starts_with(&canon_root)
+            {
+                return ManifestSource::User;
+            }
+        }
+    }
+
+    ManifestSource::Bundled
+}
+
+fn is_under_system_prefix(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    SYSTEM_BUNDLED_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(Path::new(prefix)))
+}
+
 /// Discovers and loads sync plugins across layered `dirs` in ascending priority order (later
 /// directories shadow earlier directories with the same `manifest.id`).
 ///
-/// Directories under `$XDG_CONFIG_HOME` or `$HOME/.config` (or the final directory when multiple
-/// custom roots are provided) are classified as [`ManifestSource::User`]; earlier system/bundled
-/// roots are classified as [`ManifestSource::Bundled`]. For explicit source tagging per root, use
+/// Each root is classified fail-closed via [`classify_sync_dir_source`] against the process
+/// [`kylver_tokens::XdgEnv`]. For explicit source tagging per root, use
 /// [`discover_sync_plugins_with_sources`].
 #[must_use]
 pub fn discover_sync_plugins(dirs: &[PathBuf]) -> Vec<Result<SyncPlugin, (PathBuf, LuauError)>> {
     let env = kylver_tokens::XdgEnv::from_env();
-    let user_config_root = env.config_home();
-    let home_config_root = env.home.as_ref().map(|h| h.join(".config"));
-
     let tagged: Vec<(PathBuf, ManifestSource)> = dirs
         .iter()
-        .enumerate()
-        .map(|(idx, dir)| {
-            let is_user_config = user_config_root
-                .as_ref()
-                .is_some_and(|cfg| dir.starts_with(cfg))
-                || home_config_root
-                    .as_ref()
-                    .is_some_and(|cfg| dir.starts_with(cfg));
-            let is_system = dir.starts_with("/usr") || dir.starts_with("/etc");
-            let source = if is_user_config {
-                ManifestSource::User
-            } else if is_system {
-                ManifestSource::Bundled
-            } else if dirs.len() > 1 && idx + 1 == dirs.len() {
-                ManifestSource::User
-            } else {
-                ManifestSource::Bundled
-            };
-            (dir.clone(), source)
-        })
+        .map(|dir| (dir.clone(), classify_sync_dir_source(dir, &env)))
         .collect();
 
     discover_sync_plugins_with_sources(&tagged)
@@ -846,12 +892,31 @@ fn lower_sync_op(
                 Ok(b) => b.unwrap_or(false),
                 Err(msg) => return Ok(Err(msg)),
             };
+            let placement = match tbl.get::<Value>("placement")? {
+                Value::Nil => ManagedBlockPlacement::Bottom,
+                Value::String(s) => match &*s.to_str()? {
+                    "bottom" => ManagedBlockPlacement::Bottom,
+                    "top" => ManagedBlockPlacement::Top,
+                    other => {
+                        return Ok(Err(format!(
+                            "{loc}.placement must be `top` or `bottom`, got `{other}`"
+                        )));
+                    }
+                },
+                other => {
+                    return Ok(Err(format!(
+                        "{loc}.placement must be a string or nil, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
             Ok(Ok(SyncOp::ManagedBlock {
                 path,
                 marker,
                 comment,
                 content,
                 create_if_missing,
+                placement,
             }))
         }
         "merge_json" => {
@@ -909,6 +974,42 @@ fn lower_sync_op(
                 Ok(m) => m,
                 Err(msg) => return Ok(Err(msg)),
             };
+            let mut append_arrays = Vec::new();
+            match tbl.get::<Value>("append_arrays")? {
+                Value::Nil => {}
+                Value::Table(arr_tbl) => {
+                    let raw_entries = match extract_strict_sequence(
+                        &arr_tbl,
+                        &format!("{loc}.append_arrays"),
+                        MAX_APPEND_ARRAYS,
+                    )? {
+                        Ok(v) => v,
+                        Err(msg) => return Ok(Err(msg)),
+                    };
+                    for (arr_idx, item) in raw_entries.into_iter().enumerate() {
+                        match item {
+                            Value::String(s) => {
+                                let owned = s.to_str()?.to_owned();
+                                op_bytes = op_bytes.saturating_add(owned.len());
+                                append_arrays.push(owned);
+                            }
+                            other => {
+                                return Ok(Err(format!(
+                                    "{loc}.append_arrays[{}] must be a string, got {}",
+                                    arr_idx + 1,
+                                    other.type_name()
+                                )));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Ok(Err(format!(
+                        "{loc}.append_arrays must be a table of strings or nil, got {}",
+                        other.type_name()
+                    )));
+                }
+            }
             if let Err(msg) = add_plan_bytes(total_bytes, op_bytes, &loc) {
                 return Ok(Err(msg));
             }
@@ -920,6 +1021,7 @@ fn lower_sync_op(
                 path,
                 patch,
                 create_if_missing,
+                append_arrays,
             }))
         }
         "merge_ini" => {

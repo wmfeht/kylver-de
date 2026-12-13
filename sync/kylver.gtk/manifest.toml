@@ -1,0 +1,78 @@
+id = "kylver.gtk"
+name = "GTK 3 / GTK 4 & GSettings"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "toolkit"
+description = "Syncs Kylver color scheme, GTK3/GTK4 CSS palette, typography, cursor, and motion preferences."
+default_mode = "auto"
+
+templates = [
+    "templates/gtk-colors.css.tmpl",
+]
+
+[detect]
+binaries = ["gsettings"]
+paths = [
+    "$XDG_CONFIG_HOME/gtk-3.0",
+    "$XDG_CONFIG_HOME/gtk-4.0",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/gtk-3.0/settings.ini",
+    "$XDG_CONFIG_HOME/gtk-4.0/settings.ini",
+    "$XDG_CONFIG_HOME/gtk-3.0/kylver-colors.css",
+    "$XDG_CONFIG_HOME/gtk-4.0/kylver-colors.css",
+    "$XDG_CONFIG_HOME/gtk-3.0/gtk.css",
+    "$XDG_CONFIG_HOME/gtk-4.0/gtk.css",
+]
+reads = []
+gsettings_schemas = [
+    "org.gnome.desktop.interface",
+]
+signals = []
+commands = []
+dbus = []
+
+[defaults]
+sync_gsettings = true
+sync_gtk_css = true
+inject_gtk_css = true
+sync_fonts = true
+sync_cursor = true
+
+[[settings_schema]]
+key = "sync_gsettings"
+label = "Sync GSettings Interface"
+description = "Update org.gnome.desktop.interface color-scheme, fonts, cursor, and animation preferences."
+section = "Integration"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_gtk_css"
+label = "Generate GTK Color Palette CSS"
+description = "Write tone-adjusted kylver-colors.css stylesheets for GTK 3 and GTK 4 applications."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "inject_gtk_css"
+label = "Import Palette in gtk.css"
+description = "Add a delimited @import block to gtk-3.0/gtk.css and gtk-4.0/gtk.css while preserving existing CSS."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_fonts"
+label = "Sync UI & Monospace Fonts"
+description = "Mirror Kylver's sans-serif and monospace typography tokens to GTK and GSettings."
+section = "Typography"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_cursor"
+label = "Sync Cursor Theme & Size"
+description = "Mirror Kylver's cursor theme and logical size to GTK and GSettings."
+section = "Input"
+type = "bool"

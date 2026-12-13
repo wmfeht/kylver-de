@@ -41,6 +41,9 @@ pub const MAX_TOTAL_PLAN_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum total key-value entries permitted across all sections of a single [`SyncOp::MergeIni`].
 pub const MAX_INI_ENTRIES: usize = 1024;
 
+/// Maximum number of dot-separated key paths permitted in [`SyncOp::MergeToml::append_arrays`].
+pub const MAX_APPEND_ARRAYS: usize = 32;
+
 /// Desktop color-scheme preference exposed as `ctx.appearance.color_scheme`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -330,6 +333,18 @@ impl SyncScalar {
     }
 }
 
+/// Insertion position when a [`SyncOp::ManagedBlock`] inserts a new delimited block into an
+/// existing file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ManagedBlockPlacement {
+    /// Append the managed block at the end of the file (default).
+    #[default]
+    Bottom,
+    /// Prepend the managed block at the top of the file (e.g. CSS `@import` directives).
+    Top,
+}
+
 /// Single declarative mutation emitted by a sync reducer inside [`SyncPlan::ops`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -351,13 +366,16 @@ pub enum SyncOp {
         path: String,
         /// Stable marker identifier placed in `BEGIN/END KYLVER SYNC <marker>` comments.
         marker: String,
-        /// Line-comment prefix (e.g. `"#"`, `"//"`, `"--"`).
+        /// Comment prefix (e.g. `"#"`, `"//"`, `"--"`, or `"/*"` for CSS block comments).
         comment: String,
         /// Body lines placed inside the delimited managed block.
         content: String,
         /// When `true`, creates the file if it does not yet exist (defaults to `false`).
         #[serde(default)]
         create_if_missing: bool,
+        /// Insertion position when creating a new managed block (defaults to [`ManagedBlockPlacement::Bottom`]).
+        #[serde(default)]
+        placement: ManagedBlockPlacement,
     },
     /// Deep-merges keys into a JSON or JSONC file while preserving unrelated user keys.
     MergeJson {
@@ -378,6 +396,10 @@ pub enum SyncOp {
         /// When `true`, creates the file if it does not yet exist (defaults to `false`).
         #[serde(default)]
         create_if_missing: bool,
+        /// Optional dot-separated TOML key paths (e.g. `"general.import"`) whose array values
+        /// should union-append unique items into existing user arrays instead of replacing them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        append_arrays: Vec<String>,
     },
     /// Updates `[section] key = value` entries in an INI/desktop file while preserving comments.
     MergeIni {
@@ -664,8 +686,46 @@ fn validate_plan_impl(
                 }
                 marker.len() + comment.len() + content.len()
             }
-            SyncOp::MergeJson { patch, .. } | SyncOp::MergeToml { patch, .. } => {
+            SyncOp::MergeJson { patch, .. } => {
                 validate_json_object_budget(&manifest.id, &format!("ops[{idx}].patch"), patch)?
+            }
+            SyncOp::MergeToml {
+                patch,
+                append_arrays,
+                ..
+            } => {
+                if append_arrays.len() > MAX_APPEND_ARRAYS {
+                    return Err(LuauError::InvalidOutput {
+                        plugin_id: manifest.id.clone(),
+                        message: format!(
+                            "ops[{idx}] merge_toml has {} append_arrays entries, exceeding maximum of {MAX_APPEND_ARRAYS}",
+                            append_arrays.len()
+                        ),
+                    });
+                }
+                let mut append_bytes: usize = 0;
+                for key_path in append_arrays {
+                    let trimmed = key_path.trim();
+                    if trimmed.is_empty()
+                        || trimmed != key_path
+                        || key_path.contains(['\0', '\n', '\r'])
+                        || key_path.split('.').any(|seg| seg.trim().is_empty())
+                    {
+                        return Err(LuauError::InvalidOutput {
+                            plugin_id: manifest.id.clone(),
+                            message: format!(
+                                "ops[{idx}] merge_toml append_arrays entry `{key_path}` must be a valid non-empty dot-separated key path"
+                            ),
+                        });
+                    }
+                    append_bytes = append_bytes.saturating_add(key_path.len());
+                }
+                let patch_bytes = validate_json_object_budget(
+                    &manifest.id,
+                    &format!("ops[{idx}].patch"),
+                    patch,
+                )?;
+                patch_bytes.saturating_add(append_bytes)
             }
             SyncOp::MergeIni { sections, .. } => {
                 let mut entry_count: usize = 0;

@@ -195,6 +195,8 @@ export type WriteOp = {
 	mode: number?,
 }
 
+export type ManagedBlockPlacement = "top" | "bottom"
+
 --- Inserts or updates a delimited managed block inside a user-owned config file.
 export type ManagedBlockOp = {
 	kind: "managed_block",
@@ -203,6 +205,7 @@ export type ManagedBlockOp = {
 	comment: string,
 	content: string,
 	create_if_missing: boolean?,
+	placement: ManagedBlockPlacement?,
 }
 
 --- Deep-merges keys into a JSON or JSONC file while preserving unrelated user keys.
@@ -219,6 +222,8 @@ export type MergeTomlOp = {
 	path: string,
 	patch: { [string]: any },
 	create_if_missing: boolean?,
+	--- Dot-separated TOML key paths whose arrays union-append unique entries instead of replacing existing user arrays.
+	append_arrays: { string }?,
 }
 
 --- Updates `[section] key = value` entries in an INI/desktop file while preserving comments.

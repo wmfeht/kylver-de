@@ -1,0 +1,72 @@
+id = "kylver.kitty"
+name = "Kitty Terminal"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "terminal"
+description = "Syncs Kylver theme colors, ANSI 16 palette, font, and opacity to Kitty."
+default_mode = "auto"
+
+templates = [
+    "templates/theme.conf.tmpl",
+]
+
+[detect]
+binaries = ["kitty"]
+paths = [
+    "$XDG_CONFIG_HOME/kitty",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/kitty/kylver-theme.conf",
+    "$XDG_CONFIG_HOME/kitty/kitty.conf",
+]
+reads = []
+gsettings_schemas = []
+signals = [
+    { process = "kitty", signal = "USR1" },
+]
+commands = []
+dbus = []
+
+[defaults]
+sync_font = true
+sync_opacity = true
+opacity_override = 0.0
+palette_style = "semantic"
+
+[[settings_schema]]
+key = "sync_font"
+label = "Sync Monospace Font"
+description = "Write Kylver's monospace typography token into Kitty's theme include."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_opacity"
+label = "Sync Background Opacity"
+description = "Mirror Kylver's surface opacity token to Kitty's background_opacity."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "opacity_override"
+label = "Custom Opacity Override"
+description = "Leave at 0 to follow Kylver's surface opacity token, or set an explicit Kitty opacity."
+section = "Appearance"
+type = "float"
+min = 0.0
+max = 1.0
+step = 0.05
+
+[[settings_schema]]
+key = "palette_style"
+label = "Palette Style"
+description = "Choose between full semantic colors or desaturated muted accents."
+section = "Colors"
+type = "enum"
+options = [
+    { value = "semantic", label = "Semantic", description = "Match Kylver theme colors directly" },
+    { value = "muted", label = "Muted", description = "Soften ANSI saturation for long terminal sessions" },
+]

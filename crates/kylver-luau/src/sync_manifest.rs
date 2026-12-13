@@ -72,8 +72,10 @@ const FORBIDDEN_HOME_SUBPATHS: &[&[&str]] = &[
     // Git config (core.fsmonitor / core.sshCommand / credential helpers)
     &[".gitconfig"],
     &[".config", "git"],
-    // Kylver's own configuration & plugins
+    // Kylver's own configuration, data, state & plugins
     &[".config", "kylver"],
+    &[".local", "share", "kylver"],
+    &[".local", "state", "kylver"],
 ];
 
 /// Interactive shells, scripting interpreters, command trampolines, privilege escalators, and

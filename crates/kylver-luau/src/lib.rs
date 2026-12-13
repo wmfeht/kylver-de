@@ -56,8 +56,8 @@ pub use manifest::{Capability, DefaultValue, FocusPolicy, PluginKind, PluginMani
 pub use sandbox::{DEFAULT_DECORATION_BUDGET, DEFAULT_LAYOUT_BUDGET};
 pub use sync::{
     DEFAULT_SYNC_BUDGET, MAX_MANIFEST_BYTES, MAX_SCRIPT_BYTES, MAX_TEMPLATE_BYTES,
-    MAX_TEMPLATES_PER_PLUGIN, SYNC_VM_MEMORY_LIMIT_BYTES, SyncPlugin, discover_sync_plugins,
-    discover_sync_plugins_with_sources,
+    MAX_TEMPLATES_PER_PLUGIN, SYNC_VM_MEMORY_LIMIT_BYTES, SyncPlugin, classify_sync_dir_source,
+    discover_sync_plugins, discover_sync_plugins_with_sources,
 };
 pub use sync_helpers::{
     MAX_TEMPLATE_FILTERS, MAX_TEMPLATE_OUTPUT_BYTES, MAX_TEMPLATE_PATH_SEGMENTS,
@@ -69,10 +69,10 @@ pub use sync_manifest::{
     is_forbidden_shell_program, is_forbidden_sync_path, normalize_sync_logical_path,
 };
 pub use sync_plan::{
-    ColorSchemePreference, MAX_CONTENT_BYTES, MAX_INI_ENTRIES, MAX_JSON_NODES, MAX_RELOAD_ACTIONS,
-    MAX_SYNC_OPS, MAX_TOTAL_PLAN_BYTES, ReloadAction, SyncAppearanceInput, SyncContextInput,
-    SyncInputSettings, SyncOp, SyncPathsInput, SyncPlan, SyncScalar, SyncWallpaperInput,
-    derive_palette_summary,
+    ColorSchemePreference, MAX_APPEND_ARRAYS, MAX_CONTENT_BYTES, MAX_INI_ENTRIES, MAX_JSON_NODES,
+    MAX_RELOAD_ACTIONS, MAX_SYNC_OPS, MAX_TOTAL_PLAN_BYTES, ManagedBlockPlacement, ReloadAction,
+    SyncAppearanceInput, SyncContextInput, SyncInputSettings, SyncOp, SyncPathsInput, SyncPlan,
+    SyncScalar, SyncWallpaperInput, derive_palette_summary,
 };
 pub use view_node::{
     ActionBinding, ActionRef, Align, BarSlotKind, BoxShadowSpec, ButtonVariant, CanvasOp,
