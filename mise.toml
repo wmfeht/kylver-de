@@ -53,6 +53,7 @@ env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u K
   KYLVER_LAYOUTS_DIR="$PWD/layouts" \
   KYLVER_WORKFLOWS_DIR="$PWD/workflows" \
   KYLVER_DECORATIONS_DIR="$PWD/decorations" \
+  KYLVER_SYNC_DIR="$PWD/sync" \
   cargo test --workspace --all-targets --all-features "$@"
 '''
 
@@ -130,7 +131,7 @@ description = "Check spelling across the repository"
 run = "typos"
 
 [tasks.luau-check]
-description = "Run luau-analyze strict type checks across bundled .luau layouts and extensions (when installed)"
+description = "Run luau-analyze strict type checks across bundled .luau extensions, layouts, workflows, decorations, and sync plugins (when installed)"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -146,6 +147,12 @@ if [[ -d layouts && -f types/kylver-layout.d.luau ]]; then
 fi
 if [[ -d workflows && -f types/kylver-workflow.d.luau ]]; then
   luau-analyze --defs=types/kylver-workflow.d.luau workflows/
+fi
+if [[ -d decorations && -f types/kylver-decoration.d.luau ]]; then
+  luau-analyze --defs=types/kylver-decoration.d.luau decorations/
+fi
+if [[ -d sync && -f types/kylver-sync.d.luau ]]; then
+  luau-analyze --defs=types/kylver-sync.d.luau sync/
 fi
 '''
 

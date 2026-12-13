@@ -2,8 +2,11 @@
 //! `typography.*`, `motion.*`, `transparency.*`, `effects.*`), parametric roundness, and
 //! concentric inner-radius math.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::ansi::AnsiPalette;
 use crate::color::Rgba;
 use crate::wallpaper::WallpaperFit;
 
@@ -475,6 +478,15 @@ pub struct SemanticTokens {
     pub transparency: TransparencyTokens,
     /// Drop-shadow and accent-glow parameters.
     pub effects: SurfaceEffectsTokens,
+    /// Optional explicit 16-color ANSI terminal palette (`[ansi]`). When `None`,
+    /// [`Self::resolved_ansi`] deterministically derives a WCAG-legible palette from semantic
+    /// tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ansi: Option<AnsiPalette>,
+    /// Optional per-target native external theme hints (`[external.<target>]`, e.g. `neovim`,
+    /// `zed`, `vscode`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub external: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for SemanticTokens {
@@ -503,7 +515,50 @@ impl SemanticTokens {
             motion: MotionTokens::dark_default(),
             transparency: TransparencyTokens::dark_default(),
             effects: SurfaceEffectsTokens::dark_default(),
+            ansi: Some(AnsiPalette {
+                black: Rgba::from_rgb8(0x14, 0x17, 0x1e),
+                red: Rgba::from_rgb8(0xf7, 0x76, 0x8e),
+                green: Rgba::from_rgb8(0x9e, 0xce, 0x6a),
+                yellow: Rgba::from_rgb8(0xe0, 0xaf, 0x68),
+                blue: Rgba::from_rgb8(0x5e, 0x9c, 0xff),
+                magenta: Rgba::from_rgb8(0xc0, 0x99, 0xff),
+                cyan: Rgba::from_rgb8(0x67, 0xd4, 0xf1),
+                white: Rgba::from_rgb8(0xcc, 0xd3, 0xe0),
+                bright_black: Rgba::from_rgb8(0x5a, 0x65, 0x7d),
+                bright_red: Rgba::from_rgb8(0xff, 0x92, 0xa6),
+                bright_green: Rgba::from_rgb8(0xb7, 0xe2, 0x87),
+                bright_yellow: Rgba::from_rgb8(0xf2, 0xc6, 0x85),
+                bright_blue: Rgba::from_rgb8(0x7e, 0xb4, 0xff),
+                bright_magenta: Rgba::from_rgb8(0xd4, 0xb5, 0xff),
+                bright_cyan: Rgba::from_rgb8(0x8b, 0xe3, 0xfa),
+                bright_white: Rgba::from_rgb8(0xe8, 0xec, 0xf4),
+            }),
+            external: BTreeMap::from([
+                (
+                    "neovim".to_owned(),
+                    BTreeMap::from([
+                        ("colorscheme".to_owned(), "habamax".to_owned()),
+                        ("background".to_owned(), "dark".to_owned()),
+                    ]),
+                ),
+                (
+                    "zed".to_owned(),
+                    BTreeMap::from([("theme".to_owned(), "One Dark".to_owned())]),
+                ),
+                (
+                    "vscode".to_owned(),
+                    BTreeMap::from([("theme".to_owned(), "Default Dark Modern".to_owned())]),
+                ),
+            ]),
         }
+    }
+
+    /// Returns the explicit [`Self::ansi`] palette when present, or deterministically derives a
+    /// WCAG-legible 16-color palette via [`AnsiPalette::derive_from`].
+    #[must_use]
+    pub fn resolved_ansi(&self) -> AnsiPalette {
+        self.ansi
+            .unwrap_or_else(|| AnsiPalette::derive_from(self))
     }
 
     /// Returns a normalized copy with all numeric fields safely clamped within valid bounds.
@@ -511,6 +566,23 @@ impl SemanticTokens {
     pub fn normalized(self) -> Self {
         let name = self.name.trim();
         let decoration = self.decoration.trim();
+        let mut external: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (target, entries) in self.external {
+            let target_trimmed = target.trim();
+            if target_trimmed.is_empty() {
+                continue;
+            }
+            for (k, v) in entries {
+                let kt = k.trim();
+                let vt = v.trim();
+                if !kt.is_empty() && !vt.is_empty() {
+                    external
+                        .entry(target_trimmed.to_owned())
+                        .or_default()
+                        .insert(kt.to_owned(), vt.to_owned());
+                }
+            }
+        }
         Self {
             name: if name.is_empty() {
                 crate::presets::DEFAULT_PRESET_NAME.to_owned()
@@ -538,6 +610,8 @@ impl SemanticTokens {
             motion: self.motion.normalized(),
             transparency: self.transparency.normalized(),
             effects: self.effects.normalized(),
+            ansi: self.ansi,
+            external,
         }
     }
 

@@ -226,6 +226,12 @@ fn resolve_theme_recursive(
     {
         visited.insert(slug.clone());
         let mut tokens = SemanticTokens::default();
+        if ov.preset.is_none() {
+            // Standalone custom themes without a base preset should derive their own ANSI palette
+            // from their authored colors and never inherit Arctic Dusk's [external] editor hints.
+            tokens.ansi = None;
+            tokens.external.clear();
+        }
         let _ = ov.apply_to_with_visited(&mut tokens, dirs, visited);
         if ov.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
             tokens.name = slug.clone();
@@ -426,6 +432,83 @@ pub struct SurfaceEffectsOverride {
     pub bar_border: Option<bool>,
 }
 
+/// Sparse 16-color ANSI terminal palette overrides (`[ansi]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnsiOverride {
+    /// Override for ANSI color 0 (`black`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub black: Option<Rgba>,
+    /// Override for ANSI color 1 (`red`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub red: Option<Rgba>,
+    /// Override for ANSI color 2 (`green`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub green: Option<Rgba>,
+    /// Override for ANSI color 3 (`yellow`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yellow: Option<Rgba>,
+    /// Override for ANSI color 4 (`blue`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blue: Option<Rgba>,
+    /// Override for ANSI color 5 (`magenta`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub magenta: Option<Rgba>,
+    /// Override for ANSI color 6 (`cyan`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cyan: Option<Rgba>,
+    /// Override for ANSI color 7 (`white`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub white: Option<Rgba>,
+    /// Override for ANSI color 8 (`bright_black`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bright_black: Option<Rgba>,
+    /// Override for ANSI color 9 (`bright_red`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bright_red: Option<Rgba>,
+    /// Override for ANSI color 10 (`bright_green`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bright_green: Option<Rgba>,
+    /// Override for ANSI color 11 (`bright_yellow`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bright_yellow: Option<Rgba>,
+    /// Override for ANSI color 12 (`bright_blue`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bright_blue: Option<Rgba>,
+    /// Override for ANSI color 13 (`bright_magenta`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bright_magenta: Option<Rgba>,
+    /// Override for ANSI color 14 (`bright_cyan`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bright_cyan: Option<Rgba>,
+    /// Override for ANSI color 15 (`bright_white`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bright_white: Option<Rgba>,
+}
+
+impl AnsiOverride {
+    /// Returns `true` if at least one ANSI color override is set.
+    #[must_use]
+    pub const fn has_any(&self) -> bool {
+        self.black.is_some()
+            || self.red.is_some()
+            || self.green.is_some()
+            || self.yellow.is_some()
+            || self.blue.is_some()
+            || self.magenta.is_some()
+            || self.cyan.is_some()
+            || self.white.is_some()
+            || self.bright_black.is_some()
+            || self.bright_red.is_some()
+            || self.bright_green.is_some()
+            || self.bright_yellow.is_some()
+            || self.bright_blue.is_some()
+            || self.bright_magenta.is_some()
+            || self.bright_cyan.is_some()
+            || self.bright_white.is_some()
+    }
+}
+
 /// Sparse TOML theme override document layered on top of a built-in preset or base theme.
 ///
 /// Colors accept `#RGB`, `#RRGGBB`, or `#RRGGBBAA` hex strings. `roundness` accepts either a
@@ -487,6 +570,12 @@ pub struct ThemeOverride {
     /// Sparse drop-shadow and glow overrides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effects: Option<SurfaceEffectsOverride>,
+    /// Sparse 16-color ANSI terminal palette overrides (`[ansi]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ansi: Option<AnsiOverride>,
+    /// Sparse per-target external theme hints (`[external.<target>]`), merged per target key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub external: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl ThemeOverride {
@@ -740,6 +829,84 @@ impl ThemeOverride {
             }
             if let Some(v) = effects.bar_border {
                 tokens.effects.bar_border = v;
+            }
+        }
+
+        if let Some(ansi_ov) = &self.ansi
+            && ansi_ov.has_any()
+        {
+            let mut palette = tokens.resolved_ansi();
+            if let Some(v) = ansi_ov.black {
+                palette.black = v;
+            }
+            if let Some(v) = ansi_ov.red {
+                palette.red = v;
+            }
+            if let Some(v) = ansi_ov.green {
+                palette.green = v;
+            }
+            if let Some(v) = ansi_ov.yellow {
+                palette.yellow = v;
+            }
+            if let Some(v) = ansi_ov.blue {
+                palette.blue = v;
+            }
+            if let Some(v) = ansi_ov.magenta {
+                palette.magenta = v;
+            }
+            if let Some(v) = ansi_ov.cyan {
+                palette.cyan = v;
+            }
+            if let Some(v) = ansi_ov.white {
+                palette.white = v;
+            }
+            if let Some(v) = ansi_ov.bright_black {
+                palette.bright_black = v;
+            }
+            if let Some(v) = ansi_ov.bright_red {
+                palette.bright_red = v;
+            }
+            if let Some(v) = ansi_ov.bright_green {
+                palette.bright_green = v;
+            }
+            if let Some(v) = ansi_ov.bright_yellow {
+                palette.bright_yellow = v;
+            }
+            if let Some(v) = ansi_ov.bright_blue {
+                palette.bright_blue = v;
+            }
+            if let Some(v) = ansi_ov.bright_magenta {
+                palette.bright_magenta = v;
+            }
+            if let Some(v) = ansi_ov.bright_cyan {
+                palette.bright_cyan = v;
+            }
+            if let Some(v) = ansi_ov.bright_white {
+                palette.bright_white = v;
+            }
+            tokens.ansi = Some(palette);
+        }
+
+        for (target, hints) in &self.external {
+            let target_key = target.trim();
+            if target_key.is_empty() {
+                continue;
+            }
+            let entry = tokens.external.entry(target_key.to_owned()).or_default();
+            for (k, v) in hints {
+                let key = k.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                let val = v.trim();
+                if val.is_empty() {
+                    entry.remove(key);
+                } else {
+                    entry.insert(key.to_owned(), val.to_owned());
+                }
+            }
+            if entry.is_empty() {
+                tokens.external.remove(target_key);
             }
         }
 
@@ -1574,6 +1741,52 @@ fn merge_override_into_toml_table(table: &mut toml::Table, patch: &ThemeOverride
             insert_opt_bool(sub, "bar_shadow", effects.bar_shadow);
             insert_opt_bool(sub, "panel_border", effects.panel_border);
             insert_opt_bool(sub, "bar_border", effects.bar_border);
+        });
+    }
+
+    if let Some(ansi) = &patch.ansi {
+        merge_subtable(table, "ansi", |sub| {
+            insert_opt_rgba(sub, "black", ansi.black);
+            insert_opt_rgba(sub, "red", ansi.red);
+            insert_opt_rgba(sub, "green", ansi.green);
+            insert_opt_rgba(sub, "yellow", ansi.yellow);
+            insert_opt_rgba(sub, "blue", ansi.blue);
+            insert_opt_rgba(sub, "magenta", ansi.magenta);
+            insert_opt_rgba(sub, "cyan", ansi.cyan);
+            insert_opt_rgba(sub, "white", ansi.white);
+            insert_opt_rgba(sub, "bright_black", ansi.bright_black);
+            insert_opt_rgba(sub, "bright_red", ansi.bright_red);
+            insert_opt_rgba(sub, "bright_green", ansi.bright_green);
+            insert_opt_rgba(sub, "bright_yellow", ansi.bright_yellow);
+            insert_opt_rgba(sub, "bright_blue", ansi.bright_blue);
+            insert_opt_rgba(sub, "bright_magenta", ansi.bright_magenta);
+            insert_opt_rgba(sub, "bright_cyan", ansi.bright_cyan);
+            insert_opt_rgba(sub, "bright_white", ansi.bright_white);
+        });
+    }
+
+    if !patch.external.is_empty() {
+        merge_subtable(table, "external", |ext_table| {
+            for (target, hints) in &patch.external {
+                let target_key = target.trim();
+                if target_key.is_empty() {
+                    continue;
+                }
+                merge_subtable(ext_table, target_key, |target_table| {
+                    for (k, v) in hints {
+                        let key = k.trim();
+                        if key.is_empty() {
+                            continue;
+                        }
+                        // Persist empty strings verbatim (`""`) so explicitly suppressing an
+                        // inherited preset hint survives reload rather than resurrecting it.
+                        target_table.insert(
+                            key.to_owned(),
+                            toml::Value::String(v.trim().to_owned()),
+                        );
+                    }
+                });
+            }
         });
     }
 }
