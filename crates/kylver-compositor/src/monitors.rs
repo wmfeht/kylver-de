@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use kylver_gpu::TearingPolicy;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -49,6 +50,10 @@ pub struct SavedMonitorConfig {
     /// changes across dock/MST reconnects (e.g. `DP-3` vs `DP-5`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
+    /// Asynchronous page-flip (tearing) policy for this output (`"off"`, `"fullscreen"`, or
+    /// `"always"`; defaults to `"off"`).
+    #[serde(default)]
+    pub tearing: TearingPolicy,
 }
 
 /// Live output reconfiguration request queued on [`crate::state::KylverState`] for the active
@@ -269,6 +274,7 @@ mod tests {
             mirror_of: None,
             enabled: Some(true),
             serial: Some("CN0X92K4".to_owned()),
+            tearing: TearingPolicy::Fullscreen,
         };
         store.upsert_and_save(cfg.clone()).expect("save monitors");
 
@@ -282,6 +288,52 @@ mod tests {
         );
         assert_eq!(reloaded.get_for_output("DP-5", Some("")), None);
         assert_eq!(reloaded.get_for_output("DP-5", None), None);
+    }
+
+    #[test]
+    fn tearing_policy_toml_defaults_to_off_and_parses_kebab_case_variants() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("monitors.toml");
+        fs::write(
+            &path,
+            r#"
+[[monitors]]
+name = "eDP-1"
+width = 1920
+height = 1080
+
+[[monitors]]
+name = "DP-1"
+tearing = "fullscreen"
+
+[[monitors]]
+name = "DP-2"
+tearing = "always"
+
+[[monitors]]
+name = "HDMI-A-1"
+tearing = "off"
+"#,
+        )
+        .expect("write monitors.toml");
+
+        let store = MonitorConfigStore::load_from_path(&path);
+        assert_eq!(
+            store.get("eDP-1").expect("eDP-1").tearing,
+            TearingPolicy::Off
+        );
+        assert_eq!(
+            store.get("DP-1").expect("DP-1").tearing,
+            TearingPolicy::Fullscreen
+        );
+        assert_eq!(
+            store.get("DP-2").expect("DP-2").tearing,
+            TearingPolicy::Always
+        );
+        assert_eq!(
+            store.get("HDMI-A-1").expect("HDMI-A-1").tearing,
+            TearingPolicy::Off
+        );
     }
 
     #[test]

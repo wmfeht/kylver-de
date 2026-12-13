@@ -1960,6 +1960,7 @@ impl StageBSceneHost {
                     has_subsurfaces_or_popups: has_popups || has_subsurfaces,
                     has_active_animation_or_crossfade: has_animation,
                     requires_explicit_sync,
+                    wants_async_flip: crate::presentation::surface_wants_async_flip(&wl_surface),
                 });
         }
 
@@ -6574,6 +6575,8 @@ mod tests {
             supports_explicit_sync: false,
             has_hardware_cursor: true,
             has_ctm_color_override: false,
+            supports_async_flip: false,
+            tearing_policy: kylver_gpu::TearingPolicy::Off,
         };
         let decision = scene_host.evaluate_output_scanout(&state, &caps);
         assert_eq!(
@@ -6767,6 +6770,8 @@ mod tests {
             supports_explicit_sync: false,
             has_hardware_cursor: true,
             has_ctm_color_override: false,
+            supports_async_flip: false,
+            tearing_policy: kylver_gpu::TearingPolicy::Off,
         };
         assert_eq!(
             scene_host.evaluate_output_scanout(&state, &caps),
@@ -7414,6 +7419,8 @@ mod tests {
             supports_explicit_sync: false,
             has_hardware_cursor: true,
             has_ctm_color_override: false,
+            supports_async_flip: false,
+            tearing_policy: kylver_gpu::TearingPolicy::Off,
         };
         assert_eq!(
             scene_host.evaluate_output_scanout(&state, &hidpi_caps),
@@ -9072,6 +9079,8 @@ mod tests {
             supports_explicit_sync: true,
             has_hardware_cursor: true,
             has_ctm_color_override: false,
+            supports_async_flip: false,
+            tearing_policy: kylver_gpu::TearingPolicy::Off,
         };
         let phys_full = logical_to_physical_scanout_rect(Rect::new(0.0, 0.0, 720.0, 1280.0), &caps);
         assert!((phys_full.x - 0.0).abs() < 1e-3);

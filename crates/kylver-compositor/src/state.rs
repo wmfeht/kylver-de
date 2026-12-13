@@ -53,13 +53,14 @@ use smithay::{
             utils::{on_commit_buffer_handler, with_renderer_surface_state},
         },
     },
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_drm_syncobj, delegate_foreign_toplevel_list, delegate_fractional_scale,
-    delegate_idle_inhibit, delegate_output, delegate_pointer_constraints,
-    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
-    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
-    delegate_xdg_decoration, delegate_xdg_dialog, delegate_xdg_shell, delegate_xdg_system_bell,
-    delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
+    delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_data_device,
+    delegate_dmabuf, delegate_drm_syncobj, delegate_foreign_toplevel_list,
+    delegate_fractional_scale, delegate_idle_inhibit, delegate_output,
+    delegate_pointer_constraints, delegate_presentation, delegate_primary_selection,
+    delegate_relative_pointer, delegate_seat, delegate_shm, delegate_single_pixel_buffer,
+    delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_dialog,
+    delegate_xdg_shell, delegate_xdg_system_bell, delegate_xwayland_keyboard_grab,
+    delegate_xwayland_shell,
     desktop::{
         PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
         find_popup_root_surface, utils::under_from_surface_tree,
@@ -75,9 +76,12 @@ use smithay::{
     output::Output,
     reexports::{
         calloop::LoopHandle,
-        wayland_protocols::xdg::{
-            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
-            shell::server::xdg_toplevel,
+        wayland_protocols::{
+            wp::content_type::v1::server::wp_content_type_v1,
+            xdg::{
+                decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+                shell::server::xdg_toplevel,
+            },
         },
         wayland_protocols_wlr::{
             gamma_control::v1::server::zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1,
@@ -101,6 +105,7 @@ use smithay::{
             SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, add_blocker,
             add_pre_commit_hook, get_parent, with_states, with_surface_tree_downward,
         },
+        content_type::{ContentTypeState, ContentTypeSurfaceCachedState},
         cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufFeedback, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         drm_syncobj::{
@@ -116,6 +121,7 @@ use smithay::{
             PointerConstraint, PointerConstraintsHandler, PointerConstraintsState,
             with_pointer_constraint,
         },
+        presentation::{PresentationFeedbackCachedState, PresentationState},
         relative_pointer::RelativePointerManagerState,
         seat::WaylandFocus,
         security_context::{SecurityContext, SecurityContextListenerSource, SecurityContextState},
@@ -159,11 +165,14 @@ use crate::{
     foreign_toplevel::ForeignToplevelRegistry,
     gamma_control::{ColorControlArbiter, GammaControlState, OutputColorPlan, PendingGammaUpdate},
     idle::IdleTracker,
-    monitors::{MonitorConfigStore, PendingOutputChange, SavedMonitorConfig},
+    monitors::{MonitorConfigStore, PendingOutputChange, SavedMonitorConfig, TearingPolicy},
     night_light::NightLightManager,
     output_management::{self, OutputManagementState},
     output_registry::{ManagedOutput, OutputRegistry},
     perf::PerfMonitor,
+    presentation::{
+        CLOCK_MONOTONIC_ID, LastVBlankSample, TearingControlState, surface_content_type,
+    },
     rune_surface::{RuneSurfaceRecord, RuneSurfaceState},
     security_context::{
         GuardedSecurityContextSource, MAX_SECURITY_CONTEXT_LISTENERS,
@@ -708,6 +717,18 @@ pub struct KylverState {
     pub pointer_constraints_state: PointerConstraintsState,
     /// `zwp_idle_inhibit_manager_v1` global state.
     pub idle_inhibit_state: IdleInhibitManagerState,
+    /// `wp_presentation` global state (`wp_presentation_time`).
+    pub presentation_state: PresentationState,
+    /// Active POSIX clock ID advertised by `wp_presentation` (`CLOCK_MONOTONIC` = `1` by default,
+    /// or `CLOCK_REALTIME` = `0` on legacy DRM drivers).
+    presentation_clock_id: u32,
+    /// `wp_tearing_control_manager_v1` global state for async page-flip hints.
+    pub tearing_control_state: TearingControlState,
+    /// `wp_content_type_manager_v1` global state for per-surface content-type hints.
+    pub content_type_state: ContentTypeState,
+    /// Most recent hardware/nested VBlank `(timestamp, sequence)` recorded per output (consumed by
+    /// screen-capture protocols such as `ext_image_copy_capture_frame_v1::presentation_time`).
+    last_output_vblanks: HashMap<OutputId, LastVBlankSample>,
     /// Runtime `ext-idle-notify-v1` (v2) notification timers and reference-counted inhibiting
     /// surfaces.
     pub idle_tracker: IdleTracker,
@@ -984,6 +1005,11 @@ impl KylverState {
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
         let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&display_handle);
+        let presentation_clock_id = CLOCK_MONOTONIC_ID;
+        let presentation_state =
+            PresentationState::new::<Self>(&display_handle, presentation_clock_id);
+        let tearing_control_state = TearingControlState::new::<Self>(&display_handle);
+        let content_type_state = ContentTypeState::new::<Self>(&display_handle);
         crate::idle::register_idle_notify_global(&display_handle);
         let idle_tracker = IdleTracker::new();
         crate::session_lock::register_session_lock_global(&display_handle);
@@ -1147,6 +1173,11 @@ impl KylverState {
             relative_pointer_state,
             pointer_constraints_state,
             idle_inhibit_state,
+            presentation_state,
+            presentation_clock_id,
+            tearing_control_state,
+            content_type_state,
+            last_output_vblanks: HashMap::new(),
             idle_tracker,
             session_lock,
             pending_dpms_target_output: None,
@@ -1193,6 +1224,101 @@ impl KylverState {
             #[cfg(test)]
             spawned_commands: Vec::new(),
         })
+    }
+
+    /// Returns the POSIX clock identifier currently advertised by `wp_presentation`
+    /// (`CLOCK_MONOTONIC` = `1` by default, or `CLOCK_REALTIME` = `0` on legacy DRM drivers).
+    #[must_use]
+    pub const fn presentation_clock_id(&self) -> u32 {
+        self.presentation_clock_id
+    }
+
+    /// Updates the POSIX clock identifier advertised by `wp_presentation`, replacing the global if
+    /// `clk_id` differs from the current clock ID (intended for DRM startup before Wayland clients
+    /// connect).
+    pub fn set_presentation_clock_id(&mut self, clk_id: u32) {
+        if self.presentation_clock_id == clk_id {
+            return;
+        }
+        let old_global = self.presentation_state.global();
+        self.display_handle.remove_global::<Self>(old_global);
+        self.presentation_clock_id = clk_id;
+        self.presentation_state = PresentationState::new::<Self>(&self.display_handle, clk_id);
+    }
+
+    /// Records the latest presentation VBlank `(timestamp, sequence)` for `output_id`.
+    pub fn record_output_vblank(
+        &mut self,
+        output_id: OutputId,
+        timestamp: Duration,
+        sequence: u64,
+    ) {
+        self.last_output_vblanks.insert(
+            output_id,
+            LastVBlankSample {
+                timestamp,
+                sequence,
+            },
+        );
+    }
+
+    /// Returns the latest recorded VBlank timing sample for `output_id`, if any.
+    #[must_use]
+    pub fn last_output_vblank(&self, output_id: OutputId) -> Option<LastVBlankSample> {
+        self.last_output_vblanks.get(&output_id).copied()
+    }
+
+    /// Removes any retained VBlank timing sample for a disconnected or removed output.
+    pub fn clear_output_vblank(&mut self, output_id: OutputId) {
+        self.last_output_vblanks.remove(&output_id);
+    }
+
+    /// Returns the committed `wp_content_type_v1::Type` of the active fullscreen surface on
+    /// `output_id`, or [`wp_content_type_v1::Type::None`] when the session is locked or no
+    /// fullscreen window is visible on `output_id`.
+    #[must_use]
+    pub fn active_fullscreen_content_type(&self, output_id: OutputId) -> wp_content_type_v1::Type {
+        if self.core.is_locked() {
+            return wp_content_type_v1::Type::None;
+        }
+        self.core
+            .windows_back_to_front_on_output(output_id)
+            .into_iter()
+            .rev()
+            .find(|w| w.fullscreen)
+            .and_then(|w| self.windows.get(&w.id))
+            .and_then(ManagedWindow::wl_surface)
+            .map_or(wp_content_type_v1::Type::None, |wl| {
+                surface_content_type(&wl)
+            })
+    }
+
+    /// Returns the committed `wp_content_type_v1::Type` of the active fullscreen or focused
+    /// visible surface on `output_id`, or [`wp_content_type_v1::Type::None`] when locked or unset.
+    #[must_use]
+    pub fn active_output_content_type(&self, output_id: OutputId) -> wp_content_type_v1::Type {
+        if self.core.is_locked() {
+            return wp_content_type_v1::Type::None;
+        }
+        let visible = self.core.windows_back_to_front_on_output(output_id);
+        if let Some(fullscreen_win) = visible.iter().rev().find(|w| w.fullscreen)
+            && let Some(wl) = self
+                .windows
+                .get(&fullscreen_win.id)
+                .and_then(ManagedWindow::wl_surface)
+        {
+            return surface_content_type(&wl);
+        }
+        if let Some(focused_id) = self.core.focused_window()
+            && visible.iter().any(|w| w.id == focused_id)
+            && let Some(wl) = self
+                .windows
+                .get(&focused_id)
+                .and_then(ManagedWindow::wl_surface)
+        {
+            return surface_content_type(&wl);
+        }
+        wp_content_type_v1::Type::None
     }
 
     /// Advertises `zwp_linux_dmabuf_v1` for GPU-accelerated Wayland clients, destroying any
@@ -4092,6 +4218,7 @@ impl KylverState {
 
         let (removed, unmirrored) = self.outputs.remove_output(&self.display_handle, id)?;
         let _ = self.gamma_control.handle_output_removed(id);
+        self.clear_output_vblank(id);
 
         for other_id in unmirrored {
             self.sync_output_to_core(other_id);
@@ -4537,6 +4664,13 @@ impl KylverState {
             });
         }
 
+        let existing_tearing = self
+            .monitor_store
+            .get_for_output(
+                &updated.name,
+                (!updated.serial.trim().is_empty()).then_some(updated.serial.as_str()),
+            )
+            .map_or(TearingPolicy::Off, |cfg| cfg.tearing);
         let saved = SavedMonitorConfig {
             name: updated.name.clone(),
             width: Some(updated.width),
@@ -4549,6 +4683,7 @@ impl KylverState {
             mirror_of: updated.mirror_of.clone(),
             enabled: Some(updated.enabled),
             serial: (!updated.serial.trim().is_empty()).then(|| updated.serial.clone()),
+            tearing: existing_tearing,
         };
         if let Err(err) = self.monitor_store.upsert_and_save(saved) {
             warn!(error = %err, "failed to persist monitors.toml");
@@ -6842,6 +6977,20 @@ impl CompositorHandler for KylverState {
                         visual_dirty = true;
                     }
                 }
+                if !visual_dirty {
+                    let mut pres = states.cached_state.get::<PresentationFeedbackCachedState>();
+                    if !pres.pending().callbacks.is_empty() {
+                        visual_dirty = true;
+                    }
+                }
+                if !visual_dirty {
+                    let mut ct = states.cached_state.get::<ContentTypeSurfaceCachedState>();
+                    let cur_ct = *ct.current().content_type();
+                    let pending_ct = *ct.pending().content_type();
+                    if pending_ct != cur_ct {
+                        visual_dirty = true;
+                    }
+                }
                 states
                     .data_map
                     .insert_if_missing_threadsafe(PendingCommitBufferFlag::default);
@@ -7917,6 +8066,8 @@ delegate_cursor_shape!(KylverState);
 delegate_relative_pointer!(KylverState);
 delegate_pointer_constraints!(KylverState);
 delegate_idle_inhibit!(KylverState);
+delegate_presentation!(KylverState);
+delegate_content_type!(KylverState);
 delegate_xwayland_shell!(KylverState);
 delegate_xwayland_keyboard_grab!(KylverState);
 

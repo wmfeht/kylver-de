@@ -26,7 +26,10 @@ use smithay::{
         PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent, UnusedEvent,
     },
     desktop::PopupManager,
-    reexports::wayland_server::Display,
+    reexports::{
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
+        wayland_server::Display,
+    },
 };
 use tracing::{debug, info, warn};
 use winit::{
@@ -58,6 +61,10 @@ use crate::{
     logind::{LogindBridge, LogindConfig, SleepInhibitState},
     monitors::logical_output_size,
     poll_shell_supervisor,
+    presentation::{
+        PendingPresentationFeedbacks, compute_presentation_refresh, current_clock_duration,
+        mode_frame_interval,
+    },
     security_context::SecurityContextHost,
     session::SessionEnvSync,
     shell_protocol::{ExternalShellTrustConfig, classify_accepted_client},
@@ -2221,6 +2228,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     } else {
                         let target_spec =
                             build_nested_output_render_spec(&state, surface_host.size());
+                        let presentation_feedbacks =
+                            PendingPresentationFeedbacks::collect_visible(&state, false, false);
                         let render_res = scene.render_output_frame_into_view(
                             &mut state,
                             &mut panel_host,
@@ -2255,10 +2264,34 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
                                 if panel_host.gpu_lost() {
                                     drop(frame);
+                                    drop(presentation_feedbacks);
                                     trigger_gpu_lost = true;
                                 } else {
                                     window.pre_present_notify();
                                     panel_host.context().queue().present(frame);
+                                    let present_time =
+                                        current_clock_duration(state.presentation_clock_id());
+                                    let refresh_mhz =
+                                        u32::try_from(state.last_output_refresh_mhz.max(1_000))
+                                            .unwrap_or(60_000);
+                                    let refresh = compute_presentation_refresh(
+                                        mode_frame_interval(refresh_mhz),
+                                        false,
+                                    );
+                                    if let Some(primary) = state.primary_output() {
+                                        let output_id = primary.id;
+                                        let wl_output = primary.wl_output.clone();
+                                        presentation_feedbacks.deliver_with_flags(
+                                            &wl_output,
+                                            present_time,
+                                            refresh,
+                                            0,
+                                            wp_presentation_feedback::Kind::empty(),
+                                        );
+                                        state.record_output_vblank(output_id, present_time, 0);
+                                    } else {
+                                        let _ = presentation_feedbacks.discard();
+                                    }
                                     panel_host.advance_frame();
                                     let _ = panel_host.reclaim_idle_renderers(120);
                                     state.record_presented_frame();

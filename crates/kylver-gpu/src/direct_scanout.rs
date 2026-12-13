@@ -8,6 +8,7 @@
 use std::fmt;
 
 use kylver_core::{Rect, Size, WindowId};
+use serde::{Deserialize, Serialize};
 
 use crate::device::DrmFormatModifier;
 
@@ -20,6 +21,21 @@ const TRANSFORM_EPSILON: f32 = 1e-4;
 
 /// Minimum surface opacity considered fully opaque for Direct Scanout.
 const OPACITY_OPAQUE_THRESHOLD: f32 = 0.999;
+
+/// User-configured asynchronous page-flip (tearing) policy for a display output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TearingPolicy {
+    /// Always synchronize presentation to VBlank (tearing disabled).
+    #[default]
+    Off,
+    /// Allow asynchronous tearing flips during unobstructed fullscreen Direct Scanout when the
+    /// client requests `wp_tearing_control_v1::PresentationHint::Async`.
+    Fullscreen,
+    /// Always allow asynchronous tearing flips during unobstructed fullscreen Direct Scanout
+    /// regardless of the client's `wp_tearing_control_v1` presentation hint.
+    Always,
+}
 
 /// Linux DRM `(fourcc, modifier)` format pair supported by a KMS primary plane or client buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,6 +132,11 @@ pub struct OutputScanoutCaps {
     pub has_hardware_cursor: bool,
     /// Whether a software color transform (e.g. Night Light without HW CRTC CTM) is active.
     pub has_ctm_color_override: bool,
+    /// Whether the active DRM driver/surface supports asynchronous page flips
+    /// (`DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP` or legacy `DRM_CAP_ASYNC_PAGE_FLIP`).
+    pub supports_async_flip: bool,
+    /// Per-output user tearing policy (`Off`, `Fullscreen`, or `Always`).
+    pub tearing_policy: TearingPolicy,
 }
 
 impl OutputScanoutCaps {
@@ -169,6 +190,8 @@ pub struct ScanoutCandidateSurface {
     pub has_active_animation_or_crossfade: bool,
     /// Whether the surface committed an explicit acquire sync point that must be honored.
     pub requires_explicit_sync: bool,
+    /// Whether the surface committed `wp_tearing_control_v1::PresentationHint::Async`.
+    pub wants_async_flip: bool,
 }
 
 impl ScanoutCandidateSurface {
@@ -315,6 +338,8 @@ pub enum DirectScanoutDecision {
         buffer_id: u64,
         /// Matched KMS primary plane `(fourcc, modifier)` format pair.
         format: ScanoutFormatModifier,
+        /// Whether this scanout frame is eligible for an asynchronous tearing page flip.
+        allow_async_flip: bool,
     },
     /// Fall back to the single-pass `wgpu` compositor pipeline for this frame.
     Composite {
@@ -328,6 +353,18 @@ impl DirectScanoutDecision {
     #[must_use]
     pub const fn is_direct_scanout(&self) -> bool {
         matches!(self, Self::DirectScanout { .. })
+    }
+
+    /// Returns `true` if this decision allows an asynchronous tearing page flip.
+    #[must_use]
+    pub const fn allow_async_flip(&self) -> bool {
+        matches!(
+            self,
+            Self::DirectScanout {
+                allow_async_flip: true,
+                ..
+            }
+        )
     }
 
     /// Returns the structured fallback reason if this decision fell back to compositing.
@@ -393,6 +430,7 @@ impl DirectScanoutStats {
                 buffer_id,
                 format,
                 overlays,
+                allow_async_flip,
             } => {
                 self.scanout_frames = self.scanout_frames.saturating_add(1);
                 let is_multi_plane = !overlays.is_empty();
@@ -404,6 +442,7 @@ impl DirectScanoutStats {
                     window_id: *window_id,
                     buffer_id: *buffer_id,
                     format: *format,
+                    allow_async_flip: *allow_async_flip,
                 });
                 self.last_was_multi_plane = is_multi_plane;
             }
@@ -594,6 +633,9 @@ pub enum MultiPlaneScanoutDecision {
         format: ScanoutFormatModifier,
         /// Distinct hardware overlay plane assignments (empty for primary-only Direct Scanout).
         overlays: Vec<OverlayPlaneAssignment>,
+        /// Whether this scanout frame is eligible for an asynchronous tearing page flip (always
+        /// `false` when any hardware overlay plane is promoted).
+        allow_async_flip: bool,
     },
     /// Fall back to the single-pass `wgpu` compositor pipeline for this frame.
     Composite {
@@ -615,6 +657,18 @@ impl MultiPlaneScanoutDecision {
     #[must_use]
     pub fn is_multi_plane(&self) -> bool {
         matches!(self, Self::DirectScanout { overlays, .. } if !overlays.is_empty())
+    }
+
+    /// Returns `true` if this decision allows an asynchronous tearing page flip.
+    #[must_use]
+    pub const fn allow_async_flip(&self) -> bool {
+        matches!(
+            self,
+            Self::DirectScanout {
+                allow_async_flip: true,
+                ..
+            }
+        )
     }
 
     /// Returns the structured fallback reason if this decision fell back to compositing.
@@ -692,11 +746,15 @@ pub fn evaluate_direct_scanout(
 
     // 3. Evaluate top-most candidate surface.
     match evaluate_primary_candidate(caps, candidates) {
-        Ok((window_id, buffer_id, format)) => DirectScanoutDecision::DirectScanout {
-            window_id,
-            buffer_id,
-            format,
-        },
+        Ok((window_id, buffer_id, format, wants_async_flip)) => {
+            let allow_async_flip = should_allow_async_flip(caps, wants_async_flip, false);
+            DirectScanoutDecision::DirectScanout {
+                window_id,
+                buffer_id,
+                format,
+                allow_async_flip,
+            }
+        }
         Err(reason) => DirectScanoutDecision::Composite { reason },
     }
 }
@@ -847,13 +905,42 @@ pub fn evaluate_multi_plane_scanout(
 
     // 3. Evaluate top-most primary plane candidate surface.
     match evaluate_primary_candidate(caps, candidates) {
-        Ok((window_id, buffer_id, format)) => MultiPlaneScanoutDecision::DirectScanout {
-            window_id,
-            buffer_id,
-            format,
-            overlays,
-        },
+        Ok((window_id, buffer_id, format, wants_async_flip)) => {
+            let allow_async_flip =
+                should_allow_async_flip(caps, wants_async_flip, !overlays.is_empty());
+            MultiPlaneScanoutDecision::DirectScanout {
+                window_id,
+                buffer_id,
+                format,
+                overlays,
+                allow_async_flip,
+            }
+        }
         Err(reason) => MultiPlaneScanoutDecision::Composite { reason },
+    }
+}
+
+/// Determines whether a primary-plane Direct Scanout frame may use an asynchronous tearing flip.
+///
+/// Async flips are only permitted when:
+/// - the output driver advertises async page-flip support (`caps.supports_async_flip`),
+/// - no hardware overlay planes are promoted on the same commit (which conflict with KMS
+///   `DRM_MODE_PAGE_FLIP_ASYNC`), and
+/// - `caps.tearing_policy` is [`TearingPolicy::Always`], or [`TearingPolicy::Fullscreen`] while
+///   the client surface committed `wp_tearing_control_v1::PresentationHint::Async`.
+#[must_use]
+const fn should_allow_async_flip(
+    caps: &OutputScanoutCaps,
+    wants_async_flip: bool,
+    has_promoted_overlays: bool,
+) -> bool {
+    if !caps.supports_async_flip || has_promoted_overlays {
+        return false;
+    }
+    match caps.tearing_policy {
+        TearingPolicy::Off => false,
+        TearingPolicy::Fullscreen => wants_async_flip,
+        TearingPolicy::Always => true,
     }
 }
 
@@ -891,7 +978,7 @@ fn evaluate_global_blockers(
 fn evaluate_primary_candidate(
     caps: &OutputScanoutCaps,
     candidates: &[ScanoutCandidateSurface],
-) -> Result<(WindowId, u64, ScanoutFormatModifier), DirectScanoutFallbackReason> {
+) -> Result<(WindowId, u64, ScanoutFormatModifier, bool), DirectScanoutFallbackReason> {
     let Some(candidate) = candidates.last() else {
         return Err(DirectScanoutFallbackReason::NoCandidate);
     };
@@ -941,7 +1028,12 @@ fn evaluate_primary_candidate(
         return Err(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
     }
 
-    Ok((candidate.window_id, candidate.buffer_id, format))
+    Ok((
+        candidate.window_id,
+        candidate.buffer_id,
+        format,
+        candidate.wants_async_flip,
+    ))
 }
 
 const fn is_promotable_overlay_kind(kind: OverlayBlockerKind) -> bool {
@@ -1213,7 +1305,7 @@ mod tests {
         HardwareCursorCandidate, HardwareCursorCaps, MultiPlaneScanoutDecision, OutputScanoutCaps,
         OutputTransform, OverlayBlocker, OverlayBlockerKind, OverlayPlaneAssignment,
         OverlayPlaneCaps, OverlayPromotionCandidate, ScanoutCandidateSurface,
-        ScanoutFormatModifier, evaluate_direct_scanout, evaluate_hardware_cursor,
+        ScanoutFormatModifier, TearingPolicy, evaluate_direct_scanout, evaluate_hardware_cursor,
         evaluate_multi_plane_scanout,
     };
     use crate::device::DrmFormatModifier;
@@ -1235,6 +1327,8 @@ mod tests {
             supports_explicit_sync: true,
             has_hardware_cursor: true,
             has_ctm_color_override: false,
+            supports_async_flip: false,
+            tearing_policy: TearingPolicy::Off,
         }
     }
 
@@ -1254,6 +1348,7 @@ mod tests {
             has_subsurfaces_or_popups: false,
             has_active_animation_or_crossfade: false,
             requires_explicit_sync: true,
+            wants_async_flip: false,
         }
     }
 
@@ -1274,6 +1369,7 @@ mod tests {
         let decision = evaluate_direct_scanout(&caps, &[candidate], &[]);
 
         assert!(decision.is_direct_scanout());
+        assert!(!decision.allow_async_flip());
         assert_eq!(decision.fallback_reason(), None);
         assert_eq!(
             decision,
@@ -1281,6 +1377,7 @@ mod tests {
                 window_id: WindowId(101),
                 buffer_id: 777,
                 format: ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, MOD_AMD_TILED),
+                allow_async_flip: false,
             }
         );
 
@@ -1843,6 +1940,7 @@ mod tests {
                 window_id: WindowId(101),
                 buffer_id: 777,
                 format: ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, MOD_AMD_TILED),
+                allow_async_flip: false,
             }
         );
 
@@ -2095,6 +2193,7 @@ mod tests {
                 buffer_id: 777,
                 format: ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, MOD_AMD_TILED),
                 overlays: Vec::new(),
+                allow_async_flip: false,
             }
         );
 
@@ -2124,6 +2223,7 @@ mod tests {
                     dst_rect: hud1_rect,
                     format: hud1_cand.format,
                 }],
+                allow_async_flip: false,
             }
         );
 
@@ -2167,6 +2267,7 @@ mod tests {
                         format: toast_cand.format,
                     },
                 ],
+                allow_async_flip: false,
             }
         );
     }
@@ -2407,6 +2508,7 @@ mod tests {
                         format: abgr_cand.format,
                     },
                 ],
+                allow_async_flip: false,
             }
         );
         assert_eq!(stats.total_frames, 2);
@@ -2785,6 +2887,99 @@ mod tests {
                     Some(DirectScanoutFallbackReason::NotFullscreen),
                     "{pw}x{ph}@{scale}x {transform:?}: 1-logical-px y offset must fail"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn allow_async_flip_matrix_covers_policy_capability_hint_and_overlay_conflicts() {
+        let policies = [
+            TearingPolicy::Off,
+            TearingPolicy::Fullscreen,
+            TearingPolicy::Always,
+        ];
+        let planes = [OverlayPlaneCaps {
+            plane_index: 0,
+            formats: vec![ScanoutFormatModifier::new(
+                DRM_FORMAT_ARGB8888,
+                DRM_FORMAT_MOD_LINEAR,
+            )],
+            supports_alpha: true,
+        }];
+        let hud_rect = Rect::new(24.0, 24.0, 180.0, 42.0);
+        let hud_blocker = overlay(OverlayBlockerKind::HudOrOsd, hud_rect);
+        let hud_cand = OverlayPromotionCandidate {
+            panel_id: 77,
+            kind: OverlayBlockerKind::HudOrOsd,
+            rect: hud_rect,
+            blur_px: 0,
+            opacity_u8: u8::MAX,
+            format: ScanoutFormatModifier::new(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+            has_dmabuf: true,
+        };
+
+        for &supports_async_flip in &[false, true] {
+            for &policy in &policies {
+                for &wants_async_flip in &[false, true] {
+                    let mut caps = sample_caps();
+                    caps.supports_async_flip = supports_async_flip;
+                    caps.tearing_policy = policy;
+
+                    let mut cand = fullscreen_game_candidate();
+                    cand.wants_async_flip = wants_async_flip;
+
+                    let expected_primary_only = supports_async_flip
+                        && match policy {
+                            TearingPolicy::Off => false,
+                            TearingPolicy::Fullscreen => wants_async_flip,
+                            TearingPolicy::Always => true,
+                        };
+
+                    let single = evaluate_direct_scanout(&caps, std::slice::from_ref(&cand), &[]);
+                    assert!(single.is_direct_scanout());
+                    assert_eq!(
+                        single.allow_async_flip(),
+                        expected_primary_only,
+                        "single-plane mismatch for supports={supports_async_flip}, policy={policy:?}, wants={wants_async_flip}"
+                    );
+
+                    let multi_no_overlay = evaluate_multi_plane_scanout(
+                        &caps,
+                        &planes,
+                        std::slice::from_ref(&cand),
+                        &[],
+                        &[],
+                    );
+                    assert!(multi_no_overlay.is_direct_scanout());
+                    assert_eq!(
+                        multi_no_overlay.allow_async_flip(),
+                        expected_primary_only,
+                        "multi-plane (no overlay) mismatch for supports={supports_async_flip}, policy={policy:?}, wants={wants_async_flip}"
+                    );
+
+                    // Promoting any hardware overlay plane must suppress async flip while keeping
+                    // zero-copy multi-plane Direct Scanout active.
+                    let multi_with_overlay = evaluate_multi_plane_scanout(
+                        &caps,
+                        &planes,
+                        std::slice::from_ref(&cand),
+                        &[hud_blocker],
+                        &[hud_cand],
+                    );
+                    assert!(multi_with_overlay.is_direct_scanout());
+                    assert!(multi_with_overlay.is_multi_plane());
+                    assert!(
+                        !multi_with_overlay.allow_async_flip(),
+                        "promoted hardware overlay must disable async flip for supports={supports_async_flip}, policy={policy:?}, wants={wants_async_flip}"
+                    );
+
+                    let mut stats = DirectScanoutStats::new();
+                    stats.record_multi_plane(&multi_no_overlay);
+                    assert_eq!(
+                        stats.last_decision.is_some_and(|d| d.allow_async_flip()),
+                        expected_primary_only
+                    );
+                }
             }
         }
     }

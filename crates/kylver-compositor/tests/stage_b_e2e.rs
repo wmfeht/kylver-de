@@ -1199,6 +1199,8 @@ fn stage_b_direct_scanout_transition_sequence_and_fallback_stats() {
         supports_explicit_sync: true,
         has_hardware_cursor: true,
         has_ctm_color_override: false,
+        supports_async_flip: false,
+        tearing_policy: kylver_gpu::TearingPolicy::Off,
     };
 
     // Frame 1: Fullscreen opaque candidate with OSD hidden -> DirectScanout!
@@ -1209,6 +1211,7 @@ fn stage_b_direct_scanout_transition_sequence_and_fallback_stats() {
             window_id: win_id,
             buffer_id: expected_buf_id.0,
             format: ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+            allow_async_flip: false,
         }
     );
     assert_eq!(scene_host.scanout_stats.total_frames, 1);
