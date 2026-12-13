@@ -920,3 +920,72 @@ fn on_config_changed_updates_path_columns_trims_recents_and_search_ignores_json_
     );
     assert_eq!(st_reconf["count"].as_u64(), Some(1));
 }
+
+#[test]
+fn installed_prefix_and_xdg_data_home_load_full_emoji_dataset() {
+    let ctx = default_modal_ctx();
+    let full_dataset_raw =
+        std::fs::read_to_string(bundled_dataset_path()).expect("read bundled emojis.json");
+
+    // 1. Installed custom/local prefix layout:
+    //    <prefix>/share/kylver/extensions/kylver.emojis/{manifest.toml,init.luau}
+    //    <prefix>/share/kylver/emojis/emojis.json
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let installed_ext_dir = tmp.path().join("share/kylver/extensions/kylver.emojis");
+    let installed_emojis_dir = tmp.path().join("share/kylver/emojis");
+    std::fs::create_dir_all(&installed_ext_dir).expect("mkdir installed ext dir");
+    std::fs::create_dir_all(&installed_emojis_dir).expect("mkdir installed emojis dir");
+
+    let src_ext_dir = bundled_extensions_dir().join("kylver.emojis");
+    for entry in std::fs::read_dir(&src_ext_dir).expect("read kylver.emojis dir") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if path.is_file() {
+            std::fs::copy(&path, installed_ext_dir.join(entry.file_name()))
+                .expect("copy kylver.emojis file");
+        }
+    }
+    let installed_dataset_path = installed_emojis_dir.join("emojis.json");
+    std::fs::write(&installed_dataset_path, &full_dataset_raw)
+        .expect("write installed emojis.json");
+
+    let prefix_bridge = Arc::new(EmojiMockBridge::new(true));
+    let mut prefix_mgr = ExtensionManager::with_dirs(
+        Arc::clone(&prefix_bridge) as Arc<dyn HostBridge>,
+        Some(tmp.path().join("share/kylver/extensions")),
+        None,
+    );
+    let errs = prefix_mgr.discover_and_load();
+    assert!(errs.is_empty(), "installed extension load errors: {errs:?}");
+
+    open_emojis_modal(&mut prefix_mgr, json!({}), &ctx);
+    let st_prefix = ipc_state(&mut prefix_mgr);
+    let expected_prefix_path = installed_dataset_path.to_string_lossy().into_owned();
+    assert_eq!(
+        st_prefix["loaded_path"].as_str(),
+        Some(expected_prefix_path.as_str()),
+        "installed layout must load sibling <prefix>/share/kylver/emojis/emojis.json"
+    );
+    let prefix_count = st_prefix["count"].as_u64().unwrap_or(0);
+    assert!(
+        prefix_count >= 1500,
+        "installed prefix must load full dataset (>=1500), got {prefix_count}"
+    );
+
+    // 2. XDG data_home layout: <xdg.data_home>/kylver/emojis/emojis.json
+    let xdg_bridge = Arc::new(EmojiMockBridge::new(false));
+    xdg_bridge.insert_file("/mock/data/kylver/emojis/emojis.json", &full_dataset_raw);
+    let mut xdg_mgr = load_manager(Arc::clone(&xdg_bridge));
+    open_emojis_modal(&mut xdg_mgr, json!({}), &ctx);
+    let st_xdg = ipc_state(&mut xdg_mgr);
+    assert_eq!(
+        st_xdg["loaded_path"].as_str(),
+        Some("/mock/data/kylver/emojis/emojis.json"),
+        "XDG data_home must resolve <xdg.data_home>/kylver/emojis/emojis.json"
+    );
+    let xdg_count = st_xdg["count"].as_u64().unwrap_or(0);
+    assert!(
+        xdg_count >= 1500,
+        "XDG data_home must load full dataset (>=1500), got {xdg_count}"
+    );
+}

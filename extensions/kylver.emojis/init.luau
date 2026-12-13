@@ -572,12 +572,29 @@ local function candidate_dataset_paths(state: EmojiState, explicit_override: str
 		add(state.config.emojis_path)
 	end
 
-	-- 2. Dev workspace checkout: <ctx.dir>/../../data/emojis/emojis.json
+	-- 2. Installed sibling (<prefix>/share/kylver/emojis/emojis.json) and dev workspace
+	--    checkout (<repo>/data/emojis/emojis.json) relative to <ctx.dir>.
 	if state.ext_dir ~= "" then
-		add(strip_trailing_slash(state.ext_dir) .. "/../../data/emojis/emojis.json")
+		local base_dir = strip_trailing_slash(state.ext_dir)
+		add(base_dir .. "/../../emojis/emojis.json")
+		add(base_dir .. "/../../data/emojis/emojis.json")
 	end
 
-	-- 3 & 4. Installed distro data paths
+	-- 3. User-local XDG data directory (<xdg.data_home>/kylver/emojis/emojis.json)
+	local ok_xdg, xdg_paths: any = pcall(shell.fs.xdg_paths)
+	if ok_xdg and type(xdg_paths) == "table" then
+		local data_home = ""
+		if type(xdg_paths.data_home) == "string" and xdg_paths.data_home ~= "" then
+			data_home = strip_trailing_slash(xdg_paths.data_home)
+		elseif type(xdg_paths.home) == "string" and xdg_paths.home ~= "" then
+			data_home = strip_trailing_slash(xdg_paths.home) .. "/.local/share"
+		end
+		if data_home ~= "" then
+			add(data_home .. "/kylver/emojis/emojis.json")
+		end
+	end
+
+	-- 4. Installed system distro data paths
 	for _, sys_path in ipairs(SYSTEM_DATA_PATHS) do
 		add(sys_path)
 	end

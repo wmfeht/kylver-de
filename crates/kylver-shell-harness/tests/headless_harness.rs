@@ -54,14 +54,17 @@ fn bundled_extensions_load_without_errors_and_record_positive_anchors() {
         .expect("status-bar-root must be laid out");
     assert!(bar_rect[2] >= 1400.0 && bar_rect[3] >= 24.0);
 
+    // With BarConfig::default() (layout = None), StatusBar mounts the exact default_bundled()
+    // Right-zone widgets in order (`kylver.tray` first) and excludes opt-in bundled widgets.
+    let mut right_xs = Vec::new();
     for ext_id in [
+        "kylver.tray",
+        "kylver.keyboard-layout",
+        "kylver.bluetooth",
         "kylver.audio",
         "kylver.network",
-        "kylver.power",
         "kylver.notifications",
-        "kylver.capture",
-        "kylver.monitor",
-        "kylver.perf",
+        "kylver.power",
     ] {
         let anchor = harness
             .anchor_rect(ext_id)
@@ -73,6 +76,30 @@ fn bundled_extensions_load_without_errors_and_record_positive_anchors() {
         assert!(
             anchor.x >= 0.0 && anchor.x + anchor.width <= 1440.5,
             "anchor for `{ext_id}` must fit within 1440px viewport: {anchor:?}"
+        );
+        right_xs.push((ext_id, anchor.x));
+    }
+    for pair in right_xs.windows(2) {
+        assert!(
+            pair[0].1 < pair[1].1,
+            "default right-zone order mismatch: `{}` (x={}) must appear left of `{}` (x={})",
+            pair[0].0,
+            pair[0].1,
+            pair[1].0,
+            pair[1].1
+        );
+    }
+    for opt_in in [
+        "kylver.perf",
+        "kylver.monitor",
+        "kylver.capture",
+        "kylver.clipboard",
+        "kylver.emojis",
+        "kylver.theme-picker",
+    ] {
+        assert!(
+            harness.anchor_rect(opt_in).is_none(),
+            "opt-in bundled widget `{opt_in}` must not render on the default bar"
         );
     }
 
@@ -162,11 +189,11 @@ fn clicking_panel_extensions_opens_anchored_popup_within_viewport_and_escape_dis
         .expect("initialize headless harness");
 
     for ext_id in [
+        "kylver.bluetooth",
         "kylver.audio",
         "kylver.network",
         "kylver.power",
         "kylver.notifications",
-        "kylver.monitor",
     ] {
         assert!(
             harness.click_extension(ext_id),
@@ -197,7 +224,37 @@ fn clicking_panel_extensions_opens_anchored_popup_within_viewport_and_escape_dis
         );
     }
 
-    // `kylver.capture` exposes primary-click quick-capture buttons and right-click panel toggle.
+    // Opt-in extensions (`kylver.monitor`, `kylver.capture`) render in the bar when added via
+    // `bar.layout`; verify both click-to-open and `kylver.capture`'s right-click panel toggle.
+    let mut cfg = harness.hub().snapshot().config;
+    let mut layout = kylver_services::BarLayoutConfig::default_bundled();
+    layout.add_to_zone(kylver_services::BarZone::Right, "kylver.monitor");
+    layout.add_to_zone(kylver_services::BarZone::Right, "kylver.capture");
+    cfg.bar.layout = Some(layout);
+    harness.hub().set_config(cfg);
+    harness.settle();
+
+    assert!(
+        harness.click_extension("kylver.monitor"),
+        "failed to click opt-in bar widget `kylver.monitor`"
+    );
+    assert_eq!(
+        harness.telemetry()["active_popout"].as_str(),
+        Some("kylver.monitor")
+    );
+    let monitor_card = harness
+        .element_rect("luau-panel-card:kylver.monitor")
+        .expect("expected popup card for kylver.monitor");
+    assert!(
+        monitor_card[0] >= 0.0
+            && monitor_card[1] >= 0.0
+            && monitor_card[0] + monitor_card[2] <= 1440.5
+            && monitor_card[1] + monitor_card[3] <= 900.5,
+        "popup `kylver.monitor` exceeded viewport bounds: {monitor_card:?}"
+    );
+    harness.press_key(Key::Escape);
+    assert!(harness.telemetry()["active_popout"].is_null());
+
     let capture_anchor = harness
         .anchor_rect("kylver.capture")
         .expect("capture anchor");
@@ -540,6 +597,7 @@ fn assert_non_blank_software_png(
     harness: &HeadlessHarness,
     scene: &str,
     expected_size: (u32, u32),
+    required_region: Option<[f32; 4]>,
 ) {
     assert!(
         harness.instance_count() > 0,
@@ -582,6 +640,34 @@ fn assert_non_blank_software_png(
         "scene `{scene}` software PNG looks blank/flat (only {} distinct sampled colors)",
         distinct_colors.len()
     );
+
+    if let Some([rx, ry, rw, rh]) = required_region {
+        let x0 = (rx.max(0.0).floor() as u32).min(expected_size.0);
+        let y0 = (ry.max(0.0).floor() as u32).min(expected_size.1);
+        let x1 = ((rx + rw).ceil() as u32).min(expected_size.0);
+        let y1 = ((ry + rh).ceil() as u32).min(expected_size.1);
+        assert!(
+            x1 > x0 && y1 > y0,
+            "scene `{scene}` required region {rx},{ry},{rw},{rh} is empty inside {expected_size:?}"
+        );
+        let mut region_colors = std::collections::HashSet::new();
+        for y in (y0..y1).step_by(2) {
+            for x in (x0..x1).step_by(2) {
+                region_colors.insert(decoded.get_pixel(x, y).0);
+                if region_colors.len() >= 12 {
+                    break;
+                }
+            }
+            if region_colors.len() >= 12 {
+                break;
+            }
+        }
+        assert!(
+            region_colors.len() >= 8,
+            "scene `{scene}` inner rendered region [{rx:.1},{ry:.1},{rw:.1},{rh:.1}] looks blank/flat (only {} distinct colors)",
+            region_colors.len()
+        );
+    }
 }
 
 #[test]
@@ -617,9 +703,21 @@ fn component_08_new_panel_and_modal_scenes_render_cleanly_across_profiles_and_so
         ("panel-keyboard-layout", "kylver.keyboard-layout"),
     ];
     let modal_scenes = [
-        ("modal-clipboard", "kylver.clipboard"),
-        ("modal-theme-picker", "kylver.theme-picker"),
-        ("modal-emojis", "kylver.emojis"),
+        (
+            "modal-clipboard",
+            "kylver.clipboard",
+            "luau-modal-card:kylver.clipboard",
+        ),
+        (
+            "modal-theme-picker",
+            "kylver.theme-picker",
+            "luau-modal-frameless:kylver.theme-picker",
+        ),
+        (
+            "modal-emojis",
+            "kylver.emojis",
+            "luau-modal-card:kylver.emojis",
+        ),
     ];
 
     for profile in FixtureProfile::ALL {
@@ -647,11 +745,37 @@ fn component_08_new_panel_and_modal_scenes_render_cleanly_across_profiles_and_so
             "all 22 bundled extensions must load cleanly in {profile:?}"
         );
 
-        // Full 5-zone LuauStatusBar baseline PNG check.
+        // Full 5-zone LuauStatusBar baseline PNG check + default_bundled() widget verification.
         harness.set_scene("bar-luau-full");
         assert!(harness.element_rect("harness-bar-layer").is_some());
         if profile == FixtureProfile::Rich {
-            assert_non_blank_software_png(&harness, "bar-luau-full", (1280, 800));
+            assert_non_blank_software_png(&harness, "bar-luau-full", (1280, 800), None);
+        }
+        if profile == FixtureProfile::Stress {
+            // In `Stress`, indicators (Night Light, Stay Awake, Caps Lock) and MPRIS media are all
+            // active, so all 11 canonical `BarLayoutConfig::default_bundled()` widgets render.
+            for default_id in [
+                "kylver.workspaces",
+                "kylver.media",
+                "kylver.clock",
+                "kylver.indicators",
+                "kylver.tray",
+                "kylver.keyboard-layout",
+                "kylver.bluetooth",
+                "kylver.audio",
+                "kylver.network",
+                "kylver.notifications",
+                "kylver.power",
+            ] {
+                let anchor = harness.anchor_rect(default_id).unwrap_or_else(|| {
+                    panic!("default 5-zone bar missing anchor for `{default_id}`")
+                });
+                assert!(
+                    anchor.width > 0.0 && anchor.height > 0.0,
+                    "default 5-zone bar widget `{default_id}` has zero anchor: {anchor:?}"
+                );
+            }
+            assert_non_blank_software_png(&harness, "bar-luau-full", (1280, 800), None);
         }
 
         // All 4 new panel scenes render through LuauPanelSurface within viewport bounds.
@@ -684,29 +808,33 @@ fn component_08_new_panel_and_modal_scenes_render_cleanly_across_profiles_and_so
                 "scene `{scene}` ({profile:?}) popup overflowed viewport: {card_rect:?}"
             );
             if matches!(profile, FixtureProfile::Rich | FixtureProfile::Stress) {
-                assert_non_blank_software_png(&harness, scene, (1280, 800));
+                assert_non_blank_software_png(&harness, scene, (1280, 800), Some(card_rect));
             }
         }
 
-        // All 3 new modal scenes render through LuauModalSurface without panics or overflows.
-        for (scene, ext_id) in modal_scenes {
+        // All 3 new modal scenes render actual inner modal cards/frameless bodies within viewport
+        // bounds with non-trivial rendered pixels inside the modal itself.
+        for (scene, ext_id, inner_key) in modal_scenes {
             harness.set_scene(scene);
             assert_eq!(
                 harness.telemetry()["active_modal"].as_str(),
                 Some(ext_id),
                 "scene `{scene}` ({profile:?}) must open `{ext_id}` modal"
             );
-            let modal_rect = harness
-                .element_rect("harness-modal-layer")
-                .unwrap_or_else(|| {
-                    panic!("scene `{scene}` ({profile:?}) missing harness-modal-layer")
-                });
+            let inner_rect = harness.element_rect(inner_key).unwrap_or_else(|| {
+                panic!("scene `{scene}` ({profile:?}) missing inner modal element `{inner_key}`")
+            });
             assert!(
-                modal_rect[2] > 0.0 && modal_rect[3] > 0.0,
-                "scene `{scene}` ({profile:?}) modal layer has zero bounds: {modal_rect:?}"
+                inner_rect[2] >= 120.0
+                    && inner_rect[3] >= 80.0
+                    && inner_rect[0] >= -0.5
+                    && inner_rect[1] >= -0.5
+                    && inner_rect[0] + inner_rect[2] <= 1280.5
+                    && inner_rect[1] + inner_rect[3] <= 800.5,
+                "scene `{scene}` ({profile:?}) inner modal `{inner_key}` has invalid/overflowing bounds: {inner_rect:?}"
             );
             if matches!(profile, FixtureProfile::Rich | FixtureProfile::Minimal) {
-                assert_non_blank_software_png(&harness, scene, (1280, 800));
+                assert_non_blank_software_png(&harness, scene, (1280, 800), Some(inner_rect));
             }
         }
     }

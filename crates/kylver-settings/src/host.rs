@@ -724,21 +724,7 @@ pub fn resolve_keybind_entries(overrides: &KeybindOverrides) -> Vec<KeybindEntry
 /// Default 5-zone bar layout mirroring Kylver's bundled bar extensions.
 #[must_use]
 pub fn default_bar_layout() -> BarLayoutConfig {
-    BarLayoutConfig {
-        left: vec!["kylver.workspaces".to_owned()],
-        center_begin: vec!["kylver.media".to_owned()],
-        center: vec!["kylver.clock".to_owned()],
-        center_end: vec!["kylver.indicators".to_owned()],
-        right: vec![
-            "kylver.tray".to_owned(),
-            "kylver.keyboard-layout".to_owned(),
-            "kylver.bluetooth".to_owned(),
-            "kylver.audio".to_owned(),
-            "kylver.network".to_owned(),
-            "kylver.notifications".to_owned(),
-            "kylver.power".to_owned(),
-        ],
-    }
+    BarLayoutConfig::default_bundled()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

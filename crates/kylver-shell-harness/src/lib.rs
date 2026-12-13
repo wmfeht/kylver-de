@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use image::{ImageFormat, Rgba, RgbaImage};
+use anyhow::{Context, Result, anyhow};
+use image::{ImageFormat, RgbaImage};
 use kylver_kit::fonts::shell_fonts;
 use kylver_kit::look::KylverLook;
 use kylver_luau::{ExtensionManager, HostBridge};
@@ -1247,119 +1247,54 @@ impl HeadlessHarness {
         &self.runtime.instances
     }
 
-    /// Rasterizes the current Rune [`rune::render::Instance`] stream and CPU `R8` glyph atlas into
-    /// a pure-software RGBA image encoded as PNG bytes (zero GPU dependencies).
+    /// Rasterizes the current Rune [`rune::render::Instance`] stream, glyph atlas, and image atlas
+    /// into a pure-software RGBA image via [`rune::render::cpu_boot`] and encodes it as PNG bytes
+    /// (zero GPU dependencies, exact Rune shader/instance ABI).
     ///
     /// # Errors
-    /// Returns an error if PNG encoding fails.
+    /// Returns an error if CPU rasterization or PNG encoding fails.
     pub fn render_software_png(&self) -> Result<Vec<u8>> {
-        let width = (self.viewport_size.0 * self.scale).round().max(1.0) as u32;
-        let height = (self.viewport_size.1 * self.scale).round().max(1.0) as u32;
-        let mut canvas = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 255]));
-
-        let atlas_w = rune::text::ATLAS_SIZE as usize;
-        let atlas_data = &self.runtime.text.atlas.data;
-        let atlas_h = atlas_data.len().checked_div(atlas_w).unwrap_or(0);
-
-        for inst in &self.runtime.instances {
-            let [rx, ry, rw, rh] = inst.rect;
-            if !rx.is_finite()
-                || !ry.is_finite()
-                || !rw.is_finite()
-                || !rh.is_finite()
-                || rw <= 0.0
-                || rh <= 0.0
-            {
-                continue;
-            }
-            let [cx0, cy0, cx1, cy1] = inst.clip;
-            let x0 = (rx * self.scale).max(cx0 * self.scale).max(0.0).floor() as u32;
-            let y0 = (ry * self.scale).max(cy0 * self.scale).max(0.0).floor() as u32;
-            let x1 = ((rx + rw) * self.scale)
-                .min(cx1 * self.scale)
-                .min(width as f32)
-                .ceil() as u32;
-            let y1 = ((ry + rh) * self.scale)
-                .min(cy1 * self.scale)
-                .min(height as f32)
-                .ceil() as u32;
-            if x0 >= x1 || y0 >= y1 {
-                continue;
-            }
-
-            let kind = inst.params[1].round() as i32;
-            let fill = inst.fill;
-            let is_glyph = kind == 1
-                && atlas_w > 0
-                && atlas_h > 0
-                && inst.uv[2] > inst.uv[0]
-                && inst.uv[3] > inst.uv[1];
-
-            if is_glyph && fill[3] > 0.0 {
-                let inv_w = 1.0 / (rw * self.scale).max(1.0);
-                let inv_h = 1.0 / (rh * self.scale).max(1.0);
-                let px_x0 = rx * self.scale;
-                let px_y0 = ry * self.scale;
-                for py in y0..y1 {
-                    let ty = ((py as f32 + 0.5 - px_y0) * inv_h).clamp(0.0, 1.0);
-                    let v = inst.uv[1] + ty * (inst.uv[3] - inst.uv[1]);
-                    let ay = ((v * atlas_h as f32).floor() as usize).min(atlas_h.saturating_sub(1));
-                    let row_off = ay * atlas_w;
-                    for px in x0..x1 {
-                        let tx = ((px as f32 + 0.5 - px_x0) * inv_w).clamp(0.0, 1.0);
-                        let u = inst.uv[0] + tx * (inst.uv[2] - inst.uv[0]);
-                        let ax =
-                            ((u * atlas_w as f32).floor() as usize).min(atlas_w.saturating_sub(1));
-                        let cov = atlas_data
-                            .get(row_off + ax)
-                            .map_or(0.0, |&b| f32::from(b) / 255.0);
-                        let alpha = (fill[3] * cov).clamp(0.0, 1.0);
-                        if alpha > 0.0 {
-                            blend_pixel(canvas.get_pixel_mut(px, py), fill, alpha);
-                        }
-                    }
-                }
-            } else if fill[3] > 0.0 {
-                let alpha = fill[3].clamp(0.0, 1.0);
-                for py in y0..y1 {
-                    for px in x0..x1 {
-                        blend_pixel(canvas.get_pixel_mut(px, py), fill, alpha);
-                    }
-                }
-            }
-
-            let bw = (inst.params[0] * self.scale).round().max(0.0) as u32;
-            let border = inst.border;
-            if bw > 0 && border[3] > 0.0 && !is_glyph {
-                let alpha = border[3].clamp(0.0, 1.0);
-                for py in y0..y1 {
-                    let is_h_edge = py < y0.saturating_add(bw) || py.saturating_add(bw) >= y1;
-                    for px in x0..x1 {
-                        if is_h_edge || px < x0.saturating_add(bw) || px.saturating_add(bw) >= x1 {
-                            blend_pixel(canvas.get_pixel_mut(px, py), border, alpha);
-                        }
-                    }
-                }
-            }
-        }
-
+        let (canvas, _report) = self.render_software_rgba()?;
         let mut png_bytes = Vec::new();
         canvas
             .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
             .context("encode headless software PNG")?;
         Ok(png_bytes)
     }
-}
 
-fn blend_pixel(dst: &mut Rgba<u8>, src: [f32; 4], alpha: f32) {
-    let inv = 1.0 - alpha;
-    let sr = (src[0].clamp(0.0, 1.0) * 255.0) * alpha;
-    let sg = (src[1].clamp(0.0, 1.0) * 255.0) * alpha;
-    let sb = (src[2].clamp(0.0, 1.0) * 255.0) * alpha;
-    dst[0] = (sr + f32::from(dst[0]) * inv).round().clamp(0.0, 255.0) as u8;
-    dst[1] = (sg + f32::from(dst[1]) * inv).round().clamp(0.0, 255.0) as u8;
-    dst[2] = (sb + f32::from(dst[2]) * inv).round().clamp(0.0, 255.0) as u8;
-    dst[3] = 255;
+    fn render_software_rgba(&self) -> Result<(RgbaImage, rune::render::cpu_boot::Report)> {
+        let width = (self.viewport_size.0 * self.scale).round().max(1.0) as u32;
+        let height = (self.viewport_size.1 * self.scale).round().max(1.0) as u32;
+        let clear = {
+            let c = self.runtime.clear_color();
+            if c[3] > 0.0 { c } else { [0.0, 0.0, 0.0, 1.0] }
+        };
+
+        let scene = rune::render::cpu_boot::Scene::new(
+            &self.runtime.instances,
+            &self.runtime.text.atlas,
+            &self.runtime.images,
+            (width, height),
+            clear,
+        )
+        .fade_stops(self.runtime.fade_stops())
+        .srgb_blend(self.runtime.srgb_blend())
+        .font_smoothing(self.runtime.font_smoothing())
+        .degraded(true);
+
+        let mut bgra = vec![0u8; width as usize * height as usize * 4];
+        let mut target = rune::render::cpu_boot::Target::new(&mut bgra, width, height);
+        let report = rune::render::cpu_boot::paint(&scene, &mut target, 1)
+            .map_err(|why| anyhow!("Rune cpu_boot software rasterization failed: {why:?}"))?;
+
+        // `cpu_boot::paint` writes BGRA8; swap B and R channels for PNG RGBA8 encoding.
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        let canvas = RgbaImage::from_raw(width, height, bgra)
+            .context("construct RGBA image from Rune cpu_boot buffer")?;
+        Ok((canvas, report))
+    }
 }
 
 /// Builds a [`ComponentHost`] backed by an explicit caller-provided [`ServiceHub`].
@@ -1635,4 +1570,65 @@ fn load_wallpaper_pixels(path: &Path) -> Result<Pixels> {
         .to_rgba8();
     let (w, h) = img.dimensions();
     Ok(Pixels::from_rgba(w, h, img.into_raw()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn render_software_png_at_2x_scale_rasterizes_real_glyphs_across_full_width() {
+        let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("extensions");
+        let cfg = HarnessConfig {
+            mode: HarnessMode::Offline(FixtureProfile::Rich),
+            bar_mode: BarMode::LuauStatusBar,
+            viewport_size: (1280.0, 800.0),
+            scale: 2.0,
+            extensions_dir: Some(bundled),
+            embedded_fonts: true,
+            install_tree_hook: false,
+            ..HarnessConfig::default()
+        };
+        let harness = HeadlessHarness::new(cfg).expect("init 2x harness");
+
+        let (img, report) = harness
+            .render_software_rgba()
+            .expect("cpu_boot 2x software render");
+        assert_eq!(img.dimensions(), (2560, 1600));
+        assert!(
+            report.glyph_px > 100,
+            "expected real glyph atlas coverage pixels from Rune cpu_boot, got glyph_px={}",
+            report.glyph_px
+        );
+
+        // Verify the right half of the top status bar (device x = 1800..2560, y = 0..64) has
+        // multi-color rendered content — catching any double-scaling or coordinate bugs.
+        let mut right_bar_colors = HashSet::new();
+        for y in 0..64 {
+            for x in 1800..2560 {
+                right_bar_colors.insert(img.get_pixel(x, y).0);
+                if right_bar_colors.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            right_bar_colors.len() >= 8,
+            "2x status bar right zone must contain rich rendered pixels (got {} distinct colors)",
+            right_bar_colors.len()
+        );
+
+        let png = harness
+            .render_software_png()
+            .expect("encode 2x software PNG");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&png)
+            .expect("decode 2x PNG")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (2560, 1600));
+    }
 }
