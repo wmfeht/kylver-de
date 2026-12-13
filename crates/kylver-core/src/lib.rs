@@ -5026,6 +5026,9 @@ fn toggle_window_floating(state: &mut CompositorState, id: WindowId) -> Option<(
 }
 
 fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy: f32) -> bool {
+    if !dx.is_finite() || !dy.is_finite() {
+        return false;
+    }
     let Some(win) = state.windows.get(&id) else {
         return false;
     };

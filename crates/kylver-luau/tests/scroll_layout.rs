@@ -1622,3 +1622,250 @@ always_center_single_column = false
         .exec()
         .expect("in-VM scroll config cache invalidation checks must pass");
 }
+
+#[test]
+fn floating_focus_leaves_background_tiled_strip_untouched_and_resizes_floating_window() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    add_win(&mut state, &mut reg, 3);
+
+    // Float window 3; it stays focused above the tiled strip of columns [1] and [2].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(3) },
+        Some(&mut reg),
+    );
+    assert!(win(&state, 3).floating);
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+
+    let w1_before = pose(&state, 1).clone();
+    let w2_before = pose(&state, 2).clone();
+    let w3_before = pose(&state, 3).clone();
+    let order_before = ws_order(&state, &mut reg, 1);
+    assert_eq!(w1_before.rect.width, 943.0);
+    assert_eq!(w2_before.rect.width, 943.0);
+    assert_ne!(w1_before.rect.x, w2_before.rect.x);
+    assert_eq!(order_before, vec![WindowId(1), WindowId(2)]);
+
+    // Focused-column and focused-window commands must return `handled = false` and must NOT
+    // mutate background tiled columns or camera when a floating window is focused.
+    let column_commands: Vec<(&str, BTreeMap<String, LayoutValue>)> = vec![
+        ("consume_or_expel_right", BTreeMap::new()),
+        ("consume_or_expel_left", BTreeMap::new()),
+        ("consume_window_into_column", BTreeMap::new()),
+        ("expel_window_from_column", BTreeMap::new()),
+        ("maximize_column", BTreeMap::new()),
+        ("expand_column_to_available_width", BTreeMap::new()),
+        ("toggle_maximize_window_to_edges", BTreeMap::new()),
+        ("switch_preset_column_width", BTreeMap::new()),
+        (
+            "set_column_width",
+            BTreeMap::from([("spec".to_owned(), LayoutValue::String("1000px".to_owned()))]),
+        ),
+        ("switch_preset_window_height", BTreeMap::new()),
+        ("reset_window_height", BTreeMap::new()),
+        (
+            "set_window_height",
+            BTreeMap::from([("spec".to_owned(), LayoutValue::String("400px".to_owned()))]),
+        ),
+        ("toggle_column_tabbed_display", BTreeMap::new()),
+        ("center_column", BTreeMap::new()),
+        ("center_visible_columns", BTreeMap::new()),
+        ("move_column_to_first", BTreeMap::new()),
+        ("move_column_to_last", BTreeMap::new()),
+        (
+            "move_column_to_index",
+            BTreeMap::from([("index".to_owned(), LayoutValue::Int(2))]),
+        ),
+        (
+            "move_column_to_workspace",
+            BTreeMap::from([("target".to_owned(), LayoutValue::Int(2))]),
+        ),
+    ];
+
+    for (command, args) in column_commands {
+        let input = state.layout_input_for_workspace(1);
+        let fx = reg
+            .on_command(1, command, &args, &input)
+            .expect("on_command must not error");
+        assert!(
+            !fx.handled,
+            "command `{command}` must return handled = false when a floating window is focused"
+        );
+        let _ = cmd(&mut state, &mut reg, command, args);
+        assert_eq!(
+            pose(&state, 1),
+            &w1_before,
+            "command `{command}` must not mutate tiled window 1"
+        );
+        assert_eq!(
+            pose(&state, 2),
+            &w2_before,
+            "command `{command}` must not mutate tiled window 2"
+        );
+        assert_eq!(win(&state, 1).workspace, 1);
+        assert_eq!(win(&state, 2).workspace, 1);
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), Some(WindowId(3)));
+        assert_eq!(ws_order(&state, &mut reg, 1), order_before);
+    }
+
+    // `MoveDirection` and `Mod+Ctrl+Scroll` must not swap or move background tiled columns.
+    for dir in [
+        Direction::Left,
+        Direction::Right,
+        Direction::Up,
+        Direction::Down,
+    ] {
+        let _ = reduce_with_layout(&mut state, Action::MoveDirection(dir), Some(&mut reg));
+        assert_eq!(pose(&state, 1), &w1_before);
+        assert_eq!(pose(&state, 2), &w2_before);
+        assert_eq!(win(&state, 1).workspace, 1);
+        assert_eq!(win(&state, 2).workspace, 1);
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), Some(WindowId(3)));
+        assert_eq!(ws_order(&state, &mut reg, 1), order_before);
+    }
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::LayoutScrollAxis {
+            dx: 0.0,
+            dy: 1.0,
+            modifiers: KeyModifiers {
+                mod_key: true,
+                shift: false,
+                ctrl: true,
+            },
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1), &w1_before);
+    assert_eq!(pose(&state, 2), &w2_before);
+    assert_eq!(ws_order(&state, &mut reg, 1), order_before);
+
+    // `ResizeFocused` must return `handled = false` from scroll layout so `kylver-core`'s
+    // floating fallback resizes window 3 while keeping tiled windows 1 and 2 untouched.
+    let resize_effects = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: 100.0,
+            dy: 50.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1), &w1_before);
+    assert_eq!(pose(&state, 2), &w2_before);
+    assert!(
+        (pose(&state, 3).rect.width - (w3_before.rect.width + 100.0)).abs() <= 1.0,
+        "floating window 3 width must grow by +100: before={}, after={}",
+        w3_before.rect.width,
+        pose(&state, 3).rect.width
+    );
+    assert!(
+        (pose(&state, 3).rect.height - (w3_before.rect.height + 50.0)).abs() <= 1.0,
+        "floating window 3 height must grow by +50: before={}, after={}",
+        w3_before.rect.height,
+        pose(&state, 3).rect.height
+    );
+    assert!(
+        resize_effects.iter().any(|fx| matches!(
+            fx,
+            Effect::ConfigureWindow {
+                id: WindowId(3),
+                tiled: false,
+                ..
+            }
+        )),
+        "resizing floating window 3 must emit ConfigureWindow for window 3"
+    );
+
+    // Non-finite `ResizeFocused` deltas on a focused floating window must be rejected safely.
+    let w3_resized = pose(&state, 3).rect;
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: f32::NAN,
+            dy: f32::INFINITY,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 3).rect, w3_resized);
+
+    // Workspace-level and explicit strip-focus commands still work while a floating window
+    // is focused.
+    let center_args =
+        BTreeMap::from([("mode".to_owned(), LayoutValue::String("always".to_owned()))]);
+    let center_fx = reg
+        .on_command(
+            1,
+            "set_center_focused_column",
+            &center_args,
+            &state.layout_input_for_workspace(1),
+        )
+        .expect("set_center_focused_column must not error");
+    assert!(center_fx.handled);
+
+    cmd0(&mut state, &mut reg, "focus_column_first");
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+    assert_eq!(pose(&state, 1).rect.width, 943.0);
+
+    // Once focus is back on tiled window 1, scroll column commands and resize work as normal.
+    cmd0(&mut state, &mut reg, "maximize_column");
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1796.0);
+}
+
+#[test]
+fn only_floating_window_on_workspace_rejects_column_commands_and_allows_resize() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    assert!(win(&state, 1).floating);
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+    assert!(ws_order(&state, &mut reg, 1).is_empty());
+
+    let before = pose(&state, 1).rect;
+    for command in [
+        "maximize_column",
+        "consume_or_expel_right",
+        "switch_preset_column_width",
+        "center_column",
+    ] {
+        let fx = reg
+            .on_command(
+                1,
+                command,
+                &BTreeMap::new(),
+                &state.layout_input_for_workspace(1),
+            )
+            .expect("on_command must not error");
+        assert!(
+            !fx.handled,
+            "`{command}` must return handled = false when only a floating window exists"
+        );
+    }
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: 80.0,
+            dy: -40.0,
+        },
+        Some(&mut reg),
+    );
+    assert!((pose(&state, 1).rect.width - (before.width + 80.0)).abs() <= 1.0);
+    assert!((pose(&state, 1).rect.height - (before.height - 40.0)).abs() <= 1.0);
+}
