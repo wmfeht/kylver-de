@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Non-interactive in-guest smoke test verifying an installed `kylver-de`
+# Arch Linux package over SSH or serial console.
+
+REQUIRE_SESSION=0
+DRY_RUN=0
+
+PASS_COUNT=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+
+usage() {
+  cat <<'EOF'
+Usage: smoke-test-guest.sh [OPTIONS]
+
+Run non-interactive verification checks inside an Arch Linux QEMU VM where
+`kylver-de` has been installed via pacman.
+
+Options:
+  --require-session   Fail if a live Kylver session is not active (requires
+                      `kylverctl ping` plus running `kylver-shell` and
+                      `kylver-portal`)
+  --dry-run           Print the planned smoke checks without executing them
+  -h, --help          Show this help message and exit
+EOF
+}
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+pass() {
+  PASS_COUNT=$((PASS_COUNT + 1))
+  printf '[PASS] %s\n' "$*"
+}
+
+fail() {
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+  printf '[FAIL] %s\n' "$*" >&2
+}
+
+skip() {
+  SKIP_COUNT=$((SKIP_COUNT + 1))
+  printf '[SKIP] %s\n' "$*"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --require-session)
+      REQUIRE_SESSION=1
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown option '$1' (run with --help for usage)"
+      ;;
+  esac
+done
+
+BINARIES=(
+  kylver
+  kylver-portal
+  kylver-shell
+  kylver-settings
+  kylverctl
+)
+
+DBUS_SERVICES=(
+  /usr/share/dbus-1/services/org.kylver.Compositor.service
+  /usr/share/dbus-1/services/org.kylver.Notifications.service
+  /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.kylver.service
+)
+
+SYSTEMD_UNITS=(
+  /usr/lib/systemd/user/kylver-session.target
+  /usr/lib/systemd/user/kylver.service
+  /usr/lib/systemd/user/kylver-shell.service
+  /usr/lib/systemd/user/xdg-desktop-portal-kylver.service
+)
+
+MIN_EXTENSIONS=22
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  printf '[dry-run] Would verify pacman database (`pacman -Q kylver-de` and `pacman -Qk kylver-de`)\n'
+  printf '[dry-run] Would verify 5 binaries in /usr/bin and zero missing ldd libraries: %s\n' "${BINARIES[*]}"
+  printf '[dry-run] Would verify PAM policy, Wayland session, desktop entry, portal descriptors, 3 D-Bus services, 4 systemd units, emojis.json, input.toml, and >= %d bundled extensions\n' "${MIN_EXTENSIONS}"
+  printf '[dry-run] Would verify systemd user unit syntax via `systemd-analyze`\n'
+  printf '[dry-run] Would verify `kylver --version` and `kylverctl --help`\n'
+  if [[ "${REQUIRE_SESSION}" -eq 1 ]]; then
+    printf '[dry-run] Would require live session (`kylverctl ping`, `kylver-shell`, `kylver-portal`)\n'
+  else
+    printf '[dry-run] Would check live session (`kylverctl ping`, `kylver-shell`, `kylver-portal`) if active\n'
+  fi
+  printf '[dry-run] Dry run complete; no checks executed.\n'
+  exit 0
+fi
+
+# 1. Pacman database and file integrity
+if pkg_ver="$(pacman -Q kylver-de 2>&1)"; then
+  pass "pacman -Q kylver-de -> ${pkg_ver}"
+else
+  fail "pacman -Q kylver-de failed: ${pkg_ver}"
+fi
+
+if check_out="$(pacman -Qk kylver-de 2>&1)"; then
+  pass "pacman -Qk kylver-de reports zero missing files"
+else
+  fail "pacman -Qk kylver-de reported missing/corrupted files: ${check_out}"
+fi
+
+# 2. All 5 binaries exist, are executable, on PATH, and have zero missing shared libs
+for bin in "${BINARIES[@]}"; do
+  bin_path="/usr/bin/${bin}"
+  if [[ -x "${bin_path}" ]]; then
+    pass "binary executable: ${bin_path}"
+  else
+    fail "binary missing or not executable: ${bin_path}"
+    continue
+  fi
+
+  if resolved="$(command -v "${bin}" 2>/dev/null)"; then
+    pass "binary on PATH: ${bin} -> ${resolved}"
+  else
+    fail "binary not found on PATH: ${bin}"
+  fi
+
+  if ldd_out="$(ldd "${bin_path}" 2>&1)"; then
+    if printf '%s\n' "${ldd_out}" | grep -q "not found"; then
+      missing_libs="$(printf '%s\n' "${ldd_out}" | grep "not found" | tr '\n' '; ')"
+      fail "missing shared libraries for ${bin_path}: ${missing_libs}"
+    else
+      pass "ldd clean (zero missing libraries): ${bin_path}"
+    fi
+  else
+    fail "ldd failed on ${bin_path}: ${ldd_out}"
+  fi
+done
+
+# 3. FHS integration files and bundled assets
+if [[ -f /etc/pam.d/kylver-lock ]] && grep -q '^#%PAM-1\.0' /etc/pam.d/kylver-lock; then
+  pass "PAM policy present and valid: /etc/pam.d/kylver-lock"
+else
+  fail "PAM policy missing or invalid header: /etc/pam.d/kylver-lock"
+fi
+
+if [[ -f /usr/share/wayland-sessions/kylver.desktop ]] && grep -q '^Exec=' /usr/share/wayland-sessions/kylver.desktop; then
+  pass "Wayland session entry present: /usr/share/wayland-sessions/kylver.desktop"
+else
+  fail "Wayland session entry missing or invalid: /usr/share/wayland-sessions/kylver.desktop"
+fi
+
+if [[ -f /usr/share/applications/kylver-settings.desktop ]]; then
+  pass "Settings desktop entry present: /usr/share/applications/kylver-settings.desktop"
+else
+  fail "Settings desktop entry missing: /usr/share/applications/kylver-settings.desktop"
+fi
+
+for portal_file in \
+  /usr/share/xdg-desktop-portal/portals/kylver.portal \
+  /usr/share/xdg-desktop-portal/kylver-portals.conf; do
+  if [[ -s "${portal_file}" ]]; then
+    pass "XDG portal descriptor present: ${portal_file}"
+  else
+    fail "XDG portal descriptor missing or empty: ${portal_file}"
+  fi
+done
+
+for dbus_file in "${DBUS_SERVICES[@]}"; do
+  if [[ -f "${dbus_file}" ]] && grep -q '^\[D-BUS Service\]$' "${dbus_file}"; then
+    pass "D-Bus service file present with [D-BUS Service] header: ${dbus_file}"
+  else
+    fail "D-Bus service file missing or bad header casing: ${dbus_file}"
+  fi
+done
+
+for unit_file in "${SYSTEMD_UNITS[@]}"; do
+  if [[ -s "${unit_file}" ]]; then
+    pass "systemd user unit present: ${unit_file}"
+  else
+    fail "systemd user unit missing or empty: ${unit_file}"
+  fi
+done
+
+for asset_file in \
+  /usr/share/kylver/emojis/emojis.json \
+  /usr/share/kylver/input.toml; do
+  if [[ -s "${asset_file}" ]]; then
+    pass "bundled asset present: ${asset_file}"
+  else
+    fail "bundled asset missing or empty: ${asset_file}"
+  fi
+done
+
+ext_count=0
+if [[ -d /usr/share/kylver/extensions ]]; then
+  shopt -s nullglob
+  for manifest in /usr/share/kylver/extensions/kylver.*/manifest.toml; do
+    if [[ -f "${manifest}" ]]; then
+      ext_count=$((ext_count + 1))
+    fi
+  done
+  shopt -u nullglob
+fi
+
+if [[ "${ext_count}" -ge "${MIN_EXTENSIONS}" ]]; then
+  pass "bundled extensions verified: ${ext_count} (>= ${MIN_EXTENSIONS})"
+else
+  fail "expected at least ${MIN_EXTENSIONS} bundled extensions under /usr/share/kylver/extensions, found ${ext_count}"
+fi
+
+# 4. Systemd user unit syntax verification
+if command -v systemd-analyze >/dev/null 2>&1; then
+  analyze_args=()
+  if systemd-analyze verify --help 2>&1 | grep -q -- '--recursive-errors'; then
+    analyze_args+=(--recursive-errors=no)
+  fi
+
+  if analyze_out="$(systemd-analyze --user verify "${analyze_args[@]}" "${SYSTEMD_UNITS[@]}" 2>&1)"; then
+    pass "systemd-analyze --user verify passed for all ${#SYSTEMD_UNITS[@]} units"
+  elif analyze_out_sys="$(systemd-analyze verify "${analyze_args[@]}" "${SYSTEMD_UNITS[@]}" 2>&1)"; then
+    pass "systemd-analyze verify passed for all ${#SYSTEMD_UNITS[@]} units"
+  else
+    fail "systemd-analyze verify failed: ${analyze_out:-${analyze_out_sys}}"
+  fi
+else
+  fail "systemd-analyze not found on PATH"
+fi
+
+# 5. CLI smoke execution
+if ver_out="$(/usr/bin/kylver --version 2>&1)"; then
+  pass "kylver --version -> ${ver_out}"
+else
+  fail "kylver --version failed: ${ver_out}"
+fi
+
+if /usr/bin/kylverctl --help >/dev/null 2>&1; then
+  pass "kylverctl --help exited 0"
+else
+  fail "kylverctl --help failed"
+fi
+
+# 6. Live session verification (enforced when --require-session or session detected)
+session_active=0
+if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${KYLVER_SOCKET:-}" ]]; then
+  session_active=1
+elif command -v pgrep >/dev/null 2>&1 && pgrep -x kylver >/dev/null 2>&1; then
+  session_active=1
+fi
+
+if [[ "${REQUIRE_SESSION}" -eq 1 || "${session_active}" -eq 1 ]]; then
+  kylverctl_args=()
+  if [[ -z "${KYLVER_SOCKET:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+    runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    shopt -s nullglob
+    for sock in "${runtime_dir}"/kylver-*.sock; do
+      if [[ -S "${sock}" ]]; then
+        kylverctl_args=(--socket "${sock}")
+        break
+      fi
+    done
+    shopt -u nullglob
+  fi
+
+  if ping_out="$(/usr/bin/kylverctl "${kylverctl_args[@]}" ping 2>&1)"; then
+    pass "live session: kylverctl ping succeeded (${ping_out})"
+  else
+    fail "live session: kylverctl ping failed: ${ping_out}"
+  fi
+
+  if command -v pgrep >/dev/null 2>&1 && pgrep -x kylver-shell >/dev/null 2>&1; then
+    pass "live session: kylver-shell process is running"
+  else
+    fail "live session: kylver-shell process is not running"
+  fi
+
+  if (command -v pgrep >/dev/null 2>&1 && pgrep -x kylver-portal >/dev/null 2>&1) \
+    || systemctl --user is-active --quiet xdg-desktop-portal-kylver.service 2>/dev/null; then
+    pass "live session: kylver-portal is running"
+  else
+    fail "live session: kylver-portal is not running"
+  fi
+else
+  skip "live session checks (no active kylver session detected; pass --require-session to enforce)"
+fi
+
+printf '\nGuest smoke test summary: %d passed, %d failed, %d skipped.\n' \
+  "${PASS_COUNT}" "${FAIL_COUNT}" "${SKIP_COUNT}"
+
+if [[ "${FAIL_COUNT}" -gt 0 ]]; then
+  exit 1
+fi

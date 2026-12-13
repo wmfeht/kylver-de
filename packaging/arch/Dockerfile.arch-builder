@@ -1,0 +1,102 @@
+# syntax=docker/dockerfile:1
+#
+# Reproducible Arch Linux package builder image for `kylver-de`.
+#
+# Builds against Arch's exact glibc, libpipewire, libinput, libxkbcommon,
+# libseat, libpam, and Wayland SONAMEs on any Linux host running Docker or
+# Podman.
+#
+# Rust toolchain / MSRV note:
+#   `Cargo.toml` targets `edition = "2024"` and `rust-version = "1.100.1"`.
+#   By default (`USE_RUSTUP=0`), this image installs Arch's rolling `rust`
+#   package (which also provides `cargo`). If building against an older
+#   `archlinux:base-devel` snapshot whose system `rust` package has not yet
+#   reached the workspace MSRV, pass:
+#     --build-arg USE_RUSTUP=1 --build-arg RUST_TOOLCHAIN=1.100.1
+
+FROM archlinux:base-devel
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+ARG BUILDER_UID=1000
+ARG BUILDER_GID=1000
+ARG USE_RUSTUP=0
+ARG RUST_TOOLCHAIN=1.100.1
+
+# Install all PKGBUILD makedepends, runtime depends (for check() and linking),
+# plus git, zstd, and pacman-contrib in a single clean pacman layer.
+RUN if [[ "${USE_RUSTUP}" == "1" ]]; then \
+      rust_pkgs=(rustup); \
+    else \
+      rust_pkgs=(rust cargo); \
+    fi \
+    && pacman -Syu --noconfirm --needed \
+      "${rust_pkgs[@]}" \
+      clang \
+      pkgconf \
+      wayland-protocols \
+      vulkan-headers \
+      systemd \
+      git \
+      mesa \
+      libdrm \
+      vulkan-icd-loader \
+      wayland \
+      libinput \
+      libxkbcommon \
+      seatd \
+      pam \
+      pipewire \
+      wireplumber \
+      xdg-desktop-portal \
+      xorg-xwayland \
+      wl-clipboard \
+      polkit \
+      dbus \
+      zstd \
+      pacman-contrib \
+    && pacman -Scc --noconfirm
+
+# Create an unprivileged `builder` user matching the host UID/GID so emitted
+# `.pkg.tar.zst` archives and pacman DB files are owned by the host user.
+RUN if [[ "${BUILDER_UID}" == "0" ]]; then \
+      echo "error: BUILDER_UID must be non-zero (makepkg cannot run as root)" >&2; \
+      exit 1; \
+    fi \
+    && if ! getent group "${BUILDER_GID}" >/dev/null 2>&1; then \
+      groupadd -g "${BUILDER_GID}" builder; \
+    else \
+      existing_group="$(getent group "${BUILDER_GID}" | cut -d: -f1)"; \
+      if [[ "${existing_group}" != "builder" ]]; then \
+        groupmod -n builder "${existing_group}"; \
+      fi; \
+    fi \
+    && if ! id -u builder >/dev/null 2>&1; then \
+      if getent passwd "${BUILDER_UID}" >/dev/null 2>&1; then \
+        existing_user="$(getent passwd "${BUILDER_UID}" | cut -d: -f1)"; \
+        usermod -l builder -d /home/builder -m -g "${BUILDER_GID}" -s /bin/bash "${existing_user}"; \
+      else \
+        useradd -m -u "${BUILDER_UID}" -g "${BUILDER_GID}" -s /bin/bash builder; \
+      fi; \
+    fi \
+    && printf 'builder ALL=(ALL) NOPASSWD: /usr/bin/pacman\n' > /etc/sudoers.d/builder-pacman \
+    && chmod 0440 /etc/sudoers.d/builder-pacman \
+    && mkdir -p /build /work /cache/cargo /opt/rustup \
+    && chown -R "${BUILDER_UID}:${BUILDER_GID}" /build /work /cache /opt/rustup /home/builder
+
+ENV CARGO_HOME=/cache/cargo \
+    RUSTUP_HOME=/opt/rustup \
+    PATH="/cache/cargo/bin:${PATH}"
+
+USER builder
+WORKDIR /build
+
+# When USE_RUSTUP=1, pre-install the requested Rust toolchain into /opt/rustup
+# (outside /cache/cargo so mounting a persistent Cargo cache volume at runtime
+# never shadows the toolchain).
+RUN if [[ "${USE_RUSTUP}" == "1" ]]; then \
+      rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal \
+      && rustup default "${RUST_TOOLCHAIN}"; \
+    fi
+
+ENV RUSTUP_TOOLCHAIN="${RUST_TOOLCHAIN}"
