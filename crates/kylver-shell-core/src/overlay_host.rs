@@ -23,9 +23,9 @@ pub const TOOLTIP_WATCHDOG_INTERVAL: Duration = Duration::from_millis(100);
 /// Gap between a hovered bar element's rect and the floating tooltip panel.
 pub const TOOLTIP_OFFSET_PX: f32 = 6.0;
 /// Horizontal padding inside a floating tooltip bubble.
-pub const TOOLTIP_PAD_X: f32 = 8.0;
+pub const TOOLTIP_PAD_X: f32 = 10.0;
 /// Vertical padding inside a floating tooltip bubble.
-pub const TOOLTIP_PAD_Y: f32 = 4.0;
+pub const TOOLTIP_PAD_Y: f32 = 7.0;
 /// Default border width for floating tooltips.
 pub const TOOLTIP_BORDER_WIDTH: f32 = 1.0;
 
@@ -499,6 +499,82 @@ impl TooltipStateMachine {
     }
 }
 
+/// Maximum finite coordinate/dimension accepted by tooltip geometry math so additions and
+/// subtractions can never overflow to `f32::INFINITY` or `NaN`.
+const MAX_SAFE_TOOLTIP_COORD: f32 = 1_000_000.0;
+
+fn sanitize_tooltip_bounds(
+    anchor_rect: LogicalRect,
+    tooltip_size: (f32, f32),
+    monitor_size: (f32, f32),
+    offset: f32,
+) -> (LogicalRect, f32, f32, f32, f32, f32, f32, f32) {
+    let tw = if tooltip_size.0.is_finite() {
+        tooltip_size.0.clamp(24.0, MAX_SAFE_TOOLTIP_COORD)
+    } else {
+        24.0
+    };
+    let th = if tooltip_size.1.is_finite() {
+        tooltip_size.1.clamp(20.0, MAX_SAFE_TOOLTIP_COORD)
+    } else {
+        20.0
+    };
+    let safe_offset = if offset.is_finite() {
+        offset.clamp(0.0, MAX_SAFE_TOOLTIP_COORD)
+    } else {
+        TOOLTIP_OFFSET_PX
+    };
+    let mon_w = if monitor_size.0.is_finite() && monitor_size.0 > 0.0 {
+        monitor_size.0.min(MAX_SAFE_TOOLTIP_COORD)
+    } else {
+        DEFAULT_OUTPUT_WIDTH
+    };
+    let mon_h = if monitor_size.1.is_finite() && monitor_size.1 > 0.0 {
+        monitor_size.1.min(MAX_SAFE_TOOLTIP_COORD)
+    } else {
+        DEFAULT_OUTPUT_HEIGHT
+    };
+    let edge_pad = TOOLTIP_OFFSET_PX;
+    let max_x = (mon_w - tw - edge_pad).max(edge_pad);
+    let max_y = (mon_h - th - edge_pad).max(edge_pad);
+    let safe_anchor = LogicalRect {
+        x: if anchor_rect.x.is_finite() {
+            anchor_rect
+                .x
+                .clamp(-MAX_SAFE_TOOLTIP_COORD, MAX_SAFE_TOOLTIP_COORD)
+        } else {
+            0.0
+        },
+        y: if anchor_rect.y.is_finite() {
+            anchor_rect
+                .y
+                .clamp(-MAX_SAFE_TOOLTIP_COORD, MAX_SAFE_TOOLTIP_COORD)
+        } else {
+            0.0
+        },
+        width: if anchor_rect.width.is_finite() {
+            anchor_rect.width.clamp(0.0, MAX_SAFE_TOOLTIP_COORD)
+        } else {
+            0.0
+        },
+        height: if anchor_rect.height.is_finite() {
+            anchor_rect.height.clamp(0.0, MAX_SAFE_TOOLTIP_COORD)
+        } else {
+            0.0
+        },
+    };
+    (safe_anchor, tw, th, mon_w, mon_h, safe_offset, max_x, max_y)
+}
+
+#[inline]
+fn clamp_finite_coord(raw: f32, edge_pad: f32, max_bound: f32) -> f32 {
+    if raw.is_finite() {
+        raw.round().clamp(edge_pad, max_bound)
+    } else {
+        edge_pad
+    }
+}
+
 /// Computes the clamped floating tooltip rectangle `offset` px off `anchor_rect`.
 #[must_use]
 pub fn compute_tooltip_rect(
@@ -508,36 +584,32 @@ pub fn compute_tooltip_rect(
     monitor_size: (f32, f32),
     offset: f32,
 ) -> LogicalRect {
-    let tw = tooltip_size.0.max(24.0);
-    let th = tooltip_size.1.max(20.0);
-    let mon_w = monitor_size.0.max(tw + 16.0);
-    let mon_h = monitor_size.1.max(th + 16.0);
-    let edge_pad = 6.0_f32;
-    let max_x = (mon_w - tw - edge_pad).max(edge_pad);
-    let max_y = (mon_h - th - edge_pad).max(edge_pad);
+    let (anchor, tw, th, _mon_w, _mon_h, safe_offset, max_x, max_y) =
+        sanitize_tooltip_bounds(anchor_rect, tooltip_size, monitor_size, offset);
+    let edge_pad = TOOLTIP_OFFSET_PX;
 
     let (raw_x, raw_y) = match bar_edge {
         BarEdge::Top => (
-            anchor_rect.x + anchor_rect.width * 0.5 - tw * 0.5,
-            anchor_rect.y + anchor_rect.height + offset,
+            anchor.x + anchor.width * 0.5 - tw * 0.5,
+            anchor.y + anchor.height + safe_offset,
         ),
         BarEdge::Bottom => (
-            anchor_rect.x + anchor_rect.width * 0.5 - tw * 0.5,
-            anchor_rect.y - offset - th,
+            anchor.x + anchor.width * 0.5 - tw * 0.5,
+            anchor.y - safe_offset - th,
         ),
         BarEdge::Left => (
-            anchor_rect.x + anchor_rect.width + offset,
-            anchor_rect.y + anchor_rect.height * 0.5 - th * 0.5,
+            anchor.x + anchor.width + safe_offset,
+            anchor.y + anchor.height * 0.5 - th * 0.5,
         ),
         BarEdge::Right => (
-            anchor_rect.x - offset - tw,
-            anchor_rect.y + anchor_rect.height * 0.5 - th * 0.5,
+            anchor.x - safe_offset - tw,
+            anchor.y + anchor.height * 0.5 - th * 0.5,
         ),
     };
 
     LogicalRect {
-        x: raw_x.round().clamp(edge_pad, max_x),
-        y: raw_y.round().clamp(edge_pad, max_y),
+        x: clamp_finite_coord(raw_x, edge_pad, max_x),
+        y: clamp_finite_coord(raw_y, edge_pad, max_y),
         width: tw,
         height: th,
     }
@@ -552,25 +624,21 @@ pub fn compute_panel_tooltip_rect(
     monitor_size: (f32, f32),
     offset: f32,
 ) -> LogicalRect {
-    let tw = tooltip_size.0.max(24.0);
-    let th = tooltip_size.1.max(20.0);
-    let mon_w = monitor_size.0.max(tw + 16.0);
-    let mon_h = monitor_size.1.max(th + 16.0);
-    let edge_pad = 6.0_f32;
-    let max_x = (mon_w - tw - edge_pad).max(edge_pad);
-    let max_y = (mon_h - th - edge_pad).max(edge_pad);
+    let (anchor, tw, th, _mon_w, mon_h, safe_offset, max_x, max_y) =
+        sanitize_tooltip_bounds(anchor_rect, tooltip_size, monitor_size, offset);
+    let edge_pad = TOOLTIP_OFFSET_PX;
 
-    let raw_x = anchor_rect.x + anchor_rect.width * 0.5 - tw * 0.5;
-    let below_y = anchor_rect.y + anchor_rect.height + offset;
+    let raw_x = anchor.x + anchor.width * 0.5 - tw * 0.5;
+    let below_y = anchor.y + anchor.height + safe_offset;
     let raw_y = if below_y + th <= mon_h - edge_pad {
         below_y
     } else {
-        anchor_rect.y - offset - th
+        anchor.y - safe_offset - th
     };
 
     LogicalRect {
-        x: raw_x.round().clamp(edge_pad, max_x),
-        y: raw_y.round().clamp(edge_pad, max_y),
+        x: clamp_finite_coord(raw_x, edge_pad, max_x),
+        y: clamp_finite_coord(raw_y, edge_pad, max_y),
         width: tw,
         height: th,
     }
@@ -615,6 +683,24 @@ pub fn estimate_tooltip_size(label: &str) -> (f32, f32) {
         .ceil()
         .clamp(22.0, 180.0);
     (est_w, est_h)
+}
+
+/// Immutable snapshot of the currently visible floating tooltip for rendering inside
+/// `TooltipSurface`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TooltipSnapshot {
+    /// Widget or extension identifier owning this tooltip.
+    pub owner_id: String,
+    /// Rendered tooltip text label.
+    pub text: String,
+    /// Clamped output-local bounding rectangle for the floating tooltip surface.
+    pub rect: LogicalRect,
+    /// Border thickness in logical pixels.
+    pub border_width: f32,
+    /// Corner radius in logical pixels.
+    pub corner_radius: f32,
+    /// Optional Wayland `wl_output` registry global ID hosting the tooltip.
+    pub monitor_global_id: Option<u32>,
 }
 
 /// Thread-safe, GPU-free floating tooltip coordinator driven by `calloop` timers inside
@@ -720,6 +806,32 @@ impl TooltipManager {
             .last_geometry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns an immutable [`TooltipSnapshot`] of the currently visible tooltip, or `None` when
+    /// no tooltip is visible.
+    #[must_use]
+    pub fn active_snapshot(&self) -> Option<TooltipSnapshot> {
+        let req = {
+            let guard = self
+                .machine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.visible_request()?.clone()
+        };
+        let rect = self.active_rect().unwrap_or_else(|| {
+            let est = estimate_tooltip_size(&req.text);
+            compute_request_tooltip_rect(&req, est, TOOLTIP_OFFSET_PX)
+        });
+        let (border_width, corner_radius) = self.style();
+        Some(TooltipSnapshot {
+            owner_id: req.owner_id,
+            text: req.text,
+            rect,
+            border_width,
+            corner_radius,
+            monitor_global_id: req.monitor_global_id,
+        })
     }
 
     /// Records a pointer hover entry and updates tracked tooltip geometry when shown immediately.
@@ -2111,5 +2223,295 @@ mod tests {
             TooltipCommand::Hide
         );
         assert!(mgr.active_rect().is_none());
+    }
+
+    #[test]
+    fn tooltip_constants_match_runeshell_omarchy_parity() {
+        assert_eq!(TOOLTIP_INITIAL_DELAY, Duration::from_millis(400));
+        assert_eq!(TOOLTIP_WARM_WINDOW, Duration::from_millis(400));
+        assert_eq!(TOOLTIP_WATCHDOG_INTERVAL, Duration::from_millis(100));
+        assert_eq!(TOOLTIP_OFFSET_PX, 6.0);
+        assert_eq!(TOOLTIP_PAD_X, 10.0);
+        assert_eq!(TOOLTIP_PAD_Y, 7.0);
+        assert_eq!(TOOLTIP_BORDER_WIDTH, 1.0);
+
+        let (w, h) = estimate_tooltip_size("Hello");
+        assert!(w >= 36.0);
+        // 1 line (14px) + 2 * 7px padding + 2 * 1px border = 30px
+        assert_eq!(h, 30.0);
+    }
+
+    #[test]
+    fn compute_tooltip_rect_positions_and_clamps_across_all_four_bar_edges() {
+        let mon = (1280.0, 720.0);
+        let tip = (120.0, 30.0);
+
+        // Top bar: centered horizontally on anchor, placed below +6px.
+        let top_mid = compute_tooltip_rect(
+            LogicalRect {
+                x: 600.0,
+                y: 0.0,
+                width: 40.0,
+                height: 30.0,
+            },
+            tip,
+            BarEdge::Top,
+            mon,
+            TOOLTIP_OFFSET_PX,
+        );
+        assert_eq!(top_mid.x, 560.0);
+        assert_eq!(top_mid.y, 36.0);
+
+        // Top bar near left and right edges clamps within [6, mon_w - tw - 6].
+        let top_left = compute_tooltip_rect(
+            LogicalRect {
+                x: 2.0,
+                y: 0.0,
+                width: 24.0,
+                height: 30.0,
+            },
+            tip,
+            BarEdge::Top,
+            mon,
+            TOOLTIP_OFFSET_PX,
+        );
+        assert_eq!(top_left.x, TOOLTIP_OFFSET_PX);
+        assert_eq!(top_left.y, 36.0);
+
+        let top_right = compute_tooltip_rect(
+            LogicalRect {
+                x: 1250.0,
+                y: 0.0,
+                width: 28.0,
+                height: 30.0,
+            },
+            tip,
+            BarEdge::Top,
+            mon,
+            TOOLTIP_OFFSET_PX,
+        );
+        assert_eq!(top_right.x, 1280.0 - 120.0 - TOOLTIP_OFFSET_PX);
+
+        // Bottom bar: centered horizontally, placed above -6px - th.
+        let bottom = compute_tooltip_rect(
+            LogicalRect {
+                x: 500.0,
+                y: 690.0,
+                width: 40.0,
+                height: 30.0,
+            },
+            tip,
+            BarEdge::Bottom,
+            mon,
+            TOOLTIP_OFFSET_PX,
+        );
+        assert_eq!(bottom.x, 460.0);
+        assert_eq!(bottom.y, 690.0 - TOOLTIP_OFFSET_PX - 30.0);
+
+        // Left bar: centered vertically, placed right +6px.
+        let left = compute_tooltip_rect(
+            LogicalRect {
+                x: 0.0,
+                y: 300.0,
+                width: 36.0,
+                height: 32.0,
+            },
+            tip,
+            BarEdge::Left,
+            mon,
+            TOOLTIP_OFFSET_PX,
+        );
+        assert_eq!(left.x, 42.0);
+        assert_eq!(left.y, 301.0);
+
+        // Left bar near bottom clamps y to mon_h - th - 6.
+        let left_bottom = compute_tooltip_rect(
+            LogicalRect {
+                x: 0.0,
+                y: 700.0,
+                width: 36.0,
+                height: 20.0,
+            },
+            tip,
+            BarEdge::Left,
+            mon,
+            TOOLTIP_OFFSET_PX,
+        );
+        assert_eq!(left_bottom.y, 720.0 - 30.0 - TOOLTIP_OFFSET_PX);
+
+        // Right bar: centered vertically, placed left -6px - tw.
+        let right = compute_tooltip_rect(
+            LogicalRect {
+                x: 1244.0,
+                y: 200.0,
+                width: 36.0,
+                height: 32.0,
+            },
+            tip,
+            BarEdge::Right,
+            mon,
+            TOOLTIP_OFFSET_PX,
+        );
+        assert_eq!(right.x, 1244.0 - TOOLTIP_OFFSET_PX - 120.0);
+        assert_eq!(right.y, 201.0);
+
+        // Right bar near top clamps y to TOOLTIP_OFFSET_PX.
+        let right_top = compute_tooltip_rect(
+            LogicalRect {
+                x: 1244.0,
+                y: 0.0,
+                width: 36.0,
+                height: 12.0,
+            },
+            tip,
+            BarEdge::Right,
+            mon,
+            TOOLTIP_OFFSET_PX,
+        );
+        assert_eq!(right_top.y, TOOLTIP_OFFSET_PX);
+    }
+
+    #[test]
+    fn compute_panel_tooltip_rect_flips_above_near_bottom_and_handles_tiny_monitors() {
+        let mon = (1440.0, 900.0);
+        let tip = (140.0, 30.0);
+
+        // Plenty of room below: places below anchor +6px.
+        let below = compute_panel_tooltip_rect(
+            LogicalRect {
+                x: 1000.0,
+                y: 200.0,
+                width: 40.0,
+                height: 30.0,
+            },
+            tip,
+            mon,
+            TOOLTIP_OFFSET_PX,
+        );
+        assert_eq!(below.y, 236.0);
+        assert_eq!(below.x, 950.0);
+
+        // Near bottom edge (below_y + th > mon_h - 6): flips above anchor.
+        let flipped = compute_panel_tooltip_rect(
+            LogicalRect {
+                x: 1000.0,
+                y: 850.0,
+                width: 40.0,
+                height: 30.0,
+            },
+            tip,
+            mon,
+            TOOLTIP_OFFSET_PX,
+        );
+        assert_eq!(flipped.y, 850.0 - TOOLTIP_OFFSET_PX - 30.0);
+
+        // Tiny monitor where tooltip is wider/taller than screen: clamps strictly to TOOLTIP_OFFSET_PX
+        // with finite positive dimensions.
+        let tiny = compute_panel_tooltip_rect(
+            LogicalRect {
+                x: 20.0,
+                y: 20.0,
+                width: 30.0,
+                height: 20.0,
+            },
+            (180.0, 40.0),
+            (80.0, 32.0),
+            TOOLTIP_OFFSET_PX,
+        );
+        assert_eq!(tiny.x, TOOLTIP_OFFSET_PX);
+        assert_eq!(tiny.y, TOOLTIP_OFFSET_PX);
+        assert!(tiny.width.is_finite() && tiny.width >= 24.0);
+        assert!(tiny.height.is_finite() && tiny.height >= 20.0);
+
+        // Degenerate NaN inputs produce finite clamped coordinates.
+        let nan_safe = compute_tooltip_rect(
+            LogicalRect {
+                x: f32::NAN,
+                y: f32::INFINITY,
+                width: -5.0,
+                height: f32::NAN,
+            },
+            (f32::NAN, f32::NEG_INFINITY),
+            BarEdge::Top,
+            (f32::NAN, -10.0),
+            f32::NAN,
+        );
+        assert!(nan_safe.x.is_finite() && nan_safe.x >= TOOLTIP_OFFSET_PX);
+        assert!(nan_safe.y.is_finite() && nan_safe.y >= TOOLTIP_OFFSET_PX);
+        assert!(nan_safe.width.is_finite() && nan_safe.width >= 24.0);
+        assert!(nan_safe.height.is_finite() && nan_safe.height >= 20.0);
+
+        // Extreme f32::MAX inputs never overflow to inf - inf = NaN.
+        let extreme = compute_tooltip_rect(
+            LogicalRect {
+                x: f32::MAX,
+                y: f32::MAX,
+                width: f32::MAX,
+                height: f32::MAX,
+            },
+            (f32::MAX, f32::MAX),
+            BarEdge::Top,
+            (f32::MAX, f32::MAX),
+            f32::MAX,
+        );
+        assert!(extreme.x.is_finite() && extreme.x >= TOOLTIP_OFFSET_PX);
+        assert!(extreme.y.is_finite() && extreme.y >= TOOLTIP_OFFSET_PX);
+        assert!(extreme.width.is_finite() && extreme.width >= 24.0);
+        assert!(extreme.height.is_finite() && extreme.height >= 20.0);
+
+        let extreme_panel = compute_panel_tooltip_rect(
+            LogicalRect {
+                x: f32::MIN,
+                y: f32::MAX,
+                width: f32::MAX,
+                height: f32::MAX,
+            },
+            (f32::MAX, f32::MAX),
+            (f32::MAX, f32::MAX),
+            f32::MAX,
+        );
+        assert!(extreme_panel.x.is_finite() && extreme_panel.x >= TOOLTIP_OFFSET_PX);
+        assert!(extreme_panel.y.is_finite() && extreme_panel.y >= TOOLTIP_OFFSET_PX);
+        assert!(extreme_panel.width.is_finite() && extreme_panel.width >= 24.0);
+        assert!(extreme_panel.height.is_finite() && extreme_panel.height >= 20.0);
+    }
+
+    #[test]
+    fn tooltip_manager_active_snapshot_tracks_lifecycle_and_style() {
+        let mgr = TooltipManager::new();
+        mgr.set_style(1.0, 6.0);
+        assert!(mgr.active_snapshot().is_none());
+
+        let t0 = Instant::now();
+        let req = TooltipRequest {
+            owner_id: "bar-launcher-btn".to_owned(),
+            text: "Start Menu (Mod+Space)".to_owned(),
+            anchor_rect: LogicalRect {
+                x: 8.0,
+                y: 0.0,
+                width: 30.0,
+                height: 30.0,
+            },
+            bar_edge: BarEdge::Top,
+            is_panel: false,
+            monitor_size: (1920.0, 1080.0),
+            monitor_global_id: Some(7),
+        };
+        let _ = mgr.hover_enter(req, t0);
+        // Pending tooltips are not yet visible.
+        assert!(mgr.active_snapshot().is_none());
+
+        let _ = mgr.tick(t0 + TOOLTIP_INITIAL_DELAY);
+        let snap = mgr.active_snapshot().expect("visible tooltip snapshot");
+        assert_eq!(snap.owner_id, "bar-launcher-btn");
+        assert_eq!(snap.text, "Start Menu (Mod+Space)");
+        assert_eq!(snap.border_width, 1.0);
+        assert_eq!(snap.corner_radius, 6.0);
+        assert_eq!(snap.monitor_global_id, Some(7));
+        assert_eq!(snap.rect.y, 36.0);
+        assert_eq!(snap.rect.x, TOOLTIP_OFFSET_PX);
+
+        let _ = mgr.hover_leave("bar-launcher-btn", t0 + Duration::from_millis(450));
+        assert!(mgr.active_snapshot().is_none());
     }
 }

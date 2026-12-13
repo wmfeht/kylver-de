@@ -12,6 +12,7 @@ pub mod luau_panel;
 pub mod luau_renderer;
 pub mod notifications_overlay;
 pub mod start_menu;
+pub mod tooltip;
 
 /// Builds a [`kylver_kit::look::KylverLook`] from a reactive [`kylver_services::ShellSnapshot`],
 /// applying both active semantic theme tokens and `[scrollbars]` hover expansion settings.
@@ -34,8 +35,10 @@ pub use bar::{
     StatusBarActionSink, StatusBarState, WorkspacePillItem, ZoneIndicatorsHook, ZoneSpan,
     bar_icon_button, bar_icon_button_el, bar_panel_id, compose_five_zone_bar,
     compute_five_zone_geometry, compute_five_zone_geometry_with_notch, status_bar_driver,
-    status_bar_driver_with_indicators, status_bar_driver_with_zone_indicators, status_bar_factory,
-    status_bar_factory_with_indicators, status_bar_factory_with_zone_indicators, status_bar_view,
+    status_bar_driver_with_indicators, status_bar_driver_with_zone_indicators,
+    status_bar_driver_with_zone_indicators_and_anchors, status_bar_factory,
+    status_bar_factory_with_indicators, status_bar_factory_with_zone_indicators,
+    status_bar_factory_with_zone_indicators_and_anchors, status_bar_view,
 };
 pub use capture_hud::{CAPTURE_HUD_SLICES, CaptureHudSurface};
 pub use capture_overlay::{
@@ -50,13 +53,13 @@ pub use luau_bar::{LUAU_BAR_SLICES, LuauBarExtensions, LuauStatusBar};
 pub use luau_modal::{LUAU_MODAL_SLICES, LuauModalSurface, resolve_modal_rect};
 pub use luau_panel::{LUAU_OVERLAY_SLICES, LuauHudSurface, LuauPanelSurface};
 pub use luau_renderer::{
-    CachedPixels, CanvasLayer, DEFAULT_IMAGE_POOL_CAPACITY, DEFAULT_WHEEL_STEP_PX,
-    ExtensionActionSink, LuauActionSink, LuauHostTarget, NoopActionSink, RenderViewCtx,
-    ScaledImagePool, ScaledImageStatus, WheelAccumulator, build_canvas_shape,
-    build_marquee_loop_spec, create_image_cache, default_image_cache, describe_key,
-    key_event_to_json, key_event_to_json_with_repeat, merge_event_payload, parse_hex_color,
-    partition_canvas_layers, render_view_node, render_view_node_for, resolve_color,
-    resolve_font_family, resolve_named_icon, resolve_spring_spec, snap_slider_value,
+    CachedPixels, CanvasLayer, DEFAULT_IMAGE_POOL_CAPACITY, DEFAULT_TOOLTIP_ANCHOR_CAPACITY,
+    DEFAULT_WHEEL_STEP_PX, ExtensionActionSink, LuauActionSink, LuauHostTarget, NoopActionSink,
+    RenderViewCtx, ScaledImagePool, ScaledImageStatus, TooltipAnchorCache, WheelAccumulator,
+    build_canvas_shape, build_marquee_loop_spec, create_image_cache, default_image_cache,
+    describe_key, key_event_to_json, key_event_to_json_with_repeat, merge_event_payload,
+    parse_hex_color, partition_canvas_layers, render_view_node, render_view_node_for,
+    resolve_color, resolve_font_family, resolve_named_icon, resolve_spring_spec, snap_slider_value,
 };
 pub use notifications_overlay::{
     NOTIFICATION_TOAST_SLICES, NotificationToastSurface, notification_toasts_should_be_visible,
@@ -66,4 +69,8 @@ pub use start_menu::{
     OMACAST_WIDTH, PIN_GRID_COLS, PinnedTile, QUERY_FIELD_KEY, RECENT_FOLDER_ID, START_MENU_HEIGHT,
     START_MENU_ID, START_MENU_SLICES, START_MENU_WIDTH, SearchRow, SearchSection, StartMenu,
     StartMenuState, TreeRow, TreeRowKind, ViewMode,
+};
+pub use tooltip::{
+    MIN_TOOLTIP_CONTRAST_RATIO, TOOLTIP_SLICES, TooltipPalette, TooltipSurface,
+    resolve_tooltip_palette,
 };
