@@ -7,6 +7,7 @@ pub mod backend;
 pub mod capture;
 pub mod ctm;
 pub mod cursor_theme;
+pub mod data_control;
 pub mod dbus;
 pub mod dpms;
 pub mod edid;

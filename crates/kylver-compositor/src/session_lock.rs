@@ -835,6 +835,7 @@ impl Dispatch<ExtSessionLockV1, SessionLockUserData> for KylverState {
                 state.dispatch(Action::SessionUnlocked);
                 state.sync_shell_keyboard_focus();
                 state.refresh_pointer_focus(state.elapsed_ms());
+                let _ = state.poll_clipboard_persistence();
                 state.needs_redraw = true;
 
                 info!(
@@ -972,6 +973,7 @@ impl KylverState {
         self.dispatch(Action::SessionUnlocked);
         self.sync_shell_keyboard_focus();
         self.refresh_pointer_focus(self.elapsed_ms());
+        let _ = self.poll_clipboard_persistence();
         self.needs_redraw = true;
 
         info!(
@@ -1267,6 +1269,7 @@ impl KylverState {
 
         set_data_device_focus(&self.display_handle, &self.seat, None);
         set_primary_focus(&self.display_handle, &self.seat, None);
+        self.suspend_selections_for_session_lock();
     }
 
     /// Enforces exclusive keyboard focus on an active `FocusTarget::LockSurface` (or `None` while

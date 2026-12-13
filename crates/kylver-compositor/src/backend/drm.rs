@@ -2785,6 +2785,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             if let Some(ref mut xw) = xwayland {
                 xw.dispatch(&mut rt.state);
             }
+            let _ = rt.state.poll_clipboard_persistence();
 
             if let Some(ref mut srv) = rt.ipc_server
                 && srv.poll(&mut rt.state)

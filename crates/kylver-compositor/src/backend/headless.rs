@@ -984,6 +984,7 @@ fn run_loop(
             data.display
                 .dispatch_clients(&mut data.state)
                 .context("Wayland client dispatch failed")?;
+            let _ = data.state.poll_clipboard_persistence();
             data.state.poll_idle_notifications(Instant::now());
             data.state.ack_headless_shell_frames();
             if !data.state.core.is_locked() {
