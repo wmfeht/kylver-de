@@ -1184,6 +1184,10 @@ mod tests {
             "kylver-session.target must Want kylver-shell.service"
         );
         assert!(
+            target_wants.contains(&"xdg-desktop-portal-kylver.service"),
+            "kylver-session.target must Want xdg-desktop-portal-kylver.service"
+        );
+        assert!(
             target_wants.contains(&"xdg-desktop-autostart.target"),
             "kylver-session.target must Want xdg-desktop-autostart.target"
         );
@@ -1326,6 +1330,133 @@ mod tests {
         assert_eq!(
             ini_values(&comp_dbus, "D-BUS Service", "SystemdService"),
             vec!["kylver.service"]
+        );
+
+        // 6. data/kylver.portal
+        const PORTAL_BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.kylver";
+        const PORTAL_INTERFACES: [&str; 4] = [
+            "org.freedesktop.impl.portal.Settings",
+            "org.freedesktop.impl.portal.ScreenCast",
+            "org.freedesktop.impl.portal.Screenshot",
+            "org.freedesktop.impl.portal.GlobalShortcuts",
+        ];
+        let portal_raw = fs::read_to_string(repo_root.join("data/kylver.portal"))
+            .expect("read data/kylver.portal");
+        let portal = parse_ini_sections(&portal_raw);
+        assert!(portal.contains_key("portal"));
+        assert_eq!(
+            ini_values(&portal, "portal", "DBusName"),
+            vec![PORTAL_BUS_NAME]
+        );
+        assert_eq!(ini_values(&portal, "portal", "UseIn"), vec!["kylver;"]);
+        let portal_ifaces: Vec<&str> = ini_values(&portal, "portal", "Interfaces")
+            .into_iter()
+            .flat_map(|v| v.split(';'))
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        for iface in PORTAL_INTERFACES {
+            assert!(
+                portal_ifaces.contains(&iface),
+                "data/kylver.portal must declare interface {iface}"
+            );
+        }
+        assert_eq!(
+            portal_ifaces.len(),
+            PORTAL_INTERFACES.len(),
+            "data/kylver.portal must declare exactly the four kylver portal interfaces"
+        );
+
+        // 7. data/kylver-portals.conf
+        let portals_conf_raw = fs::read_to_string(repo_root.join("data/kylver-portals.conf"))
+            .expect("read data/kylver-portals.conf");
+        let portals_conf = parse_ini_sections(&portals_conf_raw);
+        assert!(portals_conf.contains_key("preferred"));
+        assert_eq!(
+            ini_values(&portals_conf, "preferred", "default"),
+            vec!["gtk"]
+        );
+        for iface in PORTAL_INTERFACES {
+            assert_eq!(
+                ini_values(&portals_conf, "preferred", iface),
+                vec!["kylver"],
+                "data/kylver-portals.conf must map {iface} to kylver"
+            );
+        }
+        for delegated in [
+            "org.freedesktop.impl.portal.FileChooser",
+            "org.freedesktop.impl.portal.OpenURI",
+            "org.freedesktop.impl.portal.Access",
+            "org.freedesktop.impl.portal.Background",
+            "org.freedesktop.impl.portal.Notification",
+        ] {
+            assert_eq!(
+                ini_values(&portals_conf, "preferred", delegated),
+                vec!["gtk"],
+                "data/kylver-portals.conf must delegate {delegated} to gtk"
+            );
+        }
+
+        // 8. data/org.freedesktop.impl.portal.desktop.kylver.service
+        let portal_dbus_raw = fs::read_to_string(
+            repo_root.join("data/org.freedesktop.impl.portal.desktop.kylver.service"),
+        )
+        .expect("read data/org.freedesktop.impl.portal.desktop.kylver.service");
+        let portal_dbus = parse_ini_sections(&portal_dbus_raw);
+        assert!(portal_dbus.contains_key("D-BUS Service"));
+        assert_eq!(
+            ini_values(&portal_dbus, "D-BUS Service", "Name"),
+            vec![PORTAL_BUS_NAME]
+        );
+        assert_eq!(
+            ini_values(&portal_dbus, "D-BUS Service", "Exec"),
+            vec!["/usr/bin/kylver-portal"]
+        );
+        assert_eq!(
+            ini_values(&portal_dbus, "D-BUS Service", "SystemdService"),
+            vec!["xdg-desktop-portal-kylver.service"]
+        );
+
+        // 9. systemd/xdg-desktop-portal-kylver.service
+        let portal_unit_raw =
+            fs::read_to_string(repo_root.join("systemd/xdg-desktop-portal-kylver.service"))
+                .expect("read systemd/xdg-desktop-portal-kylver.service");
+        let portal_unit = parse_ini_sections(&portal_unit_raw);
+        assert!(portal_unit.contains_key("Unit"));
+        assert!(portal_unit.contains_key("Service"));
+        assert_eq!(
+            ini_values(&portal_unit, "Unit", "PartOf"),
+            vec!["graphical-session.target"]
+        );
+        let portal_after: Vec<&str> = ini_values(&portal_unit, "Unit", "After")
+            .into_iter()
+            .flat_map(str::split_whitespace)
+            .collect();
+        for dep in [
+            "graphical-session.target",
+            "kylver.service",
+            "pipewire.service",
+        ] {
+            assert!(
+                portal_after.contains(&dep),
+                "xdg-desktop-portal-kylver.service must declare After={dep}"
+            );
+        }
+        assert_eq!(
+            ini_values(&portal_unit, "Unit", "ConditionEnvironment"),
+            vec!["WAYLAND_DISPLAY"]
+        );
+        assert_eq!(ini_values(&portal_unit, "Service", "Type"), vec!["dbus"]);
+        assert_eq!(
+            ini_values(&portal_unit, "Service", "BusName"),
+            vec![PORTAL_BUS_NAME]
+        );
+        assert_eq!(
+            ini_values(&portal_unit, "Service", "ExecStart"),
+            vec!["/usr/bin/kylver-portal"]
+        );
+        assert_eq!(
+            ini_values(&portal_unit, "Service", "Restart"),
+            vec!["on-failure"]
         );
     }
 
