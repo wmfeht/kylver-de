@@ -28,6 +28,9 @@ pub const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 pub const MPRIS_ROOT_INTERFACE: &str = "org.mpris.MediaPlayer2";
 /// MPRIS2 Player D-Bus interface name.
 pub const MPRIS_PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
+/// Sentinel `mpris:trackid` object path defined by the MPRIS2 specification when no track is
+/// active.
+pub const MPRIS_NO_TRACK_ID: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
 
 const REMOTE_ART_MAX_BYTES: usize = 4 * 1024 * 1024;
 const REMOTE_ART_MAX_SIDE: u32 = 4096;
@@ -170,6 +173,32 @@ pub fn apply_relative_seek_us(
         Some(len) => raw.min(len),
         None => raw,
     }
+}
+
+/// Estimates a player's current playback position at `now_ms`, advancing `position_us` by
+/// elapsed milliseconds while `playback_status == PlaybackStatus::Playing` and clamping to
+/// `0..=length_us` when duration is known.
+#[must_use]
+pub fn estimate_current_position_us(
+    position_us: Option<u64>,
+    position_updated_at_ms: Option<u64>,
+    playback_status: PlaybackStatus,
+    length_us: Option<u64>,
+    now_ms: u64,
+) -> Option<u64> {
+    let base = position_us?;
+    let advanced = if playback_status == PlaybackStatus::Playing
+        && let Some(updated_ms) = position_updated_at_ms
+    {
+        let elapsed_ms = now_ms.saturating_sub(updated_ms);
+        base.saturating_add(elapsed_ms.saturating_mul(1_000))
+    } else {
+        base
+    };
+    Some(match length_us {
+        Some(len) => advanced.min(len),
+        None => advanced,
+    })
 }
 
 fn now_epoch_ms() -> u64 {
@@ -652,6 +681,51 @@ impl MediaService {
         }
     }
 
+    fn finalize_seek_position(
+        &self,
+        before_seek: &MprisPlayer,
+        offset_us: i64,
+        authoritative_pos: Option<u64>,
+        now_ms: u64,
+    ) {
+        if let Some(pos) = authoritative_pos {
+            self.update_player_position(&before_seek.bus_name, pos, now_ms);
+            return;
+        }
+
+        let updated = {
+            let mut guard = self
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(player) = guard.raw_players.get_mut(&before_seek.bus_name) else {
+                return;
+            };
+            // Preserve any position update delivered by a concurrent `Seeked` signal or
+            // `PropertiesChanged` refresh while the `Seek` RPC was in flight.
+            if player.position_us != before_seek.position_us
+                || player.position_updated_at_ms != before_seek.position_updated_at_ms
+            {
+                return;
+            }
+            let adjusted_base = estimate_current_position_us(
+                before_seek.position_us,
+                before_seek.position_updated_at_ms,
+                before_seek.playback_status,
+                player.length_us,
+                now_ms,
+            );
+            let estimated = apply_relative_seek_us(adjusted_base, offset_us, player.length_us);
+            player.position_us = Some(estimated);
+            player.position_updated_at_ms = Some(now_ms);
+            guard.rebuild_snapshot().then(|| guard.snapshot.clone())
+        };
+        if let Some(snap) = updated {
+            self.notify_change(snap);
+        }
+    }
+
     /// Applies an incoming MPRIS2 `Seeked(position_us)` signal from D-Bus `sender` (either a
     /// tracked unique bus name such as `:1.42` or a well-known `org.mpris.MediaPlayer2.*` bus
     /// name), clamping to `0..=length_us`, updating `position_updated_at_ms`, and notifying any
@@ -1039,6 +1113,20 @@ impl MediaService {
                                             if !pending_art.is_empty() {
                                                 service.spawn_art_downloads(&rt_handle, &running, pending_art);
                                             }
+                                        } else {
+                                            let updated = {
+                                                let mut guard = service
+                                                    .inner
+                                                    .state
+                                                    .write()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                guard.raw_players.remove(name);
+                                                guard.bus_owners.remove(name);
+                                                guard.rebuild_snapshot().then(|| guard.snapshot.clone())
+                                            };
+                                            if let Some(snap) = updated {
+                                                service.notify_change(snap);
+                                            }
                                         }
                                     } else {
                                         let updated = {
@@ -1289,7 +1377,15 @@ impl MediaService {
                 .await
                 .ok()
                 .and_then(|raw| parse_position_value(&raw, active.length_us))
-                .or(active.position_us);
+                .or_else(|| {
+                    estimate_current_position_us(
+                        active.position_us,
+                        active.position_updated_at_ms,
+                        active.playback_status,
+                        active.length_us,
+                        now_epoch_ms(),
+                    )
+                });
             let offset_us = compute_seek_offset_us(clamped_u64, current);
             proxy
                 .call_method("Seek", &(offset_us,))
@@ -1303,8 +1399,10 @@ impl MediaService {
 
     /// Seeks the active player by a relative signed offset in microseconds (`Seek(offset_us)`).
     ///
-    /// Updates cached `position_us` (clamped to `0..=length_us` when duration is known, else
-    /// `>= 0`) and `position_updated_at_ms`, and notifies registered change listeners on success.
+    /// After `Seek` succeeds, queries the authoritative `Position` property when supported; if
+    /// reading `Position` fails and no concurrent `Seeked` signal updated the player in the
+    /// meantime, writes an elapsed-time-adjusted estimate clamped to `0..=length_us` (or `>= 0`)
+    /// and notifies registered change listeners.
     ///
     /// # Errors
     /// Returns [`ServiceError::Dbus`] if no player is active, the service is offline, or D-Bus
@@ -1340,8 +1438,11 @@ impl MediaService {
             .await
             .map_err(|e| ServiceError::Dbus(e.to_string()))?;
 
-        let estimated = apply_relative_seek_us(active.position_us, offset_us, active.length_us);
-        self.update_player_position(&active.bus_name, estimated, now_epoch_ms());
+        let authoritative_pos = fetch_player_position_raw(&conn, &active.bus_name)
+            .await
+            .ok()
+            .and_then(|raw| parse_position_value(&raw, active.length_us));
+        self.finalize_seek_position(&active, offset_us, authoritative_pos, now_epoch_ms());
         Ok(())
     }
 
@@ -1467,8 +1568,12 @@ fn parse_mpris_player_props(
     let track_id = parse_track_id(&metadata);
     let length_us = parse_length_us(&metadata);
     let position_us = explicit_position
-        .or_else(|| player_props.get("Position"))
-        .and_then(|v| parse_position_value(v, length_us));
+        .and_then(|v| parse_position_value(v, length_us))
+        .or_else(|| {
+            player_props
+                .get("Position")
+                .and_then(|v| parse_position_value(v, length_us))
+        });
     let position_updated_at_ms = position_us.map(|_| now_ms);
 
     let artist = metadata
@@ -1529,7 +1634,7 @@ fn parse_track_id(metadata: &HashMap<String, OwnedValue>) -> Option<String> {
         _ => return None,
     };
     let trimmed = candidate.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == MPRIS_NO_TRACK_ID {
         None
     } else {
         Some(trimmed.to_owned())
@@ -1806,6 +1911,19 @@ mod tests {
         meta.insert("mpris:trackid".to_owned(), OwnedValue::from(42_i64));
         assert_eq!(parse_track_id(&meta), None);
 
+        let no_track_path = OwnedObjectPath::try_from(MPRIS_NO_TRACK_ID).expect("valid path");
+        meta.insert(
+            "mpris:trackid".to_owned(),
+            OwnedValue::try_from(Value::from(no_track_path)).expect("no-track path value"),
+        );
+        assert_eq!(parse_track_id(&meta), None);
+
+        meta.insert(
+            "mpris:trackid".to_owned(),
+            OwnedValue::from(Str::from(MPRIS_NO_TRACK_ID)),
+        );
+        assert_eq!(parse_track_id(&meta), None);
+
         // Full parse_mpris_player_props with CanSeek, Position clamping, and explicit Position override
         let mut root_props = HashMap::new();
         root_props.insert(
@@ -1874,6 +1992,22 @@ mod tests {
         assert_eq!(
             parsed_explicit.position_updated_at_ms,
             Some(1_700_000_005_000)
+        );
+
+        // Unparseable explicit_position falls back cleanly to player_props["Position"].
+        player_props.insert("Position".to_owned(), OwnedValue::from(75_000_000_i64));
+        let invalid_explicit = OwnedValue::from(Str::from("not-a-position"));
+        let parsed_fallback = parse_mpris_player_props(
+            "org.mpris.MediaPlayer2.spotify",
+            &root_props,
+            &player_props,
+            Some(&invalid_explicit),
+            1_700_000_007_000,
+        );
+        assert_eq!(parsed_fallback.position_us, Some(75_000_000));
+        assert_eq!(
+            parsed_fallback.position_updated_at_ms,
+            Some(1_700_000_007_000)
         );
 
         // Missing CanSeek and Position default cleanly to false / None.
@@ -2180,5 +2314,198 @@ mod tests {
         )
         .expect("deserialize full MprisPlayer");
         assert_eq!(roundtrip, full);
+    }
+
+    #[test]
+    fn finalize_seek_position_interpolates_playing_vs_paused_and_preserves_concurrent_seeked() {
+        // 1. Elapsed-time-adjusted estimation while Playing vs Paused/Stopped.
+        assert_eq!(
+            estimate_current_position_us(
+                Some(30_000_000),
+                Some(1_000_000),
+                PlaybackStatus::Playing,
+                Some(180_000_000),
+                1_010_000,
+            ),
+            Some(40_000_000)
+        );
+        assert_eq!(
+            estimate_current_position_us(
+                Some(30_000_000),
+                Some(1_000_000),
+                PlaybackStatus::Paused,
+                Some(180_000_000),
+                1_010_000,
+            ),
+            Some(30_000_000)
+        );
+        assert_eq!(
+            estimate_current_position_us(
+                Some(30_000_000),
+                Some(1_000_000),
+                PlaybackStatus::Stopped,
+                Some(180_000_000),
+                1_010_000,
+            ),
+            Some(30_000_000)
+        );
+        // Playing past track length clamps to length_us.
+        assert_eq!(
+            estimate_current_position_us(
+                Some(170_000_000),
+                Some(1_000_000),
+                PlaybackStatus::Playing,
+                Some(180_000_000),
+                1_030_000,
+            ),
+            Some(180_000_000)
+        );
+
+        let svc = MediaService::offline();
+        let mut playing = mk_player(
+            "org.mpris.MediaPlayer2.spotify",
+            "Spotify",
+            PlaybackStatus::Playing,
+            "Playing Track",
+        );
+        playing.can_seek = true;
+        playing.length_us = Some(180_000_000);
+        playing.position_us = Some(30_000_000);
+        playing.position_updated_at_ms = Some(1_000_000);
+        svc.set_players(vec![playing.clone()], true);
+
+        // Fallback while Playing advances by 10s elapsed (30s -> 40s) before adding +5s -> 45s.
+        svc.finalize_seek_position(&playing, 5_000_000, None, 1_010_000);
+        let after_playing = svc.snapshot().active.expect("active playing");
+        assert_eq!(after_playing.position_us, Some(45_000_000));
+        assert_eq!(after_playing.position_updated_at_ms, Some(1_010_000));
+
+        // Fallback while Paused does NOT advance elapsed time (30s + 5s -> 35s).
+        let mut paused = playing.clone();
+        paused.playback_status = PlaybackStatus::Paused;
+        svc.set_players(vec![paused.clone()], true);
+        svc.finalize_seek_position(&paused, 5_000_000, None, 1_010_000);
+        let after_paused = svc.snapshot().active.expect("active paused");
+        assert_eq!(after_paused.position_us, Some(35_000_000));
+        assert_eq!(after_paused.position_updated_at_ms, Some(1_010_000));
+
+        // 2. A concurrent Seeked signal landing during Seek MUST NOT be overwritten by fallback.
+        svc.set_players(vec![playing.clone()], true);
+        {
+            let mut guard = svc
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.bus_owners.insert(
+                "org.mpris.MediaPlayer2.spotify".to_owned(),
+                ":1.77".to_owned(),
+            );
+        }
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        {
+            let notify_cb = Arc::clone(&notify_count);
+            *svc.inner
+                .on_change
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(Arc::new(move |_snap| {
+                    notify_cb.fetch_add(1, Ordering::SeqCst);
+                }));
+        }
+
+        // Simulate Seeked arriving while Seek RPC is in flight.
+        svc.apply_seeked_signal(":1.77", 92_500_000, 1_010_050)
+            .expect("concurrent seeked applied");
+        assert_eq!(notify_count.load(Ordering::SeqCst), 1);
+
+        // Now Seek finishes without authoritative Position: must preserve 92_500_000 @ 1_010_050!
+        svc.finalize_seek_position(&playing, 5_000_000, None, 1_010_100);
+        let preserved = svc
+            .snapshot()
+            .active
+            .expect("active after concurrent seeked");
+        assert_eq!(preserved.position_us, Some(92_500_000));
+        assert_eq!(preserved.position_updated_at_ms, Some(1_010_050));
+        assert_eq!(notify_count.load(Ordering::SeqCst), 1);
+
+        // 3. When authoritative post-seek Position succeeds, it IS applied (clamped to length_us).
+        svc.finalize_seek_position(&playing, 5_000_000, Some(250_000_000), 1_010_200);
+        let authoritative = svc.snapshot().active.expect("active after authoritative");
+        assert_eq!(authoritative.position_us, Some(180_000_000));
+        assert_eq!(authoritative.position_updated_at_ms, Some(1_010_200));
+        assert_eq!(notify_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn seeked_signal_updates_multiple_players_for_same_unique_sender_with_per_player_clamping() {
+        let svc = MediaService::offline();
+        let mut alpha = mk_player(
+            "org.mpris.MediaPlayer2.alpha",
+            "Alpha",
+            PlaybackStatus::Playing,
+            "Short Clip",
+        );
+        alpha.length_us = Some(60_000_000);
+        alpha.position_us = Some(5_000_000);
+
+        let mut beta = mk_player(
+            "org.mpris.MediaPlayer2.beta",
+            "Beta",
+            PlaybackStatus::Paused,
+            "Long Podcast",
+        );
+        beta.length_us = Some(240_000_000);
+        beta.position_us = Some(10_000_000);
+
+        let mut unrelated = mk_player(
+            "org.mpris.MediaPlayer2.gamma",
+            "Gamma",
+            PlaybackStatus::Paused,
+            "Other Player",
+        );
+        unrelated.length_us = Some(300_000_000);
+        unrelated.position_us = Some(20_000_000);
+
+        svc.set_players(vec![alpha, beta, unrelated], true);
+        {
+            let mut guard = svc
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.bus_owners.insert(
+                "org.mpris.MediaPlayer2.alpha".to_owned(),
+                ":1.77".to_owned(),
+            );
+            guard
+                .bus_owners
+                .insert("org.mpris.MediaPlayer2.beta".to_owned(), ":1.77".to_owned());
+            guard.bus_owners.insert(
+                "org.mpris.MediaPlayer2.gamma".to_owned(),
+                ":1.88".to_owned(),
+            );
+        }
+
+        let snap = svc
+            .apply_seeked_signal(":1.77", 150_000_000, 1_700_000_010_000)
+            .expect("shared sender seeked updates both owned players");
+        let find = |key: &str| {
+            snap.players
+                .iter()
+                .find(|p| p.key == key)
+                .expect("player present")
+        };
+
+        // Alpha is clamped to its 60s length; Beta accepts full 150s; Gamma is untouched.
+        assert_eq!(find("alpha").position_us, Some(60_000_000));
+        assert_eq!(
+            find("alpha").position_updated_at_ms,
+            Some(1_700_000_010_000)
+        );
+        assert_eq!(find("beta").position_us, Some(150_000_000));
+        assert_eq!(find("beta").position_updated_at_ms, Some(1_700_000_010_000));
+        assert_eq!(find("gamma").position_us, Some(20_000_000));
+        assert_eq!(find("gamma").position_updated_at_ms, None);
     }
 }
