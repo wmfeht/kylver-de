@@ -535,3 +535,179 @@ return M
         "healthy sibling widget must stay rendered alongside broken widgets, got: {texts:?}"
     );
 }
+
+fn assert_non_blank_software_png(
+    harness: &HeadlessHarness,
+    scene: &str,
+    expected_size: (u32, u32),
+) {
+    assert!(
+        harness.instance_count() > 0,
+        "scene `{scene}` must emit Rune draw instances"
+    );
+    for inst in harness.instances() {
+        assert!(
+            inst.rect.iter().all(|v| v.is_finite()),
+            "scene `{scene}` emitted non-finite instance rect: {:?}",
+            inst.rect
+        );
+    }
+
+    let png_bytes = harness
+        .render_software_png()
+        .unwrap_or_else(|err| panic!("scene `{scene}` software PNG render failed: {err}"));
+    assert!(
+        png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "scene `{scene}` output must have valid PNG signature"
+    );
+
+    let decoded = image::load_from_memory(&png_bytes)
+        .unwrap_or_else(|err| panic!("scene `{scene}` PNG decode failed: {err}"))
+        .to_rgba8();
+    assert_eq!(
+        decoded.dimensions(),
+        expected_size,
+        "scene `{scene}` PNG dimensions mismatch"
+    );
+
+    let mut distinct_colors = std::collections::HashSet::new();
+    for px in decoded.pixels().step_by(7) {
+        distinct_colors.insert(px.0);
+        if distinct_colors.len() >= 12 {
+            break;
+        }
+    }
+    assert!(
+        distinct_colors.len() >= 8,
+        "scene `{scene}` software PNG looks blank/flat (only {} distinct sampled colors)",
+        distinct_colors.len()
+    );
+}
+
+#[test]
+fn component_08_new_panel_and_modal_scenes_render_cleanly_across_profiles_and_software_png() {
+    let scene_names: Vec<&str> = kylver_shell_harness::scenes::SCENES
+        .iter()
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(
+        scene_names.len(),
+        26,
+        "expected all 26 harness scenes to be registered, got {scene_names:?}"
+    );
+    for required in [
+        "panel-bluetooth",
+        "panel-media",
+        "panel-clock",
+        "panel-keyboard-layout",
+        "modal-clipboard",
+        "modal-theme-picker",
+        "modal-emojis",
+    ] {
+        assert!(
+            scene_names.contains(&required),
+            "missing required scene `{required}` in SCENES"
+        );
+    }
+
+    let panel_scenes = [
+        ("panel-bluetooth", "kylver.bluetooth"),
+        ("panel-media", "kylver.media"),
+        ("panel-clock", "kylver.clock"),
+        ("panel-keyboard-layout", "kylver.keyboard-layout"),
+    ];
+    let modal_scenes = [
+        ("modal-clipboard", "kylver.clipboard"),
+        ("modal-theme-picker", "kylver.theme-picker"),
+        ("modal-emojis", "kylver.emojis"),
+    ];
+
+    for profile in FixtureProfile::ALL {
+        let mut cfg = offline_config(profile);
+        cfg.bar_mode = BarMode::LuauStatusBar;
+        cfg.viewport_size = (1280.0, 800.0);
+        let mut harness = HeadlessHarness::new(cfg)
+            .unwrap_or_else(|err| panic!("failed to initialize harness for {profile:?}: {err}"));
+
+        let telem = harness.telemetry();
+        assert_eq!(
+            telem["extension_load_errors"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(usize::MAX),
+            0,
+            "zero extension load errors required for {profile:?}: {telem:?}"
+        );
+        assert_eq!(
+            telem["loaded_extensions"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0),
+            22,
+            "all 22 bundled extensions must load cleanly in {profile:?}"
+        );
+
+        // Full 5-zone LuauStatusBar baseline PNG check.
+        harness.set_scene("bar-luau-full");
+        assert!(harness.element_rect("harness-bar-layer").is_some());
+        if profile == FixtureProfile::Rich {
+            assert_non_blank_software_png(&harness, "bar-luau-full", (1280, 800));
+        }
+
+        // All 4 new panel scenes render through LuauPanelSurface within viewport bounds.
+        for (scene, ext_id) in panel_scenes {
+            harness.set_scene(scene);
+            assert_eq!(
+                harness.telemetry()["active_popout"].as_str(),
+                Some(ext_id),
+                "scene `{scene}` ({profile:?}) must activate `{ext_id}` popout"
+            );
+            let card_key = format!("luau-panel-card:{ext_id}");
+            // `kylver.media` intentionally returns `nil` when no MPRIS2 players exist (`Minimal`).
+            if scene == "panel-media" && profile == FixtureProfile::Minimal {
+                assert!(
+                    harness.element_rect(&card_key).is_none(),
+                    "panel-media must auto-hide in Minimal profile when no players exist"
+                );
+                continue;
+            }
+            let card_rect = harness
+                .element_rect(&card_key)
+                .unwrap_or_else(|| panic!("scene `{scene}` ({profile:?}) missing `{card_key}`"));
+            assert!(
+                card_rect[2] > 0.0
+                    && card_rect[3] > 0.0
+                    && card_rect[0] >= -0.5
+                    && card_rect[1] >= -0.5
+                    && card_rect[0] + card_rect[2] <= 1280.5
+                    && card_rect[1] + card_rect[3] <= 800.5,
+                "scene `{scene}` ({profile:?}) popup overflowed viewport: {card_rect:?}"
+            );
+            if matches!(profile, FixtureProfile::Rich | FixtureProfile::Stress) {
+                assert_non_blank_software_png(&harness, scene, (1280, 800));
+            }
+        }
+
+        // All 3 new modal scenes render through LuauModalSurface without panics or overflows.
+        for (scene, ext_id) in modal_scenes {
+            harness.set_scene(scene);
+            assert_eq!(
+                harness.telemetry()["active_modal"].as_str(),
+                Some(ext_id),
+                "scene `{scene}` ({profile:?}) must open `{ext_id}` modal"
+            );
+            let modal_rect = harness
+                .element_rect("harness-modal-layer")
+                .unwrap_or_else(|| {
+                    panic!("scene `{scene}` ({profile:?}) missing harness-modal-layer")
+                });
+            assert!(
+                modal_rect[2] > 0.0 && modal_rect[3] > 0.0,
+                "scene `{scene}` ({profile:?}) modal layer has zero bounds: {modal_rect:?}"
+            );
+            if matches!(profile, FixtureProfile::Rich | FixtureProfile::Minimal) {
+                assert_non_blank_software_png(&harness, scene, (1280, 800));
+            }
+        }
+    }
+}

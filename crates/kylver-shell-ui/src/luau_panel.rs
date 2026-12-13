@@ -222,14 +222,17 @@ impl ShellComponent for LuauPanelSurface {
         } else {
             38.0
         };
-        // `panel_card_frame_with_effects` applies 14px horizontal padding + 1px border on each
-        // side (30px total); pass the exact inner content width so Luau panel rows never clip.
+        // `panel_card_frame_with_effects` applies 14px padding + 1px border on each side (30px
+        // total); pass the exact inner content width and available inner height so Luau panel rows
+        // never clip or overflow the viewport.
         let inner_content_width = (outer_width - 30.0).max(190.0);
+        let available_outer_height = (output_size.1 - card_y - 8.0).max(200.0);
+        let inner_max_height = (available_outer_height - 30.0).max(170.0);
         let panel_ctx = PanelCtx {
             monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),
             panel_id: Some(owner_id.clone()),
             width: inner_content_width,
-            max_height: (output_size.1 - 64.0).max(240.0),
+            max_height: inner_max_height,
             font_scale: panel_style.font_scale,
             reduce_motion: !look.animations,
         };
@@ -281,6 +284,7 @@ impl ShellComponent for LuauPanelSurface {
             Some(&look.effects),
             [body],
         )
+        .max_h(available_outer_height)
         .on_background_press(|_host: &mut ComponentHost| {});
 
         let backdrop = el().key("luau-panel-backdrop").w_full().h_full().on_press(

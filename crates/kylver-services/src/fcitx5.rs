@@ -371,6 +371,25 @@ impl Fcitx5Service {
             .clone()
     }
 
+    /// Replaces the in-memory [`Fcitx5Snapshot`] directly (useful for headless tests and harness
+    /// fixtures) and notifies registered subscribers.
+    pub fn set_snapshot(&self, snapshot: Fcitx5Snapshot) {
+        if snapshot.is_ime_active {
+            *self
+                .inner
+                .last_ime
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(snapshot.active_im.clone());
+        }
+        *self
+            .inner
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot.clone();
+        self.notify_subscribers(&snapshot);
+    }
+
     /// Reloads `~/.config/fcitx5/profile` from disk, returning `Some(snapshot)` if state changed.
     pub fn reload_profile(&self) -> Option<Fcitx5Snapshot> {
         let path = self.inner.profile_path.as_deref()?;

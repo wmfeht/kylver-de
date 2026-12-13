@@ -258,11 +258,11 @@ fn bar_five_zone_add_move_reorder_remove_and_duplicate_prevention() {
     assert_eq!(state.shell_config.bar.position, BarPosition::Bottom);
     assert_eq!(state.shell_config.bar.background, BarBackgroundMode::Glassy);
 
-    // Add unplaced widget (`kylver.perf`) to CenterBegin.
+    // Add unplaced widget (`kylver.perf`) to CenterBegin (after default `kylver.media`).
     assert!(state.add_widget_to_zone(BarZone::CenterBegin, "kylver.perf"));
     assert_eq!(
         state.effective_bar_layout().zone(BarZone::CenterBegin),
-        &["kylver.perf".to_owned()]
+        &["kylver.media".to_owned(), "kylver.perf".to_owned()]
     );
 
     // Duplicate prevention across ALL 5 zones.
@@ -277,11 +277,9 @@ fn bar_five_zone_add_move_reorder_remove_and_duplicate_prevention() {
 
     // Move `kylver.perf` from CenterBegin to Left (after `kylver.workspaces`).
     assert!(state.move_widget_to_zone("kylver.perf", BarZone::Left));
-    assert!(
-        state
-            .effective_bar_layout()
-            .zone(BarZone::CenterBegin)
-            .is_empty()
+    assert_eq!(
+        state.effective_bar_layout().zone(BarZone::CenterBegin),
+        &["kylver.media".to_owned()]
     );
     assert_eq!(
         state.effective_bar_layout().zone(BarZone::Left),

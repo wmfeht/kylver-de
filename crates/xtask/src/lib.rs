@@ -44,6 +44,7 @@ pub const BUNDLED_ASSET_DIRS: &[(&str, &str)] = &[
     ("workflows", "workflows"),
     ("types", "types"),
     ("data/themes", "themes"),
+    ("data/emojis", "emojis"),
 ];
 
 /// Systemd user units rendered and installed by `xtask`.
@@ -512,7 +513,7 @@ pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> 
     }
 
     // 2. Atomically sync bundled data directories (extensions, layouts, decorations, workflows,
-    //    types, themes) without ever touching `~/.config/kylver/*`.
+    //    types, themes, emojis) without ever touching `~/.config/kylver/*`.
     for (rel_src, dest_subdir) in BUNDLED_ASSET_DIRS {
         let src = repo_root.join(rel_src);
         let dst = layout.install_kylver_data_dir.join(dest_subdir);

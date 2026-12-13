@@ -726,11 +726,13 @@ pub fn resolve_keybind_entries(overrides: &KeybindOverrides) -> Vec<KeybindEntry
 pub fn default_bar_layout() -> BarLayoutConfig {
     BarLayoutConfig {
         left: vec!["kylver.workspaces".to_owned()],
-        center_begin: Vec::new(),
+        center_begin: vec!["kylver.media".to_owned()],
         center: vec!["kylver.clock".to_owned()],
-        center_end: Vec::new(),
+        center_end: vec!["kylver.indicators".to_owned()],
         right: vec![
             "kylver.tray".to_owned(),
+            "kylver.keyboard-layout".to_owned(),
+            "kylver.bluetooth".to_owned(),
             "kylver.audio".to_owned(),
             "kylver.network".to_owned(),
             "kylver.notifications".to_owned(),
@@ -1980,8 +1982,12 @@ impl InMemorySettingsHost {
 
         let extensions = vec![
             make_fixture_ext("kylver.workspaces", "Workspaces", true, true),
+            make_fixture_ext("kylver.media", "Media Player", true, true),
             clock_ext,
+            make_fixture_ext("kylver.indicators", "Status Indicators", true, true),
             make_fixture_ext("kylver.tray", "System Tray", true, true),
+            make_fixture_ext("kylver.keyboard-layout", "Keyboard Layout", true, true),
+            make_fixture_ext("kylver.bluetooth", "Bluetooth", true, true),
             make_fixture_ext("kylver.audio", "Audio", true, true),
             make_fixture_ext("kylver.network", "Network", true, true),
             make_fixture_ext("kylver.notifications", "Notifications", true, true),
@@ -2998,5 +3004,28 @@ mod tests {
             LiveSettingsHost::find_bundled_subdir_with(&env, None, "layouts", "master"),
             cwd_layout
         );
+    }
+
+    #[test]
+    fn default_bar_layout_matches_five_zone_bundled_bar_spec() {
+        let layout = default_bar_layout();
+        assert_eq!(layout.left, vec!["kylver.workspaces"]);
+        assert_eq!(layout.center_begin, vec!["kylver.media"]);
+        assert_eq!(layout.center, vec!["kylver.clock"]);
+        assert_eq!(layout.center_end, vec!["kylver.indicators"]);
+        assert_eq!(
+            layout.right,
+            vec![
+                "kylver.tray",
+                "kylver.keyboard-layout",
+                "kylver.bluetooth",
+                "kylver.audio",
+                "kylver.network",
+                "kylver.notifications",
+                "kylver.power",
+            ]
+        );
+        // Normalized layout must preserve exact membership with zero duplicates.
+        assert_eq!(layout.clone().normalized(), layout);
     }
 }
