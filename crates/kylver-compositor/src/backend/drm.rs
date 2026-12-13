@@ -4866,10 +4866,11 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
             if rt.state.core.active_grab().is_some() {
                 rt.state.dispatch(Action::EndGrab);
             }
-            let _ = rt.scene.ssd_hover.update_from_pointer(
+            let _ = rt.scene.ssd_hover.update_from_pointer_with_policy(
                 &rt.state,
                 rt.state.pointer_location.x as f32,
                 rt.state.pointer_location.y as f32,
+                rt.scene.ssd_negotiation(),
             );
             rt.mark_all_enabled_outputs_dirty();
             return;
@@ -4903,7 +4904,12 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
                 } else if let Some(act) = action {
                     rt.state.dispatch(act);
                 }
-                let _ = rt.scene.ssd_hover.update_from_pointer(&rt.state, px, py);
+                let _ = rt.scene.ssd_hover.update_from_pointer_with_policy(
+                    &rt.state,
+                    px,
+                    py,
+                    rt.scene.ssd_negotiation(),
+                );
                 rt.mark_all_enabled_outputs_dirty();
                 return;
             }
@@ -4913,11 +4919,21 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
     let device_ctx = extract_drm_device_context(&rt.devices, &event);
     rt.state
         .handle_input_event_with_device_context::<LibinputInputBackend>(event, device_ctx.as_ref());
-    let _ = rt.scene.ssd_hover.update_from_pointer(
-        &rt.state,
-        rt.state.pointer_location.x as f32,
-        rt.state.pointer_location.y as f32,
-    );
+    if rt.state.core.is_locked()
+        || rt.state.core.active_grab().is_some()
+        || rt.state.has_popup_grab()
+        || rt.state.dnd_active
+        || pointer_obstructed_above_windows(&rt.state)
+    {
+        let _ = rt.scene.ssd_hover.clear();
+    } else {
+        let _ = rt.scene.ssd_hover.update_from_pointer_with_policy(
+            &rt.state,
+            rt.state.pointer_location.x as f32,
+            rt.state.pointer_location.y as f32,
+            rt.scene.ssd_negotiation(),
+        );
+    }
     sync_all_hw_cursors(rt);
     if let Some(vt) = rt.state.take_pending_vt_switch() {
         info!(vt, "switching virtual terminal via libseat");
@@ -6835,78 +6851,46 @@ fn pointer_obstructed_above_windows(state: &KylverState) -> bool {
 
     // 1. Above-window visible shell panels (excluding click-through HUDs), hit-tested in each
     //    panel's owning output-local coordinate space (mirroring `KylverState::panel_at_layer`).
-    for panel in state.shell.visible_panels_front_to_back() {
-        if panel.role == PanelRole::Hud {
-            continue;
-        }
-        if matches!(panel.layer, PanelLayer::Background | PanelLayer::Bottom) {
-            continue;
-        }
-        let (out_x, out_y, has_fullscreen) = if let Some(out) = state.panel_output(panel) {
-            if !out.is_independent() {
-                continue;
-            }
-            (
-                f64::from(out.logical_rect.x),
-                f64::from(out.logical_rect.y),
-                state.core.has_fullscreen_on_output(out.id),
-            )
-        } else {
-            (0.0, 0.0, state.core.has_active_fullscreen())
-        };
-        if has_fullscreen && panel.layer != PanelLayer::Overlay {
-            continue;
-        }
-        if panel.geometry.contains(px - out_x, py - out_y) {
-            return true;
-        }
+    if crate::ssd_input::has_obstructing_panel_at(state, px, py) {
+        return true;
     }
 
     // 2. X11 override-redirect windows (menus, tooltips, dropdowns).
-    for or_win in state.override_redirect_windows.iter().rev() {
-        if !or_win.alive() || or_win.wl_surface().is_none() {
-            continue;
-        }
-        let geo = or_win.geometry();
-        if px >= f64::from(geo.loc.x)
-            && py >= f64::from(geo.loc.y)
-            && px < f64::from(geo.loc.x + geo.size.w.max(1))
-            && py < f64::from(geo.loc.y + geo.size.h.max(1))
-        {
-            return true;
-        }
+    if crate::ssd_input::has_override_redirect_at(state, px, py) {
+        return true;
     }
 
-    // 3. Native Wayland `xdg_popup` trees.
-    let mut ordered: Vec<(WindowId, WindowPose)> = state
-        .core
-        .windows_back_to_front()
-        .into_iter()
-        .map(|w| {
-            (
-                w.id,
-                state
-                    .visual_pose(w.id)
-                    .unwrap_or_else(|| w.desired_pose.clone()),
-            )
-        })
-        .collect();
-    ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
-    ordered.reverse();
-
-    for (win_id, pose) in ordered {
+    // 3. Native Wayland `xdg_popup` trees (peek before computing insets so popup-free frames
+    //    incur zero allocations).
+    for &win_id in state.core.window_order() {
+        let Some(win) = state.core.window(win_id) else {
+            continue;
+        };
+        if !state.core.is_workspace_visible(win.workspace) {
+            continue;
+        }
         let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
             continue;
         };
+        let mut popups = PopupManager::popups_for_surface(toplevel.wl_surface()).peekable();
+        if popups.peek().is_none() {
+            continue;
+        }
+        let (pose, offset_y) = state
+            .reconciler
+            .visual_pose_ref(win_id)
+            .unwrap_or((&win.desired_pose, 0.0));
+        let mut pose_rect = pose.rect;
+        pose_rect.y += offset_y;
         let insets = crate::ssd_input::window_content_insets(
             state,
             win_id,
             kylver_ssd::SsdNegotiationPolicy::default(),
         );
-        let content_rect = insets.content_rect(pose.rect);
+        let content_rect = insets.content_rect(pose_rect);
         let win_origin_x = content_rect.x.round() as i32;
         let win_origin_y = content_rect.y.round() as i32;
-        for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+        for (popup, popup_loc) in popups {
             let popup_geo_loc = popup.geometry().loc;
             let popup_origin_x = f64::from(win_origin_x + popup_loc.x - popup_geo_loc.x);
             let popup_origin_y = f64::from(win_origin_y + popup_loc.y - popup_geo_loc.y);
