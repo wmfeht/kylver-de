@@ -9,11 +9,17 @@
 //! PipeWire or risk DRM VSync stalls from ScreenCast consumers.
 
 pub mod dmabuf_pool;
+pub mod global_shortcuts;
+pub mod picker_client;
 pub mod pw_stream;
+pub mod request;
+pub mod restore_tokens;
+pub mod screencast;
+pub mod screenshot;
 pub mod settings;
 pub mod wayland_capture;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -37,6 +43,10 @@ use zbus::{
     names::WellKnownName,
 };
 
+pub use global_shortcuts::GlobalShortcutsBackend;
+pub use request::{RequestRegistry, SessionRegistry};
+pub use screencast::{LiveScreenCastMediaBackend, ScreenCastBackend};
+pub use screenshot::ScreenshotBackend;
 pub use settings::{
     PortalSettingChange, PortalSettingValue, PortalSettings, PortalSettingsBackend,
     PortalSettingsError, SettingsSyncHandle,
@@ -205,15 +215,52 @@ pub async fn run(cli: &Cli) -> Result<()> {
         .await
         .context("failed to subscribe to org.freedesktop.DBus.NameLost")?;
 
-    // Seed initial appearance settings from disk (falling back cleanly to built-in defaults) and
-    // register org.freedesktop.impl.portal.Settings at /org/freedesktop/portal/desktop BEFORE
-    // claiming the well-known bus name so early callers never race a missing object.
+    // Register all four XDG Desktop Portal backend interfaces at /org/freedesktop/portal/desktop
+    // BEFORE claiming org.freedesktop.impl.portal.desktop.kylver so early callers never race a
+    // missing object or interface.
+    let request_registry = RequestRegistry::new();
+    let session_registry = SessionRegistry::new();
+    let live_media = Arc::new(LiveScreenCastMediaBackend::new());
+
     let settings_backend = PortalSettingsBackend::from_default_theme_store();
     settings_backend
         .register(&connection)
         .await
         .with_context(|| {
             format!("failed to register {PORTAL_SETTINGS_INTERFACE} at {PORTAL_OBJECT_PATH}")
+        })?;
+
+    let screencast_backend = ScreenCastBackend::live(
+        connection.clone(),
+        request_registry.clone(),
+        session_registry.clone(),
+        Arc::clone(&live_media),
+    );
+    screencast_backend
+        .register(&connection)
+        .await
+        .with_context(|| {
+            format!("failed to register {PORTAL_SCREENCAST_INTERFACE} at {PORTAL_OBJECT_PATH}")
+        })?;
+
+    let screenshot_backend =
+        ScreenshotBackend::live(request_registry.clone(), Arc::clone(&live_media));
+    screenshot_backend
+        .register(&connection)
+        .await
+        .with_context(|| {
+            format!("failed to register {PORTAL_SCREENSHOT_INTERFACE} at {PORTAL_OBJECT_PATH}")
+        })?;
+
+    let global_shortcuts_backend =
+        GlobalShortcutsBackend::live(request_registry.clone(), session_registry.clone());
+    global_shortcuts_backend
+        .register(&connection)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to register {PORTAL_GLOBAL_SHORTCUTS_INTERFACE} at {PORTAL_OBJECT_PATH}"
+            )
         })?;
 
     let well_known = WellKnownName::try_from(PORTAL_BUS_NAME)
@@ -231,6 +278,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
                 bus_name = PORTAL_BUS_NAME,
                 object_path = PORTAL_OBJECT_PATH,
                 replace = cli.replace,
+                interfaces = ?PORTAL_INTERFACES,
                 "claimed XDG Desktop Portal backend bus name"
             );
         }
@@ -256,6 +304,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
         signal(SignalKind::interrupt()).context("failed to register SIGINT signal handler")?;
 
     let sync_handle = settings_backend.spawn_sync_task(connection.clone());
+    let session_watcher = session_registry.spawn_owner_disconnect_watcher(connection.clone());
 
     loop {
         tokio::select! {
@@ -293,7 +342,11 @@ pub async fn run(cli: &Cli) -> Result<()> {
         }
     }
 
+    request_registry.cancel_all();
+    session_registry.close_all().await;
+    session_watcher.shutdown().await;
     sync_handle.shutdown().await;
+    screencast_backend.shutdown_media();
     Ok(())
 }
 
