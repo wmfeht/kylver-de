@@ -386,6 +386,7 @@ fn local_install_is_idempotent_cleans_stale_assets_and_preserves_user_config() {
     assert!(kylver_data.join("types/kylver-workflow.d.luau").is_file());
     assert!(kylver_data.join("types/kylver-decoration.d.luau").is_file());
     assert!(kylver_data.join("themes/default.toml").is_file());
+    assert!(kylver_data.join("emojis/emojis.json").is_file());
     assert!(!kylver_data.join("extensions/stale.removed").exists());
     assert!(!kylver_data.join("layouts/stale.layout").exists());
 
@@ -694,7 +695,7 @@ fn destdir_packaging_installs_exact_fhs_tree_without_touching_systemd_or_leaking
         assert_eq!(file_mode(&path), MODE_EXECUTABLE);
     }
 
-    // 2. All 6 asset subtrees in <pkgdir>/usr/share/kylver/
+    // 2. All 7 asset subtrees in <pkgdir>/usr/share/kylver/
     for (_, subdir) in BUNDLED_ASSET_DIRS {
         let dir = pkgdir.join("usr/share/kylver").join(subdir);
         assert!(dir.is_dir(), "missing FHS data dir {}", dir.display());
@@ -709,6 +710,44 @@ fn destdir_packaging_installs_exact_fhs_tree_without_touching_systemd_or_leaking
             .join("usr/share/kylver/themes/default.toml")
             .is_file()
     );
+    assert!(
+        pkgdir.join("usr/share/kylver/emojis/emojis.json").is_file(),
+        "missing staged emoji dataset /usr/share/kylver/emojis/emojis.json"
+    );
+    for ext_id in [
+        "kylver.audio",
+        "kylver.bluetooth",
+        "kylver.capture",
+        "kylver.clipboard",
+        "kylver.clock",
+        "kylver.emojis",
+        "kylver.indicators",
+        "kylver.keyboard-layout",
+        "kylver.media",
+        "kylver.menu-dialog",
+        "kylver.monitor",
+        "kylver.network",
+        "kylver.notifications",
+        "kylver.osd",
+        "kylver.perf",
+        "kylver.polkit",
+        "kylver.portal-picker",
+        "kylver.power",
+        "kylver.theme-picker",
+        "kylver.tray",
+        "kylver.wallpaper-picker",
+        "kylver.workspaces",
+    ] {
+        let manifest = pkgdir
+            .join("usr/share/kylver/extensions")
+            .join(ext_id)
+            .join("manifest.toml");
+        assert!(
+            manifest.is_file(),
+            "missing staged bundled extension manifest {}",
+            manifest.display()
+        );
+    }
 
     // 3. Desktop entries (0644) pointing to /usr/bin/* (never leaking pkgdir!)
     let wayland_desktop = pkgdir.join("usr/share/wayland-sessions/kylver.desktop");

@@ -30,8 +30,9 @@ use kylver_services::launcher::actions::{
 };
 use kylver_services::polkit::PolkitPromptKind;
 use kylver_services::{
-    BarZone, IdleAction, IdleNotificationKind, IncomingNotification, NotificationUrgency,
-    ServiceHub, ServiceSlice, SessionPowerAction, ShellSnapshot, SliceRevisions,
+    BarLayoutConfig, BarZone, IdleAction, IdleNotificationKind, IncomingNotification,
+    NotificationUrgency, ServiceHub, ServiceSlice, SessionPowerAction, ShellSnapshot,
+    SliceRevisions,
 };
 use rune::{KeyEvent, PointerButton};
 use thiserror::Error;
@@ -2186,17 +2187,21 @@ impl<T: HostTransport> HostRuntime<T> {
             .as_ref()
             .map(|a| a.section)
             .or_else(|| {
-                bar_cfg
-                    .layout
-                    .as_ref()
-                    .and_then(|layout| layout.contains(&owner))
-                    .map(|zone| match zone {
-                        BarZone::Left => BarSection::Left,
-                        BarZone::CenterBegin => BarSection::CenterBegin,
-                        BarZone::Center => BarSection::Center,
-                        BarZone::CenterEnd => BarSection::CenterEnd,
-                        BarZone::Right => BarSection::Right,
-                    })
+                let default_layout;
+                let effective_layout = match bar_cfg.layout.as_ref() {
+                    Some(layout) => layout,
+                    None => {
+                        default_layout = BarLayoutConfig::default_bundled();
+                        &default_layout
+                    }
+                };
+                effective_layout.contains(&owner).map(|zone| match zone {
+                    BarZone::Left => BarSection::Left,
+                    BarZone::CenterBegin => BarSection::CenterBegin,
+                    BarZone::Center => BarSection::Center,
+                    BarZone::CenterEnd => BarSection::CenterEnd,
+                    BarZone::Right => BarSection::Right,
+                })
             })
             .unwrap_or(BarSection::Center);
         let resolved_anchor = anchor_rect

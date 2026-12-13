@@ -204,8 +204,9 @@ impl BarZone {
 
 /// Explicit 5-zone widget ordering for `[bar.layout]`.
 ///
-/// When [`BarConfig::layout`] is `None`, bar extensions fall back to their manifest-declared
-/// default sections and priorities.
+/// When [`BarConfig::layout`] is `None`, the shell resolves bundled `kylver.*` bar widgets using
+/// [`BarLayoutConfig::default_bundled`] while preserving any user-installed or non-bundled custom
+/// bar extensions in their manifest-declared sections.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BarLayoutConfig {
@@ -224,6 +225,27 @@ pub struct BarLayoutConfig {
 }
 
 impl BarLayoutConfig {
+    /// Returns the canonical 11-widget, 5-zone default bundled bar layout used when
+    /// [`BarConfig::layout`] is `None`.
+    #[must_use]
+    pub fn default_bundled() -> Self {
+        Self {
+            left: vec!["kylver.workspaces".to_owned()],
+            center_begin: vec!["kylver.media".to_owned()],
+            center: vec!["kylver.clock".to_owned()],
+            center_end: vec!["kylver.indicators".to_owned()],
+            right: vec![
+                "kylver.tray".to_owned(),
+                "kylver.keyboard-layout".to_owned(),
+                "kylver.bluetooth".to_owned(),
+                "kylver.audio".to_owned(),
+                "kylver.network".to_owned(),
+                "kylver.notifications".to_owned(),
+                "kylver.power".to_owned(),
+            ],
+        }
+    }
+
     /// Returns the ordered slice of widget IDs assigned to `zone`.
     #[must_use]
     pub fn zone(&self, zone: BarZone) -> &[String] {
@@ -1629,6 +1651,34 @@ lock_secs = 999999
 
         assert!(layout.remove_from_zone(BarZone::CenterBegin, "kylver.perf"));
         assert_eq!(layout.contains("kylver.perf"), None);
+    }
+
+    #[test]
+    fn bar_layout_config_default_bundled_matches_five_zone_spec() {
+        let layout = BarLayoutConfig::default_bundled();
+        assert_eq!(layout.left, vec!["kylver.workspaces"]);
+        assert_eq!(layout.center_begin, vec!["kylver.media"]);
+        assert_eq!(layout.center, vec!["kylver.clock"]);
+        assert_eq!(layout.center_end, vec!["kylver.indicators"]);
+        assert_eq!(
+            layout.right,
+            vec![
+                "kylver.tray",
+                "kylver.keyboard-layout",
+                "kylver.bluetooth",
+                "kylver.audio",
+                "kylver.network",
+                "kylver.notifications",
+                "kylver.power",
+            ]
+        );
+        assert_eq!(
+            BarZone::ALL
+                .into_iter()
+                .map(|z| layout.zone(z).len())
+                .sum::<usize>(),
+            11
+        );
     }
 
     #[test]
