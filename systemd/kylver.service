@@ -14,6 +14,8 @@ Restart=on-failure
 RestartSec=1s
 TimeoutStartSec=15s
 TimeoutStopSec=10s
+# Keep soft=1024 so kylver raises its own soft limit to 524288 at startup while restoring 1024 for spawned children.
+LimitNOFILE=1024:524288
 Environment=XDG_CURRENT_DESKTOP=kylver
 Environment=XDG_SESSION_TYPE=wayland
 Environment=XDG_SESSION_DESKTOP=kylver

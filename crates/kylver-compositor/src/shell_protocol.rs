@@ -10,7 +10,7 @@ use std::{
         unix::{fs::FileExt, net::UnixStream},
     },
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::Child,
     sync::Arc,
     time::Instant,
 };
@@ -1113,7 +1113,7 @@ pub fn spawn_trusted_shell_with_args(
     };
     let xcursor_theme = crate::xwayland::sanitize_cursor_theme(&xcursor_theme).to_owned();
     let xcursor_size = cursor_size_px.to_string();
-    let mut cmd = Command::new(&binary);
+    let mut cmd = crate::rlimit::command(&binary);
     cmd.args(args)
         .env("WAYLAND_SOCKET", child_fd.to_string())
         .env("WAYLAND_DISPLAY", socket_name)

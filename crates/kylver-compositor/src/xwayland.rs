@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     io::Write,
     os::fd::{AsFd, OwnedFd},
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -662,7 +662,7 @@ fn publish_xft_dpi_async(x_display: String, dpi: i32) {
     if let Err(err) = std::thread::Builder::new()
         .name("kylver-xrdb".to_owned())
         .spawn(move || {
-            let mut child = match Command::new("xrdb")
+            let mut child = match crate::rlimit::command("xrdb")
                 .args(["-nocpp", "-merge"])
                 .env("DISPLAY", &x_display)
                 .env_remove("WAYLAND_SOCKET")

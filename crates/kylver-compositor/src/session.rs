@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     io::{ErrorKind, Read},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -304,7 +304,7 @@ impl CommandRunner for SystemCommandRunner {
         envs: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> std::io::Result<CommandOutput> {
-        let mut child = Command::new(program)
+        let mut child = crate::rlimit::command(program)
             .args(args)
             .envs(envs)
             .env_remove("WAYLAND_SOCKET")
@@ -379,7 +379,7 @@ impl CommandRunner for SystemCommandRunner {
         args: &[&str],
         envs: &BTreeMap<String, String>,
     ) -> std::io::Result<()> {
-        let child = Command::new(program)
+        let child = crate::rlimit::command(program)
             .args(args)
             .envs(envs)
             .env_remove("WAYLAND_SOCKET")

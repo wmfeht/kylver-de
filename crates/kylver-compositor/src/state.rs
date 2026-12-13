@@ -5,7 +5,6 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::{io::OwnedFd, net::UnixStream},
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -4658,7 +4657,7 @@ impl KylverState {
                 let activation_token = self.mint_external_activation_token(None);
                 let (xcursor_theme, cursor_size_px) = self.effective_cursor_config();
                 let xcursor_size = cursor_size_px.to_string();
-                let mut cmd = Command::new(&program);
+                let mut cmd = crate::rlimit::command(&program);
                 cmd.args(&args)
                     .env("WAYLAND_DISPLAY", &self.socket_name)
                     .env("XDG_SESSION_TYPE", "wayland")
