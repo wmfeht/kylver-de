@@ -92,8 +92,15 @@ type ResizeEdges = {
 	bottom: boolean,
 }
 
+type MovedWindow = {
+	id: number,
+	app_id: string,
+	title: string,
+}
+
 type LayoutEvent =
 	| { type: "window_added", id: number, app_id: string, title: string }
+	| { type: "windows_moved_in", windows: { MovedWindow }, metadata: any }
 	| { type: "window_removed", id: number }
 	| { type: "window_focused", id: number?, prev_id: number? }
 	| { type: "window_floating_changed", id: number, floating: boolean }
@@ -143,7 +150,7 @@ type LayoutEffects = {
 	close: { number }?,
 	toggle_floating: number?,
 	set_fullscreen: { id: number, fullscreen: boolean }?,
-	move_to_workspace: { windows: { number }, target: WorkspaceTarget }?,
+	move_to_workspace: { windows: { number }, target: WorkspaceTarget, metadata: any }?,
 	switch_workspace: WorkspaceTarget?,
 	snap_springs: boolean?,
 	drop_preview: Rect?,
@@ -974,7 +981,8 @@ local function reconcile_windows(
 	state: ScrollWorkspaceState,
 	ctx: LayoutContext,
 	cfg: ScrollConfig,
-	exclude_id: number?
+	exclude_id: number?,
+	exclude_set: { [number]: boolean }?
 ): { [number]: LayoutWindow }
 	local win_map = build_window_map(ctx)
 	local tracked: { [number]: boolean } = {}
@@ -1005,7 +1013,12 @@ local function reconcile_windows(
 	-- 2. Append any untracked tiled windows present in ctx.windows.
 	for i = 1, #ctx.windows do
 		local lw = ctx.windows[i]
-		if not lw.floating and not tracked[lw.id] and lw.id ~= exclude_id then
+		if
+			not lw.floating
+			and not tracked[lw.id]
+			and lw.id ~= exclude_id
+			and (exclude_set == nil or not exclude_set[lw.id])
+		then
 			table.insert(state.columns, make_new_column(lw.id, cfg, nil))
 			tracked[lw.id] = true
 		end
@@ -1370,6 +1383,68 @@ local function step_focus_direction(
 	end
 end
 
+local function serialize_scroll_window(sw: ScrollWindow, reset_height: boolean): { [string]: any }
+	return {
+		id = sw.id,
+		height = if reset_height then { kind = "auto", weight = 1.0 } else copy_window_height(sw.height),
+		preset_height_idx = if reset_height then nil else sw.preset_height_idx,
+		maximized_to_edges = sw.maximized_to_edges,
+	}
+end
+
+local function serialize_column_metadata(col: ScrollColumn, focused_win_idx: number?): { [string]: any }
+	local wins: { any } = {}
+	for i = 1, #col.windows do
+		table.insert(wins, serialize_scroll_window(col.windows[i], false))
+	end
+	local active_idx = if focused_win_idx ~= nil
+		then clamp(focused_win_idx, 1, math.max(1, #col.windows))
+		else clamp(col.active_window_idx, 1, math.max(1, #col.windows))
+	return {
+		kind = "scroll_column",
+		version = STATE_VERSION,
+		windows = wins,
+		width = copy_column_width(col.width),
+		preset_width_idx = col.preset_width_idx,
+		saved_width = if col.saved_width ~= nil then copy_column_width(col.saved_width) else nil,
+		maximized = col.maximized,
+		display = col.display,
+		active_window_idx = active_idx,
+	}
+end
+
+local function serialize_edge_move_metadata(
+	col: ScrollColumn,
+	win_idx: number,
+	cfg: ScrollConfig
+): { [string]: any }
+	if #col.windows == 1 then
+		return serialize_column_metadata(col, 1)
+	end
+	local sw = col.windows[win_idx]
+	local width: ColumnWidth
+	local preset_idx: number? = nil
+	if col.maximized then
+		width = copy_column_width(
+			if col.saved_width ~= nil then col.saved_width else cfg.default_column_width
+		)
+	else
+		width = copy_column_width(col.width)
+		preset_idx = col.preset_width_idx
+	end
+	return {
+		kind = "scroll_column",
+		version = STATE_VERSION,
+		windows = { serialize_scroll_window(sw, true) },
+		width = width,
+		preset_width_idx = preset_idx,
+		saved_width = nil,
+		maximized = false,
+		display = cfg.default_column_display,
+		active_window_idx = 1,
+	}
+end
+
 local function step_move_direction(
 	state: ScrollWorkspaceState,
 	dir: Direction,
@@ -1417,9 +1492,16 @@ local function step_move_direction(
 			col.active_window_idx = win_idx - 1
 			return { handled = true }
 		end
+		if not cfg.focus_window_or_workspace_edge then
+			return { handled = true }
+		end
 		return {
 			handled = true,
-			move_to_workspace = { windows = { focused_id }, target = "up" },
+			move_to_workspace = {
+				windows = { focused_id },
+				target = "up",
+				metadata = serialize_edge_move_metadata(col, win_idx, cfg),
+			},
 			switch_workspace = "up",
 			focus = focused_id,
 		}
@@ -1431,9 +1513,16 @@ local function step_move_direction(
 			col.active_window_idx = win_idx + 1
 			return { handled = true }
 		end
+		if not cfg.focus_window_or_workspace_edge then
+			return { handled = true }
+		end
 		return {
 			handled = true,
-			move_to_workspace = { windows = { focused_id }, target = "down" },
+			move_to_workspace = {
+				windows = { focused_id },
+				target = "down",
+				metadata = serialize_edge_move_metadata(col, win_idx, cfg),
+			},
 			switch_workspace = "down",
 			focus = focused_id,
 		}
@@ -1642,6 +1731,104 @@ local function ordered_sequence_values(tbl: any): { any }
 	return out
 end
 
+local function deserialize_column_metadata(
+	raw: any,
+	valid_arriving_set: { [number]: boolean },
+	valid_arriving_order: { number },
+	cfg: ScrollConfig
+): ScrollColumn?
+	if type(raw) ~= "table" or raw.kind ~= "scroll_column" then
+		return nil
+	end
+
+	local raw_wins = ordered_sequence_values(raw.windows)
+	local orig_active_idx = if is_finite(raw.active_window_idx)
+		then round(raw.active_window_idx)
+		else 1
+	local orig_active_id: number? = nil
+	if orig_active_idx >= 1 and orig_active_idx <= #raw_wins then
+		local active_rw = raw_wins[orig_active_idx]
+		if type(active_rw) == "table" and is_finite(active_rw.id) then
+			orig_active_id = round(active_rw.id)
+		end
+	end
+
+	local wins: { ScrollWindow } = {}
+	local seen: { [number]: boolean } = {}
+	for i = 1, #raw_wins do
+		local rw = raw_wins[i]
+		if type(rw) == "table" and is_finite(rw.id) then
+			local wid = round(rw.id)
+			if valid_arriving_set[wid] and not seen[wid] then
+				seen[wid] = true
+				local preset_h_idx: number? = nil
+				if is_finite(rw.preset_height_idx) then
+					local phi = round(rw.preset_height_idx)
+					if phi >= 1 and phi <= #cfg.preset_window_heights then
+						preset_h_idx = phi
+					end
+				end
+				table.insert(wins, {
+					id = wid,
+					height = sanitize_window_height(rw.height),
+					preset_height_idx = preset_h_idx,
+					maximized_to_edges = if type(rw.maximized_to_edges) == "boolean"
+						then rw.maximized_to_edges
+						else false,
+				})
+			end
+		end
+	end
+
+	for i = 1, #valid_arriving_order do
+		local wid = valid_arriving_order[i]
+		if not seen[wid] then
+			seen[wid] = true
+			table.insert(wins, make_scroll_window(wid))
+		end
+	end
+
+	if #wins == 0 then
+		return nil
+	end
+
+	local active_idx: number? = nil
+	if orig_active_id ~= nil then
+		for i = 1, #wins do
+			if wins[i].id == orig_active_id then
+				active_idx = i
+				break
+			end
+		end
+	end
+	if active_idx == nil then
+		active_idx = clamp(orig_active_idx, 1, #wins)
+	end
+
+	local preset_w_idx: number? = nil
+	if is_finite(raw.preset_width_idx) then
+		local pwi = round(raw.preset_width_idx)
+		if pwi >= 1 and pwi <= #cfg.preset_column_widths then
+			preset_w_idx = pwi
+		end
+	end
+
+	local saved_w: ColumnWidth? = nil
+	if type(raw.saved_width) == "table" then
+		saved_w = sanitize_column_width(raw.saved_width, cfg.default_column_width)
+	end
+
+	return {
+		windows = wins,
+		width = sanitize_column_width(raw.width, cfg.default_column_width),
+		preset_width_idx = preset_w_idx,
+		saved_width = saved_w,
+		maximized = if type(raw.maximized) == "boolean" then raw.maximized else false,
+		display = parse_column_display(raw.display),
+		active_window_idx = active_idx :: number,
+	}
+end
+
 local ScrollLayout = {}
 
 ScrollLayout.commands = {
@@ -1816,6 +2003,83 @@ function ScrollLayout.on_event(
 		local spans, total_w = compute_column_spans(state.columns, vp, win_map)
 		update_camera_for_focus(state, insert_idx, prev_col, vp, cfg, spans, total_w)
 		return state, { handled = true }
+
+	elseif event.type == "windows_moved_in" then
+		if type(event.metadata) ~= "table" or event.metadata.kind ~= "scroll_column" then
+			return state, { handled = false }
+		end
+
+		local arriving_set: { [number]: boolean } = {}
+		local arriving_ids: { number } = {}
+		local raw_event_wins = ordered_sequence_values(event.windows)
+		for i = 1, #raw_event_wins do
+			local ew = raw_event_wins[i]
+			if type(ew) == "table" and is_finite(ew.id) then
+				local wid = round(ew.id)
+				if not arriving_set[wid] then
+					arriving_set[wid] = true
+					table.insert(arriving_ids, wid)
+				end
+			end
+		end
+
+		local win_map = reconcile_windows(state, ctx, cfg, nil, arriving_set)
+
+		local valid_arriving_set: { [number]: boolean } = {}
+		local valid_arriving_order: { number } = {}
+		for i = 1, #arriving_ids do
+			local wid = arriving_ids[i]
+			local lw = win_map[wid]
+			local existing_c, _ = find_window(state, wid)
+			if lw ~= nil and not lw.floating and existing_c == nil then
+				valid_arriving_set[wid] = true
+				table.insert(valid_arriving_order, wid)
+			end
+		end
+
+		if #valid_arriving_order == 0 then
+			return state, { handled = true }
+		end
+
+		local new_col = deserialize_column_metadata(
+			event.metadata,
+			valid_arriving_set,
+			valid_arriving_order,
+			cfg
+		)
+		if new_col == nil then
+			return state, { handled = false }
+		end
+
+		-- Determine currently focused column prior to inserting the moved column right of it.
+		local prev_col: number? = nil
+		if state.last_focused_id ~= nil and not valid_arriving_set[state.last_focused_id] then
+			local c, _ = find_window(state, state.last_focused_id)
+			prev_col = c
+		end
+		if prev_col == nil and ctx.focused_id ~= nil and not valid_arriving_set[ctx.focused_id] then
+			local c, _ = find_window(state, ctx.focused_id)
+			prev_col = c
+		end
+		if prev_col == nil and state.focused_col ~= nil and state.focused_col >= 1 and state.focused_col <= #state.columns then
+			prev_col = state.focused_col
+		end
+		if prev_col == nil and #state.columns > 0 then
+			prev_col = #state.columns
+		end
+
+		local insert_idx = if prev_col ~= nil then prev_col + 1 else 1
+		table.insert(state.columns, insert_idx, new_col)
+
+		local active_win_id = new_col.windows[new_col.active_window_idx].id
+		state.prev_focused_col = prev_col
+		state.focused_col = insert_idx
+		state.last_focused_id = active_win_id
+		state.manual_camera = false
+
+		local spans, total_w = compute_column_spans(state.columns, vp, win_map)
+		update_camera_for_focus(state, insert_idx, prev_col, vp, cfg, spans, total_w)
+		return state, { handled = true, focus = active_win_id }
 
 	elseif event.type == "window_removed" then
 		local col_idx, win_idx = find_window(state, event.id)
@@ -2712,6 +2976,7 @@ function ScrollLayout.on_command(
 			move_to_workspace = {
 				windows = win_ids,
 				target = target,
+				metadata = serialize_column_metadata(col, win_idx),
 			},
 		}
 	end

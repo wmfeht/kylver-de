@@ -135,6 +135,31 @@ pub enum DragKind {
     Resize,
 }
 
+/// Metadata for a single window arriving on a workspace via [`LayoutEvent::WindowsMovedIn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedWindow {
+    /// Moved window ID.
+    pub id: WindowId,
+    /// Wayland `app_id` or X11 class (empty if unset).
+    pub app_id: String,
+    /// Current window title (empty if unset).
+    pub title: String,
+}
+
+/// Request returned in [`LayoutEffects::move_to_workspace`] to transfer one or more windows
+/// (e.g. a full scrolling column) to another workspace, optionally carrying opaque layout
+/// metadata for the destination workspace's layout plugin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceMoveRequest {
+    /// Ordered list of window IDs to move to [`Self::target`].
+    pub windows: Vec<WindowId>,
+    /// Target workspace specifier.
+    pub target: WorkspaceTarget,
+    /// Optional opaque plugin-defined metadata (e.g. column width, display mode, per-window
+    /// heights) forwarded to the destination workspace when it uses the same layout plugin.
+    pub metadata: Option<LayoutValue>,
+}
+
 /// Compositor lifecycle, directional, drag, scroll, and gesture event forwarded to a stateful
 /// [`crate::LayoutEngine`].
 #[derive(Debug, Clone, PartialEq)]
@@ -147,6 +172,19 @@ pub enum LayoutEvent {
         app_id: String,
         /// Initial window title (empty if unset).
         title: String,
+    },
+    /// One or more windows arrived together from another workspace, optionally carrying opaque
+    /// layout metadata emitted by the source workspace's layout plugin.
+    ///
+    /// Plugins that handle this event atomically return `LayoutEffects { handled: true, .. }`.
+    /// When unhandled (`handled == false`), `kylver-core` falls back to emitting individual
+    /// [`LayoutEvent::WindowAdded`] events for each window.
+    WindowsMovedIn {
+        /// Ordered list of tiled windows arriving on this workspace.
+        windows: Vec<MovedWindow>,
+        /// Optional opaque plugin-defined metadata carried from the source workspace (only
+        /// forwarded when the source and destination workspaces share the same layout plugin).
+        metadata: Option<LayoutValue>,
     },
     /// A window was removed from this workspace (closed or moved to another workspace).
     WindowRemoved {
@@ -260,7 +298,7 @@ pub struct LayoutEffects {
     /// Optional request to set fullscreen state on `(window_id, fullscreen)`.
     pub set_fullscreen: Option<(WindowId, bool)>,
     /// Optional request to move a group of windows (e.g. a full column) to another workspace.
-    pub move_to_workspace: Option<(Vec<WindowId>, WorkspaceTarget)>,
+    pub move_to_workspace: Option<WorkspaceMoveRequest>,
     /// Optional request to switch the active workspace.
     pub switch_workspace: Option<WorkspaceTarget>,
     /// When `true`, snaps tiled window springs 1:1 on this update (for live swipes or resizes).

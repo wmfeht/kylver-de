@@ -15,7 +15,7 @@ use kylver_core::{
     Anchor, DecorationStyle, Direction, DragKind, GesturePhase, LayoutEffects, LayoutEngine,
     LayoutEvent, LayoutInput, LayoutOutput, LayoutValue, MasterFallbackLayout, OverviewLayout,
     OverviewLayoutInput, Rect, TabEntrySpec, TabPosition, TabStripSpec, WindowId, WindowPose,
-    WorkspaceTarget,
+    WorkspaceMoveRequest, WorkspaceTarget,
 };
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, RegistryKey, Table, Value};
 use tracing::{info, warn};
@@ -1295,6 +1295,22 @@ fn build_layout_event(lua: &Lua, event: &LayoutEvent) -> mlua::Result<Table> {
             tbl.set("app_id", app_id.as_str())?;
             tbl.set("title", title.as_str())?;
         }
+        LayoutEvent::WindowsMovedIn { windows, metadata } => {
+            tbl.set("type", "windows_moved_in")?;
+            let wins_tbl = lua.create_table_with_capacity(windows.len(), 0)?;
+            for (idx, win) in windows.iter().enumerate() {
+                let entry = lua.create_table_with_capacity(0, 3)?;
+                entry.set("id", win.id.0)?;
+                entry.set("app_id", win.app_id.as_str())?;
+                entry.set("title", win.title.as_str())?;
+                wins_tbl.set(idx + 1, entry)?;
+            }
+            tbl.set("windows", wins_tbl)?;
+            match metadata {
+                Some(val) => tbl.set("metadata", layout_value_to_lua(lua, val)?)?,
+                None => tbl.set("metadata", Value::Nil)?,
+            }
+        }
         LayoutEvent::WindowRemoved { id } => {
             tbl.set("type", "window_removed")?;
             tbl.set("id", id.0)?;
@@ -1482,7 +1498,15 @@ fn parse_layout_effects(plugin_id: &str, value: Value) -> mlua::Result<LayoutEff
         }
         let target_val: Value = mv_tbl.get("target")?;
         let target = parse_workspace_target(plugin_id, target_val)?;
-        Some((wins, target))
+        let metadata = match mv_tbl.get::<Value>("metadata")? {
+            Value::Nil => None,
+            val => Some(lua_to_layout_value(val, 0)?),
+        };
+        Some(WorkspaceMoveRequest {
+            windows: wins,
+            target,
+            metadata,
+        })
     } else {
         None
     };
