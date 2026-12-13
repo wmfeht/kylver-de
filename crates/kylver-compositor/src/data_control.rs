@@ -411,7 +411,7 @@ enum ActiveClipboardOwner {
         snapshot_in_flight: bool,
     },
     /// Clipboard is currently owned by a Wayland client advertising `x-kde-passwordManagerHint`.
-    ClientSensitive,
+    ClientSensitive { owner: ClipboardOwnerLiveness },
     /// Clipboard is currently served directly by [`ClipboardPersistenceStore`] via
     /// [`SelectionOrigin::CompositorPersisted`].
     CompositorPersisted,
@@ -617,7 +617,7 @@ impl ClipboardPersistenceStore {
             let generation = self.bump_generation();
             self.clear_and_zero();
             self.active_source_sensitive = true;
-            self.active_owner = ActiveClipboardOwner::ClientSensitive;
+            self.active_owner = ActiveClipboardOwner::ClientSensitive { owner };
             debug!(
                 generation,
                 "clipboard selection carries x-kde-passwordManagerHint; wiped cache and disabled persistence"
@@ -740,8 +740,15 @@ impl ClipboardPersistenceStore {
             zero_payload_vec(&mut payloads);
             let _ = self.bump_generation();
             self.clear_and_zero();
+            let existing_owner = match &self.active_owner {
+                ActiveClipboardOwner::ClientLive { owner, .. }
+                | ActiveClipboardOwner::ClientSensitive { owner } => owner.clone(),
+                _ => ClipboardOwnerLiveness::default(),
+            };
             self.active_source_sensitive = true;
-            self.active_owner = ActiveClipboardOwner::ClientSensitive;
+            self.active_owner = ActiveClipboardOwner::ClientSensitive {
+                owner: existing_owner,
+            };
             return false;
         }
 
@@ -1576,6 +1583,9 @@ impl KylverState {
                     changed = true;
                 } else {
                     self.clipboard_persistence.active_owner = ActiveClipboardOwner::None;
+                    self.clipboard_persistence.active_source_sensitive = false;
+                    self.clear_dead_client_clipboard();
+                    changed = true;
                 }
             }
         }
@@ -1587,36 +1597,78 @@ impl KylverState {
         }
 
         // 5. Check exact owning-client liveness via O(1) atomic loads (zero syscalls, zero
-        //    bystander probes) and promote our cached snapshot when the actual owner disconnects
-        //    or destroys its selection source.
-        let dead_owner_info = match &self.clipboard_persistence.active_owner {
+        //    bystander probes). Promote our cached snapshot when a non-sensitive owner disconnects,
+        //    and immediately clear the selection when a sensitive or uncached owner disconnects.
+        enum DeadOwnerAction {
+            PromoteOrWait {
+                generation: u64,
+                snapshot_in_flight: bool,
+            },
+            ClearSensitive,
+        }
+        let dead_owner_action = match &self.clipboard_persistence.active_owner {
             ActiveClipboardOwner::ClientLive {
                 generation,
                 owner,
                 snapshot_in_flight,
             } if !self.clipboard_persistence.active_source_sensitive && owner.is_dead() => {
-                Some((*generation, *snapshot_in_flight))
+                Some(DeadOwnerAction::PromoteOrWait {
+                    generation: *generation,
+                    snapshot_in_flight: *snapshot_in_flight,
+                })
+            }
+            ActiveClipboardOwner::ClientSensitive { owner } if owner.is_dead() => {
+                Some(DeadOwnerAction::ClearSensitive)
             }
             _ => None,
         };
 
-        if let Some((generation, snapshot_in_flight)) = dead_owner_info {
-            let has_ready_cache = self.clipboard_persistence.cached_generation == Some(generation)
-                && !self.clipboard_persistence.cached_mimes.is_empty();
-            if has_ready_cache {
-                let mimes = self.clipboard_persistence.cached_mimes.clone();
-                self.clipboard_persistence.pending_promotion_generation = None;
-                self.clipboard_persistence.active_owner = ActiveClipboardOwner::CompositorPersisted;
-                self.promote_persisted_selection(generation, mimes);
-                changed = true;
-            } else if snapshot_in_flight {
-                self.clipboard_persistence.pending_promotion_generation = Some(generation);
-            } else {
-                self.clipboard_persistence.active_owner = ActiveClipboardOwner::None;
+        match dead_owner_action {
+            Some(DeadOwnerAction::PromoteOrWait {
+                generation,
+                snapshot_in_flight,
+            }) => {
+                let has_ready_cache = self.clipboard_persistence.cached_generation
+                    == Some(generation)
+                    && !self.clipboard_persistence.cached_mimes.is_empty();
+                if has_ready_cache {
+                    let mimes = self.clipboard_persistence.cached_mimes.clone();
+                    self.clipboard_persistence.pending_promotion_generation = None;
+                    self.clipboard_persistence.active_owner =
+                        ActiveClipboardOwner::CompositorPersisted;
+                    self.promote_persisted_selection(generation, mimes);
+                    changed = true;
+                } else if snapshot_in_flight {
+                    self.clipboard_persistence.pending_promotion_generation = Some(generation);
+                } else {
+                    self.clipboard_persistence.active_owner = ActiveClipboardOwner::None;
+                    self.clear_dead_client_clipboard();
+                    changed = true;
+                }
             }
+            Some(DeadOwnerAction::ClearSensitive) => {
+                self.clipboard_persistence.clear_and_zero();
+                self.clipboard_persistence.active_source_sensitive = false;
+                self.clipboard_persistence.active_owner = ActiveClipboardOwner::None;
+                self.clear_dead_client_clipboard();
+                changed = true;
+            }
+            None => {}
         }
 
         changed
+    }
+
+    fn clear_dead_client_clipboard(&mut self) {
+        clear_data_device_selection(&self.display_handle, &self.seat);
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(err) = xwm.new_selection(SelectionTarget::Clipboard, None)
+        {
+            debug!(
+                error = %err,
+                "failed to clear X11 clipboard after owning Wayland client disconnected"
+            );
+        }
     }
 
     fn start_eager_snapshot(&mut self, pending: PendingSnapshotRequest) {
