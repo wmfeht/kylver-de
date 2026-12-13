@@ -1402,11 +1402,9 @@ impl RealHostBridge {
                         "keyboard backlight control unavailable in offline sandbox".to_owned(),
                     ));
                 }
-                let cur_pct = i32::try_from(snap.monitor.kbd_backlight.percent).unwrap_or(0);
-                let target_pct = i32::try_from(pct).unwrap_or(100);
                 let status = self
                     .hub
-                    .adjust_kbd_brightness(target_pct.saturating_sub(cur_pct))
+                    .set_kbd_brightness(pct)
                     .map_err(HostError::OperationFailed)?;
                 serialize_json(&status)
             }
@@ -7529,6 +7527,20 @@ return M
             .expect("kbd_brightness_get");
         assert_eq!(kbd_initial["available"], json!(true));
         assert_eq!(kbd_initial["percent"], json!(50));
+
+        // Regression: absolute kbd_brightness_set(55) on a 2-step backlight currently at raw 1
+        // (50%) must quantize directly to raw 1 (50%) rather than taking a forced +1 relative step
+        // up to 100%.
+        let kbd_set_55 = bridge
+            .compositor_call("test.ext", "kbd_brightness_set", json!({ "percent": 55 }))
+            .expect("kbd_brightness_set 55");
+        assert_eq!(kbd_set_55["percent"], json!(50));
+        assert_eq!(
+            std::fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read sysfs after set 55")
+                .trim(),
+            "1"
+        );
 
         let kbd_set = bridge
             .compositor_call("test.ext", "kbd_brightness_set", json!({ "percent": 100 }))

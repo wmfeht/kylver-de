@@ -1294,6 +1294,14 @@ impl MediaService {
         self.invoke_player_method("Pause").await
     }
 
+    /// Stops playback (`Stop`) on the active player.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if no player is active or D-Bus rejects the call.
+    pub async fn stop(&self) -> Result<(), ServiceError> {
+        self.invoke_player_method("Stop").await
+    }
+
     /// Skips to the next track (`Next`) on the active player.
     ///
     /// # Errors
@@ -2507,5 +2515,23 @@ mod tests {
         assert_eq!(find("beta").position_updated_at_ms, Some(1_700_000_010_000));
         assert_eq!(find("gamma").position_us, Some(20_000_000));
         assert_eq!(find("gamma").position_updated_at_ms, None);
+    }
+
+    #[tokio::test]
+    async fn stop_returns_dbus_error_when_no_player_or_offline() {
+        let svc = MediaService::offline();
+        let no_player = svc.stop().await.expect_err("no active player");
+        assert!(matches!(no_player, ServiceError::Dbus(_)));
+
+        let player = mk_player(
+            "org.mpris.MediaPlayer2.spotify",
+            "Spotify",
+            PlaybackStatus::Playing,
+            "Track",
+        );
+        svc.set_players(vec![player], true);
+
+        let offline_err = svc.stop().await.expect_err("offline D-Bus error");
+        assert!(matches!(offline_err, ServiceError::Dbus(_)));
     }
 }

@@ -52,7 +52,7 @@ pub fn resolve_max_volume(hub: &ServiceHub) -> f64 {
 ///
 /// Supported targets:
 /// - `"audio"`: `"volume-step"`, `"toggle-mute"`, `"toggle-mic-mute"`
-/// - `"media"`: `"play-pause"`, `"play"`, `"pause"`, `"next"`, `"previous"` (alias `"prev"`)
+/// - `"media"`: `"play-pause"`, `"play"`, `"pause"`, `"stop"`, `"next"`, `"previous"` (alias `"prev"`)
 /// - `"brightness"`: `"display-step"`, `"kbd-step"`
 /// - `"notifications"`: `"toggle-dnd"`, `"dismiss-latest"`, `"dismiss-all"`
 /// - `"session"`: `"lock"`, `"logout"`, `"suspend"`, `"reboot"`, `"shutdown"` (alias `"poweroff"`)
@@ -160,14 +160,6 @@ fn dispatch_audio(
             let sink_id = sink.id;
             let next_muted = !sink.muted;
 
-            for dev in &mut pw_snap.sinks {
-                if dev.id == sink_id {
-                    dev.muted = next_muted;
-                }
-            }
-            hub.pipewire().set_snapshot(pw_snap);
-            hub.sync_service_snapshots();
-
             if hub.pipewire().is_live() {
                 let pw = hub.pipewire().clone();
                 let hub_clone = hub.clone();
@@ -178,11 +170,21 @@ fn dispatch_audio(
                             tracing::debug!(
                                 sink_id,
                                 error = %err,
-                                "hardware audio toggle-mute failed"
+                                "hardware audio toggle-mute failed; refreshing PipeWire snapshot"
                             );
+                            let _ = pw.refresh_now().await;
+                            hub_clone.sync_service_snapshots();
                         }
                     }
                 }));
+            } else {
+                for dev in &mut pw_snap.sinks {
+                    if dev.id == sink_id {
+                        dev.muted = next_muted;
+                    }
+                }
+                hub.pipewire().set_snapshot(pw_snap);
+                hub.sync_service_snapshots();
             }
 
             Ok(json!({
@@ -198,14 +200,6 @@ fn dispatch_audio(
             let source_id = source.id;
             let next_muted = !source.muted;
 
-            for dev in &mut pw_snap.sources {
-                if dev.id == source_id {
-                    dev.muted = next_muted;
-                }
-            }
-            hub.pipewire().set_snapshot(pw_snap);
-            hub.sync_service_snapshots();
-
             if hub.pipewire().is_live() {
                 let pw = hub.pipewire().clone();
                 let hub_clone = hub.clone();
@@ -216,11 +210,21 @@ fn dispatch_audio(
                             tracing::debug!(
                                 source_id,
                                 error = %err,
-                                "hardware audio toggle-mic-mute failed"
+                                "hardware audio toggle-mic-mute failed; refreshing PipeWire snapshot"
                             );
+                            let _ = pw.refresh_now().await;
+                            hub_clone.sync_service_snapshots();
                         }
                     }
                 }));
+            } else {
+                for dev in &mut pw_snap.sources {
+                    if dev.id == source_id {
+                        dev.muted = next_muted;
+                    }
+                }
+                hub.pipewire().set_snapshot(pw_snap);
+                hub.sync_service_snapshots();
             }
 
             Ok(json!({
@@ -237,6 +241,7 @@ fn dispatch_media(hub: &ServiceHub, action: &str) -> Result<Value, String> {
         "play-pause" | "play_pause" => "play-pause",
         "play" => "play",
         "pause" => "pause",
+        "stop" => "stop",
         "next" => "next",
         "previous" | "prev" => "previous",
         other => return Err(format!("unsupported media hardware action `{other}`")),
@@ -255,10 +260,14 @@ fn dispatch_media(hub: &ServiceHub, action: &str) -> Result<Value, String> {
         },
         "play" => PlaybackStatus::Playing,
         "pause" => PlaybackStatus::Paused,
+        "stop" => PlaybackStatus::Stopped,
         _ => active.playback_status,
     };
 
-    if next_status != active.playback_status {
+    // Only mutate the in-memory player list in offline test mode; `MediaService::set_players`
+    // clears `raw_players` and `bus_owners` on live sessions, where MPRIS `PropertiesChanged`
+    // signals drive reactive updates after the async D-Bus transport call below.
+    if hub.monitors().is_offline() && next_status != active.playback_status {
         let mut players = media_snap.players;
         for player in &mut players {
             if player.key == active.key {
@@ -275,6 +284,7 @@ fn dispatch_media(hub: &ServiceHub, action: &str) -> Result<Value, String> {
             "play-pause" => media.play_pause().await,
             "play" => media.play().await,
             "pause" => media.pause().await,
+            "stop" => media.stop().await,
             "next" => media.next().await,
             "previous" => media.previous().await,
             _ => Ok(()),
@@ -299,20 +309,58 @@ fn dispatch_brightness(hub: &ServiceHub, action: &str, args: &[String]) -> Resul
     match action {
         "display-step" | "display_step" => {
             let delta_pct = parse_finite_step_i32(args.first(), "brightness.display-step")?;
-            let status = hub.adjust_display_brightness(delta_pct)?;
+            if hub.monitors().is_offline() {
+                let status = hub.adjust_display_brightness(delta_pct)?;
+                return Ok(json!({
+                    "available": status.available,
+                    "percent": status.percent,
+                    "device": status.device,
+                }));
+            }
+            let current = hub.snapshot().monitor.display_backlight;
+            let hub_clone = hub.clone();
+            drop(hub.runtime_handle().spawn_blocking(move || {
+                if let Err(err) = hub_clone.adjust_display_brightness(delta_pct) {
+                    tracing::debug!(
+                        delta_pct,
+                        error = %err,
+                        "hardware display brightness step failed"
+                    );
+                }
+            }));
             Ok(json!({
-                "available": status.available,
-                "percent": status.percent,
-                "device": status.device,
+                "available": current.available,
+                "percent": current.percent,
+                "device": current.device,
+                "queued": true,
             }))
         }
         "kbd-step" | "kbd_step" => {
             let delta_pct = parse_finite_step_i32(args.first(), "brightness.kbd-step")?;
-            let status = hub.adjust_kbd_brightness(delta_pct)?;
+            if hub.monitors().is_offline() {
+                let status = hub.adjust_kbd_brightness(delta_pct)?;
+                return Ok(json!({
+                    "available": status.available,
+                    "percent": status.percent,
+                    "device": status.device,
+                }));
+            }
+            let current = hub.snapshot().monitor.kbd_backlight;
+            let hub_clone = hub.clone();
+            drop(hub.runtime_handle().spawn_blocking(move || {
+                if let Err(err) = hub_clone.adjust_kbd_brightness(delta_pct) {
+                    tracing::debug!(
+                        delta_pct,
+                        error = %err,
+                        "hardware keyboard brightness step failed"
+                    );
+                }
+            }));
             Ok(json!({
-                "available": status.available,
-                "percent": status.percent,
-                "device": status.device,
+                "available": current.available,
+                "percent": current.percent,
+                "device": current.device,
+                "queued": true,
             }))
         }
         other => Err(format!("unsupported brightness hardware action `{other}`")),
@@ -655,6 +703,15 @@ mod tests {
         let played =
             dispatch_hardware_command(&hub, &dispatcher, "media", "play", &[]).expect("play");
         assert_eq!(played["status"], json!("playing"));
+
+        let stopped =
+            dispatch_hardware_command(&hub, &dispatcher, "media", "stop", &[]).expect("stop");
+        assert_eq!(stopped["action"], json!("stop"));
+        assert_eq!(stopped["status"], json!("stopped"));
+        assert_eq!(
+            hub.snapshot().media.active.map(|p| p.playback_status),
+            Some(PlaybackStatus::Stopped)
+        );
 
         let next =
             dispatch_hardware_command(&hub, &dispatcher, "media", "next", &[]).expect("next");

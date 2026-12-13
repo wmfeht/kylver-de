@@ -2178,6 +2178,24 @@ fn build_monitor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
     {
         let c = ctx.clone();
         t.set(
+            "call",
+            lua.create_function(move |lua, (method, params): (String, Option<Value>)| {
+                let normalized = if method == "snapshot" {
+                    "monitor_snapshot"
+                } else {
+                    method.as_str()
+                };
+                let json_params = match params {
+                    Some(v) => from_lua_json(lua, v)?,
+                    None => serde_json::Value::Null,
+                };
+                invoke_service(lua, &c, ServiceDomain::Compositor, normalized, json_params)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
             "snapshot",
             lua.create_function(move |lua, ()| {
                 invoke_service(
@@ -2985,6 +3003,7 @@ mod tests {
             shell.monitor.night_light_set(false)
             shell.compositor.night_light_set({ enabled = true, temperature_k = 4200, mode = "manual" })
             shell.monitor.snapshot()
+            shell.monitor.call("snapshot")
             shell.compositor.keybinds()
             "#,
         )
@@ -3034,6 +3053,11 @@ mod tests {
                     "compositor".to_owned(),
                     "night_light_set".to_owned(),
                     json!({ "enabled": true, "mode": "manual", "temperature_k": 4200 })
+                ),
+                (
+                    "compositor".to_owned(),
+                    "monitor_snapshot".to_owned(),
+                    Value::Null
                 ),
                 (
                     "compositor".to_owned(),
