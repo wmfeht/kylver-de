@@ -21,6 +21,7 @@ const BUNDLED_EXTENSION_IDS: &[&str] = &[
     "kylver.clipboard",
     "kylver.clock",
     "kylver.emojis",
+    "kylver.keyboard-layout",
     "kylver.media",
     "kylver.menu-dialog",
     "kylver.monitor",
