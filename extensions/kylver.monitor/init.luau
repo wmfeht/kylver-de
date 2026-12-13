@@ -518,7 +518,7 @@ local function apply_monitor_snapshot(state: MonitorState, raw: any)
 			state.night_light_available = raw.night_light_available
 		end
 		if type(raw.night_light_enabled) == "boolean" then
-			if raw.night_light_available == nil and not state.night_light_available then
+			if raw.night_light_available == nil and raw.night_light_enabled == true then
 				state.night_light_available = true
 			end
 			local enabled = raw.night_light_enabled
@@ -551,6 +551,9 @@ local function apply_compositor_snapshot(state: MonitorState, snap: any)
 	if type(snap) ~= "table" then
 		return
 	end
+	if type(snap.monitor) == "table" then
+		apply_monitor_snapshot(state, snap.monitor)
+	end
 	if type(snap.brightness_list) == "table" then
 		apply_brightness_list(state, snap.brightness_list)
 	end
@@ -562,8 +565,6 @@ local function apply_compositor_snapshot(state: MonitorState, snap: any)
 	end
 	if type(snap.night_light) == "table" then
 		apply_night_light(state, snap.night_light)
-	elseif type(snap.monitor) == "table" then
-		apply_monitor_snapshot(state, snap.monitor)
 	end
 	if type(snap.outputs) == "table" then
 		apply_outputs(state, snap.outputs)
@@ -854,7 +855,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 		end
 		local delta = math.clamp(math.floor(steps * step), -100, 100)
 		if delta ~= 0 then
-			local req: { delta: number, output: string? } = {
+			local req: { delta: number, connector: string?, monitor: string?, output: string? } = {
 				delta = delta,
 				output = if target_output ~= nil and target_output ~= "" then target_output else nil,
 			}
@@ -1013,7 +1014,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 					})
 					sync_selected_brightness(state)
 					if action_id == "output_brightness_commit" or action_id == "brightness_commit" or is_avail then
-						local req: { output: string, percent: number } = {
+						local req: { percent: number, connector: string?, monitor: string?, output: string? } = {
 							output = target_name,
 							percent = pct,
 						}

@@ -695,6 +695,64 @@ fn night_light_hidden_when_unavailable() {
         "Night Light toggle must be hidden when unavailable"
     );
 
+    // Reactive `monitor.changed` with `night_light_enabled: false` (default MonitorSnapshot)
+    // must NOT unhide Night Light while still updating `display_backlight`.
+    let _ = mgr.deliver_event(
+        "monitor.changed",
+        json!({
+            "display_backlight": {
+                "available": true,
+                "percent": 65,
+                "device": "intel_backlight"
+            },
+            "kbd_backlight": {
+                "available": false,
+                "percent": 0
+            },
+            "night_light_enabled": false,
+            "night_light_kelvin": 4000
+        }),
+    );
+    let panel_after_mon = render_panel_or_panic(&mut mgr, "eDP-1");
+    assert!(
+        !has_key(&panel_after_mon, "night_light_section"),
+        "monitor.changed with night_light_enabled=false must NOT unhide unavailable Night Light"
+    );
+    let Some(edp_after_mon) = find_slider(&panel_after_mon, "brightness_slider:eDP-1") else {
+        panic!("expected eDP-1 brightness slider after monitor.changed");
+    };
+    assert_eq!(edp_after_mon.value, 65.0);
+
+    // Reactive `compositor.changed` carrying `monitor` with `night_light_enabled: false`
+    // must also keep Night Light hidden while applying `display_backlight`.
+    let _ = mgr.deliver_event(
+        "compositor.changed",
+        json!({
+            "monitor": {
+                "display_backlight": {
+                    "available": true,
+                    "percent": 60,
+                    "device": "intel_backlight"
+                },
+                "kbd_backlight": {
+                    "available": false,
+                    "percent": 0
+                },
+                "night_light_enabled": false,
+                "night_light_kelvin": 4000
+            }
+        }),
+    );
+    let panel_after_comp = render_panel_or_panic(&mut mgr, "eDP-1");
+    assert!(
+        !has_key(&panel_after_comp, "night_light_section"),
+        "compositor.changed with monitor.night_light_enabled=false must NOT unhide unavailable Night Light"
+    );
+    let Some(edp_after_comp) = find_slider(&panel_after_comp, "brightness_slider:eDP-1") else {
+        panic!("expected eDP-1 brightness slider after compositor.changed");
+    };
+    assert_eq!(edp_after_comp.value, 60.0);
+
     // Explicit `available: false` payload also keeps Night Light hidden.
     let mut state_explicit = MonitorMockState::mixed_three_outputs();
     state_explicit.night_light_available = false;
