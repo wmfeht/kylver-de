@@ -30,8 +30,8 @@ pub use decoration::{
     StringMatcher, WindowDecorationContext,
 };
 pub use layout_contract::{
-    Direction, DragKind, GesturePhase, LayoutEffects, LayoutEvent, LayoutValue, TabEntrySpec,
-    TabPosition, TabStripSpec, WorkspaceTarget,
+    Direction, DragKind, GesturePhase, LayoutEffects, LayoutEvent, LayoutValue, MovedWindow,
+    TabEntrySpec, TabPosition, TabStripSpec, WorkspaceMoveRequest, WorkspaceTarget,
 };
 pub use night_light::{
     DEFAULT_DAY_TEMP_K, DEFAULT_NIGHT_TEMP_K, DEFAULT_TRANSITION_MINS, MAX_NIGHT_LIGHT_TEMP_K,
@@ -2322,6 +2322,7 @@ pub fn reduce_with_layout(
                     state,
                     &[focused_id],
                     ws.max(1),
+                    None,
                     &mut layout,
                     &mut effects,
                     &mut layout_dirty,
@@ -2333,6 +2334,7 @@ pub fn reduce_with_layout(
                 state,
                 &windows,
                 workspace.max(1),
+                None,
                 &mut layout,
                 &mut effects,
                 &mut layout_dirty,
@@ -3173,6 +3175,7 @@ pub fn reduce_with_layout(
                             state,
                             &[window],
                             target_ws,
+                            None,
                             &mut layout,
                             &mut effects,
                             &mut layout_dirty,
@@ -3218,6 +3221,7 @@ pub fn reduce_with_layout(
                                     state,
                                     &[window],
                                     target_ws,
+                                    None,
                                     &mut layout,
                                     &mut effects,
                                     &mut layout_dirty,
@@ -3908,12 +3912,16 @@ fn apply_layout_effects(
             *layout_dirty = true;
         }
     }
-    if let Some((win_ids, target)) = fx.move_to_workspace {
-        let target_ws = target.resolve(state.active_workspace);
+    if let Some(mv) = fx.move_to_workspace {
+        let target_ws = mv.target.resolve(workspace);
+        let source_layout_id = state.workspace_layout_id(workspace).to_owned();
         move_windows_to_workspace_internal(
             state,
-            &win_ids,
+            &mv.windows,
             target_ws,
+            mv.metadata
+                .as_ref()
+                .map(|meta| (source_layout_id.as_str(), meta)),
             layout,
             effects,
             layout_dirty,
@@ -4269,7 +4277,15 @@ fn handle_move_window_to_output(
         }
     }
 
-    move_windows_to_workspace_internal(state, &[window], target_ws, layout, effects, layout_dirty);
+    move_windows_to_workspace_internal(
+        state,
+        &[window],
+        target_ws,
+        None,
+        layout,
+        effects,
+        layout_dirty,
+    );
 }
 
 fn switch_workspace_internal(
@@ -4387,6 +4403,7 @@ fn move_windows_to_workspace_internal(
     state: &mut CompositorState,
     win_ids: &[WindowId],
     target_ws: u32,
+    metadata: Option<(&str, &LayoutValue)>,
     layout: &mut Option<&mut dyn LayoutEngine>,
     _effects: &mut Vec<Effect>,
     layout_dirty: &mut bool,
@@ -4396,6 +4413,7 @@ fn move_windows_to_workspace_internal(
     let mut moved_from_active = false;
     let moved_to_active = target_ws == state.active_workspace;
     let mut suggested_focus: Option<WindowId> = None;
+    let mut moved_tiled: Vec<MovedWindow> = Vec::new();
 
     for &id in win_ids {
         let Some((old_ws, app_id, title, is_floating)) = state.windows.get(&id).and_then(|win| {
@@ -4427,23 +4445,98 @@ fn move_windows_to_workspace_internal(
         }
         moved_any = true;
 
-        if !is_floating && let Some(engine) = layout.as_deref_mut() {
-            let old_input = state.layout_input_for_workspace(old_ws);
-            if let Ok(fx) = engine.on_event(old_ws, &LayoutEvent::WindowRemoved { id }, &old_input)
-                && old_ws == state.active_workspace
-                && let Some(focus_id) = fx.focus
-            {
-                suggested_focus = Some(focus_id);
+        if !is_floating {
+            if let Some(engine) = layout.as_deref_mut() {
+                let old_input = state.layout_input_for_workspace(old_ws);
+                if let Ok(fx) =
+                    engine.on_event(old_ws, &LayoutEvent::WindowRemoved { id }, &old_input)
+                    && old_ws == state.active_workspace
+                    && let Some(focus_id) = fx.focus
+                {
+                    suggested_focus = Some(focus_id);
+                }
             }
-            let new_input = state.layout_input_for_workspace(target_ws);
-            if let Ok(fx) = engine.on_event(
-                target_ws,
-                &LayoutEvent::WindowAdded { id, app_id, title },
-                &new_input,
-            ) && moved_to_active
-                && let Some(focus_id) = fx.focus
+            moved_tiled.push(MovedWindow { id, app_id, title });
+        }
+    }
+
+    // Re-sync active workspace focus before notifying an inactive destination workspace so the
+    // destination's `LayoutInput` never sees a phantom `focused = true` on a just-moved window.
+    if moved_from_active && !moved_to_active {
+        let active_still_valid = state.focused.is_some_and(|fid| {
+            state
+                .windows
+                .get(&fid)
+                .is_some_and(|w| w.workspace == state.active_workspace)
+        });
+        if !active_still_valid {
+            state.focused = suggested_focus
+                .filter(|fid| {
+                    state
+                        .windows
+                        .get(fid)
+                        .is_some_and(|w| w.workspace == state.active_workspace)
+                })
+                .or_else(|| state.active_workspace_window_order().last().copied());
+        }
+    }
+
+    if !moved_tiled.is_empty()
+        && let Some(engine) = layout.as_deref_mut()
+    {
+        let target_input = state.layout_input_for_workspace(target_ws);
+        let matching_metadata = metadata.and_then(|(source_layout_id, meta)| {
+            (source_layout_id == target_input.layout_id).then(|| meta.clone())
+        });
+
+        let mut handled_batch = false;
+        if matching_metadata.is_some() {
+            let event = LayoutEvent::WindowsMovedIn {
+                windows: moved_tiled.clone(),
+                metadata: matching_metadata,
+            };
+            if let Ok(fx) = engine.on_event(target_ws, &event, &target_input)
+                && fx.handled
             {
-                suggested_focus = Some(focus_id);
+                handled_batch = true;
+                if let Some(focus_id) = fx.focus {
+                    if moved_to_active {
+                        suggested_focus = Some(focus_id);
+                    } else if state
+                        .windows
+                        .get(&focus_id)
+                        .is_some_and(|w| w.workspace == target_ws && !w.floating)
+                    {
+                        state.last_tiled_focus.insert(target_ws, focus_id);
+                    }
+                }
+            }
+        }
+
+        if !handled_batch {
+            let mut remaining: BTreeSet<WindowId> = moved_tiled.iter().map(|w| w.id).collect();
+            for moved in moved_tiled {
+                remaining.remove(&moved.id);
+                let mut new_input = state.layout_input_for_workspace(target_ws);
+                if !remaining.is_empty() {
+                    new_input.windows.retain(|w| !remaining.contains(&w.id));
+                    for (order, win) in new_input.windows.iter_mut().enumerate() {
+                        win.order = order;
+                    }
+                }
+                if let Ok(fx) = engine.on_event(
+                    target_ws,
+                    &LayoutEvent::WindowAdded {
+                        id: moved.id,
+                        app_id: moved.app_id,
+                        title: moved.title,
+                    },
+                    &new_input,
+                ) && moved_to_active
+                    && let Some(focus_id) = fx.focus
+                {
+                    suggested_focus = Some(focus_id);
+                }
             }
         }
     }
@@ -7576,7 +7669,11 @@ mod tests {
                         close: vec![self.target_window],
                         toggle_floating: Some(self.target_window),
                         set_fullscreen: Some((self.target_window, true)),
-                        move_to_workspace: Some((vec![self.target_window], WorkspaceTarget::Id(3))),
+                        move_to_workspace: Some(WorkspaceMoveRequest {
+                            windows: vec![self.target_window],
+                            target: WorkspaceTarget::Id(3),
+                            metadata: None,
+                        }),
                         switch_workspace: Some(WorkspaceTarget::Id(2)),
                         snap_springs: true,
                         drop_preview: Some(Rect::new(0.0, 0.0, 100.0, 100.0)),
@@ -9280,5 +9377,177 @@ mod tests {
         let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
         let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(3), Some(&mut engine));
         assert_eq!(state.focused_window(), Some(w3));
+    }
+
+    #[test]
+    fn workspace_move_request_forwards_metadata_on_matching_layout_and_falls_back_otherwise() {
+        struct MoveMetadataLayout {
+            handle_moved_in: bool,
+            emit_metadata: Option<LayoutValue>,
+            move_windows: Vec<WindowId>,
+            move_target: WorkspaceTarget,
+            events: Vec<(u32, LayoutEvent, Vec<WindowId>)>,
+        }
+
+        impl LayoutEngine for MoveMetadataLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                MasterFallbackLayout.compute(input)
+            }
+
+            fn on_event(
+                &mut self,
+                workspace: u32,
+                event: &LayoutEvent,
+                input: &LayoutInput,
+            ) -> Result<LayoutEffects, String> {
+                let ids = input.windows.iter().map(|w| w.id).collect();
+                self.events.push((workspace, event.clone(), ids));
+                if let LayoutEvent::WindowsMovedIn { windows, .. } = event
+                    && self.handle_moved_in
+                {
+                    return Ok(LayoutEffects {
+                        handled: true,
+                        focus: windows.first().map(|w| w.id),
+                        ..LayoutEffects::default()
+                    });
+                }
+                Ok(LayoutEffects::default())
+            }
+
+            fn on_command(
+                &mut self,
+                _workspace: u32,
+                command: &str,
+                _args: &BTreeMap<String, LayoutValue>,
+                _input: &LayoutInput,
+            ) -> Result<LayoutEffects, String> {
+                if command == "move_group" {
+                    return Ok(LayoutEffects {
+                        handled: true,
+                        move_to_workspace: Some(WorkspaceMoveRequest {
+                            windows: self.move_windows.clone(),
+                            target: self.move_target,
+                            metadata: self.emit_metadata.clone(),
+                        }),
+                        ..LayoutEffects::default()
+                    });
+                }
+                Ok(LayoutEffects::default())
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let _ = reduce(
+            &mut state,
+            Action::SetAvailableLayouts {
+                layouts: vec!["kylver.scroll".to_owned(), "kylver.master".to_owned()],
+                default_layout: "kylver.scroll".to_owned(),
+            },
+        );
+        // Workspace 3 uses a different layout (`kylver.master`).
+        let _ = reduce(&mut state, Action::SwitchWorkspace(3));
+        let _ = reduce(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.master".to_owned()),
+        );
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let w4 = state.allocate_window_id();
+        let meta = LayoutValue::String("col-meta".to_owned());
+
+        let mut engine = MoveMetadataLayout {
+            handle_moved_in: true,
+            emit_metadata: Some(meta.clone()),
+            move_windows: vec![w1, w2],
+            move_target: WorkspaceTarget::Id(2),
+            events: Vec::new(),
+        };
+
+        for id in [w1, w2, w3, w4] {
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut engine));
+        }
+
+        // 1. Matching layout (`kylver.scroll` -> `kylver.scroll`) + handled: receives single
+        //    WindowsMovedIn with metadata, no fallback WindowAdded, and updates target workspace focus.
+        engine.events.clear();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::LayoutCommand {
+                command: "move_group".to_owned(),
+                args: BTreeMap::new(),
+            },
+            Some(&mut engine),
+        );
+        let ws2_events: Vec<&LayoutEvent> = engine
+            .events
+            .iter()
+            .filter_map(|(ws, ev, _)| (*ws == 2).then_some(ev))
+            .collect();
+        assert_eq!(ws2_events.len(), 1);
+        assert!(matches!(
+            ws2_events[0],
+            LayoutEvent::WindowsMovedIn { windows, metadata }
+                if windows.iter().map(|w| w.id).collect::<Vec<_>>() == vec![w1, w2]
+                    && metadata.as_ref() == Some(&meta)
+        ));
+        // Switching to ws 2 focuses `w1` (suggested by WindowsMovedIn), not `w2` (order.last()).
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
+        assert_eq!(state.focused_window(), Some(w1));
+
+        // 2. Unhandled WindowsMovedIn (`handle_moved_in = false`) falls back to sequential
+        //    WindowAdded events where each event sees only previously-added windows.
+        engine.handle_moved_in = false;
+        engine.move_windows = vec![w1, w2];
+        engine.move_target = WorkspaceTarget::Id(4);
+        engine.events.clear();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::LayoutCommand {
+                command: "move_group".to_owned(),
+                args: BTreeMap::new(),
+            },
+            Some(&mut engine),
+        );
+        let ws4_events: Vec<(&LayoutEvent, &Vec<WindowId>)> = engine
+            .events
+            .iter()
+            .filter_map(|(ws, ev, ids)| (*ws == 4).then_some((ev, ids)))
+            .collect();
+        assert_eq!(ws4_events.len(), 3);
+        assert!(matches!(
+            ws4_events[0].0,
+            LayoutEvent::WindowsMovedIn { .. }
+        ));
+        assert!(matches!(ws4_events[1].0, LayoutEvent::WindowAdded { id, .. } if *id == w1));
+        assert_eq!(ws4_events[1].1, &vec![w1]);
+        assert!(matches!(ws4_events[2].0, LayoutEvent::WindowAdded { id, .. } if *id == w2));
+        assert_eq!(ws4_events[2].1, &vec![w1, w2]);
+
+        // 3. Cross-layout move (`kylver.scroll` -> `kylver.master` on ws 3): drops metadata and
+        //    delivers only standard WindowAdded events.
+        let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
+        engine.handle_moved_in = true;
+        engine.move_windows = vec![w3, w4];
+        engine.move_target = WorkspaceTarget::Id(3);
+        engine.events.clear();
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::LayoutCommand {
+                command: "move_group".to_owned(),
+                args: BTreeMap::new(),
+            },
+            Some(&mut engine),
+        );
+        let ws3_events: Vec<&LayoutEvent> = engine
+            .events
+            .iter()
+            .filter_map(|(ws, ev, _)| (*ws == 3).then_some(ev))
+            .collect();
+        assert_eq!(ws3_events.len(), 2);
+        assert!(matches!(ws3_events[0], LayoutEvent::WindowAdded { id, .. } if *id == w3));
+        assert!(matches!(ws3_events[1], LayoutEvent::WindowAdded { id, .. } if *id == w4));
     }
 }
