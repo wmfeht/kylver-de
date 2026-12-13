@@ -4884,12 +4884,12 @@ fn read_resolv_conf_dns(path: &Path) -> Vec<String> {
     };
     let mut dns = Vec::new();
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("nameserver") {
-            let addr = rest.split_whitespace().next().unwrap_or_default();
-            if !addr.is_empty() && !dns.iter().any(|existing| existing == addr) {
-                dns.push(addr.to_owned());
-            }
+        let mut parts = line.split_whitespace();
+        if matches!(parts.next(), Some("nameserver"))
+            && let Some(addr) = parts.next()
+            && !dns.iter().any(|existing| existing == addr)
+        {
+            dns.push(addr.to_owned());
         }
     }
     dns

@@ -1237,6 +1237,141 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Maximum accepted night-light transition ramp duration in minutes, matching
+/// `kylver-compositor`'s `MAX_TRANSITION_MINS`.
+const MAX_NIGHT_LIGHT_TRANSITION_MINS: u16 = 720;
+
+/// Builds the exact sequence of [`NightLightCommand`] IPC messages for `settings` in compliance
+/// with `kylver-compositor`'s validation rules:
+/// - Populates `start_minute`/`end_minute` **only** when `mode == "schedule"`.
+/// - Populates `latitude_deg`/`longitude_deg` **only** when `mode` is `"auto-solar"` or `"solar"`.
+/// - Clamps `temperature_k` to `1700..=6500` and `transition_mins` to `<= 720`.
+/// - Avoids redundant `NightLightCommand::On` (active `Set` modes already enable night light) and
+///   avoids redundant `NightLightCommand::Off` after `Set { mode: Some("off"), .. }`.
+#[must_use]
+pub(crate) fn build_night_light_commands(settings: &NightLightSettings) -> Vec<NightLightCommand> {
+    let raw_mode = settings.mode.trim().to_ascii_lowercase();
+    let mode = if raw_mode.is_empty() {
+        if settings.enabled {
+            "manual".to_owned()
+        } else {
+            "off".to_owned()
+        }
+    } else {
+        raw_mode
+    };
+    let temp_k = settings.target_night_kelvin.clamp(1700, 6500);
+    let transition_mins = settings
+        .transition_mins
+        .min(MAX_NIGHT_LIGHT_TRANSITION_MINS);
+
+    let (start_minute, end_minute) = if mode == "schedule" {
+        (
+            Some(settings.start_minute % 1440),
+            Some(settings.end_minute % 1440),
+        )
+    } else {
+        (None, None)
+    };
+
+    let (latitude_deg, longitude_deg) = if matches!(mode.as_str(), "auto-solar" | "solar") {
+        (
+            settings
+                .latitude_deg
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(-90.0, 90.0)),
+            settings
+                .longitude_deg
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(-180.0, 180.0)),
+        )
+    } else {
+        (None, None)
+    };
+
+    let mut commands = vec![NightLightCommand::Set {
+        temperature_k: Some(temp_k),
+        mode: Some(mode.clone()),
+        start_minute,
+        end_minute,
+        latitude_deg,
+        longitude_deg,
+        transition_mins: Some(transition_mins),
+    }];
+
+    if !settings.enabled && mode != "off" {
+        commands.push(NightLightCommand::Off);
+    }
+
+    commands
+}
+
+fn is_independent_output(output: &OutputSummary) -> bool {
+    output.enabled
+        && output
+            .mirror_of
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .is_empty()
+}
+
+/// Validates a full display layout and orders [`MonitorCommand::Set`] operations so that no
+/// intermediate compositor call ever disables or mirrors the last independent active monitor:
+/// 1. Enabled independent outputs (`enabled && mirror_of` empty/None)
+/// 2. Enabled mirrored outputs (`enabled && mirror_of` non-empty)
+/// 3. Disabled outputs (`!enabled`)
+///
+/// # Errors
+/// Returns an error if `outputs` is empty, contains an unnamed output, or leaves zero enabled
+/// non-mirrored displays.
+pub(crate) fn order_display_layout_commands(
+    outputs: &[OutputSummary],
+) -> Result<Vec<MonitorCommand>, String> {
+    if outputs.is_empty() {
+        return Err("Display layout must contain at least one monitor".to_owned());
+    }
+    if outputs.iter().any(|o| o.name.trim().is_empty()) {
+        return Err("Display connector name must not be empty".to_owned());
+    }
+    if !outputs.iter().any(is_independent_output) {
+        return Err("At least one enabled, non-mirrored display must remain active".to_owned());
+    }
+
+    let mut ordered: Vec<&OutputSummary> = Vec::with_capacity(outputs.len());
+    ordered.extend(outputs.iter().filter(|o| is_independent_output(o)));
+    ordered.extend(
+        outputs
+            .iter()
+            .filter(|o| o.enabled && !is_independent_output(o)),
+    );
+    ordered.extend(outputs.iter().filter(|o| !o.enabled));
+
+    Ok(ordered
+        .into_iter()
+        .map(|output| {
+            let mirror = output
+                .mirror_of
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            MonitorCommand::Set {
+                name: output.name.trim().to_owned(),
+                width: (output.width > 0).then_some(output.width),
+                height: (output.height > 0).then_some(output.height),
+                refresh_mhz: (output.refresh_mhz > 0).then_some(output.refresh_mhz),
+                scale_120: (output.scale_120 > 0).then_some(output.scale_120),
+                transform: Some(output.transform % 4),
+                x: Some(output.x),
+                y: Some(output.y),
+                mirror_of: Some(mirror),
+                enabled: Some(output.enabled),
+            }
+        })
+        .collect())
+}
+
 /// Builds resolved [`KeybindEntry`] rows with active conflict annotations from `overrides`.
 #[must_use]
 pub fn resolve_keybind_entries(overrides: &KeybindOverrides) -> Vec<KeybindEntry> {
@@ -1416,7 +1551,7 @@ impl LiveSettingsHost {
             .and_then(toml::Value::as_integer)
             .and_then(|v| u16::try_from(v).ok())
         {
-            target.transition_mins = mins;
+            target.transition_mins = mins.min(MAX_NIGHT_LIGHT_TRANSITION_MINS);
         }
         if let Some(mode_tbl) = doc.get("mode").and_then(toml::Value::as_table) {
             if let Some(kind) = mode_tbl.get("kind").and_then(toml::Value::as_str) {
@@ -1436,14 +1571,16 @@ impl LiveSettingsHost {
             {
                 target.end_minute = end % 1440;
             }
-            if let Some(lat) = mode_tbl.get("latitude_deg").and_then(toml::Value::as_float)
+            if let Some(lat) = mode_tbl
+                .get("latitude_deg")
+                .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
                 && lat.is_finite()
             {
                 target.latitude_deg = Some(lat.clamp(-90.0, 90.0));
             }
             if let Some(lon) = mode_tbl
                 .get("longitude_deg")
-                .and_then(toml::Value::as_float)
+                .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
                 && lon.is_finite()
             {
                 target.longitude_deg = Some(lon.clamp(-180.0, 180.0));
@@ -2413,19 +2550,8 @@ impl KylverSettingsHost for LiveSettingsHost {
     }
 
     fn save_display_layout(&self, outputs: &[OutputSummary]) -> Result<(), String> {
-        for output in outputs {
-            let cmd = MonitorCommand::Set {
-                name: output.name.clone(),
-                width: (output.width > 0).then_some(output.width),
-                height: (output.height > 0).then_some(output.height),
-                refresh_mhz: (output.refresh_mhz > 0).then_some(output.refresh_mhz),
-                scale_120: (output.scale_120 > 0).then_some(output.scale_120),
-                transform: Some(output.transform % 4),
-                x: Some(output.x),
-                y: Some(output.y),
-                mirror_of: Some(output.mirror_of.clone().unwrap_or_default()),
-                enabled: Some(output.enabled),
-            };
+        let commands = order_display_layout_commands(outputs)?;
+        for cmd in commands {
             let _ = self.apply_monitor_command(cmd)?;
         }
         Ok(())
@@ -2458,8 +2584,6 @@ impl KylverSettingsHost for LiveSettingsHost {
     }
 
     fn set_night_light(&self, settings: &NightLightSettings) -> Result<NightLightSettings, String> {
-        let mode = settings.mode.trim().to_ascii_lowercase();
-        let temp_k = settings.target_night_kelvin.clamp(1700, 6500);
         let start_minute = settings.start_minute % 1440;
         let end_minute = settings.end_minute % 1440;
         let latitude_deg = settings
@@ -2470,46 +2594,30 @@ impl KylverSettingsHost for LiveSettingsHost {
             .longitude_deg
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(-180.0, 180.0));
+        let transition_mins = settings
+            .transition_mins
+            .min(MAX_NIGHT_LIGHT_TRANSITION_MINS);
 
-        let set_cmd = NightLightCommand::Set {
-            temperature_k: Some(temp_k),
-            mode: Some(if mode.is_empty() {
-                "manual".to_owned()
-            } else {
-                mode.clone()
-            }),
-            start_minute: Some(start_minute),
-            end_minute: Some(end_minute),
-            latitude_deg,
-            longitude_deg,
-            transition_mins: Some(settings.transition_mins),
-        };
-        match self.send_ipc(&ControlRequest::NightLight { command: set_cmd })? {
-            ControlResponse::Ok { .. } => {}
-            ControlResponse::Err { message } => return Err(message),
+        let commands = build_night_light_commands(settings);
+        let mut out = settings.clone();
+        for command in commands {
+            match self.send_ipc(&ControlRequest::NightLight { command })? {
+                ControlResponse::Ok {
+                    data: Some(val), ..
+                } => {
+                    if let Ok(snap) = serde_json::from_value::<NightLightSnapshot>(val) {
+                        out = NightLightSettings::from(snap);
+                    }
+                }
+                ControlResponse::Ok { data: None, .. } => {}
+                ControlResponse::Err { message } => return Err(message),
+            }
         }
-
-        let toggle_cmd = if settings.enabled && mode != "off" {
-            NightLightCommand::On
-        } else {
-            NightLightCommand::Off
-        };
-        let mut out = match self.send_ipc(&ControlRequest::NightLight {
-            command: toggle_cmd,
-        })? {
-            ControlResponse::Ok {
-                data: Some(val), ..
-            } => serde_json::from_value::<NightLightSnapshot>(val)
-                .map(NightLightSettings::from)
-                .unwrap_or_else(|_| settings.clone()),
-            ControlResponse::Ok { data: None, .. } => settings.clone(),
-            ControlResponse::Err { message } => return Err(message),
-        };
         out.start_minute = start_minute;
         out.end_minute = end_minute;
         out.latitude_deg = latitude_deg;
         out.longitude_deg = longitude_deg;
-        out.transition_mins = settings.transition_mins;
+        out.transition_mins = transition_mins;
         Ok(out)
     }
 
@@ -4270,12 +4378,7 @@ impl KylverSettingsHost for InMemorySettingsHost {
     }
 
     fn set_stay_awake(&self, enabled: bool) -> Result<(), String> {
-        let mut g = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.stay_awake = enabled;
-        Ok(())
+        self.power_set_stay_awake(enabled)
     }
 
     fn luau_configs(&self) -> Vec<LuauConfigEntry> {
@@ -4608,9 +4711,7 @@ impl KylverSettingsHost for InMemorySettingsHost {
     }
 
     fn save_display_layout(&self, outputs: &[OutputSummary]) -> Result<(), String> {
-        if outputs.is_empty() || !outputs.iter().any(|o| o.enabled) {
-            return Err("At least one display must remain enabled".to_owned());
-        }
+        let _ = order_display_layout_commands(outputs)?;
         let mut g = self
             .inner
             .lock()
@@ -4650,6 +4751,7 @@ impl KylverSettingsHost for InMemorySettingsHost {
     fn set_night_light(&self, settings: &NightLightSettings) -> Result<NightLightSettings, String> {
         let mut next = settings.clone();
         next.target_night_kelvin = next.target_night_kelvin.clamp(1700, 6500);
+        next.transition_mins = next.transition_mins.min(MAX_NIGHT_LIGHT_TRANSITION_MINS);
         next.start_minute %= 1440;
         next.end_minute %= 1440;
         next.latitude_deg = next
@@ -5875,5 +5977,223 @@ mod tests {
         host.clear_command_history()
             .expect("clear_command_history falls back to file path when IPC offline");
         assert!(CommandHistoryStore::load_from_path(&hist_path).is_empty());
+    }
+
+    #[test]
+    fn build_night_light_commands_separates_schedule_and_solar_and_clamps_transition() {
+        let base = NightLightSettings {
+            enabled: true,
+            active: true,
+            effective_kelvin: 3800,
+            target_night_kelvin: 3800,
+            mode: "manual".to_owned(),
+            start_minute: 1320,
+            end_minute: 420,
+            latitude_deg: Some(48.1351),
+            longitude_deg: Some(11.5820),
+            transition_mins: 900,
+            ..NightLightSettings::default()
+        };
+
+        // Manual mode: omits both schedule and solar args, clamps transition_mins to 720, no On.
+        let manual = build_night_light_commands(&base);
+        assert_eq!(manual.len(), 1);
+        assert_eq!(
+            manual[0],
+            NightLightCommand::Set {
+                temperature_k: Some(3800),
+                mode: Some("manual".to_owned()),
+                start_minute: None,
+                end_minute: None,
+                latitude_deg: None,
+                longitude_deg: None,
+                transition_mins: Some(720),
+            }
+        );
+
+        // Schedule mode: populates start/end only (strips lat/lon even when populated), no On.
+        let sched = build_night_light_commands(&NightLightSettings {
+            mode: "schedule".to_owned(),
+            transition_mins: 45,
+            ..base.clone()
+        });
+        assert_eq!(sched.len(), 1);
+        assert_eq!(
+            sched[0],
+            NightLightCommand::Set {
+                temperature_k: Some(3800),
+                mode: Some("schedule".to_owned()),
+                start_minute: Some(1320),
+                end_minute: Some(420),
+                latitude_deg: None,
+                longitude_deg: None,
+                transition_mins: Some(45),
+            }
+        );
+
+        // Auto-solar & solar modes: populates lat/lon only (strips start/end), no On.
+        for solar_mode in ["auto-solar", "solar"] {
+            let solar = build_night_light_commands(&NightLightSettings {
+                mode: solar_mode.to_owned(),
+                transition_mins: 30,
+                ..base.clone()
+            });
+            assert_eq!(solar.len(), 1);
+            assert_eq!(
+                solar[0],
+                NightLightCommand::Set {
+                    temperature_k: Some(3800),
+                    mode: Some(solar_mode.to_owned()),
+                    start_minute: None,
+                    end_minute: None,
+                    latitude_deg: Some(48.1351),
+                    longitude_deg: Some(11.5820),
+                    transition_mins: Some(30),
+                }
+            );
+        }
+
+        // Off mode: single Set { mode: Some("off") } with no redundant trailing Off.
+        let off = build_night_light_commands(&NightLightSettings {
+            enabled: false,
+            mode: "off".to_owned(),
+            transition_mins: 30,
+            ..base.clone()
+        });
+        assert_eq!(off.len(), 1);
+        assert_eq!(
+            off[0],
+            NightLightCommand::Set {
+                temperature_k: Some(3800),
+                mode: Some("off".to_owned()),
+                start_minute: None,
+                end_minute: None,
+                latitude_deg: None,
+                longitude_deg: None,
+                transition_mins: Some(30),
+            }
+        );
+
+        // Disabled while preserving a schedule mode: Set followed by a single Off.
+        let disabled_sched = build_night_light_commands(&NightLightSettings {
+            enabled: false,
+            mode: "schedule".to_owned(),
+            transition_mins: 30,
+            ..base
+        });
+        assert_eq!(disabled_sched.len(), 2);
+        assert_eq!(disabled_sched[1], NightLightCommand::Off);
+    }
+
+    #[test]
+    fn order_display_layout_commands_orders_safely_and_rejects_invalid_layouts() {
+        let make_out = |name: &str, enabled: bool, mirror_of: Option<&str>| OutputSummary {
+            name: name.to_owned(),
+            make: "Test".to_owned(),
+            model: "Panel".to_owned(),
+            serial: "SN-001".to_owned(),
+            description: "Test Panel".to_owned(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            transform: 0,
+            physical_width_mm: 527,
+            physical_height_mm: 296,
+            internal: false,
+            enabled,
+            focused: false,
+            mirror_of: mirror_of.map(str::to_owned),
+            available_modes: Vec::new(),
+            active_workspace: 1,
+            gamma_controlled: false,
+        };
+
+        // Swapping the active output: DP-1 (enabled independent) must be sent before eDP-1 (disabled).
+        let swapped = order_display_layout_commands(&[
+            make_out("eDP-1", false, None),
+            make_out("DP-1", true, None),
+        ])
+        .expect("valid active swap");
+        let names: Vec<&str> = swapped
+            .iter()
+            .filter_map(|cmd| match cmd {
+                MonitorCommand::Set { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["DP-1", "eDP-1"]);
+
+        // Swapping mirror roles + disabling third display:
+        // independent -> mirrored -> disabled.
+        let mirrored_swap = order_display_layout_commands(&[
+            make_out("HDMI-A-1", false, None),
+            make_out("eDP-1", true, Some("DP-1")),
+            make_out("DP-1", true, None),
+        ])
+        .expect("valid mirror swap");
+        let mirror_names: Vec<&str> = mirrored_swap
+            .iter()
+            .filter_map(|cmd| match cmd {
+                MonitorCommand::Set { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mirror_names, vec!["DP-1", "eDP-1", "HDMI-A-1"]);
+
+        // Reject empty, all-disabled, and all-mirrored layouts up front.
+        assert!(order_display_layout_commands(&[]).is_err());
+        assert!(
+            order_display_layout_commands(&[
+                make_out("eDP-1", false, None),
+                make_out("DP-1", false, None),
+            ])
+            .is_err()
+        );
+        assert!(
+            order_display_layout_commands(&[
+                make_out("eDP-1", true, Some("DP-1")),
+                make_out("DP-1", true, Some("eDP-1")),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn in_memory_set_stay_awake_and_integer_solar_toml_coordinates_stay_consistent() {
+        let mem = InMemorySettingsHost::new();
+        mem.set_stay_awake(true).expect("set_stay_awake");
+        let power = mem.load_power_lock();
+        assert!(power.stay_awake);
+        assert!(power.idle_monitor.as_ref().is_some_and(|m| m.stay_awake));
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+        let nl_path = paths
+            .shell_config
+            .as_deref()
+            .and_then(Path::parent)
+            .expect("config dir")
+            .join("night_light.toml");
+        fs::create_dir_all(nl_path.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &nl_path,
+            "enabled = true\nnight_temp_k = 4100\ntransition_mins = 999\n[mode]\nkind = \"auto-solar\"\nlatitude_deg = 52\nlongitude_deg = 13\n",
+        )
+        .expect("write night_light.toml");
+
+        let live = LiveSettingsHost::with_service_paths(
+            paths,
+            Some(tmp.path().join("config/keybinds.toml")),
+            tmp.path().join("missing.sock"),
+            None,
+        );
+        let displays = live.load_displays();
+        assert_eq!(displays.night_light.mode, "auto-solar");
+        assert_eq!(displays.night_light.latitude_deg, Some(52.0));
+        assert_eq!(displays.night_light.longitude_deg, Some(13.0));
+        assert_eq!(displays.night_light.transition_mins, 720);
     }
 }
