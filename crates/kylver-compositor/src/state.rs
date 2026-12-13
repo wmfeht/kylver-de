@@ -1,7 +1,7 @@
 //! Shared Smithay Wayland protocol state wired to [`kylver_core`].
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{BufRead, BufReader, Write},
     os::unix::{io::OwnedFd, net::UnixStream},
     path::{Path, PathBuf},
@@ -54,10 +54,11 @@ use smithay::{
         },
     },
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_drm_syncobj, delegate_fractional_scale, delegate_idle_inhibit, delegate_output,
-    delegate_pointer_constraints, delegate_primary_selection, delegate_relative_pointer,
-    delegate_seat, delegate_shm, delegate_single_pixel_buffer, delegate_viewporter,
-    delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_drm_syncobj, delegate_foreign_toplevel_list, delegate_fractional_scale,
+    delegate_idle_inhibit, delegate_output, delegate_pointer_constraints,
+    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
+    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
+    delegate_xdg_decoration, delegate_xdg_dialog, delegate_xdg_shell, delegate_xdg_system_bell,
     delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
     desktop::{
         PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
@@ -105,6 +106,7 @@ use smithay::{
         drm_syncobj::{
             DrmSyncPointSource, DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState,
         },
+        foreign_toplevel_list::{ForeignToplevelListHandler, ForeignToplevelListState},
         fractional_scale::{
             FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
         },
@@ -131,6 +133,7 @@ use smithay::{
             PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
             XdgShellState, XdgToplevelSurfaceData,
             decoration::{XdgDecorationHandler, XdgDecorationState},
+            dialog::{XdgDialogHandler, XdgDialogState},
         },
         shm::{ShmHandler, ShmState},
         single_pixel_buffer::{SinglePixelBufferState, get_single_pixel_buffer},
@@ -139,6 +142,7 @@ use smithay::{
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
         },
+        xdg_system_bell::{XdgSystemBellHandler, XdgSystemBellState},
         xwayland_keyboard_grab::XWaylandKeyboardGrabState,
         xwayland_shell::XWaylandShellState,
     },
@@ -149,6 +153,7 @@ use tracing::{debug, info, warn};
 use crate::{
     capture::{CaptureActionOutcome, CaptureManager},
     focus::FocusTarget,
+    foreign_toplevel::ForeignToplevelRegistry,
     gamma_control::{ColorControlArbiter, GammaControlState, OutputColorPlan, PendingGammaUpdate},
     idle::IdleTracker,
     monitors::{MonitorConfigStore, PendingOutputChange, SavedMonitorConfig},
@@ -172,6 +177,20 @@ pub use crate::syncobj::{SurfaceSyncPoints, vulkan_dmabuf_formats};
 
 /// Minimum number of workspace slots included in [`CompositorSnapshot`] broadcasts.
 const MIN_WORKSPACE_SLOTS: u32 = 5;
+
+/// Minimum elapsed time between accepted `xdg_system_bell_v1::ring` requests per client (or for
+/// unattributed / global visual bell pulses) to prevent bell storms from misbehaving clients.
+pub const BELL_MIN_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Visual decay duration for a compositor visual bell pulse.
+pub const VISUAL_BELL_DURATION: Duration = Duration::from_millis(180);
+
+/// Maximum parent/child traversal depth when resolving transitive `xdg_dialog_v1` modal chains
+/// (protects against pathological or cyclic parent graphs).
+const MAX_MODAL_CHAIN_DEPTH: usize = 32;
+
+/// Maximum number of active per-client entries retained in the system bell rate-limit map.
+const MAX_BELL_RATE_LIMIT_CLIENTS: usize = 256;
 
 /// Classification of the `wl_surface::attach` buffer assignment pending on the current commit,
 /// recorded in a pre-commit hook before `pending` merges into `current`.
@@ -553,6 +572,26 @@ pub struct KylverState {
     pub xdg_shell_state: XdgShellState,
     /// `zxdg_decoration_manager_v1` global state.
     pub xdg_decoration_state: XdgDecorationState,
+    /// `xdg_wm_dialog_v1` global state for modal dialog hints.
+    pub xdg_dialog_state: XdgDialogState,
+    /// `xdg_system_bell_v1` global state for client system bell requests.
+    pub xdg_system_bell_state: XdgSystemBellState,
+    /// `ext_foreign_toplevel_list_v1` global state (filtered to non-sandboxed clients).
+    pub foreign_toplevel_list: ForeignToplevelListState,
+    /// Registry mapping managed [`WindowId`]s to their `ext_foreign_toplevel_handle_v1` handles.
+    pub foreign_toplevels: ForeignToplevelRegistry,
+    /// Set of currently modal `xdg_dialog_v1` managed windows.
+    pub modal_windows: HashSet<WindowId>,
+    /// Timestamp of the most recent visual bell pulse (for scene flash and shell hooks).
+    pub last_visual_bell: Option<Instant>,
+    /// Cumulative number of accepted `xdg_system_bell_v1::ring` requests.
+    system_bell_count: u64,
+    /// Latest pending system bell notification `(Option<WindowId>)` awaiting shell/audio pickup.
+    pending_bell_event: Option<Option<WindowId>>,
+    /// Bounded per-client timestamps enforcing [`BELL_MIN_INTERVAL`] rate-limiting.
+    bell_last_ring_by_client: HashMap<ClientId, Instant>,
+    /// Timestamp of the most recent unattributed (`surface: None`) system bell ring.
+    bell_last_unattributed_ring: Option<Instant>,
     /// `wl_shm` global state.
     pub shm_state: ShmState,
     /// `zwp_linux_dmabuf_v1` global state (enabled by GPU-backed backends).
@@ -831,6 +870,13 @@ impl KylverState {
         let compositor_state = CompositorState::new_v6::<Self>(&display_handle);
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
+        let xdg_dialog_state = XdgDialogState::new::<Self>(&display_handle);
+        let xdg_system_bell_state = XdgSystemBellState::new::<Self>(&display_handle);
+        let foreign_toplevel_list =
+            ForeignToplevelListState::new_with_filter::<Self>(&display_handle, |client| {
+                !client_is_sandboxed(client)
+            });
+        let foreign_toplevels = ForeignToplevelRegistry::new();
         let shm_state = ShmState::new::<Self>(&display_handle, Vec::new());
         let dmabuf_state = DmabufState::new();
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
@@ -974,6 +1020,16 @@ impl KylverState {
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
+            xdg_dialog_state,
+            xdg_system_bell_state,
+            foreign_toplevel_list,
+            foreign_toplevels,
+            modal_windows: HashSet::new(),
+            last_visual_bell: None,
+            system_bell_count: 0,
+            pending_bell_event: None,
+            bell_last_ring_by_client: HashMap::new(),
+            bell_last_unattributed_ring: None,
             shm_state,
             dmabuf_state,
             dmabuf_global: None,
@@ -1202,7 +1258,14 @@ impl KylverState {
 
     /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
     /// layout plugin and executes emitted [`Effect`]s.
-    pub fn dispatch(&mut self, action: Action) {
+    pub fn dispatch(&mut self, mut action: Action) {
+        if !self.core.is_locked()
+            && let Action::FocusWindow { id } = action
+            && let Some(modal_id) = self.topmost_modal_descendant(id)
+        {
+            action = Action::FocusWindow { id: modal_id };
+            self.record_visual_bell_pulse(Instant::now());
+        }
         let was_overview = self.core.is_overview_active();
         let entering_overview =
             !was_overview && matches!(action, Action::OpenOverview | Action::ToggleOverview);
@@ -1278,6 +1341,20 @@ impl KylverState {
         );
         for effect in effects {
             self.execute_effect(effect);
+        }
+        if !self.core.is_locked()
+            && !self.core.is_overview_active()
+            && let Some(focused) = self.core.focused_window()
+            && let Some(modal_id) = self.topmost_modal_descendant(focused)
+        {
+            let modal_effects = kylver_core::reduce_with_layout(
+                &mut self.core,
+                Action::FocusWindow { id: modal_id },
+                Some(&mut self.layout_registry),
+            );
+            for effect in modal_effects {
+                self.execute_effect(effect);
+            }
         }
         let now_overview = self.core.is_overview_active();
         if was_overview != now_overview
@@ -1382,6 +1459,7 @@ impl KylverState {
             return false;
         };
         let (app_id, title) = managed_window_metadata(managed);
+        self.foreign_toplevels.update_metadata(id, &title, &app_id);
         let changed = self
             .core
             .window(id)
@@ -2365,7 +2443,8 @@ impl KylverState {
         let ssd_anim = self
             .ssd_engine
             .tick(dt, snap.tokens.motion.animations_enabled);
-        pose_anim || ssd_anim
+        let bell_anim = self.visual_bell_alpha(now) > 0.0;
+        pose_anim || ssd_anim || bell_anim
     }
 
     /// Evaluates active `.luau` window decoration rules for every visible window (including
@@ -2451,10 +2530,9 @@ impl KylverState {
     }
 
     fn window_at_visual(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
-        if let Some(hit) = self.reconciler.window_at(px, py) {
-            return Some(hit);
-        }
-        if let Some(hit) = self.core.window_at(px, py) {
+        let mut best = if let Some(hit) = self.reconciler.window_at(px, py) {
+            Some(hit)
+        } else if let Some(hit) = self.core.window_at(px, py) {
             let on_non_focused_ws = self
                 .core
                 .window(hit.0)
@@ -2463,10 +2541,431 @@ impl KylverState {
                 || (!self.reconciler.is_workspace_sliding()
                     && self.reconciler.visible_windows(&self.core).is_empty())
             {
-                return Some(hit);
+                Some(hit)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if !self.modal_windows.is_empty() && !self.reconciler.is_workspace_sliding() {
+            let mut best_key = best.map(|(id, _, _)| {
+                let z = self
+                    .visual_pose(id)
+                    .map_or(0, |pose| self.effective_modal_z_index(id, pose.z_index));
+                (z, id)
+            });
+            for &modal_id in &self.modal_windows {
+                let Some(win) = self.core.window(modal_id) else {
+                    continue;
+                };
+                if !self.core.is_workspace_visible(win.workspace) {
+                    continue;
+                }
+                let Some(pose) = self.visual_pose(modal_id) else {
+                    continue;
+                };
+                if pose.hidden || pose.opacity <= 0.01 {
+                    continue;
+                }
+                let vis_w = (pose.rect.width * pose.scale).max(1.0);
+                let vis_h = (pose.rect.height * pose.scale).max(1.0);
+                let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
+                let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
+                if px < vis_x || py < vis_y || px >= vis_x + vis_w || py >= vis_y + vis_h {
+                    continue;
+                }
+                let key = (
+                    self.effective_modal_z_index(modal_id, pose.z_index),
+                    modal_id,
+                );
+                if best_key.is_none_or(|cur| key > cur) {
+                    best_key = Some(key);
+                    best = Some((modal_id, vis_x, vis_y));
+                }
             }
         }
+
+        best
+    }
+
+    /// Returns the immediate managed parent [`WindowId`] of a Wayland `xdg_toplevel` window, if
+    /// `xdg_toplevel::set_parent` points to a distinct live managed window.
+    #[must_use]
+    pub fn modal_parent_window(&self, window_id: WindowId) -> Option<WindowId> {
+        let ManagedWindow::Wayland(toplevel) = self.windows.get(&window_id)? else {
+            return None;
+        };
+        let parent_surface = toplevel.parent()?;
+        let parent_id = *self.surface_to_window.get(&parent_surface.id())?;
+        (parent_id != window_id && self.core.window(parent_id).is_some()).then_some(parent_id)
+    }
+
+    /// Resolves the topmost active mapped `xdg_dialog_v1` modal descendant of `window_id` on the
+    /// same workspace (walking transitive modal chains with bounded depth and cycle protection).
+    ///
+    /// Returns `None` if `window_id` has no active modal children on its workspace.
+    #[must_use]
+    pub fn topmost_modal_descendant(&self, window_id: WindowId) -> Option<WindowId> {
+        if self.modal_windows.is_empty() {
+            return None;
+        }
+        let parent_ws = self.core.window(window_id)?.workspace;
+        let mut visited = [WindowId(0); MAX_MODAL_CHAIN_DEPTH];
+        visited[0] = window_id;
+        let mut visited_len = 1usize;
+
+        let mut current = window_id;
+        let mut deepest: Option<WindowId> = None;
+
+        for _ in 0..MAX_MODAL_CHAIN_DEPTH {
+            let mut next_child: Option<(i32, WindowId)> = None;
+            for &candidate in &self.modal_windows {
+                if visited[..visited_len].contains(&candidate) {
+                    continue;
+                }
+                let Some(win) = self.core.window(candidate) else {
+                    continue;
+                };
+                if win.workspace != parent_ws {
+                    continue;
+                }
+                if self.modal_parent_window(candidate) != Some(current) {
+                    continue;
+                }
+                let z = self
+                    .visual_pose(candidate)
+                    .map_or(win.desired_pose.z_index, |pose| pose.z_index);
+                if next_child.is_none_or(|cur| (z, candidate) > cur) {
+                    next_child = Some((z, candidate));
+                }
+            }
+
+            let Some((_, child_id)) = next_child else {
+                break;
+            };
+            deepest = Some(child_id);
+            if visited_len >= MAX_MODAL_CHAIN_DEPTH {
+                break;
+            }
+            visited[visited_len] = child_id;
+            visited_len += 1;
+            current = child_id;
+        }
+
+        deepest
+    }
+
+    /// Returns `true` when `window_id` currently has at least one active mapped modal child on
+    /// the same workspace (used for parent dim scrims and focus interception).
+    #[must_use]
+    pub fn has_active_modal_child(&self, window_id: WindowId) -> bool {
+        self.topmost_modal_descendant(window_id).is_some()
+    }
+
+    /// Computes the effective stacking `z_index` for `win_id`, guaranteeing that every active
+    /// `xdg_dialog_v1` modal dialog stacks strictly above its parent (including fullscreen or
+    /// floating parents and transitive modal chains) with zero heap allocation and cycle safety.
+    #[must_use]
+    pub(crate) fn effective_modal_z_index(&self, win_id: WindowId, base_z: i32) -> i32 {
+        if self.modal_windows.is_empty() || !self.modal_windows.contains(&win_id) {
+            return base_z;
+        }
+        let Some(win_ws) = self.core.window(win_id).map(|w| w.workspace) else {
+            return base_z;
+        };
+
+        let mut chain = [(win_id, base_z); MAX_MODAL_CHAIN_DEPTH];
+        let mut len = 1usize;
+        let mut cursor = win_id;
+
+        while len < MAX_MODAL_CHAIN_DEPTH {
+            let Some(parent_id) = self.modal_parent_window(cursor) else {
+                break;
+            };
+            if chain[..len].iter().any(|&(seen, _)| seen == parent_id) {
+                break;
+            }
+            let Some(parent_win) = self.core.window(parent_id) else {
+                break;
+            };
+            if parent_win.workspace != win_ws {
+                break;
+            }
+            let parent_z = self
+                .visual_pose(parent_id)
+                .map_or(parent_win.desired_pose.z_index, |pose| pose.z_index);
+            chain[len] = (parent_id, parent_z);
+            len += 1;
+            cursor = parent_id;
+            if !self.modal_windows.contains(&parent_id) {
+                break;
+            }
+        }
+
+        // Walk from root-most ancestor back down to `win_id`, ensuring each modal child exceeds
+        // its parent's effective z-index by at least 1.
+        let mut effective = chain[len - 1].1;
+        for idx in (0..len - 1).rev() {
+            effective = chain[idx].1.max(effective.saturating_add(1));
+        }
+        effective
+    }
+
+    fn usable_rect_for_window(&self, win_id: WindowId) -> Rect {
+        self.core
+            .output_for_window(win_id)
+            .and_then(|oid| self.core.output(oid))
+            .map(kylver_core::OutputCoreState::usable_global_rect)
+            .unwrap_or_else(|| {
+                let out = self.core.output_size();
+                let top = self.core.top_inset();
+                Rect::new(
+                    0.0,
+                    top as f32,
+                    (out.width as f32).max(1.0),
+                    ((out.height - top).max(1)) as f32,
+                )
+            })
+    }
+
+    fn apply_modal_presentation(&mut self, id: WindowId, toplevel: &ToplevelSurface) {
+        let Some(win) = self.core.window(id) else {
+            return;
+        };
+        let usable = self.usable_rect_for_window(id);
+        let parent_id = self.modal_parent_window(id);
+        let anchor_rect = parent_id
+            .and_then(|pid| self.visual_pose(pid))
+            .map_or(usable, |pose| pose.rect);
+
+        let insets = crate::ssd_input::floating_window_ssd_insets(
+            self,
+            id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let extra_w = insets.left + insets.right;
+        let extra_h = insets.top + insets.bottom;
+        let max_w = usable.width.max(160.0);
+        let max_h = usable.height.max(100.0);
+
+        let (desired_w, desired_h) =
+            if win.committed_size.width > 0 && win.committed_size.height > 0 {
+                (
+                    win.committed_size.width as f32 + extra_w,
+                    win.committed_size.height as f32 + extra_h,
+                )
+            } else if let Some(existing) = win.floating_rect
+                && existing.width >= 160.0
+                && existing.height >= 100.0
+            {
+                (existing.width, existing.height)
+            } else {
+                let hinted_min = with_states(toplevel.wl_surface(), |states| {
+                    let mut guard = states.cached_state.get::<SurfaceCachedState>();
+                    let cur = guard.current();
+                    (cur.min_size.w > 0 && cur.min_size.h > 0).then_some((
+                        cur.min_size.w as f32 + extra_w,
+                        cur.min_size.h as f32 + extra_h,
+                    ))
+                });
+                hinted_min.unwrap_or_else(|| {
+                    (
+                        (anchor_rect.width * 0.5).clamp(360.0, 640.0),
+                        (anchor_rect.height * 0.5).clamp(240.0, 440.0),
+                    )
+                })
+            };
+
+        let w = desired_w.clamp(160.0, max_w);
+        let h = desired_h.clamp(100.0, max_h);
+        let raw_x = anchor_rect.x + (anchor_rect.width - w) * 0.5;
+        let raw_y = anchor_rect.y + (anchor_rect.height - h) * 0.5;
+        let max_x = (usable.x + usable.width - w).max(usable.x);
+        let max_y = (usable.y + usable.height - h).max(usable.y);
+        let x = raw_x.clamp(usable.x, max_x);
+        let y = raw_y.clamp(usable.y, max_y);
+
+        self.dispatch(Action::SetFloatingRect {
+            id,
+            rect: Rect::new(x, y, w, h),
+        });
+        if !self.core.is_locked() {
+            self.dispatch(Action::FocusWindow { id });
+        }
+        self.decorations_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    fn restore_focus_after_modal(&mut self, parent_id: Option<WindowId>) {
+        if self.core.is_locked() {
+            return;
+        }
+        if let Some(pid) = parent_id
+            && self
+                .core
+                .window(pid)
+                .is_some_and(|w| self.core.is_workspace_visible(w.workspace))
+        {
+            let target = self.topmost_modal_descendant(pid).unwrap_or(pid);
+            self.dispatch(Action::FocusWindow { id: target });
+        }
+        self.decorations_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    fn redirect_focus_to_modal(&mut self, modal_id: WindowId, serial: Serial) {
+        if self.core.is_locked() {
+            return;
+        }
+        self.dispatch(Action::FocusWindow { id: modal_id });
+        self.record_visual_bell_pulse(Instant::now());
+        let expected = self.focused_window_target();
+        if self.shell.exclusive_keyboard_surface().is_none()
+            && self.keyboard.current_focus() != expected
+        {
+            let keyboard = self.keyboard.clone();
+            keyboard.set_focus(self, expected, serial);
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Returns the timestamp of the most recent visual bell pulse, if any.
+    #[must_use]
+    pub const fn last_visual_bell(&self) -> Option<Instant> {
+        self.last_visual_bell
+    }
+
+    /// Returns the cumulative number of accepted `xdg_system_bell_v1::ring` requests.
+    #[must_use]
+    pub const fn system_bell_count(&self) -> u64 {
+        self.system_bell_count
+    }
+
+    /// Drains the most recent pending system bell event (`Some(target_window_id)`) for
+    /// `kylver-shell` or an audio bridge to trigger an audible system bell when configured.
+    pub fn take_pending_bell_event(&mut self) -> Option<Option<WindowId>> {
+        self.pending_bell_event.take()
+    }
+
+    /// Computes the normalized visual bell flash intensity in `0.0..=1.0` at `now` (decays
+    /// smoothly to `0.0` over [`VISUAL_BELL_DURATION`], and returns `0.0` while session-locked).
+    #[must_use]
+    pub fn visual_bell_alpha(&self, now: Instant) -> f32 {
+        if self.core.is_locked() {
+            return 0.0;
+        }
+        let Some(started) = self.last_visual_bell else {
+            return 0.0;
+        };
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed >= VISUAL_BELL_DURATION {
+            return 0.0;
+        }
+        let t = elapsed.as_secs_f32() / VISUAL_BELL_DURATION.as_secs_f32();
+        (1.0 - t).clamp(0.0, 1.0)
+    }
+
+    fn record_visual_bell_pulse(&mut self, now: Instant) {
+        if self.core.is_locked() {
+            return;
+        }
+        if self
+            .last_visual_bell
+            .is_some_and(|prev| now.saturating_duration_since(prev) < BELL_MIN_INTERVAL)
+        {
+            return;
+        }
+        self.last_visual_bell = Some(now);
+        self.needs_redraw = true;
+    }
+
+    fn resolve_surface_window_id(&self, surface: &WlSurface) -> Option<WindowId> {
+        let mut current = surface.clone();
+        for _ in 0..MAX_MODAL_CHAIN_DEPTH {
+            if let Some(&id) = self.surface_to_window.get(&current.id()) {
+                return Some(id);
+            }
+            let Some(parent) = get_parent(&current) else {
+                break;
+            };
+            if parent.id() == current.id() {
+                break;
+            }
+            current = parent;
+        }
         None
+    }
+
+    /// Handles an `xdg_system_bell_v1::ring` request at an explicit monotonic timestamp `now`,
+    /// enforcing session-lock gating, per-client / unattributed [`BELL_MIN_INTERVAL`] rate
+    /// limiting, background-window urgency marking, and visual/shell bell hooks.
+    ///
+    /// Returns `true` when the bell was accepted (not locked and not rate-limited).
+    pub(crate) fn ring_system_bell_at(
+        &mut self,
+        surface: Option<&WlSurface>,
+        now: Instant,
+    ) -> bool {
+        if self.core.is_locked() {
+            return false;
+        }
+
+        // Prune expired rate-limit entries so disconnected or idle clients never accumulate.
+        self.bell_last_ring_by_client
+            .retain(|_, ts| now.saturating_duration_since(*ts) < BELL_MIN_INTERVAL);
+
+        let client_id = surface.and_then(|wl| {
+            wl.client()
+                .or_else(|| self.display_handle.get_client(wl.id()).ok())
+                .map(|c| c.id())
+        });
+
+        if let Some(cid) = client_id {
+            if self
+                .bell_last_ring_by_client
+                .get(&cid)
+                .is_some_and(|prev| now.saturating_duration_since(*prev) < BELL_MIN_INTERVAL)
+            {
+                return false;
+            }
+            if self.bell_last_ring_by_client.len() >= MAX_BELL_RATE_LIMIT_CLIENTS
+                && let Some(oldest_key) = self
+                    .bell_last_ring_by_client
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+            {
+                self.bell_last_ring_by_client.remove(&oldest_key);
+            }
+            self.bell_last_ring_by_client.insert(cid, now);
+        } else {
+            if self
+                .bell_last_unattributed_ring
+                .is_some_and(|prev| now.saturating_duration_since(prev) < BELL_MIN_INTERVAL)
+            {
+                return false;
+            }
+            self.bell_last_unattributed_ring = Some(now);
+        }
+
+        let target_window = surface.and_then(|wl| self.resolve_surface_window_id(wl));
+        if let Some(id) = target_window {
+            let is_focused_visible = self.core.focused_window() == Some(id)
+                && self
+                    .core
+                    .window(id)
+                    .is_some_and(|w| self.core.is_workspace_visible(w.workspace));
+            if !is_focused_visible {
+                self.dispatch(Action::SetUrgent { id, urgent: true });
+            }
+        }
+
+        self.system_bell_count = self.system_bell_count.saturating_add(1);
+        self.pending_bell_event = Some(target_window);
+        self.record_visual_bell_pulse(now);
+        true
     }
 
     /// Polls the filesystem watcher (throttled to ~4 Hz) and live-reloads `.luau` layout and
@@ -4326,7 +4825,11 @@ impl KylverState {
         if self.popup_surface_under_pointer().is_some() {
             return;
         }
-        self.dispatch(Action::FocusWindow { id: win_id });
+        let target_id = self.topmost_modal_descendant(win_id).unwrap_or(win_id);
+        if self.core.focused_window() == Some(target_id) {
+            return;
+        }
+        self.dispatch(Action::FocusWindow { id: target_id });
         let expected = self.focused_window_target();
         if self.shell.exclusive_keyboard_surface().is_none()
             && self.keyboard.current_focus() != expected
@@ -4991,6 +5494,10 @@ impl KylverState {
                     && (button == BTN_LEFT || button == BTN_RIGHT)
                     && let Some((win_id, _, _)) = self.window_at_visual(px, py)
                 {
+                    if let Some(modal_id) = self.topmost_modal_descendant(win_id) {
+                        self.redirect_focus_to_modal(modal_id, serial);
+                        return;
+                    }
                     if button == BTN_LEFT {
                         self.dispatch(Action::BeginMove {
                             window: win_id,
@@ -5010,6 +5517,10 @@ impl KylverState {
                     && self.popup_surface_under_pointer().is_none()
                     && let Some((win_id, _, _)) = self.window_at_visual(px, py)
                 {
+                    if let Some(modal_id) = self.topmost_modal_descendant(win_id) {
+                        self.redirect_focus_to_modal(modal_id, serial);
+                        return;
+                    }
                     self.dispatch(Action::FocusWindow { id: win_id });
                     // Clicking a managed window while an OnDemand shell panel held keyboard focus
                     // or an X11 window drifted out of focus restores keyboard focus cleanly.
@@ -5555,8 +6066,9 @@ impl KylverState {
             if pose.hidden || (pose.opacity <= 0.01 && w.desired_pose.opacity <= 0.01) {
                 continue;
             }
+            let effective_z = self.effective_modal_z_index(win_id, pose.z_index);
             if let Some((best_z, best_id, ..)) = best
-                && (pose.z_index, win_id) <= (best_z, best_id)
+                && (effective_z, win_id) <= (best_z, best_id)
             {
                 continue;
             }
@@ -5579,7 +6091,7 @@ impl KylverState {
             {
                 continue;
             }
-            best = Some((pose.z_index, win_id, vis_x, vis_y, pose.scale));
+            best = Some((effective_z, win_id, vis_x, vis_y, pose.scale));
         }
 
         if let Some((_, win_id, vis_x, vis_y, scale)) = best
@@ -6285,18 +6797,37 @@ impl XdgShellHandler for KylverState {
         self.enter_surface_on_focused_output(&wl_surface);
         self.windows.insert(id, ManagedWindow::Wayland(surface));
         self.surface_to_window.insert(wl_id, id);
+        let (app_id, title) = self
+            .windows
+            .get(&id)
+            .map(managed_window_metadata)
+            .unwrap_or_default();
         info!(?id, "new xdg_toplevel");
         self.dispatch(Action::WindowAdded { id });
+        self.foreign_toplevels
+            .register::<Self>(&mut self.foreign_toplevel_list, id, title, app_id);
         self.sync_window_output_membership(id);
         let _ = self.sync_window_metadata(id);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl_id = surface.wl_surface().id();
-        if let Some(id) = self.surface_to_window.remove(&wl_id) {
+        if let Some(id) = self.surface_to_window.get(&wl_id).copied() {
+            let was_modal = self.modal_windows.remove(&id);
+            let modal_parent = if was_modal {
+                self.modal_parent_window(id)
+            } else {
+                None
+            };
+            self.surface_to_window.remove(&wl_id);
             self.windows.remove(&id);
+            self.foreign_toplevels
+                .remove(&mut self.foreign_toplevel_list, id);
             info!(?id, "xdg_toplevel destroyed");
             self.dispatch(Action::WindowRemoved { id });
+            if was_modal {
+                self.restore_focus_after_modal(modal_parent);
+            }
         }
         if !self.rune_surfaces.prune_dead_surfaces().is_empty() {
             self.needs_redraw = true;
@@ -6448,11 +6979,69 @@ impl XdgShellHandler for KylverState {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        surface.send_configure();
+        let configured = if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+            let before = self.core.window(id).map(|w| {
+                (
+                    w.configured_size,
+                    w.activated,
+                    w.configured_tiled,
+                    w.configured_fullscreen,
+                    w.configured_maximized,
+                )
+            });
+            self.dispatch(Action::SetMaximized {
+                id,
+                maximized: true,
+            });
+            let after = self.core.window(id).map(|w| {
+                (
+                    w.configured_size,
+                    w.activated,
+                    w.configured_tiled,
+                    w.configured_fullscreen,
+                    w.configured_maximized,
+                )
+            });
+            before != after
+        } else {
+            false
+        };
+        if !configured {
+            surface.send_configure();
+        }
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        surface.send_configure();
+        let configured = if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+            let before = self.core.window(id).map(|w| {
+                (
+                    w.configured_size,
+                    w.activated,
+                    w.configured_tiled,
+                    w.configured_fullscreen,
+                    w.configured_maximized,
+                )
+            });
+            self.dispatch(Action::SetMaximized {
+                id,
+                maximized: false,
+            });
+            let after = self.core.window(id).map(|w| {
+                (
+                    w.configured_size,
+                    w.activated,
+                    w.configured_tiled,
+                    w.configured_fullscreen,
+                    w.configured_maximized,
+                )
+            });
+            before != after
+        } else {
+            false
+        };
+        if !configured {
+            surface.send_configure();
+        }
     }
 
     fn fullscreen_request(
@@ -6493,6 +7082,43 @@ impl XdgShellHandler for KylverState {
             return;
         }
         self.push_shell_state_snapshot();
+    }
+
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id())
+            && self.modal_windows.contains(&id)
+        {
+            self.apply_modal_presentation(id, &surface);
+        }
+    }
+}
+
+impl XdgDialogHandler for KylverState {
+    fn modal_changed(&mut self, toplevel: ToplevelSurface, is_modal: bool) {
+        let Some(&id) = self.surface_to_window.get(&toplevel.wl_surface().id()) else {
+            return;
+        };
+        if is_modal {
+            self.modal_windows.insert(id);
+            self.apply_modal_presentation(id, &toplevel);
+        } else {
+            let parent_id = self.modal_parent_window(id);
+            if self.modal_windows.remove(&id) {
+                self.restore_focus_after_modal(parent_id);
+            }
+        }
+    }
+}
+
+impl XdgSystemBellHandler for KylverState {
+    fn ring(&mut self, surface: Option<WlSurface>) {
+        let _ = self.ring_system_bell_at(surface.as_ref(), Instant::now());
+    }
+}
+
+impl ForeignToplevelListHandler for KylverState {
+    fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
+        &mut self.foreign_toplevel_list
     }
 }
 
@@ -6782,6 +7408,9 @@ delegate_drm_syncobj!(KylverState);
 delegate_output!(KylverState);
 delegate_xdg_shell!(KylverState);
 delegate_xdg_decoration!(KylverState);
+delegate_xdg_dialog!(KylverState);
+delegate_xdg_system_bell!(KylverState);
+delegate_foreign_toplevel_list!(KylverState);
 delegate_seat!(KylverState);
 delegate_data_device!(KylverState);
 delegate_primary_selection!(KylverState);
@@ -8930,5 +9559,619 @@ mod tests {
                 .expect("w1")
                 .urgent
         );
+    }
+
+    #[derive(Default)]
+    struct DesktopProtoClient {
+        compositor: Option<wayland_client::protocol::wl_compositor::WlCompositor>,
+        wm_base: Option<wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase>,
+        wm_dialog:
+            Option<wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1>,
+        system_bell: Option<
+            wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1,
+        >,
+        configure_count: usize,
+        last_size: (i32, i32),
+        last_states: Vec<u32>,
+    }
+
+    impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()>
+        for DesktopProtoClient
+    {
+        fn event(
+            state: &mut Self,
+            registry: &wayland_client::protocol::wl_registry::WlRegistry,
+            event: wayland_client::protocol::wl_registry::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            qh: &wayland_client::QueueHandle<Self>,
+        ) {
+            if let wayland_client::protocol::wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                    }
+                    "xdg_wm_dialog_v1" => {
+                        state.wm_dialog = Some(registry.bind(name, version.min(1), qh, ()));
+                    }
+                    "xdg_system_bell_v1" => {
+                        state.system_bell = Some(registry.bind(name, version.min(1), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl wayland_client::Dispatch<wayland_client::protocol::wl_compositor::WlCompositor, ()>
+        for DesktopProtoClient
+    {
+        fn event(
+            _: &mut Self,
+            _: &wayland_client::protocol::wl_compositor::WlCompositor,
+            _: wayland_client::protocol::wl_compositor::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl wayland_client::Dispatch<wayland_client::protocol::wl_surface::WlSurface, ()>
+        for DesktopProtoClient
+    {
+        fn event(
+            _: &mut Self,
+            _: &wayland_client::protocol::wl_surface::WlSurface,
+            _: wayland_client::protocol::wl_surface::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl wayland_client::Dispatch<wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase, ()>
+        for DesktopProtoClient
+    {
+        fn event(
+            _: &mut Self,
+            wm_base: &wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase,
+            event: wayland_protocols::xdg::shell::client::xdg_wm_base::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+            if let wayland_protocols::xdg::shell::client::xdg_wm_base::Event::Ping { serial } =
+                event
+            {
+                wm_base.pong(serial);
+            }
+        }
+    }
+    impl
+        wayland_client::Dispatch<wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface, ()>
+        for DesktopProtoClient
+    {
+        fn event(
+            state: &mut Self,
+            xdg_surf: &wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface,
+            event: wayland_protocols::xdg::shell::client::xdg_surface::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+            if let wayland_protocols::xdg::shell::client::xdg_surface::Event::Configure { serial } =
+                event
+            {
+                xdg_surf.ack_configure(serial);
+                state.configure_count += 1;
+            }
+        }
+    }
+    impl
+        wayland_client::Dispatch<
+            wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel,
+            (),
+        > for DesktopProtoClient
+    {
+        fn event(
+            state: &mut Self,
+            _: &wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel,
+            event: wayland_protocols::xdg::shell::client::xdg_toplevel::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+            if let wayland_protocols::xdg::shell::client::xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } = event
+            {
+                state.last_size = (width, height);
+                state.last_states = states
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
+                    .collect();
+            }
+        }
+    }
+    impl
+        wayland_client::Dispatch<
+            wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1,
+            (),
+        > for DesktopProtoClient
+    {
+        fn event(
+            _: &mut Self,
+            _: &wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1,
+            _: wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl
+        wayland_client::Dispatch<
+            wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1,
+            (),
+        > for DesktopProtoClient
+    {
+        fn event(
+            _: &mut Self,
+            _: &wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1,
+            _: wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl
+        wayland_client::Dispatch<
+            wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1,
+            (),
+        > for DesktopProtoClient
+    {
+        fn event(
+            _: &mut Self,
+            _: &wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1,
+            _: wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    fn pump_desktop_proto(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        conn: &wayland_client::Connection,
+        queue: &mut wayland_client::EventQueue<DesktopProtoClient>,
+        client: &mut DesktopProtoClient,
+    ) {
+        for _ in 0..5 {
+            let _ = conn.flush();
+            display.dispatch_clients(state).expect("dispatch server");
+            display.flush_clients().expect("flush server");
+            if let Some(guard) = queue.prepare_read() {
+                let _ = guard.read();
+            }
+            queue.dispatch_pending(client).expect("dispatch client");
+        }
+    }
+
+    #[test]
+    fn wayland_toplevel_maximize_and_unmaximize_configure_state_and_restore_rect() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-wayland-maximize-test".to_owned(),
+            Size::new(1600, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.dispatch(Action::SetTopInset(36));
+
+        let (srv, cli) = UnixStream::pair().expect("pair");
+        let _server_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = wayland_client::Connection::from_socket(cli).expect("connect");
+        let mut queue = conn.new_event_queue::<DesktopProtoClient>();
+        let qh = queue.handle();
+        let mut client = DesktopProtoClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let surf = compositor.create_surface(&qh, ());
+        let xdg_surf = wm_base.get_xdg_surface(&surf, &qh, ());
+        let toplevel = xdg_surf.get_toplevel(&qh, ());
+        surf.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let win_id = *state.windows.keys().next().expect("toplevel registered");
+        let original_rect = Rect::new(180.0, 120.0, 640.0, 420.0);
+        state.dispatch(Action::SetFloatingRect {
+            id: win_id,
+            rect: original_rect,
+        });
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let maximized_state_code = u32::from(xdg_toplevel::State::Maximized);
+        assert!(!client.last_states.contains(&maximized_state_code));
+
+        // Client requests `xdg_toplevel::set_maximized`.
+        let cfg_before = client.configure_count;
+        toplevel.set_maximized();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let win = state.core.window(win_id).expect("win");
+        assert!(win.maximized);
+        assert_eq!(win.pre_maximize_floating_rect, Some(original_rect));
+        assert_eq!(win.desired_pose.rect, Rect::new(0.0, 36.0, 1600.0, 864.0));
+        assert!(client.configure_count > cfg_before);
+        assert!(
+            client.last_states.contains(&maximized_state_code),
+            "xdg_toplevel::configure must advertise State::Maximized"
+        );
+        // Titlebar SSD insets remain reserved on maximized floating windows.
+        let insets = crate::ssd_input::desired_window_content_insets(
+            &state,
+            win_id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        assert!(
+            insets.top > 0.0,
+            "maximized floating window must retain titlebar inset"
+        );
+        assert_eq!(
+            client.last_size,
+            (
+                (1600.0 - insets.left - insets.right).round() as i32,
+                (864.0 - insets.top - insets.bottom).round() as i32,
+            )
+        );
+
+        // Redundant `set_maximized` MUST still send a configure (xdg-shell contract) without
+        // clobbering `pre_maximize_floating_rect`.
+        let cfg_redundant = client.configure_count;
+        toplevel.set_maximized();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            client.configure_count > cfg_redundant,
+            "redundant maximize_request must still emit xdg_surface::configure"
+        );
+        assert_eq!(
+            state
+                .core
+                .window(win_id)
+                .expect("win")
+                .pre_maximize_floating_rect,
+            Some(original_rect)
+        );
+
+        // Client requests `xdg_toplevel::unset_maximized` -> restores original floating rect.
+        let cfg_unmax = client.configure_count;
+        toplevel.unset_maximized();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let restored = state.core.window(win_id).expect("win");
+        assert!(!restored.maximized);
+        assert_eq!(restored.pre_maximize_floating_rect, None);
+        assert_eq!(restored.desired_pose.rect, original_rect);
+        assert!(client.configure_count > cfg_unmax);
+        assert!(
+            !client.last_states.contains(&maximized_state_code),
+            "unmaximized configure must clear State::Maximized"
+        );
+
+        // Redundant `unset_maximized` MUST still send a configure.
+        let cfg_redundant_unmax = client.configure_count;
+        toplevel.unset_maximized();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            client.configure_count > cfg_redundant_unmax,
+            "redundant unmaximize_request must still emit xdg_surface::configure"
+        );
+    }
+
+    #[test]
+    fn xdg_dialog_modal_floats_above_parent_intercepts_focus_and_restores_parent_focus() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-xdg-dialog-test".to_owned(),
+            Size::new(1600, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.dispatch(Action::SetTopInset(36));
+
+        let (srv, cli) = UnixStream::pair().expect("pair");
+        let _server_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = wayland_client::Connection::from_socket(cli).expect("connect");
+        let mut queue = conn.new_event_queue::<DesktopProtoClient>();
+        let qh = queue.handle();
+        let mut client = DesktopProtoClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let wm_dialog = client.wm_dialog.clone().expect("xdg_wm_dialog_v1 bound");
+
+        // Parent toplevel P.
+        let parent_surf = compositor.create_surface(&qh, ());
+        let parent_xdg = wm_base.get_xdg_surface(&parent_surf, &qh, ());
+        let parent_tl = parent_xdg.get_toplevel(&qh, ());
+        parent_surf.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let parent_id = *state.windows.keys().next().expect("parent window");
+        let parent_rect = Rect::new(200.0, 100.0, 900.0, 600.0);
+        state.dispatch(Action::SetFloatingRect {
+            id: parent_id,
+            rect: parent_rect,
+        });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        // Modal child M1 with parent P.
+        let modal1_surf = compositor.create_surface(&qh, ());
+        let modal1_xdg = wm_base.get_xdg_surface(&modal1_surf, &qh, ());
+        let modal1_tl = modal1_xdg.get_toplevel(&qh, ());
+        modal1_tl.set_parent(Some(&parent_tl));
+        let modal1_dlg = wm_dialog.get_xdg_dialog(&modal1_tl, &qh, ());
+        modal1_surf.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let modal1_id = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != parent_id)
+            .expect("modal1 window");
+
+        modal1_dlg.set_modal();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(state.modal_windows.contains(&modal1_id));
+        assert_eq!(state.modal_parent_window(modal1_id), Some(parent_id));
+        assert!(state.has_active_modal_child(parent_id));
+        assert_eq!(state.topmost_modal_descendant(parent_id), Some(modal1_id));
+        assert_eq!(state.core.focused_window(), Some(modal1_id));
+
+        // Modal child must auto-float centered over parent's rect inside usable bounds.
+        let m1_win = state.core.window(modal1_id).expect("modal1");
+        assert!(m1_win.floating, "modal dialog must auto-float");
+        let m1_rect = m1_win.desired_pose.rect;
+        let expected_cx = parent_rect.x + parent_rect.width * 0.5;
+        let expected_cy = parent_rect.y + parent_rect.height * 0.5;
+        let actual_cx = m1_rect.x + m1_rect.width * 0.5;
+        let actual_cy = m1_rect.y + m1_rect.height * 0.5;
+        assert!(
+            (actual_cx - expected_cx).abs() <= 1.0 && (actual_cy - expected_cy).abs() <= 1.0,
+            "modal center ({actual_cx}, {actual_cy}) should align with parent center ({expected_cx}, {expected_cy})"
+        );
+        assert!(m1_rect.y >= 36.0 && m1_rect.y + m1_rect.height <= 900.0);
+
+        // Even if parent is fullscreen (z=500), modal effective z-index must strictly exceed it.
+        state.dispatch(Action::SetFullscreen {
+            id: parent_id,
+            fullscreen: true,
+        });
+        let parent_fs_z = state
+            .visual_pose(parent_id)
+            .expect("fullscreen parent pose")
+            .z_index;
+        let m1_z = state.visual_pose(modal1_id).expect("modal1 pose").z_index;
+        assert!(
+            state.effective_modal_z_index(modal1_id, m1_z)
+                > state.effective_modal_z_index(parent_id, parent_fs_z),
+            "modal dialog must stack strictly above fullscreen parent"
+        );
+        state.dispatch(Action::SetFullscreen {
+            id: parent_id,
+            fullscreen: false,
+        });
+        state.dispatch(Action::SetFloatingRect {
+            id: parent_id,
+            rect: parent_rect,
+        });
+
+        // Attempting to focus parent P via Action::FocusWindow redirects to modal M1 and pulses bell.
+        assert!(state.last_visual_bell().is_none());
+        state.dispatch(Action::FocusWindow { id: parent_id });
+        assert_eq!(state.core.focused_window(), Some(modal1_id));
+        assert!(state.last_visual_bell().is_some());
+
+        // Clicking on parent P's SSD titlebar redirects focus to M1 instead of dragging/closing P.
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+        let parent_ssd_outcome = crate::ssd_input::route_ssd_button_press(
+            &state,
+            parent_rect.x + 12.0,
+            parent_rect.y + 12.0,
+            true,
+        );
+        assert!(matches!(
+            parent_ssd_outcome,
+            crate::ssd_input::SsdPointerOutcome::HandledAction {
+                window_id,
+                action: Some(Action::FocusWindow { id }),
+                close_window: false,
+                start_move: false,
+                ..
+            } if window_id == modal1_id && id == modal1_id
+        ));
+
+        // Transitive modal chain: P -> M1 -> M2.
+        let modal2_surf = compositor.create_surface(&qh, ());
+        let modal2_xdg = wm_base.get_xdg_surface(&modal2_surf, &qh, ());
+        let modal2_tl = modal2_xdg.get_toplevel(&qh, ());
+        modal2_tl.set_parent(Some(&modal1_tl));
+        let modal2_dlg = wm_dialog.get_xdg_dialog(&modal2_tl, &qh, ());
+        modal2_surf.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let modal2_id = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != parent_id && id != modal1_id)
+            .expect("modal2 window");
+        modal2_dlg.set_modal();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert_eq!(state.topmost_modal_descendant(parent_id), Some(modal2_id));
+        assert_eq!(state.topmost_modal_descendant(modal1_id), Some(modal2_id));
+        state.dispatch(Action::FocusWindow { id: parent_id });
+        assert_eq!(state.core.focused_window(), Some(modal2_id));
+
+        // Destroying M2 restores focus to M1; unmodalizing M1 restores focus to P.
+        modal2_dlg.destroy();
+        modal2_tl.destroy();
+        modal2_xdg.destroy();
+        modal2_surf.destroy();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(!state.modal_windows.contains(&modal2_id));
+        assert_eq!(state.core.focused_window(), Some(modal1_id));
+
+        modal1_dlg.unset_modal();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(!state.modal_windows.contains(&modal1_id));
+        assert!(!state.has_active_modal_child(parent_id));
+        assert_eq!(state.core.focused_window(), Some(parent_id));
+
+        // While session-locked, modal_changed(true) must NOT steal keyboard focus.
+        state.dispatch(Action::LockSession);
+        assert!(state.core.is_locked());
+        modal1_dlg.set_modal();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.core.focused_window(), None);
+    }
+
+    #[test]
+    fn xdg_system_bell_rate_limits_marks_unfocused_urgent_and_respects_lock() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-system-bell-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let (srv, cli) = UnixStream::pair().expect("pair");
+        let _server_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = wayland_client::Connection::from_socket(cli).expect("connect");
+        let mut queue = conn.new_event_queue::<DesktopProtoClient>();
+        let qh = queue.handle();
+        let mut client = DesktopProtoClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let bell = client
+            .system_bell
+            .clone()
+            .expect("xdg_system_bell_v1 bound");
+
+        let surf1 = compositor.create_surface(&qh, ());
+        let xdg1 = wm_base.get_xdg_surface(&surf1, &qh, ());
+        let _tl1 = xdg1.get_toplevel(&qh, ());
+        surf1.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let w1 = *state.windows.keys().next().expect("w1");
+
+        let surf2 = compositor.create_surface(&qh, ());
+        let xdg2 = wm_base.get_xdg_surface(&surf2, &qh, ());
+        let _tl2 = xdg2.get_toplevel(&qh, ());
+        surf2.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let w2 = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != w1)
+            .expect("w2");
+        assert_eq!(state.core.focused_window(), Some(w2));
+
+        // Unfocused window w1 rings over the real Wayland wire -> marks urgent + visual bell pulse.
+        bell.ring(Some(&surf1));
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.core.window(w1).expect("w1").urgent);
+        assert!(!state.core.window(w2).expect("w2").urgent);
+        assert_eq!(state.system_bell_count(), 1);
+        assert!(state.last_visual_bell().is_some());
+        assert_eq!(state.take_pending_bell_event(), Some(Some(w1)));
+
+        // Immediate second ring from same client within BELL_MIN_INTERVAL is rate-limited.
+        bell.ring(Some(&surf2));
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.system_bell_count(), 1);
+        assert_eq!(state.take_pending_bell_event(), None);
+
+        // Deterministic timestamp tests for rate-limit expiry, focused window, and lock gating.
+        let t0 = state.last_visual_bell().expect("bell timestamp");
+        let wl2 = state
+            .windows
+            .get(&w2)
+            .and_then(ManagedWindow::wl_surface)
+            .expect("w2 surface");
+        // Still inside 150ms window -> rejected.
+        assert!(!state.ring_system_bell_at(Some(&wl2), t0 + Duration::from_millis(50)));
+        // Past 150ms window -> accepted, but focused visible window w2 is NOT marked urgent.
+        let t1 = t0 + BELL_MIN_INTERVAL + Duration::from_millis(10);
+        assert!(state.ring_system_bell_at(Some(&wl2), t1));
+        assert_eq!(state.system_bell_count(), 2);
+        assert!(!state.core.window(w2).expect("w2").urgent);
+        assert_eq!(state.take_pending_bell_event(), Some(Some(w2)));
+
+        // Visual bell alpha decays cleanly to 0.0 over VISUAL_BELL_DURATION.
+        assert!((state.visual_bell_alpha(t1) - 1.0).abs() < 1e-5);
+        assert!(state.visual_bell_alpha(t1 + VISUAL_BELL_DURATION / 2) > 0.4);
+        assert_eq!(state.visual_bell_alpha(t1 + VISUAL_BELL_DURATION), 0.0);
+
+        // Session lock suppresses both bell acceptance and visual bell alpha.
+        state.dispatch(Action::LockSession);
+        let t2 = t1 + BELL_MIN_INTERVAL + Duration::from_millis(10);
+        assert!(!state.ring_system_bell_at(None, t2));
+        assert_eq!(state.system_bell_count(), 2);
+        assert_eq!(state.visual_bell_alpha(t1), 0.0);
     }
 }
