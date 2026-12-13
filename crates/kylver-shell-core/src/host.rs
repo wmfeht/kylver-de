@@ -5485,21 +5485,22 @@ return M
             );
         }
 
-        // Deliver preedit -> commit -> delete_surrounding -> touch tap through HostRuntime.
+        // Deliver preedit -> delete_surrounding (clears preedit safely without corrupting CJK
+        // text) -> commit -> post-commit delete_surrounding (preserves "東京") through HostRuntime.
         host.wayland.push_event(WaylandEvent::ImePreedit {
             surface_id: surface_id.clone(),
             text: Some("とう".to_owned()),
             cursor_begin: 0,
             cursor_end: 6,
         });
-        host.wayland.push_event(WaylandEvent::ImeCommit {
-            surface_id: surface_id.clone(),
-            text: "東京!".to_owned(),
-        });
         host.wayland.push_event(WaylandEvent::ImeDeleteSurrounding {
             surface_id: surface_id.clone(),
-            before_length: 1,
+            before_length: u32::MAX,
             after_length: 0,
+        });
+        host.wayland.push_event(WaylandEvent::ImeCommit {
+            surface_id: surface_id.clone(),
+            text: "東京".to_owned(),
         });
         host.process_wayland_events();
         host.commit_pending_frames();
@@ -5507,6 +5508,22 @@ return M
             p.in_flight_seq = None;
         }
         assert_eq!(committed.lock().expect("committed").as_str(), "東京");
+
+        host.wayland.push_event(WaylandEvent::ImeDeleteSurrounding {
+            surface_id: surface_id.clone(),
+            before_length: 6,
+            after_length: 0,
+        });
+        host.process_wayland_events();
+        host.commit_pending_frames();
+        if let Some(p) = host.panels.get_mut("launcher") {
+            p.in_flight_seq = None;
+        }
+        assert_eq!(
+            committed.lock().expect("committed").as_str(),
+            "東京",
+            "post-commit delete_surrounding_text must not corrupt multi-byte CJK text"
+        );
 
         // Tap the button at (40, 56) via wl_touch.
         host.wayland.push_event(WaylandEvent::Touch {

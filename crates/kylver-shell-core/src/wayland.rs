@@ -546,14 +546,15 @@ impl TextInputV3State {
     }
 
     /// Handles `zwp_text_input_v3.leave(surface)`, clearing pending state and resetting last-sent
-    /// sync tracking so subsequent re-entry re-enables cleanly.
+    /// sync tracking when `surface_id` matches the currently focused surface so subsequent
+    /// re-entry re-enables cleanly while stale leaves cannot clobber a newly entered surface.
     pub fn on_leave(&mut self, surface_id: ObjectId) -> TextInputEvent {
         if self.focused_surface.as_ref() == Some(&surface_id) {
             self.focused_surface = None;
+            self.clear_pending();
+            self.active_preedit = false;
+            self.last_sent = None;
         }
-        self.clear_pending();
-        self.active_preedit = false;
-        self.last_sent = None;
         TextInputEvent::Focus {
             surface_id,
             entered: false,
@@ -707,6 +708,7 @@ impl TextInputV3State {
 
         if normalized.enabled {
             if !prev.enabled || prev.secure != normalized.secure {
+                self.active_preedit = false;
                 requests.push(TextInputRequest::Enable);
                 requests.push(TextInputRequest::SetContentType {
                     secure: normalized.secure,
@@ -736,6 +738,7 @@ impl TextInputV3State {
                 });
             }
         } else if prev.enabled {
+            self.active_preedit = false;
             requests.push(TextInputRequest::Disable);
             self.commit_serial = self.commit_serial.wrapping_add(1);
             requests.push(TextInputRequest::Commit {
@@ -3479,5 +3482,88 @@ mod tests {
                 ..
             } if *surface_id == id_a
         ));
+    }
+
+    #[test]
+    fn text_input_v3_stale_leave_preserves_new_surface_and_enable_disable_resets_preedit() {
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client_sock).expect("wayland connection");
+        let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut shell_state = WaylandShellState::new(qh.clone());
+        let registry = conn.display().get_registry(&qh, ());
+        <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+            &mut shell_state,
+            &registry,
+            wl_registry::Event::Global {
+                name: 1,
+                interface: "wl_compositor".to_owned(),
+                version: 4,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        let compositor = shell_state.compositor.as_ref().expect("compositor");
+        let surf_a = compositor.create_surface(&qh, ()).id();
+        let surf_b = compositor.create_surface(&qh, ()).id();
+
+        let mut ti = TextInputV3State::new();
+        let _ = ti.on_enter(surf_a.clone());
+        let _ = ti.on_enter(surf_b.clone());
+        let enabled_state = PanelImeState {
+            enabled: true,
+            secure: false,
+            cursor_rect: Some([10, 20, 2, 18]),
+        };
+        assert!(!ti.plan_sync(enabled_state).is_empty());
+
+        // Buffer pending commit on surf_b, then receive a stale leave(surf_a): surf_b's focus,
+        // pending buffer, and last-sent sync state must all survive intact.
+        ti.on_commit_string(Some("残る".to_owned()));
+        let leave_ev = ti.on_leave(surf_a);
+        assert!(matches!(
+            leave_ev,
+            TextInputEvent::Focus { entered: false, .. }
+        ));
+        assert_eq!(ti.focused_surface(), Some(&surf_b));
+        assert!(
+            ti.plan_sync(enabled_state).is_empty(),
+            "stale leave for another surface must not reset surf_b's last-sent sync state"
+        );
+        assert_eq!(
+            ti.on_done(1),
+            vec![TextInputEvent::Commit {
+                surface_id: surf_b.clone(),
+                text: "残る".to_owned(),
+            }]
+        );
+
+        // Start an active preedit, then switch to a password field (emits Enable) -> active_preedit
+        // resets so a subsequent empty done emits no spurious empty Preedit.
+        ti.on_preedit_string(Some("ん".to_owned()), 0, 3);
+        assert_eq!(ti.on_done(1).len(), 1);
+        let pw_reqs = ti.plan_sync(PanelImeState {
+            enabled: true,
+            secure: true,
+            cursor_rect: None,
+        });
+        assert!(pw_reqs.contains(&TextInputRequest::Enable));
+        assert!(
+            ti.on_done(2).is_empty(),
+            "Enable must clear active_preedit so an empty done does not emit a stale Preedit(None)"
+        );
+
+        // Similarly, Disable resets active_preedit.
+        ti.on_preedit_string(Some("あ".to_owned()), 0, 3);
+        assert_eq!(ti.on_done(2).len(), 1);
+        let disable_reqs = ti.plan_sync(PanelImeState::default());
+        assert!(disable_reqs.contains(&TextInputRequest::Disable));
+        assert!(
+            ti.on_done(3).is_empty(),
+            "Disable must clear active_preedit so an empty done does not emit a stale Preedit(None)"
+        );
     }
 }

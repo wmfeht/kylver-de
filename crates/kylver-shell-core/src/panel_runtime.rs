@@ -14,7 +14,7 @@ use kylver_services::ServiceSlice;
 use rune::render::Instance;
 use rune::text::ATLAS_SIZE;
 use rune::{
-    Cx, El, Env, FontSmoothing, Ime, Key, KeyEvent, KeyModifierState, Mods, Picked, PointerButton,
+    Cx, El, Env, FontSmoothing, Ime, KeyEvent, KeyModifierState, Mods, Picked, PointerButton,
     Runtime, TouchPhase, Tx,
 };
 use thiserror::Error;
@@ -394,21 +394,28 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.dirty = true;
     }
 
-    /// Applies a `zwp_text_input_v3` `delete_surrounding_text` request by clearing any active
-    /// preedit and dispatching bounded backward/forward deletion keys into Rune.
+    /// Handles a `zwp_text_input_v3` `delete_surrounding_text` request.
+    ///
+    /// Because `kylver-shell` and `kylver-settings` do not advertise `set_surrounding_text`,
+    /// byte-based surrounding-text deletion is unsupported; this method safely clears any active
+    /// preedit per `text-input-unstable-v3` `done` step 1 when an editable non-secure input holds
+    /// focus, and is a strict no-op when `before_length == 0 && after_length == 0`, when a secure
+    /// password field holds focus, or when no editable text input is focused.
     pub fn ime_delete_surrounding(&mut self, before_length: u32, after_length: u32) {
-        const MAX_DELETE_STEPS: u32 = 64;
-        if before_length == 0 && after_length == 0 {
+        if (before_length == 0 && after_length == 0)
+            || self.runtime.has_secure_focus()
+            || self.runtime.ime_area.is_none()
+        {
             return;
         }
+        tracing::debug!(
+            panel_id = %self.panel_id,
+            before_length,
+            after_length,
+            "ignoring delete_surrounding_text because set_surrounding_text is not advertised"
+        );
         self.runtime
             .ime(Ime::Preedit(String::new(), None, Vec::new()));
-        for _ in 0..before_length.min(MAX_DELETE_STEPS) {
-            self.runtime.key(KeyEvent::from(Key::Backspace));
-        }
-        for _ in 0..after_length.min(MAX_DELETE_STEPS) {
-            self.runtime.key(KeyEvent::from(Key::Delete));
-        }
         self.dirty = true;
     }
 
@@ -1705,29 +1712,78 @@ mod tests {
         assert!(!rt.inspect_state(|s| s.query.is_composing()));
         assert_eq!(rt.inspect_state(|s| s.query.text.clone()), "日本ご");
 
-        // delete_surrounding_text deletes characters before the caret.
-        rt.ime_delete_surrounding(1, 0);
+        // delete_surrounding_text clears active preedit safely without panicking or corrupting
+        // multi-byte CJK text even for large byte lengths (`u32::MAX`).
+        rt.ime_focus(true);
+        rt.ime_preedit(Some("かな".to_owned()), 0, 6);
         let _ = rt
             .step_frame(1.0 / 60.0, PanelGlassSpec::default())
-            .expect("delete surrounding");
-        assert_eq!(rt.inspect_state(|s| s.query.text.clone()), "日本");
+            .expect("preedit before delete_surrounding");
+        assert!(rt.inspect_state(|s| s.query.is_composing()));
+        rt.ime_delete_surrounding(u32::MAX, u32::MAX);
+        let _ = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("delete surrounding clears preedit");
+        assert!(!rt.inspect_state(|s| s.query.is_composing()));
+        assert_eq!(
+            rt.inspect_state(|s| s.query.text.clone()),
+            "日本ご",
+            "multi-byte CJK text must remain intact when set_surrounding_text is not advertised"
+        );
 
         // Focusing the secure password field reports secure=true so zwp_text_input_v3 emits
-        // ContentPurpose::Password + ContentHint::SensitiveData.
+        // ContentPurpose::Password + ContentHint::SensitiveData, and delete_surrounding_text is a
+        // strict no-op (never deletes password characters or marks dirty).
         let _ = rt.update_state(|s, _tx| {
             s.query.focused = false;
+            s.password = TextEdit::new("s3cr3t").secure();
             s.password.focused = true;
             true
         });
         let _ = rt
             .step_frame(1.0 / 60.0, PanelGlassSpec::default())
             .expect("password focus frame");
+        while rt.needs_frame() {
+            let _ = rt
+                .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+                .expect("settle password frame");
+        }
         let pw_ime = rt.ime_state();
         assert!(pw_ime.enabled, "secure password field must sync text-input");
         assert!(
             pw_ime.secure,
             "secure password field must advertise ContentPurpose::Password"
         );
+        rt.ime_delete_surrounding(6, 0);
+        assert!(
+            !rt.needs_frame(),
+            "delete_surrounding_text must be a strict no-op on secure password fields"
+        );
+        assert_eq!(rt.inspect_state(|s| s.password.text.clone()), "s3cr3t");
+
+        // When no editable input is focused, delete_surrounding_text must also be a strict no-op
+        // without leaking synthetic keys.
+        let _ = rt.update_state(|s, _tx| {
+            s.query.focused = false;
+            s.password.focused = false;
+            true
+        });
+        let _ = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("blur frame");
+        while rt.needs_frame() {
+            let _ = rt
+                .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+                .expect("settle blur frame");
+        }
+        assert!(!rt.ime_state().enabled);
+        rt.ime_delete_surrounding(3, 3);
+        assert!(
+            !rt.needs_frame(),
+            "delete_surrounding_text must be a strict no-op when no editable input is focused"
+        );
+        assert_eq!(rt.inspect_state(|s| s.query.text.clone()), "日本ご");
+        assert_eq!(rt.inspect_state(|s| s.password.text.clone()), "s3cr3t");
     }
 
     #[test]
