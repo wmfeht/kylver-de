@@ -1526,6 +1526,63 @@ impl WaylandShellState {
         }
     }
 
+    /// Requests the compositor to cycle the active XKB keyboard layout group by signed `delta`
+    /// (`+1` next, `-1` previous) via `kylver_shell_manager_v1.switch_keyboard_layout`
+    /// (protocol v5).
+    ///
+    /// Returns `true` when the request was queued on a bound v5+ manager, or `false` (after
+    /// logging a warning) when the manager is unbound or negotiated below v5.
+    #[must_use]
+    pub fn switch_keyboard_layout(&self, delta: i32) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 5 && self.manager_version >= 5 => {
+                manager.switch_keyboard_layout(delta);
+                true
+            }
+            Some(manager) => {
+                tracing::warn!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v5; cannot send switch_keyboard_layout"
+                );
+                false
+            }
+            None => {
+                tracing::warn!(
+                    "kylver_shell_manager_v1 is not bound; cannot send switch_keyboard_layout"
+                );
+                false
+            }
+        }
+    }
+
+    /// Requests the compositor to activate zero-based XKB keyboard layout group `index` via
+    /// `kylver_shell_manager_v1.set_keyboard_layout_index` (protocol v5).
+    ///
+    /// Returns `true` when the request was queued on a bound v5+ manager, or `false` (after
+    /// logging a warning) when the manager is unbound or negotiated below v5.
+    #[must_use]
+    pub fn set_keyboard_layout_index(&self, index: u32) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 5 && self.manager_version >= 5 => {
+                manager.set_keyboard_layout_index(index);
+                true
+            }
+            Some(manager) => {
+                tracing::warn!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v5; cannot send set_keyboard_layout_index"
+                );
+                false
+            }
+            None => {
+                tracing::warn!(
+                    "kylver_shell_manager_v1 is not bound; cannot send set_keyboard_layout_index"
+                );
+                false
+            }
+        }
+    }
+
     /// Returns `true` when both `ext_idle_notifier_v1` and `wl_seat` are bound and ready to arm
     /// idle timeout notifications.
     #[must_use]
@@ -1691,6 +1748,20 @@ impl WaylandShellClient {
         self.state.request_lock()
     }
 
+    /// Cycles the active XKB keyboard layout by signed `delta` via
+    /// `kylver_shell_manager_v1.switch_keyboard_layout` (v5).
+    #[must_use]
+    pub fn switch_keyboard_layout(&self, delta: i32) -> bool {
+        self.state.switch_keyboard_layout(delta)
+    }
+
+    /// Activates a zero-based XKB keyboard layout group via
+    /// `kylver_shell_manager_v1.set_keyboard_layout_index` (v5).
+    #[must_use]
+    pub fn set_keyboard_layout_index(&self, index: u32) -> bool {
+        self.state.set_keyboard_layout_index(index)
+    }
+
     /// Splits this client into its `(Connection, EventQueue, WaylandShellState)` components so
     /// [`calloop_wayland_source::WaylandSource`] can be inserted into a `calloop::EventLoop`.
     #[must_use]
@@ -1734,7 +1805,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandShellState {
                     state.outputs.insert(name, OutputRecord::new(output, name));
                 }
                 "kylver_shell_manager_v1" if state.manager.is_none() => {
-                    let bound_version = version.min(4);
+                    let bound_version = version.min(5);
                     let manager =
                         registry.bind::<KylverShellManagerV1, _, _>(name, bound_version, qh, ());
                     state.manager_version = manager.version();
@@ -2684,6 +2755,14 @@ mod tests {
             !state.request_lock(),
             "request_lock must return false when kylver_shell_manager_v1 is unbound"
         );
+        assert!(
+            !state.switch_keyboard_layout(1),
+            "switch_keyboard_layout must return false when kylver_shell_manager_v1 is unbound"
+        );
+        assert!(
+            !state.set_keyboard_layout_index(0),
+            "set_keyboard_layout_index must return false when kylver_shell_manager_v1 is unbound"
+        );
     }
 
     #[test]
@@ -2696,12 +2775,14 @@ mod tests {
             expected_quit_session,
             expected_night_light,
             expected_v4,
+            expected_v5,
         ) in [
-            (1_u32, 1_u32, false, false, false),
-            (2, 2, true, false, false),
-            (3, 3, true, true, false),
-            (4, 4, true, true, true),
-            (5, 4, true, true, true),
+            (1_u32, 1_u32, false, false, false, false),
+            (2, 2, true, false, false, false),
+            (3, 3, true, true, false, false),
+            (4, 4, true, true, true, false),
+            (5, 5, true, true, true, true),
+            (6, 5, true, true, true, true),
         ] {
             let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
             let conn = Connection::from_socket(client_sock).expect("wayland connection");
@@ -2747,6 +2828,16 @@ mod tests {
                 state.request_lock(),
                 expected_v4,
                 "advertised version {advertised_version} should return request_lock={expected_v4}"
+            );
+            assert_eq!(
+                state.switch_keyboard_layout(1),
+                expected_v5,
+                "advertised version {advertised_version} should return switch_keyboard_layout={expected_v5}"
+            );
+            assert_eq!(
+                state.set_keyboard_layout_index(1),
+                expected_v5,
+                "advertised version {advertised_version} should return set_keyboard_layout_index={expected_v5}"
             );
         }
     }

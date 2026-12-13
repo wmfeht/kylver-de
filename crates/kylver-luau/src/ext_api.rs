@@ -1768,6 +1768,52 @@ fn multi_args_to_json(lua: &Lua, args: MultiValue) -> mlua::Result<serde_json::V
     }
 }
 
+fn parse_lua_strict_i32(val: &Value, api: &str) -> mlua::Result<i32> {
+    match val {
+        Value::Integer(i) => i32::try_from(*i).map_err(|_| {
+            mlua::Error::RuntimeError(format!("{api} expects a finite 32-bit integer, got {i}"))
+        }),
+        Value::Number(n) => {
+            if !n.is_finite()
+                || n.fract() != 0.0
+                || *n < f64::from(i32::MIN)
+                || *n > f64::from(i32::MAX)
+            {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{api} expects a finite 32-bit integer, got {n}"
+                )));
+            }
+            Ok(*n as i32)
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "{api} expects a finite 32-bit integer, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn parse_lua_strict_u32(val: &Value, api: &str) -> mlua::Result<u32> {
+    match val {
+        Value::Integer(i) => u32::try_from(*i).map_err(|_| {
+            mlua::Error::RuntimeError(format!(
+                "{api} expects a non-negative 32-bit integer, got {i}"
+            ))
+        }),
+        Value::Number(n) => {
+            if !n.is_finite() || n.fract() != 0.0 || *n < 0.0 || *n > f64::from(u32::MAX) {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{api} expects a non-negative 32-bit integer, got {n}"
+                )));
+            }
+            Ok(*n as u32)
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "{api} expects a non-negative 32-bit integer, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 fn build_compositor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
     let t = build_service_base(
         lua,
@@ -1775,6 +1821,7 @@ fn build_compositor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         ServiceDomain::Compositor,
         &[
             "snapshot",
+            "input_snapshot",
             "workspaces",
             "outputs",
             "windows",
@@ -1795,6 +1842,71 @@ fn build_compositor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         ],
         "compositor.changed",
     )?;
+    {
+        let c = ctx.clone();
+        t.set(
+            "switch_keyboard_layout",
+            lua.create_function(move |lua, raw: Option<Value>| {
+                let params = match raw {
+                    None | Some(Value::Nil) => serde_json::Value::Null,
+                    Some(Value::Table(tbl)) => {
+                        let delta_val: Value = tbl.get("delta")?;
+                        if matches!(delta_val, Value::Nil) {
+                            if let Some(pair) = tbl.pairs::<Value, Value>().next() {
+                                let _ = pair?;
+                                return Err(mlua::Error::RuntimeError(
+                                    "shell.compositor.switch_keyboard_layout expects optional finite 32-bit integer `delta`".to_owned(),
+                                ));
+                            }
+                            serde_json::Value::Null
+                        } else {
+                            let delta = parse_lua_strict_i32(
+                                &delta_val,
+                                "shell.compositor.switch_keyboard_layout",
+                            )?;
+                            serde_json::json!({ "delta": delta })
+                        }
+                    }
+                    Some(other) => {
+                        let delta = parse_lua_strict_i32(
+                            &other,
+                            "shell.compositor.switch_keyboard_layout",
+                        )?;
+                        serde_json::json!(delta)
+                    }
+                };
+                invoke_service(lua, &c, ServiceDomain::Compositor, "switch_keyboard_layout", params)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "set_keyboard_layout",
+            lua.create_function(move |lua, raw: Value| {
+                let params = match raw {
+                    Value::Table(tbl) => {
+                        let idx_val: Value = tbl.get("index")?;
+                        let index =
+                            parse_lua_strict_u32(&idx_val, "shell.compositor.set_keyboard_layout")?;
+                        serde_json::json!({ "index": index })
+                    }
+                    other => {
+                        let index =
+                            parse_lua_strict_u32(&other, "shell.compositor.set_keyboard_layout")?;
+                        serde_json::json!(index)
+                    }
+                };
+                invoke_service(
+                    lua,
+                    &c,
+                    ServiceDomain::Compositor,
+                    "set_keyboard_layout",
+                    params,
+                )
+            })?,
+        )?;
+    }
     let c = ctx.clone();
     t.set(
         "on_event",
@@ -2417,7 +2529,7 @@ fn build_fcitx5_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         lua,
         ctx,
         ServiceDomain::Fcitx5,
-        &["state", "cycle"],
+        &["state", "status", "cycle", "toggle", "set_current_im"],
         "fcitx5.changed",
     )
 }

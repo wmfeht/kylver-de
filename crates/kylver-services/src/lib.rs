@@ -1291,6 +1291,22 @@ impl ServiceHub {
                 }
             });
         }
+        {
+            let weak = Arc::downgrade(&inner);
+            inner.fcitx5.subscribe(move |fcitx5_snap| {
+                if let Some(hub_inner) = weak.upgrade() {
+                    let next = fcitx5_snap.clone();
+                    hub_inner.mutate_slice(ServiceSlice::Fcitx5, |snap| {
+                        if snap.fcitx5 != next {
+                            snap.fcitx5 = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            });
+        }
 
         owned_rt.attach(&inner);
         Self {

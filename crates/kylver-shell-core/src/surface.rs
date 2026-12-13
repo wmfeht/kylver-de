@@ -795,6 +795,12 @@ pub enum ShellAction {
     /// Request compositor-supervised session lock via `kylver_shell_manager_v1.request_lock`
     /// (protocol v4).
     RequestLock,
+    /// Cycle the active XKB keyboard layout by a signed `delta` (`+1` next, `-1` previous) via
+    /// `kylver_shell_manager_v1.switch_keyboard_layout` (protocol v5).
+    SwitchKeyboardLayout(i32),
+    /// Activate a specific zero-based XKB keyboard layout group via
+    /// `kylver_shell_manager_v1.set_keyboard_layout_index` (protocol v5).
+    SetKeyboardLayoutIndex(u32),
     /// Request a session or machine power transition, routing destructive actions through the
     /// unified confirmation modal unless `skip_confirm` is `true` or confirmation is disabled.
     RequestSessionAction {

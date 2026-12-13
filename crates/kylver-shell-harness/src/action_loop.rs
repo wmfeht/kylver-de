@@ -403,6 +403,38 @@ impl HarnessActionLoop {
             ShellAction::UnpinItem(item_id) => {
                 let _ = hub.unpin_item(&item_id);
             }
+            ShellAction::SwitchKeyboardLayout(delta) => {
+                if let Some(comp) = self.compositor_state.as_mut()
+                    && !comp.input.keyboard.layouts.is_empty()
+                {
+                    let len = comp.input.keyboard.layouts.len() as i64;
+                    let cur = i64::from(comp.input.keyboard.active_index);
+                    let next_idx = (cur + i64::from(delta)).rem_euclid(len) as usize;
+                    if let Some(entry) = comp.input.keyboard.layouts.get(next_idx).cloned() {
+                        comp.input.keyboard.active_index = entry.index;
+                        comp.input.keyboard.active_name = entry.name;
+                        comp.input.keyboard.active_short_code = entry.short_code;
+                        hub.update_compositor_snapshot(comp.clone());
+                    }
+                }
+            }
+            ShellAction::SetKeyboardLayoutIndex(index) => {
+                if let Some(comp) = self.compositor_state.as_mut()
+                    && let Some(entry) = comp
+                        .input
+                        .keyboard
+                        .layouts
+                        .iter()
+                        .find(|entry| entry.index == index)
+                        .or_else(|| comp.input.keyboard.layouts.get(index as usize))
+                        .cloned()
+                {
+                    comp.input.keyboard.active_index = entry.index;
+                    comp.input.keyboard.active_name = entry.name;
+                    comp.input.keyboard.active_short_code = entry.short_code;
+                    hub.update_compositor_snapshot(comp.clone());
+                }
+            }
             ShellAction::SetKeyboardMode { .. }
             | ShellAction::LaunchApp { .. }
             | ShellAction::OpenFile(_)
@@ -536,6 +568,12 @@ fn action_to_json(action: &ShellAction) -> Value {
             })
         }
         ShellAction::RequestLock => json!({ "kind": "RequestLock" }),
+        ShellAction::SwitchKeyboardLayout(delta) => {
+            json!({ "kind": "SwitchKeyboardLayout", "delta": delta })
+        }
+        ShellAction::SetKeyboardLayoutIndex(index) => {
+            json!({ "kind": "SetKeyboardLayoutIndex", "index": index })
+        }
         ShellAction::RequestSessionAction {
             action,
             skip_confirm,

@@ -25,7 +25,8 @@ use kylver_luau::{
 };
 use kylver_protocol::ipc::{
     CaptureAction, CaptureAudioMode, CaptureTarget, ControlRequest, ControlResponse,
-    MonitorCommand, default_socket_path, send_request, socket_path_for_display,
+    KeyboardLayoutSnapshot, MonitorCommand, default_socket_path, send_request,
+    socket_path_for_display,
 };
 use kylver_services::idle::LockStatusSnapshot;
 use kylver_services::io_host::{
@@ -911,6 +912,7 @@ impl RealHostBridge {
             "snapshot" | "status" | "read" => {
                 snapshot_domain_to_json(&snap, ServiceDomain::Compositor)
             }
+            "input_snapshot" => serialize_json(&snap.compositor.raw().input),
             "workspaces" => serialize_json(snap.compositor.workspaces()),
             "outputs" => serialize_json(snap.compositor.outputs()),
             "windows" => serialize_json(snap.compositor.open_windows()),
@@ -940,6 +942,18 @@ impl RealHostBridge {
                 self.dispatcher
                     .dispatch(ShellAction::SetLayout(layout.to_owned()));
                 Ok(json!({ "ok": true, "layout": layout }))
+            }
+            "switch_keyboard_layout" => {
+                let delta = parse_switch_keyboard_layout_delta(&params)?;
+                self.dispatcher
+                    .dispatch(ShellAction::SwitchKeyboardLayout(delta));
+                Ok(json!({ "ok": true, "delta": delta }))
+            }
+            "set_keyboard_layout" => {
+                let index = parse_set_keyboard_layout_index(&params)?;
+                self.dispatcher
+                    .dispatch(ShellAction::SetKeyboardLayoutIndex(index));
+                Ok(json!({ "ok": true, "index": index }))
             }
             "focus_window" => {
                 let win_id = extract_u64(&params, &["window_id", "id"]).ok_or_else(|| {
@@ -2027,7 +2041,7 @@ impl RealHostBridge {
         }
     }
 
-    fn handle_fcitx5_call(&self, method: &str, _params: Value) -> HostResult<Value> {
+    fn handle_fcitx5_call(&self, method: &str, params: Value) -> HostResult<Value> {
         let snap = self.hub.snapshot();
         match method {
             "snapshot" | "status" | "read" | "state" => {
@@ -2037,6 +2051,29 @@ impl RealHostBridge {
                 let next = self
                     .try_block_on(self.hub.fcitx5().next_input_method())?
                     .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                serialize_json(&next)
+            }
+            "toggle" => {
+                let next = self
+                    .try_block_on(self.hub.fcitx5().toggle())?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                serialize_json(&next)
+            }
+            "set_current_im" => {
+                let im_name = extract_str(&params, &["im_name", "im", "name"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "fcitx5.set_current_im requires non-empty input method name".to_owned(),
+                        )
+                    })?;
+                let next = self
+                    .try_block_on(self.hub.fcitx5().set_current_im(im_name))?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
             other => Err(HostError::Unsupported(format!("service.fcitx5.{other}"))),
@@ -3751,6 +3788,7 @@ pub fn wire_service_events_to_extensions(
     let initial_snap = hub.snapshot();
     let initial_slices = initial_snap.slices;
     let initial_wallpaper = initial_snap.theme.tokens.wallpaper;
+    let initial_keyboard_layout = initial_snap.compositor.raw().input.keyboard.clone();
     let initial_ext_cfg = initial_snap.config.extensions;
     let weak_ext = Arc::downgrade(&extensions);
     let (tx, rx) = mpsc::channel::<Option<ShellSnapshot>>();
@@ -3761,6 +3799,7 @@ pub fn wire_service_events_to_extensions(
         .spawn(move || {
             let mut prev_slices = initial_slices;
             let mut prev_wallpaper = initial_wallpaper;
+            let mut prev_keyboard_layout = initial_keyboard_layout;
             let mut prev_ext_cfg = initial_ext_cfg;
             while let Ok(Some(snap)) = rx.recv() {
                 if !active_worker.load(Ordering::Relaxed) {
@@ -3797,6 +3836,21 @@ pub fn wire_service_events_to_extensions(
                             let touched = mgr.deliver_event(topic, payload);
                             if !touched.is_empty() {
                                 delivered = true;
+                            }
+                        }
+                        if slice == ServiceSlice::Compositor {
+                            let next_keyboard = &snap.compositor.raw().input.keyboard;
+                            if keyboard_layout_changed(&prev_keyboard_layout, next_keyboard) {
+                                prev_keyboard_layout = next_keyboard.clone();
+                                if let Ok(kb_payload) = serialize_json(next_keyboard) {
+                                    let touched = mgr.deliver_event(
+                                        "compositor.keyboard_layout_changed",
+                                        kb_payload,
+                                    );
+                                    if !touched.is_empty() {
+                                        delivered = true;
+                                    }
+                                }
                             }
                         }
                         if slice == ServiceSlice::Theme {
@@ -4081,6 +4135,7 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
             "compositor_cpu_tenths": snap.compositor.compositor_cpu_tenths(),
             "night_light": snap.compositor.raw().night_light,
             "brightness_by_connector": snap.brightness_by_connector,
+            "input": snap.compositor.raw().input,
         })),
         ServiceDomain::Theme => Ok(json!({
             "preset": snap.theme.active_preset,
@@ -4574,6 +4629,107 @@ fn extract_bool_at(params: &Value, keys: &[&str], pos: usize) -> Option<bool> {
         return Some(v);
     }
     None
+}
+
+fn keyboard_layout_changed(prev: &KeyboardLayoutSnapshot, next: &KeyboardLayoutSnapshot) -> bool {
+    prev.active_index != next.active_index
+        || prev.active_name != next.active_name
+        || prev.active_short_code != next.active_short_code
+        || prev.layouts != next.layouts
+}
+
+fn parse_json_strict_i32(val: &Value, label: &str) -> HostResult<i32> {
+    if let Some(i) = val.as_i64() {
+        return i32::try_from(i).map_err(|_| {
+            HostError::InvalidArgument(format!("{label} must be a finite 32-bit integer, got {i}"))
+        });
+    }
+    if let Some(u) = val.as_u64() {
+        return i32::try_from(u).map_err(|_| {
+            HostError::InvalidArgument(format!("{label} must be a finite 32-bit integer, got {u}"))
+        });
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f >= f64::from(i32::MIN) && f <= f64::from(i32::MAX)
+        {
+            return Ok(f as i32);
+        }
+        return Err(HostError::InvalidArgument(format!(
+            "{label} must be a finite 32-bit integer, got {f}"
+        )));
+    }
+    Err(HostError::InvalidArgument(format!(
+        "{label} must be a finite 32-bit integer"
+    )))
+}
+
+fn parse_json_strict_u32(val: &Value, label: &str) -> HostResult<u32> {
+    if let Some(u) = val.as_u64() {
+        return u32::try_from(u).map_err(|_| {
+            HostError::InvalidArgument(format!(
+                "{label} must be a non-negative 32-bit integer, got {u}"
+            ))
+        });
+    }
+    if let Some(i) = val.as_i64() {
+        return u32::try_from(i).map_err(|_| {
+            HostError::InvalidArgument(format!(
+                "{label} must be a non-negative 32-bit integer, got {i}"
+            ))
+        });
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f <= f64::from(u32::MAX) {
+            return Ok(f as u32);
+        }
+        return Err(HostError::InvalidArgument(format!(
+            "{label} must be a non-negative 32-bit integer, got {f}"
+        )));
+    }
+    Err(HostError::InvalidArgument(format!(
+        "{label} must be a non-negative 32-bit integer"
+    )))
+}
+
+fn parse_switch_keyboard_layout_delta(params: &Value) -> HostResult<i32> {
+    match params {
+        Value::Null => Ok(1),
+        Value::Object(map) => match map.get("delta") {
+            Some(Value::Null) => Ok(1),
+            Some(v) => parse_json_strict_i32(v, "switch_keyboard_layout delta"),
+            None if map.is_empty() => Ok(1),
+            None => Err(HostError::InvalidArgument(
+                "switch_keyboard_layout expects optional finite 32-bit integer `delta`".to_owned(),
+            )),
+        },
+        Value::Array(arr) => match arr.first() {
+            None | Some(Value::Null) => Ok(1),
+            Some(v) => parse_json_strict_i32(v, "switch_keyboard_layout delta"),
+        },
+        other => parse_json_strict_i32(other, "switch_keyboard_layout delta"),
+    }
+}
+
+fn parse_set_keyboard_layout_index(params: &Value) -> HostResult<u32> {
+    let raw = match params {
+        Value::Object(map) => map.get("index").ok_or_else(|| {
+            HostError::InvalidArgument(
+                "set_keyboard_layout requires non-negative integer `index`".to_owned(),
+            )
+        })?,
+        Value::Array(arr) => arr.first().ok_or_else(|| {
+            HostError::InvalidArgument(
+                "set_keyboard_layout requires non-negative integer `index`".to_owned(),
+            )
+        })?,
+        Value::Null => {
+            return Err(HostError::InvalidArgument(
+                "set_keyboard_layout requires non-negative integer `index`".to_owned(),
+            ));
+        }
+        other => other,
+    };
+    parse_json_strict_u32(raw, "set_keyboard_layout index")
 }
 
 fn zeroize_json_value(value: &mut Value) {
@@ -6328,6 +6484,620 @@ return M
         assert_eq!(toggled["stay_awake"], json!(true));
 
         assert!(iface.uninhibit_for_owner(":1.55", cookie));
+        hub.stop();
+    }
+
+    #[test]
+    fn compositor_keyboard_layout_bridge_and_input_snapshot() {
+        use kylver_protocol::ipc::{
+            CompositorSnapshot, CursorSnapshot, InputDeviceSummary, InputSnapshot, XkbLayoutEntry,
+        };
+
+        let (bridge, hub, rx) = make_bridge();
+        let initial_comp = CompositorSnapshot {
+            active_workspace: 1,
+            input: InputSnapshot {
+                keyboard: KeyboardLayoutSnapshot {
+                    active_index: 0,
+                    active_name: "English (US)".to_owned(),
+                    active_short_code: "US".to_owned(),
+                    layouts: vec![
+                        XkbLayoutEntry {
+                            index: 0,
+                            code: "us".to_owned(),
+                            variant: String::new(),
+                            name: "English (US)".to_owned(),
+                            short_code: "US".to_owned(),
+                        },
+                        XkbLayoutEntry {
+                            index: 1,
+                            code: "de".to_owned(),
+                            variant: "nodeadkeys".to_owned(),
+                            name: "German (no dead keys)".to_owned(),
+                            short_code: "DE".to_owned(),
+                        },
+                    ],
+                    model: "pc105".to_owned(),
+                    options: "grp:win_space_toggle".to_owned(),
+                    repeat_delay: 400,
+                    repeat_rate: 30,
+                },
+                cursor: CursorSnapshot {
+                    theme: "Adwaita".to_owned(),
+                    size: 24,
+                },
+                devices: vec![InputDeviceSummary {
+                    sysname: "event3".to_owned(),
+                    name: "AT Translated Set 2 keyboard".to_owned(),
+                    kind: "keyboard".to_owned(),
+                    vendor_id: 0x0001,
+                    product_id: 0x0001,
+                    tap_supported: false,
+                    natural_scroll_supported: false,
+                    mapped_output: None,
+                }],
+            },
+            ..CompositorSnapshot::default()
+        };
+        hub.update_compositor_snapshot(initial_comp);
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("test.kbd");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.kbd"
+name = "Keyboard Layout Test"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["compositor", "ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init()
+    return {}
+end
+function M.on_ipc(_state, action, args)
+    if action == "input_snapshot" then
+        return shell.compositor.input_snapshot()
+    elseif action == "snapshot" then
+        return shell.compositor.snapshot()
+    elseif action == "switch_default" then
+        return shell.compositor.switch_keyboard_layout()
+    elseif action == "switch_prev" then
+        return shell.compositor.switch_keyboard_layout(-1)
+    elseif action == "switch_table" then
+        return shell.compositor.switch_keyboard_layout({ delta = 2 })
+    elseif action == "switch_bad_str" then
+        local ok, err = pcall(function() return shell.compositor.switch_keyboard_layout("next") end)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "switch_bad_frac" then
+        local ok, err = pcall(function() return shell.compositor.switch_keyboard_layout(1.5) end)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "switch_bad_nan" then
+        local ok, err = pcall(function() return shell.compositor.switch_keyboard_layout(0 / 0) end)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "switch_bad_inf" then
+        local ok, err = pcall(function() return shell.compositor.switch_keyboard_layout(math.huge) end)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "set_index" then
+        return shell.compositor.set_keyboard_layout(args[1])
+    elseif action == "set_index_table" then
+        return shell.compositor.set_keyboard_layout({ index = 1 })
+    elseif action == "set_bad_neg" then
+        local ok, err = pcall(function() return shell.compositor.set_keyboard_layout(-1) end)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "set_bad_nan" then
+        local ok, err = pcall(function() return shell.compositor.set_keyboard_layout(0 / 0) end)
+        return { ok = ok, err = tostring(err) }
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let bridge_arc = Arc::new(bridge);
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::clone(&bridge_arc) as Arc<dyn HostBridge>,
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+
+        // 1. input_snapshot returns serialized CompositorSnapshot.input cleanly.
+        let input_snap = mgr
+            .on_ipc("test.kbd", "input_snapshot", Vec::new())
+            .expect("input_snapshot");
+        assert_eq!(input_snap["keyboard"]["active_short_code"], json!("US"));
+        assert_eq!(input_snap["keyboard"]["layouts"][1]["code"], json!("de"));
+        assert_eq!(input_snap["cursor"]["theme"], json!("Adwaita"));
+        assert_eq!(input_snap["devices"][0]["sysname"], json!("event3"));
+
+        let full_snap = mgr
+            .on_ipc("test.kbd", "snapshot", Vec::new())
+            .expect("snapshot");
+        assert_eq!(full_snap["input"]["keyboard"]["active_index"], json!(0));
+
+        // 2. switch_keyboard_layout default (+1), explicit (-1), and table ({ delta = 2 }).
+        let res_def = mgr
+            .on_ipc("test.kbd", "switch_default", Vec::new())
+            .expect("switch_default");
+        assert_eq!(res_def, json!({ "ok": true, "delta": 1 }));
+        assert_eq!(
+            rx.try_recv().expect("action 1"),
+            ShellAction::SwitchKeyboardLayout(1)
+        );
+
+        let res_prev = mgr
+            .on_ipc("test.kbd", "switch_prev", Vec::new())
+            .expect("switch_prev");
+        assert_eq!(res_prev, json!({ "ok": true, "delta": -1 }));
+        assert_eq!(
+            rx.try_recv().expect("action 2"),
+            ShellAction::SwitchKeyboardLayout(-1)
+        );
+
+        let res_tbl = mgr
+            .on_ipc("test.kbd", "switch_table", Vec::new())
+            .expect("switch_table");
+        assert_eq!(res_tbl, json!({ "ok": true, "delta": 2 }));
+        assert_eq!(
+            rx.try_recv().expect("action 3"),
+            ShellAction::SwitchKeyboardLayout(2)
+        );
+
+        // 3. Invalid switch_keyboard_layout arguments are rejected without dispatching actions.
+        for bad in [
+            "switch_bad_str",
+            "switch_bad_frac",
+            "switch_bad_nan",
+            "switch_bad_inf",
+        ] {
+            let outcome = mgr
+                .on_ipc("test.kbd", bad, Vec::new())
+                .expect("pcall wrapper");
+            assert_eq!(
+                outcome["ok"],
+                json!(false),
+                "{bad} must fail validation, got {outcome}"
+            );
+        }
+        assert!(
+            bridge_arc
+                .compositor_call(
+                    "test.kbd",
+                    "switch_keyboard_layout",
+                    json!(3_000_000_000_i64)
+                )
+                .is_err()
+        );
+        assert!(
+            bridge_arc
+                .compositor_call("test.kbd", "switch_keyboard_layout", json!({ "other": 1 }))
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err(), "invalid calls must not dispatch");
+
+        // 4. set_keyboard_layout positional & table forms dispatch SetKeyboardLayoutIndex.
+        let res_idx = mgr
+            .on_ipc("test.kbd", "set_index", vec![json!(1)])
+            .expect("set_index");
+        assert_eq!(res_idx, json!({ "ok": true, "index": 1 }));
+        assert_eq!(
+            rx.try_recv().expect("action 4"),
+            ShellAction::SetKeyboardLayoutIndex(1)
+        );
+
+        let res_idx_tbl = mgr
+            .on_ipc("test.kbd", "set_index_table", Vec::new())
+            .expect("set_index_table");
+        assert_eq!(res_idx_tbl, json!({ "ok": true, "index": 1 }));
+        assert_eq!(
+            rx.try_recv().expect("action 5"),
+            ShellAction::SetKeyboardLayoutIndex(1)
+        );
+
+        // 5. Invalid set_keyboard_layout arguments are rejected cleanly.
+        for bad in ["set_bad_neg", "set_bad_nan"] {
+            let outcome = mgr
+                .on_ipc("test.kbd", bad, Vec::new())
+                .expect("pcall wrapper");
+            assert_eq!(
+                outcome["ok"],
+                json!(false),
+                "{bad} must fail validation, got {outcome}"
+            );
+        }
+        assert!(
+            bridge_arc
+                .compositor_call("test.kbd", "set_keyboard_layout", Value::Null)
+                .is_err()
+        );
+        assert!(
+            bridge_arc
+                .compositor_call("test.kbd", "set_keyboard_layout", json!(-2))
+                .is_err()
+        );
+        assert!(
+            bridge_arc
+                .compositor_call("test.kbd", "set_keyboard_layout", json!(5_000_000_000_u64))
+                .is_err()
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "invalid set_keyboard_layout must not dispatch"
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn compositor_keyboard_layout_changed_event_fires_only_on_layout_changes() {
+        use kylver_protocol::ipc::{CompositorSnapshot, InputSnapshot, XkbLayoutEntry};
+
+        let (bridge, hub, _rx) = make_bridge();
+        let us = XkbLayoutEntry {
+            index: 0,
+            code: "us".to_owned(),
+            variant: String::new(),
+            name: "English (US)".to_owned(),
+            short_code: "US".to_owned(),
+        };
+        let de = XkbLayoutEntry {
+            index: 1,
+            code: "de".to_owned(),
+            variant: String::new(),
+            name: "German".to_owned(),
+            short_code: "DE".to_owned(),
+        };
+        let jp = XkbLayoutEntry {
+            index: 2,
+            code: "jp".to_owned(),
+            variant: String::new(),
+            name: "Japanese".to_owned(),
+            short_code: "JP".to_owned(),
+        };
+
+        let mut comp = CompositorSnapshot {
+            active_workspace: 1,
+            input: InputSnapshot {
+                keyboard: KeyboardLayoutSnapshot {
+                    active_index: 0,
+                    active_name: "English (US)".to_owned(),
+                    active_short_code: "US".to_owned(),
+                    layouts: vec![us.clone(), de.clone()],
+                    ..KeyboardLayoutSnapshot::default()
+                },
+                ..InputSnapshot::default()
+            },
+            ..CompositorSnapshot::default()
+        };
+        hub.update_compositor_snapshot(comp.clone());
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("test.kbd_events");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.kbd_events"
+name = "Keyboard Layout Events"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["compositor", "ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init()
+    shell.compositor.on_change()
+    shell.compositor.on_event("keyboard_layout_changed")
+    return {
+        comp_events = 0,
+        kbd_events = 0,
+        last_code = "",
+        last_index = -1,
+        layout_count = 0,
+    }
+end
+function M.on_event(state, topic, payload)
+    if topic == "compositor.changed" then
+        state.comp_events += 1
+        return true
+    elseif topic == "compositor.keyboard_layout_changed" then
+        state.kbd_events += 1
+        state.last_code = payload.active_short_code or ""
+        state.last_index = payload.active_index or -1
+        state.layout_count = if payload.layouts then #payload.layouts else 0
+        return true
+    end
+    return false
+end
+function M.on_ipc(state, action, _args)
+    if action == "stats" then
+        return {
+            comp_events = state.comp_events,
+            kbd_events = state.kbd_events,
+            last_code = state.last_code,
+            last_index = state.last_index,
+            layout_count = state.layout_count,
+        }
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let bridge_arc = Arc::new(bridge);
+        let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::clone(&bridge_arc) as Arc<dyn HostBridge>,
+            Some(tmp.path().to_path_buf()),
+            None,
+        )));
+        bridge_arc.attach_extensions(&ext_mgr);
+        {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            assert!(mgr.discover_and_load().is_empty());
+        }
+
+        let guard =
+            wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), ShellDispatcher::noop());
+
+        let wait_stats = |expected_comp: i64| -> Value {
+            for _ in 0..50 {
+                let stats = {
+                    let mut mgr = ext_mgr.lock().expect("ext lock");
+                    mgr.on_ipc("test.kbd_events", "stats", Vec::new())
+                        .expect("stats")
+                };
+                if stats["comp_events"].as_i64() == Some(expected_comp) {
+                    return stats;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.kbd_events", "stats", Vec::new())
+                .expect("stats")
+        };
+
+        // 1. Unrelated workspace/repeat update must NOT emit compositor.keyboard_layout_changed.
+        comp.active_workspace = 2;
+        comp.input.keyboard.repeat_rate = 45;
+        hub.update_compositor_snapshot(comp.clone());
+        let stats1 = wait_stats(1);
+        assert_eq!(stats1["comp_events"], json!(1));
+        assert_eq!(stats1["kbd_events"], json!(0));
+
+        // 2. Switching active layout (US -> DE) emits compositor.keyboard_layout_changed once.
+        comp.input.keyboard.active_index = 1;
+        comp.input.keyboard.active_name = "German".to_owned();
+        comp.input.keyboard.active_short_code = "DE".to_owned();
+        hub.update_compositor_snapshot(comp.clone());
+        let stats2 = wait_stats(2);
+        assert_eq!(stats2["comp_events"], json!(2));
+        assert_eq!(stats2["kbd_events"], json!(1));
+        assert_eq!(stats2["last_code"], json!("DE"));
+        assert_eq!(stats2["last_index"], json!(1));
+        assert_eq!(stats2["layout_count"], json!(2));
+
+        // 3. Another unrelated update (workspace 2 -> 3) must NOT re-emit layout event.
+        comp.active_workspace = 3;
+        hub.update_compositor_snapshot(comp.clone());
+        let stats3 = wait_stats(3);
+        assert_eq!(stats3["comp_events"], json!(3));
+        assert_eq!(stats3["kbd_events"], json!(1));
+
+        // 4. Changing configured layouts vector emits compositor.keyboard_layout_changed again.
+        comp.input.keyboard.layouts = vec![us, de, jp];
+        hub.update_compositor_snapshot(comp);
+        let stats4 = wait_stats(4);
+        assert_eq!(stats4["comp_events"], json!(4));
+        assert_eq!(stats4["kbd_events"], json!(2));
+        assert_eq!(stats4["layout_count"], json!(3));
+
+        drop(guard);
+        hub.stop();
+    }
+
+    #[test]
+    fn fcitx5_luau_bridge_status_cycle_toggle_set_current_im_offline() {
+        let tmp_home = TempDir::new().expect("tempdir home");
+        let fcitx5_dir = tmp_home.path().join("config/fcitx5");
+        std::fs::create_dir_all(&fcitx5_dir).expect("mkdir fcitx5");
+        std::fs::write(
+            fcitx5_dir.join("profile"),
+            r#"
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=mozc
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=mozc
+Layout=
+
+[Groups/0/Items/2]
+Name=hangul
+Layout=
+
+[GroupOrder]
+0=Default
+"#,
+        )
+        .expect("write profile");
+
+        let hub = ServiceHub::with_paths(kylver_services::ServicePaths::in_dir(tmp_home.path()));
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = Arc::new(
+            RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true),
+        );
+
+        let ext_root = TempDir::new().expect("tempdir ext");
+        let ext_dir = ext_root.path().join("test.fcitx5");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.fcitx5"
+name = "Fcitx5 Test"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["fcitx5", "ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init()
+    shell.fcitx5.on_change()
+    return { changes = 0, last_im = "" }
+end
+function M.on_event(state, topic, payload)
+    if topic == "fcitx5.changed" then
+        state.changes += 1
+        state.last_im = payload.active_im or ""
+        return true
+    end
+    return false
+end
+function M.on_ipc(state, action, args)
+    if action == "status" then
+        return shell.fcitx5.status()
+    elseif action == "cycle" then
+        return shell.fcitx5.cycle()
+    elseif action == "toggle" then
+        return shell.fcitx5.toggle()
+    elseif action == "set_current_im" then
+        return shell.fcitx5.set_current_im(args[1])
+    elseif action == "set_current_im_try" then
+        local ok, err = pcall(function() return shell.fcitx5.set_current_im(args[1]) end)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "stats" then
+        return { changes = state.changes, last_im = state.last_im }
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(ext_root.path().to_path_buf()),
+            None,
+        )));
+        bridge.attach_extensions(&ext_mgr);
+        {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            assert!(mgr.discover_and_load().is_empty());
+        }
+        let guard =
+            wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), ShellDispatcher::noop());
+
+        // status -> starts at mozc
+        let st = {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.fcitx5", "status", Vec::new())
+                .expect("status")
+        };
+        assert_eq!(st["available"], json!(true));
+        assert_eq!(st["active_im"], json!("mozc"));
+        assert_eq!(st["short_label"], json!("あ"));
+        assert_eq!(st["is_ime_active"], json!(true));
+
+        // toggle -> turns IME off to keyboard-us
+        let t1 = {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.fcitx5", "toggle", Vec::new())
+                .expect("toggle 1")
+        };
+        assert_eq!(t1["active_im"], json!("keyboard-us"));
+        assert_eq!(t1["short_label"], json!("US"));
+        assert_eq!(t1["is_ime_active"], json!(false));
+
+        // toggle -> restores remembered mozc
+        let t2 = {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.fcitx5", "toggle", Vec::new())
+                .expect("toggle 2")
+        };
+        assert_eq!(t2["active_im"], json!("mozc"));
+        assert_eq!(t2["short_label"], json!("あ"));
+
+        // cycle -> mozc -> hangul
+        let cyc = {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.fcitx5", "cycle", Vec::new())
+                .expect("cycle")
+        };
+        assert_eq!(cyc["active_im"], json!("hangul"));
+        assert_eq!(cyc["short_label"], json!("한"));
+
+        // set_current_im -> keyboard-us
+        let set_ok = {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.fcitx5", "set_current_im", vec![json!("keyboard-us")])
+                .expect("set_current_im")
+        };
+        assert_eq!(set_ok["active_im"], json!("keyboard-us"));
+        assert_eq!(set_ok["short_label"], json!("US"));
+
+        // set_current_im rejects empty, whitespace, and unknown IM names cleanly.
+        for bad in ["", "   ", "unknown-im"] {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            let outcome = mgr
+                .on_ipc("test.fcitx5", "set_current_im_try", vec![json!(bad)])
+                .expect("pcall wrapper");
+            assert_eq!(
+                outcome["ok"],
+                json!(false),
+                "set_current_im(`{bad}`) must fail, got {outcome}"
+            );
+        }
+
+        // Reactive fcitx5.changed worker delivered updates cleanly without deadlocking.
+        let mut saw_last_im = false;
+        for _ in 0..50 {
+            let stats = {
+                let mut mgr = ext_mgr.lock().expect("ext lock");
+                mgr.on_ipc("test.fcitx5", "stats", Vec::new())
+                    .expect("stats")
+            };
+            if stats["last_im"] == json!("keyboard-us")
+                && stats["changes"].as_i64().unwrap_or(0) >= 1
+            {
+                saw_last_im = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_last_im,
+            "fcitx5.changed event must be delivered to subscribed Luau extensions"
+        );
+
+        drop(guard);
         hub.stop();
     }
 }

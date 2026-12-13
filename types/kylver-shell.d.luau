@@ -1123,6 +1123,7 @@ export type CompositorSnapshot = {
 export type ShellCompositorModule = {
 	call: (method: string, params: JsonValue?) -> JsonValue,
 	snapshot: () -> CompositorSnapshot,
+	input_snapshot: () -> InputSnapshot,
 	workspaces: () -> { WorkspaceSnapshot },
 	outputs: () -> { OutputSummary },
 	windows: () -> { WindowSummary },
@@ -1549,10 +1550,36 @@ export type ShellIdleModule = {
 	on_change: (cb: TopicCallback?) -> (),
 }
 
+export type Fcitx5InputMethod = {
+	name: string,
+	layout: string,
+	short_label: string,
+	is_keyboard: boolean,
+}
+
+export type Fcitx5Group = {
+	name: string,
+	default_layout: string,
+	default_im: string,
+	items: { Fcitx5InputMethod },
+}
+
+export type Fcitx5Snapshot = {
+	available: boolean,
+	active_im: string,
+	short_label: string,
+	is_ime_active: boolean,
+	groups: { Fcitx5Group },
+	input_methods: { Fcitx5InputMethod },
+}
+
 export type ShellFcitx5Module = {
 	call: (method: string, params: JsonValue?) -> JsonValue,
-	state: () -> JsonValue,
-	cycle: () -> JsonValue,
+	state: () -> Fcitx5Snapshot,
+	status: () -> Fcitx5Snapshot,
+	cycle: () -> Fcitx5Snapshot,
+	toggle: () -> Fcitx5Snapshot,
+	set_current_im: (im_name: string) -> Fcitx5Snapshot,
 	on_change: (cb: TopicCallback?) -> (),
 }
 
