@@ -1,22 +1,21 @@
-//! Page 7: System & Integrations — idle & power timeouts, stay-awake inhibition, preferred text
-//! editor with live auto-detection badge, compositor IPC socket status, and XDG Desktop Portal
-//! color-scheme sync.
+//! System & Integrations page — quick jumps to Power & Lock and Startup Apps, preferred text
+//! editor with live auto-detection badge, compositor IPC socket status, XDG Desktop Portal
+//! color-scheme sync, and read-only session environment diagnostics.
 //!
-//! Display and monitor arrangement settings are intentionally excluded from this page and remain
-//! exclusively in the `kylver.monitor` bar popup.
+//! Display and monitor arrangement settings live on the dedicated Displays & Color page.
 
 use kylver_kit::{IconName, KylverLook};
 use rune::{El, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, Range, RowSpec, badge_pill, control_border, group_card, icon_button,
-    keyed_apply_text_field, keyed_number_stepper, middle_truncate, mono_font, option_row,
-    section_heading, switch_row,
+    BadgeTone, RowSpec, action_button, badge_pill, control_border, group_card, icon_button,
+    keyed_apply_text_field, middle_truncate, mono_font, option_row, panel_border, section_heading,
+    small_medium_font,
 };
-use crate::state::SettingsState;
+use crate::state::{SettingsPage, SettingsState};
 
 /// Searchable keywords for global settings search across the System & Integrations page.
-pub const SEARCH_KEYWORDS: &str = "system integrations idle power stay awake inhibit screensaver dim lock timeout seconds editor visual xdg-open compositor ipc socket connected offline portal xdg desktop dark light accent";
+pub const SEARCH_KEYWORDS: &str = "system integrations quick jump power button lock startup autostart battery idle screensaver dim brightness dpms suspend sleep lid vt media keys editor visual xdg-open compositor ipc socket connected offline portal xdg desktop dark light accent session wayland env";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting or live diagnostic on this
 /// page.
@@ -41,6 +40,28 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
             .contains(needle)
 }
 
+/// Formats an optional session environment variable value, returning `"Not set"` when absent or
+/// blank.
+#[must_use]
+pub fn format_session_env_value(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|val| !val.is_empty()) {
+        Some(val) => val.to_owned(),
+        None => "Not set".to_owned(),
+    }
+}
+
+/// Reads the live `(XDG_CURRENT_DESKTOP, WAYLAND_DISPLAY)` session environment diagnostic values,
+/// falling back safely to `"Not set"`.
+#[must_use]
+pub fn read_session_environment() -> (String, String) {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    (
+        format_session_env_value(desktop.as_deref()),
+        format_session_env_value(wayland.as_deref()),
+    )
+}
+
 /// Builds all visible System & Integrations page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState) -> Vec<El> {
@@ -51,8 +72,8 @@ pub fn build(state: &SettingsState) -> Vec<El> {
     let mut out = Vec::new();
     let mut first = true;
 
-    if let Some(card) = idle_power_section(state, look, &matches) {
-        out.push(section_heading(look, "IDLE & POWER", first));
+    if let Some(card) = quick_jump_section(look, &matches) {
+        out.push(section_heading(look, "QUICK JUMP", first));
         first = false;
         out.push(card);
     }
@@ -65,74 +86,50 @@ pub fn build(state: &SettingsState) -> Vec<El> {
     out
 }
 
-fn idle_power_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
+fn quick_jump_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Option<El> {
     let mut rows = Vec::new();
-    let idle = &state.shell_config.idle;
 
-    if matches("system integrations idle power stay awake inhibit screensaver sleep caffeine") {
-        rows.push(Some(switch_row(
+    if matches(
+        "system integrations quick jump power button lock battery idle screensaver dim brightness dpms suspend sleep lid vt media keys",
+    ) {
+        let btn = action_button(
             look,
-            RowSpec::new(
-                "system-stay-awake",
-                "Stay awake",
-                "Inhibit idle dimming, screensaver activation, and automatic screen locking.",
-            ),
-            state.diagnostics.stay_awake,
-            |s, on, _| s.set_stay_awake(on),
-        )));
-    }
-
-    if matches("idle power screensaver dim timeout seconds disabled") {
-        let stepper = keyed_number_stepper(
-            look,
-            "system-screensaver-timeout".to_owned(),
-            "Screensaver / dim timeout".to_owned(),
-            idle.screensaver_secs as f64,
-            Range::new(0.0, 3600.0, 15.0),
-            "s",
+            "system-jump-power-lock".to_owned(),
+            "Open Power & Lock",
+            Some(IconName::ArrowRight),
             false,
-            |s, val, _| s.set_screensaver_timeout_secs(val.round().max(0.0) as u64),
+            false,
+            |s, _| s.navigate_to(SettingsPage::PowerLock),
         );
-        let desc = if idle.screensaver_secs == 0 {
-            "Seconds of inactivity before dimming or starting the screensaver (0 = Disabled; currently disabled)."
-        } else {
-            "Seconds of inactivity before dimming or starting the screensaver (0 = Disabled)."
-        };
         rows.push(Some(option_row(
             look,
             RowSpec::new(
-                "system-screensaver-timeout",
-                "Screensaver / dim timeout",
-                desc,
+                "system-quick-jump-power-lock",
+                "Power & Lock",
+                "Configure power profiles, battery health, lid and power button actions, idle timeouts, and lock screen.",
             ),
-            stepper,
+            btn,
         )));
     }
 
-    if matches("idle power screen lock timeout seconds disabled") {
-        let stepper = keyed_number_stepper(
+    if matches("system integrations quick jump startup autostart apps login xdg") {
+        let btn = action_button(
             look,
-            "system-lock-timeout".to_owned(),
-            "Screen lock timeout".to_owned(),
-            idle.lock_secs as f64,
-            Range::new(0.0, 7200.0, 30.0),
-            "s",
+            "system-jump-startup".to_owned(),
+            "Manage Startup Apps",
+            Some(IconName::ArrowRight),
             false,
-            |s, val, _| s.set_lock_timeout_secs(val.round().max(0.0) as u64),
+            false,
+            |s, _| s.navigate_to(SettingsPage::Startup),
         );
-        let desc = if idle.lock_secs == 0 {
-            "Seconds of inactivity before locking the session automatically (0 = Disabled; currently disabled)."
-        } else {
-            "Seconds of inactivity before locking the session automatically (0 = Disabled)."
-        };
         rows.push(Some(option_row(
             look,
-            RowSpec::new("system-lock-timeout", "Screen lock timeout", desc),
-            stepper,
+            RowSpec::new(
+                "system-quick-jump-startup",
+                "Startup Apps",
+                "Manage XDG autostart applications launched automatically when you sign in.",
+            ),
+            btn,
         )));
     }
 
@@ -281,5 +278,130 @@ fn editor_integrations_section(
         )));
     }
 
+    if matches("system integrations session environment wayland desktop xdg env") {
+        let (xdg_desktop, wayland_socket) = read_session_environment();
+        let controls = col()
+            .key("system-session-env-values")
+            .gap(6.0)
+            .items_end()
+            .child(env_diag_chip(
+                look,
+                "system-env-xdg-desktop",
+                "XDG_CURRENT_DESKTOP",
+                &xdg_desktop,
+            ))
+            .child(env_diag_chip(
+                look,
+                "system-env-wayland",
+                "WAYLAND_DISPLAY",
+                &wayland_socket,
+            ));
+
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "system-session-env",
+                "Session environment",
+                "Read-only desktop session variables exported to portals and Wayland clients.",
+            ),
+            controls,
+        )));
+    }
+
     group_card(look, rows)
+}
+
+fn env_diag_chip(look: &KylverLook, key: &str, var_name: &str, value: &str) -> El {
+    let c = &look.kit.c;
+    row()
+        .key(key)
+        .px(8.0)
+        .py(3.0)
+        .gap(6.0)
+        .items_center()
+        .radius(look.round(6.0))
+        .fill(look.fill.muted)
+        .border(1.0, panel_border(look))
+        .child(
+            text(format!("{var_name}:"))
+                .font(small_medium_font(look))
+                .color(c.text_muted),
+        )
+        .child(
+            text(middle_truncate(value, 24))
+                .font(mono_font(look))
+                .color(c.text_base),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kylver_protocol::shm_ring::PanelGlassSpec;
+    use kylver_shell_core::CpuPanelRuntime;
+    use rune::FontSmoothing;
+
+    use super::*;
+    use crate::host::{InMemorySettingsHost, KylverSettingsHost};
+    use crate::state::{SettingsPage, SettingsState};
+    use crate::{APP_ID, SETTINGS_HEIGHT, SETTINGS_WIDTH, view};
+
+    #[test]
+    fn quick_jump_and_session_environment_diagnostics() {
+        assert_eq!(format_session_env_value(Some("Kylver")), "Kylver");
+        assert_eq!(format_session_env_value(Some("  wayland-1  ")), "wayland-1");
+        assert_eq!(format_session_env_value(Some("   ")), "Not set");
+        assert_eq!(format_session_env_value(None), "Not set");
+
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::System);
+
+        // Quick Jump + Editor & Integrations render 2 sections (4 top-level elements).
+        let els = build(&state);
+        assert_eq!(els.len(), 4);
+
+        // Quick-jump navigation targets work cleanly.
+        state.navigate_to(SettingsPage::PowerLock);
+        assert_eq!(state.page, SettingsPage::PowerLock);
+        state.navigate_to(SettingsPage::Startup);
+        assert_eq!(state.page, SettingsPage::Startup);
+        state.navigate_to(SettingsPage::System);
+        assert_eq!(state.page, SettingsPage::System);
+
+        // New keywords match and produce non-empty builds while display/monitor stay excluded.
+        for word in ["session", "wayland", "desktop", "startup", "power"] {
+            assert!(matches_search(&state, word), "must match `{word}`");
+            state.search_query.replace_text(word.to_owned());
+            assert!(!build(&state).is_empty(), "must render for `{word}`");
+        }
+        for forbidden in [
+            "monitor",
+            "display",
+            "resolution",
+            "refresh rate",
+            "rotation",
+        ] {
+            assert!(!SEARCH_KEYWORDS.contains(forbidden));
+            assert!(!matches_search(&state, forbidden));
+        }
+    }
+
+    #[test]
+    fn headless_cpu_panel_runtime_renders_refined_system_page() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let state = SettingsState::new(host, SettingsPage::System);
+
+        let mut rt =
+            CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+                .expect("create CpuPanelRuntime for System");
+        assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
+
+        let commit = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("step System page frame")
+            .expect("System page frame commit");
+        assert!(commit.instance_count > 10);
+        rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    }
 }

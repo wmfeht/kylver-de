@@ -2,15 +2,15 @@
 //! top-level `menu_layer` for dropdown & font picker popovers).
 
 use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar};
-use rune::{Color, Cursor, Cx, El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Color, Cursor, Cx, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 
 use crate::controls::{
     BadgeTone, SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET, badge_pill, body_font, page_title_font,
-    panel_border, row_desc_font, row_title_font, search_field, section_heading_font,
+    panel_border, row_desc_font, row_title_font, scaled_font, search_field, section_heading_font,
     settings_bar_look,
 };
 use crate::pages;
-use crate::state::{NAV_ENTRIES, NavEntry, SettingsPage, SettingsState};
+use crate::state::{NAV_GROUPS, NavEntry, SettingsPage, SettingsState};
 
 const RAIL_WIDTH: f32 = 250.0;
 
@@ -46,6 +46,18 @@ pub fn view(state: &SettingsState, _cx: &mut Cx<SettingsState>) -> El {
     }
 }
 
+fn rail_section_font(look: &KylverLook) -> TextStyle {
+    scaled_font(
+        look,
+        TextStyle {
+            size: 10.0,
+            weight: 700.0,
+            tracking: 1.4,
+            ..look.ty.heading
+        },
+    )
+}
+
 fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
     let searching = !state.search_query.text.trim().is_empty();
     let mut nav_items = col()
@@ -53,12 +65,52 @@ fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
         .min_w(0.0)
         .px(look.space.lg)
         .pb(look.space.xl)
-        .gap(look.space.xs);
+        .gap(2.0);
 
-    for entry in &NAV_ENTRIES {
-        let matched = state.page_matches_search(entry.page);
-        nav_items = nav_items.child(nav_button(state, look, entry, searching, matched));
+    for group in NAV_GROUPS {
+        let group_has_match = !searching
+            || group
+                .entries
+                .iter()
+                .any(|entry| state.page_matches_search(entry.page));
+        let mut header = text(group.title.to_owned())
+            .key(format!("settings-nav-section-{}", group.section.key()))
+            .font(rail_section_font(look))
+            .color(look.kit.c.text_muted)
+            .pt(12.0)
+            .pb(4.0)
+            .px(11.0);
+        if !group_has_match {
+            header = header.layer_opacity(0.45);
+        }
+        nav_items = nav_items.child(header);
+
+        for entry in group.entries {
+            let matched = state.page_matches_search(entry.page);
+            nav_items = nav_items.child(nav_button(state, look, entry, searching, matched));
+        }
     }
+
+    let nav_viewport = col()
+        .key("settings-rail-scroll")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_scroll_offset(state.rail_bar.watch())
+        .child(nav_items);
+
+    let nav_scroller = bounded_scroll_with_bar::<SettingsState>(
+        nav_viewport,
+        &state.rail_bar,
+        "settings-rail-scrollbar",
+        "settings-rail-scroll",
+        settings_bar_look(look, SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET),
+    )
+    .grow(1.0);
 
     let search = col().w_full().px(look.space.lg).pb(2.0).child(search_field(
         state,
@@ -87,7 +139,7 @@ fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
                 .pt(2.0),
         )
         .child(search)
-        .child(nav_items)
+        .child(nav_scroller)
 }
 
 fn nav_button(
@@ -124,9 +176,9 @@ fn nav_button(
         .role("button")
         .label(entry.label.to_owned())
         .w_full()
-        .min_h(46.0)
+        .min_h(40.0)
         .px(11.0)
-        .py(7.0)
+        .py(5.0)
         .gap(10.0)
         .items_center()
         .radius(look.round(8.0))
@@ -140,12 +192,12 @@ fn nav_button(
         .on_press_tx(move |s: &mut SettingsState, _| {
             s.navigate_to(page);
         })
-        .child(look.icon_el(entry.icon, 18.0, icon_color))
+        .child(look.icon_el(entry.icon, 17.0, icon_color))
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(2.0)
+                .gap(1.0)
                 .child(
                     text(entry.label.to_owned())
                         .font(row_title_font(look))
@@ -215,6 +267,13 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
         SettingsPage::Notifications => pages::notifications::build(state, menu_layer),
         SettingsPage::Keybinds => pages::keybinds::build(state),
         SettingsPage::Extensions => pages::extensions::build(state, menu_layer),
+        SettingsPage::Displays => pages::displays::build(state, menu_layer),
+        SettingsPage::Input => pages::input::build(state, menu_layer),
+        SettingsPage::Audio => pages::audio::build(state, menu_layer),
+        SettingsPage::Network => pages::network::build(state, menu_layer),
+        SettingsPage::Bluetooth => pages::bluetooth::build(state, menu_layer),
+        SettingsPage::PowerLock => pages::power_lock::build(state, menu_layer),
+        SettingsPage::Startup => pages::startup::build(state, menu_layer),
         SettingsPage::System => pages::system::build(state),
         SettingsPage::About => pages::about::build(state),
     };
@@ -283,6 +342,7 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
             .child(text(hint).font(body_font(look)).color(c.text_muted).wrap())
     } else {
         col()
+            .key(format!("settings-page-body-{}", state.page.key()))
             .w_full()
             .min_w(0.0)
             .px(32.0)

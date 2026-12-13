@@ -629,6 +629,54 @@ impl BluetoothService {
             .map_err(|e| ServiceError::Dbus(format!("failed to set Adapter1.Powered: {e}")))
     }
 
+    /// Sets whether the default Bluetooth adapter is discoverable by nearby devices
+    /// (`org.bluez.Adapter1.Discoverable`).
+    ///
+    /// When running offline (no active system D-Bus connection), updates the default adapter's
+    /// `discoverable` flag optimistically in the in-memory snapshot.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if no Bluetooth adapter is present or BlueZ rejects the property
+    /// write.
+    pub async fn set_discoverable(&self, discoverable: bool) -> Result<(), ServiceError> {
+        let adapter_path = self.default_adapter_path()?;
+        let conn = self
+            .inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        if let Some(conn) = conn {
+            let props = PropertiesProxy::builder(&conn)
+                .destination(BLUEZ_BUS_NAME)
+                .and_then(|b| b.path(adapter_path.as_str()))
+                .map_err(|e| ServiceError::Dbus(format!("invalid adapter path: {e}")))?
+                .build()
+                .await
+                .map_err(|e| ServiceError::Dbus(format!("adapter properties proxy failed: {e}")))?;
+
+            let iface = zbus::names::InterfaceName::try_from(BLUEZ_ADAPTER_INTERFACE)
+                .map_err(|e| ServiceError::Dbus(format!("invalid BlueZ interface: {e}")))?;
+            props
+                .set(iface, "Discoverable", Value::from(discoverable))
+                .await
+                .map_err(|e| {
+                    ServiceError::Dbus(format!("failed to set Adapter1.Discoverable: {e}"))
+                })?;
+        }
+
+        let mut guard = self
+            .inner
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(adapter) = guard.adapters.iter_mut().find(|a| a.path == adapter_path) {
+            adapter.discoverable = discoverable;
+        }
+        Ok(())
+    }
+
     /// Starts or stops Bluetooth discovery on the default adapter (`StartDiscovery` / `StopDiscovery`).
     ///
     /// # Errors
@@ -922,5 +970,47 @@ mod tests {
             Some("/org/bluez/hci0")
         );
         assert_eq!(adapter_path_for_device("/org/bluez/hci0"), None);
+    }
+
+    #[tokio::test]
+    async fn set_discoverable_updates_offline_snapshot_and_rejects_missing_adapter() {
+        let bt = BluetoothService::offline();
+        let err = bt
+            .set_discoverable(true)
+            .await
+            .expect_err("offline BluetoothService with no adapter must fail");
+        assert!(matches!(err, ServiceError::Dbus(_)));
+
+        bt.set_snapshot(BluetoothSnapshot {
+            available: true,
+            adapters: vec![BluetoothAdapter {
+                path: "/org/bluez/hci0".to_owned(),
+                alias: "kylver-bt".to_owned(),
+                powered: true,
+                discovering: false,
+                discoverable: false,
+            }],
+            devices: Vec::new(),
+        });
+
+        bt.set_discoverable(true)
+            .await
+            .expect("offline set_discoverable(true) must succeed");
+        assert!(
+            bt.snapshot()
+                .default_adapter()
+                .expect("adapter")
+                .discoverable
+        );
+
+        bt.set_discoverable(false)
+            .await
+            .expect("offline set_discoverable(false) must succeed");
+        assert!(
+            !bt.snapshot()
+                .default_adapter()
+                .expect("adapter")
+                .discoverable
+        );
     }
 }

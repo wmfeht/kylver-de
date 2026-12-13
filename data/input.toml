@@ -1,0 +1,61 @@
+# Immutable system defaults: /usr/share/kylver/input.toml
+# Sparse user overrides:     ~/.config/kylver/input.toml
+
+[keyboard]
+rules = ""                  # Empty uses xkbcommon system default ("evdev")
+model = ""                  # e.g. "pc105"
+layout = "us"               # Comma-separated XKB layouts, e.g. "us,de,jp"
+variant = ""                # Comma-separated variants matching layout slots, e.g. ",nodeadkeys,"
+options = ""                # e.g. "grp:win_space_toggle,caps:escape"
+repeat_delay = 250          # Milliseconds (clamped 100..=2000)
+repeat_rate = 35            # Characters/sec (clamped 0..=200; 0 disables repeat)
+numlock_by_default = false
+
+[touchpad]
+tap = true
+tap_button_map = "lrm"      # "lrm" (1=L, 2=R, 3=M) | "lmr"
+tap_and_drag = true
+tap_drag_lock = false
+natural_scroll = true
+click_method = "clickfinger" # "button-areas" | "clickfinger" | "none"
+scroll_method = "two-finger" # "two-finger" | "edge" | "on-button-down" | "no-scroll"
+dwt = true                  # Disable-while-typing
+dwtp = true                 # Disable-while-trackpointing
+accel_speed = 0.0           # Clamped -1.0..=1.0
+accel_profile = "adaptive"  # "adaptive" | "flat"
+middle_emulation = false
+left_handed = false
+scroll_factor = 1.0         # Clamped 0.1..=10.0
+
+[pointer]
+accel_speed = 0.0           # Clamped -1.0..=1.0
+accel_profile = "adaptive"  # "adaptive" | "flat"
+natural_scroll = false
+left_handed = false
+middle_emulation = false
+scroll_factor = 1.0         # Clamped 0.1..=10.0
+
+[cursor]
+# Omitted in system defaults so $XCURSOR_THEME / $XCURSOR_SIZE apply unless explicitly configured.
+# theme = "Adwaita"
+# size = 24                 # Logical pixels (clamped 16..=64)
+hide_when_typing = false
+inactive_timeout_ms = 0     # 0 disables auto-hide
+
+[gestures]
+workspace_swipe_fingers = 3 # 0 disables compositor workspace swipe
+overview_swipe_fingers = 4  # 0 disables compositor overview swipe
+workspace_swipe_invert = false
+pinch_to_client = true
+
+# Optional per-device override blocks (evaluated in declaration order; later matches override earlier):
+# [[device]]
+# match_name = "*Logitech*MX Master*" # Exact name or glob (`*` / `?`)
+# vendor_id = 1133                    # Optional USB/PCI vendor ID (0x046d)
+# product_id = 16514                  # Optional product ID
+# accel_profile = "flat"
+# accel_speed = -0.25
+# natural_scroll = false
+# scroll_factor = 1.5
+# mapped_output = "DP-1"              # Touchscreens & graphics tablets
+# calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]

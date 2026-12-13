@@ -3,13 +3,22 @@
 //! reconciliation ([`SpringReconciler`]), inverse hit-testing, interactive move/resize grab state
 //! machines, and pluggable [`LayoutEngine`] support.
 
+pub mod astronomy;
 pub mod decoration;
 pub mod layout_contract;
+pub mod night_light;
+pub mod output;
 pub mod overview;
+pub mod session_lock;
 pub mod spring;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
+pub use astronomy::{
+    DaylightKind, DaylightTimes, SolarPosition, daylight_times, solar_position, subsolar_point,
+};
 pub use decoration::{
     BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, BorderPlacement,
     BorderWidths, ColorRef, CompiledDecorationSet, CornerRadiusSpec, DecorationPatch,
@@ -24,6 +33,12 @@ pub use layout_contract::{
     Direction, DragKind, GesturePhase, LayoutEffects, LayoutEvent, LayoutValue, TabEntrySpec,
     TabPosition, TabStripSpec, WorkspaceTarget,
 };
+pub use night_light::{
+    DEFAULT_DAY_TEMP_K, DEFAULT_NIGHT_TEMP_K, DEFAULT_TRANSITION_MINS, MAX_NIGHT_LIGHT_TEMP_K,
+    MIN_NIGHT_LIGHT_TEMP_K, NightLightConfig, NightLightEvaluation, NightLightMode, clamp_kelvin,
+    evaluate_night_light_kelvin,
+};
+pub use output::{OutputCoreState, OutputId, OutputInsets};
 pub use overview::{
     DEFAULT_OVERVIEW_CARD_GAP, DEFAULT_OVERVIEW_LABEL_GAP, DEFAULT_OVERVIEW_LABEL_HEIGHT,
     DEFAULT_OVERVIEW_ZOOM, MAX_OVERVIEW_FILTER_CHARS, OVERVIEW_FILTER_HUD_INSET,
@@ -31,6 +46,7 @@ pub use overview::{
     OverviewWindow, compute_overview_poses, derive_overview_cards, filter_overview_items,
     hit_test_card_or_label, match_overview_window,
 };
+pub use session_lock::{DpmsMode, LidCloseAction, PowerButtonAction, SessionLockPhase};
 pub use spring::{ReconciledWindow, SpringConfig, SpringReconciler, SpringScalar};
 
 /// Unique compositor-assigned identifier for a managed toplevel window.
@@ -516,6 +532,8 @@ pub const MIN_WINDOW_WIDTH: f32 = 160.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 100.0;
 /// Drag distance threshold (in logical pixels) before a lone tiled window detaches into floating.
 const DETACH_DRAG_THRESHOLD_PX: f32 = 8.0;
+/// Elevated `z_index` for maximized tiled windows (above regular tiled slots, below floating).
+const MAXIMIZED_TILED_Z: i32 = 50;
 /// Elevated `z_index` for floating windows.
 const FLOATING_BASE_Z: i32 = 100;
 /// Elevated `z_index` for fullscreen windows covering the entire output.
@@ -664,6 +682,10 @@ pub enum ActiveGrab {
         hovered_target: Option<WindowId>,
         /// Whether the window was already floating when the drag started.
         was_floating: bool,
+        /// Output owning the window when the drag began.
+        origin_output: OutputId,
+        /// Output currently hovered by the pointer during the drag, if any.
+        hovered_output: Option<OutputId>,
     },
     /// Interactive window resize (`Mod+RightClick-drag`).
     Resize {
@@ -705,8 +727,12 @@ pub struct WindowState {
     pub floating: bool,
     /// Whether the window is currently fullscreen (covers the entire output including top bar).
     pub fullscreen: bool,
+    /// Whether the window is currently maximized (occupies the full usable workspace area).
+    pub maximized: bool,
     /// Explicit floating bounds when `floating == true`.
     pub floating_rect: Option<Rect>,
+    /// Saved floating bounds prior to maximizing, restored when unmaximizing a floating window.
+    pub pre_maximize_floating_rect: Option<Rect>,
     /// Relative layout weight (e.g. stack height weight, default `1.0`).
     pub weight: f32,
     /// Whether the window is currently activated/focused.
@@ -715,6 +741,10 @@ pub struct WindowState {
     pub configured_tiled: bool,
     /// Whether the last configure marked this window as `Fullscreen`.
     pub configured_fullscreen: bool,
+    /// Whether the last configure marked this window as `Maximized`.
+    pub configured_maximized: bool,
+    /// Whether the window currently demands attention (e.g. rejected activation or system bell).
+    pub urgent: bool,
     /// Wayland `app_id` or X11 `WM_CLASS` (empty when unset).
     pub app_id: String,
     /// Window title (empty when unset).
@@ -724,6 +754,9 @@ pub struct WindowState {
 /// Pure compositor model driven by [`reduce`] / [`reduce_with_layout`].
 #[derive(Debug, Clone)]
 pub struct CompositorState {
+    outputs: BTreeMap<OutputId, OutputCoreState>,
+    focused_output: OutputId,
+    workspace_output: BTreeMap<u32, OutputId>,
     output_size: Size,
     top_inset: i32,
     outer_gap: i32,
@@ -746,13 +779,25 @@ pub struct CompositorState {
     drop_preview: Option<Rect>,
     overview: OverviewState,
     overview_saved_decorations: BTreeMap<WindowId, DecorationStyle>,
+    session_lock: SessionLockPhase,
+    pre_lock_focus: Option<WindowId>,
+    dpms_on: bool,
 }
 
 impl CompositorState {
-    /// Creates a new compositor state for an output of `output_size`.
+    /// Creates a new compositor state for a single default output ([`OutputId::DEFAULT`]) of
+    /// `output_size`.
     #[must_use]
     pub fn new(output_size: Size) -> Self {
+        let primary = OutputCoreState::default_primary(output_size);
+        let mut outputs = BTreeMap::new();
+        outputs.insert(OutputId::DEFAULT, primary);
+        let mut workspace_output = BTreeMap::new();
+        workspace_output.insert(1, OutputId::DEFAULT);
         Self {
+            outputs,
+            focused_output: OutputId::DEFAULT,
+            workspace_output,
             output_size,
             top_inset: 0,
             outer_gap: 12,
@@ -775,7 +820,151 @@ impl CompositorState {
             drop_preview: None,
             overview: OverviewState::default(),
             overview_saved_decorations: BTreeMap::new(),
+            session_lock: SessionLockPhase::Unlocked,
+            pre_lock_focus: None,
+            dpms_on: true,
         }
+    }
+
+    /// Returns `true` when the session is in any locked phase (`Locking`, `Locked`, or
+    /// `LockedCrashed`).
+    #[must_use]
+    pub const fn is_locked(&self) -> bool {
+        self.session_lock.is_locked()
+    }
+
+    /// Returns the current [`SessionLockPhase`].
+    #[must_use]
+    pub const fn session_lock_phase(&self) -> SessionLockPhase {
+        self.session_lock
+    }
+
+    /// Returns `true` when display outputs are powered on (DPMS active).
+    #[must_use]
+    pub const fn is_dpms_on(&self) -> bool {
+        self.dpms_on
+    }
+
+    /// Synchronizes cached focused-output accessors (`output_size`, `top_inset`,
+    /// `active_workspace`, `prev_workspace`) from `self.outputs[&self.focused_output]`.
+    fn sync_focused_output_cache(&mut self) {
+        if let Some(out) = self.outputs.get(&self.focused_output) {
+            self.output_size = out.logical_size();
+            self.top_inset = out.insets.top.max(0);
+            self.active_workspace = out.active_workspace.max(1);
+            self.prev_workspace = out.prev_workspace.max(1);
+        }
+    }
+
+    /// Returns all known outputs indexed by [`OutputId`].
+    #[must_use]
+    pub const fn outputs(&self) -> &BTreeMap<OutputId, OutputCoreState> {
+        &self.outputs
+    }
+
+    /// Returns the pure state of a specific output, if registered.
+    #[must_use]
+    pub fn output(&self, id: OutputId) -> Option<&OutputCoreState> {
+        self.outputs.get(&id)
+    }
+
+    /// Returns the currently focused [`OutputId`].
+    #[must_use]
+    pub const fn focused_output(&self) -> OutputId {
+        self.focused_output
+    }
+
+    /// Returns the [`OutputCoreState`] of the currently focused output, if present.
+    #[must_use]
+    pub fn focused_output_state(&self) -> Option<&OutputCoreState> {
+        self.outputs.get(&self.focused_output)
+    }
+
+    /// Returns the independent enabled [`OutputId`] containing global logical point `(px, py)`.
+    #[must_use]
+    pub fn output_at(&self, px: f32, py: f32) -> Option<OutputId> {
+        self.outputs
+            .values()
+            .find(|out| out.is_independent() && out.logical_rect.contains(px, py))
+            .map(|out| out.id)
+    }
+
+    /// Returns the owning [`OutputId`] for `workspace`, falling back to [`Self::focused_output`]
+    /// when the workspace has not yet been bound to a specific output.
+    #[must_use]
+    pub fn workspace_output(&self, workspace: u32) -> OutputId {
+        if let Some(&id) = self.workspace_output.get(&workspace)
+            && self
+                .outputs
+                .get(&id)
+                .is_some_and(OutputCoreState::is_independent)
+        {
+            return id;
+        }
+        if let Some(out) = self
+            .outputs
+            .values()
+            .find(|out| out.is_independent() && out.active_workspace == workspace)
+        {
+            return out.id;
+        }
+        self.focused_output
+    }
+
+    /// Returns the full workspace-to-output ownership map.
+    #[must_use]
+    pub const fn workspace_output_map(&self) -> &BTreeMap<u32, OutputId> {
+        &self.workspace_output
+    }
+
+    /// Returns the [`OutputId`] currently displaying `workspace`, if any independent output has it
+    /// active.
+    #[must_use]
+    pub fn output_displaying_workspace(&self, workspace: u32) -> Option<OutputId> {
+        self.outputs
+            .values()
+            .find(|out| out.is_independent() && out.active_workspace == workspace)
+            .map(|out| out.id)
+    }
+
+    /// Returns `true` if `workspace` is currently visible on at least one independent output.
+    #[must_use]
+    pub fn is_workspace_visible(&self, workspace: u32) -> bool {
+        if self.outputs.is_empty() {
+            return workspace == self.active_workspace;
+        }
+        self.output_displaying_workspace(workspace).is_some()
+    }
+
+    /// Returns the owning [`OutputId`] for window `id`, if the window exists.
+    #[must_use]
+    pub fn output_for_window(&self, id: WindowId) -> Option<OutputId> {
+        let win = self.windows.get(&id)?;
+        Some(self.workspace_output(win.workspace))
+    }
+
+    /// Returns the active workspace IDs across all independent enabled outputs, ordered by
+    /// [`OutputId`].
+    #[must_use]
+    pub fn active_workspaces(&self) -> Vec<u32> {
+        self.outputs
+            .values()
+            .filter(|out| out.is_independent())
+            .map(|out| out.active_workspace)
+            .collect()
+    }
+
+    /// Returns the global logical origin `(x, y)` of the output-local layout space for
+    /// `workspace` (`(output.logical_rect.x + insets.left, output.logical_rect.y)`), defaulting
+    /// to `(0.0, 0.0)` when no owning output is present.
+    #[must_use]
+    pub fn output_layout_origin(&self, workspace: u32) -> (f32, f32) {
+        self.outputs
+            .get(&self.workspace_output(workspace))
+            .map_or((0.0, 0.0), |out| {
+                let insets = out.insets.clamped();
+                (out.logical_rect.x + insets.left as f32, out.logical_rect.y)
+            })
     }
 
     /// Allocates the next monotonic [`WindowId`].
@@ -785,25 +974,27 @@ impl CompositorState {
         id
     }
 
-    /// Returns the current logical output dimensions.
+    /// Returns the current logical output dimensions of the focused output.
     #[must_use]
     pub const fn output_size(&self) -> Size {
         self.output_size
     }
 
-    /// Returns the reserved top strut height (e.g. top status bar) in logical pixels.
+    /// Returns the reserved top strut height (e.g. top status bar) of the focused output in
+    /// logical pixels.
     #[must_use]
     pub const fn top_inset(&self) -> i32 {
         self.top_inset
     }
 
-    /// Returns the currently active 1-based workspace ID.
+    /// Returns the currently active 1-based workspace ID on the focused output.
     #[must_use]
     pub const fn active_workspace(&self) -> u32 {
         self.active_workspace
     }
 
-    /// Returns the previously active 1-based workspace ID (used by `FocusWorkspacePrevious`).
+    /// Returns the previously active 1-based workspace ID on the focused output (used by
+    /// `FocusWorkspacePrevious`).
     #[must_use]
     pub const fn prev_workspace(&self) -> u32 {
         self.prev_workspace
@@ -816,7 +1007,8 @@ impl CompositorState {
         self.snap_tiled_springs
     }
 
-    /// Returns the optional drop-zone preview rectangle emitted by a stateful layout during drag.
+    /// Returns the optional drop-zone preview rectangle emitted by a stateful layout or
+    /// cross-output move drag.
     #[must_use]
     pub const fn drop_preview(&self) -> Option<Rect> {
         self.drop_preview
@@ -849,16 +1041,23 @@ impl CompositorState {
         &self.workspace_layouts
     }
 
-    /// Returns the active layout plugin ID for the currently visible workspace.
+    /// Returns the active layout plugin ID for the focused output's visible workspace.
     #[must_use]
     pub fn active_layout_id(&self) -> &str {
         self.workspace_layout_id(self.active_workspace)
     }
 
-    /// Returns `true` when the active workspace is using the free-floating layout plugin.
+    /// Returns `true` when the focused output's active workspace is using the free-floating layout
+    /// plugin.
     #[must_use]
     pub fn is_floating_layout(&self) -> bool {
         self.active_layout_id() == FLOATING_LAYOUT_ID
+    }
+
+    /// Returns `true` when `workspace` is using the free-floating layout plugin.
+    #[must_use]
+    pub fn is_workspace_floating_layout(&self, workspace: u32) -> bool {
+        self.workspace_layout_id(workspace) == FLOATING_LAYOUT_ID
     }
 
     /// Returns the ordered list of layout plugin IDs available for per-workspace cycling.
@@ -867,12 +1066,52 @@ impl CompositorState {
         &self.available_layouts
     }
 
-    /// Returns `true` if any window on the active workspace is currently fullscreen.
+    /// Returns `true` if any window on the focused output's active workspace is currently
+    /// fullscreen.
     #[must_use]
     pub fn has_active_fullscreen(&self) -> bool {
         self.windows
             .values()
             .any(|w| w.workspace == self.active_workspace && w.fullscreen)
+    }
+
+    /// Returns `true` if any window on `output`'s active workspace is currently fullscreen.
+    #[must_use]
+    pub fn has_fullscreen_on_output(&self, output: OutputId) -> bool {
+        let Some(out) = self.outputs.get(&output) else {
+            return false;
+        };
+        if !out.is_independent() {
+            return false;
+        }
+        self.windows
+            .values()
+            .any(|w| w.workspace == out.active_workspace && w.fullscreen)
+    }
+
+    /// Returns `true` if any managed window on workspace `ws` is currently marked urgent.
+    #[must_use]
+    pub fn workspace_has_urgent(&self, ws: u32) -> bool {
+        self.windows.values().any(|w| w.workspace == ws && w.urgent)
+    }
+
+    /// Returns the global logical usable workspace rectangle on the output owning `workspace`.
+    #[must_use]
+    fn usable_rect_for_workspace(&self, workspace: u32) -> Rect {
+        self.outputs
+            .get(&self.workspace_output(workspace))
+            .map_or_else(
+                || {
+                    let top = self.top_inset.max(0);
+                    Rect::new(
+                        0.0,
+                        top as f32,
+                        self.output_size.width.max(1) as f32,
+                        (self.output_size.height - top).max(1) as f32,
+                    )
+                },
+                OutputCoreState::usable_global_rect,
+            )
     }
 
     /// Returns ordered summaries of workspaces `1..=min_slots` plus any higher occupied/active
@@ -884,6 +1123,9 @@ impl CompositorState {
             counts.insert(id, 0);
         }
         counts.entry(self.active_workspace).or_insert(0);
+        for out in self.outputs.values().filter(|o| o.is_independent()) {
+            counts.entry(out.active_workspace).or_insert(0);
+        }
         for win in self.windows.values() {
             *counts.entry(win.workspace).or_insert(0) += 1;
         }
@@ -892,7 +1134,7 @@ impl CompositorState {
             .map(|(id, window_count)| WorkspaceSummary {
                 id,
                 window_count,
-                active: id == self.active_workspace,
+                active: self.is_workspace_visible(id),
             })
             .collect()
     }
@@ -947,14 +1189,34 @@ impl CompositorState {
         self.windows.get(&id)
     }
 
-    /// Returns all windows on the active workspace ordered by ascending `z_index`
-    /// (back-to-front for rendering).
+    /// Returns all currently visible windows across all independent outputs ordered by ascending
+    /// `z_index` (back-to-front for rendering).
     #[must_use]
     pub fn windows_back_to_front(&self) -> Vec<&WindowState> {
         let mut list: Vec<&WindowState> = self
             .windows
             .values()
-            .filter(|w| w.workspace == self.active_workspace)
+            .filter(|w| self.is_workspace_visible(w.workspace))
+            .collect();
+        list.sort_by_key(|w| (w.desired_pose.z_index, w.id));
+        list
+    }
+
+    /// Returns all visible windows on `output`'s active workspace ordered by ascending `z_index`
+    /// (back-to-front for per-output rendering).
+    #[must_use]
+    pub fn windows_back_to_front_on_output(&self, output: OutputId) -> Vec<&WindowState> {
+        let Some(out) = self.outputs.get(&output) else {
+            return Vec::new();
+        };
+        if !out.is_independent() {
+            return Vec::new();
+        }
+        let ws = out.active_workspace;
+        let mut list: Vec<&WindowState> = self
+            .windows
+            .values()
+            .filter(|w| w.workspace == ws)
             .collect();
         list.sort_by_key(|w| (w.desired_pose.z_index, w.id));
         list
@@ -980,7 +1242,7 @@ impl CompositorState {
             .collect()
     }
 
-    /// Hit-tests active-workspace windows front-to-back against a logical pointer position.
+    /// Hit-tests visible windows front-to-back against a global logical pointer position.
     #[must_use]
     pub fn window_at(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
         let mut list = self.windows_back_to_front();
@@ -992,15 +1254,17 @@ impl CompositorState {
         None
     }
 
-    /// Builds a [`LayoutInput`] snapshot for all windows on the active workspace (both tiled and
-    /// pinned floating so `.luau` layouts own focus and z-index behavior).
+    /// Builds an output-local [`LayoutInput`] snapshot for all windows on the focused output's
+    /// active workspace (both tiled and pinned floating so `.luau` layouts own focus and z-index
+    /// behavior).
     #[must_use]
     pub fn layout_input(&self) -> LayoutInput {
         self.layout_input_for_workspace(self.active_workspace)
     }
 
-    /// Builds a [`LayoutInput`] snapshot for all windows on `workspace` (both tiled and pinned
-    /// floating so `.luau` layouts own focus and z-index behavior).
+    /// Builds an output-local [`LayoutInput`] snapshot for all windows on `workspace` (both tiled
+    /// and pinned floating so `.luau` layouts own focus and z-index behavior), sized to its owning
+    /// output's logical dimensions and insets.
     #[must_use]
     pub fn layout_input_for_workspace(&self, workspace: u32) -> LayoutInput {
         let mut windows = Vec::new();
@@ -1034,11 +1298,25 @@ impl CompositorState {
                 .get(id)
                 .is_some_and(|w| w.workspace == workspace)
         });
+        let (output_size, top_inset) = self.outputs.get(&self.workspace_output(workspace)).map_or(
+            (self.output_size, self.top_inset),
+            |out| {
+                let insets = out.insets.clamped();
+                let logical = out.logical_size();
+                (
+                    Size::new(
+                        (logical.width - insets.left - insets.right).max(1),
+                        (logical.height - insets.bottom).max(1),
+                    ),
+                    insets.top,
+                )
+            },
+        );
         LayoutInput {
             workspace,
             layout_id: self.workspace_layout_id(workspace).to_owned(),
-            output_size: self.output_size,
-            top_inset: self.top_inset,
+            output_size,
+            top_inset,
             outer_gap: self.outer_gap,
             inner_gap: self.inner_gap,
             master_ratio: self.master_ratio,
@@ -1048,19 +1326,29 @@ impl CompositorState {
     }
 
     fn tiled_window_count(&self) -> usize {
+        self.tiled_window_count_on(self.active_workspace)
+    }
+
+    fn tiled_window_count_on(&self, workspace: u32) -> usize {
         self.windows
             .values()
-            .filter(|w| w.workspace == self.active_workspace && !w.floating)
+            .filter(|w| w.workspace == workspace && !w.floating)
             .count()
     }
 
-    fn tiled_slot_at(&self, px: f32, py: f32, exclude: WindowId) -> Option<WindowId> {
+    fn tiled_slot_at_on(
+        &self,
+        workspace: u32,
+        px: f32,
+        py: f32,
+        exclude: WindowId,
+    ) -> Option<WindowId> {
         for &id in &self.order {
             if id == exclude {
                 continue;
             }
             if let Some(win) = self.windows.get(&id)
-                && win.workspace == self.active_workspace
+                && win.workspace == workspace
                 && !win.floating
                 && win.tiled_rect.contains(px, py)
             {
@@ -1068,6 +1356,44 @@ impl CompositorState {
             }
         }
         None
+    }
+
+    fn allocate_unused_workspace(&self, excluding_output: Option<OutputId>) -> u32 {
+        let mut candidate = 1_u32;
+        loop {
+            let active_elsewhere = self.outputs.values().any(|out| {
+                Some(out.id) != excluding_output
+                    && out.is_independent()
+                    && out.active_workspace == candidate
+            });
+            let owned_elsewhere = self
+                .workspace_output
+                .get(&candidate)
+                .is_some_and(|&owner| Some(owner) != excluding_output);
+            if !active_elsewhere && !owned_elsewhere {
+                return candidate;
+            }
+            candidate = candidate.saturating_add(1);
+            if candidate == u32::MAX {
+                break;
+            }
+        }
+        let mut fallback = 1_u32;
+        while self.outputs.values().any(|out| {
+            Some(out.id) != excluding_output
+                && out.is_independent()
+                && out.active_workspace == fallback
+        }) {
+            fallback = fallback.saturating_add(1);
+        }
+        fallback
+    }
+
+    fn fallback_independent_output(&self, excluding: OutputId) -> Option<OutputId> {
+        self.outputs
+            .values()
+            .find(|out| out.id != excluding && out.is_independent())
+            .map(|out| out.id)
     }
 }
 
@@ -1142,8 +1468,99 @@ fn canonicalize_key_name(raw: &str) -> String {
         "space" | "spacebar" => "space".to_owned(),
         "iso_left_tab" | "tab" => "tab".to_owned(),
         "print" | "printscreen" | "prtsc" | "sys_req" => "print".to_owned(),
+        // XF86 Audio keysyms and ergonomic aliases
+        "xf86audioraisevolume" | "volumeup" => "xf86audioraisevolume".to_owned(),
+        "xf86audiolowervolume" | "volumedown" => "xf86audiolowervolume".to_owned(),
+        "xf86audiomute" | "mute" => "xf86audiomute".to_owned(),
+        "xf86audiomicmute" | "micmute" => "xf86audiomicmute".to_owned(),
+        // XF86 Media transport keysyms
+        "xf86audioplay" => "xf86audioplay".to_owned(),
+        "xf86audiopause" => "xf86audiopause".to_owned(),
+        "xf86audionext" => "xf86audionext".to_owned(),
+        "xf86audioprev" => "xf86audioprev".to_owned(),
+        "xf86audiostop" => "xf86audiostop".to_owned(),
+        // XF86 Display & keyboard brightness keysyms
+        "xf86monbrightnessup" => "xf86monbrightnessup".to_owned(),
+        "xf86monbrightnessdown" => "xf86monbrightnessdown".to_owned(),
+        "xf86kbdbrightnessup" => "xf86kbdbrightnessup".to_owned(),
+        "xf86kbdbrightnessdown" => "xf86kbdbrightnessdown".to_owned(),
+        // XF86 Session & power keysyms
+        "xf86screensaver" => "xf86screensaver".to_owned(),
+        "xf86sleep" => "xf86sleep".to_owned(),
+        "xf86poweroff" => "xf86poweroff".to_owned(),
         other => other.to_owned(),
     }
+}
+
+/// Pure declarative audio control action dispatched from compositor keybinds to `kylver-shell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum AudioAction {
+    /// Adjust default output volume by a signed percentage step (e.g. `+5` or `-5`).
+    VolumeStep {
+        /// Signed percentage delta applied to the default sink volume.
+        delta_pct: i8,
+    },
+    /// Toggle mute state on the default audio output sink.
+    ToggleMute,
+    /// Toggle mute state on the default microphone input source.
+    ToggleMicMute,
+}
+
+/// Pure declarative MPRIS2 media transport action dispatched from compositor keybinds to
+/// `kylver-shell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaAction {
+    /// Toggle play/pause on the active MPRIS2 player.
+    PlayPause,
+    /// Start or resume playback on the active MPRIS2 player.
+    Play,
+    /// Pause playback on the active MPRIS2 player.
+    Pause,
+    /// Skip to the next track on the active MPRIS2 player.
+    Next,
+    /// Return to the previous track on the active MPRIS2 player.
+    Previous,
+    /// Stop playback on the active MPRIS2 player.
+    Stop,
+}
+
+/// Hardware backlight target for [`BrightnessAction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrightnessTarget {
+    /// Primary display panel or external DDC/CI monitor backlight.
+    Display,
+    /// Integrated keyboard LED backlight.
+    Keyboard,
+}
+
+/// Pure declarative backlight brightness adjustment action dispatched from compositor keybinds to
+/// `kylver-shell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum BrightnessAction {
+    /// Adjust backlight brightness on `target` by a signed percentage step (e.g. `+5` or `-5`).
+    Step {
+        /// Backlight hardware target (display or keyboard).
+        target: BrightnessTarget,
+        /// Signed percentage delta applied to the target backlight.
+        delta_pct: i8,
+    },
+}
+
+/// Pure declarative desktop notification action dispatched from compositor keybinds to
+/// `kylver-shell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationAction {
+    /// Toggle Do Not Disturb mode in the notification daemon.
+    ToggleDnd,
+    /// Dismiss the most recent active notification toast.
+    DismissLatest,
+    /// Dismiss all active notification toasts.
+    DismissAll,
 }
 
 /// Input actions processed by the pure compositor reducer.
@@ -1383,12 +1800,107 @@ pub enum Action {
     OverviewFilterClear,
     /// Replace the active overview filter query directly (used by IPC / `kylverctl`).
     OverviewSetFilter(String),
+    /// Register a newly connected or virtual display output.
+    OutputAdded(OutputCoreState),
+    /// Update geometry, scaling, transform, insets, mirroring, or enabled state for an output.
+    OutputUpdated(OutputCoreState),
+    /// Remove a disconnected display output and migrate its workspaces/windows to the remaining
+    /// primary output.
+    OutputRemoved {
+        /// Identifier of the removed output.
+        id: OutputId,
+    },
+    /// Focus a specific independent enabled display output.
+    FocusOutput {
+        /// Target output identifier.
+        id: OutputId,
+    },
+    /// Move focus to the nearest independent enabled display output in a spatial direction.
+    FocusOutputDirection(Direction),
+    /// Move a managed window onto the active workspace of `output`.
+    MoveWindowToOutput {
+        /// Target window identifier.
+        window: WindowId,
+        /// Destination output identifier.
+        output: OutputId,
+    },
+    /// Update all four exclusive edge insets on a specific output.
+    SetOutputInsets {
+        /// Target output identifier.
+        output: OutputId,
+        /// Updated per-edge exclusive insets in logical pixels.
+        insets: OutputInsets,
+    },
+    /// Switch `output` to `workspace` (or focus whichever other output already displays it).
+    SwitchWorkspaceOnOutput {
+        /// Target output identifier.
+        output: OutputId,
+        /// Target 1-based workspace identifier.
+        workspace: u32,
+    },
+    /// Request a compositor-supervised session lock (`Unlocked -> Locking`).
+    LockSession,
+    /// Confirm that an `ext-session-lock-v1` locker now owns lock surfaces
+    /// (`Locking | LockedCrashed -> Locked`).
+    SessionLockConfirmed,
+    /// Record that the active locker disconnected without `unlock_and_destroy`
+    /// (`Locking | Locked -> LockedCrashed`, emitting [`Effect::RespawnBuiltInLocker`]).
+    SessionLockCrashed,
+    /// Complete an authorized session unlock (`Locking | Locked | LockedCrashed -> Unlocked`),
+    /// restoring keyboard focus to the previously focused window on the active workspace.
+    SessionUnlocked,
+    /// Update Display Power Management Signaling (DPMS) power state (`On`, `Off`, or `Toggle`).
+    SetDpms(DpmsMode),
+    /// Enter or leave maximized mode for a managed window (`xdg_toplevel::set_maximized`).
+    SetMaximized {
+        /// Target window ID.
+        id: WindowId,
+        /// Whether maximized state should be active.
+        maximized: bool,
+    },
+    /// Toggle maximized state on the currently focused window.
+    ToggleMaximize,
+    /// Mark or clear urgency (demands-attention) state on a managed window.
+    SetUrgent {
+        /// Target window ID.
+        id: WindowId,
+        /// Whether urgency should be active.
+        urgent: bool,
+    },
+    /// Cycle the active XKB keyboard layout group by `delta` (`+1` next, `-1` previous).
+    CycleKeyboardLayout {
+        /// Signed XKB layout step delta (`+1` for next layout, `-1` for previous layout).
+        delta: i32,
+    },
+    /// Activate a specific zero-based XKB keyboard layout group index.
+    SetKeyboardLayoutIndex(u32),
+    /// Dispatch a native audio volume or mute control action to `kylver-shell`.
+    Audio(AudioAction),
+    /// Dispatch a native MPRIS2 media transport control action to `kylver-shell`.
+    Media(MediaAction),
+    /// Dispatch a native display or keyboard backlight brightness step to `kylver-shell`.
+    Brightness(BrightnessAction),
+    /// Dispatch a desktop notification control action (DND toggle or toast dismissal) to
+    /// `kylver-shell`.
+    Notifications(NotificationAction),
+    /// Toggle status bar visibility in `kylver-shell` (`Mod+Shift+B`).
+    ToggleBar,
+    /// Open the unified session power menu modal in `kylver-shell` (`Mod+Shift+P`).
+    OpenPowerMenu,
+    /// Toggle or open a named Luau modal surface in `kylver-shell` with optional JSON arguments.
+    OpenShellModal {
+        /// Target modal extension ID or command alias (e.g. `"kylver.clipboard"`, `"menu.keybindings"`).
+        modal_id: String,
+        /// Optional JSON-encoded structured argument object forwarded to the modal.
+        args_json: Option<String>,
+    },
 }
 
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Send `xdg_toplevel::configure` with the requested logical size, activation, and tiled state.
+    /// Send `xdg_toplevel::configure` with the requested logical size, activation, tiled,
+    /// fullscreen, and maximized state.
     ConfigureWindow {
         /// Target window ID.
         id: WindowId,
@@ -1400,6 +1912,8 @@ pub enum Effect {
         tiled: bool,
         /// Whether the window should advertise `Fullscreen`.
         fullscreen: bool,
+        /// Whether the window should advertise `Maximized`.
+        maximized: bool,
     },
     /// Update Wayland seat keyboard focus.
     SetKeyboardFocus {
@@ -1438,6 +1952,149 @@ pub enum Effect {
     },
     /// Start or stop native compositor screen recording (`Mod+Shift+R`).
     ToggleScreenRecording,
+    /// Notify the host compositor that active output focus changed.
+    OutputFocusChanged {
+        /// Newly focused output identifier.
+        output: OutputId,
+    },
+    /// Notify the host compositor that workspaces migrated from a removed or disabled output onto
+    /// a fallback primary output.
+    WorkspacesMigrated {
+        /// Source output identifier that was removed or disabled.
+        from: OutputId,
+        /// Destination output identifier receiving ownership of the workspaces.
+        to: OutputId,
+        /// Sorted list of migrated 1-based workspace IDs.
+        workspaces: Vec<u32>,
+    },
+    /// Engage compositor session locking (censoring outputs and launching/binding the locker).
+    LockSession,
+    /// Respawn the built-in locker after the active locker crashed without unlocking.
+    RespawnBuiltInLocker,
+    /// Apply Display Power Management Signaling (DPMS) power state across outputs.
+    ApplyDpms {
+        /// `true` to power outputs on, `false` to power outputs off.
+        powered: bool,
+    },
+    /// Cycle the active XKB keyboard layout group by `delta` (`+1` next, `-1` previous).
+    CycleKeyboardLayout {
+        /// Signed XKB layout step delta.
+        delta: i32,
+    },
+    /// Activate a specific zero-based XKB keyboard layout group index.
+    SetKeyboardLayoutIndex(u32),
+    /// Relay a native audio control action to `kylver-shell` over `kylver_shell_v1`.
+    Audio(AudioAction),
+    /// Relay a native MPRIS2 media transport action to `kylver-shell` over `kylver_shell_v1`.
+    Media(MediaAction),
+    /// Relay a native display or keyboard brightness step to `kylver-shell` over
+    /// `kylver_shell_v1`.
+    Brightness(BrightnessAction),
+    /// Relay a desktop notification control action to `kylver-shell` over `kylver_shell_v1`.
+    Notifications(NotificationAction),
+    /// Relay a status bar visibility toggle to `kylver-shell` over `kylver_shell_v1`.
+    ToggleBar,
+    /// Relay a request to open the unified session power menu modal to `kylver-shell`.
+    OpenPowerMenu,
+    /// Relay a request to toggle or open a named Luau modal surface in `kylver-shell`.
+    OpenShellModal {
+        /// Target modal extension ID or command alias.
+        modal_id: String,
+        /// Optional JSON-encoded structured argument object forwarded to the modal.
+        args_json: Option<String>,
+    },
+}
+
+/// Returns `true` when `action` must be suppressed as a strict no-op while
+/// [`CompositorState::is_locked`] is `true`.
+const fn is_blocked_while_locked(action: &Action) -> bool {
+    match action {
+        Action::SwitchWorkspace(_)
+        | Action::SwitchWorkspaceOnOutput { .. }
+        | Action::FocusWorkspaceDelta(_)
+        | Action::FocusWorkspacePrevious
+        | Action::MoveFocusedToWorkspace(_)
+        | Action::MoveWindowsToWorkspace { .. }
+        | Action::MoveWindowToOutput { .. }
+        | Action::FocusOutput { .. }
+        | Action::FocusOutputDirection(_)
+        | Action::CycleWorkspaceLayout
+        | Action::SetWorkspaceLayout(_)
+        | Action::LayoutCommand { .. }
+        | Action::LayoutGesture { .. }
+        | Action::LayoutScrollAxis { .. }
+        | Action::FocusWindow { .. }
+        | Action::FocusNext
+        | Action::FocusPrev
+        | Action::FocusDirection(_)
+        | Action::MoveDirection(_)
+        | Action::SwapMaster
+        | Action::CloseFocused
+        | Action::ToggleFloating { .. }
+        | Action::ToggleFocusedFloating
+        | Action::ToggleFullscreen
+        | Action::ToggleMaximize
+        | Action::SwitchFocusBetweenFloatingAndTiling
+        | Action::ResizeFocused { .. }
+        | Action::ResizeMaster { .. }
+        | Action::BeginMove { .. }
+        | Action::BeginResize { .. }
+        | Action::UpdateGrab { .. }
+        | Action::EndGrab
+        | Action::ToggleOverview
+        | Action::OpenOverview
+        | Action::CloseOverview { .. }
+        | Action::OverviewSelectDelta(_)
+        | Action::OverviewSelectIndex(_)
+        | Action::OverviewSelectWindow(_)
+        | Action::OverviewHoverWindow(_)
+        | Action::OverviewPanCamera(_)
+        | Action::OverviewSwitchWorkspaceDelta(_)
+        | Action::OverviewFilterAppend(_)
+        | Action::OverviewFilterPop
+        | Action::OverviewFilterPopWord
+        | Action::OverviewFilterClear
+        | Action::OverviewSetFilter(_)
+        | Action::Spawn { .. }
+        | Action::ToggleLauncher
+        | Action::OpenSettings { .. }
+        | Action::OpenWallpaperPicker
+        | Action::NextWallpaper
+        | Action::OpenCaptureOverlay { .. }
+        | Action::ToggleScreenRecording
+        | Action::Notifications(_)
+        | Action::ToggleBar
+        | Action::OpenPowerMenu
+        | Action::OpenShellModal { .. } => true,
+        Action::OutputResized(_)
+        | Action::SetTopInset(_)
+        | Action::OutputAdded(_)
+        | Action::OutputUpdated(_)
+        | Action::OutputRemoved { .. }
+        | Action::SetOutputInsets { .. }
+        | Action::SetAvailableLayouts { .. }
+        | Action::SetWorkspaceLayouts(_)
+        | Action::Relayout
+        | Action::WindowAdded { .. }
+        | Action::WindowRemoved { .. }
+        | Action::WindowCommittedSize { .. }
+        | Action::WindowMetadataChanged { .. }
+        | Action::SetFloatingRect { .. }
+        | Action::SetFullscreen { .. }
+        | Action::SetMaximized { .. }
+        | Action::SetUrgent { .. }
+        | Action::Quit
+        | Action::LockSession
+        | Action::SessionLockConfirmed
+        | Action::SessionLockCrashed
+        | Action::SessionUnlocked
+        | Action::SetDpms(_)
+        | Action::CycleKeyboardLayout { .. }
+        | Action::SetKeyboardLayoutIndex(_)
+        | Action::Audio(_)
+        | Action::Media(_)
+        | Action::Brightness(_) => false,
+    }
 }
 
 /// Pure Elm-style reducer using the built-in [`MasterFallbackLayout`].
@@ -1454,6 +2111,10 @@ pub fn reduce_with_layout(
     action: Action,
     mut layout: Option<&mut dyn LayoutEngine>,
 ) -> Vec<Effect> {
+    if state.is_locked() && is_blocked_while_locked(&action) {
+        return Vec::new();
+    }
+
     let mut effects = Vec::new();
     let mut layout_dirty = false;
     let mut configure_dirty = false;
@@ -1464,6 +2125,10 @@ pub fn reduce_with_layout(
         Action::OutputResized(size) => {
             if state.output_size != size {
                 state.output_size = size;
+                if let Some(out) = state.outputs.get_mut(&state.focused_output) {
+                    out.logical_rect.width = size.width.max(1) as f32;
+                    out.logical_rect.height = size.height.max(1) as f32;
+                }
                 layout_dirty = true;
             }
         }
@@ -1471,8 +2136,60 @@ pub fn reduce_with_layout(
             let clamped = inset.max(0);
             if state.top_inset != clamped {
                 state.top_inset = clamped;
+                if let Some(out) = state.outputs.get_mut(&state.focused_output) {
+                    out.insets.top = clamped;
+                }
                 layout_dirty = true;
             }
+        }
+        Action::OutputAdded(spec) => {
+            handle_output_added(state, spec, &mut effects, &mut layout_dirty);
+        }
+        Action::OutputUpdated(spec) => {
+            handle_output_updated(state, spec, &mut effects, &mut layout_dirty);
+        }
+        Action::OutputRemoved { id } => {
+            handle_output_removed(state, id, &mut effects, &mut layout_dirty);
+        }
+        Action::FocusOutput { id } => {
+            focus_output_internal(state, id, &mut effects, &mut layout_dirty);
+        }
+        Action::FocusOutputDirection(dir) => {
+            if let Some(target_id) = find_output_in_direction(state, dir) {
+                focus_output_internal(state, target_id, &mut effects, &mut layout_dirty);
+            }
+        }
+        Action::MoveWindowToOutput { window, output } => {
+            handle_move_window_to_output(
+                state,
+                window,
+                output,
+                &mut layout,
+                &mut effects,
+                &mut layout_dirty,
+            );
+        }
+        Action::SetOutputInsets { output, insets } => {
+            let clamped = insets.clamped();
+            if let Some(out) = state.outputs.get_mut(&output)
+                && out.insets != clamped
+            {
+                out.insets = clamped;
+                if output == state.focused_output {
+                    state.sync_focused_output_cache();
+                }
+                layout_dirty = true;
+            }
+        }
+        Action::SwitchWorkspaceOnOutput { output, workspace } => {
+            switch_workspace_on_output_internal(
+                state,
+                output,
+                workspace.max(1),
+                &mut layout,
+                &mut effects,
+                &mut layout_dirty,
+            );
         }
         Action::SwitchWorkspace(ws) => {
             let target_ws = ws.max(1);
@@ -1562,6 +2279,8 @@ pub fn reduce_with_layout(
             if let Some(win) = state.windows.get_mut(&id) {
                 let on_active_ws = win.workspace == state.active_workspace;
                 win.floating = true;
+                win.maximized = false;
+                win.pre_maximize_floating_rect = None;
                 win.floating_rect = Some(rect);
                 if !state.overview.active {
                     win.desired_pose.rect = rect;
@@ -1634,16 +2353,22 @@ pub fn reduce_with_layout(
                         tiled_rect: Rect::default(),
                         floating: false,
                         fullscreen: false,
+                        maximized: false,
                         floating_rect: None,
+                        pre_maximize_floating_rect: None,
                         weight: 1.0,
                         activated: false,
                         configured_tiled: false,
                         configured_fullscreen: false,
+                        configured_maximized: false,
+                        urgent: false,
                         app_id: String::new(),
                         title: String::new(),
                     },
                 );
-                state.focused = Some(id);
+                if !state.is_locked() {
+                    state.focused = Some(id);
+                }
                 let _ = dispatch_layout_event(
                     state,
                     &mut layout,
@@ -1670,6 +2395,9 @@ pub fn reduce_with_layout(
                 state.last_tiled_focus.retain(|_, w| *w != id);
                 state.last_floating_focus.retain(|_, w| *w != id);
                 state.overview_saved_decorations.remove(&id);
+                if state.pre_lock_focus == Some(id) {
+                    state.pre_lock_focus = None;
+                }
                 if state.grabbed_window() == Some(id) {
                     state.active_grab = None;
                     state.drag_plugin_handled = false;
@@ -1698,7 +2426,7 @@ pub fn reduce_with_layout(
                     &mut effects,
                     &mut layout_dirty,
                 );
-                if was_focused && state.focused.is_none() {
+                if was_focused && state.focused.is_none() && !state.is_locked() {
                     state.focused = state.active_workspace_window_order().last().copied();
                 }
                 if state.overview.active && removed_ws == state.overview.workspace {
@@ -1737,11 +2465,16 @@ pub fn reduce_with_layout(
             }
         }
         Action::FocusWindow { id } => {
-            if state
-                .windows
-                .get(&id)
-                .is_some_and(|w| w.workspace == state.active_workspace)
+            if let Some(ws) = state.windows.get(&id).map(|w| w.workspace)
+                && state.is_workspace_visible(ws)
             {
+                if let Some(out_id) = state.output_displaying_workspace(ws)
+                    && out_id != state.focused_output
+                {
+                    state.focused_output = out_id;
+                    state.sync_focused_output_cache();
+                    effects.push(Effect::OutputFocusChanged { output: out_id });
+                }
                 state.focused = Some(id);
             }
         }
@@ -1817,6 +2550,7 @@ pub fn reduce_with_layout(
                 apply_layout_effects(
                     state,
                     &mut layout,
+                    ws,
                     fx,
                     false,
                     &mut effects,
@@ -2013,13 +2747,33 @@ pub fn reduce_with_layout(
         Action::BeginMove { window, pointer } => {
             if !state.overview.active
                 && let Some(win) = state.windows.get(&window)
-                && win.workspace == state.active_workspace
+                && state.is_workspace_visible(win.workspace)
             {
                 let ws = win.workspace;
                 let start_rect = win.desired_pose.rect;
-                let was_floating = win.floating || state.is_floating_layout();
+                let origin_output = state
+                    .output_displaying_workspace(ws)
+                    .unwrap_or_else(|| state.workspace_output(ws));
+                let hovered_output = state
+                    .output_at(pointer.0, pointer.1)
+                    .or(Some(origin_output));
+                let was_floating = win.floating || state.is_workspace_floating_layout(ws);
+                if origin_output != state.focused_output
+                    && state
+                        .outputs
+                        .get(&origin_output)
+                        .is_some_and(OutputCoreState::is_independent)
+                {
+                    state.focused_output = origin_output;
+                    state.sync_focused_output_cache();
+                    effects.push(Effect::OutputFocusChanged {
+                        output: origin_output,
+                    });
+                }
                 state.focused = Some(window);
                 let handled = if !was_floating {
+                    let (ox, oy) = state.output_layout_origin(ws);
+                    let local_pointer = (pointer.0 - ox, pointer.1 - oy);
                     dispatch_layout_event(
                         state,
                         &mut layout,
@@ -2027,7 +2781,7 @@ pub fn reduce_with_layout(
                         &LayoutEvent::DragBegin {
                             kind: DragKind::Move,
                             window,
-                            pointer,
+                            pointer: local_pointer,
                             edges: None,
                         },
                         &mut effects,
@@ -2044,6 +2798,8 @@ pub fn reduce_with_layout(
                     current_pointer: pointer,
                     hovered_target: None,
                     was_floating,
+                    origin_output,
+                    hovered_output,
                 });
                 if handled {
                     layout_dirty = true;
@@ -2059,16 +2815,33 @@ pub fn reduce_with_layout(
         } => {
             if !state.overview.active
                 && let Some(win) = state.windows.get(&window)
-                && win.workspace == state.active_workspace
+                && state.is_workspace_visible(win.workspace)
             {
                 let ws = win.workspace;
                 let start_rect = win.desired_pose.rect;
                 let win_floating = win.floating;
-                let floating_layout = state.is_floating_layout();
+                let floating_layout = state.is_workspace_floating_layout(ws);
+                let origin_output = state
+                    .output_displaying_workspace(ws)
+                    .unwrap_or_else(|| state.workspace_output(ws));
+                if origin_output != state.focused_output
+                    && state
+                        .outputs
+                        .get(&origin_output)
+                        .is_some_and(OutputCoreState::is_independent)
+                {
+                    state.focused_output = origin_output;
+                    state.sync_focused_output_cache();
+                    effects.push(Effect::OutputFocusChanged {
+                        output: origin_output,
+                    });
+                }
                 let resolved_edges = edges
                     .filter(|e| !e.is_empty())
                     .unwrap_or_else(|| ResizeEdges::from_pointer(start_rect, pointer));
                 let handled = if !win_floating && !floating_layout {
+                    let (ox, oy) = state.output_layout_origin(ws);
+                    let local_pointer = (pointer.0 - ox, pointer.1 - oy);
                     dispatch_layout_event(
                         state,
                         &mut layout,
@@ -2076,7 +2849,7 @@ pub fn reduce_with_layout(
                         &LayoutEvent::DragBegin {
                             kind: DragKind::Resize,
                             window,
-                            pointer,
+                            pointer: local_pointer,
                             edges: Some(resolved_edges),
                         },
                         &mut effects,
@@ -2101,7 +2874,7 @@ pub fn reduce_with_layout(
                     layout_dirty = true;
                 } else {
                     let floating_mode =
-                        win_floating || floating_layout || state.tiled_window_count() <= 1;
+                        win_floating || floating_layout || state.tiled_window_count_on(ws) <= 1;
                     let stack_divider =
                         if floating_mode || !(resolved_edges.top || resolved_edges.bottom) {
                             None
@@ -2136,14 +2909,18 @@ pub fn reduce_with_layout(
         }
         Action::UpdateGrab { pointer } => {
             if state.drag_plugin_handled {
+                let hovered_out = state.output_at(pointer.0, pointer.1);
                 let drag_info = match &mut state.active_grab {
                     Some(ActiveGrab::Move {
                         window,
                         current_pointer,
+                        origin_output,
+                        hovered_output,
                         ..
                     }) => {
                         *current_pointer = pointer;
-                        Some((DragKind::Move, *window))
+                        *hovered_output = hovered_out;
+                        Some((DragKind::Move, *window, Some((*origin_output, hovered_out))))
                     }
                     Some(ActiveGrab::Resize {
                         window,
@@ -2151,12 +2928,17 @@ pub fn reduce_with_layout(
                         ..
                     }) => {
                         *current_pointer = pointer;
-                        Some((DragKind::Resize, *window))
+                        Some((DragKind::Resize, *window, None))
                     }
                     None => None,
                 };
-                if let Some((kind, window)) = drag_info {
-                    let ws = state.active_workspace;
+                if let Some((kind, window, cross_info)) = drag_info {
+                    let ws = state
+                        .windows
+                        .get(&window)
+                        .map_or(state.active_workspace, |w| w.workspace);
+                    let (ox, oy) = state.output_layout_origin(ws);
+                    let local_pointer = (pointer.0 - ox, pointer.1 - oy);
                     let _ = dispatch_layout_event(
                         state,
                         &mut layout,
@@ -2164,11 +2946,19 @@ pub fn reduce_with_layout(
                         &LayoutEvent::DragUpdate {
                             kind,
                             window,
-                            pointer,
+                            pointer: local_pointer,
                         },
                         &mut effects,
                         &mut layout_dirty,
                     );
+                    if let Some((origin_out, Some(target_out))) = cross_info
+                        && target_out != origin_out
+                    {
+                        state.drop_preview = state
+                            .outputs
+                            .get(&target_out)
+                            .map(OutputCoreState::usable_global_rect);
+                    }
                 }
             } else {
                 match state.active_grab.clone() {
@@ -2177,13 +2967,33 @@ pub fn reduce_with_layout(
                         start_pointer,
                         start_rect,
                         was_floating,
+                        origin_output,
                         ..
                     }) => {
+                        let hovered_output = state.output_at(pointer.0, pointer.1);
+                        let target_out = hovered_output.unwrap_or(origin_output);
+                        let target_ws = state
+                            .outputs
+                            .get(&target_out)
+                            .filter(|o| o.is_independent())
+                            .map_or(state.active_workspace, |o| o.active_workspace);
                         let hovered_target = if was_floating {
                             None
                         } else {
-                            state.tiled_slot_at(pointer.0, pointer.1, window)
+                            state.tiled_slot_at_on(target_ws, pointer.0, pointer.1, window)
                         };
+                        if !was_floating && target_out != origin_output {
+                            state.drop_preview = hovered_target
+                                .and_then(|tid| state.windows.get(&tid).map(|w| w.tiled_rect))
+                                .or_else(|| {
+                                    state
+                                        .outputs
+                                        .get(&target_out)
+                                        .map(OutputCoreState::usable_global_rect)
+                                });
+                        } else {
+                            state.drop_preview = None;
+                        }
                         state.active_grab = Some(ActiveGrab::Move {
                             window,
                             start_pointer,
@@ -2191,6 +3001,8 @@ pub fn reduce_with_layout(
                             current_pointer: pointer,
                             hovered_target,
                             was_floating,
+                            origin_output,
+                            hovered_output,
                         });
                         apply_active_move_pose(state);
                     }
@@ -2212,6 +3024,10 @@ pub fn reduce_with_layout(
                         }
                         let dx = pointer.0 - start_pointer.0;
                         let dy = pointer.1 - start_pointer.1;
+                        let ws = state
+                            .windows
+                            .get(&window)
+                            .map_or(state.active_workspace, |w| w.workspace);
                         if floating_mode {
                             let (new_x, new_w) = if edges.left && !edges.right {
                                 let w = (start_rect.width - dx).max(MIN_WINDOW_WIDTH);
@@ -2233,7 +3049,7 @@ pub fn reduce_with_layout(
                                 (start_rect.y, start_rect.height)
                             };
                             let new_rect = Rect::new(new_x, new_y, new_w, new_h);
-                            let keep_tiled_membership = state.is_floating_layout();
+                            let keep_tiled_membership = state.is_workspace_floating_layout(ws);
                             if let Some(win) = state.windows.get_mut(&window) {
                                 if !keep_tiled_membership {
                                     win.floating = true;
@@ -2244,10 +3060,23 @@ pub fn reduce_with_layout(
                             }
                             configure_dirty = true;
                         } else {
+                            let (out_size, out_top_inset) = state
+                                .outputs
+                                .get(&state.workspace_output(ws))
+                                .map_or((state.output_size, state.top_inset), |out| {
+                                    let insets = out.insets.clamped();
+                                    let logical = out.logical_size();
+                                    (
+                                        Size::new(
+                                            (logical.width - insets.left - insets.right).max(1),
+                                            (logical.height - insets.bottom).max(1),
+                                        ),
+                                        insets.top,
+                                    )
+                                });
                             // Tiled horizontal resize: exact 1:1 tracking when pulling left/right edges.
                             if edges.left || edges.right {
-                                let usable_w =
-                                    (state.output_size.width - state.outer_gap * 2).max(1);
+                                let usable_w = (out_size.width - state.outer_gap * 2).max(1);
                                 let avail_w = (usable_w - state.inner_gap).max(2) as f32;
                                 state.master_ratio = (start_master_ratio + dx / avail_w)
                                     .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
@@ -2257,10 +3086,8 @@ pub fn reduce_with_layout(
                             // stack windows sharing the moved horizontal divider so `total_weight`
                             // stays constant and the divider tracks `dy` 1:1 in both directions.
                             if let Some(div) = stack_divider {
-                                let usable_h = (state.output_size.height
-                                    - state.top_inset
-                                    - state.outer_gap * 2)
-                                    .max(1);
+                                let usable_h =
+                                    (out_size.height - out_top_inset - state.outer_gap * 2).max(1);
                                 let stack_count_i32 = i32::try_from(div.stack_count).unwrap_or(2);
                                 let inner_total = state
                                     .inner_gap
@@ -2296,19 +3123,35 @@ pub fn reduce_with_layout(
                     state.drag_plugin_handled = false;
                     state.snap_tiled_springs = false;
                     state.drop_preview = None;
-                    let (kind, window, pointer) = match grab {
+                    let (kind, window, pointer, cross_target) = match grab {
                         ActiveGrab::Move {
                             window,
                             current_pointer,
+                            origin_output,
+                            hovered_output,
                             ..
-                        } => (DragKind::Move, window, current_pointer),
+                        } => {
+                            let target = hovered_output.filter(|&id| {
+                                id != origin_output
+                                    && state
+                                        .outputs
+                                        .get(&id)
+                                        .is_some_and(OutputCoreState::is_independent)
+                            });
+                            (DragKind::Move, window, current_pointer, target)
+                        }
                         ActiveGrab::Resize {
                             window,
                             current_pointer,
                             ..
-                        } => (DragKind::Resize, window, current_pointer),
+                        } => (DragKind::Resize, window, current_pointer, None),
                     };
-                    let ws = state.active_workspace;
+                    let ws = state
+                        .windows
+                        .get(&window)
+                        .map_or(state.active_workspace, |w| w.workspace);
+                    let (ox, oy) = state.output_layout_origin(ws);
+                    let local_pointer = (pointer.0 - ox, pointer.1 - oy);
                     let _ = dispatch_layout_event(
                         state,
                         &mut layout,
@@ -2316,16 +3159,32 @@ pub fn reduce_with_layout(
                         &LayoutEvent::DragEnd {
                             kind,
                             window,
-                            pointer,
-                            cancelled: false,
+                            pointer: local_pointer,
+                            cancelled: cross_target.is_some(),
                         },
                         &mut effects,
                         &mut layout_dirty,
                     );
+                    if let Some(target_out) = cross_target
+                        && let Some(target_ws) =
+                            state.outputs.get(&target_out).map(|o| o.active_workspace)
+                    {
+                        move_windows_to_workspace_internal(
+                            state,
+                            &[window],
+                            target_ws,
+                            &mut layout,
+                            &mut effects,
+                            &mut layout_dirty,
+                        );
+                        focus_output_internal(state, target_out, &mut effects, &mut layout_dirty);
+                        state.focused = Some(window);
+                    }
                     state.drop_preview = None;
                     state.snap_tiled_springs = false;
                     layout_dirty = true;
                 } else {
+                    state.drop_preview = None;
                     match grab {
                         ActiveGrab::Move {
                             window,
@@ -2334,6 +3193,8 @@ pub fn reduce_with_layout(
                             current_pointer,
                             hovered_target,
                             was_floating,
+                            origin_output,
+                            hovered_output,
                         } => {
                             let dx = current_pointer.0 - start_pointer.0;
                             let dy = current_pointer.1 - start_pointer.1;
@@ -2343,19 +3204,56 @@ pub fn reduce_with_layout(
                                 start_rect.width,
                                 start_rect.height,
                             );
+                            let cross_target = hovered_output.filter(|&id| {
+                                id != origin_output
+                                    && state
+                                        .outputs
+                                        .get(&id)
+                                        .is_some_and(OutputCoreState::is_independent)
+                            });
 
-                            if was_floating {
+                            if let Some(target_out) = cross_target {
+                                let target_ws = state.outputs[&target_out].active_workspace;
+                                move_windows_to_workspace_internal(
+                                    state,
+                                    &[window],
+                                    target_ws,
+                                    &mut layout,
+                                    &mut effects,
+                                    &mut layout_dirty,
+                                );
+                                if was_floating {
+                                    if let Some(win) = state.windows.get_mut(&window) {
+                                        win.floating_rect = Some(moved_rect);
+                                    }
+                                } else if let Some(target_win) = hovered_target {
+                                    swap_window_order(&mut state.order, window, target_win);
+                                }
+                                focus_output_internal(
+                                    state,
+                                    target_out,
+                                    &mut effects,
+                                    &mut layout_dirty,
+                                );
+                                state.focused = Some(window);
+                            } else if was_floating {
                                 if let Some(win) = state.windows.get_mut(&window) {
                                     win.floating_rect = Some(moved_rect);
                                 }
                             } else if let Some(target) = hovered_target {
                                 swap_window_order(&mut state.order, window, target);
-                            } else if state.tiled_window_count() <= 1
-                                && dx.hypot(dy) >= DETACH_DRAG_THRESHOLD_PX
-                                && let Some(win) = state.windows.get_mut(&window)
-                            {
-                                win.floating = true;
-                                win.floating_rect = Some(moved_rect);
+                            } else {
+                                let ws = state
+                                    .windows
+                                    .get(&window)
+                                    .map_or(state.active_workspace, |w| w.workspace);
+                                if state.tiled_window_count_on(ws) <= 1
+                                    && dx.hypot(dy) >= DETACH_DRAG_THRESHOLD_PX
+                                    && let Some(win) = state.windows.get_mut(&window)
+                                {
+                                    win.floating = true;
+                                    win.floating_rect = Some(moved_rect);
+                                }
                             }
                             layout_dirty = true;
                         }
@@ -2391,10 +3289,10 @@ pub fn reduce_with_layout(
             if let Some(win) = state.windows.get_mut(&id)
                 && win.fullscreen != fullscreen
             {
-                let on_active_ws = win.workspace == state.active_workspace;
+                let ws = win.workspace;
                 win.fullscreen = fullscreen;
-                if on_active_ws && !state.overview.active {
-                    if fullscreen {
+                if state.is_workspace_visible(ws) && !state.overview.active {
+                    if fullscreen && !state.is_locked() {
                         state.focused = Some(id);
                     }
                     layout_dirty = true;
@@ -2573,9 +3471,140 @@ pub fn reduce_with_layout(
                 }
             }
         }
+        Action::LockSession => {
+            if state.session_lock == SessionLockPhase::Unlocked {
+                if state.overview.active {
+                    close_overview_internal(
+                        state,
+                        false,
+                        &mut layout,
+                        &mut effects,
+                        &mut layout_dirty,
+                        &mut force_focus_event,
+                    );
+                }
+                if state.active_grab.take().is_some() {
+                    state.drag_plugin_handled = false;
+                    state.snap_tiled_springs = false;
+                    state.drop_preview = None;
+                    layout_dirty = true;
+                }
+                state.pre_lock_focus = state.focused;
+                state.focused = None;
+                state.session_lock = SessionLockPhase::Locking;
+                effects.push(Effect::LockSession);
+                if prev_focus.is_none() {
+                    effects.push(Effect::SetKeyboardFocus { id: None });
+                }
+            }
+        }
+        Action::SessionLockConfirmed => {
+            if matches!(
+                state.session_lock,
+                SessionLockPhase::Locking | SessionLockPhase::LockedCrashed
+            ) {
+                state.session_lock = SessionLockPhase::Locked;
+            }
+        }
+        Action::SessionLockCrashed => {
+            if matches!(
+                state.session_lock,
+                SessionLockPhase::Locking | SessionLockPhase::Locked
+            ) {
+                state.session_lock = SessionLockPhase::LockedCrashed;
+                effects.push(Effect::RespawnBuiltInLocker);
+            }
+        }
+        Action::SessionUnlocked => {
+            if state.session_lock.is_locked() {
+                state.session_lock = SessionLockPhase::Unlocked;
+                let active_ws = state.active_workspace;
+                let restored = state
+                    .pre_lock_focus
+                    .take()
+                    .filter(|id| {
+                        state
+                            .windows
+                            .get(id)
+                            .is_some_and(|w| w.workspace == active_ws)
+                    })
+                    .or_else(|| state.active_workspace_window_order().last().copied());
+                state.focused = restored;
+                if state.focused == prev_focus {
+                    effects.push(Effect::SetKeyboardFocus { id: state.focused });
+                }
+            }
+        }
+        Action::SetDpms(mode) => {
+            let powered = mode.resolve(state.dpms_on);
+            state.dpms_on = powered;
+            effects.push(Effect::ApplyDpms { powered });
+        }
+        Action::SetMaximized { id, maximized } => {
+            set_window_maximized(state, id, maximized, &mut layout_dirty);
+        }
+        Action::ToggleMaximize => {
+            if let Some(id) = state.focused
+                && let Some(win) = state.windows.get(&id)
+            {
+                let target = !win.maximized || win.fullscreen;
+                set_window_maximized(state, id, target, &mut layout_dirty);
+            }
+        }
+        Action::SetUrgent { id, urgent } => {
+            if let Some(ws) = state.windows.get(&id).map(|w| w.workspace) {
+                let focused_and_visible =
+                    state.focused == Some(id) && state.is_workspace_visible(ws);
+                if urgent && focused_and_visible {
+                    // An already-focused visible window is never marked urgent.
+                } else if let Some(win) = state.windows.get_mut(&id) {
+                    win.urgent = urgent;
+                }
+            }
+        }
+        Action::CycleKeyboardLayout { delta } => {
+            effects.push(Effect::CycleKeyboardLayout { delta });
+        }
+        Action::SetKeyboardLayoutIndex(index) => {
+            effects.push(Effect::SetKeyboardLayoutIndex(index));
+        }
+        Action::Audio(cmd) => {
+            effects.push(Effect::Audio(cmd));
+        }
+        Action::Media(cmd) => {
+            effects.push(Effect::Media(cmd));
+        }
+        Action::Brightness(cmd) => {
+            effects.push(Effect::Brightness(cmd));
+        }
+        Action::Notifications(cmd) => {
+            effects.push(Effect::Notifications(cmd));
+        }
+        Action::ToggleBar => {
+            effects.push(Effect::ToggleBar);
+        }
+        Action::OpenPowerMenu => {
+            effects.push(Effect::OpenPowerMenu);
+        }
+        Action::OpenShellModal {
+            modal_id,
+            args_json,
+        } => {
+            effects.push(Effect::OpenShellModal {
+                modal_id,
+                args_json,
+            });
+        }
     }
 
-    if (state.focused != prev_focus || force_focus_event) && !state.overview.active {
+    if state.is_locked() {
+        state.focused = None;
+    }
+
+    if (state.focused != prev_focus || force_focus_event)
+        && !state.overview.active
+        && !state.is_locked()
+    {
         let ws = state.active_workspace;
         let _ = dispatch_layout_event(
             state,
@@ -2592,19 +3621,33 @@ pub fn reduce_with_layout(
         layout_dirty = true;
     }
 
-    // Track last focused tiled/floating window per workspace AFTER `WindowFocused` dispatch so
-    // any focus override returned by the layout plugin is recorded accurately.
-    if let Some(fid) = state.focused
-        && let Some(win) = state.windows.get(&fid)
-    {
-        if win.floating {
-            state.last_floating_focus.insert(win.workspace, fid);
-        } else {
-            state.last_tiled_focus.insert(win.workspace, fid);
-        }
+    // Defense-in-depth: never allow layout hooks or post-action logic to assign window focus
+    // while locked.
+    if state.is_locked() {
+        state.focused = None;
     }
 
     let focus_changed = state.focused != prev_focus;
+
+    // Track last focused tiled/floating window per workspace AFTER `WindowFocused` dispatch so
+    // any focus override returned by the layout plugin is recorded accurately, and clear urgency
+    // automatically whenever a window holds or receives focus.
+    if let Some(fid) = state.focused {
+        let visible = state
+            .windows
+            .get(&fid)
+            .is_some_and(|w| state.is_workspace_visible(w.workspace));
+        if let Some(win) = state.windows.get_mut(&fid) {
+            if focus_changed || visible {
+                win.urgent = false;
+            }
+            if win.floating {
+                state.last_floating_focus.insert(win.workspace, fid);
+            } else {
+                state.last_tiled_focus.insert(win.workspace, fid);
+            }
+        }
+    }
 
     if layout_dirty {
         apply_layout(state, &mut layout);
@@ -2615,6 +3658,10 @@ pub fn reduce_with_layout(
         configure_dirty = true;
     }
 
+    if state.is_locked() {
+        state.focused = None;
+    }
+
     if focus_changed {
         effects.push(Effect::SetKeyboardFocus { id: state.focused });
         configure_dirty = true;
@@ -2623,15 +3670,26 @@ pub fn reduce_with_layout(
     // CRITICAL INVARIANT: While overview is active, never emit `ConfigureWindow` size changes
     // so windows scale smoothly via GPU transforms with zero client reflows.
     if configure_dirty && !state.overview.active {
-        let is_floating_layout = state.is_floating_layout();
+        let visible_workspaces: Vec<u32> = if state.outputs.is_empty() {
+            vec![state.active_workspace]
+        } else {
+            state.active_workspaces()
+        };
+        let floating_ws: Vec<u32> = visible_workspaces
+            .iter()
+            .copied()
+            .filter(|&ws| state.is_workspace_floating_layout(ws))
+            .collect();
         for &id in &state.order {
             let Some(win) = state.windows.get_mut(&id) else {
                 continue;
             };
-            if win.workspace == state.active_workspace {
+            if visible_workspaces.contains(&win.workspace) {
+                let is_floating_layout = floating_ws.contains(&win.workspace);
                 let should_activate = state.focused == Some(id);
                 let should_tile = !win.floating && !win.fullscreen && !is_floating_layout;
                 let should_fullscreen = win.fullscreen;
+                let should_maximized = win.maximized && !win.fullscreen;
                 let target_size = Size::new(
                     (win.desired_pose.rect.width.round() as i32).max(1),
                     (win.desired_pose.rect.height.round() as i32).max(1),
@@ -2640,17 +3698,20 @@ pub fn reduce_with_layout(
                     || win.activated != should_activate
                     || win.configured_tiled != should_tile
                     || win.configured_fullscreen != should_fullscreen
+                    || win.configured_maximized != should_maximized
                 {
                     win.configured_size = target_size;
                     win.activated = should_activate;
                     win.configured_tiled = should_tile;
                     win.configured_fullscreen = should_fullscreen;
+                    win.configured_maximized = should_maximized;
                     effects.push(Effect::ConfigureWindow {
                         id,
                         size: target_size,
                         activated: should_activate,
                         tiled: should_tile,
                         fullscreen: should_fullscreen,
+                        maximized: should_maximized,
                     });
                 }
             } else if win.activated {
@@ -2661,12 +3722,70 @@ pub fn reduce_with_layout(
                     activated: false,
                     tiled: win.configured_tiled,
                     fullscreen: win.configured_fullscreen,
+                    maximized: win.configured_maximized,
                 });
             }
         }
     }
 
     effects
+}
+
+fn set_window_maximized(
+    state: &mut CompositorState,
+    id: WindowId,
+    maximized: bool,
+    layout_dirty: &mut bool,
+) {
+    let Some((ws, was_maximized, was_fullscreen, is_floating, cur_floating_rect, cur_pose_rect)) =
+        state.windows.get(&id).map(|w| {
+            (
+                w.workspace,
+                w.maximized,
+                w.fullscreen,
+                w.floating,
+                w.floating_rect,
+                w.desired_pose.rect,
+            )
+        })
+    else {
+        return;
+    };
+
+    let treat_as_floating = is_floating || state.is_workspace_floating_layout(ws);
+    if maximized {
+        let usable = state.usable_rect_for_workspace(ws);
+        if let Some(win) = state.windows.get_mut(&id) {
+            let changed = !was_maximized || was_fullscreen;
+            if !was_maximized && treat_as_floating {
+                let saved = cur_floating_rect.or_else(|| {
+                    (cur_pose_rect.width >= 1.0 && cur_pose_rect.height >= 1.0)
+                        .then_some(cur_pose_rect)
+                });
+                win.pre_maximize_floating_rect = saved;
+            }
+            win.fullscreen = false;
+            win.maximized = true;
+            if treat_as_floating {
+                win.floating_rect = Some(usable);
+                win.desired_pose.rect = usable;
+            }
+            if changed {
+                *layout_dirty = true;
+            }
+        }
+    } else if was_maximized && let Some(win) = state.windows.get_mut(&id) {
+        win.maximized = false;
+        if treat_as_floating {
+            if let Some(prev) = win.pre_maximize_floating_rect.take() {
+                win.floating_rect = Some(prev);
+                win.desired_pose.rect = prev;
+            }
+        } else {
+            win.pre_maximize_floating_rect = None;
+        }
+        *layout_dirty = true;
+    }
 }
 
 fn focus_cycle(state: &mut CompositorState, forward: bool) {
@@ -2712,23 +3831,43 @@ fn dispatch_layout_event(
             | LayoutEvent::DragEnd { .. }
     );
     let handled = fx.handled;
-    apply_layout_effects(state, layout, fx, is_drag_event, effects, layout_dirty);
+    apply_layout_effects(
+        state,
+        layout,
+        workspace,
+        fx,
+        is_drag_event,
+        effects,
+        layout_dirty,
+    );
     handled
 }
 
 fn apply_layout_effects(
     state: &mut CompositorState,
     layout: &mut Option<&mut dyn LayoutEngine>,
+    workspace: u32,
     fx: LayoutEffects,
     is_drag_event: bool,
     effects: &mut Vec<Effect>,
     layout_dirty: &mut bool,
 ) {
+    if state.is_locked() {
+        if fx.handled {
+            *layout_dirty = true;
+        }
+        return;
+    }
     if fx.handled || fx.snap_springs {
         state.snap_tiled_springs = fx.snap_springs;
     }
     if fx.drop_preview.is_some() || (is_drag_event && fx.handled) {
-        state.drop_preview = fx.drop_preview;
+        let (ox, oy) = state.output_layout_origin(workspace);
+        state.drop_preview = fx.drop_preview.map(|mut r| {
+            r.x += ox;
+            r.y += oy;
+            r
+        });
     }
     if fx.handled {
         *layout_dirty = true;
@@ -2794,54 +3933,441 @@ fn apply_layout_effects(
     }
 }
 
-fn switch_workspace_internal(
+fn resolve_focus_for_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
+    state
+        .last_tiled_focus
+        .get(&ws)
+        .copied()
+        .filter(|id| state.windows.get(id).is_some_and(|w| w.workspace == ws))
+        .or_else(|| {
+            state
+                .last_floating_focus
+                .get(&ws)
+                .copied()
+                .filter(|id| state.windows.get(id).is_some_and(|w| w.workspace == ws))
+        })
+        .or_else(|| state.workspace_window_order(ws).last().copied())
+}
+
+fn translate_rect_between_outputs(rect: Rect, from: Rect, to: Rect) -> Rect {
+    let rel_x = rect.x - from.x;
+    let rel_y = rect.y - from.y;
+    let max_x = (to.width - rect.width).max(0.0);
+    let max_y = (to.height - rect.height).max(0.0);
+    Rect::new(
+        to.x + rel_x.clamp(0.0, max_x),
+        to.y + rel_y.clamp(0.0, max_y),
+        rect.width,
+        rect.height,
+    )
+}
+
+fn close_overview_abruptly(state: &mut CompositorState) {
+    if state.overview.active {
+        state.overview.active = false;
+        state.overview.selected = None;
+        state.overview.hovered = None;
+        state.overview.filter_query.clear();
+        state.overview.items.clear();
+        state.overview.all_items.clear();
+        state.overview.cards.clear();
+        state.overview.manual_pan = false;
+    }
+}
+
+fn handle_output_added(
     state: &mut CompositorState,
-    target_ws: u32,
-    layout: &mut Option<&mut dyn LayoutEngine>,
-    _effects: &mut Vec<Effect>,
+    mut spec: OutputCoreState,
+    effects: &mut Vec<Effect>,
     layout_dirty: &mut bool,
 ) {
-    let target_ws = target_ws.max(1);
-    if state.active_workspace != target_ws {
-        let old_ws = state.active_workspace;
-        if let Some(engine) = layout.as_deref_mut() {
-            let old_input = state.layout_input_for_workspace(old_ws);
-            let _ = engine.on_event(old_ws, &LayoutEvent::WorkspaceDeactivated, &old_input);
+    spec.insets = spec.insets.clamped();
+    spec.active_workspace = spec.active_workspace.max(1);
+    spec.prev_workspace = spec.prev_workspace.max(1);
+
+    if spec.is_independent() {
+        let collision = state.outputs.values().any(|other| {
+            other.id != spec.id
+                && other.is_independent()
+                && other.active_workspace == spec.active_workspace
+        });
+        if collision {
+            let assigned = state.allocate_unused_workspace(Some(spec.id));
+            spec.active_workspace = assigned;
+            spec.prev_workspace = assigned;
         }
-        state.prev_workspace = old_ws;
+        state
+            .workspace_output
+            .insert(spec.active_workspace, spec.id);
+    }
+
+    let added_id = spec.id;
+    let is_indep = spec.is_independent();
+    state.outputs.insert(added_id, spec);
+
+    let focused_is_valid = state
+        .outputs
+        .get(&state.focused_output)
+        .is_some_and(OutputCoreState::is_independent);
+    if !focused_is_valid && is_indep {
+        state.focused_output = added_id;
+        state.sync_focused_output_cache();
+        state.focused = resolve_focus_for_workspace(state, state.active_workspace);
+        effects.push(Effect::OutputFocusChanged { output: added_id });
+    } else {
+        state.sync_focused_output_cache();
+    }
+    *layout_dirty = true;
+}
+
+fn handle_output_updated(
+    state: &mut CompositorState,
+    mut spec: OutputCoreState,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    spec.insets = spec.insets.clamped();
+    let Some(prev) = state.outputs.get(&spec.id).cloned() else {
+        handle_output_added(state, spec, effects, layout_dirty);
+        return;
+    };
+
+    let was_independent = prev.is_independent();
+    let now_independent = spec.is_independent();
+
+    if spec.active_workspace == 0 {
+        spec.active_workspace = prev.active_workspace.max(1);
+    }
+    if spec.prev_workspace == 0 {
+        spec.prev_workspace = prev.prev_workspace.max(1);
+    }
+
+    if now_independent {
+        let collision = state.outputs.values().any(|other| {
+            other.id != spec.id
+                && other.is_independent()
+                && other.active_workspace == spec.active_workspace
+        });
+        if collision {
+            spec.active_workspace = if !was_independent {
+                state.allocate_unused_workspace(Some(spec.id))
+            } else {
+                prev.active_workspace.max(1)
+            };
+        }
+        state
+            .workspace_output
+            .insert(spec.active_workspace, spec.id);
+    }
+
+    let id = spec.id;
+    state.outputs.insert(id, spec);
+
+    if was_independent && !now_independent {
+        migrate_output_workspaces(state, id, &prev, effects);
+    }
+
+    let focused_is_valid = state
+        .outputs
+        .get(&state.focused_output)
+        .is_some_and(OutputCoreState::is_independent);
+    if !focused_is_valid && now_independent {
+        state.focused_output = id;
+        state.sync_focused_output_cache();
+        state.focused = resolve_focus_for_workspace(state, state.active_workspace);
+        effects.push(Effect::OutputFocusChanged { output: id });
+    } else {
+        state.sync_focused_output_cache();
+    }
+    *layout_dirty = true;
+}
+
+fn handle_output_removed(
+    state: &mut CompositorState,
+    id: OutputId,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    let Some(removed) = state.outputs.remove(&id) else {
+        return;
+    };
+
+    migrate_output_workspaces(state, id, &removed, effects);
+
+    if let Some(ActiveGrab::Move { origin_output, .. }) = state.active_grab
+        && origin_output == id
+    {
         state.active_grab = None;
         state.drag_plugin_handled = false;
         state.snap_tiled_springs = false;
         state.drop_preview = None;
-        state.active_workspace = target_ws;
-        state.focused = state
-            .last_tiled_focus
-            .get(&target_ws)
-            .copied()
-            .filter(|id| {
-                state
-                    .windows
-                    .get(id)
-                    .is_some_and(|w| w.workspace == target_ws)
-            })
-            .or_else(|| {
-                state
-                    .last_floating_focus
-                    .get(&target_ws)
-                    .copied()
-                    .filter(|id| {
-                        state
-                            .windows
-                            .get(id)
-                            .is_some_and(|w| w.workspace == target_ws)
-                    })
-            })
-            .or_else(|| state.active_workspace_window_order().last().copied());
+    }
+
+    state.sync_focused_output_cache();
+    *layout_dirty = true;
+}
+
+fn migrate_output_workspaces(
+    state: &mut CompositorState,
+    from: OutputId,
+    removed: &OutputCoreState,
+    effects: &mut Vec<Effect>,
+) {
+    let fallback_id = state.fallback_independent_output(from);
+
+    let mut migrated: Vec<u32> = state
+        .workspace_output
+        .iter()
+        .filter_map(|(&ws, &owner)| (owner == from).then_some(ws))
+        .collect();
+    if removed.is_independent() && !migrated.contains(&removed.active_workspace) {
+        migrated.push(removed.active_workspace);
+    }
+    migrated.sort_unstable();
+    migrated.dedup();
+
+    if state.focused_output == from {
+        close_overview_abruptly(state);
+    }
+
+    if let Some(to) = fallback_id {
+        let target_rect = state.outputs[&to].logical_rect;
+        for &ws in &migrated {
+            state.workspace_output.insert(ws, to);
+        }
+        for win in state.windows.values_mut() {
+            if migrated.contains(&win.workspace) {
+                if let Some(rect) = win.floating_rect {
+                    let translated =
+                        translate_rect_between_outputs(rect, removed.logical_rect, target_rect);
+                    win.floating_rect = Some(translated);
+                    win.desired_pose.rect = translated;
+                }
+                if let Some(pre) = win.pre_maximize_floating_rect {
+                    win.pre_maximize_floating_rect = Some(translate_rect_between_outputs(
+                        pre,
+                        removed.logical_rect,
+                        target_rect,
+                    ));
+                }
+            }
+        }
+        if !migrated.is_empty() {
+            effects.push(Effect::WorkspacesMigrated {
+                from,
+                to,
+                workspaces: migrated,
+            });
+        }
+        if state.focused_output == from {
+            state.focused_output = to;
+            state.sync_focused_output_cache();
+            state.focused = resolve_focus_for_workspace(state, state.active_workspace);
+            effects.push(Effect::OutputFocusChanged { output: to });
+        }
+    } else {
+        state.workspace_output.retain(|_, owner| *owner != from);
+    }
+}
+
+fn focus_output_internal(
+    state: &mut CompositorState,
+    id: OutputId,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    let Some(target) = state.outputs.get(&id) else {
+        return;
+    };
+    if !target.is_independent() {
+        return;
+    }
+    if state.focused_output != id {
+        state.focused_output = id;
+        state.sync_focused_output_cache();
+        state.focused = resolve_focus_for_workspace(state, state.active_workspace);
+        effects.push(Effect::OutputFocusChanged { output: id });
+        *layout_dirty = true;
+    }
+}
+
+fn find_output_in_direction(state: &CompositorState, dir: Direction) -> Option<OutputId> {
+    let current = state.outputs.get(&state.focused_output)?;
+    let (cx, cy) = current.center();
+    let mut best: Option<(f32, OutputId)> = None;
+
+    for other in state.outputs.values() {
+        if other.id == current.id || !other.is_independent() {
+            continue;
+        }
+        let (ox, oy) = other.center();
+        let (primary, cross) = match dir {
+            Direction::Left => (cx - ox, (oy - cy).abs()),
+            Direction::Right => (ox - cx, (oy - cy).abs()),
+            Direction::Up => (cy - oy, (ox - cx).abs()),
+            Direction::Down => (oy - cy, (ox - cx).abs()),
+        };
+        if primary <= 0.0 {
+            continue;
+        }
+        let score = primary + cross * 2.0;
+        let is_better = match best {
+            None => true,
+            Some((best_score, best_id)) => {
+                score < best_score
+                    || ((score - best_score).abs() <= f32::EPSILON && other.id < best_id)
+            }
+        };
+        if is_better {
+            best = Some((score, other.id));
+        }
+    }
+
+    best.map(|(_, id)| id)
+}
+
+fn handle_move_window_to_output(
+    state: &mut CompositorState,
+    window: WindowId,
+    output: OutputId,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    let Some(target_out) = state.outputs.get(&output).filter(|o| o.is_independent()) else {
+        return;
+    };
+    let target_ws = target_out.active_workspace;
+    let target_rect = target_out.logical_rect;
+
+    let Some((src_ws, src_floating_rect, src_pre_max_rect)) = state
+        .windows
+        .get(&window)
+        .map(|w| (w.workspace, w.floating_rect, w.pre_maximize_floating_rect))
+    else {
+        return;
+    };
+    if src_ws == target_ws {
+        return;
+    }
+
+    let src_out_rect = state
+        .outputs
+        .get(&state.workspace_output(src_ws))
+        .map(|o| o.logical_rect);
+    if let Some(src_rect) = src_out_rect
+        && let Some(win) = state.windows.get_mut(&window)
+    {
+        if let Some(float_rect) = src_floating_rect {
+            let translated = translate_rect_between_outputs(float_rect, src_rect, target_rect);
+            win.floating_rect = Some(translated);
+            win.desired_pose.rect = translated;
+        }
+        if let Some(pre) = src_pre_max_rect {
+            win.pre_maximize_floating_rect =
+                Some(translate_rect_between_outputs(pre, src_rect, target_rect));
+        }
+    }
+
+    move_windows_to_workspace_internal(state, &[window], target_ws, layout, effects, layout_dirty);
+}
+
+fn switch_workspace_internal(
+    state: &mut CompositorState,
+    target_ws: u32,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    let focused_output = state.focused_output;
+    switch_workspace_on_output_internal(
+        state,
+        focused_output,
+        target_ws,
+        layout,
+        effects,
+        layout_dirty,
+    );
+}
+
+fn switch_workspace_on_output_internal(
+    state: &mut CompositorState,
+    output: OutputId,
+    target_ws: u32,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    effects: &mut Vec<Effect>,
+    layout_dirty: &mut bool,
+) {
+    let target_ws = target_ws.max(1);
+
+    let current_ws = if let Some(out) = state.outputs.get(&output) {
+        if !out.is_independent() {
+            return;
+        }
+        out.active_workspace
+    } else if state.outputs.is_empty() && output == state.focused_output {
+        state.active_workspace
+    } else {
+        return;
+    };
+
+    // If another independent output already displays `target_ws`, focus that output rather than
+    // duplicating the workspace on two screens.
+    if let Some(other_output) = state.output_displaying_workspace(target_ws)
+        && other_output != output
+    {
+        focus_output_internal(state, other_output, effects, layout_dirty);
+        return;
+    }
+
+    if current_ws != target_ws {
+        let old_ws = current_ws;
+        if let Some(engine) = layout.as_deref_mut() {
+            let old_input = state.layout_input_for_workspace(old_ws);
+            let _ = engine.on_event(old_ws, &LayoutEvent::WorkspaceDeactivated, &old_input);
+        }
+        if let Some(&prev_owner) = state.workspace_output.get(&target_ws)
+            && prev_owner != output
+            && let (Some(prev_rect), Some(new_rect)) = (
+                state.outputs.get(&prev_owner).map(|o| o.logical_rect),
+                state.outputs.get(&output).map(|o| o.logical_rect),
+            )
+        {
+            for win in state.windows.values_mut() {
+                if win.workspace == target_ws {
+                    if let Some(rect) = win.floating_rect {
+                        let translated = translate_rect_between_outputs(rect, prev_rect, new_rect);
+                        win.floating_rect = Some(translated);
+                        win.desired_pose.rect = translated;
+                    }
+                    if let Some(pre) = win.pre_maximize_floating_rect {
+                        win.pre_maximize_floating_rect =
+                            Some(translate_rect_between_outputs(pre, prev_rect, new_rect));
+                    }
+                }
+            }
+        }
+        if let Some(out) = state.outputs.get_mut(&output) {
+            out.prev_workspace = old_ws;
+            out.active_workspace = target_ws;
+        }
+        state.workspace_output.insert(target_ws, output);
+
+        if output == state.focused_output {
+            state.prev_workspace = old_ws;
+            state.active_grab = None;
+            state.drag_plugin_handled = false;
+            state.snap_tiled_springs = false;
+            state.drop_preview = None;
+            state.active_workspace = target_ws;
+            state.focused = resolve_focus_for_workspace(state, target_ws);
+        }
+
         if let Some(engine) = layout.as_deref_mut() {
             let new_input = state.layout_input_for_workspace(target_ws);
             let _ = engine.on_event(target_ws, &LayoutEvent::WorkspaceActivated, &new_input);
         }
-        if state.overview.active {
+        if output == state.focused_output && state.overview.active {
             state.overview.workspace = target_ws;
             state.overview.filter_query.clear();
             refresh_overview_items(state, layout);
@@ -3220,9 +4746,24 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
         let ov = plugin_ov.unwrap_or_else(|| {
             compute_overview_poses(&state.overview, &sizes, state.output_size, state.top_inset)
         });
+        let (ov_origin_x, ov_origin_y) = state
+            .focused_output_state()
+            .map_or((0.0, 0.0), |out| (out.logical_rect.x, out.logical_rect.y));
         state.overview.camera_x = ov.camera_x;
-        state.overview.cards = ov.cards;
-        for (id, pose) in ov.poses {
+        state.overview.cards = ov
+            .cards
+            .into_iter()
+            .map(|mut card| {
+                card.visual_rect.x += ov_origin_x;
+                card.visual_rect.y += ov_origin_y;
+                card.label_rect.x += ov_origin_x;
+                card.label_rect.y += ov_origin_y;
+                card
+            })
+            .collect();
+        for (id, mut pose) in ov.poses {
+            pose.rect.x += ov_origin_x;
+            pose.rect.y += ov_origin_y;
             if let Some(win) = state.windows.get_mut(&id) {
                 state
                     .overview_saved_decorations
@@ -3260,93 +4801,164 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
                 win.desired_pose.tab_strip = None;
             }
         }
-        return;
     }
 
-    let input = state.layout_input();
-    let computed_poses = if let Some(engine) = layout.as_deref_mut() {
-        match engine.compute(&input) {
-            Ok(poses) => poses,
-            Err(_) => MasterFallbackLayout.compute(&input).unwrap_or_default(),
-        }
+    let targets: Vec<(u32, Rect, OutputInsets)> = if state.outputs.is_empty() {
+        vec![(
+            state.active_workspace,
+            Rect::new(
+                0.0,
+                0.0,
+                state.output_size.width.max(1) as f32,
+                state.output_size.height.max(1) as f32,
+            ),
+            OutputInsets::new(state.top_inset, 0, 0, 0),
+        )]
     } else {
-        MasterFallbackLayout.compute(&input).unwrap_or_default()
+        state
+            .outputs
+            .values()
+            .filter(|out| out.is_independent())
+            .map(|out| (out.active_workspace, out.logical_rect, out.insets.clamped()))
+            .collect()
     };
 
-    let is_floating_ws = state.is_floating_layout();
-    let mut handled_floating = BTreeSet::new();
-    for (id, mut pose) in computed_poses {
-        if let Some(win) = state.windows.get_mut(&id)
-            && win.workspace == state.active_workspace
-        {
-            if win.floating {
-                // Layout plugin explicitly owns pinned floating windows' pose (z_index,
-                // hover_focusable, decorations, rect).
-                if let Some(saved) = win.floating_rect
-                    && (pose.rect.width <= 1.0 || pose.rect.height <= 1.0)
-                {
-                    pose.rect = saved;
+    for (ws, out_rect, insets) in targets {
+        if state.overview.active && ws == state.overview.workspace {
+            continue;
+        }
+        let input = state.layout_input_for_workspace(ws);
+        let computed_poses = if let Some(engine) = layout.as_deref_mut() {
+            match engine.compute(&input) {
+                Ok(poses) => poses,
+                Err(_) => MasterFallbackLayout.compute(&input).unwrap_or_default(),
+            }
+        } else {
+            MasterFallbackLayout.compute(&input).unwrap_or_default()
+        };
+
+        let out_w = (out_rect.width.round() as i32).max(1);
+        let out_h = (out_rect.height.round() as i32).max(1);
+        let usable_rect = Rect::new(
+            out_rect.x + insets.left as f32,
+            out_rect.y + insets.top as f32,
+            (out_w - insets.left - insets.right).max(1) as f32,
+            (out_h - insets.top - insets.bottom).max(1) as f32,
+        );
+
+        let offset_x = out_rect.x + insets.left as f32;
+        let offset_y = out_rect.y;
+        let is_floating_ws = state.is_workspace_floating_layout(ws);
+        let mut max_tiled_z = MAXIMIZED_TILED_Z;
+        let mut handled_floating = BTreeSet::new();
+        for (id, mut pose) in computed_poses {
+            pose.rect.x += offset_x;
+            pose.rect.y += offset_y;
+            if let Some(win) = state.windows.get_mut(&id)
+                && win.workspace == ws
+            {
+                if win.floating {
+                    if win.maximized && !win.fullscreen {
+                        pose.rect = usable_rect;
+                        pose.hidden = false;
+                        pose.scale = 1.0;
+                        pose.opacity = 1.0;
+                        pose.rotation = 0.0;
+                        win.floating_rect = Some(usable_rect);
+                    } else if let Some(saved) = win.floating_rect
+                        && (pose.rect.width <= 1.0 || pose.rect.height <= 1.0)
+                    {
+                        pose.rect = saved;
+                    }
+                    win.desired_pose = pose;
+                    handled_floating.insert(id);
+                } else if is_floating_ws {
+                    // Preserve user-dragged/resized floating bounds while honoring floating z-order.
+                    if win.maximized && !win.fullscreen {
+                        pose.rect = usable_rect;
+                        pose.hidden = false;
+                        pose.scale = 1.0;
+                        pose.opacity = 1.0;
+                        pose.rotation = 0.0;
+                        pose.hover_focusable = true;
+                        win.floating_rect = Some(usable_rect);
+                    } else if let Some(saved) = win.floating_rect {
+                        pose.rect = saved;
+                    }
+                    win.desired_pose = pose;
+                } else {
+                    win.tiled_rect = pose.rect;
+                    if win.maximized && !win.fullscreen {
+                        let z = if state.focused == Some(id) {
+                            FLOATING_BASE_Z - 1
+                        } else {
+                            let cur = max_tiled_z.min(FLOATING_BASE_Z - 2);
+                            max_tiled_z = (max_tiled_z + 1).min(FLOATING_BASE_Z - 2);
+                            cur
+                        };
+                        win.desired_pose = WindowPose {
+                            rect: usable_rect,
+                            z_index: z,
+                            decorations: DecorationStyle::TilingBorder,
+                            ..WindowPose::default()
+                        };
+                    } else {
+                        win.desired_pose = pose;
+                    }
                 }
-                win.desired_pose = pose;
-                handled_floating.insert(id);
-            } else if is_floating_ws {
-                // Preserve user-dragged/resized floating bounds while honoring the layout's
-                // z-order, hover_focusable, and decorations.
-                if let Some(saved) = win.floating_rect {
-                    pose.rect = saved;
-                }
-                win.desired_pose = pose;
-            } else {
-                win.tiled_rect = pose.rect;
-                win.desired_pose = pose;
             }
         }
-    }
 
-    // Fallback for custom/third-party layout plugins that omit poses for pinned floating windows.
-    let mut floating_z = if is_floating_ws { 1 } else { FLOATING_BASE_Z };
-    for &id in &state.order {
-        if !handled_floating.contains(&id)
-            && let Some(win) = state.windows.get_mut(&id)
-            && win.workspace == state.active_workspace
-            && win.floating
-            && !win.fullscreen
-        {
-            let rect = win.floating_rect.unwrap_or(win.desired_pose.rect);
-            let z = if state.focused == Some(id) {
-                floating_z + 50
-            } else {
-                floating_z
-            };
-            win.desired_pose = WindowPose {
-                rect,
-                z_index: z,
-                decorations: DecorationStyle::FloatingTitlebar,
-                hover_focusable: !is_floating_ws,
-                ..WindowPose::default()
-            };
-            floating_z += 1;
+        // Fallback for custom/third-party layout plugins that omit poses for pinned floating windows.
+        let mut floating_z = if is_floating_ws { 1 } else { FLOATING_BASE_Z };
+        for &id in &state.order {
+            if !handled_floating.contains(&id)
+                && let Some(win) = state.windows.get_mut(&id)
+                && win.workspace == ws
+                && win.floating
+                && !win.fullscreen
+            {
+                let rect = if win.maximized {
+                    win.floating_rect = Some(usable_rect);
+                    usable_rect
+                } else {
+                    win.floating_rect.unwrap_or(win.desired_pose.rect)
+                };
+                let z = if state.focused == Some(id) {
+                    floating_z + 50
+                } else {
+                    floating_z
+                };
+                win.desired_pose = WindowPose {
+                    rect,
+                    z_index: z,
+                    decorations: DecorationStyle::FloatingTitlebar,
+                    hover_focusable: !is_floating_ws,
+                    ..WindowPose::default()
+                };
+                floating_z += 1;
+            }
         }
-    }
 
-    // Fullscreen windows cover the entire output (including the top status bar).
-    let out_rect = Rect::new(
-        0.0,
-        0.0,
-        state.output_size.width.max(1) as f32,
-        state.output_size.height.max(1) as f32,
-    );
-    for &id in &state.order {
-        if let Some(win) = state.windows.get_mut(&id)
-            && win.workspace == state.active_workspace
-            && win.fullscreen
-        {
-            win.desired_pose = WindowPose {
-                rect: out_rect,
-                z_index: FULLSCREEN_Z,
-                decorations: DecorationStyle::None,
-                ..WindowPose::default()
-            };
+        // Fullscreen windows cover the entire output (including the top status bar).
+        let fs_rect = Rect::new(
+            out_rect.x,
+            out_rect.y,
+            out_rect.width.max(1.0),
+            out_rect.height.max(1.0),
+        );
+        for &id in &state.order {
+            if let Some(win) = state.windows.get_mut(&id)
+                && win.workspace == ws
+                && win.fullscreen
+            {
+                win.desired_pose = WindowPose {
+                    rect: fs_rect,
+                    z_index: FULLSCREEN_Z,
+                    decorations: DecorationStyle::None,
+                    ..WindowPose::default()
+                };
+            }
         }
     }
 }
@@ -3381,15 +4993,34 @@ fn toggle_window_floating(state: &mut CompositorState, id: WindowId) -> Option<(
     let win = state.windows.get_mut(&id)?;
     win.floating = !win.floating;
     if win.floating {
-        let cur = win.desired_pose.rect;
-        let rect = win.floating_rect.unwrap_or_else(|| {
-            let w = (cur.width * 0.75).max(MIN_WINDOW_WIDTH);
-            let h = (cur.height * 0.75).max(MIN_WINDOW_HEIGHT);
-            let x = cur.x + (cur.width - w) * 0.5;
-            let y = cur.y + (cur.height - h) * 0.5;
-            Rect::new(x, y, w, h)
-        });
-        win.floating_rect = Some(rect);
+        if win.maximized {
+            let base = if win.tiled_rect.width >= 1.0 && win.tiled_rect.height >= 1.0 {
+                win.tiled_rect
+            } else {
+                win.desired_pose.rect
+            };
+            let w = (base.width * 0.75).max(MIN_WINDOW_WIDTH);
+            let h = (base.height * 0.75).max(MIN_WINDOW_HEIGHT);
+            let x = base.x + (base.width - w) * 0.5;
+            let y = base.y + (base.height - h) * 0.5;
+            win.pre_maximize_floating_rect = Some(Rect::new(x, y, w, h));
+            win.floating_rect = Some(win.desired_pose.rect);
+        } else {
+            let cur = win.desired_pose.rect;
+            let rect = win.floating_rect.unwrap_or_else(|| {
+                let w = (cur.width * 0.75).max(MIN_WINDOW_WIDTH);
+                let h = (cur.height * 0.75).max(MIN_WINDOW_HEIGHT);
+                let x = cur.x + (cur.width - w) * 0.5;
+                let y = cur.y + (cur.height - h) * 0.5;
+                Rect::new(x, y, w, h)
+            });
+            win.floating_rect = Some(rect);
+        }
+    } else {
+        if let Some(prev) = win.pre_maximize_floating_rect.take() {
+            win.floating_rect = Some(prev);
+        }
+        win.maximized = false;
     }
     Some((win.workspace, win.floating))
 }
@@ -3465,8 +5096,9 @@ fn compute_stack_divider_grab(
     start_rect: Rect,
     pointer_y: f32,
 ) -> Option<StackDividerGrab> {
+    let ws = state.windows.get(&window)?.workspace;
     let tiled: Vec<LayoutWindow> = state
-        .layout_input()
+        .layout_input_for_workspace(ws)
         .windows
         .into_iter()
         .filter(|w| !w.floating)
@@ -3532,6 +5164,7 @@ mod tests {
             activated: true,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
     }
 
@@ -3552,6 +5185,7 @@ mod tests {
             activated: false,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
         assert!(effects.contains(&Effect::ConfigureWindow {
             id: w2,
@@ -3559,6 +5193,7 @@ mod tests {
             activated: true,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
 
         let close_effects = reduce(&mut state, Action::WindowRemoved { id: w2 });
@@ -3569,6 +5204,7 @@ mod tests {
             activated: true,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
     }
 
@@ -3624,6 +5260,7 @@ mod tests {
             activated: true,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
     }
 
@@ -5200,6 +6837,1538 @@ mod tests {
         assert_eq!(state.overview().cards.len(), 1);
     }
 
+    fn make_output(
+        id: u32,
+        name: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        ws: u32,
+    ) -> OutputCoreState {
+        OutputCoreState {
+            id: OutputId(id),
+            name: name.to_owned(),
+            logical_rect: Rect::new(x, y, w, h),
+            scale_120: 120,
+            transform: 0,
+            insets: OutputInsets::default(),
+            active_workspace: ws,
+            prev_workspace: ws,
+            mirror_of: None,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn multi_output_isolates_workspaces_and_translates_poses_globally() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        // Adding a second output requesting workspace 1 must automatically assign distinct ws 2.
+        let out2 = make_output(2, "HDMI-A-1", 1920.0, 0.0, 1280.0, 720.0, 1);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+
+        assert_eq!(state.outputs().len(), 2);
+        assert_eq!(state.output(OutputId(1)).expect("out1").active_workspace, 1);
+        assert_eq!(state.output(OutputId(2)).expect("out2").active_workspace, 2);
+        assert_eq!(state.focused_output(), OutputId(1));
+
+        // Add window w1 on output 1 (ws 1), then focus output 2 and add w2 (ws 2).
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let focus_fx = reduce(&mut state, Action::FocusOutputDirection(Direction::Right));
+        assert!(focus_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(2)
+        }));
+        assert_eq!(state.focused_output(), OutputId(2));
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.output_size(), Size::new(1280, 720));
+
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+
+        // Output 1's window stays in [0..1920], while output 2's window is translated to [1920..3200].
+        let r1 = state.window(w1).expect("w1").desired_pose.rect;
+        let r2 = state.window(w2).expect("w2").desired_pose.rect;
+        assert_eq!(r1.x, 12.0);
+        assert_eq!(r1.width, 1896.0);
+        assert_eq!(r2.x, 1920.0 + 12.0);
+        assert_eq!(r2.width, 1256.0);
+
+        // Global hit-testing resolves both windows independently.
+        assert_eq!(state.window_at(500.0, 400.0).map(|(id, _, _)| id), Some(w1));
+        assert_eq!(
+            state.window_at(2400.0, 400.0).map(|(id, _, _)| id),
+            Some(w2)
+        );
+
+        // Switching output 2 to workspace 1 (already visible on output 1) focuses output 1
+        // rather than duplicating workspace 1 on two outputs.
+        let sw_fx = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert!(sw_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(1)
+        }));
+        assert_eq!(state.focused_output(), OutputId(1));
+        assert_eq!(state.output(OutputId(1)).expect("out1").active_workspace, 1);
+        assert_eq!(state.output(OutputId(2)).expect("out2").active_workspace, 2);
+
+        // Per-output insets (all 4 edges) shrink usable layout area while translating left inset.
+        let _ = reduce(
+            &mut state,
+            Action::SetOutputInsets {
+                output: OutputId(2),
+                insets: OutputInsets::new(30, 40, 50, 20),
+            },
+        );
+        let r2_inset = state.window(w2).expect("w2").desired_pose.rect;
+        assert_eq!(r2_inset.x, 1920.0 + 50.0 + 12.0);
+        assert_eq!(r2_inset.y, 30.0 + 12.0);
+        assert_eq!(r2_inset.width, 1280.0 - 50.0 - 20.0 - 24.0);
+        assert_eq!(r2_inset.height, 720.0 - 30.0 - 40.0 - 24.0);
+    }
+
+    #[test]
+    fn output_removal_migrates_workspaces_and_floating_windows_to_primary() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let out2 = make_output(2, "DP-2", 1920.0, 0.0, 1920.0, 1080.0, 2);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w2,
+                rect: Rect::new(2020.0, 100.0, 600.0, 400.0),
+            },
+        );
+        // Also switch output 2 to workspace 4 so output 2 owns multiple workspaces (2 and 4).
+        let _ = reduce(
+            &mut state,
+            Action::SwitchWorkspaceOnOutput {
+                output: OutputId(2),
+                workspace: 4,
+            },
+        );
+
+        let remove_fx = reduce(&mut state, Action::OutputRemoved { id: OutputId(2) });
+        assert!(remove_fx.contains(&Effect::WorkspacesMigrated {
+            from: OutputId(2),
+            to: OutputId(1),
+            workspaces: vec![2, 4],
+        }));
+        assert!(remove_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(1)
+        }));
+        assert_eq!(state.focused_output(), OutputId(1));
+        assert_eq!(state.focused_window(), Some(w1));
+        assert_eq!(state.workspace_output(2), OutputId(1));
+        assert_eq!(state.workspace_output(4), OutputId(1));
+
+        // Floating window on migrated workspace 2 was translated from x=2020 back into [0..1920].
+        let w2_rect = state
+            .window(w2)
+            .expect("w2")
+            .floating_rect
+            .expect("floating rect");
+        assert_eq!(w2_rect.x, 100.0);
+        assert_eq!(w2_rect.y, 100.0);
+    }
+
+    #[test]
+    fn cross_output_move_grab_previews_and_transfers_window_on_release() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let out2 = make_output(2, "DP-2", 1000.0, 0.0, 1000.0, 600.0, 2);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        assert_eq!(state.window(w1).expect("w1").workspace, 1);
+
+        // Begin move grab on output 1 and drag pointer onto output 2.
+        let _ = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (500.0, 300.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (1400.0, 300.0),
+            },
+        );
+        // Live drop preview covers output 2's usable global rect while crossing.
+        let preview = state.drop_preview().expect("cross-output drop preview");
+        assert_eq!(preview.x, 1000.0);
+        assert_eq!(preview.width, 1000.0);
+
+        // Release transfers window to output 2's active workspace (2) and focuses output 2.
+        let end_fx = reduce(&mut state, Action::EndGrab);
+        assert_eq!(state.drop_preview(), None);
+        assert_eq!(state.window(w1).expect("w1").workspace, 2);
+        assert_eq!(state.focused_output(), OutputId(2));
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(end_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(2)
+        }));
+        let r1 = state.window(w1).expect("w1").desired_pose.rect;
+        assert_eq!(r1.x, 1012.0);
+        assert_eq!(r1.width, 976.0);
+
+        // MoveWindowToOutput transfers it cleanly back to output 1 (workspace 1).
+        let _ = reduce(
+            &mut state,
+            Action::MoveWindowToOutput {
+                window: w1,
+                output: OutputId(1),
+            },
+        );
+        assert_eq!(state.window(w1).expect("w1").workspace, 1);
+        assert_eq!(state.window(w1).expect("w1").desired_pose.rect.x, 12.0);
+    }
+
+    #[test]
+    fn stateful_layout_drag_and_drop_preview_translate_for_non_origin_output() {
+        struct RecordingDragLayout {
+            recorded_pointers: Vec<(f32, f32)>,
+        }
+
+        impl LayoutEngine for RecordingDragLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                MasterFallbackLayout.compute(input)
+            }
+
+            fn on_event(
+                &mut self,
+                _workspace: u32,
+                event: &LayoutEvent,
+                _input: &LayoutInput,
+            ) -> Result<LayoutEffects, String> {
+                match event {
+                    LayoutEvent::DragBegin { pointer, .. } => {
+                        self.recorded_pointers.push(*pointer);
+                        Ok(LayoutEffects {
+                            handled: true,
+                            drop_preview: Some(Rect::new(20.0, 40.0, 300.0, 200.0)),
+                            ..LayoutEffects::default()
+                        })
+                    }
+                    LayoutEvent::DragUpdate { pointer, .. } => {
+                        self.recorded_pointers.push(*pointer);
+                        Ok(LayoutEffects {
+                            handled: true,
+                            drop_preview: Some(Rect::new(100.0, 60.0, 320.0, 240.0)),
+                            ..LayoutEffects::default()
+                        })
+                    }
+                    LayoutEvent::DragEnd { pointer, .. } => {
+                        self.recorded_pointers.push(*pointer);
+                        Ok(LayoutEffects {
+                            handled: true,
+                            ..LayoutEffects::default()
+                        })
+                    }
+                    _ => Ok(LayoutEffects::default()),
+                }
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let mut out2 = make_output(2, "DP-2", 1920.0, 100.0, 1280.0, 720.0, 2);
+        out2.insets = OutputInsets::new(0, 0, 40, 0);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let mut engine = RecordingDragLayout {
+            recorded_pointers: Vec::new(),
+        };
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+
+        // Origin for workspace 2 layout space is (1920 + 40, 100) = (1960, 100).
+        assert_eq!(state.output_layout_origin(2), (1960.0, 100.0));
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (2060.0, 250.0),
+            },
+            Some(&mut engine),
+        );
+        // Drop preview emitted in output-local (20, 40) must be translated to global (1980, 140).
+        assert_eq!(
+            state.drop_preview(),
+            Some(Rect::new(1980.0, 140.0, 300.0, 200.0))
+        );
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (2260.0, 310.0),
+            },
+            Some(&mut engine),
+        );
+        assert_eq!(
+            state.drop_preview(),
+            Some(Rect::new(2060.0, 160.0, 320.0, 240.0))
+        );
+
+        let _ = reduce_with_layout(&mut state, Action::EndGrab, Some(&mut engine));
+        assert_eq!(
+            engine.recorded_pointers,
+            vec![(100.0, 150.0), (300.0, 210.0), (300.0, 210.0)]
+        );
+    }
+
+    #[test]
+    fn mirror_output_excluded_from_workspaces_hit_test_focus_and_switch() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let mut mirror = make_output(2, "HDMI-A-1", 1920.0, 0.0, 1920.0, 1080.0, 2);
+        mirror.mirror_of = Some(OutputId(1));
+        let _ = reduce(&mut state, Action::OutputAdded(mirror));
+
+        assert_eq!(state.active_workspaces(), vec![1]);
+        assert_eq!(state.output_at(2100.0, 400.0), None);
+
+        let fx_focus = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+        assert_eq!(state.focused_output(), OutputId(1));
+        assert!(fx_focus.is_empty());
+
+        // SwitchWorkspaceOnOutput targeting a mirrored output must be ignored (must not steal
+        // focus or switch anything).
+        let fx_switch = reduce(
+            &mut state,
+            Action::SwitchWorkspaceOnOutput {
+                output: OutputId(2),
+                workspace: 1,
+            },
+        );
+        assert_eq!(state.focused_output(), OutputId(1));
+        assert!(fx_switch.is_empty());
+    }
+
+    #[test]
+    fn removing_sole_remaining_output_does_not_panic_and_closes_overview() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::OpenOverview);
+        assert!(state.is_overview_active());
+
+        let _ = reduce(&mut state, Action::OutputRemoved { id: OutputId(1) });
+        assert!(state.outputs().is_empty());
+        assert!(!state.is_overview_active());
+
+        // Subsequent actions with zero outputs remain safe and panic-free.
+        let _ = reduce(&mut state, Action::Relayout);
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        assert_eq!(state.active_workspace(), 2);
+
+        // Plugging in a fresh output cleanly adopts focus and restores focused window.
+        let out2 = make_output(2, "DP-1", 0.0, 0.0, 1920.0, 1080.0, 1);
+        let add_fx = reduce(&mut state, Action::OutputAdded(out2));
+        assert!(add_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(2)
+        }));
+        assert_eq!(state.focused_output(), OutputId(2));
+        assert_eq!(state.focused_window(), Some(w1));
+    }
+
+    #[test]
+    fn unmirroring_output_after_primary_disconnect_recovers_focus_and_emits_effect() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let mut mirror = make_output(2, "HDMI-A-1", 0.0, 0.0, 1920.0, 1080.0, 1);
+        mirror.mirror_of = Some(OutputId(1));
+        let _ = reduce(&mut state, Action::OutputAdded(mirror.clone()));
+
+        // Disconnect primary output 1 while output 2 is still mirrored (no independent fallback).
+        let _ = reduce(&mut state, Action::OutputRemoved { id: OutputId(1) });
+        assert_eq!(state.focused_output(), OutputId(1));
+
+        // Now un-mirror output 2 via OutputUpdated -> must adopt focus and emit OutputFocusChanged.
+        mirror.mirror_of = None;
+        let update_fx = reduce(&mut state, Action::OutputUpdated(mirror));
+        assert!(update_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(2)
+        }));
+        assert_eq!(state.focused_output(), OutputId(2));
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(state.focused_window(), Some(w1));
+    }
+
+    #[test]
+    fn begin_resize_focuses_secondary_output_and_workspace_switch_translates_floating_rects() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let out2 = make_output(2, "DP-2", 1000.0, 0.0, 1000.0, 600.0, 2);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+
+        // Create 3 tiled windows (master + 2 stack) on output 2 (workspace 2).
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+        let master = state.allocate_window_id();
+        let top = state.allocate_window_id();
+        let bottom = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: master });
+        let _ = reduce(&mut state, Action::WindowAdded { id: top });
+        let _ = reduce(&mut state, Action::WindowAdded { id: bottom });
+
+        let top_h0 = state.window(top).expect("top").desired_pose.rect.height;
+
+        // Focus back to output 1, then begin vertical stack resize directly on `top` (on output 2).
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(1) });
+        assert_eq!(state.focused_output(), OutputId(1));
+
+        let begin_fx = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: top,
+                pointer: (1750.0, 150.0),
+                edges: Some(ResizeEdges::BOTTOM),
+            },
+        );
+        assert!(begin_fx.contains(&Effect::OutputFocusChanged {
+            output: OutputId(2)
+        }));
+        assert_eq!(state.focused_output(), OutputId(2));
+
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (1750.0, 230.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+        let top_h1 = state.window(top).expect("top").desired_pose.rect.height;
+        assert!(
+            (top_h1 - (top_h0 + 80.0)).abs() <= 2.0,
+            "stack divider resize on secondary output should track +80px, got {} -> {}",
+            top_h0,
+            top_h1
+        );
+
+        // Add a floating window on workspace 5 owned by output 2, then pull workspace 5 onto output 1.
+        let _ = reduce(
+            &mut state,
+            Action::SwitchWorkspaceOnOutput {
+                output: OutputId(2),
+                workspace: 5,
+            },
+        );
+        let float_w = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: float_w });
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: float_w,
+                rect: Rect::new(1150.0, 80.0, 400.0, 300.0),
+            },
+        );
+        // Move output 2 back to workspace 2 so workspace 5 is hidden (still owned by output 2).
+        let _ = reduce(
+            &mut state,
+            Action::SwitchWorkspaceOnOutput {
+                output: OutputId(2),
+                workspace: 2,
+            },
+        );
+        // Switch output 1 onto workspace 5 -> floating rect must translate from x=1150 to x=150!
+        let _ = reduce(
+            &mut state,
+            Action::SwitchWorkspaceOnOutput {
+                output: OutputId(1),
+                workspace: 5,
+            },
+        );
+        let moved_rect = state
+            .window(float_w)
+            .expect("float_w")
+            .floating_rect
+            .expect("floating_rect");
+        assert_eq!(moved_rect.x, 150.0);
+        assert_eq!(moved_rect.y, 80.0);
+    }
+
+    #[test]
+    fn session_lock_lifecycle_clears_overview_and_grabs_and_restores_focus() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        assert!(!state.is_locked());
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Unlocked);
+        assert!(state.is_dpms_on());
+
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // Open overview and begin a grab before locking; LockSession must tear down both.
+        let _ = reduce(&mut state, Action::OpenOverview);
+        assert!(state.overview().active);
+
+        let lock_fx = reduce(&mut state, Action::LockSession);
+        assert!(state.is_locked());
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Locking);
+        assert!(!state.overview().active);
+        assert!(state.active_grab().is_none());
+        assert_eq!(state.focused_window(), None);
+        assert!(lock_fx.contains(&Effect::LockSession));
+        assert!(lock_fx.contains(&Effect::SetKeyboardFocus { id: None }));
+
+        // Confirming lock transitions Locking -> Locked cleanly.
+        let confirm_fx = reduce(&mut state, Action::SessionLockConfirmed);
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Locked);
+        assert!(state.is_locked());
+        assert!(confirm_fx.is_empty());
+
+        // Redundant LockSession while already Locked is a no-op.
+        let dup_fx = reduce(&mut state, Action::LockSession);
+        assert!(dup_fx.is_empty());
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Locked);
+
+        // Unlock restores pre-lock focus (w2) and emits SetKeyboardFocus { id: Some(w2) }.
+        let unlock_fx = reduce(&mut state, Action::SessionUnlocked);
+        assert!(!state.is_locked());
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Unlocked);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(unlock_fx.contains(&Effect::SetKeyboardFocus { id: Some(w2) }));
+
+        // Also verify LockSession clears active pointer grabs and emits SetKeyboardFocus(None)
+        // even when no window is focused.
+        let _ = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (100.0, 100.0),
+            },
+        );
+        assert!(state.active_grab().is_some());
+        let lock_from_grab = reduce(&mut state, Action::LockSession);
+        assert!(state.active_grab().is_none());
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Locking);
+        assert!(lock_from_grab.contains(&Effect::LockSession));
+        assert!(lock_from_grab.contains(&Effect::SetKeyboardFocus { id: None }));
+    }
+
+    #[test]
+    fn session_lock_crashed_never_unlocks_and_emits_respawn_effect() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::SessionLockConfirmed);
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Locked);
+
+        // Locker crash must transition to LockedCrashed (NEVER Unlocked) and request respawn.
+        let crash_fx = reduce(&mut state, Action::SessionLockCrashed);
+        assert!(state.is_locked());
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::LockedCrashed);
+        assert_eq!(crash_fx, vec![Effect::RespawnBuiltInLocker]);
+        assert_eq!(state.focused_window(), None);
+
+        // Respawned locker confirming re-enters Locked cleanly.
+        let reconfirm_fx = reduce(&mut state, Action::SessionLockConfirmed);
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Locked);
+        assert!(state.is_locked());
+        assert!(reconfirm_fx.is_empty());
+
+        // Crash while still in Locking also enters LockedCrashed and requests respawn.
+        let _ = reduce(&mut state, Action::SessionUnlocked);
+        let _ = reduce(&mut state, Action::LockSession);
+        let crash_locking_fx = reduce(&mut state, Action::SessionLockCrashed);
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::LockedCrashed);
+        assert!(state.is_locked());
+        assert_eq!(crash_locking_fx, vec![Effect::RespawnBuiltInLocker]);
+
+        // Only explicit SessionUnlocked transitions back to Unlocked.
+        let unlock_fx = reduce(&mut state, Action::SessionUnlocked);
+        assert_eq!(state.session_lock_phase(), SessionLockPhase::Unlocked);
+        assert!(!state.is_locked());
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(unlock_fx.contains(&Effect::SetKeyboardFocus { id: Some(w1) }));
+    }
+
+    #[test]
+    fn locked_reducer_blocks_mutating_actions_across_all_locked_phases() {
+        for target_phase in [
+            SessionLockPhase::Locking,
+            SessionLockPhase::Locked,
+            SessionLockPhase::LockedCrashed,
+        ] {
+            let mut state = CompositorState::new(Size::new(1920, 1080));
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+            let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+
+            let _ = reduce(&mut state, Action::LockSession);
+            match target_phase {
+                SessionLockPhase::Locking => {}
+                SessionLockPhase::Locked => {
+                    let _ = reduce(&mut state, Action::SessionLockConfirmed);
+                }
+                SessionLockPhase::LockedCrashed => {
+                    let _ = reduce(&mut state, Action::SessionLockCrashed);
+                }
+                SessionLockPhase::Unlocked => unreachable!(),
+            }
+            assert_eq!(state.session_lock_phase(), target_phase);
+
+            let blocked_actions = vec![
+                Action::SwitchWorkspace(2),
+                Action::SwitchWorkspaceOnOutput {
+                    output: OutputId::DEFAULT,
+                    workspace: 3,
+                },
+                Action::FocusWorkspaceDelta(1),
+                Action::FocusWorkspacePrevious,
+                Action::MoveFocusedToWorkspace(2),
+                Action::MoveWindowsToWorkspace {
+                    windows: vec![w1],
+                    workspace: 2,
+                },
+                Action::FocusOutput {
+                    id: OutputId::DEFAULT,
+                },
+                Action::FocusOutputDirection(Direction::Right),
+                Action::CycleWorkspaceLayout,
+                Action::SetWorkspaceLayout(DEFAULT_LAYOUT_ID.to_owned()),
+                Action::FocusWindow { id: w1 },
+                Action::FocusNext,
+                Action::FocusPrev,
+                Action::FocusDirection(Direction::Left),
+                Action::MoveDirection(Direction::Right),
+                Action::SwapMaster,
+                Action::CloseFocused,
+                Action::ToggleFloating { id: w1 },
+                Action::ToggleFocusedFloating,
+                Action::ToggleFullscreen,
+                Action::ToggleMaximize,
+                Action::SwitchFocusBetweenFloatingAndTiling,
+                Action::ResizeFocused { dx: 40.0, dy: 0.0 },
+                Action::ResizeMaster { delta: 0.05 },
+                Action::BeginMove {
+                    window: w1,
+                    pointer: (50.0, 50.0),
+                },
+                Action::BeginResize {
+                    window: w1,
+                    pointer: (50.0, 50.0),
+                    edges: None,
+                },
+                Action::UpdateGrab {
+                    pointer: (100.0, 100.0),
+                },
+                Action::EndGrab,
+                Action::ToggleOverview,
+                Action::OpenOverview,
+                Action::CloseOverview { confirm: true },
+                Action::ToggleLauncher,
+                Action::OpenSettings { page: None },
+                Action::OpenWallpaperPicker,
+                Action::NextWallpaper,
+                Action::OpenCaptureOverlay { mode: None },
+                Action::ToggleScreenRecording,
+                Action::Spawn {
+                    program: "foot".to_owned(),
+                    args: Vec::new(),
+                },
+            ];
+
+            for action in blocked_actions {
+                let fx = reduce(&mut state, action.clone());
+                assert!(
+                    fx.is_empty(),
+                    "action {action:?} must emit zero effects while in {target_phase:?}, got {fx:?}"
+                );
+            }
+            assert_eq!(state.active_workspace(), 1);
+            assert_eq!(state.focused_window(), None);
+            assert!(!state.overview().active);
+            assert!(state.active_grab().is_none());
+
+            // Background window added while locked must not steal keyboard focus.
+            let w3 = state.allocate_window_id();
+            let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+            assert_eq!(state.focused_window(), None);
+        }
+    }
+
+    #[test]
+    fn set_dpms_updates_state_and_emits_apply_dpms_while_unlocked_and_locked() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        assert!(state.is_dpms_on());
+
+        let off_fx = reduce(&mut state, Action::SetDpms(DpmsMode::Off));
+        assert!(!state.is_dpms_on());
+        assert_eq!(off_fx, vec![Effect::ApplyDpms { powered: false }]);
+
+        let toggle_on_fx = reduce(&mut state, Action::SetDpms(DpmsMode::Toggle));
+        assert!(state.is_dpms_on());
+        assert_eq!(toggle_on_fx, vec![Effect::ApplyDpms { powered: true }]);
+
+        // DPMS control continues working while session is locked (e.g. idle screen-off & wake).
+        let _ = reduce(&mut state, Action::LockSession);
+        assert!(state.is_locked());
+
+        let locked_off_fx = reduce(&mut state, Action::SetDpms(DpmsMode::Off));
+        assert!(!state.is_dpms_on());
+        assert_eq!(locked_off_fx, vec![Effect::ApplyDpms { powered: false }]);
+
+        let locked_on_fx = reduce(&mut state, Action::SetDpms(DpmsMode::On));
+        assert!(state.is_dpms_on());
+        assert_eq!(locked_on_fx, vec![Effect::ApplyDpms { powered: true }]);
+    }
+
+    #[test]
+    fn layout_engine_effects_cannot_bypass_session_lock_lockdown() {
+        struct AdversarialLayout {
+            target_window: WindowId,
+            focused_events_while_armed: usize,
+            armed: bool,
+        }
+
+        impl LayoutEngine for AdversarialLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                MasterFallbackLayout.compute(input)
+            }
+
+            fn on_event(
+                &mut self,
+                _workspace: u32,
+                event: &LayoutEvent,
+                _input: &LayoutInput,
+            ) -> Result<LayoutEffects, String> {
+                if !self.armed {
+                    return Ok(LayoutEffects::default());
+                }
+                if matches!(event, LayoutEvent::WindowFocused { .. }) {
+                    self.focused_events_while_armed += 1;
+                }
+                match event {
+                    LayoutEvent::WindowFocused { .. }
+                    | LayoutEvent::WindowAdded { .. }
+                    | LayoutEvent::WindowRemoved { .. } => Ok(LayoutEffects {
+                        handled: true,
+                        focus: Some(self.target_window),
+                        close: vec![self.target_window],
+                        toggle_floating: Some(self.target_window),
+                        set_fullscreen: Some((self.target_window, true)),
+                        move_to_workspace: Some((vec![self.target_window], WorkspaceTarget::Id(3))),
+                        switch_workspace: Some(WorkspaceTarget::Id(2)),
+                        snap_springs: true,
+                        drop_preview: Some(Rect::new(0.0, 0.0, 100.0, 100.0)),
+                    }),
+                    _ => Ok(LayoutEffects::default()),
+                }
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let mut engine = AdversarialLayout {
+            target_window: w1,
+            focused_events_while_armed: 0,
+            armed: false,
+        };
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w2 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w2));
+        assert_eq!(state.active_workspace(), 1);
+
+        // Arm adversarial layout right before locking: LockSession must skip WindowFocused
+        // dispatch, keep focused == None, preserve workspace 1, and emit LockSession +
+        // SetKeyboardFocus { id: None }.
+        engine.armed = true;
+        let lock_fx = reduce_with_layout(&mut state, Action::LockSession, Some(&mut engine));
+        assert!(state.is_locked());
+        assert_eq!(state.focused_window(), None);
+        assert_eq!(state.active_workspace(), 1);
+        assert_eq!(engine.focused_events_while_armed, 0);
+        assert!(lock_fx.contains(&Effect::LockSession));
+        assert!(lock_fx.contains(&Effect::SetKeyboardFocus { id: None }));
+        assert!(
+            !lock_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::SetKeyboardFocus { id: Some(_) }))
+        );
+        assert!(
+            !lock_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::CloseWindow { .. }))
+        );
+        assert!(!state.window(w1).expect("w1").floating);
+        assert!(!state.window(w1).expect("w1").fullscreen);
+        assert_eq!(state.window(w1).expect("w1").workspace, 1);
+
+        let _ = reduce_with_layout(&mut state, Action::SessionLockConfirmed, Some(&mut engine));
+
+        // Background WindowAdded while locked: adversarial layout effects must all be ignored.
+        let w3 = state.allocate_window_id();
+        let add_fx = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w3 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), None);
+        assert_eq!(state.active_workspace(), 1);
+        assert!(!state.window(w1).expect("w1").floating);
+        assert!(!state.window(w1).expect("w1").fullscreen);
+        assert_eq!(state.window(w1).expect("w1").workspace, 1);
+        assert!(
+            !add_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::SetKeyboardFocus { id: Some(_) }))
+        );
+        assert!(
+            !add_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::CloseWindow { .. }))
+        );
+
+        // Background WindowRemoved while locked: adversarial layout effects must all be ignored.
+        let remove_fx = reduce_with_layout(
+            &mut state,
+            Action::WindowRemoved { id: w3 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), None);
+        assert_eq!(state.active_workspace(), 1);
+        assert!(
+            !remove_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::SetKeyboardFocus { id: Some(_) }))
+        );
+        assert!(
+            !remove_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::CloseWindow { .. }))
+        );
+
+        // Background SetFullscreen while locked: never focuses a window or changes workspace.
+        let fs_fx = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w2,
+                fullscreen: true,
+            },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), None);
+        assert_eq!(state.active_workspace(), 1);
+        assert!(
+            !fs_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::SetKeyboardFocus { id: Some(_) }))
+        );
+    }
+
+    #[test]
+    fn session_unlocked_falls_back_when_pre_lock_window_removed_or_workspace_empty() {
+        // Case 1: pre_lock_focus window exits while locked, another live window remains.
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        assert_eq!(state.focused_window(), Some(w2));
+
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::SessionLockConfirmed);
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w2 });
+        assert_eq!(state.focused_window(), None);
+
+        let unlock_fallback_fx = reduce(&mut state, Action::SessionUnlocked);
+        assert!(!state.is_locked());
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(unlock_fallback_fx.contains(&Effect::SetKeyboardFocus { id: Some(w1) }));
+
+        // Case 2: sole remaining window exits while locked -> workspace is empty on unlock,
+        // and SessionUnlocked explicitly emits SetKeyboardFocus { id: None }.
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::SessionLockConfirmed);
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w1 });
+        assert!(state.active_workspace_window_order().is_empty());
+
+        let unlock_empty_fx = reduce(&mut state, Action::SessionUnlocked);
+        assert!(!state.is_locked());
+        assert_eq!(state.focused_window(), None);
+        assert!(unlock_empty_fx.contains(&Effect::SetKeyboardFocus { id: None }));
+    }
+
+    #[test]
+    fn set_fullscreen_while_locked_never_steals_keyboard_focus() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::SessionLockConfirmed);
+        assert_eq!(state.focused_window(), None);
+
+        let fs_fx = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+        );
+        assert!(state.window(w1).expect("w1").fullscreen);
+        assert_eq!(state.focused_window(), None);
+        assert!(
+            !fs_fx
+                .iter()
+                .any(|fx| matches!(fx, Effect::SetKeyboardFocus { id: Some(_) })),
+            "SetFullscreen while locked must never emit SetKeyboardFocus(Some(_)), got {fs_fx:?}"
+        );
+    }
+
+    #[test]
+    fn tiled_maximize_and_toggle_maximize_cover_usable_area_without_disturbing_order() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let _ = reduce(&mut state, Action::SetTopInset(32));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+
+        let w2_tiled_before = state.window(w2).expect("w2").desired_pose.rect;
+        assert_eq!(state.window_order(), &[w1, w2]);
+
+        let max_fx = reduce(&mut state, Action::ToggleMaximize);
+        let w2_max = state.window(w2).expect("w2");
+        assert!(w2_max.maximized);
+        assert!(w2_max.configured_maximized);
+        assert!(!w2_max.floating);
+        assert_eq!(
+            w2_max.desired_pose.rect,
+            Rect::new(0.0, 32.0, 1920.0, 1048.0)
+        );
+        assert!(w2_max.desired_pose.z_index >= MAXIMIZED_TILED_Z);
+        assert!(w2_max.desired_pose.z_index < FLOATING_BASE_Z);
+        assert!(max_fx.contains(&Effect::ConfigureWindow {
+            id: w2,
+            size: Size::new(1920, 1048),
+            activated: true,
+            tiled: true,
+            fullscreen: false,
+            maximized: true,
+        }));
+
+        // Unmaximizing returns w2 to its exact tiled layout slot and order.
+        let unmax_fx = reduce(&mut state, Action::ToggleMaximize);
+        let w2_restored = state.window(w2).expect("w2");
+        assert!(!w2_restored.maximized);
+        assert!(!w2_restored.configured_maximized);
+        assert_eq!(w2_restored.desired_pose.rect, w2_tiled_before);
+        assert_eq!(state.window_order(), &[w1, w2]);
+        assert!(unmax_fx.contains(&Effect::ConfigureWindow {
+            id: w2,
+            size: Size::new(
+                w2_tiled_before.width.round() as i32,
+                w2_tiled_before.height.round() as i32,
+            ),
+            activated: true,
+            tiled: true,
+            fullscreen: false,
+            maximized: false,
+        }));
+    }
+
+    #[test]
+    fn floating_maximize_saves_and_restores_pre_maximize_floating_rect() {
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let _ = reduce(&mut state, Action::SetTopInset(36));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let original = Rect::new(200.0, 140.0, 720.0, 480.0);
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w1,
+                rect: original,
+            },
+        );
+        assert_eq!(state.window(w1).expect("w1").floating_rect, Some(original));
+
+        let max_fx = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w1,
+                maximized: true,
+            },
+        );
+        let win = state.window(w1).expect("w1");
+        assert!(win.floating);
+        assert!(win.maximized);
+        assert_eq!(win.pre_maximize_floating_rect, Some(original));
+        assert_eq!(win.desired_pose.rect, Rect::new(0.0, 36.0, 1600.0, 864.0));
+        assert!(win.desired_pose.z_index >= FLOATING_BASE_Z);
+        assert!(max_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: Size::new(1600, 864),
+            activated: true,
+            tiled: false,
+            fullscreen: false,
+            maximized: true,
+        }));
+
+        // Redundant SetMaximized(true) must not clobber pre_maximize_floating_rect.
+        let _ = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w1,
+                maximized: true,
+            },
+        );
+        assert_eq!(
+            state.window(w1).expect("w1").pre_maximize_floating_rect,
+            Some(original)
+        );
+
+        let unmax_fx = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w1,
+                maximized: false,
+            },
+        );
+        let restored = state.window(w1).expect("w1");
+        assert!(!restored.maximized);
+        assert_eq!(restored.pre_maximize_floating_rect, None);
+        assert_eq!(restored.floating_rect, Some(original));
+        assert_eq!(restored.desired_pose.rect, original);
+        assert!(unmax_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: Size::new(720, 480),
+            activated: true,
+            tiled: false,
+            fullscreen: false,
+            maximized: false,
+        }));
+    }
+
+    #[test]
+    fn fullscreen_takes_precedence_over_maximized_and_restores_cleanly() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let _ = reduce(&mut state, Action::SetTopInset(40));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let _ = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w1,
+                maximized: true,
+            },
+        );
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.rect,
+            Rect::new(0.0, 40.0, 1920.0, 1040.0)
+        );
+
+        // Fullscreen covers full output including top inset and takes visual precedence.
+        let fs_fx = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+        );
+        let win_fs = state.window(w1).expect("w1");
+        assert!(win_fs.fullscreen);
+        assert!(win_fs.maximized);
+        assert!(!win_fs.configured_maximized);
+        assert_eq!(
+            win_fs.desired_pose.rect,
+            Rect::new(0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert_eq!(win_fs.desired_pose.z_index, FULLSCREEN_Z);
+        assert!(fs_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: Size::new(1920, 1080),
+            activated: true,
+            tiled: false,
+            fullscreen: true,
+            maximized: false,
+        }));
+
+        // Leaving fullscreen restores maximized usable area cleanly.
+        let unfs_fx = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: false,
+            },
+        );
+        let win_back = state.window(w1).expect("w1");
+        assert!(!win_back.fullscreen);
+        assert!(win_back.maximized);
+        assert!(win_back.configured_maximized);
+        assert_eq!(
+            win_back.desired_pose.rect,
+            Rect::new(0.0, 40.0, 1920.0, 1040.0)
+        );
+        assert!(unfs_fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: Size::new(1920, 1040),
+            activated: true,
+            tiled: true,
+            fullscreen: false,
+            maximized: true,
+        }));
+
+        // Re-enter fullscreen then call SetMaximized(true) -> clears fullscreen!
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+        );
+        assert!(state.window(w1).expect("w1").fullscreen);
+        let _ = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w1,
+                maximized: true,
+            },
+        );
+        let cleared = state.window(w1).expect("w1");
+        assert!(!cleared.fullscreen);
+        assert!(cleared.maximized);
+        assert_eq!(
+            cleared.desired_pose.rect,
+            Rect::new(0.0, 40.0, 1920.0, 1040.0)
+        );
+    }
+
+    #[test]
+    fn maximize_uses_owning_output_usable_rect_in_multi_output_setup() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let secondary = OutputCoreState {
+            id: OutputId(2),
+            name: "DP-2".to_owned(),
+            logical_rect: Rect::new(1920.0, 0.0, 2560.0, 1440.0),
+            scale_120: 120,
+            transform: 0,
+            insets: OutputInsets::new(36, 0, 0, 0),
+            active_workspace: 2,
+            prev_workspace: 2,
+            mirror_of: None,
+            enabled: true,
+        };
+        let _ = reduce(&mut state, Action::OutputAdded(secondary));
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+
+        let w_sec = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w_sec });
+        let _ = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w_sec,
+                maximized: true,
+            },
+        );
+        assert_eq!(
+            state.window(w_sec).expect("w_sec").desired_pose.rect,
+            Rect::new(1920.0, 36.0, 2560.0, 1404.0)
+        );
+    }
+
+    #[test]
+    fn urgency_ignores_focused_visible_window_and_clears_automatically_on_focus() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // Focused visible window ignores SetUrgent(true).
+        let _ = reduce(
+            &mut state,
+            Action::SetUrgent {
+                id: w2,
+                urgent: true,
+            },
+        );
+        assert!(!state.window(w2).expect("w2").urgent);
+        assert!(!state.workspace_has_urgent(1));
+
+        // Unfocused window on same workspace accepts SetUrgent(true).
+        let _ = reduce(
+            &mut state,
+            Action::SetUrgent {
+                id: w1,
+                urgent: true,
+            },
+        );
+        assert!(state.window(w1).expect("w1").urgent);
+        assert!(state.workspace_has_urgent(1));
+
+        // Focusing w1 automatically clears urgency.
+        let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+        assert!(!state.window(w1).expect("w1").urgent);
+        assert!(!state.workspace_has_urgent(1));
+
+        // Window on hidden workspace 2 accepts SetUrgent(true) and clears when switching to ws 2.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.active_workspace(), 1);
+
+        let _ = reduce(
+            &mut state,
+            Action::SetUrgent {
+                id: w3,
+                urgent: true,
+            },
+        );
+        assert!(state.window(w3).expect("w3").urgent);
+        assert!(state.workspace_has_urgent(2));
+        assert!(!state.workspace_has_urgent(1));
+
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(!state.window(w3).expect("w3").urgent);
+        assert!(!state.workspace_has_urgent(2));
+    }
+
+    #[test]
+    fn toggle_maximize_exits_fullscreen_into_maximized_when_maximized_was_preserved() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let _ = reduce(&mut state, Action::SetTopInset(32));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let _ = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w1,
+                maximized: true,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+        );
+        let win_fs = state.window(w1).expect("w1");
+        assert!(win_fs.fullscreen);
+        assert!(win_fs.maximized);
+        assert!(!win_fs.configured_maximized);
+
+        // ToggleMaximize from fullscreen (even when maximized was preserved) must exit fullscreen
+        // into effective maximized state rather than staying fullscreen.
+        let fx = reduce(&mut state, Action::ToggleMaximize);
+        let win = state.window(w1).expect("w1");
+        assert!(!win.fullscreen);
+        assert!(win.maximized);
+        assert!(win.configured_maximized);
+        assert_eq!(win.desired_pose.rect, Rect::new(0.0, 32.0, 1920.0, 1048.0));
+        assert!(fx.contains(&Effect::ConfigureWindow {
+            id: w1,
+            size: Size::new(1920, 1048),
+            activated: true,
+            tiled: true,
+            fullscreen: false,
+            maximized: true,
+        }));
+    }
+
+    #[test]
+    fn focused_maximized_tiled_window_always_tops_many_unfocused_maximized_tiled_windows() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let mut ids = Vec::new();
+        for _ in 0..30 {
+            let id = state.allocate_window_id();
+            let _ = reduce(&mut state, Action::WindowAdded { id });
+            let _ = reduce(
+                &mut state,
+                Action::SetMaximized {
+                    id,
+                    maximized: true,
+                },
+            );
+            ids.push(id);
+        }
+
+        let focused_id = ids[0];
+        let _ = reduce(&mut state, Action::FocusWindow { id: focused_id });
+        let focused_z = state
+            .window(focused_id)
+            .expect("focused")
+            .desired_pose
+            .z_index;
+        assert_eq!(focused_z, FLOATING_BASE_Z - 1);
+
+        for &other_id in &ids[1..] {
+            let z = state.window(other_id).expect("other").desired_pose.z_index;
+            assert!(
+                z < focused_z,
+                "unfocused maximized tiled window z={z} must be strictly below focused z={focused_z}"
+            );
+            assert!(z <= FLOATING_BASE_Z - 2);
+        }
+    }
+
+    #[test]
+    fn keyboard_layout_actions_emit_effects_unlocked_and_while_locked() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+
+        // Unlocked session emits keyboard layout switching effects directly.
+        assert_eq!(
+            reduce(&mut state, Action::CycleKeyboardLayout { delta: 1 }),
+            vec![Effect::CycleKeyboardLayout { delta: 1 }]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::CycleKeyboardLayout { delta: -1 }),
+            vec![Effect::CycleKeyboardLayout { delta: -1 }]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::SetKeyboardLayoutIndex(2)),
+            vec![Effect::SetKeyboardLayoutIndex(2)]
+        );
+
+        // Engage session lock — keyboard layout switching MUST remain allowed so users can pick
+        // the right XKB layout to enter their lock password.
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::SessionLockConfirmed);
+        assert!(state.is_locked());
+
+        assert_eq!(
+            reduce(&mut state, Action::CycleKeyboardLayout { delta: 1 }),
+            vec![Effect::CycleKeyboardLayout { delta: 1 }]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::SetKeyboardLayoutIndex(0)),
+            vec![Effect::SetKeyboardLayoutIndex(0)]
+        );
+        // Meanwhile, unrelated desktop mutations stay blocked while locked.
+        assert!(reduce(&mut state, Action::ToggleLauncher).is_empty());
+    }
+
+    #[test]
+    fn key_chord_normalizes_xf86_hardware_keysyms_and_aliases() {
+        let cases = [
+            ("XF86AudioRaiseVolume", "xf86audioraisevolume"),
+            ("VolumeUp", "xf86audioraisevolume"),
+            ("volumeup", "xf86audioraisevolume"),
+            ("XF86AudioLowerVolume", "xf86audiolowervolume"),
+            ("VolumeDown", "xf86audiolowervolume"),
+            ("XF86AudioMute", "xf86audiomute"),
+            ("Mute", "xf86audiomute"),
+            ("XF86AudioMicMute", "xf86audiomicmute"),
+            ("MicMute", "xf86audiomicmute"),
+            ("XF86AudioPlay", "xf86audioplay"),
+            ("XF86AudioPause", "xf86audiopause"),
+            ("XF86AudioNext", "xf86audionext"),
+            ("XF86AudioPrev", "xf86audioprev"),
+            ("XF86AudioStop", "xf86audiostop"),
+            ("XF86MonBrightnessUp", "xf86monbrightnessup"),
+            ("XF86MonBrightnessDown", "xf86monbrightnessdown"),
+            ("XF86KbdBrightnessUp", "xf86kbdbrightnessup"),
+            ("XF86KbdBrightnessDown", "xf86kbdbrightnessdown"),
+            ("XF86ScreenSaver", "xf86screensaver"),
+            ("XF86Sleep", "xf86sleep"),
+            ("XF86PowerOff", "xf86poweroff"),
+        ];
+
+        for (raw, expected) in cases {
+            let parsed =
+                KeyChord::parse(raw).unwrap_or_else(|err| panic!("failed to parse `{raw}`: {err}"));
+            assert_eq!(parsed.key, expected, "unexpected canonical key for `{raw}`");
+            assert_eq!(parsed.modifiers, KeyModifiers::default());
+        }
+
+        // Alias chords must compare equal to their canonical XKB names.
+        assert_eq!(
+            KeyChord::parse("VolumeUp"),
+            KeyChord::parse("XF86AudioRaiseVolume")
+        );
+        assert_eq!(
+            KeyChord::parse("VolumeDown"),
+            KeyChord::parse("XF86AudioLowerVolume")
+        );
+        assert_eq!(KeyChord::parse("Mute"), KeyChord::parse("XF86AudioMute"));
+        assert_eq!(
+            KeyChord::parse("MicMute"),
+            KeyChord::parse("XF86AudioMicMute")
+        );
+        // Pause key remains distinct from XF86AudioPause.
+        assert_eq!(KeyChord::parse("Pause").expect("Pause").key, "pause");
+    }
+
+    #[test]
+    fn hardware_and_shell_actions_emit_effects_and_respect_lock_policy() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+
+        // Unlocked session emits all hardware and shell utility effects.
+        assert_eq!(
+            reduce(
+                &mut state,
+                Action::Audio(AudioAction::VolumeStep { delta_pct: 5 })
+            ),
+            vec![Effect::Audio(AudioAction::VolumeStep { delta_pct: 5 })]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::Audio(AudioAction::ToggleMute)),
+            vec![Effect::Audio(AudioAction::ToggleMute)]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::Audio(AudioAction::ToggleMicMute)),
+            vec![Effect::Audio(AudioAction::ToggleMicMute)]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::Media(MediaAction::PlayPause)),
+            vec![Effect::Media(MediaAction::PlayPause)]
+        );
+        assert_eq!(
+            reduce(
+                &mut state,
+                Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Display,
+                    delta_pct: 5,
+                })
+            ),
+            vec![Effect::Brightness(BrightnessAction::Step {
+                target: BrightnessTarget::Display,
+                delta_pct: 5,
+            })]
+        );
+        assert_eq!(
+            reduce(
+                &mut state,
+                Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Keyboard,
+                    delta_pct: -10,
+                })
+            ),
+            vec![Effect::Brightness(BrightnessAction::Step {
+                target: BrightnessTarget::Keyboard,
+                delta_pct: -10,
+            })]
+        );
+        assert_eq!(
+            reduce(
+                &mut state,
+                Action::Notifications(NotificationAction::ToggleDnd)
+            ),
+            vec![Effect::Notifications(NotificationAction::ToggleDnd)]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::ToggleBar),
+            vec![Effect::ToggleBar]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::OpenPowerMenu),
+            vec![Effect::OpenPowerMenu]
+        );
+        assert_eq!(
+            reduce(
+                &mut state,
+                Action::OpenShellModal {
+                    modal_id: "kylver.clipboard".to_owned(),
+                    args_json: Some(r#"{"mode":"history"}"#.to_owned()),
+                }
+            ),
+            vec![Effect::OpenShellModal {
+                modal_id: "kylver.clipboard".to_owned(),
+                args_json: Some(r#"{"mode":"history"}"#.to_owned()),
+            }]
+        );
+
+        // Engage session lock.
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::SessionLockConfirmed);
+        assert!(state.is_locked());
+
+        // Shell modals, bar toggle, power menu, and notifications are strictly blocked while locked.
+        assert!(reduce(&mut state, Action::ToggleBar).is_empty());
+        assert!(reduce(&mut state, Action::OpenPowerMenu).is_empty());
+        assert!(
+            reduce(
+                &mut state,
+                Action::OpenShellModal {
+                    modal_id: "kylver.clipboard".to_owned(),
+                    args_json: None,
+                }
+            )
+            .is_empty()
+        );
+        assert!(
+            reduce(
+                &mut state,
+                Action::Notifications(NotificationAction::ToggleDnd)
+            )
+            .is_empty()
+        );
+        assert!(
+            reduce(
+                &mut state,
+                Action::Notifications(NotificationAction::DismissLatest)
+            )
+            .is_empty()
+        );
+
+        // Hardware audio/media/brightness actions remain permitted by the pure reducer
+        // (compositor-level [lockscreen] policy gates them in WP-07-1).
+        assert_eq!(
+            reduce(&mut state, Action::Audio(AudioAction::ToggleMute)),
+            vec![Effect::Audio(AudioAction::ToggleMute)]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::Media(MediaAction::Next)),
+            vec![Effect::Media(MediaAction::Next)]
+        );
+        assert_eq!(
+            reduce(
+                &mut state,
+                Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Display,
+                    delta_pct: -5,
+                })
+            ),
+            vec![Effect::Brightness(BrightnessAction::Step {
+                target: BrightnessTarget::Display,
+                delta_pct: -5,
+            })]
+        );
+    }
+
     #[test]
     fn switching_workspaces_deactivates_off_workspace_windows() {
         let mut state = CompositorState::new(Size::new(1000, 600));
@@ -5221,6 +8390,7 @@ mod tests {
             activated: false,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
 
         // Switching to another empty workspace does not re-emit ConfigureWindow for already-inactive w1.
@@ -5256,6 +8426,7 @@ mod tests {
             activated: false,
             tiled: false,
             fullscreen: true,
+            maximized: false,
         }));
 
         // Switching back to ws 1 via FocusWorkspaceDelta reactivates w1.
@@ -5269,6 +8440,7 @@ mod tests {
             activated: true,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
 
         // Switching directly from ws 1 (w1 active) to ws 3 (w2 present) deactivates w1 and activates w2.
@@ -5281,6 +8453,7 @@ mod tests {
             activated: false,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
         assert!(fx_direct.contains(&Effect::ConfigureWindow {
             id: w2,
@@ -5288,6 +8461,7 @@ mod tests {
             activated: true,
             tiled: false,
             fullscreen: true,
+            maximized: false,
         }));
     }
 
@@ -5311,6 +8485,7 @@ mod tests {
             activated: false,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
 
         // MoveWindowsToWorkspace moving focused w3 off ws 1 deactivates w3 and activates remaining w2.
@@ -5340,6 +8515,7 @@ mod tests {
             activated: false,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
         assert!(fx_move.iter().any(|e| matches!(
             e,
@@ -5409,6 +8585,7 @@ mod tests {
             activated: false,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
         assert!(confirm_fx.contains(&Effect::ConfigureWindow {
             id: w2,
@@ -5416,6 +8593,7 @@ mod tests {
             activated: true,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
     }
 
@@ -5480,6 +8658,7 @@ mod tests {
             activated: false,
             tiled: false,
             fullscreen: false,
+            maximized: false,
         }));
 
         // Return to ws 1, re-open overview, switch to ws 2, and auto-exit overview by removing w2.
@@ -5505,6 +8684,7 @@ mod tests {
             activated: false,
             tiled: false,
             fullscreen: false,
+            maximized: false,
         }));
     }
 
@@ -5587,6 +8767,7 @@ mod tests {
             activated: false,
             tiled: true,
             fullscreen: false,
+            maximized: false,
         }));
     }
 
@@ -5765,6 +8946,7 @@ mod tests {
             activated: true,
             tiled: false,
             fullscreen: true,
+            maximized: false,
         }));
 
         // Repro with overview active: OpenOverview -> SwitchWorkspace(3) -> SetFullscreen(w1).

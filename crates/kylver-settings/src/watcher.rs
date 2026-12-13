@@ -25,6 +25,12 @@ pub enum ConfigChange {
     Keybinds,
     /// `pins.toml` changed.
     Pins,
+    /// `input.toml` changed.
+    Input,
+    /// `monitors.toml` or `night_light.toml` changed.
+    Monitors,
+    /// `$XDG_CONFIG_HOME/autostart/*.desktop` changed.
+    Autostart,
 }
 
 /// Active `notify` watcher guarding live reload of Kylver configuration files.
@@ -35,8 +41,9 @@ pub struct ConfigWatcher {
 }
 
 impl ConfigWatcher {
-    /// Starts watching `config_dir` (e.g. `~/.config/kylver`) and its `themes/` subdirectory,
-    /// forwarding debounced [`ConfigChange`] signals to a `calloop` channel.
+    /// Starts watching `config_dir` (e.g. `~/.config/kylver`), its `themes/` subdirectory, and
+    /// the sibling XDG `autostart/` directory (`$XDG_CONFIG_HOME/autostart`), forwarding
+    /// debounced [`ConfigChange`] signals to a `calloop` channel.
     ///
     /// # Errors
     /// Returns a [`notify::Error`] if initializing the OS file watcher fails.
@@ -52,6 +59,15 @@ impl ConfigWatcher {
             if themes_dir.is_dir() {
                 let _ = watcher.watch(&themes_dir, RecursiveMode::NonRecursive);
             }
+            let nested_autostart = config_dir.join("autostart");
+            if nested_autostart.is_dir() {
+                let _ = watcher.watch(&nested_autostart, RecursiveMode::NonRecursive);
+            }
+        }
+        if let Some(autostart_dir) = autostart_dir_for(&config_dir)
+            && autostart_dir.is_dir()
+        {
+            let _ = watcher.watch(&autostart_dir, RecursiveMode::NonRecursive);
         }
 
         let (out_tx, out_rx) = channel::channel();
@@ -71,6 +87,13 @@ impl ConfigWatcher {
             out_rx,
         ))
     }
+
+    /// Classifies a filesystem path relative to `config_dir` (and its sibling `autostart/`
+    /// directory) into a [`ConfigChange`] category, ignoring unrelated and temporary files.
+    #[must_use]
+    pub fn classify_path(config_dir: &Path, path: &Path) -> Option<ConfigChange> {
+        classify_path(config_dir, path)
+    }
 }
 
 impl Drop for ConfigWatcher {
@@ -82,6 +105,10 @@ impl Drop for ConfigWatcher {
             let _ = handle.join();
         }
     }
+}
+
+fn autostart_dir_for(config_dir: &Path) -> Option<PathBuf> {
+    config_dir.parent().map(|parent| parent.join("autostart"))
 }
 
 fn run_debounce_loop(
@@ -144,8 +171,8 @@ const fn is_relevant_event_kind(kind: EventKind) -> bool {
     )
 }
 
-/// Classifies a filesystem path under `config_dir` into a [`ConfigChange`] category, ignoring
-/// unrelated files and atomic temp files.
+/// Classifies a filesystem path under `config_dir` (or `$XDG_CONFIG_HOME/autostart`) into a
+/// [`ConfigChange`] category, ignoring unrelated files and atomic temp files.
 #[must_use]
 pub fn classify_path(config_dir: &Path, path: &Path) -> Option<ConfigChange> {
     let file_name = path.file_name().and_then(|n| n.to_str())?;
@@ -159,6 +186,8 @@ pub fn classify_path(config_dir: &Path, path: &Path) -> Option<ConfigChange> {
             "shell.toml" => Some(ConfigChange::ShellConfig),
             "keybinds.toml" => Some(ConfigChange::Keybinds),
             "pins.toml" => Some(ConfigChange::Pins),
+            "input.toml" => Some(ConfigChange::Input),
+            "monitors.toml" | "night_light.toml" => Some(ConfigChange::Monitors),
             _ => None,
         };
     }
@@ -168,6 +197,18 @@ pub fn classify_path(config_dir: &Path, path: &Path) -> Option<ConfigChange> {
         && path.extension().and_then(|ext| ext.to_str()) == Some("toml")
     {
         return Some(ConfigChange::Theme);
+    }
+
+    let is_desktop = path.extension().and_then(|ext| ext.to_str()) == Some("desktop");
+    if is_desktop {
+        let nested_autostart = config_dir.join("autostart");
+        if path.parent() == Some(nested_autostart.as_path())
+            || autostart_dir_for(config_dir)
+                .as_deref()
+                .is_some_and(|dir| path.parent() == Some(dir))
+        {
+            return Some(ConfigChange::Autostart);
+        }
     }
 
     None
@@ -181,7 +222,7 @@ mod tests {
     fn classifies_kylver_config_paths_and_ignores_temp_files() {
         let root = Path::new("/tmp/test-config/kylver");
         assert_eq!(
-            classify_path(root, &root.join("theme.toml")),
+            ConfigWatcher::classify_path(root, &root.join("theme.toml")),
             Some(ConfigChange::Theme)
         );
         assert_eq!(
@@ -203,6 +244,40 @@ mod tests {
         assert_eq!(
             classify_path(root, &root.join("pins.toml")),
             Some(ConfigChange::Pins)
+        );
+        assert_eq!(
+            ConfigWatcher::classify_path(root, &root.join("input.toml")),
+            Some(ConfigChange::Input)
+        );
+        assert_eq!(
+            ConfigWatcher::classify_path(root, &root.join("monitors.toml")),
+            Some(ConfigChange::Monitors)
+        );
+        assert_eq!(
+            ConfigWatcher::classify_path(root, &root.join("night_light.toml")),
+            Some(ConfigChange::Monitors)
+        );
+        assert_eq!(
+            ConfigWatcher::classify_path(
+                root,
+                Path::new("/tmp/test-config/autostart/syncthing.desktop")
+            ),
+            Some(ConfigChange::Autostart)
+        );
+        assert_eq!(
+            ConfigWatcher::classify_path(root, &root.join("autostart/custom.desktop")),
+            Some(ConfigChange::Autostart)
+        );
+        assert_eq!(
+            ConfigWatcher::classify_path(
+                root,
+                Path::new("/tmp/test-config/autostart/.syncthing.desktop.tmp")
+            ),
+            None
+        );
+        assert_eq!(
+            ConfigWatcher::classify_path(root, Path::new("/tmp/test-config/autostart/notes.txt")),
+            None
         );
         assert_eq!(classify_path(root, &root.join(".theme.toml.tmp.123")), None);
         assert_eq!(classify_path(root, &root.join("unrelated.txt")), None);

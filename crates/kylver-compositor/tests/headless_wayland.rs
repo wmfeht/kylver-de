@@ -13,22 +13,27 @@ use std::{
 use kylver_compositor::{
     BackendKind, CompositorConfig, HeadlessHandle, HeadlessWindowPose, spawn_headless,
 };
-use kylver_core::{DEFAULT_OVERVIEW_LABEL_GAP, KeyChord, Size, WindowId};
+use kylver_core::{DEFAULT_OVERVIEW_LABEL_GAP, KeyChord, OutputId, Size, WindowId};
+use kylver_protocol::ipc::OutputSummary;
 use kylver_ssd::{DEFAULT_LABEL_HEIGHT, SsdEngine};
 use kylver_tokens::SemanticTokens;
 use rustix::fs::MemfdFlags;
 use tempfile::TempDir;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+    backend::ObjectId,
     protocol::{
         wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
         wl_data_source, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-        wl_surface,
+        wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
-use wayland_protocols::xdg::{
-    decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
-    shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
+use wayland_protocols::{
+    wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+    xdg::{
+        decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
+        shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
+    },
 };
 
 struct TestHarness {
@@ -1800,4 +1805,1557 @@ fn w1_cleanup_noop(
 ) -> Result<(), String> {
     let _ = queue.roundtrip(state);
     Ok(())
+}
+
+#[derive(Default)]
+struct FractionalScaleTestClient {
+    compositor_version_cap: u32,
+    compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    outputs: Vec<wl_output::WlOutput>,
+    output_names: HashMap<ObjectId, String>,
+    entered_outputs: Vec<String>,
+    left_outputs: Vec<String>,
+    preferred_scales: Vec<u32>,
+    preferred_buffer_scales: Vec<i32>,
+    preferred_buffer_transforms: Vec<wl_output::Transform>,
+    subsurface_entered_outputs: Vec<String>,
+    subsurface_left_outputs: Vec<String>,
+    subsurface_preferred_scales: Vec<u32>,
+    subsurface_preferred_buffer_scales: Vec<i32>,
+    pending_configure_serial: Option<u32>,
+}
+
+impl FractionalScaleTestClient {
+    fn connect(handle: &HeadlessHandle) -> (Connection, EventQueue<Self>, Self) {
+        Self::connect_with_compositor_version(handle, 6)
+    }
+
+    fn connect_with_compositor_version(
+        handle: &HeadlessHandle,
+        compositor_version_cap: u32,
+    ) -> (Connection, EventQueue<Self>, Self) {
+        let stream =
+            UnixStream::connect(handle.socket_path()).expect("connect fractional scale client");
+        let conn = Connection::from_socket(stream).expect("create Wayland connection");
+        let mut queue = conn.new_event_queue::<Self>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut state = Self {
+            compositor_version_cap,
+            ..Self::default()
+        };
+        queue.roundtrip(&mut state).expect("registry roundtrip 1");
+        queue.roundtrip(&mut state).expect("registry roundtrip 2");
+        (conn, queue, state)
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for FractionalScaleTestClient {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    let cap = state.compositor_version_cap.max(1);
+                    state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                        name,
+                        version.min(cap),
+                        qh,
+                        (),
+                    ));
+                }
+                "wl_subcompositor" => {
+                    state.subcompositor =
+                        Some(registry.bind::<wl_subcompositor::WlSubcompositor, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                }
+                "wl_shm" => {
+                    state.shm =
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                        name,
+                        version.min(5),
+                        qh,
+                        (),
+                    ));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale_manager = Some(
+                        registry.bind::<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "wl_output" => {
+                    let out =
+                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
+                    state.outputs.push(out);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for FractionalScaleTestClient {
+    fn event(
+        state: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event {
+            state.output_names.insert(output.id(), name);
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for FractionalScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_surface::Event::Enter { output } => {
+                let name = state
+                    .output_names
+                    .get(&output.id())
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:?}", output.id()));
+                state.entered_outputs.push(name);
+            }
+            wl_surface::Event::Leave { output } => {
+                let name = state
+                    .output_names
+                    .get(&output.id())
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:?}", output.id()));
+                state.left_outputs.push(name);
+            }
+            wl_surface::Event::PreferredBufferScale { factor } => {
+                state.preferred_buffer_scales.push(factor);
+            }
+            wl_surface::Event::PreferredBufferTransform {
+                transform: WEnum::Value(t),
+            } => {
+                state.preferred_buffer_transforms.push(t);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, u32> for FractionalScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        &_tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_surface::Event::Enter { output } => {
+                let name = state
+                    .output_names
+                    .get(&output.id())
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:?}", output.id()));
+                state.subsurface_entered_outputs.push(name);
+            }
+            wl_surface::Event::Leave { output } => {
+                let name = state
+                    .output_names
+                    .get(&output.id())
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:?}", output.id()));
+                state.subsurface_left_outputs.push(name);
+            }
+            wl_surface::Event::PreferredBufferScale { factor } => {
+                state.subsurface_preferred_buffer_scales.push(factor);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for FractionalScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.preferred_scales.push(scale);
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, u32> for FractionalScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        &_tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.subsurface_preferred_scales.push(scale);
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for FractionalScaleTestClient {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for FractionalScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            state.pending_configure_serial = Some(serial);
+        }
+    }
+}
+
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore wl_subcompositor::WlSubcompositor);
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore wl_subsurface::WlSubsurface);
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore wl_buffer::WlBuffer);
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore xdg_toplevel::XdgToplevel);
+wayland_client::delegate_noop!(FractionalScaleTestClient: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+
+fn pump_fractional_until(
+    queue: &mut EventQueue<FractionalScaleTestClient>,
+    state: &mut FractionalScaleTestClient,
+    timeout: Duration,
+    mut predicate: impl FnMut(&FractionalScaleTestClient) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        queue.roundtrip(state).expect("fractional scale roundtrip");
+        if predicate(state) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!(
+        "timed out waiting for fractional scale event: scales={:?}, buffer_scales={:?}, \
+         transforms={:?}, entered={:?}, left={:?}",
+        state.preferred_scales,
+        state.preferred_buffer_scales,
+        state.preferred_buffer_transforms,
+        state.entered_outputs,
+        state.left_outputs,
+    );
+}
+
+#[test]
+fn fractional_scale_sends_150_immediately_on_1_25x_output_and_live_updates_to_240() {
+    let harness = TestHarness::start(Size::new(1920, 1080));
+
+    // Configure primary output to 1.25x (scale_120 = 150) before client binds/maps surface.
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 150,
+                transform: 0,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 1.25x");
+
+    let (_conn, mut queue, mut client) = FractionalScaleTestClient::connect(&harness.handle);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let fs_mgr = client
+        .fractional_scale_manager
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    // (a) Client binding wp_fractional_scale_manager_v1 receives preferred_scale(150) immediately.
+    let surface = compositor.create_surface(&qh, ());
+    let fractional = fs_mgr.get_fractional_scale(&surface, &qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    surface.commit();
+
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.preferred_scales.last() == Some(&150)
+            && c.preferred_buffer_scales.last() == Some(&2)
+            && c.entered_outputs.iter().any(|n| n == "kylver-0")
+    });
+
+    // (b) Reconfigure output to 1.0x (120) then 2.0x (240) + Rotate90 without recreating surface:
+    //     pushes preferred_scale(120) + preferred_buffer_scale(1), then preferred_scale(240) +
+    //     preferred_buffer_scale(2) + preferred_buffer_transform(_90).
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 120,
+                transform: 0,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 1.0x");
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.preferred_scales.last() == Some(&120) && c.preferred_buffer_scales.last() == Some(&1)
+    });
+
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 240,
+                transform: 1,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 2.0x rotated 90");
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.preferred_scales.last() == Some(&240)
+            && c.preferred_buffer_scales.last() == Some(&2)
+            && c.preferred_buffer_transforms.last() == Some(&wl_output::Transform::_90)
+    });
+
+    fractional.destroy();
+    toplevel.destroy();
+    xdg_surface.destroy();
+    surface.destroy();
+    let _ = queue.roundtrip(&mut client);
+    harness
+        .handle
+        .stop()
+        .expect("clean fractional scale shutdown");
+}
+
+#[test]
+fn moving_window_from_1x_output_to_1_5x_output_sends_leave_enter_and_preferred_scale_180() {
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.floating"));
+
+    // Add second output DP-2 to the right of kylver-0 at 1.5x (1920x1080 -> logical 1280x720).
+    let out2_id = harness
+        .handle
+        .add_virtual_output(OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 120_000,
+            scale_120: 180,
+            transform: 0,
+            x: 1280,
+            y: 0,
+            enabled: true,
+            ..OutputSummary::default()
+        })
+        .expect("add DP-2 at 1.5x");
+    assert_eq!(out2_id, OutputId(2));
+
+    let (_conn, mut queue, mut client) = FractionalScaleTestClient::connect(&harness.handle);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let fs_mgr = client
+        .fractional_scale_manager
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    let surface = compositor.create_surface(&qh, ());
+    let fractional = fs_mgr.get_fractional_scale(&surface, &qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+
+    let fd =
+        rustix::fs::memfd_create("kylver-fs-move-buf", MemfdFlags::CLOEXEC).expect("create memfd");
+    let mut memfd = File::from(fd);
+    let stride = 4 * 4;
+    memfd
+        .write_all(&vec![0xff_u8; (stride * 4) as usize])
+        .expect("write shm bytes");
+    let pool = shm.create_pool(memfd.as_fd(), stride * 4, &qh, ());
+    let buffer = pool.create_buffer(0, 4, 4, stride, wl_shm::Format::Argb8888, &qh, ());
+
+    surface.commit();
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pending_configure_serial.is_some()
+            && c.preferred_scales.last() == Some(&120)
+            && c.entered_outputs.iter().any(|n| n == "kylver-0")
+    });
+    if let Some(serial) = client.pending_configure_serial.take() {
+        xdg_surface.ack_configure(serial);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        queue.roundtrip(&mut client).expect("roundtrip attach");
+    }
+
+    // Wait for the open fade-in animation to make the window hit-testable (`opacity > 0.5`),
+    // then Mod+LeftClick drag it completely onto DP-2.
+    let pose = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let poses = harness.handle.window_poses().expect("query window poses");
+            if let Some(p) = poses.into_iter().next()
+                && p.visual.opacity > 0.5
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for floating window fade-in opacity > 0.5"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let start_x = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let start_y = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+    let target_x = start_x + 1280.0;
+
+    const KEY_LEFTMETA: u32 = 125;
+    const BTN_LEFT: u32 = 0x110;
+    harness
+        .handle
+        .send_pointer_motion(start_x, start_y)
+        .expect("move pointer onto window");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, true)
+        .expect("press Mod");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("begin Mod+LeftClick move");
+    harness
+        .handle
+        .send_pointer_motion(target_x, start_y)
+        .expect("drag window onto DP-2");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("end Mod+LeftClick move");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, false)
+        .expect("release Mod");
+
+    let snap_after = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snap after drag");
+    let poses_after = harness.handle.window_poses().expect("poses after drag");
+    assert_eq!(
+        snap_after.active_workspace, 2,
+        "dragging window onto DP-2 must migrate it to workspace 2 (poses_before={pose:?}, poses_after={poses_after:?}, snap_after={snap_after:?})"
+    );
+
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.left_outputs.iter().any(|n| n == "kylver-0")
+            && c.entered_outputs.iter().any(|n| n == "DP-2")
+            && c.preferred_scales.last() == Some(&180)
+            && c.preferred_buffer_scales.last() == Some(&2)
+    });
+
+    fractional.destroy();
+    toplevel.destroy();
+    xdg_surface.destroy();
+    buffer.destroy();
+    surface.destroy();
+    let _ = queue.roundtrip(&mut client);
+    harness
+        .handle
+        .stop()
+        .expect("clean cross-output move shutdown");
+}
+
+#[test]
+fn fractional_scale_v5_compositor_client_receives_no_v6_surface_events_without_error() {
+    let harness = TestHarness::start(Size::new(1920, 1080));
+
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 180,
+                transform: 0,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 1.5x");
+
+    let (_conn, mut queue, mut client) =
+        FractionalScaleTestClient::connect_with_compositor_version(&harness.handle, 5);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor v5");
+    assert_eq!(compositor.version(), 5);
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let fs_mgr = client
+        .fractional_scale_manager
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    let surface = compositor.create_surface(&qh, ());
+    assert_eq!(surface.version(), 5);
+    let fractional = fs_mgr.get_fractional_scale(&surface, &qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    surface.commit();
+
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.preferred_scales.last() == Some(&180) && c.entered_outputs.iter().any(|n| n == "kylver-0")
+    });
+    assert!(
+        client.preferred_buffer_scales.is_empty(),
+        "wl_surface v5 must never receive v6 preferred_buffer_scale"
+    );
+    assert!(
+        client.preferred_buffer_transforms.is_empty(),
+        "wl_surface v5 must never receive v6 preferred_buffer_transform"
+    );
+
+    // Live reconfigure both scale and transform on v5 client: must push preferred_scale(240)
+    // cleanly without any protocol error or v6 surface events.
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 240,
+                transform: 1,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 2.0x rotated 90");
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.preferred_scales.last() == Some(&240)
+    });
+    assert!(client.preferred_buffer_scales.is_empty());
+    assert!(client.preferred_buffer_transforms.is_empty());
+
+    fractional.destroy();
+    toplevel.destroy();
+    xdg_surface.destroy();
+    surface.destroy();
+    queue
+        .roundtrip(&mut client)
+        .expect("v5 client remains connected without protocol error");
+    harness.handle.stop().expect("clean v5 client shutdown");
+}
+
+#[test]
+fn subsurface_inherits_enter_leave_scale_and_remove_output_prunes_and_resyncs_scale() {
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.floating"));
+
+    // Add second output DP-2 at 1.5x to the right of kylver-0 (1.0x).
+    let out2_id = harness
+        .handle
+        .add_virtual_output(OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 120_000,
+            scale_120: 180,
+            transform: 0,
+            x: 1280,
+            y: 0,
+            enabled: true,
+            ..OutputSummary::default()
+        })
+        .expect("add DP-2 at 1.5x");
+    assert_eq!(out2_id, OutputId(2));
+
+    let (_conn, mut queue, mut client) = FractionalScaleTestClient::connect(&harness.handle);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let subcompositor = client.subcompositor.clone().expect("wl_subcompositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let fs_mgr = client
+        .fractional_scale_manager
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    let parent_surface = compositor.create_surface(&qh, ());
+    let parent_fractional = fs_mgr.get_fractional_scale(&parent_surface, &qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&parent_surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+
+    // Attach a child subsurface with its own wp_fractional_scale_v1 tracker (tag = 1).
+    let child_surface = compositor.create_surface(&qh, 1_u32);
+    let child_fractional = fs_mgr.get_fractional_scale(&child_surface, &qh, 1_u32);
+    let subsurface = subcompositor.get_subsurface(&child_surface, &parent_surface, &qh, ());
+
+    let fd = rustix::fs::memfd_create("kylver-fs-subsurf-buf", MemfdFlags::CLOEXEC).expect("memfd");
+    let mut memfd = File::from(fd);
+    let stride = 4 * 4;
+    memfd
+        .write_all(&vec![0xff_u8; (stride * 4) as usize])
+        .expect("write shm bytes");
+    let pool = shm.create_pool(memfd.as_fd(), stride * 4, &qh, ());
+    let buffer = pool.create_buffer(0, 4, 4, stride, wl_shm::Format::Argb8888, &qh, ());
+
+    child_surface.attach(Some(&buffer), 0, 0);
+    child_surface.commit();
+    parent_surface.commit();
+
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pending_configure_serial.is_some()
+            && c.preferred_scales.last() == Some(&120)
+            && c.entered_outputs.iter().any(|n| n == "kylver-0")
+            && c.subsurface_preferred_scales.last() == Some(&120)
+            && c.subsurface_entered_outputs.iter().any(|n| n == "kylver-0")
+    });
+    if let Some(serial) = client.pending_configure_serial.take() {
+        xdg_surface.ack_configure(serial);
+        parent_surface.attach(Some(&buffer), 0, 0);
+        parent_surface.commit();
+        queue.roundtrip(&mut client).expect("roundtrip attach");
+    }
+
+    // Wait for fade-in opacity > 0.5, then Mod+LeftClick drag parent window onto DP-2 (1.5x).
+    let pose = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let poses = harness.handle.window_poses().expect("query window poses");
+            if let Some(p) = poses.into_iter().next()
+                && p.visual.opacity > 0.5
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for floating window fade-in"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let start_x = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let start_y = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+    let target_x = start_x + 1280.0;
+
+    const KEY_LEFTMETA: u32 = 125;
+    const BTN_LEFT: u32 = 0x110;
+    harness
+        .handle
+        .send_pointer_motion(start_x, start_y)
+        .expect("pointer onto window");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, true)
+        .expect("press Mod");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("begin drag");
+    harness
+        .handle
+        .send_pointer_motion(target_x, start_y)
+        .expect("drag to DP-2");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("end drag");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, false)
+        .expect("release Mod");
+
+    // Both parent and subsurface must leave kylver-0, enter DP-2, and receive preferred_scale(180).
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.left_outputs.iter().any(|n| n == "kylver-0")
+            && c.entered_outputs.iter().any(|n| n == "DP-2")
+            && c.preferred_scales.last() == Some(&180)
+            && c.subsurface_left_outputs.iter().any(|n| n == "kylver-0")
+            && c.subsurface_entered_outputs.iter().any(|n| n == "DP-2")
+            && c.subsurface_preferred_scales.last() == Some(&180)
+            && c.subsurface_preferred_buffer_scales.last() == Some(&2)
+    });
+
+    // Clear event history, then hot-unplug DP-2: dead OutputId(2) must be pruned and both parent
+    // and child subsurface must leave DP-2, re-enter kylver-0, and scale back down to 120 (1.0x).
+    client.entered_outputs.clear();
+    client.left_outputs.clear();
+    client.subsurface_entered_outputs.clear();
+    client.subsurface_left_outputs.clear();
+
+    assert!(
+        harness
+            .handle
+            .remove_virtual_output(out2_id)
+            .expect("remove DP-2")
+    );
+    pump_fractional_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.left_outputs.iter().any(|n| n == "DP-2")
+            && c.entered_outputs.iter().any(|n| n == "kylver-0")
+            && c.preferred_scales.last() == Some(&120)
+            && c.preferred_buffer_scales.last() == Some(&1)
+            && c.subsurface_left_outputs.iter().any(|n| n == "DP-2")
+            && c.subsurface_entered_outputs.iter().any(|n| n == "kylver-0")
+            && c.subsurface_preferred_scales.last() == Some(&120)
+            && c.subsurface_preferred_buffer_scales.last() == Some(&1)
+    });
+
+    child_fractional.destroy();
+    subsurface.destroy();
+    child_surface.destroy();
+    parent_fractional.destroy();
+    toplevel.destroy();
+    xdg_surface.destroy();
+    buffer.destroy();
+    parent_surface.destroy();
+    let _ = queue.roundtrip(&mut client);
+    harness
+        .handle
+        .stop()
+        .expect("clean subsurface and remove_output shutdown");
+}
+
+#[test]
+fn security_context_isolates_sandboxed_client_from_privileged_globals() {
+    use std::os::unix::net::UnixListener;
+
+    use wayland_protocols::wp::security_context::v1::client::{
+        wp_security_context_manager_v1::{self, WpSecurityContextManagerV1},
+        wp_security_context_v1::{self, WpSecurityContextV1},
+    };
+
+    #[derive(Default)]
+    struct SecClient {
+        globals: HashSet<String>,
+        security_ctx_mgr: Option<WpSecurityContextManagerV1>,
+        compositor: Option<wl_compositor::WlCompositor>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        configured: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for SecClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wp_security_context_manager_v1" => {
+                        state.security_ctx_mgr =
+                            Some(registry.bind::<WpSecurityContextManagerV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                    }
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                            name,
+                            version.min(3),
+                            qh,
+                            (),
+                        ));
+                    }
+                    _ => {}
+                }
+                state.globals.insert(interface);
+            }
+        }
+    }
+    impl Dispatch<WpSecurityContextManagerV1, ()> for SecClient {
+        fn event(
+            _: &mut Self,
+            _: &WpSecurityContextManagerV1,
+            _: wp_security_context_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<WpSecurityContextV1, ()> for SecClient {
+        fn event(
+            _: &mut Self,
+            _: &WpSecurityContextV1,
+            _: wp_security_context_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for SecClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for SecClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for SecClient {
+        fn event(
+            _: &mut Self,
+            wm_base: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for SecClient {
+        fn event(
+            state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surface.ack_configure(serial);
+                state.configured = true;
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for SecClient {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let harness = TestHarness::start(Size::new(1280, 720));
+
+    // 1. Regular non-sandboxed client sees privileged desktop globals & wp_security_context_manager_v1,
+    //    but NOT kylver_shell_manager_v1.
+    let reg_stream =
+        UnixStream::connect(harness.handle.socket_path()).expect("connect regular client");
+    let reg_conn = Connection::from_socket(reg_stream).expect("regular Wayland conn");
+    let mut reg_queue = reg_conn.new_event_queue::<SecClient>();
+    let reg_qh = reg_queue.handle();
+    let _reg_registry = reg_conn.display().get_registry(&reg_qh, ());
+    let mut reg_client = SecClient::default();
+    reg_queue
+        .roundtrip(&mut reg_client)
+        .expect("regular client roundtrip");
+
+    assert!(
+        reg_client
+            .globals
+            .contains("wp_security_context_manager_v1")
+    );
+    assert!(reg_client.globals.contains("zwlr_screencopy_manager_v1"));
+    assert!(reg_client.globals.contains("zwlr_output_manager_v1"));
+    assert!(reg_client.globals.contains("zwlr_gamma_control_manager_v1"));
+    assert!(reg_client.globals.contains("ext_session_lock_manager_v1"));
+    assert!(!reg_client.globals.contains("kylver_shell_manager_v1"));
+
+    // 2. Trusted shell client sees BOTH kylver_shell_manager_v1 and wp_security_context_manager_v1.
+    let shell_cli = harness
+        .handle
+        .connect_trusted_shell()
+        .expect("connect trusted shell");
+    let shell_conn = Connection::from_socket(shell_cli).expect("trusted shell conn");
+    let mut shell_queue = shell_conn.new_event_queue::<SecClient>();
+    let shell_qh = shell_queue.handle();
+    let _shell_registry = shell_conn.display().get_registry(&shell_qh, ());
+    let mut shell_client = SecClient::default();
+    shell_queue
+        .roundtrip(&mut shell_client)
+        .expect("trusted shell roundtrip");
+    assert!(shell_client.globals.contains("kylver_shell_manager_v1"));
+    assert!(
+        shell_client
+            .globals
+            .contains("wp_security_context_manager_v1")
+    );
+
+    // 3. Regular client creates a wp_security_context_v1 listener socket for a sandboxed app.
+    let sbx_sock_path = harness._tmp.path().join("sandbox-flatpak.sock");
+    let sbx_listener = UnixListener::bind(&sbx_sock_path).expect("bind sandbox listener");
+    let (close_read, close_write) = UnixStream::pair().expect("close_fd pair");
+
+    let mgr = reg_client
+        .security_ctx_mgr
+        .as_ref()
+        .expect("wp_security_context_manager_v1 bound");
+    let sec_ctx = mgr.create_listener(sbx_listener.as_fd(), close_read.as_fd(), &reg_qh, ());
+    sec_ctx.set_sandbox_engine("flatpak".to_owned());
+    sec_ctx.set_app_id("org.example.SandboxedApp".to_owned());
+    sec_ctx.set_instance_id("inst-1".to_owned());
+    sec_ctx.commit();
+    sec_ctx.destroy();
+    reg_queue
+        .roundtrip(&mut reg_client)
+        .expect("commit security context roundtrip");
+    // Drop our copy of the listener & read end; compositor now owns the duplicated fds.
+    drop(sbx_listener);
+    drop(close_read);
+
+    // 4. Sandboxed client connects through the security-context socket and enumerates globals.
+    let sbx_stream = UnixStream::connect(&sbx_sock_path).expect("connect sandboxed client");
+    let sbx_conn = Connection::from_socket(sbx_stream).expect("sandboxed Wayland conn");
+    let mut sbx_queue = sbx_conn.new_event_queue::<SecClient>();
+    let sbx_qh = sbx_queue.handle();
+    let _sbx_registry = sbx_conn.display().get_registry(&sbx_qh, ());
+    let mut sbx_client = SecClient::default();
+    sbx_queue
+        .roundtrip(&mut sbx_client)
+        .expect("sandboxed client registry roundtrip");
+
+    // Privileged globals MUST be hidden from sandboxed clients.
+    for forbidden in [
+        "wp_security_context_manager_v1",
+        "kylver_shell_manager_v1",
+        "zwlr_screencopy_manager_v1",
+        "zwlr_output_manager_v1",
+        "zwlr_gamma_control_manager_v1",
+        "ext_session_lock_manager_v1",
+    ] {
+        assert!(
+            !sbx_client.globals.contains(forbidden),
+            "sandboxed client must NOT see privileged global {forbidden}, saw: {:?}",
+            sbx_client.globals
+        );
+    }
+
+    // Standard unprivileged desktop globals MUST remain visible.
+    for allowed in [
+        "wl_compositor",
+        "xdg_wm_base",
+        "xdg_activation_v1",
+        "wl_data_device_manager",
+        "kylver_rune_surface_manager_v1",
+    ] {
+        assert!(
+            sbx_client.globals.contains(allowed),
+            "sandboxed client must still see standard global {allowed}"
+        );
+    }
+
+    // Sandboxed client can map a normal xdg_toplevel window cleanly.
+    let surface = sbx_client
+        .compositor
+        .as_ref()
+        .expect("sandbox wl_compositor")
+        .create_surface(&sbx_qh, ());
+    let xdg_surface = sbx_client
+        .wm_base
+        .as_ref()
+        .expect("sandbox xdg_wm_base")
+        .get_xdg_surface(&surface, &sbx_qh, ());
+    let toplevel = xdg_surface.get_toplevel(&sbx_qh, ());
+    surface.commit();
+    sbx_queue
+        .roundtrip(&mut sbx_client)
+        .expect("sandbox xdg_toplevel configure roundtrip");
+    assert!(
+        sbx_client.configured,
+        "sandboxed client xdg_toplevel must receive configure"
+    );
+
+    toplevel.destroy();
+    xdg_surface.destroy();
+    surface.destroy();
+    let _ = sbx_queue.roundtrip(&mut sbx_client);
+
+    // Dropping `close_fd` write end signals HUP to the compositor's `GuardedSecurityContextSource`,
+    // unregistering and closing the listener socket so new connections fail.
+    drop(close_write);
+    let close_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if UnixStream::connect(&sbx_sock_path).is_err() {
+            break;
+        }
+        assert!(
+            Instant::now() < close_deadline,
+            "security-context listener socket must close after close_fd HUP"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    harness
+        .handle
+        .stop()
+        .expect("clean security context shutdown");
+}
+
+#[test]
+fn headless_xdg_activation_rejects_untrusted_focus_steal_and_accepts_clicked_client() {
+    use wayland_protocols::xdg::activation::v1::client::{
+        xdg_activation_token_v1::{self, XdgActivationTokenV1},
+        xdg_activation_v1::{self, XdgActivationV1},
+    };
+
+    #[derive(Default)]
+    struct ActivationClient {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        seat: Option<wl_seat::WlSeat>,
+        pointer: Option<wl_pointer::WlPointer>,
+        activation: Option<XdgActivationV1>,
+        last_button_press_serial: Option<u32>,
+        tokens: Vec<String>,
+        configured: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for ActivationClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                    }
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                            name,
+                            version.min(3),
+                            qh,
+                            (),
+                        ));
+                    }
+                    "wl_seat" => {
+                        state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(
+                            name,
+                            version.min(7),
+                            qh,
+                            (),
+                        ));
+                    }
+                    "xdg_activation_v1" => {
+                        state.activation = Some(registry.bind::<XdgActivationV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_buffer::WlBuffer, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            wm_base: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for ActivationClient {
+        fn event(
+            state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surface.ack_configure(serial);
+                state.configured = true;
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for ActivationClient {
+        fn event(
+            state: &mut Self,
+            seat: &wl_seat::WlSeat,
+            event: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(caps),
+            } = event
+                && caps.contains(wl_seat::Capability::Pointer)
+                && state.pointer.is_none()
+            {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+    impl Dispatch<wl_pointer::WlPointer, ()> for ActivationClient {
+        fn event(
+            state: &mut Self,
+            _: &wl_pointer::WlPointer,
+            event: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_pointer::Event::Button {
+                serial,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } = event
+            {
+                state.last_button_press_serial = Some(serial);
+            }
+        }
+    }
+    impl Dispatch<XdgActivationV1, ()> for ActivationClient {
+        fn event(
+            _: &mut Self,
+            _: &XdgActivationV1,
+            _: xdg_activation_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<XdgActivationTokenV1, ()> for ActivationClient {
+        fn event(
+            state: &mut Self,
+            _: &XdgActivationTokenV1,
+            event: xdg_activation_token_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_activation_token_v1::Event::Done { token } = event {
+                state.tokens.push(token);
+            }
+        }
+    }
+
+    let connect_act = |handle: &HeadlessHandle| {
+        let stream = UnixStream::connect(handle.socket_path()).expect("connect headless");
+        let conn = Connection::from_socket(stream).expect("conn");
+        let mut queue = conn.new_event_queue::<ActivationClient>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = ActivationClient::default();
+        queue.roundtrip(&mut client).expect("registry roundtrip");
+        queue.roundtrip(&mut client).expect("seat caps roundtrip");
+        (conn, queue, client)
+    };
+
+    let map_window = |queue: &mut EventQueue<ActivationClient>, client: &mut ActivationClient| {
+        let qh = queue.handle();
+        let comp = client.compositor.as_ref().expect("wl_compositor");
+        let shm = client.shm.clone().expect("wl_shm");
+        let wm_base = client.wm_base.as_ref().expect("xdg_wm_base");
+        let surface = comp.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        queue.roundtrip(client).expect("initial configure");
+        assert!(client.configured);
+
+        let fd = rustix::fs::memfd_create("kylver-act-buf", MemfdFlags::CLOEXEC).expect("memfd");
+        let mut memfd = File::from(fd);
+        let stride = 4 * 4;
+        memfd
+            .write_all(&vec![0xff_u8; (stride * 4) as usize])
+            .expect("write shm");
+        let pool = shm.create_pool(memfd.as_fd(), stride * 4, &qh, ());
+        let buffer = pool.create_buffer(0, 4, 4, stride, wl_shm::Format::Argb8888, &qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        queue.roundtrip(client).expect("commit buffer");
+        (surface, xdg_surface, toplevel, pool, buffer, memfd)
+    };
+
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let (_conn_a, mut q_a, mut c_a) = connect_act(&harness.handle);
+    let (_conn_b, mut q_b, mut c_b) = connect_act(&harness.handle);
+
+    let (surf_a, _xdg_a, _top_a, _pool_a, _buf_a, _fd_a) = map_window(&mut q_a, &mut c_a);
+    let snap_a = harness.handle.compositor_snapshot().expect("snapshot A");
+    let win_a = snap_a.focused_window_id.expect("win A focused");
+    assert_eq!(snap_a.active_workspace, 1);
+
+    // Switch to workspace 2 and map window B.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+2").expect("Mod+2"))
+        .expect("switch to ws 2");
+    let (surf_b, _xdg_b, _top_b, _pool_b, _buf_b, _fd_b) = map_window(&mut q_b, &mut c_b);
+    let snap_b = harness.handle.compositor_snapshot().expect("snapshot B");
+    let win_b = snap_b.focused_window_id.expect("win B focused");
+    assert_ne!(win_a, win_b);
+    assert_eq!(snap_b.active_workspace, 2);
+
+    // Return to workspace 1 (win A focused).
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+1").expect("Mod+1"))
+        .expect("switch back to ws 1");
+    let snap_ws1 = harness.handle.compositor_snapshot().expect("snapshot ws 1");
+    assert_eq!(snap_ws1.active_workspace, 1);
+    assert_eq!(snap_ws1.focused_window_id, Some(win_a));
+
+    // 1. Unfocused Client B tries to steal focus without serial -> rejected, win B marked urgent!
+    let qh_b = q_b.handle();
+    let bad_tok = c_b
+        .activation
+        .as_ref()
+        .expect("act B")
+        .get_activation_token(&qh_b, ());
+    bad_tok.set_surface(&surf_b);
+    bad_tok.commit();
+    q_b.roundtrip(&mut c_b).expect("bad token roundtrip");
+    let bad_str = c_b.tokens.pop().expect("bad token done");
+    c_b.activation
+        .as_ref()
+        .expect("act B")
+        .activate(bad_str, &surf_b);
+    q_b.roundtrip(&mut c_b).expect("bad activate roundtrip");
+
+    let snap_rejected = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot rejected");
+    assert_eq!(snap_rejected.active_workspace, 1);
+    assert_eq!(snap_rejected.focused_window_id, Some(win_a));
+    assert!(
+        snap_rejected
+            .windows
+            .iter()
+            .find(|w| w.id == win_b)
+            .expect("win B in snapshot")
+            .urgent,
+        "rejected xdg_activation_v1 must mark target window urgent"
+    );
+    assert!(
+        snap_rejected
+            .workspaces
+            .iter()
+            .find(|ws| ws.id == 2)
+            .expect("ws 2 in snapshot")
+            .urgent,
+        "workspace holding urgent window must report urgent"
+    );
+
+    // 2. Click window A so Client A receives a real recent seat pointer-press serial.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let pose_a = loop {
+        let poses = harness.handle.window_poses().expect("window poses");
+        if let Some(p) = poses.into_iter().find(|p| p.id == WindowId(win_a))
+            && p.visual.opacity > 0.5
+        {
+            break p;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for win A");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let cx = f64::from(pose_a.visual.rect.x + pose_a.visual.rect.width * 0.5);
+    let cy = f64::from(pose_a.visual.rect.y + pose_a.visual.rect.height * 0.5);
+    harness
+        .handle
+        .send_pointer_motion(cx, cy)
+        .expect("pointer onto win A");
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("click win A");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release win A");
+
+    let click_deadline = Instant::now() + Duration::from_secs(2);
+    let press_serial = loop {
+        q_a.roundtrip(&mut c_a)
+            .expect("roundtrip A for button serial");
+        if let Some(serial) = c_a.last_button_press_serial {
+            break serial;
+        }
+        assert!(
+            Instant::now() < click_deadline,
+            "timed out waiting for wl_pointer.button press serial on Client A"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // Focused Client A mints a token with the real press serial and passes it to Client B.
+    let qh_a = q_a.handle();
+    let good_tok = c_a
+        .activation
+        .as_ref()
+        .expect("act A")
+        .get_activation_token(&qh_a, ());
+    good_tok.set_serial(press_serial, c_a.seat.as_ref().expect("seat A"));
+    good_tok.set_surface(&surf_a);
+    good_tok.commit();
+    q_a.roundtrip(&mut c_a).expect("good token roundtrip");
+    let good_str = c_a.tokens.pop().expect("good token done");
+
+    c_b.activation
+        .as_ref()
+        .expect("act B")
+        .activate(good_str.clone(), &surf_b);
+    q_b.roundtrip(&mut c_b).expect("good activate roundtrip");
+
+    let snap_accepted = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot accepted");
+    assert_eq!(snap_accepted.active_workspace, 2);
+    assert_eq!(snap_accepted.focused_window_id, Some(win_b));
+    assert!(
+        !snap_accepted
+            .windows
+            .iter()
+            .find(|w| w.id == win_b)
+            .expect("win B")
+            .urgent,
+        "accepted activation must focus win B and clear urgency"
+    );
+
+    // 3. Single-use replay: switch back to ws 1 and replay `good_str` -> ignored!
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+1").expect("Mod+1"))
+        .expect("switch to ws 1");
+    c_b.activation
+        .as_ref()
+        .expect("act B")
+        .activate(good_str, &surf_b);
+    q_b.roundtrip(&mut c_b).expect("replay roundtrip");
+    let snap_replay = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot replay");
+    assert_eq!(snap_replay.active_workspace, 1);
+    assert_eq!(snap_replay.focused_window_id, Some(win_a));
+
+    harness
+        .handle
+        .stop()
+        .expect("clean xdg_activation shutdown");
 }

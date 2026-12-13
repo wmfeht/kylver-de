@@ -251,29 +251,32 @@ impl DecorationPluginRegistry {
         registry
     }
 
-    /// Returns the standard decoration search roots in lowest-to-highest precedence order:
-    /// 1. `/usr/share/kylver/decorations` (immutable distro defaults)
-    /// 2. `./decorations` (in-repo dev tree)
-    /// 3. `$KYLVER_DECORATIONS_DIR` or explicit override (if provided)
-    /// 4. `~/.config/kylver/decorations` (user overrides)
+    /// Returns the standard decoration search roots in ascending precedence order:
+    /// 1. `$XDG_DATA_DIRS` entries (reversed, e.g. `/usr/share/kylver/decorations`,
+    ///    `/usr/local/share/kylver/decorations`)
+    /// 2. `<exe_dir>/../share/kylver/decorations` (relocatable prefix installs)
+    /// 3. `$XDG_DATA_HOME/kylver/decorations` (fallback `~/.local/share/kylver/decorations`)
+    /// 4. In-repo development tree (`<exe_dir>/../../decorations`, `./decorations`)
+    /// 5. `$KYLVER_DECORATIONS_DIR` (if set and non-empty)
+    /// 6. Explicit CLI/caller override (`explicit_dir`, if provided)
+    /// 7. `$XDG_CONFIG_HOME/kylver/decorations` (fallback `~/.config/kylver/decorations`)
     #[must_use]
     pub fn default_roots(explicit_dir: Option<&Path>) -> Vec<PathBuf> {
-        let mut roots = vec![
-            PathBuf::from("/usr/share/kylver/decorations"),
-            PathBuf::from("decorations"),
-        ];
-        if let Ok(env_dir) = std::env::var("KYLVER_DECORATIONS_DIR")
-            && !env_dir.is_empty()
-        {
-            roots.push(PathBuf::from(env_dir));
-        }
-        if let Some(dir) = explicit_dir {
-            roots.push(dir.to_path_buf());
-        }
-        if let Some(config_dir) = user_decorations_dir() {
-            roots.push(config_dir);
-        }
-        roots
+        let env = kylver_tokens::XdgEnv::from_env();
+        let env_dir = std::env::var_os("KYLVER_DECORATIONS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::default_roots_with(&env, env_dir.as_deref(), explicit_dir)
+    }
+
+    /// Deterministic helper backing [`Self::default_roots`] for isolated unit tests.
+    #[must_use]
+    pub fn default_roots_with(
+        env: &kylver_tokens::XdgEnv,
+        env_dir: Option<&Path>,
+        explicit_dir: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        kylver_tokens::kylver_layered_asset_dirs(env, "decorations", env_dir, explicit_dir, true)
     }
 
     /// Returns all configured search roots (for attaching a [`crate::PluginWatcher`]).
@@ -471,15 +474,6 @@ impl DecorationProvider for DecorationPluginRegistry {
         }
         self.fallback.evaluate(ctx)
     }
-}
-
-fn user_decorations_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("kylver/decorations"));
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/kylver/decorations"))
 }
 
 fn build_decoration_ctx(
@@ -1411,5 +1405,36 @@ return {
         assert_eq!(read_seq_f32(&tbl, 5, 8.0).expect("read"), f32::MAX);
         assert_eq!(read_seq_f32(&tbl, 6, 8.0).expect("read"), -f32::MAX);
         assert_eq!(read_seq_f32(&tbl, 7, 8.0).expect("read"), 12.5);
+    }
+
+    #[test]
+    fn default_roots_with_follows_xdg_data_dirs_and_override_precedence() {
+        let env = kylver_tokens::XdgEnv {
+            home: Some(PathBuf::from("/home/alice")),
+            xdg_data_dirs: Some("/opt/distro/share:/usr/share".to_owned()),
+            exe_dir: Some(PathBuf::from("/opt/kylver/bin")),
+            cwd: Some(PathBuf::from("/work/kylver-de")),
+            ..kylver_tokens::XdgEnv::default()
+        };
+
+        let roots = DecorationPluginRegistry::default_roots_with(
+            &env,
+            Some(Path::new("/env/decorations")),
+            Some(Path::new("/cli/decorations")),
+        );
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/usr/share/kylver/decorations"),
+                PathBuf::from("/opt/distro/share/kylver/decorations"),
+                PathBuf::from("/opt/kylver/share/kylver/decorations"),
+                PathBuf::from("/home/alice/.local/share/kylver/decorations"),
+                PathBuf::from("/opt/decorations"),
+                PathBuf::from("/work/kylver-de/decorations"),
+                PathBuf::from("/env/decorations"),
+                PathBuf::from("/cli/decorations"),
+                PathBuf::from("/home/alice/.config/kylver/decorations"),
+            ]
+        );
     }
 }

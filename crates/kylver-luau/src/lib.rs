@@ -39,8 +39,8 @@ pub use host_bridge::{
 };
 pub use keybinds::{
     BUILTIN_KEYBINDS, DEFAULT_RESIZE_STEP_PX, KeybindCategory, KeybindOverrides, KeybindSpec,
-    MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, builtin_keybind_by_id, default_keybinds_path,
-    detect_conflicts, format_key_chord, validate_chord,
+    LockscreenKeybindPolicy, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, builtin_keybind_by_id,
+    default_keybinds_path, detect_conflicts, format_key_chord, validate_chord,
 };
 pub use layout::{
     DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_FLOATING_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID,
@@ -60,6 +60,7 @@ pub use view_node::{
 pub use watcher::{PluginWatcher, ReloadEvent};
 pub use workflow::{
     DEFAULT_KEYBINDS_WORKFLOW_ID, LuauWorkflowPlugin, WorkflowContext, WorkflowRegistry,
+    action_allowed_when_locked, action_allowed_when_locked_with_policy, action_is_repeatable,
 };
 
 #[cfg(test)]
@@ -393,6 +394,7 @@ return {
                 // Invalid chord override is ignored gracefully and keeps default Mod+W.
                 ("window_close".to_owned(), "Mod+".to_owned()),
             ]),
+            ..KeybindOverrides::default()
         };
         overrides
             .save_atomic(&keybinds_path)
@@ -523,6 +525,7 @@ return {
                 ("capture_record_toggle".to_owned(), "Mod+1".to_owned()),
                 ("session_quit".to_owned(), "Mod+Ctrl+Page_Up".to_owned()),
             ]),
+            ..KeybindOverrides::default()
         };
         let registry =
             WorkflowRegistry::discover_with_overrides(vec![workflows_root.clone()], overrides);
@@ -586,7 +589,10 @@ return {
                 &KeyChord::parse("Mod+Ctrl+Page_Up").expect("parse"),
                 &scroll_ctx
             ),
-            Some(vec![kylver_core::Action::Quit])
+            Some(vec![kylver_core::Action::OpenShellModal {
+                modal_id: "menu.confirm".to_owned(),
+                args_json: Some("{\"action\":\"logout\"}".to_owned()),
+            }])
         );
 
         // 3. Partial rebind: claiming Mod+Page_Up leaves unclaimed aliases (Mod+U, Mod+Page_Down,
@@ -594,6 +600,7 @@ return {
         let partial_overrides = KeybindOverrides {
             resize_step_px: None,
             bindings: BTreeMap::from([("launcher_toggle".to_owned(), "Mod+Page_Up".to_owned())]),
+            ..KeybindOverrides::default()
         };
         let partial_registry =
             WorkflowRegistry::discover_with_overrides(vec![workflows_root], partial_overrides);
@@ -2458,5 +2465,656 @@ return M
             }
             other => panic!("expected ViewNode::Text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn manifest_parses_polkit_and_portal_capabilities_and_aliases() {
+        let lower = ExtensionManifest::from_toml_str(
+            r#"
+id = "kylver.security-test"
+name = "Security Test"
+version = "0.1.0"
+kinds = ["modal"]
+capabilities = ["polkit", "portal"]
+"#,
+            Path::new("manifest.toml"),
+        )
+        .expect("parse lowercase polkit/portal capabilities");
+        assert!(lower.has_capability(ExtensionCapability::Polkit));
+        assert!(lower.has_capability(ExtensionCapability::Portal));
+        assert_eq!(ExtensionCapability::Polkit.as_str(), "polkit");
+        assert_eq!(ExtensionCapability::Portal.as_str(), "portal");
+        assert_eq!(ExtensionCapability::Polkit.to_string(), "polkit");
+        assert_eq!(ExtensionCapability::Portal.to_string(), "portal");
+        assert_eq!(
+            ServiceDomain::Polkit.required_capability(),
+            ExtensionCapability::Polkit
+        );
+        assert_eq!(
+            ServiceDomain::Portal.required_capability(),
+            ExtensionCapability::Portal
+        );
+        assert_eq!(ServiceDomain::Polkit.as_str(), "polkit");
+        assert_eq!(ServiceDomain::Portal.as_str(), "portal");
+
+        let pascal = ExtensionManifest::from_toml_str(
+            r#"
+id = "kylver.security-alias-test"
+name = "Security Alias Test"
+version = "0.1.0"
+kinds = ["modal"]
+capabilities = ["Polkit", "Portal"]
+"#,
+            Path::new("manifest.toml"),
+        )
+        .expect("parse PascalCase Polkit/Portal capability aliases");
+        assert!(pascal.has_capability(ExtensionCapability::Polkit));
+        assert!(pascal.has_capability(ExtensionCapability::Portal));
+
+        let polkit_json =
+            serde_json::to_string(&ExtensionCapability::Polkit).expect("serialize Polkit");
+        let portal_json =
+            serde_json::to_string(&ExtensionCapability::Portal).expect("serialize Portal");
+        assert_eq!(polkit_json, "\"polkit\"");
+        assert_eq!(portal_json, "\"portal\"");
+    }
+
+    #[test]
+    fn polkit_and_portal_capabilities_and_topics_are_denied_when_omitted() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("no_polkit_portal");
+        write_ext(
+            &ext_dir,
+            r#"
+id = "kylver.no-polkit-portal"
+name = "No Polkit Or Portal"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = []
+"#,
+            r#"
+local M = {}
+function M.init()
+    shell.on("*")
+    return {}
+end
+function M.on_action(_state, action_id)
+    if action_id == "polkit_snapshot" then
+        shell.polkit.snapshot()
+    elseif action_id == "polkit_state" then
+        shell.polkit.state()
+    elseif action_id == "polkit_status" then
+        shell.polkit.status()
+    elseif action_id == "polkit_active" then
+        shell.polkit.active()
+    elseif action_id == "polkit_queue" then
+        shell.polkit.queue()
+    elseif action_id == "polkit_respond" then
+        shell.polkit.respond("cookie-1", "alice", "pw")
+    elseif action_id == "polkit_submit" then
+        shell.polkit.submit("cookie-1", "alice", "pw")
+    elseif action_id == "polkit_cancel" then
+        shell.polkit.cancel("cookie-1")
+    elseif action_id == "polkit_select_identity" then
+        shell.polkit.select_identity("cookie-1", "alice")
+    elseif action_id == "polkit_unlock_drive" then
+        shell.polkit.unlock_drive("/dev/nvme0n1p3", "Vault")
+    elseif action_id == "polkit_on_change" then
+        shell.polkit.on_change(function() end)
+    elseif action_id == "polkit_topic" then
+        shell.on("polkit.changed", function() end)
+    elseif action_id == "polkit_topic_bare" then
+        shell.on("polkit", function() end)
+    elseif action_id == "portal_snapshot" then
+        shell.portal.snapshot()
+    elseif action_id == "portal_active" then
+        shell.portal.active()
+    elseif action_id == "portal_confirm" then
+        shell.portal.confirm("req-1", { "mon-1" }, false)
+    elseif action_id == "portal_cancel" then
+        shell.portal.cancel("req-1")
+    elseif action_id == "portal_on_change" then
+        shell.portal.on_change(function() end)
+    elseif action_id == "portal_topic" then
+        shell.on("portal.changed", function() end)
+    elseif action_id == "portal_topic_bare" then
+        shell.on("portal", function() end)
+    end
+end
+return M
+"#,
+        );
+
+        let mut mgr = ExtensionManager::new(Arc::new(NoopHostBridge));
+        mgr.load_extension_dir(&ext_dir, ManifestSource::User)
+            .expect("load no_polkit_portal");
+
+        // Even with a wildcard subscription, polkit.changed and portal.changed must not be
+        // delivered without the matching capability.
+        assert!(
+            mgr.deliver_event("polkit.changed", serde_json::json!({ "registered": true }))
+                .is_empty(),
+            "polkit.changed must be gated on delivery when capability is missing"
+        );
+        assert!(
+            mgr.deliver_event("portal.changed", serde_json::json!({ "queue_len": 1 }))
+                .is_empty(),
+            "portal.changed must be gated on delivery when capability is missing"
+        );
+
+        for (action_id, expected_cap) in [
+            ("polkit_snapshot", "polkit"),
+            ("polkit_state", "polkit"),
+            ("polkit_status", "polkit"),
+            ("polkit_active", "polkit"),
+            ("polkit_queue", "polkit"),
+            ("polkit_respond", "polkit"),
+            ("polkit_submit", "polkit"),
+            ("polkit_cancel", "polkit"),
+            ("polkit_select_identity", "polkit"),
+            ("polkit_unlock_drive", "polkit"),
+            ("polkit_on_change", "polkit"),
+            ("polkit_topic", "polkit"),
+            ("polkit_topic_bare", "polkit"),
+            ("portal_snapshot", "portal"),
+            ("portal_active", "portal"),
+            ("portal_confirm", "portal"),
+            ("portal_cancel", "portal"),
+            ("portal_on_change", "portal"),
+            ("portal_topic", "portal"),
+            ("portal_topic_bare", "portal"),
+        ] {
+            let err = mgr
+                .dispatch_action(
+                    "kylver.no-polkit-portal",
+                    action_id,
+                    serde_json::Value::Null,
+                )
+                .expect_err("undeclared polkit/portal capability must be denied");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("capability denied") && msg.contains(expected_cap),
+                "action `{action_id}` expected capability `{expected_cap}` denial, got: {msg}"
+            );
+            mgr.reload_extension("kylver.no-polkit-portal")
+                .expect("reload to reset Active status");
+        }
+    }
+
+    #[test]
+    fn polkit_and_portal_methods_and_topics_dispatch_through_host_bridge() {
+        #[derive(Default)]
+        struct RecordingSecurityBridge {
+            service_calls: Mutex<Vec<(String, ServiceDomain, String, serde_json::Value)>>,
+        }
+
+        impl HostBridge for RecordingSecurityBridge {
+            fn service_call(
+                &self,
+                ext_id: &str,
+                domain: ServiceDomain,
+                method: &str,
+                params: serde_json::Value,
+            ) -> HostResult<serde_json::Value> {
+                self.service_calls
+                    .lock()
+                    .expect("lock service_calls")
+                    .push((ext_id.to_owned(), domain, method.to_owned(), params));
+                match (domain, method) {
+                    (ServiceDomain::Polkit, "snapshot" | "state" | "status") => {
+                        Ok(serde_json::json!({
+                            "registered": true,
+                            "active": null,
+                            "queue": [],
+                        }))
+                    }
+                    (ServiceDomain::Polkit, "active") => Ok(serde_json::json!({
+                        "cookie": "c-1",
+                        "action_id": "org.freedesktop.policykit.exec",
+                    })),
+                    (ServiceDomain::Polkit, "queue") => Ok(serde_json::json!([])),
+                    (ServiceDomain::Polkit, "respond" | "submit") => Ok(serde_json::json!({
+                        "ok": true,
+                        "outcome": "succeeded",
+                    })),
+                    (ServiceDomain::Polkit, "cancel" | "select_identity") => {
+                        Ok(serde_json::json!(true))
+                    }
+                    (ServiceDomain::Polkit, "unlock_drive") => {
+                        Ok(serde_json::json!("drive-unlock:/dev/nvme0n1p3"))
+                    }
+                    (ServiceDomain::Portal, "snapshot") => Ok(serde_json::json!({
+                        "active": null,
+                        "queue_len": 0,
+                    })),
+                    (ServiceDomain::Portal, "active") => Ok(serde_json::json!({
+                        "request_id": "req-42",
+                        "app_id": "com.obsproject.Studio",
+                    })),
+                    (ServiceDomain::Portal, "confirm" | "cancel") => Ok(serde_json::json!(true)),
+                    _ => Ok(serde_json::json!({ "ok": true })),
+                }
+            }
+        }
+
+        let host = Arc::new(RecordingSecurityBridge::default());
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("polkit_portal_dispatch");
+        write_ext(
+            &ext_dir,
+            r#"
+id = "kylver.security-dispatch"
+name = "Security Dispatch"
+version = "0.1.0"
+kinds = ["modal"]
+capabilities = ["polkit", "portal"]
+"#,
+            r#"
+local M = {}
+
+function M.init()
+    local state = { polkit_events = 0, portal_events = 0, results = {} }
+    shell.polkit.on_change(function(payload, _topic, st)
+        st.polkit_events = st.polkit_events + 1
+        st.last_polkit = payload
+    end)
+    shell.portal.on_change(function(payload, _topic, st)
+        st.portal_events = st.portal_events + 1
+        st.last_portal = payload
+    end)
+    return state
+end
+
+function M.on_action(state, action_id)
+    if action_id == "exercise_polkit" then
+        local snap = shell.polkit.snapshot()
+        local st = shell.polkit.state()
+        local status = shell.polkit.status()
+        local active = shell.polkit.active()
+        local queue = shell.polkit.queue()
+        local resp = shell.polkit.respond("c-1", "alice", "pw-1")
+        local sub = shell.polkit.submit("c-1", "alice", "pw-2")
+        local cancelled = shell.polkit.cancel("c-1")
+        local selected = shell.polkit.select_identity("c-1", "root")
+        local cookie = shell.polkit.unlock_drive("/dev/nvme0n1p3", "Vault")
+        local generic = shell.polkit.call("status")
+        assert(snap.registered == true)
+        assert(st.registered == true)
+        assert(status.registered == true)
+        assert(active.cookie == "c-1")
+        assert(#queue == 0)
+        assert(resp.ok == true and resp.outcome == "succeeded")
+        assert(sub.ok == true and sub.outcome == "succeeded")
+        assert(cancelled == true)
+        assert(selected == true)
+        assert(cookie == "drive-unlock:/dev/nvme0n1p3")
+        assert(generic.registered == true)
+        state.results.polkit = true
+    elseif action_id == "exercise_portal" then
+        local snap = shell.portal.snapshot()
+        local active = shell.portal.active()
+        local confirmed = shell.portal.confirm("req-42", { "DP-1" }, true)
+        local cancelled = shell.portal.cancel("req-42")
+        local generic = shell.portal.call("snapshot")
+        assert(snap.queue_len == 0)
+        assert(active.request_id == "req-42")
+        assert(confirmed == true)
+        assert(cancelled == true)
+        assert(generic.queue_len == 0)
+        state.results.portal = true
+    end
+end
+
+function M.render_modal(state)
+    return ui.text(
+        tostring(state.polkit_events)
+            .. ":"
+            .. tostring(state.portal_events)
+            .. ":"
+            .. tostring(state.results.polkit == true)
+            .. ":"
+            .. tostring(state.results.portal == true)
+    )
+end
+
+return M
+"#,
+        );
+
+        let mut mgr = ExtensionManager::new(Arc::clone(&host) as Arc<dyn HostBridge>);
+        mgr.load_extension_dir(&ext_dir, ManifestSource::User)
+            .expect("load polkit_portal_dispatch");
+
+        mgr.dispatch_action(
+            "kylver.security-dispatch",
+            "exercise_polkit",
+            serde_json::Value::Null,
+        )
+        .expect("exercise all shell.polkit.* methods");
+        mgr.dispatch_action(
+            "kylver.security-dispatch",
+            "exercise_portal",
+            serde_json::Value::Null,
+        )
+        .expect("exercise all shell.portal.* methods");
+
+        // Verify topic delivery for both polkit.changed and portal.changed
+        let polkit_notified = mgr.deliver_event(
+            "polkit.changed",
+            serde_json::json!({ "registered": true, "queue": [] }),
+        );
+        assert_eq!(polkit_notified, vec!["kylver.security-dispatch".to_owned()]);
+
+        let portal_notified = mgr.deliver_event(
+            "portal.changed",
+            serde_json::json!({ "active": null, "queue_len": 1 }),
+        );
+        assert_eq!(portal_notified, vec!["kylver.security-dispatch".to_owned()]);
+
+        let modal = mgr
+            .render_modal("kylver.security-dispatch", &ModalCtx::default())
+            .expect("render_modal");
+        assert!(
+            matches!(modal, ViewNode::Text { ref text, .. } if text == "1:1:true:true"),
+            "unexpected modal output: {modal:?}"
+        );
+
+        // Verify every single call reached HostBridge::service_call via polkit_call / portal_call
+        let recorded = host.service_calls.lock().expect("lock service_calls");
+        let methods: Vec<(ServiceDomain, &str)> = recorded
+            .iter()
+            .map(|(ext_id, domain, method, _)| {
+                assert_eq!(ext_id, "kylver.security-dispatch");
+                (*domain, method.as_str())
+            })
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                (ServiceDomain::Polkit, "snapshot"),
+                (ServiceDomain::Polkit, "state"),
+                (ServiceDomain::Polkit, "status"),
+                (ServiceDomain::Polkit, "active"),
+                (ServiceDomain::Polkit, "queue"),
+                (ServiceDomain::Polkit, "respond"),
+                (ServiceDomain::Polkit, "submit"),
+                (ServiceDomain::Polkit, "cancel"),
+                (ServiceDomain::Polkit, "select_identity"),
+                (ServiceDomain::Polkit, "unlock_drive"),
+                (ServiceDomain::Polkit, "status"),
+                (ServiceDomain::Portal, "snapshot"),
+                (ServiceDomain::Portal, "active"),
+                (ServiceDomain::Portal, "confirm"),
+                (ServiceDomain::Portal, "cancel"),
+                (ServiceDomain::Portal, "snapshot"),
+            ]
+        );
+        // Spot-check forwarded parameter payloads
+        assert_eq!(
+            recorded[5].3,
+            serde_json::json!(["c-1", "alice", "pw-1"]),
+            "respond params"
+        );
+        assert_eq!(
+            recorded[6].3,
+            serde_json::json!(["c-1", "alice", "pw-2"]),
+            "submit params"
+        );
+        assert_eq!(
+            recorded[9].3,
+            serde_json::json!(["/dev/nvme0n1p3", "Vault"]),
+            "unlock_drive params"
+        );
+        assert_eq!(
+            recorded[13].3,
+            serde_json::json!(["req-42", ["DP-1"], true]),
+            "portal confirm params"
+        );
+        assert_eq!(
+            recorded[14].3,
+            serde_json::json!("req-42"),
+            "portal cancel params"
+        );
+    }
+
+    #[test]
+    fn lock_capability_parses_in_manifest_and_gates_shell_lock_api() {
+        let manifest_lower = ExtensionManifest::from_toml_str(
+            r#"
+id = "kylver.lock-status"
+name = "Lock Status"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["lock"]
+"#,
+            Path::new("manifest.toml"),
+        )
+        .expect("lowercase lock capability parses");
+        assert!(manifest_lower.has_capability(ExtensionCapability::Lock));
+        assert_eq!(ExtensionCapability::Lock.as_str(), "lock");
+        assert_eq!(ExtensionCapability::Lock.to_string(), "lock");
+        assert_eq!(
+            ServiceDomain::Lock.required_capability(),
+            ExtensionCapability::Lock
+        );
+        assert_eq!(ServiceDomain::Lock.as_str(), "lock");
+
+        let manifest_pascal = ExtensionManifest::from_toml_str(
+            r#"
+id = "kylver.lock-pascal"
+name = "Lock Pascal"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["Lock"]
+"#,
+            Path::new("manifest.toml"),
+        )
+        .expect("PascalCase Lock capability parses");
+        assert!(manifest_pascal.has_capability(ExtensionCapability::Lock));
+        assert_eq!(
+            serde_json::to_string(&ExtensionCapability::Lock).expect("serialize Lock"),
+            "\"lock\""
+        );
+
+        // Extension WITHOUT `lock` capability must be denied on all shell.lock.* methods and
+        // `shell.on("lock.changed")`!
+        let tmp = TempDir::new().expect("tempdir");
+        let denied_dir = tmp.path().join("denied-lock");
+        std::fs::create_dir_all(&denied_dir).expect("mkdir denied");
+        std::fs::write(
+            denied_dir.join("manifest.toml"),
+            r#"
+id = "kylver.lock-denied"
+name = "Lock Denied"
+version = "0.1.0"
+kinds = ["service"]
+capabilities = []
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            denied_dir.join("init.luau"),
+            r#"
+local M = {}
+
+function M.init()
+    shell.on("*", function() end)
+    return {}
+end
+
+function M.on_action(_state, action_id)
+    if action_id == "status" then
+        return shell.lock.status()
+    elseif action_id == "is_locked" then
+        return shell.lock.is_locked()
+    elseif action_id == "lock" then
+        return shell.lock.lock()
+    elseif action_id == "on_change" then
+        shell.lock.on_change(function() end)
+    elseif action_id == "on_topic" then
+        shell.on("lock.changed", function() end)
+    elseif action_id == "on_topic_bare" then
+        shell.on("lock", function() end)
+    end
+end
+
+return M
+"#,
+        )
+        .expect("write script");
+
+        let mut mgr_denied = ExtensionManager::new(std::sync::Arc::new(NoopHostBridge));
+        mgr_denied
+            .load_extension_dir(&denied_dir, ManifestSource::User)
+            .expect("load denied ext");
+        assert!(
+            mgr_denied
+                .deliver_event("lock.changed", serde_json::json!({ "locked": true }))
+                .is_empty(),
+            "lock.changed must not be delivered even over wildcard without lock capability"
+        );
+        for action in [
+            "status",
+            "is_locked",
+            "lock",
+            "on_change",
+            "on_topic",
+            "on_topic_bare",
+        ] {
+            let err = mgr_denied
+                .dispatch_action("kylver.lock-denied", action, serde_json::Value::Null)
+                .expect_err("missing lock capability must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("capability denied") && msg.contains("'lock'"),
+                "expected lock capability denial for {action}, got: {msg}"
+            );
+            mgr_denied
+                .reload_extension("kylver.lock-denied")
+                .expect("reload to reset Active status");
+        }
+
+        // Extension WITH `lock` capability dispatches status, is_locked, lock, on_change and
+        // never exposes any PAM or password methods.
+        struct LockMockHost {
+            calls: std::sync::Mutex<Vec<(String, ServiceDomain, String)>>,
+        }
+        impl HostBridge for LockMockHost {
+            fn service_call(
+                &self,
+                ext_id: &str,
+                domain: ServiceDomain,
+                method: &str,
+                _params: serde_json::Value,
+            ) -> HostResult<serde_json::Value> {
+                self.calls.lock().expect("lock calls").push((
+                    ext_id.to_owned(),
+                    domain,
+                    method.to_owned(),
+                ));
+                match (domain, method) {
+                    (ServiceDomain::Lock, "status") => Ok(serde_json::json!({
+                        "locked": false,
+                        "dpms_on": true,
+                        "phase": "unlocked",
+                    })),
+                    (ServiceDomain::Lock, "is_locked") => Ok(serde_json::json!(false)),
+                    (ServiceDomain::Lock, "lock") => Ok(serde_json::json!(true)),
+                    _ => Err(HostError::Unsupported(format!(
+                        "{}.{}",
+                        domain.as_str(),
+                        method
+                    ))),
+                }
+            }
+        }
+
+        let allowed_dir = tmp.path().join("allowed-lock");
+        std::fs::create_dir_all(&allowed_dir).expect("mkdir allowed");
+        std::fs::write(
+            allowed_dir.join("manifest.toml"),
+            r#"
+id = "kylver.lock-allowed"
+name = "Lock Allowed"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["lock"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            allowed_dir.join("init.luau"),
+            r#"
+local M = {}
+
+function M.init()
+    local state = { changes = 0 }
+    shell.lock.on_change(function(_payload, _topic, st)
+        st.changes = st.changes + 1
+    end)
+    return state
+end
+
+function M.on_action(_state, action_id)
+    if action_id == "exercise" then
+        assert(shell.lock.authenticate == nil, "PAM/password API must never be exposed")
+        assert(shell.lock.unlock == nil, "unlock API must never be exposed")
+        local st = shell.lock.status()
+        assert(st.locked == false and st.phase == "unlocked")
+        assert(shell.lock.is_locked() == false)
+        assert(shell.lock.lock() == true)
+    end
+end
+
+function M.render_bar(state, _ctx)
+    return ui.text(tostring(state.changes))
+end
+
+return M
+"#,
+        )
+        .expect("write script");
+
+        let host = std::sync::Arc::new(LockMockHost {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut mgr_ok = ExtensionManager::new(host.clone());
+        mgr_ok
+            .load_extension_dir(&allowed_dir, ManifestSource::Bundled)
+            .expect("load allowed ext");
+        mgr_ok
+            .dispatch_action("kylver.lock-allowed", "exercise", serde_json::Value::Null)
+            .expect("exercise shell.lock.*");
+
+        let notified = mgr_ok.deliver_event(
+            "lock.changed",
+            serde_json::json!({ "locked": true, "secure": true }),
+        );
+        assert_eq!(notified, vec!["kylver.lock-allowed".to_owned()]);
+
+        let bar = mgr_ok
+            .render_bar("kylver.lock-allowed", &MonitorCtx::default())
+            .expect("render_bar");
+        assert!(
+            matches!(bar, ViewNode::Text { ref text, .. } if text == "1"),
+            "expected 1 lock.changed delivery, got {bar:?}"
+        );
+
+        let calls = host.calls.lock().expect("lock calls");
+        let recorded: Vec<(ServiceDomain, &str)> = calls
+            .iter()
+            .map(|(ext_id, domain, method)| {
+                assert_eq!(ext_id, "kylver.lock-allowed");
+                (*domain, method.as_str())
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                (ServiceDomain::Lock, "status"),
+                (ServiceDomain::Lock, "is_locked"),
+                (ServiceDomain::Lock, "lock"),
+            ]
+        );
     }
 }

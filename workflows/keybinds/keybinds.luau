@@ -7,7 +7,10 @@
 type LayoutValue = boolean | number | string | { LayoutValue } | { [string]: LayoutValue }
 type Direction = "left" | "right" | "up" | "down"
 
-type ActionSpec = { [string]: any }
+type ActionSpec = {
+	type: string,
+	[string]: any,
+}
 
 type WorkflowContext = {
 	terminal: string,
@@ -17,7 +20,7 @@ type WorkflowContext = {
 	focused_floating: boolean,
 	active_layout: string,
 	overview_active: boolean,
-	defaults: { [string]: any },
+	defaults: { [string]: boolean | number | string },
 }
 
 type KylverActions = {
@@ -32,6 +35,7 @@ type KylverActions = {
 	next_wallpaper: () -> ActionSpec,
 	open_capture_overlay: (mode: string?) -> ActionSpec,
 	toggle_recording: () -> ActionSpec,
+	lock_session: () -> ActionSpec,
 	quit: () -> ActionSpec,
 	resize_focused: (dx: number, dy: number) -> ActionSpec,
 	resize_master: (delta: number) -> ActionSpec,
@@ -46,6 +50,25 @@ type KylverActions = {
 	focus_workspace_delta: (delta: number) -> ActionSpec,
 	focus_workspace_previous: () -> ActionSpec,
 	layout_command: (command: string, args: { [string]: LayoutValue }?) -> ActionSpec,
+	cycle_keyboard_layout: (delta: number?) -> ActionSpec,
+	set_keyboard_layout: (index: number) -> ActionSpec,
+	audio_volume_step: (delta_pct: number) -> ActionSpec,
+	audio_toggle_mute: () -> ActionSpec,
+	audio_toggle_mic_mute: () -> ActionSpec,
+	media_play_pause: () -> ActionSpec,
+	media_play: () -> ActionSpec,
+	media_pause: () -> ActionSpec,
+	media_next: () -> ActionSpec,
+	media_prev: () -> ActionSpec,
+	media_stop: () -> ActionSpec,
+	brightness_step: (delta_pct: number) -> ActionSpec,
+	kbd_brightness_step: (delta_pct: number) -> ActionSpec,
+	notifications_toggle_dnd: () -> ActionSpec,
+	notifications_dismiss: () -> ActionSpec,
+	notifications_dismiss_all: () -> ActionSpec,
+	toggle_bar: () -> ActionSpec,
+	open_power_menu: () -> ActionSpec,
+	open_shell_modal: (modal_id: string, args: { [string]: any }?) -> ActionSpec,
 }
 
 type KylverApi = {
@@ -53,7 +76,7 @@ type KylverApi = {
 	bind: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?) -> (),
 	bind_if_unbound: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?) -> (),
 	action: KylverActions,
-	defaults: { [string]: any },
+	defaults: { [string]: boolean | number | string },
 }
 
 local SCROLL_LAYOUT_ID = "kylver.scroll"
@@ -65,9 +88,8 @@ end
 local Keybinds = {}
 
 function Keybinds.setup(kylver: KylverApi)
-	local step = if type(kylver.defaults.resize_step_px) == "number"
-		then kylver.defaults.resize_step_px
-		else 64
+	local raw_step = kylver.defaults.resize_step_px
+	local step: number = if type(raw_step) == "number" then raw_step else 64
 
 	local function bind_scroll_cmd(
 		chord: string,
@@ -239,7 +261,7 @@ function Keybinds.setup(kylver: KylverApi)
 	kylver.bind_if_unbound("Mod+V", function(_ctx)
 		return { kylver.action.toggle_floating() }
 	end)
-	kylver.bind(kylver.chord("window_switch_float_tile", "Mod+Shift+V"), function(_ctx)
+	kylver.bind(kylver.chord("window_switch_float_tile", "Mod+Ctrl+V"), function(_ctx)
 		return { kylver.action.switch_focus_floating_tiling() }
 	end)
 
@@ -266,7 +288,7 @@ function Keybinds.setup(kylver: KylverApi)
 	bind_scroll_cmd("Mod+Ctrl+Next", "move_column_to_workspace", { target = "down" })
 	bind_scroll_cmd("Mod+Ctrl+Page_Down", "move_column_to_workspace", { target = "down" })
 
-	for ws = 1, 5 do
+	for ws = 1, 9 do
 		kylver.bind_if_unbound("Mod+" .. tostring(ws), function(_ctx)
 			return { kylver.action.switch_workspace(ws) }
 		end)
@@ -274,8 +296,86 @@ function Keybinds.setup(kylver: KylverApi)
 			return { kylver.action.move_to_workspace(ws) }
 		end)
 	end
-	kylver.bind(kylver.chord("session_quit", "Mod+Shift+E"), function(_ctx)
-		return { kylver.action.quit() }
+
+	-- Hardware audio, MPRIS2 media transport, and display/keyboard backlight keys
+	kylver.bind(kylver.chord("audio_volume_up", "XF86AudioRaiseVolume"), function(_ctx)
+		return { kylver.action.audio_volume_step(5) }
+	end)
+	kylver.bind(kylver.chord("audio_volume_down", "XF86AudioLowerVolume"), function(_ctx)
+		return { kylver.action.audio_volume_step(-5) }
+	end)
+	kylver.bind(kylver.chord("audio_mute_toggle", "XF86AudioMute"), function(_ctx)
+		return { kylver.action.audio_toggle_mute() }
+	end)
+	kylver.bind(kylver.chord("audio_mic_mute_toggle", "XF86AudioMicMute"), function(_ctx)
+		return { kylver.action.audio_toggle_mic_mute() }
+	end)
+	kylver.bind(kylver.chord("media_play_pause", "XF86AudioPlay"), function(_ctx)
+		return { kylver.action.media_play_pause() }
+	end)
+	kylver.bind(kylver.chord("media_pause", "XF86AudioPause"), function(_ctx)
+		return { kylver.action.media_pause() }
+	end)
+	kylver.bind(kylver.chord("media_next", "XF86AudioNext"), function(_ctx)
+		return { kylver.action.media_next() }
+	end)
+	kylver.bind(kylver.chord("media_prev", "XF86AudioPrev"), function(_ctx)
+		return { kylver.action.media_prev() }
+	end)
+	kylver.bind("XF86AudioStop", function(_ctx)
+		return { kylver.action.media_stop() }
+	end)
+	kylver.bind(kylver.chord("brightness_up", "XF86MonBrightnessUp"), function(_ctx)
+		return { kylver.action.brightness_step(5) }
+	end)
+	kylver.bind(kylver.chord("brightness_down", "XF86MonBrightnessDown"), function(_ctx)
+		return { kylver.action.brightness_step(-5) }
+	end)
+	kylver.bind(kylver.chord("kbd_brightness_up", "XF86KbdBrightnessUp"), function(_ctx)
+		return { kylver.action.kbd_brightness_step(5) }
+	end)
+	kylver.bind(kylver.chord("kbd_brightness_down", "XF86KbdBrightnessDown"), function(_ctx)
+		return { kylver.action.kbd_brightness_step(-5) }
+	end)
+
+	-- System overlays, notifications, power menu, bar toggle, and keybind cheatsheet
+	kylver.bind(kylver.chord("clipboard_open", "Mod+Shift+V"), function(_ctx)
+		return { kylver.action.open_shell_modal("kylver.clipboard") }
+	end)
+	kylver.bind(kylver.chord("emoji_picker", "Mod+Period"), function(_ctx)
+		return { kylver.action.open_shell_modal("kylver.emoji") }
+	end)
+	kylver.bind(kylver.chord("theme_picker", "Mod+Shift+T"), function(_ctx)
+		return { kylver.action.open_shell_modal("kylver.theme-picker") }
+	end)
+	kylver.bind(kylver.chord("notifications_dnd_toggle", "Mod+Shift+N"), function(_ctx)
+		return { kylver.action.notifications_toggle_dnd() }
+	end)
+	kylver.bind(kylver.chord("notifications_dismiss", "Mod+Ctrl+N"), function(_ctx)
+		return { kylver.action.notifications_dismiss() }
+	end)
+	kylver.bind(kylver.chord("power_menu", "Mod+Shift+P"), function(_ctx)
+		return { kylver.action.open_power_menu() }
+	end)
+	kylver.bind(kylver.chord("bar_toggle", "Mod+Shift+B"), function(_ctx)
+		return { kylver.action.toggle_bar() }
+	end)
+	kylver.bind(kylver.chord("keybinds_cheatsheet", "Mod+Slash"), function(_ctx)
+		return { kylver.action.open_shell_modal("menu.keybindings") }
+	end)
+
+	-- Session lock and logout/quit
+	kylver.bind(kylver.chord("session_lock", "Mod+Escape"), function(_ctx)
+		return { kylver.action.lock_session() }
+	end)
+	kylver.bind(kylver.chord("session_lock_hw", "XF86ScreenSaver"), function(_ctx)
+		return { kylver.action.lock_session() }
+	end)
+	kylver.bind(kylver.chord("session_quit", "Mod+Shift+E"), function(ctx)
+		if ctx.defaults.confirm_session_quit == false then
+			return { kylver.action.quit() }
+		end
+		return { kylver.action.open_shell_modal("menu.confirm", { action = "logout" }) }
 	end)
 end
 

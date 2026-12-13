@@ -1,0 +1,23 @@
+#%PAM-1.0
+#
+# PAM policy for Kylver's built-in Wayland session locker (`kylver-shell --locker`).
+#
+# Install path: /etc/pam.d/kylver-lock
+# If this file is absent, `kylver-services::pam` automatically falls back to
+# the system `login` PAM service (`/etc/pam.d/login`).
+#
+# Distribution packager notes:
+#   - Arch Linux / derivatives:
+#       Uses `system-local-login` below (includes `system-auth`, `pam_unix`,
+#       and `pam_faillock` out of the box).
+#   - Fedora / RHEL / CentOS:
+#       Replace `system-local-login` with `system-auth` (or `login`):
+#         auth       include      system-auth
+#         account    include      system-auth
+#   - Debian / Ubuntu:
+#       Replace `system-local-login` with Debian's `@include` snippets:
+#         @include common-auth
+#         @include common-account
+
+auth       include      system-local-login
+account    include      system-local-login

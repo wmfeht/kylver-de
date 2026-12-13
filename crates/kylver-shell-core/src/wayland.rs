@@ -19,18 +19,27 @@ use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
 };
 use kylver_protocol::wayland::client::kylver_shell_panel_v1::{self, KylverShellPanelV1};
 use kylver_protocol::wayland::pack_u64;
-use rune::{Key, KeyEvent, KeyModifierState, Mods, PointerButton};
+use kylver_services::IdleNotificationKind;
+use rune::{Key, KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase};
 use thiserror::Error;
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::{
-    wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_surface,
+    wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_surface, wl_touch,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::ext::idle_notify::v1::client::{
+    ext_idle_notification_v1::{self, ExtIdleNotificationV1},
+    ext_idle_notifier_v1::{self, ExtIdleNotifierV1},
+};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
+    zwp_text_input_v3::{self, ContentHint, ContentPurpose, ZwpTextInputV3},
+};
 use xkbcommon::xkb;
 
 use crate::surface::{
-    BarEdge, KeyboardMode, OutputChangeEvent, OutputInfo, PanelRole, SurfaceLayer,
-    bar_edge_to_protocol,
+    BarEdge, DpmsMode, KeyboardMode, OutputChangeEvent, OutputInfo, PanelImeState, PanelRole,
+    SurfaceLayer, bar_edge_to_protocol,
 };
 
 /// Maximum XKB keymap payload size read safely from a compositor-provided keymap FD (16 MiB).
@@ -167,6 +176,27 @@ pub enum WaylandEvent {
     },
     /// Compositor emitted a capture lifecycle event (screenshot saved, recording started/stopped, error).
     CaptureEvent(CaptureEventPayload),
+    /// Compositor notified that an output DPMS power state transitioned on or off (`v4`).
+    DpmsChanged {
+        /// Wayland output connector name.
+        output_name: String,
+        /// `true` when powered on, `false` when powered off.
+        powered: bool,
+    },
+    /// Compositor notified of session lock and frame-commit security readiness changes (`v4`).
+    LockStateChanged {
+        /// `true` when the session is locked.
+        locked: bool,
+        /// `true` when lock surfaces are committed on all outputs.
+        secure: bool,
+    },
+    /// `ext-idle-notify-v1` reported an idle or resumed transition for a registered stage.
+    IdleChanged {
+        /// Idle stage that fired.
+        kind: IdleNotificationKind,
+        /// `true` on `idled`, `false` on `resumed`.
+        idled: bool,
+    },
     /// Compositor configured a panel's output dimensions, scale, and connector name.
     PanelConfigure {
         /// Stable panel identifier.
@@ -268,6 +298,600 @@ pub enum WaylandEvent {
     },
     /// Updated compositor key-repeat cadence.
     KeyboardRepeatInfo(KeyRepeatInfo),
+    /// `zwp_text_input_v3` IME focus entered (`true`) or left (`false`) a panel surface.
+    ImeFocus {
+        /// `wl_surface` object ID.
+        surface_id: ObjectId,
+        /// `true` on `enter`, `false` on `leave`.
+        entered: bool,
+    },
+    /// Committed `zwp_text_input_v3` preedit composition update applied on `done`.
+    ImePreedit {
+        /// `wl_surface` object ID.
+        surface_id: ObjectId,
+        /// Active preedit UTF-8 string (`None` or empty clears composition).
+        text: Option<String>,
+        /// Byte offset of preedit cursor start (negative hides the cursor).
+        cursor_begin: i32,
+        /// Byte offset of preedit cursor end (negative hides the cursor).
+        cursor_end: i32,
+    },
+    /// Committed `zwp_text_input_v3` text applied on `done`.
+    ImeCommit {
+        /// `wl_surface` object ID.
+        surface_id: ObjectId,
+        /// Committed UTF-8 text.
+        text: String,
+    },
+    /// Committed `zwp_text_input_v3` surrounding-text deletion applied on `done`.
+    ImeDeleteSurrounding {
+        /// `wl_surface` object ID.
+        surface_id: ObjectId,
+        /// Number of bytes to delete before the caret.
+        before_length: u32,
+        /// Number of bytes to delete after the caret.
+        after_length: u32,
+    },
+    /// `wl_touch` down, motion, up, or cancel event routed to the touched panel surface.
+    Touch {
+        /// `wl_surface` object ID that originally received `wl_touch.down`.
+        surface_id: ObjectId,
+        /// Compositor touch slot identifier (`wl_touch` `id`).
+        id: i32,
+        /// Lifecycle phase of this touch contact.
+        phase: TouchPhase,
+        /// Surface-local logical X coordinate.
+        x: f32,
+        /// Surface-local logical Y coordinate.
+        y: f32,
+        /// Compositor event timestamp in milliseconds.
+        time_ms: u32,
+    },
+}
+
+/// Committed event produced by [`TextInputV3State`] after `enter`, `leave`, or double-buffered
+/// `done` application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextInputEvent {
+    /// `zwp_text_input_v3.enter` (`entered = true`) or `leave` (`entered = false`).
+    Focus {
+        /// Target `wl_surface` object ID.
+        surface_id: ObjectId,
+        /// `true` on `enter`, `false` on `leave`.
+        entered: bool,
+    },
+    /// Committed `delete_surrounding_text` applied first on `done`.
+    DeleteSurrounding {
+        /// Target `wl_surface` object ID.
+        surface_id: ObjectId,
+        /// Number of bytes to delete before the caret.
+        before_length: u32,
+        /// Number of bytes to delete after the caret.
+        after_length: u32,
+    },
+    /// Committed `commit_string` applied second on `done`.
+    Commit {
+        /// Target `wl_surface` object ID.
+        surface_id: ObjectId,
+        /// Committed UTF-8 text.
+        text: String,
+    },
+    /// Committed `preedit_string` applied third on `done`.
+    Preedit {
+        /// Target `wl_surface` object ID.
+        surface_id: ObjectId,
+        /// Active preedit UTF-8 string (`None` or empty clears composition).
+        text: Option<String>,
+        /// Byte offset of preedit cursor start (negative hides the cursor).
+        cursor_begin: i32,
+        /// Byte offset of preedit cursor end (negative hides the cursor).
+        cursor_end: i32,
+    },
+}
+
+impl From<TextInputEvent> for WaylandEvent {
+    fn from(event: TextInputEvent) -> Self {
+        match event {
+            TextInputEvent::Focus {
+                surface_id,
+                entered,
+            } => Self::ImeFocus {
+                surface_id,
+                entered,
+            },
+            TextInputEvent::DeleteSurrounding {
+                surface_id,
+                before_length,
+                after_length,
+            } => Self::ImeDeleteSurrounding {
+                surface_id,
+                before_length,
+                after_length,
+            },
+            TextInputEvent::Commit { surface_id, text } => Self::ImeCommit { surface_id, text },
+            TextInputEvent::Preedit {
+                surface_id,
+                text,
+                cursor_begin,
+                cursor_end,
+            } => Self::ImePreedit {
+                surface_id,
+                text,
+                cursor_begin,
+                cursor_end,
+            },
+        }
+    }
+}
+
+/// Outgoing `zwp_text_input_v3` protocol request planned by [`TextInputV3State::plan_sync`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextInputRequest {
+    /// `zwp_text_input_v3.enable`.
+    Enable,
+    /// `zwp_text_input_v3.disable`.
+    Disable,
+    /// `zwp_text_input_v3.set_content_type(hint, purpose)`.
+    SetContentType {
+        /// When `true`, sends `(ContentHint::SensitiveData, ContentPurpose::Password)`; otherwise
+        /// sends `(ContentHint::None, ContentPurpose::Normal)`.
+        secure: bool,
+    },
+    /// `zwp_text_input_v3.set_cursor_rectangle(x, y, width, height)` with non-negative dimensions.
+    SetCursorRectangle {
+        /// Surface-local logical X coordinate.
+        x: i32,
+        /// Surface-local logical Y coordinate.
+        y: i32,
+        /// Non-negative logical width.
+        width: i32,
+        /// Non-negative logical height.
+        height: i32,
+    },
+    /// `zwp_text_input_v3.commit` carrying the incremented client commit serial.
+    Commit {
+        /// Client commit counter corresponding to future `done(serial)` events.
+        serial: u32,
+    },
+}
+
+/// Executes a planned batch of [`TextInputRequest`]s against a live `zwp_text_input_v3` proxy.
+pub fn apply_text_input_requests(proxy: &ZwpTextInputV3, requests: &[TextInputRequest]) {
+    for &req in requests {
+        match req {
+            TextInputRequest::Enable => proxy.enable(),
+            TextInputRequest::Disable => proxy.disable(),
+            TextInputRequest::SetContentType { secure } => {
+                let (hint, purpose) = if secure {
+                    (ContentHint::SensitiveData, ContentPurpose::Password)
+                } else {
+                    (ContentHint::None, ContentPurpose::Normal)
+                };
+                proxy.set_content_type(hint, purpose);
+            }
+            TextInputRequest::SetCursorRectangle {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                proxy.set_cursor_rectangle(x, y, width.max(0), height.max(0));
+            }
+            TextInputRequest::Commit { .. } => proxy.commit(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingPreedit {
+    text: Option<String>,
+    cursor_begin: i32,
+    cursor_end: i32,
+}
+
+/// Pure `zwp_text_input_v3` client double-buffered state machine shared by `kylver-shell-core`
+/// and `kylver-settings`.
+///
+/// Incoming `preedit_string`, `commit_string`, and `delete_surrounding_text` events are buffered
+/// without side effects until `done(serial)` arrives, then applied in exact protocol order
+/// (`delete_surrounding_text` -> `commit_string` -> `preedit_string`) and cleared.
+#[derive(Clone, Debug, Default)]
+pub struct TextInputV3State {
+    focused_surface: Option<ObjectId>,
+    pending_preedit: Option<PendingPreedit>,
+    pending_commit: Option<Option<String>>,
+    pending_delete: Option<(u32, u32)>,
+    active_preedit: bool,
+    last_sent: Option<PanelImeState>,
+    commit_serial: u32,
+    last_done_serial: Option<u32>,
+}
+
+impl TextInputV3State {
+    /// Creates an empty, unfocused [`TextInputV3State`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the `wl_surface` [`ObjectId`] that currently holds `zwp_text_input_v3` focus.
+    #[must_use]
+    pub const fn focused_surface(&self) -> Option<&ObjectId> {
+        self.focused_surface.as_ref()
+    }
+
+    /// Returns the number of `zwp_text_input_v3.commit` requests issued by this client so far.
+    #[must_use]
+    pub const fn commit_serial(&self) -> u32 {
+        self.commit_serial
+    }
+
+    /// Returns the most recent `serial` observed in a `zwp_text_input_v3.done` event, if any.
+    #[must_use]
+    pub const fn last_done_serial(&self) -> Option<u32> {
+        self.last_done_serial
+    }
+
+    /// Handles `zwp_text_input_v3.enter(surface)`, clearing stale buffers and last-sent state so
+    /// the next [`Self::plan_sync`] cleanly establishes the focused surface's input state.
+    pub fn on_enter(&mut self, surface_id: ObjectId) -> TextInputEvent {
+        self.focused_surface = Some(surface_id.clone());
+        self.clear_pending();
+        self.active_preedit = false;
+        self.last_sent = None;
+        TextInputEvent::Focus {
+            surface_id,
+            entered: true,
+        }
+    }
+
+    /// Handles `zwp_text_input_v3.leave(surface)`, clearing pending state and resetting last-sent
+    /// sync tracking when `surface_id` matches the currently focused surface so subsequent
+    /// re-entry re-enables cleanly while stale leaves cannot clobber a newly entered surface.
+    pub fn on_leave(&mut self, surface_id: ObjectId) -> TextInputEvent {
+        if self.focused_surface.as_ref() == Some(&surface_id) {
+            self.focused_surface = None;
+            self.clear_pending();
+            self.active_preedit = false;
+            self.last_sent = None;
+        }
+        TextInputEvent::Focus {
+            surface_id,
+            entered: false,
+        }
+    }
+
+    /// Clears state when `zwp_text_input_manager_v3` is removed from the registry, returning a
+    /// synthetic leave [`TextInputEvent::Focus`] if a surface was entered.
+    pub fn on_global_removed(&mut self) -> Option<TextInputEvent> {
+        self.clear_pending();
+        self.active_preedit = false;
+        self.last_sent = None;
+        self.focused_surface
+            .take()
+            .map(|surface_id| TextInputEvent::Focus {
+                surface_id,
+                entered: false,
+            })
+    }
+
+    /// Buffers a double-buffered `zwp_text_input_v3.preedit_string` event without emitting yet.
+    pub fn on_preedit_string(&mut self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
+        self.pending_preedit = Some(PendingPreedit {
+            text,
+            cursor_begin,
+            cursor_end,
+        });
+    }
+
+    /// Buffers a double-buffered `zwp_text_input_v3.commit_string` event without emitting yet.
+    pub fn on_commit_string(&mut self, text: Option<String>) {
+        self.pending_commit = Some(text);
+    }
+
+    /// Buffers a double-buffered `zwp_text_input_v3.delete_surrounding_text` event without
+    /// emitting yet.
+    pub fn on_delete_surrounding_text(&mut self, before_length: u32, after_length: u32) {
+        self.pending_delete = Some((before_length, after_length));
+    }
+
+    /// Applies buffered `delete_surrounding_text` -> `commit_string` -> `preedit_string` events in
+    /// exact `text-input-unstable-v3` order on `done(serial)` and clears all pending buffers.
+    ///
+    /// Per the `text-input-unstable-v3` specification, a `done` event whose `serial` differs from
+    /// [`Self::commit_serial`] still evaluates and applies its pending edits normally so committed
+    /// text is never lost.
+    pub fn on_done(&mut self, serial: u32) -> Vec<TextInputEvent> {
+        let delete = self.pending_delete.take();
+        let commit = self.pending_commit.take();
+        let preedit = self.pending_preedit.take();
+        self.last_done_serial = Some(serial);
+
+        if serial != self.commit_serial {
+            tracing::debug!(
+                serial,
+                commit_serial = self.commit_serial,
+                "zwp_text_input_v3.done serial differs from client commit count; applying edits per spec"
+            );
+        }
+
+        let Some(surface_id) = self.focused_surface.clone() else {
+            return Vec::new();
+        };
+
+        let mut emitted = Vec::new();
+
+        // 1. Delete requested surrounding text.
+        if let Some((before_length, after_length)) = delete
+            && (before_length > 0 || after_length > 0)
+        {
+            emitted.push(TextInputEvent::DeleteSurrounding {
+                surface_id: surface_id.clone(),
+                before_length,
+                after_length,
+            });
+        }
+
+        // 2. Insert commit string at the caret.
+        let mut committed_nonempty = false;
+        if let Some(Some(text)) = commit
+            && !text.is_empty()
+        {
+            committed_nonempty = true;
+            emitted.push(TextInputEvent::Commit {
+                surface_id: surface_id.clone(),
+                text,
+            });
+        }
+
+        // 3. Apply new preedit string (or clear an active preedit if omitted without a commit).
+        if let Some(p) = preedit {
+            self.active_preedit = p.text.as_deref().is_some_and(|s| !s.is_empty());
+            emitted.push(TextInputEvent::Preedit {
+                surface_id,
+                text: p.text,
+                cursor_begin: p.cursor_begin,
+                cursor_end: p.cursor_end,
+            });
+        } else if self.active_preedit {
+            self.active_preedit = false;
+            if !committed_nonempty {
+                emitted.push(TextInputEvent::Preedit {
+                    surface_id,
+                    text: None,
+                    cursor_begin: 0,
+                    cursor_end: 0,
+                });
+            }
+        }
+
+        emitted
+    }
+
+    /// Computes the minimal change-detected batch of [`TextInputRequest`]s required to bring the
+    /// compositor's `zwp_text_input_v3` state in sync with `state`.
+    ///
+    /// Returns an empty `Vec` when no surface is focused or when state is unchanged. Moving the
+    /// cursor rectangle within an already-enabled field with unchanged `secure` flag emits only
+    /// `SetCursorRectangle` + `Commit` (without re-sending `Enable`, which would reset active CJK
+    /// preedit composition).
+    pub fn plan_sync(&mut self, state: PanelImeState) -> Vec<TextInputRequest> {
+        if self.focused_surface.is_none() {
+            return Vec::new();
+        }
+
+        let normalized = if state.enabled {
+            PanelImeState {
+                enabled: true,
+                secure: state.secure,
+                cursor_rect: state
+                    .cursor_rect
+                    .map(|[x, y, w, h]| [x, y, w.max(0), h.max(0)]),
+            }
+        } else {
+            PanelImeState::default()
+        };
+
+        if self.last_sent == Some(normalized) {
+            return Vec::new();
+        }
+
+        // After `enter`, text-input starts disabled on the compositor; avoid sending a redundant
+        // `disable()` + `commit()` before any field has been enabled.
+        if self.last_sent.is_none() && !normalized.enabled {
+            self.last_sent = Some(normalized);
+            return Vec::new();
+        }
+
+        let prev = self.last_sent.unwrap_or_default();
+        let mut requests = Vec::new();
+
+        if normalized.enabled {
+            if !prev.enabled || prev.secure != normalized.secure {
+                self.active_preedit = false;
+                requests.push(TextInputRequest::Enable);
+                requests.push(TextInputRequest::SetContentType {
+                    secure: normalized.secure,
+                });
+                if let Some([x, y, width, height]) = normalized.cursor_rect {
+                    requests.push(TextInputRequest::SetCursorRectangle {
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                }
+                self.commit_serial = self.commit_serial.wrapping_add(1);
+                requests.push(TextInputRequest::Commit {
+                    serial: self.commit_serial,
+                });
+            } else if let Some([x, y, width, height]) = normalized.cursor_rect {
+                requests.push(TextInputRequest::SetCursorRectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+                self.commit_serial = self.commit_serial.wrapping_add(1);
+                requests.push(TextInputRequest::Commit {
+                    serial: self.commit_serial,
+                });
+            }
+        } else if prev.enabled {
+            self.active_preedit = false;
+            requests.push(TextInputRequest::Disable);
+            self.commit_serial = self.commit_serial.wrapping_add(1);
+            requests.push(TextInputRequest::Commit {
+                serial: self.commit_serial,
+            });
+        }
+
+        self.last_sent = Some(normalized);
+        requests
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_preedit = None;
+        self.pending_commit = None;
+        self.pending_delete = None;
+    }
+}
+
+/// Routed touch contact event emitted by [`TouchTracker`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackedTouchEvent {
+    /// `wl_surface` object ID that originally received `wl_touch.down` for this slot.
+    pub surface_id: ObjectId,
+    /// Compositor touch slot identifier (`wl_touch` `id`).
+    pub id: i32,
+    /// Lifecycle phase of this touch contact.
+    pub phase: TouchPhase,
+    /// Surface-local logical X coordinate.
+    pub x: f32,
+    /// Surface-local logical Y coordinate.
+    pub y: f32,
+    /// Compositor event timestamp in milliseconds.
+    pub time_ms: u32,
+}
+
+impl From<TrackedTouchEvent> for WaylandEvent {
+    fn from(event: TrackedTouchEvent) -> Self {
+        Self::Touch {
+            surface_id: event.surface_id,
+            id: event.id,
+            phase: event.phase,
+            x: event.x,
+            y: event.y,
+            time_ms: event.time_ms,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveTouchSlot {
+    surface_id: ObjectId,
+    x: f32,
+    y: f32,
+    last_time_ms: u32,
+}
+
+/// Tracks active `wl_touch` slot ownership `(surface_id, x, y)` so `motion`, `up`, and `cancel`
+/// route accurately to each finger's original target surface.
+#[derive(Clone, Debug, Default)]
+pub struct TouchTracker {
+    slots: BTreeMap<i32, ActiveTouchSlot>,
+}
+
+impl TouchTracker {
+    /// Creates an empty [`TouchTracker`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of currently pressed touch slots.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Records a `wl_touch.down` contact and returns its [`TrackedTouchEvent`].
+    pub fn on_down(
+        &mut self,
+        surface_id: ObjectId,
+        id: i32,
+        x: f32,
+        y: f32,
+        time_ms: u32,
+    ) -> TrackedTouchEvent {
+        self.slots.insert(
+            id,
+            ActiveTouchSlot {
+                surface_id: surface_id.clone(),
+                x,
+                y,
+                last_time_ms: time_ms,
+            },
+        );
+        TrackedTouchEvent {
+            surface_id,
+            id,
+            phase: TouchPhase::Started,
+            x,
+            y,
+            time_ms,
+        }
+    }
+
+    /// Updates a tracked touch slot on `wl_touch.motion`, returning `None` if `id` is unknown.
+    pub fn on_motion(
+        &mut self,
+        id: i32,
+        x: f32,
+        y: f32,
+        time_ms: u32,
+    ) -> Option<TrackedTouchEvent> {
+        let slot = self.slots.get_mut(&id)?;
+        slot.x = x;
+        slot.y = y;
+        slot.last_time_ms = time_ms;
+        Some(TrackedTouchEvent {
+            surface_id: slot.surface_id.clone(),
+            id,
+            phase: TouchPhase::Moved,
+            x,
+            y,
+            time_ms,
+        })
+    }
+
+    /// Removes a tracked touch slot on `wl_touch.up`, returning `None` if `id` is unknown.
+    pub fn on_up(&mut self, id: i32, time_ms: u32) -> Option<TrackedTouchEvent> {
+        let slot = self.slots.remove(&id)?;
+        Some(TrackedTouchEvent {
+            surface_id: slot.surface_id,
+            id,
+            phase: TouchPhase::Ended,
+            x: slot.x,
+            y: slot.y,
+            time_ms,
+        })
+    }
+
+    /// Cancels and drains all currently active touch slots in deterministic slot-ID order.
+    pub fn on_cancel(&mut self) -> Vec<TrackedTouchEvent> {
+        std::mem::take(&mut self.slots)
+            .into_iter()
+            .map(|(id, slot)| TrackedTouchEvent {
+                surface_id: slot.surface_id,
+                id,
+                phase: TouchPhase::Cancelled,
+                x: slot.x,
+                y: slot.y,
+                time_ms: slot.last_time_ms,
+            })
+            .collect()
+    }
 }
 
 /// Handle to a bound `wl_surface` + `kylver_shell_panel_v1` pair created through
@@ -514,9 +1138,20 @@ pub struct WaylandShellState {
     qh: QueueHandle<Self>,
     compositor: Option<wl_compositor::WlCompositor>,
     manager: Option<KylverShellManagerV1>,
+    manager_version: u32,
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    touch: Option<wl_touch::WlTouch>,
+    touch_tracker: TouchTracker,
+    text_input_manager: Option<ZwpTextInputManagerV3>,
+    text_input_manager_global: Option<u32>,
+    text_input: Option<ZwpTextInputV3>,
+    text_input_state: TextInputV3State,
+    idle_notifier: Option<ExtIdleNotifierV1>,
+    idle_notifier_global: Option<u32>,
+    idle_notifications: HashMap<IdleNotificationKind, (u64, ExtIdleNotificationV1)>,
+    next_idle_generation: u64,
     outputs: BTreeMap<u32, OutputRecord>,
     xkb: XkbState,
     repeat_info: KeyRepeatInfo,
@@ -530,6 +1165,26 @@ pub struct WaylandShellState {
     surface_to_panel: HashMap<ObjectId, String>,
 }
 
+impl Drop for WaylandShellState {
+    fn drop(&mut self) {
+        self.clear_all_idle_timeouts();
+        if let Some(notifier) = self.idle_notifier.take() {
+            notifier.destroy();
+        }
+        if let Some(text_input) = self.text_input.take() {
+            text_input.destroy();
+        }
+        if let Some(text_input_manager) = self.text_input_manager.take() {
+            text_input_manager.destroy();
+        }
+        if let Some(touch) = self.touch.take()
+            && touch.version() >= 3
+        {
+            touch.release();
+        }
+    }
+}
+
 impl WaylandShellState {
     /// Creates an empty [`WaylandShellState`] bound to `qh`.
     #[must_use]
@@ -538,9 +1193,20 @@ impl WaylandShellState {
             qh,
             compositor: None,
             manager: None,
+            manager_version: 0,
             seat: None,
             pointer: None,
             keyboard: None,
+            touch: None,
+            touch_tracker: TouchTracker::new(),
+            text_input_manager: None,
+            text_input_manager_global: None,
+            text_input: None,
+            text_input_state: TextInputV3State::new(),
+            idle_notifier: None,
+            idle_notifier_global: None,
+            idle_notifications: HashMap::new(),
+            next_idle_generation: 1,
             outputs: BTreeMap::new(),
             xkb: XkbState::new(),
             repeat_info: KeyRepeatInfo::default(),
@@ -559,6 +1225,12 @@ impl WaylandShellState {
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.compositor.is_some() && self.manager.is_some()
+    }
+
+    /// Returns the negotiated `kylver_shell_manager_v1` protocol version, or `0` if unbound.
+    #[must_use]
+    pub const fn manager_version(&self) -> u32 {
+        self.manager_version
     }
 
     /// Verifies that required globals (`wl_compositor`, `kylver_shell_manager_v1`) are bound.
@@ -749,6 +1421,257 @@ impl WaylandShellState {
             manager.capture_request(action.to_owned(), args_json.to_owned());
         }
     }
+
+    /// Requests the compositor to terminate the user desktop session cleanly via
+    /// `kylver_shell_manager_v1.quit_session` (protocol v2).
+    ///
+    /// Returns `true` when the request was queued on a bound v2+ manager, or `false` (after
+    /// logging a warning) when the manager is unbound or negotiated at protocol v1.
+    #[must_use]
+    pub fn quit_session(&self) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 2 && self.manager_version >= 2 => {
+                manager.quit_session();
+                true
+            }
+            Some(manager) => {
+                tracing::warn!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v2; cannot send quit_session"
+                );
+                false
+            }
+            None => {
+                tracing::warn!("kylver_shell_manager_v1 is not bound; cannot send quit_session");
+                false
+            }
+        }
+    }
+
+    /// Requests the compositor to update native Night Light settings via
+    /// `kylver_shell_manager_v1.set_night_light` (protocol v3).
+    ///
+    /// Returns `true` when the request was queued on a bound v3+ manager, or `false` (after
+    /// logging a warning) when the manager is unbound or negotiated below v3.
+    #[must_use]
+    pub fn set_night_light(&self, enabled: bool, temperature_k: u32, mode: &str) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 3 && self.manager_version >= 3 => {
+                manager.set_night_light(u32::from(enabled), temperature_k, mode.to_owned());
+                true
+            }
+            Some(manager) => {
+                tracing::warn!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v3; cannot send set_night_light"
+                );
+                false
+            }
+            None => {
+                tracing::warn!("kylver_shell_manager_v1 is not bound; cannot send set_night_light");
+                false
+            }
+        }
+    }
+
+    /// Requests the compositor to update display output DPMS power state via
+    /// `kylver_shell_manager_v1.set_dpms` (protocol v4).
+    ///
+    /// Returns `true` when the request was queued on a bound v4+ manager, or `false` (after
+    /// logging a warning) when the manager is unbound or negotiated below v4.
+    #[must_use]
+    pub fn set_dpms(&self, mode: DpmsMode, output_name: Option<&str>) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 4 && self.manager_version >= 4 => {
+                manager.set_dpms(mode.to_protocol(), output_name.unwrap_or("").to_owned());
+                true
+            }
+            Some(manager) => {
+                tracing::warn!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v4; cannot send set_dpms"
+                );
+                false
+            }
+            None => {
+                tracing::warn!("kylver_shell_manager_v1 is not bound; cannot send set_dpms");
+                false
+            }
+        }
+    }
+
+    /// Requests compositor-supervised session lock via `kylver_shell_manager_v1.request_lock`
+    /// (protocol v4).
+    ///
+    /// Returns `true` when the request was queued on a bound v4+ manager, or `false` (after
+    /// logging a warning) when the manager is unbound or negotiated below v4.
+    #[must_use]
+    pub fn request_lock(&self) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 4 && self.manager_version >= 4 => {
+                manager.request_lock();
+                true
+            }
+            Some(manager) => {
+                tracing::warn!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v4; cannot send request_lock"
+                );
+                false
+            }
+            None => {
+                tracing::warn!("kylver_shell_manager_v1 is not bound; cannot send request_lock");
+                false
+            }
+        }
+    }
+
+    /// Requests the compositor to cycle the active XKB keyboard layout group by signed `delta`
+    /// (`+1` next, `-1` previous) via `kylver_shell_manager_v1.switch_keyboard_layout`
+    /// (protocol v5).
+    ///
+    /// Returns `true` when the request was queued on a bound v5+ manager, or `false` (after
+    /// logging a warning) when the manager is unbound or negotiated below v5.
+    #[must_use]
+    pub fn switch_keyboard_layout(&self, delta: i32) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 5 && self.manager_version >= 5 => {
+                manager.switch_keyboard_layout(delta);
+                true
+            }
+            Some(manager) => {
+                tracing::warn!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v5; cannot send switch_keyboard_layout"
+                );
+                false
+            }
+            None => {
+                tracing::warn!(
+                    "kylver_shell_manager_v1 is not bound; cannot send switch_keyboard_layout"
+                );
+                false
+            }
+        }
+    }
+
+    /// Requests the compositor to activate zero-based XKB keyboard layout group `index` via
+    /// `kylver_shell_manager_v1.set_keyboard_layout_index` (protocol v5).
+    ///
+    /// Returns `true` when the request was queued on a bound v5+ manager, or `false` (after
+    /// logging a warning) when the manager is unbound or negotiated below v5.
+    #[must_use]
+    pub fn set_keyboard_layout_index(&self, index: u32) -> bool {
+        match &self.manager {
+            Some(manager) if manager.version() >= 5 && self.manager_version >= 5 => {
+                manager.set_keyboard_layout_index(index);
+                true
+            }
+            Some(manager) => {
+                tracing::warn!(
+                    version = manager.version(),
+                    "kylver_shell_manager_v1 bound below v5; cannot send set_keyboard_layout_index"
+                );
+                false
+            }
+            None => {
+                tracing::warn!(
+                    "kylver_shell_manager_v1 is not bound; cannot send set_keyboard_layout_index"
+                );
+                false
+            }
+        }
+    }
+
+    /// Returns `true` when both `ext_idle_notifier_v1` and `wl_seat` are bound and ready to arm
+    /// idle timeout notifications.
+    #[must_use]
+    pub fn has_idle_notifier(&self) -> bool {
+        self.idle_notifier.is_some() && self.seat.is_some()
+    }
+
+    /// Registers (or re-arms) an `ext-idle-notify-v1` idle timeout for `kind` at `timeout_ms`,
+    /// destroying any previous notification object for `kind` cleanly first.
+    ///
+    /// Passing `timeout_ms == 0` clears any existing notification for `kind` and returns `false`.
+    /// Returns `true` when a new `ext_idle_notification_v1` object was created.
+    pub fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
+        self.clear_idle_timeout(kind);
+        if timeout_ms == 0 {
+            return false;
+        }
+        let (Some(notifier), Some(seat)) = (self.idle_notifier.as_ref(), self.seat.as_ref()) else {
+            return false;
+        };
+        let generation = self.next_idle_generation;
+        self.next_idle_generation = self.next_idle_generation.wrapping_add(1).max(1);
+        let notification =
+            notifier.get_idle_notification(timeout_ms, seat, &self.qh, (kind, generation));
+        self.idle_notifications
+            .insert(kind, (generation, notification));
+        true
+    }
+
+    /// Destroys and removes any active `ext_idle_notification_v1` object for `kind`.
+    pub fn clear_idle_timeout(&mut self, kind: IdleNotificationKind) {
+        if let Some((_, old)) = self.idle_notifications.remove(&kind) {
+            old.destroy();
+        }
+    }
+
+    /// Destroys and clears all active `ext_idle_notification_v1` notification objects.
+    pub fn clear_all_idle_timeouts(&mut self) {
+        for (_, (_, old)) in self.idle_notifications.drain() {
+            old.destroy();
+        }
+    }
+
+    /// Returns `true` when `zwp_text_input_v3` has been created for the active `wl_seat`.
+    #[must_use]
+    pub const fn has_text_input(&self) -> bool {
+        self.text_input.is_some()
+    }
+
+    /// Returns `true` when `wl_touch` is currently bound on the active `wl_seat`.
+    #[must_use]
+    pub const fn has_touch(&self) -> bool {
+        self.touch.is_some()
+    }
+
+    /// Synchronizes `zwp_text_input_v3` enabled status, password/sensitive content hints, and
+    /// surface-local caret rectangle for the currently entered surface.
+    ///
+    /// Returns `true` when protocol requests (ending in `commit`) were sent, or `false` when
+    /// `zwp_text_input_v3` is unbound, no surface holds IME focus, or state is unchanged since
+    /// the last commit.
+    pub fn sync_text_input(
+        &mut self,
+        enabled: bool,
+        secure: bool,
+        cursor_rect: Option<[i32; 4]>,
+    ) -> bool {
+        let Some(proxy) = self.text_input.as_ref() else {
+            return false;
+        };
+        let requests = self.text_input_state.plan_sync(PanelImeState {
+            enabled,
+            secure,
+            cursor_rect,
+        });
+        if requests.is_empty() {
+            return false;
+        }
+        apply_text_input_requests(proxy, &requests);
+        true
+    }
+
+    fn ensure_text_input(&mut self, qh: &QueueHandle<Self>) {
+        if self.text_input.is_none()
+            && let (Some(manager), Some(seat)) = (&self.text_input_manager, &self.seat)
+        {
+            self.text_input = Some(manager.get_text_input(seat, qh, ()));
+        }
+    }
 }
 
 /// Connected `kylver_shell_v1` Wayland client ready to be inserted into a `calloop` event loop.
@@ -790,8 +1713,8 @@ impl WaylandShellClient {
         let _registry = display.get_registry(&qh, ());
 
         // Roundtrip 1 discovers registry globals (`wl_compositor`, `wl_seat`, `wl_output`,
-        // `kylver_shell_manager_v1`); roundtrip 2 receives initial output modes/names and seat
-        // capabilities.
+        // `kylver_shell_manager_v1`, `ext_idle_notifier_v1`); roundtrip 2 receives initial output
+        // modes/names and seat capabilities.
         event_queue.roundtrip(&mut state)?;
         event_queue.roundtrip(&mut state)?;
         state.require_globals()?;
@@ -801,6 +1724,42 @@ impl WaylandShellClient {
             event_queue,
             state,
         })
+    }
+
+    /// Registers (or re-arms) an `ext-idle-notify-v1` idle timeout for `kind` at `timeout_ms`.
+    pub fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
+        self.state.register_idle_timeout(kind, timeout_ms)
+    }
+
+    /// Destroys and clears any active `ext-idle-notify-v1` notification for `kind`.
+    pub fn clear_idle_timeout(&mut self, kind: IdleNotificationKind) {
+        self.state.clear_idle_timeout(kind);
+    }
+
+    /// Requests display output DPMS power state via `kylver_shell_manager_v1.set_dpms` (v4).
+    #[must_use]
+    pub fn set_dpms(&self, mode: DpmsMode, output_name: Option<&str>) -> bool {
+        self.state.set_dpms(mode, output_name)
+    }
+
+    /// Requests compositor-supervised session lock via `kylver_shell_manager_v1.request_lock` (v4).
+    #[must_use]
+    pub fn request_lock(&self) -> bool {
+        self.state.request_lock()
+    }
+
+    /// Cycles the active XKB keyboard layout by signed `delta` via
+    /// `kylver_shell_manager_v1.switch_keyboard_layout` (v5).
+    #[must_use]
+    pub fn switch_keyboard_layout(&self, delta: i32) -> bool {
+        self.state.switch_keyboard_layout(delta)
+    }
+
+    /// Activates a zero-based XKB keyboard layout group via
+    /// `kylver_shell_manager_v1.set_keyboard_layout_index` (v5).
+    #[must_use]
+    pub fn set_keyboard_layout_index(&self, index: u32) -> bool {
+        self.state.set_keyboard_layout_index(index)
     }
 
     /// Splits this client into its `(Connection, EventQueue, WaylandShellState)` components so
@@ -838,6 +1797,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandShellState {
                 "wl_seat" if state.seat.is_none() => {
                     let seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(9), qh, ());
                     state.seat = Some(seat);
+                    state.ensure_text_input(qh);
                 }
                 "wl_output" => {
                     let output =
@@ -845,13 +1805,50 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandShellState {
                     state.outputs.insert(name, OutputRecord::new(output, name));
                 }
                 "kylver_shell_manager_v1" if state.manager.is_none() => {
+                    let bound_version = version.min(5);
                     let manager =
-                        registry.bind::<KylverShellManagerV1, _, _>(name, version.min(1), qh, ());
+                        registry.bind::<KylverShellManagerV1, _, _>(name, bound_version, qh, ());
+                    state.manager_version = manager.version();
                     state.manager = Some(manager);
+                }
+                "ext_idle_notifier_v1" if state.idle_notifier.is_none() => {
+                    let notifier =
+                        registry.bind::<ExtIdleNotifierV1, _, _>(name, version.min(2), qh, ());
+                    state.idle_notifier = Some(notifier);
+                    state.idle_notifier_global = Some(name);
+                }
+                "zwp_text_input_manager_v3" if state.text_input_manager.is_none() => {
+                    // Bind v1 so `zwp_text_input_v3.commit` applies cursor rectangles immediately
+                    // without requiring a separate `wl_surface.commit` (shell panels commit via
+                    // `kylver_shell_panel_v1.commit_frame`).
+                    let manager =
+                        registry.bind::<ZwpTextInputManagerV3, _, _>(name, version.min(1), qh, ());
+                    state.text_input_manager = Some(manager);
+                    state.text_input_manager_global = Some(name);
+                    state.ensure_text_input(qh);
                 }
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                if state.idle_notifier_global == Some(name) {
+                    state.idle_notifier_global = None;
+                    state.clear_all_idle_timeouts();
+                    if let Some(notifier) = state.idle_notifier.take() {
+                        notifier.destroy();
+                    }
+                }
+                if state.text_input_manager_global == Some(name) {
+                    state.text_input_manager_global = None;
+                    if let Some(text_input) = state.text_input.take() {
+                        text_input.destroy();
+                    }
+                    if let Some(manager) = state.text_input_manager.take() {
+                        manager.destroy();
+                    }
+                    if let Some(leave_event) = state.text_input_state.on_global_removed() {
+                        state.events.push_back(leave_event.into());
+                    }
+                }
                 if let Some(removed) = state.outputs.remove(&name) {
                     let connector_name = removed
                         .connector_name
@@ -938,6 +1935,122 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandShellState {
                         .push_back(WaylandEvent::KeyboardLeave { surface_id });
                 }
             }
+
+            if caps.contains(wl_seat::Capability::Touch) {
+                if state.touch.is_none() {
+                    state.touch = Some(seat.get_touch(qh, ()));
+                }
+            } else if let Some(touch) = state.touch.take() {
+                if touch.version() >= 3 {
+                    touch.release();
+                }
+                for cancelled in state.touch_tracker.on_cancel() {
+                    state.events.push_back(cancelled.into());
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandShellState {
+    fn event(
+        state: &mut Self,
+        _touch: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_touch::Event::Down {
+                time,
+                surface,
+                id,
+                x,
+                y,
+                ..
+            } => {
+                let ev = state
+                    .touch_tracker
+                    .on_down(surface.id(), id, x as f32, y as f32, time);
+                state.events.push_back(ev.into());
+            }
+            wl_touch::Event::Motion { time, id, x, y } => {
+                if let Some(ev) = state.touch_tracker.on_motion(id, x as f32, y as f32, time) {
+                    state.events.push_back(ev.into());
+                }
+            }
+            wl_touch::Event::Up { time, id, .. } => {
+                if let Some(ev) = state.touch_tracker.on_up(id, time) {
+                    state.events.push_back(ev.into());
+                }
+            }
+            wl_touch::Event::Cancel => {
+                for ev in state.touch_tracker.on_cancel() {
+                    state.events.push_back(ev.into());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for WaylandShellState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpTextInputManagerV3,
+        _event: zwp_text_input_manager_v3::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for WaylandShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                let ev = state.text_input_state.on_enter(surface.id());
+                state.events.push_back(ev.into());
+            }
+            zwp_text_input_v3::Event::Leave { surface } => {
+                let ev = state.text_input_state.on_leave(surface.id());
+                state.events.push_back(ev.into());
+            }
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                state
+                    .text_input_state
+                    .on_preedit_string(text, cursor_begin, cursor_end);
+            }
+            zwp_text_input_v3::Event::CommitString { text } => {
+                state.text_input_state.on_commit_string(text);
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state
+                    .text_input_state
+                    .on_delete_surrounding_text(before_length, after_length);
+            }
+            zwp_text_input_v3::Event::Done { serial } => {
+                for ev in state.text_input_state.on_done(serial) {
+                    state.events.push_back(ev.into());
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1314,6 +2427,66 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
                     }
                 }
             }
+            kylver_shell_manager_v1::Event::DpmsChanged {
+                output_name,
+                powered,
+            } => {
+                state.events.push_back(WaylandEvent::DpmsChanged {
+                    output_name,
+                    powered: powered != 0,
+                });
+            }
+            kylver_shell_manager_v1::Event::LockStateChanged { locked, secure } => {
+                state.events.push_back(WaylandEvent::LockStateChanged {
+                    locked: locked != 0,
+                    secure: secure != 0,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtIdleNotifierV1, ()> for WaylandShellState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtIdleNotifierV1,
+        _event: ext_idle_notifier_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtIdleNotificationV1, (IdleNotificationKind, u64)> for WaylandShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtIdleNotificationV1,
+        event: ext_idle_notification_v1::Event,
+        data: &(IdleNotificationKind, u64),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let (kind, generation) = *data;
+        let is_current = state
+            .idle_notifications
+            .get(&kind)
+            .is_some_and(|(active_gen, _)| *active_gen == generation);
+        if !is_current {
+            return;
+        }
+        match event {
+            ext_idle_notification_v1::Event::Idled => {
+                state
+                    .events
+                    .push_back(WaylandEvent::IdleChanged { kind, idled: true });
+            }
+            ext_idle_notification_v1::Event::Resumed => {
+                state
+                    .events
+                    .push_back(WaylandEvent::IdleChanged { kind, idled: false });
+            }
             _ => {}
         }
     }
@@ -1553,6 +2726,935 @@ mod tests {
             tmp.stream_position().expect("read offset"),
             sentinel_offset,
             "pread must not mutate the compositor's shared open file description offset"
+        );
+    }
+
+    #[test]
+    fn quit_session_returns_false_when_manager_is_unbound() {
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client_sock).expect("wayland connection");
+        let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+        let state = WaylandShellState::new(queue.handle());
+
+        assert_eq!(state.manager_version(), 0);
+        assert!(
+            !state.quit_session(),
+            "quit_session must return false when kylver_shell_manager_v1 is unbound"
+        );
+        assert!(
+            !state.set_night_light(true, 4000, "manual"),
+            "set_night_light must return false when kylver_shell_manager_v1 is unbound"
+        );
+        assert!(
+            !state.set_dpms(DpmsMode::Off, None),
+            "set_dpms must return false when kylver_shell_manager_v1 is unbound"
+        );
+        assert!(
+            !state.request_lock(),
+            "request_lock must return false when kylver_shell_manager_v1 is unbound"
+        );
+        assert!(
+            !state.switch_keyboard_layout(1),
+            "switch_keyboard_layout must return false when kylver_shell_manager_v1 is unbound"
+        );
+        assert!(
+            !state.set_keyboard_layout_index(0),
+            "set_keyboard_layout_index must return false when kylver_shell_manager_v1 is unbound"
+        );
+    }
+
+    #[test]
+    fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
+        use std::os::unix::net::UnixStream;
+
+        for (
+            advertised_version,
+            expected_bound,
+            expected_quit_session,
+            expected_night_light,
+            expected_v4,
+            expected_v5,
+        ) in [
+            (1_u32, 1_u32, false, false, false, false),
+            (2, 2, true, false, false, false),
+            (3, 3, true, true, false, false),
+            (4, 4, true, true, true, false),
+            (5, 5, true, true, true, true),
+            (6, 5, true, true, true, true),
+        ] {
+            let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+            let conn = Connection::from_socket(client_sock).expect("wayland connection");
+            let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+            let qh = queue.handle();
+            let mut state = WaylandShellState::new(qh.clone());
+            let registry = conn.display().get_registry(&qh, ());
+
+            <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+                &mut state,
+                &registry,
+                wl_registry::Event::Global {
+                    name: 1,
+                    interface: "kylver_shell_manager_v1".to_owned(),
+                    version: advertised_version,
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+
+            assert_eq!(
+                state.manager_version(),
+                expected_bound,
+                "advertised version {advertised_version} should negotiate manager_version={expected_bound}"
+            );
+            assert_eq!(
+                state.quit_session(),
+                expected_quit_session,
+                "advertised version {advertised_version} should return quit_session={expected_quit_session}"
+            );
+            assert_eq!(
+                state.set_night_light(true, 3800, "manual"),
+                expected_night_light,
+                "advertised version {advertised_version} should return set_night_light={expected_night_light}"
+            );
+            assert_eq!(
+                state.set_dpms(DpmsMode::Off, None),
+                expected_v4,
+                "advertised version {advertised_version} should return set_dpms={expected_v4}"
+            );
+            assert_eq!(
+                state.request_lock(),
+                expected_v4,
+                "advertised version {advertised_version} should return request_lock={expected_v4}"
+            );
+            assert_eq!(
+                state.switch_keyboard_layout(1),
+                expected_v5,
+                "advertised version {advertised_version} should return switch_keyboard_layout={expected_v5}"
+            );
+            assert_eq!(
+                state.set_keyboard_layout_index(1),
+                expected_v5,
+                "advertised version {advertised_version} should return set_keyboard_layout_index={expected_v5}"
+            );
+        }
+    }
+
+    #[test]
+    fn ext_idle_notifier_binds_rearms_and_filters_stale_generation_events() {
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client_sock).expect("wayland connection");
+        let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut state = WaylandShellState::new(qh.clone());
+        let registry = conn.display().get_registry(&qh, ());
+
+        // Before seat + ext_idle_notifier_v1 are bound, registration returns false.
+        assert!(!state.has_idle_notifier());
+        assert!(!state.register_idle_timeout(IdleNotificationKind::Dim, 10_000));
+
+        // Bind wl_seat and ext_idle_notifier_v1 (v3 advertised clamps to v2).
+        <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+            &mut state,
+            &registry,
+            wl_registry::Event::Global {
+                name: 10,
+                interface: "wl_seat".to_owned(),
+                version: 7,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+            &mut state,
+            &registry,
+            wl_registry::Event::Global {
+                name: 11,
+                interface: "ext_idle_notifier_v1".to_owned(),
+                version: 3,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(state.has_idle_notifier());
+        assert!(state.register_idle_timeout(IdleNotificationKind::Dim, 60_000));
+        let first_gen = state.idle_notifications[&IdleNotificationKind::Dim].0;
+
+        // Re-arming advances generation; stale events from `first_gen` must be ignored.
+        assert!(state.register_idle_timeout(IdleNotificationKind::Dim, 120_000));
+        let (second_gen, proxy) = state.idle_notifications[&IdleNotificationKind::Dim].clone();
+        assert!(second_gen > first_gen);
+
+        <WaylandShellState as Dispatch<ExtIdleNotificationV1, (IdleNotificationKind, u64)>>::event(
+            &mut state,
+            &proxy,
+            ext_idle_notification_v1::Event::Idled,
+            &(IdleNotificationKind::Dim, first_gen),
+            &conn,
+            &qh,
+        );
+        assert!(
+            state.drain_events().is_empty(),
+            "stale notification generation must be ignored"
+        );
+
+        <WaylandShellState as Dispatch<ExtIdleNotificationV1, (IdleNotificationKind, u64)>>::event(
+            &mut state,
+            &proxy,
+            ext_idle_notification_v1::Event::Idled,
+            &(IdleNotificationKind::Dim, second_gen),
+            &conn,
+            &qh,
+        );
+        let events = state.drain_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            WaylandEvent::IdleChanged {
+                kind: IdleNotificationKind::Dim,
+                idled: true
+            }
+        ));
+    }
+
+    #[test]
+    fn text_input_v3_binds_regardless_of_registry_global_order_and_cleans_up_on_remove() {
+        use std::os::unix::net::UnixStream;
+
+        for manager_first in [true, false] {
+            let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+            let conn = Connection::from_socket(client_sock).expect("wayland connection");
+            let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+            let qh = queue.handle();
+            let mut state = WaylandShellState::new(qh.clone());
+            let registry = conn.display().get_registry(&qh, ());
+
+            let globals = if manager_first {
+                [
+                    ("zwp_text_input_manager_v3", 20_u32, 1_u32),
+                    ("wl_seat", 21, 7),
+                ]
+            } else {
+                [("wl_seat", 21, 7), ("zwp_text_input_manager_v3", 20, 1)]
+            };
+
+            assert!(!state.has_text_input());
+            for (iface, name, version) in globals {
+                <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+                    &mut state,
+                    &registry,
+                    wl_registry::Event::Global {
+                        name,
+                        interface: iface.to_owned(),
+                        version,
+                    },
+                    &(),
+                    &conn,
+                    &qh,
+                );
+            }
+            assert!(
+                state.has_text_input(),
+                "zwp_text_input_v3 must bind when manager_first={manager_first}"
+            );
+
+            // Enter a surface, then remove the manager global and verify synthetic leave.
+            <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+                &mut state,
+                &registry,
+                wl_registry::Event::Global {
+                    name: 22,
+                    interface: "wl_compositor".to_owned(),
+                    version: 4,
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+            let surface = state
+                .compositor
+                .as_ref()
+                .expect("compositor")
+                .create_surface(&qh, ());
+            let surface_id = surface.id();
+            let ti_proxy = state.text_input.clone().expect("text_input");
+            <WaylandShellState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti_proxy,
+                zwp_text_input_v3::Event::Enter { surface },
+                &(),
+                &conn,
+                &qh,
+            );
+            let _ = state.drain_events();
+
+            <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+                &mut state,
+                &registry,
+                wl_registry::Event::GlobalRemove { name: 20 },
+                &(),
+                &conn,
+                &qh,
+            );
+            assert!(!state.has_text_input());
+            let events = state.drain_events();
+            assert_eq!(events.len(), 1);
+            assert!(matches!(
+                &events[0],
+                WaylandEvent::ImeFocus {
+                    surface_id: sid,
+                    entered: false,
+                } if *sid == surface_id
+            ));
+        }
+    }
+
+    #[test]
+    fn text_input_v3_double_buffered_done_ordering_and_leave_reset() {
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client_sock).expect("wayland connection");
+        let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut state = WaylandShellState::new(qh.clone());
+        let registry = conn.display().get_registry(&qh, ());
+
+        for (name, interface, version) in [
+            (1_u32, "wl_compositor", 5_u32),
+            (2, "wl_seat", 7),
+            (3, "zwp_text_input_manager_v3", 1),
+        ] {
+            <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+                &mut state,
+                &registry,
+                wl_registry::Event::Global {
+                    name,
+                    interface: interface.to_owned(),
+                    version,
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+        }
+
+        let surface = state
+            .compositor
+            .as_ref()
+            .expect("compositor")
+            .create_surface(&qh, ());
+        let surface_id = surface.id();
+        let ti = state.text_input.clone().expect("text_input");
+
+        // Enter emits ImeFocus(entered: true).
+        <WaylandShellState as Dispatch<ZwpTextInputV3, ()>>::event(
+            &mut state,
+            &ti,
+            zwp_text_input_v3::Event::Enter {
+                surface: surface.clone(),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        let enter_events = state.drain_events();
+        assert_eq!(enter_events.len(), 1);
+        assert!(matches!(
+            &enter_events[0],
+            WaylandEvent::ImeFocus {
+                surface_id: sid,
+                entered: true
+            } if *sid == surface_id
+        ));
+
+        // Buffer preedit, commit, and delete in arbitrary wire order — NOTHING may emit before done.
+        <WaylandShellState as Dispatch<ZwpTextInputV3, ()>>::event(
+            &mut state,
+            &ti,
+            zwp_text_input_v3::Event::PreeditString {
+                text: Some("語".to_owned()),
+                cursor_begin: 0,
+                cursor_end: 3,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandShellState as Dispatch<ZwpTextInputV3, ()>>::event(
+            &mut state,
+            &ti,
+            zwp_text_input_v3::Event::CommitString {
+                text: Some("日本".to_owned()),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandShellState as Dispatch<ZwpTextInputV3, ()>>::event(
+            &mut state,
+            &ti,
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length: 2,
+                after_length: 1,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(
+            state.drain_events().is_empty(),
+            "double-buffered IME events must not emit before done"
+        );
+
+        // Done flushes in strict protocol order: delete -> commit -> preedit.
+        <WaylandShellState as Dispatch<ZwpTextInputV3, ()>>::event(
+            &mut state,
+            &ti,
+            zwp_text_input_v3::Event::Done { serial: 0 },
+            &(),
+            &conn,
+            &qh,
+        );
+        let done_events = state.drain_events();
+        assert_eq!(done_events.len(), 3);
+        assert!(matches!(
+            &done_events[0],
+            WaylandEvent::ImeDeleteSurrounding {
+                surface_id: sid,
+                before_length: 2,
+                after_length: 1,
+            } if *sid == surface_id
+        ));
+        assert!(matches!(
+            &done_events[1],
+            WaylandEvent::ImeCommit {
+                surface_id: sid,
+                text,
+            } if *sid == surface_id && text == "日本"
+        ));
+        assert!(matches!(
+            &done_events[2],
+            WaylandEvent::ImePreedit {
+                surface_id: sid,
+                text: Some(t),
+                cursor_begin: 0,
+                cursor_end: 3,
+            } if *sid == surface_id && t == "語"
+        ));
+
+        // A second empty done clears active preedit without re-emitting stale delete or commit.
+        <WaylandShellState as Dispatch<ZwpTextInputV3, ()>>::event(
+            &mut state,
+            &ti,
+            zwp_text_input_v3::Event::Done { serial: 0 },
+            &(),
+            &conn,
+            &qh,
+        );
+        let clear_events = state.drain_events();
+        assert_eq!(clear_events.len(), 1);
+        assert!(matches!(
+            &clear_events[0],
+            WaylandEvent::ImePreedit {
+                surface_id: sid,
+                text: None,
+                cursor_begin: 0,
+                cursor_end: 0,
+            } if *sid == surface_id
+        ));
+
+        // Buffer pending state, then Leave: pending buffers and last-sent sync must reset.
+        assert!(state.sync_text_input(true, false, Some([10, 20, 2, 18])));
+        <WaylandShellState as Dispatch<ZwpTextInputV3, ()>>::event(
+            &mut state,
+            &ti,
+            zwp_text_input_v3::Event::CommitString {
+                text: Some("stale".to_owned()),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandShellState as Dispatch<ZwpTextInputV3, ()>>::event(
+            &mut state,
+            &ti,
+            zwp_text_input_v3::Event::Leave {
+                surface: surface.clone(),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        let leave_events = state.drain_events();
+        assert_eq!(leave_events.len(), 1);
+        assert!(matches!(
+            &leave_events[0],
+            WaylandEvent::ImeFocus {
+                surface_id: sid,
+                entered: false,
+            } if *sid == surface_id
+        ));
+
+        // Stale done after leave emits nothing; sync while unfocused is a no-op.
+        <WaylandShellState as Dispatch<ZwpTextInputV3, ()>>::event(
+            &mut state,
+            &ti,
+            zwp_text_input_v3::Event::Done { serial: 99 },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(state.drain_events().is_empty());
+        assert!(!state.sync_text_input(true, false, Some([10, 20, 2, 18])));
+
+        // Re-entering resets last-sent so identical state re-enables cleanly.
+        <WaylandShellState as Dispatch<ZwpTextInputV3, ()>>::event(
+            &mut state,
+            &ti,
+            zwp_text_input_v3::Event::Enter { surface },
+            &(),
+            &conn,
+            &qh,
+        );
+        let _ = state.drain_events();
+        assert!(
+            state.sync_text_input(true, false, Some([10, 20, 2, 18])),
+            "re-entering surface after leave must re-enable text_input"
+        );
+    }
+
+    #[test]
+    fn text_input_v3_plan_sync_detects_changes_clamps_rects_and_sets_password_content_type() {
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client_sock).expect("wayland connection");
+        let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut shell_state = WaylandShellState::new(qh.clone());
+        let registry = conn.display().get_registry(&qh, ());
+        <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+            &mut shell_state,
+            &registry,
+            wl_registry::Event::Global {
+                name: 1,
+                interface: "wl_compositor".to_owned(),
+                version: 4,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        let surface_id = shell_state
+            .compositor
+            .as_ref()
+            .expect("compositor")
+            .create_surface(&qh, ())
+            .id();
+
+        let mut ti = TextInputV3State::new();
+
+        // Unfocused: never sends requests.
+        assert!(
+            ti.plan_sync(PanelImeState {
+                enabled: true,
+                secure: false,
+                cursor_rect: Some([12, 24, 2, 18]),
+            })
+            .is_empty()
+        );
+
+        let _ = ti.on_enter(surface_id.clone());
+
+        // Disabled right after enter: compositor already starts disabled, no redundant commit.
+        assert!(ti.plan_sync(PanelImeState::default()).is_empty());
+        assert_eq!(ti.commit_serial(), 0);
+
+        // Enable normal field with negative cursor width/height -> clamped to 0.
+        let enable_reqs = ti.plan_sync(PanelImeState {
+            enabled: true,
+            secure: false,
+            cursor_rect: Some([100, 200, -4, -10]),
+        });
+        assert_eq!(
+            enable_reqs,
+            vec![
+                TextInputRequest::Enable,
+                TextInputRequest::SetContentType { secure: false },
+                TextInputRequest::SetCursorRectangle {
+                    x: 100,
+                    y: 200,
+                    width: 0,
+                    height: 0,
+                },
+                TextInputRequest::Commit { serial: 1 },
+            ]
+        );
+        assert_eq!(ti.commit_serial(), 1);
+
+        // Identical state is deduplicated.
+        assert!(
+            ti.plan_sync(PanelImeState {
+                enabled: true,
+                secure: false,
+                cursor_rect: Some([100, 200, 0, 0]),
+            })
+            .is_empty()
+        );
+
+        // Caret move in same normal field updates only cursor rectangle (NO re-enable).
+        let move_reqs = ti.plan_sync(PanelImeState {
+            enabled: true,
+            secure: false,
+            cursor_rect: Some([116, 200, 2, 18]),
+        });
+        assert_eq!(
+            move_reqs,
+            vec![
+                TextInputRequest::SetCursorRectangle {
+                    x: 116,
+                    y: 200,
+                    width: 2,
+                    height: 18,
+                },
+                TextInputRequest::Commit { serial: 2 },
+            ]
+        );
+
+        // Transitioning directly into a password field re-enables with `secure: true`
+        // (`ContentHint::SensitiveData` + `ContentPurpose::Password`).
+        let password_reqs = ti.plan_sync(PanelImeState {
+            enabled: true,
+            secure: true,
+            cursor_rect: None,
+        });
+        assert_eq!(
+            password_reqs,
+            vec![
+                TextInputRequest::Enable,
+                TextInputRequest::SetContentType { secure: true },
+                TextInputRequest::Commit { serial: 3 },
+            ]
+        );
+
+        // Blurring disables cleanly once, then deduplicates.
+        let disable_reqs = ti.plan_sync(PanelImeState::default());
+        assert_eq!(
+            disable_reqs,
+            vec![
+                TextInputRequest::Disable,
+                TextInputRequest::Commit { serial: 4 },
+            ]
+        );
+        assert!(ti.plan_sync(PanelImeState::default()).is_empty());
+
+        // Mismatched done serial still applies buffered commit per spec.
+        ti.on_commit_string(Some("ok".to_owned()));
+        let done = ti.on_done(1);
+        assert_eq!(ti.last_done_serial(), Some(1));
+        assert_eq!(
+            done,
+            vec![TextInputEvent::Commit {
+                surface_id,
+                text: "ok".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn wl_touch_tracks_slots_routes_motion_up_cancel_and_capability_removal() {
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client_sock).expect("wayland connection");
+        let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut state = WaylandShellState::new(qh.clone());
+        let registry = conn.display().get_registry(&qh, ());
+
+        for (name, interface, version) in [(1_u32, "wl_compositor", 5_u32), (2, "wl_seat", 7)] {
+            <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+                &mut state,
+                &registry,
+                wl_registry::Event::Global {
+                    name,
+                    interface: interface.to_owned(),
+                    version,
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+        }
+
+        let seat = state.seat.clone().expect("seat");
+        assert!(!state.has_touch());
+        <WaylandShellState as Dispatch<wl_seat::WlSeat, ()>>::event(
+            &mut state,
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Touch),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(state.has_touch());
+
+        let compositor = state.compositor.as_ref().expect("compositor");
+        let surf_a = compositor.create_surface(&qh, ());
+        let surf_b = compositor.create_surface(&qh, ());
+        let id_a = surf_a.id();
+        let id_b = surf_b.id();
+        let touch = state.touch.clone().expect("touch");
+
+        <WaylandShellState as Dispatch<wl_touch::WlTouch, ()>>::event(
+            &mut state,
+            &touch,
+            wl_touch::Event::Down {
+                serial: 1,
+                time: 100,
+                surface: surf_a.clone(),
+                id: 0,
+                x: 20.0,
+                y: 30.0,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandShellState as Dispatch<wl_touch::WlTouch, ()>>::event(
+            &mut state,
+            &touch,
+            wl_touch::Event::Down {
+                serial: 2,
+                time: 110,
+                surface: surf_b,
+                id: 1,
+                x: 80.0,
+                y: 90.0,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandShellState as Dispatch<wl_touch::WlTouch, ()>>::event(
+            &mut state,
+            &touch,
+            wl_touch::Event::Motion {
+                time: 120,
+                id: 0,
+                x: 25.0,
+                y: 45.0,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandShellState as Dispatch<wl_touch::WlTouch, ()>>::event(
+            &mut state,
+            &touch,
+            wl_touch::Event::Up {
+                serial: 3,
+                time: 140,
+                id: 0,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandShellState as Dispatch<wl_touch::WlTouch, ()>>::event(
+            &mut state,
+            &touch,
+            wl_touch::Event::Cancel,
+            &(),
+            &conn,
+            &qh,
+        );
+
+        let events = state.drain_events();
+        assert_eq!(events.len(), 5);
+        assert!(matches!(
+            &events[0],
+            WaylandEvent::Touch {
+                surface_id,
+                id: 0,
+                phase: TouchPhase::Started,
+                x,
+                y,
+                time_ms: 100,
+            } if *surface_id == id_a && (*x - 20.0).abs() < 0.01 && (*y - 30.0).abs() < 0.01
+        ));
+        assert!(matches!(
+            &events[1],
+            WaylandEvent::Touch {
+                surface_id,
+                id: 1,
+                phase: TouchPhase::Started,
+                ..
+            } if *surface_id == id_b
+        ));
+        assert!(matches!(
+            &events[2],
+            WaylandEvent::Touch {
+                surface_id,
+                id: 0,
+                phase: TouchPhase::Moved,
+                x,
+                y,
+                time_ms: 120,
+            } if *surface_id == id_a && (*x - 25.0).abs() < 0.01 && (*y - 45.0).abs() < 0.01
+        ));
+        assert!(matches!(
+            &events[3],
+            WaylandEvent::Touch {
+                surface_id,
+                id: 0,
+                phase: TouchPhase::Ended,
+                x,
+                y,
+                time_ms: 140,
+            } if *surface_id == id_a && (*x - 25.0).abs() < 0.01 && (*y - 45.0).abs() < 0.01
+        ));
+        assert!(matches!(
+            &events[4],
+            WaylandEvent::Touch {
+                surface_id,
+                id: 1,
+                phase: TouchPhase::Cancelled,
+                ..
+            } if *surface_id == id_b
+        ));
+
+        // Removing Touch capability releases wl_touch and cancels any in-flight contact.
+        <WaylandShellState as Dispatch<wl_touch::WlTouch, ()>>::event(
+            &mut state,
+            &touch,
+            wl_touch::Event::Down {
+                serial: 4,
+                time: 200,
+                surface: surf_a,
+                id: 7,
+                x: 12.0,
+                y: 14.0,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        let _ = state.drain_events();
+
+        <WaylandShellState as Dispatch<wl_seat::WlSeat, ()>>::event(
+            &mut state,
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::empty()),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(!state.has_touch());
+        let cap_events = state.drain_events();
+        assert_eq!(cap_events.len(), 1);
+        assert!(matches!(
+            &cap_events[0],
+            WaylandEvent::Touch {
+                surface_id,
+                id: 7,
+                phase: TouchPhase::Cancelled,
+                ..
+            } if *surface_id == id_a
+        ));
+    }
+
+    #[test]
+    fn text_input_v3_stale_leave_preserves_new_surface_and_enable_disable_resets_preedit() {
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client_sock).expect("wayland connection");
+        let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut shell_state = WaylandShellState::new(qh.clone());
+        let registry = conn.display().get_registry(&qh, ());
+        <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+            &mut shell_state,
+            &registry,
+            wl_registry::Event::Global {
+                name: 1,
+                interface: "wl_compositor".to_owned(),
+                version: 4,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        let compositor = shell_state.compositor.as_ref().expect("compositor");
+        let surf_a = compositor.create_surface(&qh, ()).id();
+        let surf_b = compositor.create_surface(&qh, ()).id();
+
+        let mut ti = TextInputV3State::new();
+        let _ = ti.on_enter(surf_a.clone());
+        let _ = ti.on_enter(surf_b.clone());
+        let enabled_state = PanelImeState {
+            enabled: true,
+            secure: false,
+            cursor_rect: Some([10, 20, 2, 18]),
+        };
+        assert!(!ti.plan_sync(enabled_state).is_empty());
+
+        // Buffer pending commit on surf_b, then receive a stale leave(surf_a): surf_b's focus,
+        // pending buffer, and last-sent sync state must all survive intact.
+        ti.on_commit_string(Some("残る".to_owned()));
+        let leave_ev = ti.on_leave(surf_a);
+        assert!(matches!(
+            leave_ev,
+            TextInputEvent::Focus { entered: false, .. }
+        ));
+        assert_eq!(ti.focused_surface(), Some(&surf_b));
+        assert!(
+            ti.plan_sync(enabled_state).is_empty(),
+            "stale leave for another surface must not reset surf_b's last-sent sync state"
+        );
+        assert_eq!(
+            ti.on_done(1),
+            vec![TextInputEvent::Commit {
+                surface_id: surf_b.clone(),
+                text: "残る".to_owned(),
+            }]
+        );
+
+        // Start an active preedit, then switch to a password field (emits Enable) -> active_preedit
+        // resets so a subsequent empty done emits no spurious empty Preedit.
+        ti.on_preedit_string(Some("ん".to_owned()), 0, 3);
+        assert_eq!(ti.on_done(1).len(), 1);
+        let pw_reqs = ti.plan_sync(PanelImeState {
+            enabled: true,
+            secure: true,
+            cursor_rect: None,
+        });
+        assert!(pw_reqs.contains(&TextInputRequest::Enable));
+        assert!(
+            ti.on_done(2).is_empty(),
+            "Enable must clear active_preedit so an empty done does not emit a stale Preedit(None)"
+        );
+
+        // Similarly, Disable resets active_preedit.
+        ti.on_preedit_string(Some("あ".to_owned()), 0, 3);
+        assert_eq!(ti.on_done(2).len(), 1);
+        let disable_reqs = ti.plan_sync(PanelImeState::default());
+        assert!(disable_reqs.contains(&TextInputRequest::Disable));
+        assert!(
+            ti.on_done(3).is_empty(),
+            "Disable must clear active_preedit so an empty done does not emit a stale Preedit(None)"
         );
     }
 }

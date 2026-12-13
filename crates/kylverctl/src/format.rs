@@ -5,11 +5,15 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureStatusSnapshot, CompositorSnapshot, ControlRequest,
-    ControlResponse, DecorationCommand, IpcError, LauncherAction, MonitorCommand, OutputSummary,
-    OverviewAction, PanelSummary, ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
+    ControlResponse, DecorationCommand, DpmsAction, InputCommand, InputDeviceSummary,
+    InputSnapshot, IpcError, KeyboardLayoutSnapshot, LauncherAction, LockAction, MonitorCommand,
+    NightLightCommand, NightLightSnapshot, OutputSummary, OverviewAction, PanelSummary,
+    ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
 };
 use kylver_tokens::SemanticTokens;
 use serde_json::Value;
+
+use crate::doctor::{CheckStatus, DoctorReport};
 
 /// Formats a [`ControlResponse`] for stdout according to the requested output mode.
 ///
@@ -62,9 +66,32 @@ pub fn format_response(
         ControlRequest::Monitor {
             command: MonitorCommand::Get { .. },
         } => format_monitor_get(message.as_deref(), data.as_ref()),
+        ControlRequest::NightLight {
+            command: NightLightCommand::Get,
+        } => format_night_light_status(message.as_deref(), data.as_ref()),
         ControlRequest::Capture {
             action: CaptureAction::Status,
         } => format_capture_status(message.as_deref(), data.as_ref()),
+        ControlRequest::Lock {
+            action: LockAction::Status,
+        } => format_lock_status(message.as_deref(), data.as_ref()),
+        ControlRequest::Dpms {
+            action: DpmsAction::Status,
+            ..
+        } => format_dpms_status(message.as_deref(), data.as_ref()),
+        ControlRequest::Input {
+            command: InputCommand::Status,
+        } => format_input_status(message.as_deref(), data.as_ref()),
+        ControlRequest::Input {
+            command: InputCommand::Devices,
+        } => format_input_devices(message.as_deref(), data.as_ref()),
+        ControlRequest::Input {
+            command: InputCommand::LayoutGet,
+        } => format_input_layout_get(message.as_deref(), data.as_ref()),
+        ControlRequest::Input {
+            command:
+                InputCommand::LayoutNext | InputCommand::LayoutPrev | InputCommand::LayoutSet { .. },
+        } => format_input_layout_change(request, message.as_deref(), data.as_ref()),
         _ => format_action_confirmation(request, message.as_deref(), data.as_ref()),
     };
 
@@ -97,6 +124,66 @@ pub fn format_transport_error(err: &IpcError, json: bool) -> String {
         return format_error_response(&payload, true);
     }
     format!("error: {err}")
+}
+
+/// Formats a [`DoctorReport`] for stdout as either pretty-printed JSON or grouped human diagnostics.
+///
+/// # Errors
+/// Returns an error if JSON serialization fails.
+pub fn format_doctor_report(report: &DoctorReport, json: bool) -> Result<String> {
+    if json {
+        return report.to_json_pretty();
+    }
+
+    let mut pass_count = 0_usize;
+    let mut warn_count = 0_usize;
+    let mut fail_count = 0_usize;
+    for check in &report.checks {
+        match check.status {
+            CheckStatus::Pass => pass_count += 1,
+            CheckStatus::Warn => warn_count += 1,
+            CheckStatus::Fail => fail_count += 1,
+        }
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Kylver Doctor: {} ({pass_count} pass, {warn_count} warn, {fail_count} fail)",
+        report.overall.label()
+    );
+
+    let mut current_category: Option<&str> = None;
+    for check in &report.checks {
+        if current_category != Some(check.category) {
+            current_category = Some(check.category);
+            let _ = writeln!(out);
+            let _ = writeln!(out, "[{}]", check.category);
+        }
+
+        let _ = writeln!(
+            out,
+            "  {}  {:<32}  {}",
+            check.status.label(),
+            check.id,
+            check.summary
+        );
+
+        if check.status != CheckStatus::Pass {
+            if let Some(ref detail) = check.detail
+                && !detail.trim().is_empty()
+            {
+                let _ = writeln!(out, "        detail: {}", detail.trim());
+            }
+            if let Some(ref remediation) = check.remediation
+                && !remediation.trim().is_empty()
+            {
+                let _ = writeln!(out, "        fix:    {}", remediation.trim());
+            }
+        }
+    }
+
+    Ok(out.trim_end().to_owned())
 }
 
 fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
@@ -204,6 +291,30 @@ fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
         "Theme:      {theme_name} (roundness: {}%)",
         snapshot.roundness_percent
     );
+
+    let lock_state = if snapshot.locked {
+        "locked"
+    } else {
+        "unlocked"
+    };
+    let dpms_state = if snapshot.dpms_on { "on" } else { "off" };
+    let _ = writeln!(out, "Session:    {lock_state} (DPMS: {dpms_state})");
+
+    if let Some(ref nl) = snapshot.night_light {
+        let nl_state = if !nl.enabled {
+            "off"
+        } else if nl.active {
+            "on"
+        } else {
+            "standby"
+        };
+        let _ = writeln!(
+            out,
+            "NightLight: {nl_state} ({}K, mode: {})",
+            nl.effective_kelvin,
+            non_empty_or(&nl.mode, "off"),
+        );
+    }
 
     let _ = writeln!(out, "Outputs:    {}", snapshot.outputs.len());
     if !snapshot.outputs.is_empty() {
@@ -767,6 +878,13 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             MonitorCommand::Get { .. } => "No monitor found.".to_owned(),
             MonitorCommand::Set { name, .. } => format!("Updated monitor {name}"),
         },
+        ControlRequest::NightLight { command } => match command {
+            NightLightCommand::Get => "Night Light status ok".to_owned(),
+            NightLightCommand::On => "Night Light enabled".to_owned(),
+            NightLightCommand::Off => "Night Light disabled".to_owned(),
+            NightLightCommand::Toggle => "Toggled Night Light".to_owned(),
+            NightLightCommand::Set { .. } => "Night Light updated".to_owned(),
+        },
         ControlRequest::ShellList => "No shell panels registered.".to_owned(),
         ControlRequest::ShellShow { id } => format!("Shown panel {id}"),
         ControlRequest::ShellHide { id } => format!("Hidden panel {id}"),
@@ -775,6 +893,7 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             format!("Dispatched {target}.{action}")
         }
         ControlRequest::ShellReload => "Shell reloaded".to_owned(),
+        ControlRequest::ShellRestart => "Shell restarted".to_owned(),
         ControlRequest::Settings { page: Some(page) } => format!("Opened settings ({page})"),
         ControlRequest::Settings { page: None } => "Opened settings".to_owned(),
         ControlRequest::WorkflowReload => "Workflows reloaded".to_owned(),
@@ -786,8 +905,71 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             CaptureAction::RecordToggle { .. } => "Toggled screen recording".to_owned(),
             CaptureAction::Status => "Capture status ok".to_owned(),
         },
+        ControlRequest::Lock { action } => match action {
+            LockAction::Lock => "Session lock requested".to_owned(),
+            LockAction::Status => "Session lock status ok".to_owned(),
+            LockAction::Wake => "Displays woken".to_owned(),
+        },
+        ControlRequest::Dpms { action, .. } => match action {
+            DpmsAction::On => "Displays powered on".to_owned(),
+            DpmsAction::Off => "Displays powered off".to_owned(),
+            DpmsAction::Toggle => "Display power toggled".to_owned(),
+            DpmsAction::Status => "DPMS status ok".to_owned(),
+        },
+        ControlRequest::Input { command } => match command {
+            InputCommand::Status => "Input status ok".to_owned(),
+            InputCommand::Devices => "Input devices listed".to_owned(),
+            InputCommand::Reload => "Input configuration reloaded".to_owned(),
+            InputCommand::LayoutGet => "Keyboard layout ok".to_owned(),
+            InputCommand::LayoutNext => "Switched to next keyboard layout".to_owned(),
+            InputCommand::LayoutPrev => "Switched to previous keyboard layout".to_owned(),
+            InputCommand::LayoutSet { target } => format!("Keyboard layout set to {target}"),
+            InputCommand::KeyboardSet { .. } => "Keyboard settings updated".to_owned(),
+            InputCommand::TouchpadSet { .. } => "Touchpad settings updated".to_owned(),
+            InputCommand::PointerSet { .. } => "Pointer settings updated".to_owned(),
+            InputCommand::CursorSet { .. } => "Cursor settings updated".to_owned(),
+        },
         ControlRequest::Quit => "Compositor shutdown requested".to_owned(),
     }
+}
+
+fn format_night_light_status(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(nl) = data.and_then(|v| serde_json::from_value::<NightLightSnapshot>(v.clone()).ok())
+    else {
+        return fallback_text(message, data, "Night Light: off");
+    };
+
+    let state_label = if !nl.enabled {
+        "off"
+    } else if nl.active {
+        "on (active)"
+    } else {
+        "on (daytime)"
+    };
+    let backend_label = if nl.hardware_ctm_active {
+        "hardware CTM"
+    } else if nl.active {
+        "shader CTM"
+    } else {
+        "idle"
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "State:       {state_label}");
+    let _ = writeln!(out, "Mode:        {}", non_empty_or(&nl.mode, "off"));
+    let _ = writeln!(
+        out,
+        "Temperature: {}K (target: {}K)",
+        nl.effective_kelvin, nl.target_night_kelvin
+    );
+    let _ = writeln!(out, "Backend:     {backend_label}");
+    if !nl.yielded_outputs.is_empty() {
+        let _ = writeln!(out, "Yielded:     {}", nl.yielded_outputs.join(", "));
+    }
+    if let Some(ts) = nl.next_transition_unix {
+        let _ = writeln!(out, "Next Change: unix {ts}");
+    }
+    out.trim_end().to_owned()
 }
 
 fn format_capture_status(message: Option<&str>, data: Option<&Value>) -> String {
@@ -827,6 +1009,279 @@ fn format_capture_status(message: Option<&str>, data: Option<&Value>) -> String 
         let _ = writeln!(out, "Last Video:  {rec}");
     }
     out.trim_end().to_owned()
+}
+
+fn format_lock_status(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(obj) = data.and_then(Value::as_object) else {
+        return fallback_text(message, data, "Session lock status ok");
+    };
+    let locked = obj.get("locked").and_then(Value::as_bool).unwrap_or(false);
+    let phase = obj
+        .get("phase")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(if locked { "locked" } else { "unlocked" });
+    let secure = obj.get("secure").and_then(Value::as_bool);
+    let dpms_on = obj.get("dpms_on").and_then(Value::as_bool).unwrap_or(true);
+
+    let mut out = String::new();
+    if locked {
+        let secure_label = if secure.unwrap_or(false) { "yes" } else { "no" };
+        let _ = writeln!(
+            out,
+            "Locked:     yes (phase: {phase}, secure: {secure_label})"
+        );
+    } else {
+        let _ = writeln!(out, "Locked:     no (phase: {phase})");
+    }
+    let dpms_label = if dpms_on { "on" } else { "off" };
+    let _ = writeln!(out, "DPMS:       {dpms_label}");
+    out.trim_end().to_owned()
+}
+
+fn format_dpms_status(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(obj) = data.and_then(Value::as_object) else {
+        return fallback_text(message, data, "DPMS status ok");
+    };
+    let dpms_on = obj.get("dpms_on").and_then(Value::as_bool).unwrap_or(true);
+    let state_label = if dpms_on { "on" } else { "off" };
+    if let Some(output) = obj
+        .get("output")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        format!("DPMS:       {state_label} (output: {output})")
+    } else {
+        format!("DPMS:       {state_label}")
+    }
+}
+
+fn format_input_status(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(snapshot) = data.and_then(|v| {
+        let obj = v.as_object()?;
+        if !["keyboard", "cursor", "devices"]
+            .iter()
+            .any(|key| obj.contains_key(*key))
+        {
+            return None;
+        }
+        serde_json::from_value::<InputSnapshot>(v.clone()).ok()
+    }) else {
+        return fallback_text(message, data, "Input status ok");
+    };
+
+    let mut out = String::new();
+    let kb = &snapshot.keyboard;
+    let active_label = format_keyboard_active_label(kb);
+    if kb.layouts.is_empty() {
+        let _ = writeln!(out, "Keyboard:   {active_label}");
+    } else {
+        let badges: Vec<&str> = kb
+            .layouts
+            .iter()
+            .map(|entry| {
+                let short = entry.short_code.trim();
+                if !short.is_empty() {
+                    short
+                } else {
+                    non_empty_or(&entry.code, "-")
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "Keyboard:   {active_label} (index {}; layouts: {})",
+            kb.active_index,
+            badges.join(", ")
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "Repeat:     {}",
+        format_repeat_summary(kb.repeat_delay, kb.repeat_rate)
+    );
+    if !kb.model.trim().is_empty() {
+        let _ = writeln!(out, "Model:      {}", kb.model.trim());
+    }
+    if !kb.options.trim().is_empty() {
+        let _ = writeln!(out, "Options:    {}", kb.options.trim());
+    }
+
+    let cursor_theme = non_empty_or(&snapshot.cursor.theme, "default");
+    let _ = writeln!(
+        out,
+        "Cursor:     {cursor_theme} ({}px)",
+        snapshot.cursor.size
+    );
+    let _ = writeln!(out, "Devices:    {}", snapshot.devices.len());
+    if !snapshot.devices.is_empty() {
+        append_indented(&mut out, &render_input_devices_table(&snapshot.devices));
+    }
+
+    out.trim_end().to_owned()
+}
+
+fn format_input_devices(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(devices) = extract_input_devices(data) else {
+        return fallback_text(message, data, "No input devices detected.");
+    };
+    if devices.is_empty() {
+        return "No input devices detected.".to_owned();
+    }
+    render_input_devices_table(&devices)
+}
+
+fn format_input_layout_get(message: Option<&str>, data: Option<&Value>) -> String {
+    if let Some(kb) = extract_keyboard_layout_snapshot(data) {
+        let mut out = String::new();
+        let active_label = format_keyboard_active_label(&kb);
+        let _ = writeln!(
+            out,
+            "Active:     {active_label} (index {})",
+            kb.active_index
+        );
+        let _ = writeln!(
+            out,
+            "Repeat:     {}",
+            format_repeat_summary(kb.repeat_delay, kb.repeat_rate)
+        );
+        if !kb.model.trim().is_empty() {
+            let _ = writeln!(out, "Model:      {}", kb.model.trim());
+        }
+        if !kb.options.trim().is_empty() {
+            let _ = writeln!(out, "Options:    {}", kb.options.trim());
+        }
+        if !kb.layouts.is_empty() {
+            let _ = writeln!(out, "Layouts:    {}", kb.layouts.len());
+            let rows: Vec<Vec<String>> = kb
+                .layouts
+                .iter()
+                .map(|entry| {
+                    let state = if entry.index == kb.active_index {
+                        "active"
+                    } else {
+                        "-"
+                    };
+                    vec![
+                        entry.index.to_string(),
+                        non_empty_or(&entry.code, "-").to_owned(),
+                        non_empty_or(&entry.variant, "-").to_owned(),
+                        non_empty_or(&entry.short_code, "-").to_owned(),
+                        non_empty_or(&entry.name, "-").to_owned(),
+                        state.to_owned(),
+                    ]
+                })
+                .collect();
+            append_indented(
+                &mut out,
+                &format_table(
+                    &["INDEX", "CODE", "VARIANT", "SHORT", "NAME", "STATE"],
+                    &rows,
+                ),
+            );
+        }
+        return out.trim_end().to_owned();
+    }
+
+    if let Some(s) = data
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return s.trim().to_owned();
+    }
+
+    fallback_text(message, data, "unknown")
+}
+
+fn format_input_layout_change(
+    request: &ControlRequest,
+    message: Option<&str>,
+    data: Option<&Value>,
+) -> String {
+    if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
+        return msg.trim().to_owned();
+    }
+    if let Some(kb) = extract_keyboard_layout_snapshot(data) {
+        let active_label = format_keyboard_active_label(&kb);
+        return format!("Active layout: {active_label} (index {})", kb.active_index);
+    }
+    format_action_confirmation(request, message, data)
+}
+
+fn format_keyboard_active_label(kb: &KeyboardLayoutSnapshot) -> String {
+    let name = kb.active_name.trim();
+    let short = kb.active_short_code.trim();
+    match (name.is_empty(), short.is_empty()) {
+        (false, false) => format!("{name} [{short}]"),
+        (false, true) => name.to_owned(),
+        (true, false) => short.to_owned(),
+        (true, true) => "unknown".to_owned(),
+    }
+}
+
+fn format_repeat_summary(delay_ms: i32, rate_cps: i32) -> String {
+    if rate_cps <= 0 {
+        format!("{delay_ms}ms delay, repeat disabled")
+    } else {
+        format!("{delay_ms}ms delay, {rate_cps} cps")
+    }
+}
+
+fn render_input_devices_table(devices: &[InputDeviceSummary]) -> String {
+    let rows: Vec<Vec<String>> = devices
+        .iter()
+        .map(|dev| {
+            let vid_pid = if dev.vendor_id == 0 && dev.product_id == 0 {
+                "-".to_owned()
+            } else {
+                format!("{:04x}:{:04x}", dev.vendor_id, dev.product_id)
+            };
+            let output = dev
+                .mapped_output
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
+            vec![
+                non_empty_or(&dev.sysname, "-").to_owned(),
+                non_empty_or(&dev.kind, "-").to_owned(),
+                non_empty_or(&dev.name, "-").to_owned(),
+                vid_pid,
+                output.to_owned(),
+            ]
+        })
+        .collect();
+    format_table(&["SYSNAME", "KIND", "NAME", "VID:PID", "OUTPUT"], &rows)
+}
+
+fn extract_input_devices(data: Option<&Value>) -> Option<Vec<InputDeviceSummary>> {
+    let value = data?;
+    if let Ok(list) = serde_json::from_value::<Vec<InputDeviceSummary>>(value.clone()) {
+        return Some(list);
+    }
+    let nested = value.get("devices")?;
+    serde_json::from_value::<Vec<InputDeviceSummary>>(nested.clone()).ok()
+}
+
+fn extract_keyboard_layout_snapshot(data: Option<&Value>) -> Option<KeyboardLayoutSnapshot> {
+    let value = data?;
+    let target = value.get("keyboard").unwrap_or(value);
+    let obj = target.as_object()?;
+    let looks_like_keyboard = [
+        "active_index",
+        "active_name",
+        "active_short_code",
+        "layouts",
+        "repeat_delay",
+        "repeat_rate",
+    ]
+    .iter()
+    .any(|key| obj.contains_key(*key));
+    if !looks_like_keyboard {
+        return None;
+    }
+    serde_json::from_value::<KeyboardLayoutSnapshot>(target.clone()).ok()
 }
 
 fn format_focused_window(focused_id: Option<u64>, windows: &[WindowSummary]) -> String {
@@ -1095,6 +1550,8 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                maximized: false,
+                urgent: false,
                 geometry: [12, 42, 1260, 1386],
             }],
             outputs: vec![OutputSummary {
@@ -1119,6 +1576,7 @@ mod tests {
             overview: None,
             compositor_fps: 240,
             compositor_cpu_tenths: 45,
+            ..CompositorSnapshot::default()
         }
     }
 
@@ -1158,6 +1616,8 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                maximized: false,
+                urgent: false,
                 geometry: [0, 0, 800, 600],
             },
             WindowSummary {
@@ -1168,6 +1628,8 @@ mod tests {
                 focused: false,
                 floating: true,
                 fullscreen: false,
+                maximized: false,
+                urgent: false,
                 geometry: [100, 100, 900, 700],
             },
         ];
@@ -1476,6 +1938,385 @@ mod tests {
             format_response(&ControlRequest::WorkflowReload, &empty_ok, false)
                 .expect("workflow reload"),
             "Workflows reloaded"
+        );
+        assert_eq!(
+            format_response(&ControlRequest::ShellRestart, &empty_ok, false)
+                .expect("shell restart default"),
+            "Shell restarted"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::ShellRestart,
+                &ControlResponse::ok("kylver-shell restarted"),
+                false
+            )
+            .expect("shell restart server message"),
+            "kylver-shell restarted"
+        );
+    }
+
+    #[test]
+    fn formats_doctor_report_human_and_json() {
+        use crate::doctor::DoctorCheck;
+
+        let report = DoctorReport::from_checks(vec![
+            DoctorCheck {
+                id: "binaries.required",
+                category: "binaries",
+                status: CheckStatus::Pass,
+                summary: "All 4 required Kylver binaries found and executable".to_owned(),
+                detail: Some("kylver=/usr/bin/kylver".to_owned()),
+                remediation: None,
+            },
+            DoctorCheck {
+                id: "systemd_dbus.compositor_service",
+                category: "systemd_dbus",
+                status: CheckStatus::Warn,
+                summary: "kylver.service omits --external-shell".to_owned(),
+                detail: Some("double-spawn risk".to_owned()),
+                remediation: Some("Add --external-shell to ExecStart=".to_owned()),
+            },
+        ]);
+
+        let human = format_doctor_report(&report, false).expect("human doctor report");
+        assert!(human.contains("Kylver Doctor: WARN (1 pass, 1 warn, 0 fail)"));
+        assert!(human.contains("[binaries]"));
+        assert!(human.contains("PASS  binaries.required"));
+        assert!(human.contains("[systemd_dbus]"));
+        assert!(human.contains("WARN  systemd_dbus.compositor_service"));
+        assert!(human.contains("detail: double-spawn risk"));
+        assert!(human.contains("fix:    Add --external-shell to ExecStart="));
+
+        let json_out = format_doctor_report(&report, true).expect("json doctor report");
+        let parsed: Value = serde_json::from_str(&json_out).expect("valid doctor json");
+        assert_eq!(parsed["overall"], "warn");
+        assert_eq!(parsed["checks"][0]["status"], "pass");
+        assert_eq!(parsed["checks"][1]["status"], "warn");
+        assert_eq!(
+            parsed["checks"][1]["remediation"],
+            "Add --external-shell to ExecStart="
+        );
+    }
+
+    #[test]
+    fn formats_night_light_status_and_actions() {
+        let snap = NightLightSnapshot {
+            enabled: true,
+            active: true,
+            mode: "auto-solar".to_owned(),
+            effective_kelvin: 3400,
+            target_night_kelvin: 3400,
+            hardware_ctm_active: true,
+            yielded_outputs: vec!["DP-1".to_owned()],
+            next_transition_unix: Some(1_742_500_000),
+        };
+        let resp = ControlResponse::ok_data(
+            "night-light",
+            serde_json::to_value(&snap).expect("serialize night light snapshot"),
+        );
+        let req = ControlRequest::NightLight {
+            command: NightLightCommand::Get,
+        };
+        let human = format_response(&req, &resp, false).expect("human night-light status");
+        assert!(human.contains("State:       on (active)"));
+        assert!(human.contains("Mode:        auto-solar"));
+        assert!(human.contains("Temperature: 3400K (target: 3400K)"));
+        assert!(human.contains("Backend:     hardware CTM"));
+        assert!(human.contains("Yielded:     DP-1"));
+        assert!(human.contains("Next Change: unix 1742500000"));
+
+        let json_out = format_response(&req, &resp, true).expect("json night-light status");
+        let parsed: ControlResponse = serde_json::from_str(&json_out).expect("valid json");
+        assert_eq!(parsed, resp);
+
+        let empty_ok = ControlResponse::Ok {
+            message: None,
+            data: None,
+        };
+        assert_eq!(
+            format_response(
+                &ControlRequest::NightLight {
+                    command: NightLightCommand::On,
+                },
+                &empty_ok,
+                false
+            )
+            .expect("night-light on"),
+            "Night Light enabled"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::NightLight {
+                    command: NightLightCommand::Off,
+                },
+                &empty_ok,
+                false
+            )
+            .expect("night-light off"),
+            "Night Light disabled"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::NightLight {
+                    command: NightLightCommand::Toggle,
+                },
+                &empty_ok,
+                false
+            )
+            .expect("night-light toggle"),
+            "Toggled Night Light"
+        );
+    }
+
+    #[test]
+    fn formats_lock_dpms_and_status_session_state() {
+        let status_snap = CompositorSnapshot {
+            wayland_display: "wayland-2".to_owned(),
+            active_workspace: 1,
+            active_layout: "master".to_owned(),
+            theme_name: "kylver-dark".to_owned(),
+            roundness_percent: 100,
+            locked: true,
+            dpms_on: false,
+            ..CompositorSnapshot::default()
+        };
+        let status_resp = ControlResponse::ok_data(
+            "status",
+            serde_json::to_value(&status_snap).expect("serialize snapshot"),
+        );
+        let rendered_status =
+            format_response(&ControlRequest::Status, &status_resp, false).expect("format status");
+        assert!(rendered_status.contains("Session:    locked (DPMS: off)"));
+
+        let lock_req = ControlRequest::Lock {
+            action: LockAction::Status,
+        };
+        let lock_resp = ControlResponse::ok_data(
+            "lock-status",
+            json!({
+                "locked": true,
+                "phase": "locked",
+                "secure": true,
+                "dpms_on": true,
+            }),
+        );
+        let rendered_lock =
+            format_response(&lock_req, &lock_resp, false).expect("format lock status");
+        assert!(rendered_lock.contains("Locked:     yes (phase: locked, secure: yes)"));
+        assert!(rendered_lock.contains("DPMS:       on"));
+
+        let unlocked_resp = ControlResponse::ok_data(
+            "lock-status",
+            json!({
+                "locked": false,
+                "phase": "unlocked",
+                "secure": false,
+                "dpms_on": true,
+            }),
+        );
+        let rendered_unlocked =
+            format_response(&lock_req, &unlocked_resp, false).expect("format unlocked status");
+        assert!(rendered_unlocked.contains("Locked:     no (phase: unlocked)"));
+
+        let dpms_req = ControlRequest::Dpms {
+            action: DpmsAction::Status,
+            output: Some("DP-2".to_owned()),
+        };
+        let dpms_resp = ControlResponse::ok_data(
+            "dpms-status",
+            json!({
+                "dpms_on": false,
+                "output": "DP-2",
+            }),
+        );
+        let rendered_dpms =
+            format_response(&dpms_req, &dpms_resp, false).expect("format dpms status");
+        assert_eq!(rendered_dpms, "DPMS:       off (output: DP-2)");
+
+        let dpms_global = ControlResponse::ok_data("dpms-status", json!({ "dpms_on": true }));
+        let rendered_global = format_response(
+            &ControlRequest::Dpms {
+                action: DpmsAction::Status,
+                output: None,
+            },
+            &dpms_global,
+            false,
+        )
+        .expect("format global dpms status");
+        assert_eq!(rendered_global, "DPMS:       on");
+    }
+
+    #[test]
+    fn formats_input_status_devices_and_layout_responses() {
+        use kylver_protocol::ipc::{CursorSnapshot, XkbLayoutEntry};
+
+        let snapshot = InputSnapshot {
+            keyboard: KeyboardLayoutSnapshot {
+                active_index: 1,
+                active_name: "German".to_owned(),
+                active_short_code: "DE".to_owned(),
+                layouts: vec![
+                    XkbLayoutEntry {
+                        index: 0,
+                        code: "us".to_owned(),
+                        variant: String::new(),
+                        name: "English (US)".to_owned(),
+                        short_code: "US".to_owned(),
+                    },
+                    XkbLayoutEntry {
+                        index: 1,
+                        code: "de".to_owned(),
+                        variant: "nodeadkeys".to_owned(),
+                        name: "German".to_owned(),
+                        short_code: "DE".to_owned(),
+                    },
+                ],
+                model: "pc105".to_owned(),
+                options: "grp:win_space_toggle".to_owned(),
+                repeat_delay: 250,
+                repeat_rate: 35,
+            },
+            cursor: CursorSnapshot {
+                theme: "Adwaita".to_owned(),
+                size: 24,
+            },
+            devices: vec![
+                InputDeviceSummary {
+                    sysname: "event3".to_owned(),
+                    name: "AT Translated Set 2".to_owned(),
+                    kind: "keyboard".to_owned(),
+                    vendor_id: 0x0001,
+                    product_id: 0x0001,
+                    tap_supported: false,
+                    natural_scroll_supported: false,
+                    mapped_output: None,
+                },
+                InputDeviceSummary {
+                    sysname: "event7".to_owned(),
+                    name: "ELAN Touchscreen".to_owned(),
+                    kind: "touch".to_owned(),
+                    vendor_id: 0x04f3,
+                    product_id: 0x2a1c,
+                    tap_supported: false,
+                    natural_scroll_supported: false,
+                    mapped_output: Some("eDP-1".to_owned()),
+                },
+                InputDeviceSummary {
+                    sysname: "event9".to_owned(),
+                    name: "Virtual Pointer".to_owned(),
+                    kind: "pointer".to_owned(),
+                    vendor_id: 0,
+                    product_id: 0,
+                    tap_supported: false,
+                    natural_scroll_supported: true,
+                    mapped_output: None,
+                },
+            ],
+        };
+
+        let status_req = ControlRequest::Input {
+            command: InputCommand::Status,
+        };
+        let status_resp = ControlResponse::ok_data(
+            "input-status",
+            serde_json::to_value(&snapshot).expect("serialize input snapshot"),
+        );
+        let status_human =
+            format_response(&status_req, &status_resp, false).expect("human input status");
+        assert!(status_human.contains("Keyboard:   German [DE] (index 1; layouts: US, DE)"));
+        assert!(status_human.contains("Repeat:     250ms delay, 35 cps"));
+        assert!(status_human.contains("Model:      pc105"));
+        assert!(status_human.contains("Options:    grp:win_space_toggle"));
+        assert!(status_human.contains("Cursor:     Adwaita (24px)"));
+        assert!(status_human.contains("Devices:    3"));
+        assert!(status_human.contains("SYSNAME  KIND      NAME                 VID:PID    OUTPUT"));
+        assert!(status_human.contains("event7   touch     ELAN Touchscreen     04f3:2a1c  eDP-1"));
+        assert!(status_human.contains("event9   pointer   Virtual Pointer      -          -"));
+
+        let status_json =
+            format_response(&status_req, &status_resp, true).expect("json input status");
+        let parsed: ControlResponse = serde_json::from_str(&status_json).expect("valid json");
+        assert_eq!(parsed, status_resp);
+
+        // Devices table (both top-level array and wrapped object, plus empty list)
+        let devices_req = ControlRequest::Input {
+            command: InputCommand::Devices,
+        };
+        let devices_resp = ControlResponse::ok_data(
+            "devices",
+            serde_json::to_value(&snapshot.devices).expect("serialize devices"),
+        );
+        let devices_table =
+            format_response(&devices_req, &devices_resp, false).expect("devices table");
+        assert!(
+            devices_table
+                .starts_with("SYSNAME  KIND      NAME                 VID:PID    OUTPUT\n")
+        );
+        assert!(devices_table.contains("event3   keyboard  AT Translated Set 2  0001:0001  -"));
+
+        let wrapped_devices = ControlResponse::ok_data("devices", json!({ "devices": [] }));
+        assert_eq!(
+            format_response(&devices_req, &wrapped_devices, false).expect("empty devices"),
+            "No input devices detected."
+        );
+
+        // Layout get
+        let layout_get_req = ControlRequest::Input {
+            command: InputCommand::LayoutGet,
+        };
+        let layout_get_resp = ControlResponse::ok_data(
+            "layout",
+            serde_json::to_value(&snapshot.keyboard).expect("serialize keyboard snapshot"),
+        );
+        let layout_human =
+            format_response(&layout_get_req, &layout_get_resp, false).expect("layout get");
+        assert!(layout_human.contains("Active:     German [DE] (index 1)"));
+        assert!(layout_human.contains("Layouts:    2"));
+        assert!(layout_human.contains("INDEX  CODE  VARIANT     SHORT  NAME          STATE"));
+        assert!(layout_human.contains("1      de    nodeadkeys  DE     German        active"));
+
+        // Layout next without explicit message uses KeyboardLayoutSnapshot data
+        let layout_next_req = ControlRequest::Input {
+            command: InputCommand::LayoutNext,
+        };
+        let layout_next_resp = ControlResponse::Ok {
+            message: None,
+            data: Some(serde_json::to_value(&snapshot.keyboard).expect("serialize keyboard")),
+        };
+        assert_eq!(
+            format_response(&layout_next_req, &layout_next_resp, false).expect("layout next"),
+            "Active layout: German [DE] (index 1)"
+        );
+
+        // Default confirmations when server omits message and data
+        let empty_ok = ControlResponse::Ok {
+            message: None,
+            data: None,
+        };
+        assert_eq!(
+            format_response(
+                &ControlRequest::Input {
+                    command: InputCommand::Reload,
+                },
+                &empty_ok,
+                false
+            )
+            .expect("input reload"),
+            "Input configuration reloaded"
+        );
+        assert_eq!(
+            format_response(
+                &ControlRequest::Input {
+                    command: InputCommand::CursorSet {
+                        theme: Some("breeze".to_owned()),
+                        size: Some(32),
+                    },
+                },
+                &empty_ok,
+                false
+            )
+            .expect("cursor set"),
+            "Cursor settings updated"
         );
     }
 }

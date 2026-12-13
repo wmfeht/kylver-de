@@ -10,6 +10,7 @@
 //! clipboard history, idle inhibition, IANA timezone/solar/lunar helpers, bounded HTTP/process
 //! I/O, and bounded image thumbnails) without linking GPU, Smithay, Rune, or Luau crates.
 
+pub mod autostart;
 pub mod bluetooth;
 pub mod clipboard_history;
 pub mod clock;
@@ -26,13 +27,17 @@ pub mod media;
 pub mod monitor;
 pub mod network;
 pub mod notifications;
+pub mod pam;
 pub mod pipewire;
+pub mod polkit;
+pub mod portal_picker;
 pub mod power;
 pub mod theme;
 pub mod thumbnails;
 pub mod tray;
 pub mod tz;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +48,13 @@ use kylver_protocol::ipc::{CaptureEventPayload, CaptureStatusSnapshot, Composito
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use autostart::{
+    AutostartEntry, AutostartSource, NewAutostartSpec, create_autostart_entry,
+    create_autostart_entry_in, default_system_autostart_dirs, default_user_autostart_dir,
+    is_applicable_to_kylver, list_autostart_entries, list_autostart_entries_in,
+    remove_autostart_entry, remove_autostart_entry_in, set_autostart_enabled,
+    set_autostart_enabled_in, validate_autostart_id,
+};
 pub use bluetooth::{BluetoothAdapter, BluetoothDevice, BluetoothService, BluetoothSnapshot};
 pub use clipboard_history::{
     ClipboardEntry, ClipboardEntryType, ClipboardHistoryPaths, ClipboardHistoryService,
@@ -53,14 +65,19 @@ pub use clock::{
 };
 pub use compositor::{KylverCompositorSnapshot, layout_icon_for};
 pub use config::{
-    BarBackgroundMode, BarConfig, BarEdge, BarLayoutConfig, BarPosition, BarZone,
-    DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y, DEFAULT_LAUNCHER_BACKDROP_DIM,
-    DEFAULT_LAUNCHER_TOP_INSET_PX, DEFAULT_MAX_RECENT, DEFAULT_SCROLLBAR_HOVER_WIDTH,
-    ExtensionsConfig, GeneralConfig, IdleConfig, LauncherConfig, LauncherLayout,
-    MAX_BAR_HEIGHT_SCALE, MAX_FLOATING_MARGIN, MAX_IDLE_TIMEOUT_SECS, MAX_LAUNCHER_BACKDROP_DIM,
-    MAX_LAUNCHER_TOP_INSET_PX, MAX_RECENT_LIMIT, MAX_SCROLLBAR_HOVER_WIDTH, MIN_BAR_HEIGHT_SCALE,
-    MIN_SCROLLBAR_HOVER_WIDTH, PinnedLayout, ScrollbarsConfig, ShellConfig,
-    default_shell_config_path, kylver_cache_dir, kylver_config_dir, kylver_state_dir,
+    AudioPreferencesConfig, BarBackgroundMode, BarConfig, BarEdge, BarLayoutConfig, BarPosition,
+    BarZone, DEFAULT_DPMS_SECS, DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y,
+    DEFAULT_IDLE_DIM_PERCENT, DEFAULT_LAUNCHER_BACKDROP_DIM, DEFAULT_LAUNCHER_TOP_INSET_PX,
+    DEFAULT_MAX_RECENT, DEFAULT_POWER_CHARGE_LIMIT_PCT, DEFAULT_SCROLLBAR_HOVER_WIDTH,
+    DEFAULT_SUSPEND_SECS, ExtensionsConfig, GeneralConfig, IdleConfig, LauncherConfig,
+    LauncherLayout, LidCloseAction, LockConfig, LockScreenConfig, MAX_BAR_HEIGHT_SCALE,
+    MAX_FLOATING_MARGIN, MAX_IDLE_DIM_PERCENT, MAX_IDLE_TIMEOUT_SECS, MAX_LAUNCHER_BACKDROP_DIM,
+    MAX_LAUNCHER_TOP_INSET_PX, MAX_POWER_CHARGE_LIMIT_PCT, MAX_RECENT_LIMIT,
+    MAX_SCROLLBAR_HOVER_WIDTH, MIN_BAR_HEIGHT_SCALE, MIN_IDLE_DIM_PERCENT,
+    MIN_POWER_CHARGE_LIMIT_PCT, MIN_SCROLLBAR_HOVER_WIDTH, PinnedLayout, PowerButtonAction,
+    PowerPolicyConfig, PowerTriggerAction, SYSTEM_SHELL_CONFIG_PATH, ScrollbarsConfig, ShellConfig,
+    SystemBellMode, default_shell_config_path, kylver_cache_dir, kylver_config_dir,
+    kylver_state_dir, merge_toml_tables, shell_config_layers_for_env,
 };
 pub use editor::{
     EditorTarget, OpenEditorOutcome, ResolvedEditor, detect_editor_display_name, open_in_editor,
@@ -86,13 +103,38 @@ pub use io_host::{
     TcpSocketManager, UnixSocketManager,
 };
 pub use launcher::{
-    AppBadge, BuiltInMenuRoute, DesktopApp, DisplayRow, LauncherActionKind, LauncherSnapshot,
-    MenuItem, MenuKind, MenuTree, OpenWindowEntry, PinEntry, PinStore, PinTarget, PinnedChild,
-    PowerActionKind, RecentFile, ResolvedRoute, RowSection,
+    AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, CALCULATOR_PROVIDER_ID,
+    CALCULATOR_PROVIDER_PRIORITY, CALCULATOR_RESULT_SCORE, COMMAND_RUNNER_PROVIDER_ID,
+    COMMAND_RUNNER_PROVIDER_PRIORITY, CalcResult, CalculatorProvider, CommandHistoryEntry,
+    CommandHistoryStore, CommandRunnerProvider, DEFAULT_PROVIDER_PRIORITY, DesktopApp, DisplayRow,
+    LauncherActionKind, LauncherSnapshot, MAX_COMMAND_HISTORY, MAX_EXPRESSION_BYTES,
+    MAX_RECURSION_DEPTH, MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuItem, MenuKind,
+    MenuTree, MenuTreeProvider, OPEN_WINDOW_PROVIDER_ID, OPEN_WINDOW_PROVIDER_PRIORITY,
+    OpenWindowEntry, OpenWindowProvider, PathExecutableIndex, PinEntry, PinStore, PinTarget,
+    PinnedChild, PowerActionKind, ProviderRegistry, RECENT_FILE_PROVIDER_ID,
+    RECENT_FILE_PROVIDER_PRIORITY, RecentFile, RecentFileProvider, ResolvedRoute, RowSection,
+    SearchContext, SearchProvider, build_command_line_with_env, build_command_runner_rows,
+    built_in_registry, default_command_history_path, evaluate_expression,
+    parse_command_runner_query, scan_path_executables, scan_path_executables_from,
+    spawn_command_line_with_env,
 };
 pub use media::{MediaService, MediaSnapshot, MprisPlayer, PlaybackStatus};
 pub use monitor::{
-    BacklightStatus, adjust_backlight_percent, read_backlight_status, set_backlight_percent,
+    BacklightStatus, BrightnessBackend, DEFAULT_BRIGHTNESS_CACHE_TTL,
+    DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE, DEFAULT_BRIGHTNESS_WRITE_HOLDOFF, DEFAULT_DDCUTIL_TIMEOUT,
+    DEFAULT_MONITOR_WRITE_DEBOUNCE, DdcBrightnessProvider, DdcDetectedDisplay, DdcError, DdcFuture,
+    DdcTransport, DdcWriteDebouncer, DdcutilTransport, DisplayBrightnessInfo, I2cDeviceAccess,
+    InMemoryDdcTransport, KbdBacklightStatus, MonitorBrightnessEntry, MonitorBrightnessService,
+    MonitorSnapshot, OutputBrightnessHint, OutputDescriptor, UPOWER_KBD_BACKLIGHT_BUS_NAME,
+    UPOWER_KBD_BACKLIGHT_INTERFACE, UPOWER_KBD_BACKLIGHT_OBJECT_PATH, adjust_backlight_percent,
+    adjust_backlight_percent_in, adjust_kbd_backlight_percent, adjust_kbd_backlight_percent_in,
+    discover_connector_i2c_buses, discover_connector_i2c_buses_in, is_internal_connector,
+    match_detected_display_bus, parse_ddcutil_detect_terse, parse_ddcutil_getvcp_terse,
+    probe_i2c_access, probe_i2c_access_in, read_all_monitor_brightness,
+    read_all_monitor_brightness_in, read_backlight_status, read_backlight_status_in,
+    read_kbd_backlight_status, read_kbd_backlight_status_in, set_backlight_percent,
+    set_backlight_percent_in, set_kbd_backlight_percent, set_kbd_backlight_percent_in,
+    set_kbd_backlight_via_upower, set_monitor_brightness, set_monitor_brightness_in,
 };
 pub use network::{
     ConnectivityState, NetworkDeviceInfo, NetworkKind, NetworkService, NetworkSnapshot,
@@ -104,23 +146,54 @@ pub use notifications::{
     NotificationService, NotificationSnapshot, NotificationUrgency, NotificationsConfig,
     NotifyOutcome,
 };
+pub use pam::{
+    ACCOUNTS_SERVICE_ICONS_DIR, DEFAULT_PAM_DIR, DEFAULT_PAM_SERVICE, FALLBACK_PAM_SERVICE,
+    INITIAL_SECRET_CAPACITY, MockPamAuthenticator, PamAuthRequest, PamAuthResponse, PamAuthResult,
+    PamAuthWorker, PamAuthenticator, PamWorkerSubmitError, SecretBuffer, SystemPamAuthenticator,
+    current_display_name, current_username, discover_user_avatar, discover_user_avatar_in,
+    is_pam_service_configured, is_pam_service_configured_in, map_pam_status,
+    parse_gecos_display_name, resolve_pam_service, resolve_pam_service_in, resolve_username_with,
+    zeroize_bytes,
+};
 pub use pipewire::{
     AudioDevice, AudioStream, AudioStreamDirection, MicPeakSnapshot, PipeWireNode, PipeWireService,
     PipeWireSnapshot,
 };
+pub use polkit::{
+    DEFAULT_POLKIT_HELPER_PATH, DEFAULT_UDISKSCTL_PROGRAM, DRIVE_UNLOCK_ACTION_ID, HelperLine,
+    POLKIT_AGENT_INTERFACE, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_INTERFACE, POLKIT_AUTHORITY_PATH,
+    POLKIT_BUS_NAME, POLKIT_HELPER_CANDIDATE_PATHS, POLKIT_HELPER_ENV_VAR, PolkitAgent,
+    PolkitDbusError, PolkitHelperConfig, PolkitIdentity, PolkitPrompt, PolkitPromptKind,
+    PolkitPromptStatus, PolkitSnapshot, SecretBytes, SubmitOutcome, lookup_username_by_uid,
+    parse_helper_line, parse_polkit_identities, parse_username_from_passwd,
+    resolve_polkit_helper_path, resolve_polkit_helper_path_with, validate_block_device_path,
+    validate_polkit_cookie, validate_polkit_username,
+};
+pub use portal_picker::{
+    PORTAL_PICKER_BUS_NAME, PORTAL_PICKER_INTERFACE, PORTAL_PICKER_OBJECT_PATH, PortalCandidate,
+    PortalPickerDbusError, PortalPickerOptions, PortalPickerReply, PortalPickerRequest,
+    PortalPickerService, PortalPickerSnapshot, PortalSourceKind, parse_pick_sources_payload,
+    validate_request_id,
+};
 pub use power::{
-    BatterySnapshot, BatteryState, BatteryUsageHistory, BatteryUsageSample, HourlyBatteryBucket,
-    PowerProfileSnapshot, PowerService, PowerSnapshot,
+    BatterySnapshot, BatteryState, BatteryUsageHistory, BatteryUsageSample, ChargeLimitSnapshot,
+    DEFAULT_CHARGE_LIMIT_PERCENT, HourlyBatteryBucket, LOGIND_BUS_NAME, LOGIND_MANAGER_INTERFACE,
+    LOGIND_OBJECT_PATH, MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT, PowerCapabilities,
+    PowerProfileSnapshot, PowerService, PowerSnapshot, SessionPowerAction,
+    default_charge_limit_state_path, logind_can_result_is_allowed, read_charge_limit,
+    read_charge_limit_in, write_charge_limit_in,
 };
 pub use theme::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_THEME_PATH,
-    SYSTEM_THEMES_DIR, SYSTEM_WALLPAPERS_DIR, SemanticTokens, ThemeOverride, ThemeService,
-    ThemeSnapshot, ThemeStore, ThemeWallpaperSelection, WallpaperCatalogEntry, WallpaperEntry,
-    WallpaperFit, WallpaperState, available_theme_names_in_dirs, bundled_preset_names,
+    SYSTEM_THEMES_DIR, SYSTEM_WALLPAPERS_DIR, SemanticTokens, ThemeCatalogEntry, ThemeCatalogInfo,
+    ThemeCurrentInfo, ThemeOverride, ThemePaletteSummary, ThemeService, ThemeSnapshot, ThemeStore,
+    ThemeWallpaperSelection, WallpaperCatalogEntry, WallpaperEntry, WallpaperFit, WallpaperState,
+    available_theme_catalog_in_dirs, available_theme_names_in_dirs, bundled_preset_names,
     bundled_presets, default_themes_dirs, default_wallpaper_dirs, discover_wallpapers_in_dirs,
-    is_supported_wallpaper_path, pictures_wallpapers_dir, preset_by_name, resolve_theme_default,
-    resolve_theme_in_dirs, user_theme_path, user_themes_dir, user_wallpaper_state_path,
-    user_wallpapers_dir,
+    format_theme_display_name, is_supported_wallpaper_path, normalize_theme_slug,
+    pictures_wallpapers_dir, preset_by_name, resolve_theme_default, resolve_theme_in_dirs,
+    user_theme_path, user_themes_dir, user_wallpaper_state_path, user_wallpapers_dir,
+    validate_theme_slug,
 };
 pub use thumbnails::{GenerationOutcome, ThumbnailManager, ThumbnailReady};
 pub use tray::{TrayItem, TrayMenuItem, TrayPixmapMeta, TrayService, TraySnapshot, TrayStatus};
@@ -180,6 +253,9 @@ pub enum ServiceError {
     /// Invalid arguments passed to a service action or host helper.
     #[error("invalid arguments: {0}")]
     InvalidArgs(String),
+    /// Operation failed due to missing OS or sysfs permissions.
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
 }
 
 /// Identifies a single reactive data domain inside [`ShellSnapshot`].
@@ -218,11 +294,19 @@ pub enum ServiceSlice {
     Notifications,
     /// Native compositor screenshot and screen recording status & recent captures.
     Capture,
+    /// Per-connector display brightness (sysfs backlight and external DDC/CI monitors).
+    Monitors,
+    /// Reactive display/keyboard backlight and Night Light state (`monitor.changed`).
+    Monitor,
+    /// Native PolicyKit1 authentication agent and LUKS drive unlock prompts.
+    Polkit,
+    /// Session D-Bus XDG Desktop Portal ScreenCast source picker requests.
+    PortalPicker,
 }
 
 impl ServiceSlice {
     /// All reactive domains in canonical order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 20] = [
         Self::Compositor,
         Self::Theme,
         Self::Clock,
@@ -239,6 +323,10 @@ impl ServiceSlice {
         Self::Clipboard,
         Self::Notifications,
         Self::Capture,
+        Self::Monitors,
+        Self::Monitor,
+        Self::Polkit,
+        Self::PortalPicker,
     ];
 }
 
@@ -277,6 +365,14 @@ pub struct SliceRevisions {
     pub notifications: u64,
     /// Revision counter for [`ServiceSlice::Capture`].
     pub capture: u64,
+    /// Revision counter for [`ServiceSlice::Monitors`].
+    pub monitors: u64,
+    /// Revision counter for [`ServiceSlice::Monitor`].
+    pub monitor: u64,
+    /// Revision counter for [`ServiceSlice::Polkit`].
+    pub polkit: u64,
+    /// Revision counter for [`ServiceSlice::PortalPicker`].
+    pub portal_picker: u64,
 }
 
 impl SliceRevisions {
@@ -300,6 +396,10 @@ impl SliceRevisions {
             clipboard: 1,
             notifications: 1,
             capture: 1,
+            monitors: 1,
+            monitor: 1,
+            polkit: 1,
+            portal_picker: 1,
         }
     }
 
@@ -322,6 +422,10 @@ impl SliceRevisions {
             ServiceSlice::Clipboard => &mut self.clipboard,
             ServiceSlice::Notifications => &mut self.notifications,
             ServiceSlice::Capture => &mut self.capture,
+            ServiceSlice::Monitors => &mut self.monitors,
+            ServiceSlice::Monitor => &mut self.monitor,
+            ServiceSlice::Polkit => &mut self.polkit,
+            ServiceSlice::PortalPicker => &mut self.portal_picker,
         };
         *slot = slot.saturating_add(1);
     }
@@ -346,6 +450,10 @@ impl SliceRevisions {
             ServiceSlice::Clipboard => self.clipboard,
             ServiceSlice::Notifications => self.notifications,
             ServiceSlice::Capture => self.capture,
+            ServiceSlice::Monitors => self.monitors,
+            ServiceSlice::Monitor => self.monitor,
+            ServiceSlice::Polkit => self.polkit,
+            ServiceSlice::PortalPicker => self.portal_picker,
         }
     }
 
@@ -435,6 +543,14 @@ pub struct ShellSnapshot {
     pub notifications: NotificationSnapshot,
     /// Native compositor screen & video capture status and recent captures.
     pub capture: CaptureServiceSnapshot,
+    /// Per-connector display brightness state (sysfs backlights and external DDC/CI displays).
+    pub brightness_by_connector: BTreeMap<String, DisplayBrightnessInfo>,
+    /// Reactive display/keyboard backlight and Night Light state.
+    pub monitor: MonitorSnapshot,
+    /// Native PolicyKit1 authentication agent registration status and active/queued prompts.
+    pub polkit: PolkitSnapshot,
+    /// Session D-Bus ScreenCast source picker active request and queue depth.
+    pub portal_picker: PortalPickerSnapshot,
     /// Per-slice monotonic revision counters.
     pub slices: SliceRevisions,
     /// Global monotonically increasing snapshot revision.
@@ -445,10 +561,19 @@ pub struct ShellSnapshot {
 /// custom environments.
 #[derive(Clone, Debug, Default)]
 pub struct ServicePaths {
-    /// Optional `shell.toml` configuration path.
+    /// Ascending-precedence system/data `shell.toml` layers loaded before [`Self::shell_config`]
+    /// (e.g. `/usr/share/kylver/shell.toml`, `/usr/local/share/kylver/shell.toml`,
+    /// `~/.local/share/kylver/shell.toml` in live mode).
+    pub system_shell_configs: Vec<PathBuf>,
+    /// Optional per-user `shell.toml` configuration path (`~/.config/kylver/shell.toml` in live
+    /// mode). Writes always target only this path.
     pub shell_config: Option<PathBuf>,
-    /// Optional immutable system `theme.toml` path.
+    /// Optional immutable primary system `theme.toml` path.
     pub system_theme: Option<PathBuf>,
+    /// Ascending-precedence system/data `theme.toml` layers loaded before [`Self::user_theme`].
+    pub system_themes: Vec<PathBuf>,
+    /// Ascending-precedence named `themes/` search directories.
+    pub themes_dirs: Vec<PathBuf>,
     /// Optional per-user `theme.toml` path.
     pub user_theme: Option<PathBuf>,
     /// Optional per-user `pins.toml` path.
@@ -466,21 +591,42 @@ pub struct ServicePaths {
     /// Optional Kylver cache directory (`~/.cache/kylver` in live mode).
     pub cache_dir: Option<PathBuf>,
     /// Wallpaper search directories (Kylver-only: `~/.config/kylver/wallpapers`,
-    /// `~/Pictures/Wallpapers`, `/usr/share/kylver/wallpapers` in live mode).
+    /// `~/Pictures/Wallpapers`, `~/.local/share/kylver/wallpapers`, and `$XDG_DATA_DIRS`
+    /// `kylver/wallpapers` in live mode).
     pub wallpaper_dirs: Vec<PathBuf>,
     /// Optional Fcitx5 profile path (`~/.config/fcitx5/profile` in live mode).
     pub fcitx5_profile: Option<PathBuf>,
+    /// Optional command-runner history file (`~/.local/state/kylver/command-history.json` in live
+    /// mode).
+    pub command_history: Option<PathBuf>,
+    /// Directories scanned for `$PATH` executable completions in the `>` command runner.
+    pub path_dirs: Vec<PathBuf>,
 }
 
 impl ServicePaths {
     /// Builds paths pointing at the live Linux desktop environment (`~/.config/kylver/*`,
-    /// `~/.local/state/kylver`, `~/.cache/kylver`, `/usr/share/kylver/theme.toml`, standard XDG
-    /// application/icon/recent locations).
+    /// `~/.local/state/kylver`, `~/.cache/kylver`, `$XDG_DATA_DIRS` / `$XDG_DATA_HOME`
+    /// `kylver/{shell.toml,theme.toml,themes,wallpapers}`, and standard XDG application/icon/recent
+    /// locations).
     #[must_use]
     pub fn live() -> Self {
+        let env = kylver_tokens::XdgEnv::from_env();
+        let system_shell_configs = kylver_tokens::kylver_data_file_candidates(&env, "shell.toml");
+        let system_themes = kylver_tokens::kylver_data_file_candidates(&env, "theme.toml");
+        let themes_dirs = kylver_tokens::loader::default_themes_dirs_with_env(&env);
+        let path_dirs = std::env::var_os("PATH")
+            .map(|raw| {
+                std::env::split_paths(&raw)
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
+            system_shell_configs,
             shell_config: default_shell_config_path(),
             system_theme: Some(PathBuf::from(SYSTEM_THEME_PATH)),
+            system_themes,
+            themes_dirs,
             user_theme: user_theme_path(),
             pins: launcher::default_pins_path(),
             recent_xbel: Some(launcher::default_recent_xbel_path()),
@@ -491,6 +637,8 @@ impl ServicePaths {
             cache_dir: kylver_cache_dir(),
             wallpaper_dirs: default_wallpaper_dirs(),
             fcitx5_profile: Some(fcitx5::default_profile_path()),
+            command_history: launcher::default_command_history_path(),
+            path_dirs,
         }
     }
 
@@ -498,8 +646,11 @@ impl ServicePaths {
     #[must_use]
     pub fn in_dir(root: &Path) -> Self {
         Self {
+            system_shell_configs: vec![root.join("system/shell.toml")],
             shell_config: Some(root.join("config/shell.toml")),
             system_theme: Some(root.join("system/theme.toml")),
+            system_themes: vec![root.join("system/theme.toml")],
+            themes_dirs: vec![root.join("system/themes"), root.join("config/themes")],
             user_theme: Some(root.join("config/theme.toml")),
             pins: Some(root.join("config/pins.toml")),
             recent_xbel: Some(root.join("data/recently-used.xbel")),
@@ -510,6 +661,8 @@ impl ServicePaths {
             cache_dir: Some(root.join("cache")),
             wallpaper_dirs: vec![root.join("config/wallpapers")],
             fcitx5_profile: Some(root.join("config/fcitx5/profile")),
+            command_history: Some(root.join("state/command-history.json")),
+            path_dirs: vec![root.join("bin")],
         }
     }
 
@@ -517,8 +670,11 @@ impl ServicePaths {
     #[must_use]
     pub fn offline() -> Self {
         Self {
+            system_shell_configs: Vec::new(),
             shell_config: None,
             system_theme: None,
+            system_themes: Vec::new(),
+            themes_dirs: Vec::new(),
             user_theme: None,
             pins: None,
             recent_xbel: None,
@@ -529,7 +685,23 @@ impl ServicePaths {
             cache_dir: None,
             wallpaper_dirs: Vec::new(),
             fcitx5_profile: None,
+            command_history: None,
+            path_dirs: Vec::new(),
         }
+    }
+
+    /// Returns all `shell.toml` layer paths in ascending precedence order
+    /// ([`Self::system_shell_configs`] followed by [`Self::shell_config`], deduplicated).
+    #[must_use]
+    pub fn shell_config_layers(&self) -> Vec<PathBuf> {
+        let mut layers = self.system_shell_configs.clone();
+        if let Some(user_path) = self.shell_config.as_ref() {
+            if let Some(pos) = layers.iter().position(|existing| existing == user_path) {
+                layers.remove(pos);
+            }
+            layers.push(user_path.clone());
+        }
+        layers
     }
 }
 
@@ -611,6 +783,11 @@ struct ServiceHubInner {
     fcitx5: Fcitx5Service,
     clipboard: ClipboardHistoryService,
     idle: IdleService,
+    monitors: MonitorBrightnessService,
+    backlight_root: RwLock<Option<PathBuf>>,
+    leds_root: RwLock<Option<PathBuf>>,
+    polkit: PolkitAgent,
+    portal_picker: PortalPickerService,
     thumbnails: ThumbnailManager,
     paths: ServicePaths,
     running: Arc<AtomicBool>,
@@ -627,6 +804,9 @@ impl ServiceHubInner {
         self.bluetooth.stop();
         self.idle.stop();
         self.fcitx5.stop();
+        self.monitors.stop();
+        self.polkit.cancel_all();
+        self.portal_picker.stop();
         self.notifications.stop();
         self.clipboard.stop_watchers();
         self.thumbnails.shutdown();
@@ -708,16 +888,27 @@ impl ServiceHubInner {
     }
 
     fn reload_config(&self) -> ShellConfig {
-        let Some(path) = self.paths.shell_config.as_deref() else {
+        let layers = self.paths.shell_config_layers();
+        if layers.is_empty() {
             return self.snapshot().config;
-        };
-        let next = match ShellConfig::load_from_path(path) {
+        }
+        if let Some(user_path) = self.paths.shell_config.as_deref()
+            && user_path.is_file()
+            && let Err(err) = ShellConfig::load_from_path(user_path)
+        {
+            tracing::warn!(
+                path = %user_path.display(),
+                error = %err,
+                "ignoring invalid shell.toml during reload"
+            );
+            return self.snapshot().config;
+        }
+        let next = match ShellConfig::load_layered(&layers) {
             Ok(cfg) => cfg,
             Err(err) => {
                 tracing::warn!(
-                    path = %path.display(),
                     error = %err,
-                    "ignoring invalid shell.toml during reload"
+                    "ignoring invalid layered shell.toml during reload"
                 );
                 return self.snapshot().config;
             }
@@ -776,9 +967,39 @@ impl ServiceHubInner {
         Ok(next)
     }
 
+    fn preview_theme_preset(&self, slug: Option<&str>) -> Result<ThemeSnapshot, ServiceError> {
+        let next = self.theme.preview_theme_preset(slug)?;
+        self.mutate_slice(ServiceSlice::Theme, |snap| {
+            if snap.theme != next {
+                snap.theme = next.clone();
+                true
+            } else {
+                false
+            }
+        });
+        Ok(next)
+    }
+
+    fn remove_user_theme(&self, slug: &str) -> Result<(), ServiceError> {
+        self.theme.remove_user_theme(slug)?;
+        let next = self.theme.snapshot();
+        self.mutate_slice(ServiceSlice::Theme, |snap| {
+            snap.theme = next.clone();
+            true
+        });
+        self.refresh_launcher();
+        Ok(())
+    }
+
     fn refresh_launcher(&self) {
         let max_recent = self.snapshot().config.launcher.max_recent;
         let theme_names = self.theme.available_themes();
+        let disk_command_history = self
+            .paths
+            .command_history
+            .as_deref()
+            .map(CommandHistoryStore::load_from_path);
+        let path_executables = scan_path_executables_from(&self.paths.path_dirs);
         let mut next = LauncherSnapshot::load_from_with_themes(
             &self.paths.app_dirs,
             self.paths.pins.as_deref(),
@@ -787,6 +1008,10 @@ impl ServiceHubInner {
             &[],
             Some(&self.icon_cache),
             &theme_names,
+        )
+        .with_command_runner_data(
+            disk_command_history.clone().unwrap_or_default(),
+            path_executables,
         );
         self.mutate_slice(ServiceSlice::Launcher, |snap| {
             // Sync open_windows from the live compositor snapshot under the write lock so
@@ -797,6 +1022,9 @@ impl ServiceHubInner {
                 .iter()
                 .map(OpenWindowEntry::from)
                 .collect();
+            if disk_command_history.is_none() {
+                next.command_history = snap.launcher.command_history.clone();
+            }
             if snap.launcher != next {
                 snap.launcher = next;
                 true
@@ -844,11 +1072,29 @@ impl ServiceHub {
         Self::with_paths(ServicePaths::offline())
     }
 
+    /// Creates a deterministic offline [`ServiceHub`] with an injected [`MonitorBrightnessService`]
+    /// (ideal for hermetic unit tests exercising per-connector sysfs/DDC brightness).
+    #[must_use]
+    pub fn offline_with_monitors(monitors: MonitorBrightnessService) -> Self {
+        Self::with_paths_and_monitors(ServicePaths::offline(), monitors)
+    }
+
     /// Creates a [`ServiceHub`] pinned to explicit [`ServicePaths`] (ideal for isolated tests or
     /// custom installations).
     #[must_use]
     pub fn with_paths(paths: ServicePaths) -> Self {
+        Self::with_paths_and_monitors(paths, MonitorBrightnessService::offline())
+    }
+
+    /// Creates a [`ServiceHub`] pinned to explicit [`ServicePaths`] and a preconfigured
+    /// [`MonitorBrightnessService`].
+    #[must_use]
+    pub fn with_paths_and_monitors(
+        paths: ServicePaths,
+        monitors: MonitorBrightnessService,
+    ) -> Self {
         let (owned_rt, handle) = OwnedRuntime::new();
+        monitors.attach_runtime(handle.clone());
         let wallpaper_state_path = paths
             .state_dir
             .as_ref()
@@ -860,9 +1106,23 @@ impl ServiceHub {
                     .and_then(Path::parent)
                     .map(|p| p.join("wallpapers.toml"))
             });
-        let theme = ThemeService::from_paths_full(
-            paths.system_theme.clone(),
+        let system_themes = if paths.system_themes.is_empty() {
+            paths.system_theme.clone().into_iter().collect()
+        } else {
+            paths.system_themes.clone()
+        };
+        let themes_dirs = if paths.themes_dirs.is_empty() {
+            kylver_tokens::loader::themes_dirs_for_layers(
+                &system_themes,
+                paths.user_theme.as_deref(),
+            )
+        } else {
+            paths.themes_dirs.clone()
+        };
+        let theme = ThemeService::from_layers_full(
+            system_themes,
             paths.user_theme.clone(),
+            themes_dirs,
             wallpaper_state_path,
             paths.wallpaper_dirs.clone(),
         );
@@ -871,24 +1131,30 @@ impl ServiceHub {
             paths.icon_dirs.clone(),
             paths.icon_themes.clone(),
         ));
-        let config = paths
-            .shell_config
-            .as_deref()
-            .and_then(|p| match ShellConfig::load_from_path(p) {
-                Ok(cfg) => Some(cfg),
+        let config_layers = paths.shell_config_layers();
+        let config = if config_layers.is_empty() {
+            ShellConfig::default()
+        } else {
+            match ShellConfig::load_layered(&config_layers) {
+                Ok(cfg) => cfg,
                 Err(err) => {
                     tracing::warn!(
-                        path = %p.display(),
                         error = %err,
-                        "failed to parse shell.toml; falling back to defaults"
+                        "failed to parse layered shell.toml; falling back to defaults"
                     );
-                    None
+                    ShellConfig::default()
                 }
-            })
-            .unwrap_or_default();
+            }
+        };
 
         let compositor = KylverCompositorSnapshot::disconnected();
         let theme_names = theme.available_themes();
+        let command_history = paths
+            .command_history
+            .as_deref()
+            .map(CommandHistoryStore::load_from_path)
+            .unwrap_or_default();
+        let path_executables = scan_path_executables_from(&paths.path_dirs);
         let launcher = LauncherSnapshot::load_from_with_themes(
             &paths.app_dirs,
             paths.pins.as_deref(),
@@ -897,7 +1163,8 @@ impl ServiceHub {
             compositor.open_windows(),
             Some(&icon_cache),
             &theme_names,
-        );
+        )
+        .with_command_runner_data(command_history, path_executables);
 
         let tray = TrayService::with_icon_paths(
             paths.icon_dirs.clone(),
@@ -976,6 +1243,8 @@ impl ServiceHub {
                 .map(|d| d.join("thumbnails"))
                 .unwrap_or_default(),
         );
+        let polkit = PolkitAgent::offline();
+        let portal_picker = PortalPickerService::offline();
 
         let initial = ShellSnapshot {
             compositor,
@@ -994,6 +1263,10 @@ impl ServiceHub {
             clipboard: clipboard.list(),
             notifications: notifications.snapshot(),
             capture: CaptureServiceSnapshot::default(),
+            brightness_by_connector: monitors.snapshot(),
+            monitor: MonitorSnapshot::default(),
+            polkit: polkit.snapshot(),
+            portal_picker: portal_picker.snapshot(),
             slices: SliceRevisions::initial(),
             revision: 1,
         };
@@ -1013,6 +1286,11 @@ impl ServiceHub {
             fcitx5,
             clipboard,
             idle,
+            monitors,
+            backlight_root: RwLock::new(None),
+            leds_root: RwLock::new(None),
+            polkit,
+            portal_picker,
             thumbnails,
             paths,
             running: Arc::new(AtomicBool::new(false)),
@@ -1022,8 +1300,9 @@ impl ServiceHub {
             tasks: Mutex::new(Vec::new()),
         });
 
-        // Wire direct in-process mutations on clipboard & notification services into
-        // ShellSnapshot using Weak references so ServiceHubInner can still drop cleanly.
+        // Wire direct in-process mutations on clipboard, notification, monitor brightness,
+        // PolicyKit1, & portal source picker services into ShellSnapshot using Weak references so
+        // ServiceHubInner can drop cleanly.
         {
             let weak = Arc::downgrade(&inner);
             inner.clipboard.subscribe(move |entries| {
@@ -1048,6 +1327,70 @@ impl ServiceHub {
                     hub_inner.mutate_slice(ServiceSlice::Notifications, |snap| {
                         if snap.notifications != next {
                             snap.notifications = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            });
+        }
+        {
+            let weak = Arc::downgrade(&inner);
+            inner.monitors.subscribe(move |brightness_map| {
+                if let Some(hub_inner) = weak.upgrade() {
+                    let next = brightness_map.clone();
+                    hub_inner.mutate_slice(ServiceSlice::Monitors, |snap| {
+                        if snap.brightness_by_connector != next {
+                            snap.brightness_by_connector = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            });
+        }
+        {
+            let weak = Arc::downgrade(&inner);
+            inner.polkit.subscribe(move |polkit_snap| {
+                if let Some(hub_inner) = weak.upgrade() {
+                    let next = polkit_snap.clone();
+                    hub_inner.mutate_slice(ServiceSlice::Polkit, |snap| {
+                        if snap.polkit != next {
+                            snap.polkit = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            });
+        }
+        {
+            let weak = Arc::downgrade(&inner);
+            inner.portal_picker.subscribe(move |picker_snap| {
+                if let Some(hub_inner) = weak.upgrade() {
+                    let next = picker_snap.clone();
+                    hub_inner.mutate_slice(ServiceSlice::PortalPicker, |snap| {
+                        if snap.portal_picker != next {
+                            snap.portal_picker = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+            });
+        }
+        {
+            let weak = Arc::downgrade(&inner);
+            inner.fcitx5.subscribe(move |fcitx5_snap| {
+                if let Some(hub_inner) = weak.upgrade() {
+                    let next = fcitx5_snap.clone();
+                    hub_inner.mutate_slice(ServiceSlice::Fcitx5, |snap| {
+                        if snap.fcitx5 != next {
+                            snap.fcitx5 = next;
                             true
                         } else {
                             false
@@ -1161,6 +1504,309 @@ impl ServiceHub {
         &self.inner.idle
     }
 
+    /// Returns the per-connector monitor brightness service handle (sysfs backlight + DDC/CI).
+    #[must_use]
+    pub fn monitors(&self) -> &MonitorBrightnessService {
+        &self.inner.monitors
+    }
+
+    /// Returns the native PolicyKit1 authentication agent & LUKS drive-unlock handle.
+    #[must_use]
+    pub fn polkit(&self) -> &PolkitAgent {
+        &self.inner.polkit
+    }
+
+    /// Returns the session D-Bus XDG Desktop Portal ScreenCast source picker service handle.
+    #[must_use]
+    pub fn portal_picker(&self) -> &PortalPickerService {
+        &self.inner.portal_picker
+    }
+
+    /// Returns the cached [`DisplayBrightnessInfo`] for `connector`, if known.
+    #[must_use]
+    pub fn brightness_for_connector(&self, connector: &str) -> Option<DisplayBrightnessInfo> {
+        self.inner.monitors.get_cached(connector)
+    }
+
+    /// Sets brightness for `connector` (`1..=100`), updating the reactive snapshot optimistically
+    /// and coalescing external DDC/CI writes on the connector's I2C bus worker.
+    ///
+    /// # Errors
+    /// Returns an error message if `connector` has no available brightness backend or a sysfs
+    /// write fails.
+    pub fn set_connector_brightness(
+        &self,
+        connector: &str,
+        percent: u32,
+    ) -> Result<DisplayBrightnessInfo, String> {
+        self.inner.monitors.set_brightness(connector, percent)
+    }
+
+    /// Adjusts brightness for `connector` relatively by `delta_percent` (clamped to `1..=100`).
+    ///
+    /// # Errors
+    /// Returns an error message if `connector` has no available brightness backend or updating
+    /// brightness fails.
+    pub fn adjust_connector_brightness(
+        &self,
+        connector: &str,
+        delta_percent: i32,
+    ) -> Result<DisplayBrightnessInfo, String> {
+        self.inner
+            .monitors
+            .adjust_brightness(connector, delta_percent)
+    }
+
+    /// Asynchronously refreshes brightness for `connector`, honoring the 1.5 s post-write holdoff
+    /// (and the 30 s cache TTL unless `force` is `true`).
+    pub async fn refresh_connector_brightness(
+        &self,
+        connector: &str,
+        force: bool,
+    ) -> Option<DisplayBrightnessInfo> {
+        self.inner
+            .monitors
+            .refresh_connector(connector, force)
+            .await
+    }
+
+    /// Asynchronously refreshes brightness for all tracked display connectors.
+    pub async fn refresh_all_monitor_brightness(
+        &self,
+        force: bool,
+    ) -> BTreeMap<String, DisplayBrightnessInfo> {
+        self.inner.monitors.refresh_all(force).await
+    }
+
+    /// Schedules a non-blocking background refresh of all tracked monitors on the hub's Tokio
+    /// runtime (no-op in offline mode).
+    pub fn request_monitor_brightness_refresh(&self, force: bool) {
+        if self.inner.monitors.is_offline() {
+            return;
+        }
+        let monitors = self.inner.monitors.clone();
+        drop(self.inner.runtime_handle.spawn(async move {
+            let _ = monitors.refresh_all(force).await;
+        }));
+    }
+
+    /// Directly replaces the reactive [`MonitorSnapshot`] (useful for deterministic headless tests
+    /// and previews) and bumps [`ServiceSlice::Monitor`] when changed.
+    pub fn set_monitor_snapshot(&self, monitor: MonitorSnapshot) {
+        self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+            if snap.monitor != monitor {
+                snap.monitor = monitor;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Configures explicit sysfs roots for primary display backlight (`/sys/class/backlight`) and
+    /// keyboard LED backlight (`/sys/class/leds`) and immediately refreshes [`ShellSnapshot::monitor`].
+    pub fn set_monitor_sysfs_roots(
+        &self,
+        backlight_root: Option<PathBuf>,
+        leds_root: Option<PathBuf>,
+    ) {
+        let display_backlight = backlight_root
+            .as_deref()
+            .map(read_backlight_status_in)
+            .unwrap_or_default();
+        let kbd_backlight = leds_root
+            .as_deref()
+            .map(read_kbd_backlight_status_in)
+            .unwrap_or_default();
+        *self
+            .inner
+            .backlight_root
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = backlight_root;
+        *self
+            .inner
+            .leds_root
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = leds_root;
+        self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+            let changed = snap.monitor.display_backlight != display_backlight
+                || snap.monitor.kbd_backlight != kbd_backlight;
+            if changed {
+                snap.monitor.display_backlight = display_backlight;
+                snap.monitor.kbd_backlight = kbd_backlight;
+            }
+            changed
+        });
+    }
+
+    /// Adjusts display backlight brightness relatively by `delta_pct` (`1..=100`), updates
+    /// [`ShellSnapshot::monitor`], and bumps [`ServiceSlice::Monitor`] immediately so reactive
+    /// listeners (e.g. `kylver.osd`) receive `monitor.changed`.
+    ///
+    /// # Errors
+    /// Returns an error message if no sysfs backlight or DDC/CI display is available or updating
+    /// brightness fails.
+    pub fn adjust_display_brightness(&self, delta_pct: i32) -> Result<BacklightStatus, String> {
+        let backlight_root = self
+            .inner
+            .backlight_root
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        let status = if let Some(root) = backlight_root
+            && read_backlight_status_in(&root).available
+        {
+            adjust_backlight_percent_in(&root, delta_pct)?
+        } else {
+            let snap = self.snapshot();
+            let preferred_connector = snap
+                .compositor
+                .focused_output()
+                .map(|o| o.name.as_str())
+                .filter(|name| {
+                    snap.brightness_by_connector
+                        .get(*name)
+                        .is_some_and(|info| info.available)
+                })
+                .map(str::to_owned)
+                .or_else(|| {
+                    snap.brightness_by_connector
+                        .iter()
+                        .find_map(|(name, info)| info.available.then(|| name.clone()))
+                });
+
+            if let Some(connector) = preferred_connector {
+                let updated = self
+                    .inner
+                    .monitors
+                    .adjust_brightness(&connector, delta_pct)?;
+                BacklightStatus {
+                    available: updated.available,
+                    percent: updated.percent,
+                    device: Some(updated.connector),
+                }
+            } else if snap.monitor.display_backlight.available {
+                let next = i32::try_from(snap.monitor.display_backlight.percent)
+                    .unwrap_or(100)
+                    .saturating_add(delta_pct)
+                    .clamp(1, 100);
+                BacklightStatus {
+                    available: true,
+                    percent: u32::try_from(next).unwrap_or(1),
+                    device: snap.monitor.display_backlight.device,
+                }
+            } else {
+                return Err("no backlight device available".to_owned());
+            }
+        };
+
+        let result = status.clone();
+        self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+            snap.monitor.display_backlight = status;
+            true
+        });
+        Ok(result)
+    }
+
+    /// Sets keyboard LED backlight brightness to an absolute `percent` (`0..=100`), updates
+    /// [`ShellSnapshot::monitor`], and bumps [`ServiceSlice::Monitor`] immediately so reactive
+    /// listeners (e.g. `kylver.osd`) receive `monitor.changed`.
+    ///
+    /// # Errors
+    /// Returns an error message if no keyboard backlight device is available or updating
+    /// brightness fails.
+    pub fn set_kbd_brightness(&self, percent: u32) -> Result<KbdBacklightStatus, String> {
+        let clamped = percent.min(100);
+        let leds_root = self
+            .inner
+            .leds_root
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        let status = if let Some(root) = leds_root {
+            set_kbd_backlight_percent_in(&root, clamped)?
+        } else {
+            let snap = self.snapshot();
+            if snap.monitor.kbd_backlight.available {
+                KbdBacklightStatus {
+                    available: true,
+                    percent: clamped,
+                    device: snap.monitor.kbd_backlight.device,
+                }
+            } else {
+                return Err("no keyboard backlight device available".to_owned());
+            }
+        };
+
+        let result = status.clone();
+        self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+            snap.monitor.kbd_backlight = status;
+            true
+        });
+        Ok(result)
+    }
+
+    /// Adjusts keyboard LED backlight brightness relatively by `delta_pct` (`0..=100`), updates
+    /// [`ShellSnapshot::monitor`], and bumps [`ServiceSlice::Monitor`] immediately so reactive
+    /// listeners (e.g. `kylver.osd`) receive `monitor.changed`.
+    ///
+    /// # Errors
+    /// Returns an error message if no keyboard backlight device is available or updating
+    /// brightness fails.
+    pub fn adjust_kbd_brightness(&self, delta_pct: i32) -> Result<KbdBacklightStatus, String> {
+        let leds_root = self
+            .inner
+            .leds_root
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        let status = if let Some(root) = leds_root {
+            adjust_kbd_backlight_percent_in(&root, delta_pct)?
+        } else {
+            let snap = self.snapshot();
+            if snap.monitor.kbd_backlight.available {
+                let next = i32::try_from(snap.monitor.kbd_backlight.percent)
+                    .unwrap_or(0)
+                    .saturating_add(delta_pct)
+                    .clamp(0, 100);
+                KbdBacklightStatus {
+                    available: true,
+                    percent: u32::try_from(next).unwrap_or(0),
+                    device: snap.monitor.kbd_backlight.device,
+                }
+            } else {
+                return Err("no keyboard backlight device available".to_owned());
+            }
+        };
+
+        let result = status.clone();
+        self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+            snap.monitor.kbd_backlight = status;
+            true
+        });
+        Ok(result)
+    }
+
+    /// Updates Night Light enabled state and color temperature (`1700..=6500` K; passing `0` keeps
+    /// the current temperature) in [`ShellSnapshot::monitor`] and bumps [`ServiceSlice::Monitor`]
+    /// immediately.
+    #[must_use]
+    pub fn set_night_light(&self, enabled: bool, kelvin: u32) -> MonitorSnapshot {
+        let mut updated = MonitorSnapshot::default();
+        self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+            snap.monitor.night_light_enabled = enabled;
+            if kelvin > 0 {
+                snap.monitor.night_light_kelvin = kylver_core::clamp_kelvin(kelvin);
+            }
+            updated = snap.monitor.clone();
+            true
+        });
+        updated
+    }
+
     /// Returns the bounded async image thumbnail manager handle.
     #[must_use]
     pub fn thumbnails(&self) -> &ThumbnailManager {
@@ -1197,24 +1843,33 @@ impl ServiceHub {
     }
 
     /// Updates compositor state from a `kylver_shell_v1.state_snapshot` payload, bumping
-    /// [`ServiceSlice::Compositor`] when compositor state changes and also bumping
-    /// [`ServiceSlice::Launcher`] when open windows change (notifying each matching subscriber
-    /// at most once).
+    /// [`ServiceSlice::Compositor`] when compositor state changes, bumping
+    /// [`ServiceSlice::Launcher`] when open windows change, and triggering per-connector
+    /// brightness discovery when `outputs` changes (notifying each matching subscriber at most
+    /// once).
     pub fn update_compositor_snapshot(&self, snapshot: CompositorSnapshot) {
         let next_capture = snapshot.capture.clone();
+        let next_outputs = snapshot.outputs.clone();
+        let next_night_light = snapshot.night_light.clone();
         let next = KylverCompositorSnapshot::from_protocol(snapshot);
         let fullscreen_active = next.open_windows().iter().any(|w| w.fullscreen);
         self.inner
             .notifications
             .set_fullscreen_active(fullscreen_active);
+        let mut outputs_changed = false;
         self.inner.mutate_slices(|snap| {
             let capture_changed = snap.capture.status != next_capture;
             let comp_changed = snap.compositor != next;
-            if !comp_changed && !capture_changed {
+            let monitor_nl_changed = next_night_light.as_ref().is_some_and(|nl| {
+                snap.monitor.night_light_enabled != nl.enabled
+                    || snap.monitor.night_light_kelvin != nl.effective_kelvin
+            });
+            if !comp_changed && !capture_changed && !monitor_nl_changed {
                 return Vec::new();
             }
             let mut changed = Vec::new();
             if comp_changed {
+                outputs_changed = snap.compositor.outputs() != next.outputs();
                 let next_windows: Vec<OpenWindowEntry> = next
                     .open_windows()
                     .iter()
@@ -1234,8 +1889,16 @@ impl ServiceHub {
                 snap.capture.status = next_capture;
                 changed.push(ServiceSlice::Capture);
             }
+            if monitor_nl_changed && let Some(nl) = next_night_light {
+                snap.monitor.night_light_enabled = nl.enabled;
+                snap.monitor.night_light_kelvin = nl.effective_kelvin;
+                changed.push(ServiceSlice::Monitor);
+            }
             changed
         });
+        if outputs_changed {
+            let _ = self.inner.monitors.on_outputs_changed(&next_outputs);
+        }
     }
 
     /// Records a [`CaptureEventPayload`] received from the compositor, updates recent capture
@@ -1406,6 +2069,51 @@ impl ServiceHub {
     #[must_use]
     pub fn available_themes(&self) -> Vec<String> {
         self.inner.theme.available_themes()
+    }
+
+    /// Lists all available themes enriched with 15-color [`ThemePaletteSummary`] palettes,
+    /// ownership/deletable flags, active status, theme-matched wallpapers, and cached thumbnails.
+    #[must_use]
+    pub fn list_theme_entries(&self) -> Vec<ThemeCatalogEntry> {
+        self.inner
+            .theme
+            .list_theme_entries_with_thumbnails(Some(&self.inner.thumbnails))
+    }
+
+    /// Returns metadata describing the currently active persisted theme (independent of any
+    /// transient live preview).
+    #[must_use]
+    pub fn current_theme_info(&self) -> ThemeCurrentInfo {
+        self.inner.theme.current_theme_info()
+    }
+
+    /// Applies (`Some(slug)`) or clears (`None`) a live transient in-memory theme preview and
+    /// wakes [`ServiceSlice::Theme`] subscribers without writing `theme.toml` to disk.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::InvalidArgs`] if `slug` fails slug validation, or
+    /// [`ServiceError::Config`] if `slug` does not match any known theme.
+    pub fn preview_theme_preset(&self, slug: Option<&str>) -> Result<ThemeSnapshot, ServiceError> {
+        self.inner.preview_theme_preset(slug)
+    }
+
+    /// Returns the canonical slug of the theme currently under transient preview, or `None` when
+    /// no preview is active.
+    #[must_use]
+    pub fn preview_theme_slug(&self) -> Option<String> {
+        self.inner.theme.preview_slug()
+    }
+
+    /// Safely deletes an inactive user-created `.toml` theme file strictly inside the configured
+    /// user `themes/` directory, wakes [`ServiceSlice::Theme`] subscribers, and refreshes launcher
+    /// theme entries.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::InvalidArgs`] for invalid/traversal slugs or symlink/containment
+    /// violations, [`ServiceError::Config`] for stock, active, previewed, or missing themes, or
+    /// [`ServiceError::Io`] on removal failure.
+    pub fn remove_user_theme(&self, slug: &str) -> Result<(), ServiceError> {
+        self.inner.remove_user_theme(slug)
     }
 
     /// Lists discovered Kylver wallpapers for `theme_override` (or the active theme) plus global
@@ -1630,6 +2338,9 @@ impl ServiceHub {
         let bluetooth = self.inner.bluetooth.snapshot();
         let clipboard = self.inner.clipboard.list();
         let notifications = self.inner.notifications.snapshot();
+        let brightness_by_connector = self.inner.monitors.snapshot();
+        let polkit = self.inner.polkit.snapshot();
+        let portal_picker = self.inner.portal_picker.snapshot();
 
         self.inner.mutate_slices(|snap| {
             let mut changed = Vec::new();
@@ -1672,6 +2383,18 @@ impl ServiceHub {
             if snap.notifications != notifications {
                 snap.notifications = notifications;
                 changed.push(ServiceSlice::Notifications);
+            }
+            if snap.brightness_by_connector != brightness_by_connector {
+                snap.brightness_by_connector = brightness_by_connector;
+                changed.push(ServiceSlice::Monitors);
+            }
+            if snap.polkit != polkit {
+                snap.polkit = polkit;
+                changed.push(ServiceSlice::Polkit);
+            }
+            if snap.portal_picker != portal_picker {
+                snap.portal_picker = portal_picker;
+                changed.push(ServiceSlice::PortalPicker);
             }
             changed
         });
@@ -1751,6 +2474,79 @@ impl ServiceHub {
         Ok(now_pinned)
     }
 
+    /// Returns `true` when background session services (D-Bus, PipeWire, NetworkManager, BlueZ,
+    /// UPower) have been started via [`Self::start_session_services`].
+    #[must_use]
+    pub fn is_session_services_running(&self) -> bool {
+        self.inner.session_running.load(Ordering::Acquire)
+    }
+
+    /// Records a command executed via the `>` command runner into
+    /// [`LauncherSnapshot::command_history`], wakes [`ServiceSlice::Launcher`] subscribers, and
+    /// persists `command-history.json` atomically when a path is configured (remaining purely
+    /// in-memory in [`ServiceHub::offline`] mode).
+    ///
+    /// Returns `Ok(false)` without mutating or writing when `command` is empty after trimming.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if persisting `command-history.json` fails.
+    pub fn record_command_history(
+        &self,
+        command: &str,
+        terminal: bool,
+    ) -> Result<bool, ServiceError> {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut recorded = false;
+        let mut store_to_save = None;
+        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
+            if snap
+                .launcher
+                .command_history
+                .record(command, terminal, now_unix)
+            {
+                recorded = true;
+                store_to_save = Some(snap.launcher.command_history.clone());
+                true
+            } else {
+                false
+            }
+        });
+        if let (Some(store), Some(path)) =
+            (store_to_save, self.inner.paths.command_history.as_deref())
+        {
+            store.save_to_path(path)?;
+        }
+        Ok(recorded)
+    }
+
+    /// Clears all entries from [`LauncherSnapshot::command_history`], wakes
+    /// [`ServiceSlice::Launcher`] subscribers if any entries were removed, and persists the empty
+    /// store to `command-history.json` when a path is configured (remaining purely in-memory in
+    /// [`ServiceHub::offline`] mode).
+    ///
+    /// Returns the number of cleared entries.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if persisting `command-history.json` fails.
+    pub fn clear_command_history(&self) -> Result<usize, ServiceError> {
+        let mut removed = 0;
+        let mut store_to_save = None;
+        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
+            removed = snap.launcher.command_history.len();
+            snap.launcher.command_history.clear();
+            store_to_save = Some(snap.launcher.command_history.clone());
+            removed > 0
+        });
+        if let (Some(store), Some(path)) =
+            (store_to_save, self.inner.paths.command_history.as_deref())
+        {
+            store.save_to_path(path)?;
+        }
+        Ok(removed)
+    }
+
     /// Starts background service workers:
     /// - Second-aligned wall-clock ticker (`ServiceSlice::Clock`)
     /// - `notify` watcher on `shell.toml` (`ServiceSlice::Config`)
@@ -1782,12 +2578,14 @@ impl ServiceHub {
             self.record_task(task);
         }
 
-        // 2. `shell.toml` live config watcher.
-        if let Some(config_path) = self.inner.paths.shell_config.clone() {
+        // 2. Layered `shell.toml` live config watcher.
+        let config_paths = self.inner.paths.shell_config_layers();
+        let config_targets = file_watch_targets(&config_paths);
+        if !config_targets.is_empty() {
             let inner = Arc::clone(&self.inner);
             match spawn_debounced_watcher(
                 &rt,
-                vec![WatchTarget::file(config_path)],
+                config_targets,
                 DEFAULT_DEBOUNCE,
                 Arc::clone(&self.inner.running),
                 move || {
@@ -2073,6 +2871,142 @@ impl ServiceHub {
 
         // 10. Clipboard history watchers (snapshot updates flow via subscribe()).
         self.inner.clipboard.start_watchers();
+
+        // 11. Per-connector sysfs & DDC/CI external monitor brightness (updates flow via
+        //     subscribe()).
+        let initial_outputs = self.snapshot().compositor.outputs().to_vec();
+        let monitor_task = self
+            .inner
+            .monitors
+            .start(&rt, Arc::clone(&running), initial_outputs);
+        self.record_task(monitor_task);
+
+        // 12. Native PolicyKit1 AuthenticationAgent registration with bounded backoff (5 attempts:
+        //     immediate, then 1s -> 2s -> 4s -> 4s) so early login before polkitd starts succeeds
+        //     without blocking the shell. Snapshot updates flow via subscribe().
+        {
+            const MAX_POLKIT_ATTEMPTS: u32 = 5;
+            const POLKIT_BACKOFF_SECS: [u64; 4] = [1, 2, 4, 4];
+            let weak = Arc::downgrade(&self.inner);
+            let running_flag = Arc::clone(&running);
+            let rt_for_polkit = rt.clone();
+            let polkit_task = rt.spawn(async move {
+                for attempt in 1..=MAX_POLKIT_ATTEMPTS {
+                    if !running_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    match inner.polkit.register(&rt_for_polkit).await {
+                        Ok(()) => {
+                            tracing::info!(
+                                attempt,
+                                "registered native PolicyKit1 authentication agent"
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            let err_str = err.to_string();
+                            if attempt == MAX_POLKIT_ATTEMPTS {
+                                tracing::warn!(
+                                    attempt,
+                                    error = %err_str,
+                                    "failed to register native PolicyKit1 authentication agent after {MAX_POLKIT_ATTEMPTS} attempts"
+                                );
+                                return;
+                            }
+                            let delay_secs = POLKIT_BACKOFF_SECS
+                                .get(usize::try_from(attempt - 1).unwrap_or(0))
+                                .copied()
+                                .unwrap_or(4);
+                            if err_str.contains("AlreadyExists") {
+                                tracing::warn!(
+                                    attempt,
+                                    delay_secs,
+                                    error = %err_str,
+                                    "another PolicyKit1 authentication agent is already registered; retrying"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    attempt,
+                                    delay_secs,
+                                    error = %err_str,
+                                    "PolicyKit1 registration failed; retrying after backoff"
+                                );
+                            }
+                            drop(inner);
+                            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                        }
+                    }
+                }
+            });
+            self.record_task(polkit_task);
+        }
+
+        // 13. Session D-Bus ScreenCast source picker (org.kylver.Shell.PortalPicker; snapshot
+        //     updates already flow via subscribe() registered in with_paths_and_monitors()).
+        let picker_task = self
+            .inner
+            .portal_picker
+            .start(&rt, Arc::clone(&running), |_| {});
+        self.record_task(picker_task);
+
+        // 14. Primary sysfs display/keyboard backlight initial snapshot (only when live session
+        //     services are started and no test override was installed).
+        {
+            let mut bl_guard = self
+                .inner
+                .backlight_root
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if bl_guard.is_none() {
+                *bl_guard = Some(PathBuf::from("/sys/class/backlight"));
+            }
+            let bl_root = bl_guard.clone();
+            drop(bl_guard);
+
+            let mut leds_guard = self
+                .inner
+                .leds_root
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if leds_guard.is_none() {
+                *leds_guard = Some(PathBuf::from("/sys/class/leds"));
+            }
+            let leds_root = leds_guard.clone();
+            drop(leds_guard);
+
+            let weak = Arc::downgrade(&self.inner);
+            let task = rt.spawn(async move {
+                let probe = tokio::task::spawn_blocking(move || {
+                    let display = bl_root
+                        .as_deref()
+                        .map(read_backlight_status_in)
+                        .unwrap_or_default();
+                    let kbd = leds_root
+                        .as_deref()
+                        .map(read_kbd_backlight_status_in)
+                        .unwrap_or_default();
+                    (display, kbd)
+                })
+                .await;
+                if let Ok((display, kbd)) = probe
+                    && let Some(inner) = weak.upgrade()
+                {
+                    inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+                        let changed = snap.monitor.display_backlight != display
+                            || snap.monitor.kbd_backlight != kbd;
+                        if changed {
+                            snap.monitor.display_backlight = display;
+                            snap.monitor.kbd_backlight = kbd;
+                        }
+                        changed
+                    });
+                }
+            });
+            self.record_task(task);
+        }
     }
 
     /// Stops all active background watchers, session services, and tasks cleanly without blocking.
@@ -2190,6 +3124,8 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                maximized: false,
+                urgent: false,
                 geometry: [0, 0, 800, 600],
             }],
             outputs: Vec::new(),
@@ -2198,6 +3134,7 @@ mod tests {
             overview: None,
             compositor_fps: 0,
             compositor_cpu_tenths: 0,
+            ..CompositorSnapshot::default()
         };
 
         // Window list changed from empty -> 1 window: both Compositor and Launcher slices bump,
@@ -2327,7 +3264,7 @@ mod tests {
 
     #[test]
     fn slice_revisions_covers_all_slice2_domains() {
-        assert_eq!(ServiceSlice::ALL.len(), 16);
+        assert_eq!(ServiceSlice::ALL.len(), 20);
         let initial = SliceRevisions::initial();
         for slice in ServiceSlice::ALL {
             assert_eq!(initial.get(slice), 1);
@@ -2345,11 +3282,15 @@ mod tests {
             ServiceSlice::Clipboard,
             ServiceSlice::Notifications,
             ServiceSlice::Capture,
+            ServiceSlice::Monitors,
+            ServiceSlice::Monitor,
+            ServiceSlice::Polkit,
+            ServiceSlice::PortalPicker,
         ] {
             next.bump(slice);
             assert_eq!(next.get(slice), 2);
         }
-        assert_eq!(next.changed_slices(&initial).len(), 11);
+        assert_eq!(next.changed_slices(&initial).len(), 15);
         assert!(!next.any_changed(
             &initial,
             &[
@@ -2376,6 +3317,10 @@ mod tests {
         assert!(!snap.bluetooth.available);
         assert!(snap.clipboard.is_empty());
         assert!(snap.notifications.active_toasts.is_empty());
+        assert!(!snap.polkit.registered);
+        assert!(snap.polkit.active.is_none());
+        assert!(snap.portal_picker.active.is_none());
+        assert_eq!(snap.portal_picker.queue_len, 0);
 
         // Accessors return valid offline service handles.
         assert!(hub.tray().snapshot().items.is_empty());
@@ -2386,11 +3331,15 @@ mod tests {
         assert!(!hub.bluetooth().snapshot().available);
         assert!(!hub.fcitx5().snapshot().available);
         assert!(!hub.idle().snapshot().stay_awake);
+        assert!(!hub.polkit().snapshot().registered);
+        assert!(hub.portal_picker().snapshot().active.is_none());
         assert_eq!(hub.thumbnails().cache_dir(), Path::new(""));
 
         let notif_hits = Arc::new(AtomicUsize::new(0));
         let clip_hits = Arc::new(AtomicUsize::new(0));
         let comp_hits = Arc::new(AtomicUsize::new(0));
+        let polkit_hits = Arc::new(AtomicUsize::new(0));
+        let picker_hits = Arc::new(AtomicUsize::new(0));
 
         let n_cb = Arc::clone(&notif_hits);
         hub.subscribe_slices(&[ServiceSlice::Notifications], move |_| {
@@ -2403,6 +3352,14 @@ mod tests {
         let comp_cb = Arc::clone(&comp_hits);
         hub.subscribe_slices(&[ServiceSlice::Compositor], move |_| {
             comp_cb.fetch_add(1, Ordering::AcqRel);
+        });
+        let p_cb = Arc::clone(&polkit_hits);
+        hub.subscribe_slices(&[ServiceSlice::Polkit], move |_| {
+            p_cb.fetch_add(1, Ordering::AcqRel);
+        });
+        let pk_cb = Arc::clone(&picker_hits);
+        hub.subscribe_slices(&[ServiceSlice::PortalPicker], move |_| {
+            pk_cb.fetch_add(1, Ordering::AcqRel);
         });
 
         // Ingesting a notification updates ShellSnapshot::notifications and wakes ONLY
@@ -2442,6 +3399,65 @@ mod tests {
             hub.snapshot().clipboard[0].text.as_deref(),
             Some("hello kylver")
         );
+
+        // Enqueuing a Polkit prompt wakes ONLY Polkit subscribers.
+        let _polkit_rx = hub.polkit().enqueue_test_prompt(
+            "hub-cookie-1",
+            "org.freedesktop.policykit.exec",
+            "Authenticate",
+            "security-high",
+            vec![PolkitIdentity {
+                kind: "unix-user".to_owned(),
+                uid: Some(1000),
+                username: "alice".to_owned(),
+            }],
+        );
+        assert_eq!(polkit_hits.load(Ordering::Acquire), 1);
+        assert_eq!(picker_hits.load(Ordering::Acquire), 0);
+        assert_eq!(
+            hub.snapshot()
+                .polkit
+                .active
+                .as_ref()
+                .map(|p| p.cookie.as_str()),
+            Some("hub-cookie-1")
+        );
+        assert!(hub.polkit().cancel("hub-cookie-1"));
+        assert_eq!(polkit_hits.load(Ordering::Acquire), 2);
+        assert!(hub.snapshot().polkit.active.is_none());
+
+        // Enqueuing a PortalPicker request wakes ONLY PortalPicker subscribers.
+        let mut picker_rx = hub
+            .portal_picker()
+            .enqueue_test_request(PortalPickerRequest {
+                request_id: "hub-pick-1".to_owned(),
+                app_id: "org.mozilla.firefox".to_owned(),
+                allow_monitors: true,
+                allow_windows: true,
+                multiple: false,
+                allow_persist: false,
+                cursor_mode: 1,
+                candidates: vec![PortalCandidate {
+                    id: "DP-1".to_owned(),
+                    kind: PortalSourceKind::Monitor,
+                    title: "DP-1".to_owned(),
+                    subtitle: "2560x1440".to_owned(),
+                    app_id: None,
+                    width: 2560,
+                    height: 1440,
+                    thumbnail_path: None,
+                }],
+            });
+        assert_eq!(picker_hits.load(Ordering::Acquire), 1);
+        assert_eq!(polkit_hits.load(Ordering::Acquire), 2);
+        assert_eq!(hub.snapshot().portal_picker.queue_len, 1);
+
+        // Stopping the hub cancels pending portal picker requests cleanly.
+        hub.stop();
+        assert!(matches!(
+            picker_rx.try_recv().expect("picker stop reply"),
+            Err(PortalPickerDbusError::Cancelled(_))
+        ));
     }
 
     #[test]
@@ -2493,5 +3509,366 @@ mod tests {
         );
         let state_raw = fs::read_to_string(&state_path).expect("read state json");
         assert!(state_raw.contains("\"dnd\": true"));
+    }
+
+    #[test]
+    fn service_hub_layers_system_and_user_shell_config_and_persists_only_to_user_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = ServicePaths::in_dir(dir.path());
+        assert_eq!(
+            paths.system_shell_configs,
+            vec![dir.path().join("system/shell.toml")]
+        );
+        assert!(ServicePaths::offline().system_shell_configs.is_empty());
+
+        let sys_cfg = dir.path().join("system/shell.toml");
+        let user_cfg = dir.path().join("config/shell.toml");
+        fs::create_dir_all(sys_cfg.parent().expect("sys parent")).expect("mkdir sys");
+        fs::create_dir_all(user_cfg.parent().expect("user parent")).expect("mkdir user");
+        let sys_content = "[bar]\nfloating = true\n\n[idle]\nlock_secs = 600\n";
+        fs::write(&sys_cfg, sys_content).expect("write system shell.toml");
+        fs::write(&user_cfg, "[bar]\nposition = \"bottom\"\n").expect("write user shell.toml");
+
+        let hub = ServiceHub::with_paths(paths);
+        let initial = hub.snapshot().config;
+        assert!(initial.bar.floating);
+        assert_eq!(initial.idle.lock_secs, 600);
+        assert_eq!(initial.bar.position, BarPosition::Bottom);
+
+        // Mutating via update_config persists ONLY to user_cfg; sys_cfg stays untouched.
+        let updated = hub
+            .update_config(|cfg| {
+                cfg.bar.position = BarPosition::Left;
+            })
+            .expect("update_config");
+        assert_eq!(updated.bar.position, BarPosition::Left);
+        assert!(updated.bar.floating);
+        assert_eq!(
+            fs::read_to_string(&sys_cfg).expect("read system shell.toml"),
+            sys_content
+        );
+        let user_written = fs::read_to_string(&user_cfg).expect("read user shell.toml");
+        assert!(user_written.contains("position = \"left\""));
+    }
+
+    #[test]
+    fn service_hub_rediscovers_monitors_when_compositor_outputs_change() {
+        let drm_dir = tempfile::tempdir().expect("drm tempdir");
+        let bl_dir = tempfile::tempdir().expect("bl tempdir");
+        fs::create_dir_all(drm_dir.path().join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+
+        let intel_bl = bl_dir.path().join("intel_backlight");
+        fs::create_dir_all(&intel_bl).expect("mkdir backlight");
+        fs::write(intel_bl.join("brightness"), "800\n").expect("write brightness");
+        fs::write(intel_bl.join("max_brightness"), "1000\n").expect("write max_brightness");
+
+        let transport = Arc::new(InMemoryDdcTransport::new().with_bus(7, 65));
+        let monitors = MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            transport.clone(),
+            DEFAULT_BRIGHTNESS_CACHE_TTL,
+            DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(20),
+            None,
+        );
+        let hub = ServiceHub::offline_with_monitors(monitors);
+
+        let monitor_hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&monitor_hits);
+        hub.subscribe_slices(&[ServiceSlice::Monitors], move |_| {
+            hits_cb.fetch_add(1, Ordering::AcqRel);
+        });
+
+        let internal_out = kylver_protocol::ipc::OutputSummary {
+            name: "eDP-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            internal: true,
+            focused: true,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        };
+        let external_out = kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            width: 2560,
+            height: 1440,
+            internal: false,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        };
+
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            outputs: vec![internal_out.clone(), external_out],
+            ..CompositorSnapshot::default()
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let snap = hub.snapshot();
+            if snap
+                .brightness_by_connector
+                .get("DP-1")
+                .is_some_and(|b| b.available && b.percent == 65)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let snap = hub.snapshot();
+        assert!(monitor_hits.load(Ordering::Acquire) >= 1);
+        assert_eq!(
+            snap.brightness_by_connector.get("eDP-1"),
+            Some(&DisplayBrightnessInfo {
+                connector: "eDP-1".to_owned(),
+                available: true,
+                percent: 80,
+                backend: BrightnessBackend::Sysfs {
+                    device: "intel_backlight".to_owned(),
+                },
+            })
+        );
+        assert_eq!(
+            snap.brightness_by_connector.get("DP-1"),
+            Some(&DisplayBrightnessInfo {
+                connector: "DP-1".to_owned(),
+                available: true,
+                percent: 65,
+                backend: BrightnessBackend::DdcCi { bus: 7 },
+            })
+        );
+
+        let set_res = hub
+            .set_connector_brightness("DP-1", 42)
+            .expect("set DP-1 brightness");
+        assert_eq!(set_res.percent, 42);
+        assert_eq!(
+            hub.snapshot()
+                .brightness_by_connector
+                .get("DP-1")
+                .map(|b| b.percent),
+            Some(42)
+        );
+
+        let write_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while transport.brightness_for_bus(7) != Some(42)
+            && std::time::Instant::now() < write_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.brightness_for_bus(7), Some(42));
+
+        // Removing DP-1 from CompositorSnapshot.outputs removes it from brightness_by_connector.
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            outputs: vec![internal_out],
+            ..CompositorSnapshot::default()
+        });
+        let unplug_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while hub.snapshot().brightness_by_connector.contains_key("DP-1")
+            && std::time::Instant::now() < unplug_deadline
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!hub.snapshot().brightness_by_connector.contains_key("DP-1"));
+        assert!(hub.snapshot().brightness_by_connector.contains_key("eDP-1"));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn service_hub_monitor_slice_bumps_on_brightness_and_night_light_updates() {
+        let dir = tempfile::tempdir().expect("sysfs tempdir");
+        let bl_dir = dir.path().join("backlight/intel_backlight");
+        let leds_dir = dir.path().join("leds/tpacpi::kbd_backlight");
+        std::fs::create_dir_all(&bl_dir).expect("mkdir backlight");
+        std::fs::create_dir_all(&leds_dir).expect("mkdir leds");
+        std::fs::write(bl_dir.join("brightness"), "500\n").expect("write bl cur");
+        std::fs::write(bl_dir.join("max_brightness"), "1000\n").expect("write bl max");
+        std::fs::write(leds_dir.join("brightness"), "1\n").expect("write kbd cur");
+        std::fs::write(leds_dir.join("max_brightness"), "2\n").expect("write kbd max");
+
+        let hub = ServiceHub::offline();
+        let monitor_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let hits = Arc::clone(&monitor_hits);
+            hub.subscribe_slices(&[ServiceSlice::Monitor], move |_| {
+                hits.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+
+        let rev0 = hub.snapshot().slices.monitor;
+        hub.set_monitor_sysfs_roots(
+            Some(dir.path().join("backlight")),
+            Some(dir.path().join("leds")),
+        );
+        let rev1 = hub.snapshot().slices.monitor;
+        assert!(rev1 > rev0, "setting sysfs roots must bump slices.monitor");
+        assert_eq!(hub.snapshot().monitor.display_backlight.percent, 50);
+        assert_eq!(hub.snapshot().monitor.kbd_backlight.percent, 50);
+
+        let disp = hub
+            .adjust_display_brightness(10)
+            .expect("adjust display +10%");
+        assert_eq!(disp.percent, 60);
+        let rev2 = hub.snapshot().slices.monitor;
+        assert!(
+            rev2 > rev1,
+            "adjust_display_brightness must bump slices.monitor"
+        );
+        assert_eq!(hub.snapshot().monitor.display_backlight.percent, 60);
+
+        let kbd = hub.adjust_kbd_brightness(50).expect("adjust kbd +50%");
+        assert_eq!(kbd.percent, 100);
+        let rev3 = hub.snapshot().slices.monitor;
+        assert!(
+            rev3 > rev2,
+            "adjust_kbd_brightness must bump slices.monitor"
+        );
+        assert_eq!(hub.snapshot().monitor.kbd_backlight.percent, 100);
+
+        let nl = hub.set_night_light(true, 3_800);
+        assert!(nl.night_light_enabled);
+        assert_eq!(nl.night_light_kelvin, 3_800);
+        let rev4 = hub.snapshot().slices.monitor;
+        assert!(rev4 > rev3, "set_night_light must bump slices.monitor");
+        assert!(hub.snapshot().monitor.night_light_enabled);
+        assert_eq!(hub.snapshot().monitor.night_light_kelvin, 3_800);
+        assert_eq!(monitor_hits.load(Ordering::Acquire), 4);
+
+        hub.stop();
+    }
+
+    #[test]
+    fn service_hub_adjust_display_brightness_falls_back_to_ddc_when_sysfs_backlight_empty() {
+        let dir = tempfile::tempdir().expect("desktop tempdir");
+        let empty_bl_dir = dir.path().join("empty_backlight");
+        let drm_dir = dir.path().join("drm");
+        std::fs::create_dir_all(&empty_bl_dir).expect("mkdir empty backlight");
+        std::fs::create_dir_all(drm_dir.join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+
+        let transport = Arc::new(InMemoryDdcTransport::new().with_bus(7, 60));
+        let monitors = MonitorBrightnessService::with_deps(
+            drm_dir,
+            empty_bl_dir.clone(),
+            Arc::clone(&transport) as Arc<dyn DdcTransport>,
+            Duration::from_secs(30),
+            DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(15),
+            None,
+        );
+        let hub = ServiceHub::offline_with_monitors(monitors);
+        // Simulate a desktop PC where `/sys/class/backlight` exists and is configured, but empty.
+        hub.set_monitor_sysfs_roots(Some(empty_bl_dir), None);
+
+        let monitor_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let hits = Arc::clone(&monitor_hits);
+            hub.subscribe_slices(&[ServiceSlice::Monitor], move |_| {
+                hits.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            outputs: vec![kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 144_000,
+                scale_120: 120,
+                focused: true,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            }],
+            ..CompositorSnapshot::default()
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !hub.snapshot().brightness_by_connector.contains_key("DP-1")
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            hub.snapshot()
+                .brightness_by_connector
+                .get("DP-1")
+                .map(|b| b.percent),
+            Some(60)
+        );
+
+        let rev_before = hub.snapshot().slices.monitor;
+        let updated = hub
+            .adjust_display_brightness(10)
+            .expect("empty sysfs backlight must fall back to DDC/CI");
+        assert_eq!(
+            updated,
+            BacklightStatus {
+                available: true,
+                percent: 70,
+                device: Some("DP-1".to_owned()),
+            }
+        );
+        let snap = hub.snapshot();
+        assert!(
+            snap.slices.monitor > rev_before,
+            "DDC/CI fallback must bump slices.monitor"
+        );
+        assert_eq!(snap.monitor.display_backlight, updated);
+        assert!(monitor_hits.load(Ordering::Acquire) >= 1);
+
+        let write_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while transport.brightness_for_bus(7) != Some(70)
+            && std::time::Instant::now() < write_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.brightness_for_bus(7), Some(70));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn service_hub_command_history_records_and_clears_offline_and_persisted() {
+        // 1. Offline mode updates in-memory only and survives refresh_launcher().
+        let offline = ServiceHub::offline();
+        assert!(!offline.is_session_services_running());
+        assert!(!offline.record_command_history("   ", false).expect("blank"));
+        let rev0 = offline.snapshot().slices.launcher;
+        assert!(
+            offline
+                .record_command_history("htop", true)
+                .expect("record offline")
+        );
+        let snap1 = offline.snapshot();
+        assert!(snap1.slices.launcher > rev0);
+        assert_eq!(snap1.launcher.command_history.entries.len(), 1);
+        assert_eq!(snap1.launcher.command_history.entries[0].command, "htop");
+        assert!(snap1.launcher.command_history.entries[0].terminal);
+
+        offline.refresh_launcher();
+        assert_eq!(offline.snapshot().launcher.command_history.entries.len(), 1);
+
+        let cleared = offline.clear_command_history().expect("clear offline");
+        assert_eq!(cleared, 1);
+        assert!(offline.snapshot().launcher.command_history.is_empty());
+
+        // 2. in_dir mode persists to state/command-history.json atomically.
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+        let hist_path = paths
+            .command_history
+            .clone()
+            .expect("in_dir command_history path");
+        let hub = ServiceHub::with_paths(paths);
+        assert!(
+            hub.record_command_history("foot --title test", false)
+                .expect("record persisted")
+        );
+        assert!(hist_path.is_file());
+        let reloaded = CommandHistoryStore::load_from_path(&hist_path);
+        assert_eq!(reloaded.entries.len(), 1);
+        assert_eq!(reloaded.entries[0].command, "foot --title test");
+
+        let cleared_disk = hub.clear_command_history().expect("clear persisted");
+        assert_eq!(cleared_disk, 1);
+        assert!(CommandHistoryStore::load_from_path(&hist_path).is_empty());
     }
 }

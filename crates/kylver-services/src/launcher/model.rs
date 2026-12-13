@@ -24,6 +24,10 @@ pub enum MenuKind {
     Window,
     /// Recently opened local file or folder.
     RecentFile,
+    /// Inline calculator evaluation result.
+    Calculator,
+    /// Arbitrary command-runner (`>` prefix) entry or completion.
+    Command,
 }
 
 /// Optional runtime classification badge displayed on application rows.
@@ -169,6 +173,20 @@ pub enum LauncherActionKind {
     BuiltInRoute {
         /// Built-in route target.
         route: BuiltInMenuRoute,
+    },
+    /// Copy computed text (e.g. inline calculator answer) to the Wayland clipboard.
+    CopyText {
+        /// Exact text placed on the clipboard.
+        value: String,
+        /// Short toast/footer confirmation label (e.g. `"Copied 42"`).
+        feedback: String,
+    },
+    /// Execute an arbitrary desktop command from the `>` command runner and record history.
+    RunCommand {
+        /// Full command line string to tokenize & execute.
+        command: String,
+        /// When `true`, wrap inside the detected terminal emulator.
+        terminal: bool,
     },
 }
 
@@ -445,11 +463,18 @@ impl MenuItem {
     }
 }
 
+/// Canonical `item_id` prefix for inline calculator [`DisplayRow`] results.
+pub const CALCULATOR_ITEM_ID_PREFIX: &str = "calc.";
+
 /// Logical section a rendered launcher row belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowSection {
     /// Pinned favorite surfaced at the top of the home view.
     Pinned,
+    /// Inline calculator evaluation result.
+    Calculator,
+    /// Command-runner (`>` prefix) match, completion, or history entry.
+    Command,
     /// Installed application match or listing.
     Apps,
     /// Open compositor window match or listing.
@@ -460,9 +485,17 @@ pub enum RowSection {
     Main,
     /// Nested descendant matched during search.
     Drilldown,
+    /// Dynamic or Luau extension provider result.
+    Extension,
 }
 
 /// View-ready row produced from the launcher state, pins, and active search query.
+///
+/// Inline calculator results keep `DisplayRow` compact and `Eq` by using the
+/// [`CALCULATOR_ITEM_ID_PREFIX`] (`"calc."`) convention:
+/// - `label`: formatted primary value (e.g. `"42"`, `"0xFF"`, `"62.137 mi"`)
+/// - `detail`: normalized input expression (e.g. `"6 * 7"`)
+/// - `path`: optional alternate representations (e.g. `"HEX 0x2A · BIN 0b101010"`)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayRow {
     /// Unique identifier for selection, pinning, and activation.
@@ -485,7 +518,7 @@ pub struct DisplayRow {
     pub target: String,
     /// Secondary metadata or breadcrumb detail.
     pub detail: String,
-    /// Full `A › B › C` menu breadcrumb path.
+    /// Full `A › B › C` menu breadcrumb path (or alternate encodings for calculator rows).
     pub path: String,
     /// Number of direct children when this row is a submenu container.
     pub child_count: usize,
@@ -497,6 +530,14 @@ pub struct DisplayRow {
     pub score: i64,
     /// Logical display section.
     pub section: RowSection,
+}
+
+impl DisplayRow {
+    /// Returns `true` when this row represents an inline calculator result.
+    #[must_use]
+    pub fn is_calculator_result(&self) -> bool {
+        self.kind == MenuKind::Calculator || self.item_id.starts_with(CALCULATOR_ITEM_ID_PREFIX)
+    }
 }
 
 /// Ordered launcher menu tree preserving exact declaration order of inserted items.
@@ -684,6 +725,8 @@ mod tests {
             focused: true,
             floating: false,
             fullscreen: false,
+            maximized: false,
+            urgent: false,
             geometry: [0, 0, 800, 600],
         };
         let entry = OpenWindowEntry::from(&summary);

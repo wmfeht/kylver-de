@@ -1,6 +1,7 @@
 //! Thin binary entrypoint for `kylverctl`, the native Rust control CLI for `kylver-de`.
 
 mod cli;
+mod doctor;
 mod format;
 
 use std::io::{self, Write};
@@ -9,8 +10,11 @@ use std::process::ExitCode;
 use clap::Parser;
 use kylver_protocol::ipc::send_request;
 
-use crate::cli::Cli;
-use crate::format::{format_error_response, format_response, format_transport_error};
+use crate::cli::{Cli, Command};
+use crate::doctor::{DoctorContext, run_doctor};
+use crate::format::{
+    format_doctor_report, format_error_response, format_response, format_transport_error,
+};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -19,11 +23,19 @@ fn main() -> ExitCode {
     execute(&cli, &mut stdout, &mut stderr)
 }
 
-/// Executes a parsed [`Cli`] invocation against the resolved compositor Unix socket and writes
-/// formatted output to `out` or error details to `err`.
+/// Executes a parsed [`Cli`] invocation (locally for `doctor`, or over the resolved compositor
+/// Unix socket for IPC subcommands) and writes formatted output to `out` or error details to `err`.
 fn execute(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
+    if let Command::Doctor { strict } = &cli.command {
+        let ctx = DoctorContext::from_env(cli.socket.clone());
+        return execute_doctor(&ctx, *strict, cli.json, out, err);
+    }
+
     let socket_path = cli.socket_path();
-    let request = cli.to_request();
+    let Some(request) = cli.to_request() else {
+        let _ = writeln!(err, "error: subcommand does not dispatch over IPC");
+        return ExitCode::FAILURE;
+    };
 
     let response = match send_request(&socket_path, &request) {
         Ok(response) => response,
@@ -53,6 +65,32 @@ fn execute(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Runs `kylverctl doctor` against an injected [`DoctorContext`], writes formatted output to `out`,
+/// and enforces the strict exit-code policy.
+fn execute_doctor(
+    ctx: &DoctorContext,
+    strict: bool,
+    json: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> ExitCode {
+    let report = run_doctor(ctx);
+    let rendered = match format_doctor_report(&report, json) {
+        Ok(rendered) => rendered,
+        Err(format_err) => {
+            let _ = writeln!(err, "error: {format_err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(write_err) = writeln!(out, "{rendered}") {
+        let _ = writeln!(err, "error: failed to write output: {write_err}");
+        return ExitCode::FAILURE;
+    }
+
+    report.exit_code(strict)
 }
 
 #[cfg(test)]
@@ -137,6 +175,8 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                maximized: false,
+                urgent: false,
                 geometry: [12, 42, 1896, 1026],
             }],
             outputs: vec![OutputSummary {
@@ -161,6 +201,7 @@ mod tests {
             overview: None,
             compositor_fps: 60,
             compositor_cpu_tenths: 15,
+            ..CompositorSnapshot::default()
         };
         let reply = ControlResponse::ok_data(
             "status",
@@ -510,6 +551,781 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(err.is_empty());
         assert_eq!(out.trim(), "Workflows reloaded");
+
+        server.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn mock_socket_shell_restart_round_trip() {
+        let external_err = ControlResponse::err(
+            "shell is managed externally by systemd; run `systemctl --user restart kylver-shell.service`",
+        );
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::ShellRestart,
+                ControlResponse::ok("kylver-shell restarted"),
+            ),
+            (
+                ControlRequest::ShellRestart,
+                ControlResponse::Ok {
+                    message: None,
+                    data: None,
+                },
+            ),
+            (
+                ControlRequest::ShellRestart,
+                ControlResponse::ok("kylver-shell restarted"),
+            ),
+            (ControlRequest::ShellRestart, external_err.clone()),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["shell", "restart"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "kylver-shell restarted");
+
+        let (code, out, err) = run_cli(&sock_path, &["shell", "restart"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Shell restarted");
+
+        let (code, out, err) = run_cli(&sock_path, &["shell", "restart", "--json"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let parsed: ControlResponse = serde_json::from_str(&out).expect("valid shell restart JSON");
+        assert_eq!(parsed, ControlResponse::ok("kylver-shell restarted"));
+
+        let (code, out, err) = run_cli(&sock_path, &["shell", "restart"]);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.is_empty());
+        assert!(err.contains("systemctl --user restart kylver-shell.service"));
+
+        server.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn execute_doctor_strict_and_json_round_trip() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        use kylver_tokens::paths::XdgEnv;
+
+        let root = TempDir::new().expect("create tempdir");
+        let base = root.path();
+
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        for bin in [
+            "kylver",
+            "kylver-shell",
+            "kylver-settings",
+            "kylverctl",
+            "Xwayland",
+            "wl-copy",
+            "wl-paste",
+            "ffmpeg",
+            "dbus-update-activation-environment",
+            "systemctl",
+            "gnome-keyring-daemon",
+        ] {
+            let p = bin_dir.join(bin);
+            fs::write(&p, "#!/bin/sh\n").expect("write bin");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod bin");
+        }
+
+        let runtime_dir = base.join("runtime");
+        fs::create_dir_all(&runtime_dir).expect("mkdir runtime");
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 runtime");
+
+        let dri_dir = base.join("dri");
+        fs::create_dir_all(&dri_dir).expect("mkdir dri");
+        fs::write(dri_dir.join("card0"), b"").expect("card0");
+        fs::write(dri_dir.join("renderD128"), b"").expect("renderD128");
+
+        let icd_dir = base.join("icd");
+        fs::create_dir_all(&icd_dir).expect("mkdir icd");
+        fs::write(icd_dir.join("test.json"), r#"{"ICD":{}}"#).expect("icd");
+
+        let seats_dir = base.join("seats");
+        fs::create_dir_all(&seats_dir).expect("mkdir seats");
+
+        let data_share = base.join("share");
+        let kylver_share = data_share.join("kylver");
+        fs::create_dir_all(kylver_share.join("extensions/kylver.clock")).expect("ext");
+        fs::create_dir_all(kylver_share.join("layouts/master")).expect("master");
+        fs::create_dir_all(kylver_share.join("decorations/default")).expect("default");
+        fs::create_dir_all(kylver_share.join("workflows/keybinds")).expect("keybinds");
+        fs::create_dir_all(kylver_share.join("types")).expect("types");
+        fs::write(kylver_share.join("types/kylver-shell.d.luau"), "-- defs\n").expect("luau");
+
+        let ws_dir = data_share.join("wayland-sessions");
+        fs::create_dir_all(&ws_dir).expect("ws_dir");
+        fs::write(ws_dir.join("kylver.desktop"), "[Desktop Entry]\n").expect("desktop");
+
+        let cfg = base.join("config");
+        let systemd_dir = cfg.join("systemd/user");
+        fs::create_dir_all(&systemd_dir).expect("systemd");
+        fs::write(systemd_dir.join("kylver-session.target"), "[Unit]\n").expect("target");
+        fs::write(
+            systemd_dir.join("kylver.service"),
+            "[Service]\nExecStart=/usr/bin/kylver --external-shell\n",
+        )
+        .expect("kylver.service");
+        fs::write(
+            systemd_dir.join("kylver-shell.service"),
+            "[Unit]\nConflicts=mako.service\n[Service]\nEnvironment=MALLOC_ARENA_MAX=2\n",
+        )
+        .expect("kylver-shell.service");
+
+        let dbus_dir = base.join("dbus");
+        fs::create_dir_all(&dbus_dir).expect("dbus");
+        fs::write(
+            dbus_dir.join("org.kylver.Notifications.service"),
+            "[D-BUS Service]\nName=org.freedesktop.Notifications\n",
+        )
+        .expect("notif dbus");
+
+        // Offline socket -> overall Warn: succeeds when !strict, fails when strict.
+        let ctx = DoctorContext {
+            path_dirs: vec![bin_dir],
+            xdg_runtime_dir: Some(runtime_dir.clone()),
+            wayland_display: None,
+            display: None,
+            kylver_socket_env: None,
+            socket_path: runtime_dir.join("offline.sock"),
+            xdg_current_desktop: None,
+            xdg_session_type: None,
+            dbus_session_bus_address: Some("unix:path=/run/user/1000/bus".to_owned()),
+            dri_dir,
+            vulkan_icd_dirs: vec![icd_dir],
+            vk_icd_filenames: None,
+            systemd_seats_dir: seats_dir,
+            seatd_socket_path: base.join("no-seatd.sock"),
+            libseat_backend: None,
+            xdg_env: XdgEnv {
+                home: Some(base.to_path_buf()),
+                xdg_config_home: Some(cfg),
+                xdg_data_dirs: Some(data_share.to_string_lossy().into_owned()),
+                ..XdgEnv::default()
+            },
+            wayland_sessions_dirs: vec![ws_dir],
+            systemd_user_dirs: vec![systemd_dir],
+            dbus_service_dirs: vec![dbus_dir],
+            include_dev_tree: false,
+        };
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code_normal = execute_doctor(&ctx, false, false, &mut out, &mut err);
+        assert_eq!(code_normal, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let text = String::from_utf8(out).expect("utf8 doctor human");
+        assert!(text.contains("Kylver Doctor: WARN"));
+
+        let mut out_strict = Vec::new();
+        let mut err_strict = Vec::new();
+        let code_strict = execute_doctor(&ctx, true, true, &mut out_strict, &mut err_strict);
+        assert_eq!(code_strict, ExitCode::FAILURE);
+        assert!(err_strict.is_empty());
+        let json_val: serde_json::Value =
+            serde_json::from_slice(&out_strict).expect("valid doctor json");
+        assert_eq!(json_val["overall"], "warn");
+        assert!(json_val["checks"].is_array());
+    }
+
+    #[test]
+    fn mock_socket_night_light_round_trip_human_and_json() {
+        use kylver_protocol::ipc::{NightLightCommand, NightLightSnapshot};
+
+        let status_snap = NightLightSnapshot {
+            enabled: true,
+            active: true,
+            mode: "auto-solar".to_owned(),
+            effective_kelvin: 3400,
+            target_night_kelvin: 3400,
+            hardware_ctm_active: true,
+            yielded_outputs: vec!["DP-2".to_owned()],
+            next_transition_unix: Some(1_742_500_000),
+        };
+        let status_reply = ControlResponse::ok_data(
+            "night-light",
+            serde_json::to_value(&status_snap).expect("serialize status"),
+        );
+
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Get,
+                },
+                status_reply.clone(),
+            ),
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Get,
+                },
+                status_reply.clone(),
+            ),
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::On,
+                },
+                ControlResponse::ok("Night Light enabled (4000K, mode: manual)"),
+            ),
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Toggle,
+                },
+                ControlResponse::ok("Night Light disabled (mode: manual)"),
+            ),
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Off,
+                },
+                ControlResponse::Ok {
+                    message: None,
+                    data: None,
+                },
+            ),
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Set {
+                        temperature_k: Some(3400),
+                        mode: Some("auto-solar".to_owned()),
+                        start_minute: None,
+                        end_minute: None,
+                        latitude_deg: Some(37.7749),
+                        longitude_deg: Some(-122.4194),
+                        transition_mins: Some(20),
+                    },
+                },
+                ControlResponse::ok_data(
+                    "Night Light enabled (3400K, mode: auto-solar)",
+                    serde_json::to_value(&status_snap).expect("serialize set reply"),
+                ),
+            ),
+            (
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Set {
+                        temperature_k: Some(3600),
+                        mode: Some("schedule".to_owned()),
+                        start_minute: Some(21 * 60 + 15),
+                        end_minute: Some(6 * 60 + 30),
+                        latitude_deg: None,
+                        longitude_deg: None,
+                        transition_mins: None,
+                    },
+                },
+                ControlResponse::ok("Night Light enabled (3600K, mode: schedule)"),
+            ),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["night-light", "status"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("State:       on (active)"));
+        assert!(out.contains("Temperature: 3400K (target: 3400K)"));
+        assert!(out.contains("Backend:     hardware CTM"));
+        assert!(out.contains("Yielded:     DP-2"));
+
+        let (code, out, err) = run_cli(&sock_path, &["night-light", "status", "--json"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let parsed: ControlResponse =
+            serde_json::from_str(&out).expect("valid night-light status JSON");
+        assert_eq!(parsed, status_reply);
+
+        let (code, out, err) = run_cli(&sock_path, &["night-light", "on"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Night Light enabled (4000K, mode: manual)");
+
+        let (code, out, err) = run_cli(&sock_path, &["night-light", "toggle"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Night Light disabled (mode: manual)");
+
+        let (code, out, err) = run_cli(&sock_path, &["night-light", "off"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Night Light disabled");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &[
+                "night-light",
+                "set",
+                "--temp",
+                "3400",
+                "--mode",
+                "solar",
+                "--lat",
+                "37.7749",
+                "--lon",
+                "-122.4194",
+                "--transition",
+                "20",
+            ],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Night Light enabled (3400K, mode: auto-solar)");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &[
+                "night-light",
+                "set",
+                "--temp",
+                "3600K",
+                "--mode",
+                "schedule",
+                "--start",
+                "21:15",
+                "--end",
+                "06:30",
+            ],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Night Light enabled (3600K, mode: schedule)");
+
+        server.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn mock_socket_lock_and_dpms_commands() {
+        use kylver_protocol::ipc::{DpmsAction, LockAction};
+
+        let lock_status_reply = ControlResponse::ok_data(
+            "lock-status",
+            json!({
+                "locked": true,
+                "phase": "locked",
+                "secure": true,
+                "dpms_on": false,
+            }),
+        );
+        let dpms_status_reply = ControlResponse::ok_data(
+            "dpms-status",
+            json!({
+                "dpms_on": false,
+                "output": "DP-1",
+            }),
+        );
+
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::Lock {
+                    action: LockAction::Lock,
+                },
+                ControlResponse::ok("session lock requested"),
+            ),
+            (
+                ControlRequest::Lock {
+                    action: LockAction::Status,
+                },
+                lock_status_reply.clone(),
+            ),
+            (
+                ControlRequest::Lock {
+                    action: LockAction::Status,
+                },
+                lock_status_reply.clone(),
+            ),
+            (
+                ControlRequest::Lock {
+                    action: LockAction::Wake,
+                },
+                ControlResponse::ok("displays woken"),
+            ),
+            (
+                ControlRequest::Dpms {
+                    action: DpmsAction::Off,
+                    output: Some("DP-1".to_owned()),
+                },
+                ControlResponse::ok("dpms off"),
+            ),
+            (
+                ControlRequest::Dpms {
+                    action: DpmsAction::On,
+                    output: None,
+                },
+                ControlResponse::ok("dpms on"),
+            ),
+            (
+                ControlRequest::Dpms {
+                    action: DpmsAction::Toggle,
+                    output: None,
+                },
+                ControlResponse::ok("dpms toggled"),
+            ),
+            (
+                ControlRequest::Dpms {
+                    action: DpmsAction::Status,
+                    output: Some("DP-1".to_owned()),
+                },
+                dpms_status_reply.clone(),
+            ),
+            (
+                ControlRequest::Dpms {
+                    action: DpmsAction::Status,
+                    output: Some("DP-1".to_owned()),
+                },
+                dpms_status_reply.clone(),
+            ),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["lock"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "session lock requested");
+
+        let (code, out, err) = run_cli(&sock_path, &["lock", "status"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("Locked:     yes (phase: locked, secure: yes)"));
+        assert!(out.contains("DPMS:       off"));
+
+        let (code, out, err) = run_cli(&sock_path, &["lock", "status", "--json"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let parsed: ControlResponse = serde_json::from_str(&out).expect("valid lock status JSON");
+        assert_eq!(parsed, lock_status_reply);
+
+        let (code, out, err) = run_cli(&sock_path, &["lock", "wake"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "displays woken");
+
+        let (code, out, err) = run_cli(&sock_path, &["dpms", "off", "--output", "DP-1"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "dpms off");
+
+        let (code, out, err) = run_cli(&sock_path, &["dpms", "on"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "dpms on");
+
+        let (code, out, err) = run_cli(&sock_path, &["dpms", "toggle"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "dpms toggled");
+
+        let (code, out, err) = run_cli(&sock_path, &["dpms", "status", "--output", "DP-1"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("DPMS:       off (output: DP-1)"));
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &["dpms", "status", "--output", "DP-1", "--json"],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let parsed: ControlResponse = serde_json::from_str(&out).expect("valid dpms status JSON");
+        assert_eq!(parsed, dpms_status_reply);
+
+        server.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn mock_socket_input_commands_round_trip() {
+        use kylver_protocol::ipc::{
+            CursorSnapshot, InputCommand, InputDeviceSummary, InputSnapshot,
+            KeyboardLayoutSnapshot, XkbLayoutEntry,
+        };
+        use kylver_tokens::{AccelProfile, ClickMethod, ScrollMethod, TapButtonMap};
+
+        let input_snap = InputSnapshot {
+            keyboard: KeyboardLayoutSnapshot {
+                active_index: 0,
+                active_name: "English (US)".to_owned(),
+                active_short_code: "US".to_owned(),
+                layouts: vec![
+                    XkbLayoutEntry {
+                        index: 0,
+                        code: "us".to_owned(),
+                        variant: String::new(),
+                        name: "English (US)".to_owned(),
+                        short_code: "US".to_owned(),
+                    },
+                    XkbLayoutEntry {
+                        index: 1,
+                        code: "de".to_owned(),
+                        variant: String::new(),
+                        name: "German".to_owned(),
+                        short_code: "DE".to_owned(),
+                    },
+                ],
+                model: "pc105".to_owned(),
+                options: "grp:win_space_toggle".to_owned(),
+                repeat_delay: 250,
+                repeat_rate: 35,
+            },
+            cursor: CursorSnapshot {
+                theme: "Adwaita".to_owned(),
+                size: 24,
+            },
+            devices: vec![InputDeviceSummary {
+                sysname: "event4".to_owned(),
+                name: "SynPS/2 Synaptics TouchPad".to_owned(),
+                kind: "touchpad".to_owned(),
+                vendor_id: 0x0002,
+                product_id: 0x0007,
+                tap_supported: true,
+                natural_scroll_supported: true,
+                mapped_output: None,
+            }],
+        };
+
+        let status_reply = ControlResponse::ok_data(
+            "input-status",
+            serde_json::to_value(&input_snap).expect("serialize input snapshot"),
+        );
+        let devices_reply = ControlResponse::ok_data(
+            "input-devices",
+            serde_json::to_value(&input_snap.devices).expect("serialize input devices"),
+        );
+        let layout_reply = ControlResponse::ok_data(
+            "input-layout",
+            serde_json::to_value(&input_snap.keyboard).expect("serialize keyboard snapshot"),
+        );
+
+        let (_dir, sock_path, server) = spawn_mock_server(vec![
+            (
+                ControlRequest::Input {
+                    command: InputCommand::Status,
+                },
+                status_reply.clone(),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::Status,
+                },
+                status_reply.clone(),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::Devices,
+                },
+                devices_reply,
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::Reload,
+                },
+                ControlResponse::ok("Input configuration reloaded"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::LayoutGet,
+                },
+                layout_reply,
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::LayoutNext,
+                },
+                ControlResponse::ok("Switched keyboard layout to German [DE]"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::LayoutPrev,
+                },
+                ControlResponse::ok("Switched keyboard layout to English (US) [US]"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::LayoutSet {
+                        target: "de".to_owned(),
+                    },
+                },
+                ControlResponse::ok("Switched keyboard layout to German [DE]"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::KeyboardSet {
+                        layout: Some("us,de".to_owned()),
+                        variant: None,
+                        model: None,
+                        options: Some("grp:win_space_toggle".to_owned()),
+                        repeat_delay: Some(220),
+                        repeat_rate: Some(40),
+                    },
+                },
+                ControlResponse::ok("Keyboard configuration updated"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::TouchpadSet {
+                        tap: Some(true),
+                        tap_button_map: Some(TapButtonMap::Lmr),
+                        natural_scroll: Some(true),
+                        click_method: Some(ClickMethod::Clickfinger),
+                        scroll_method: Some(ScrollMethod::TwoFinger),
+                        dwt: Some(true),
+                        accel_speed: Some(-0.2),
+                        accel_profile: Some(AccelProfile::Adaptive),
+                        middle_emulation: Some(false),
+                        left_handed: Some(false),
+                        scroll_factor: Some(1.25),
+                    },
+                },
+                ControlResponse::ok("Touchpad configuration updated"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::PointerSet {
+                        accel_speed: Some(0.0),
+                        accel_profile: Some(AccelProfile::Flat),
+                        natural_scroll: Some(false),
+                        left_handed: None,
+                        middle_emulation: None,
+                        scroll_factor: Some(1.0),
+                    },
+                },
+                ControlResponse::ok("Pointer configuration updated"),
+            ),
+            (
+                ControlRequest::Input {
+                    command: InputCommand::CursorSet {
+                        theme: Some("breeze".to_owned()),
+                        size: Some(32),
+                    },
+                },
+                ControlResponse::ok("Cursor updated to breeze (32px)"),
+            ),
+        ]);
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "status"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("Keyboard:   English (US) [US] (index 0; layouts: US, DE)"));
+        assert!(out.contains("Cursor:     Adwaita (24px)"));
+        assert!(out.contains("event4   touchpad  SynPS/2 Synaptics TouchPad  0002:0007  -"));
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "status", "--json"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let parsed: ControlResponse = serde_json::from_str(&out).expect("valid input status JSON");
+        assert_eq!(parsed, status_reply);
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "devices"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("SYSNAME  KIND      NAME                        VID:PID    OUTPUT"));
+        assert!(out.contains("event4   touchpad  SynPS/2 Synaptics TouchPad  0002:0007  -"));
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "reload"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Input configuration reloaded");
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "layout", "get"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(out.contains("Active:     English (US) [US] (index 0)"));
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "layout", "next"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Switched keyboard layout to German [DE]");
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "layout", "prev"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Switched keyboard layout to English (US) [US]");
+
+        let (code, out, err) = run_cli(&sock_path, &["input", "layout", "set", "de"]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Switched keyboard layout to German [DE]");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &[
+                "input",
+                "keyboard",
+                "set",
+                "--layout",
+                "us,de",
+                "--options",
+                "grp:win_space_toggle",
+                "--repeat-delay",
+                "220",
+                "--repeat-rate",
+                "40",
+            ],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Keyboard configuration updated");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &[
+                "input",
+                "touchpad",
+                "set",
+                "--tap",
+                "true",
+                "--tap-button-map",
+                "lmr",
+                "--natural-scroll",
+                "true",
+                "--click-method",
+                "clickfinger",
+                "--scroll-method",
+                "two-finger",
+                "--dwt",
+                "true",
+                "--accel-speed",
+                "-0.2",
+                "--accel-profile",
+                "adaptive",
+                "--middle-emulation",
+                "false",
+                "--left-handed",
+                "false",
+                "--scroll-factor",
+                "1.25",
+            ],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Touchpad configuration updated");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &[
+                "input",
+                "pointer",
+                "set",
+                "--accel-speed",
+                "0.0",
+                "--accel-profile",
+                "flat",
+                "--natural-scroll",
+                "false",
+                "--scroll-factor",
+                "1.0",
+            ],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Pointer configuration updated");
+
+        let (code, out, err) = run_cli(
+            &sock_path,
+            &[
+                "input", "cursor", "set", "--theme", "breeze", "--size", "32",
+            ],
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out.trim(), "Cursor updated to breeze (32px)");
 
         server.join().expect("server thread finished");
     }

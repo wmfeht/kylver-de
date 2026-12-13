@@ -8,7 +8,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-analyzer"
 
 [env]
 CARGO_TERM_COLOR = "always"
-RUST_LOG = "kylver=info,kylver_compositor=info,kylver_gpu=info,kylver_shell=info,kylver_shell_core=info,kylver_services=info"
+RUST_LOG = "kylver=info,kylver_compositor=info,kylver_gpu=info,kylver_portal=info,kylver_shell=info,kylver_shell_core=info,kylver_services=info"
 
 [tasks.fmt]
 description = "Check Rust formatting across the workspace"
@@ -50,6 +50,9 @@ env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u K
   XDG_DATA_HOME="$tmp/data" \
   XDG_CACHE_HOME="$tmp/cache" \
   XDG_STATE_HOME="$tmp/state" \
+  KYLVER_LAYOUTS_DIR="$PWD/layouts" \
+  KYLVER_WORKFLOWS_DIR="$PWD/workflows" \
+  KYLVER_DECORATIONS_DIR="$PWD/decorations" \
   cargo test --workspace --all-targets --all-features "$@"
 '''
 
@@ -75,6 +78,9 @@ env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u K
   XDG_DATA_HOME="$tmp/data" \
   XDG_CACHE_HOME="$tmp/cache" \
   XDG_STATE_HOME="$tmp/state" \
+  KYLVER_LAYOUTS_DIR="$PWD/layouts" \
+  KYLVER_WORKFLOWS_DIR="$PWD/workflows" \
+  KYLVER_DECORATIONS_DIR="$PWD/decorations" \
   cargo test -p kylver-compositor --test headless_wayland "$@"
 '''
 
@@ -148,16 +154,16 @@ description = "Run all local pre-push quality checks"
 depends = ["fmt", "compile", "clippy", "doc", "test", "deny", "typos", "luau-check"]
 
 [tasks.build]
-description = "Build release binaries for kylver, kylver-shell, kylver-settings, and kylverctl"
-run = "cargo build --release -p kylver -p kylver-shell -p kylver-settings -p kylverctl"
+description = "Build release binaries for kylver, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
+run = "cargo build --release -p kylver -p kylver-portal -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."build:debug"]
-description = "Build debug binaries for kylver, kylver-shell, kylver-settings, and kylverctl"
-run = "cargo build -p kylver -p kylver-shell -p kylver-settings -p kylverctl"
+description = "Build debug binaries for kylver, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
+run = "cargo build -p kylver -p kylver-portal -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."build:release"]
-description = "Build release binaries for kylver, kylver-shell, kylver-settings, and kylverctl"
-run = "cargo build --release -p kylver -p kylver-shell -p kylver-settings -p kylverctl"
+description = "Build release binaries for kylver, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
+run = "cargo build --release -p kylver -p kylver-portal -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."run:debug"]
 description = "Build and run debug kylver + kylver-shell + kylver-settings (auto-detects DRM on VT or nested in a desktop session)"
@@ -301,3 +307,52 @@ run = "cargo run -p kylverctl --"
 description = "Run the release kylverctl CLI"
 raw_args = true
 run = "cargo run --release -p kylverctl --"
+
+[tasks.install-local]
+description = "Build and install Kylver locally into ~/.local and ~/.config/systemd/user"
+raw_args = true
+run = "cargo run -p xtask -- install --local"
+
+[tasks.uninstall-local]
+description = "Uninstall local Kylver binaries, bundled data, managed systemd units, and D-Bus activation files"
+raw_args = true
+run = "cargo run -p xtask -- uninstall --local"
+
+[tasks.install-destdir]
+description = "Install Kylver into a staging root (--destdir <DIR> --prefix <PATH>)"
+raw_args = true
+run = "cargo run -p xtask -- install"
+
+[tasks."pkg:arch:stage"]
+description = "Stage a self-contained Arch Linux PKGBUILD, .SRCINFO, install scriptlet, and deterministic source tarball"
+raw_args = true
+run = "cargo run -p xtask -- pkg-arch --stage-only"
+
+[tasks."pkg:arch"]
+description = "Build and verify a native Arch Linux package and local pacman repository (kylver-local)"
+raw_args = true
+run = "cargo run -p xtask -- pkg-arch --makepkg --repo-name kylver-local"
+
+[tasks."pkg:arch:container"]
+description = "Build and verify the Arch Linux package inside an Arch Linux container (docker/podman)"
+raw_args = true
+run = "./packaging/arch/build-arch-pkg.sh"
+
+[tasks."pkg:arch:verify"]
+description = "Verify a built Arch Linux .pkg.tar.* archive's .PKGINFO, .INSTALL, permissions, and FHS payload"
+raw_args = true
+run = "cargo run -p xtask -- verify-arch-pkg"
+
+[tasks."qemu:arch"]
+description = "Build/install kylver-de onto strata-qemu-testing's Arch Linux VM and launch an interactive session at login (test/password)"
+interactive = true
+raw_args = true
+output = "interleave"
+run = "./packaging/arch/qemu/launch-arch-vm.py"
+
+[tasks."qemu:arch:verify"]
+description = "Build/install kylver-de onto strata-qemu-testing's Arch Linux VM and verify test/password login headlessly via QMP"
+interactive = true
+raw_args = true
+output = "interleave"
+run = "./packaging/arch/qemu/launch-arch-vm.py --verify-login"

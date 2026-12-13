@@ -11,11 +11,13 @@ pub mod action_loop;
 pub mod fixtures;
 pub mod scenes;
 
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
+use image::{ImageFormat, RgbaImage};
 use kylver_kit::fonts::shell_fonts;
 use kylver_kit::look::KylverLook;
 use kylver_luau::{ExtensionManager, HostBridge};
@@ -384,9 +386,37 @@ impl ShellHarnessComponent {
             "panel-tray" => self.queue_open_panel("kylver.tray"),
             "panel-capture" => self.queue_open_panel("kylver.capture"),
             "panel-monitor" => self.queue_open_panel("kylver.monitor"),
+            "panel-bluetooth" => self.queue_open_panel("kylver.bluetooth"),
+            "panel-media" => self.queue_open_panel("kylver.media"),
+            "panel-clock" => self.queue_open_panel("kylver.clock"),
+            "panel-keyboard-layout" => self.queue_open_panel("kylver.keyboard-layout"),
             "modal-wallpaper" => {
                 let _ = self.action_loop.open_extension_modal(
                     "kylver.wallpaper-picker",
+                    self.extensions.as_ref(),
+                    &self.active_modal,
+                    &self.popups,
+                );
+            }
+            "modal-clipboard" => {
+                let _ = self.action_loop.open_extension_modal(
+                    "kylver.clipboard",
+                    self.extensions.as_ref(),
+                    &self.active_modal,
+                    &self.popups,
+                );
+            }
+            "modal-theme-picker" => {
+                let _ = self.action_loop.open_extension_modal(
+                    "kylver.theme-picker",
+                    self.extensions.as_ref(),
+                    &self.active_modal,
+                    &self.popups,
+                );
+            }
+            "modal-emojis" => {
+                let _ = self.action_loop.open_extension_modal(
+                    "kylver.emojis",
                     self.extensions.as_ref(),
                     &self.active_modal,
                     &self.popups,
@@ -932,6 +962,8 @@ pub struct HeadlessHarness {
     runtime: Runtime<ComponentHost>,
     live_state: LiveTreeState,
     virtual_time_s: f64,
+    viewport_size: (f32, f32),
+    scale: f32,
 }
 
 impl HeadlessHarness {
@@ -986,6 +1018,8 @@ impl HeadlessHarness {
             runtime,
             live_state,
             virtual_time_s: 0.0,
+            viewport_size: size,
+            scale,
         };
         harness.settle();
         Ok(harness)
@@ -1205,6 +1239,61 @@ impl HeadlessHarness {
     #[must_use]
     pub fn instance_count(&self) -> usize {
         self.runtime.instances.len()
+    }
+
+    /// Returns the Rune draw [`rune::render::Instance`] stream emitted on the latest frame.
+    #[must_use]
+    pub fn instances(&self) -> &[rune::render::Instance] {
+        &self.runtime.instances
+    }
+
+    /// Rasterizes the current Rune [`rune::render::Instance`] stream, glyph atlas, and image atlas
+    /// into a pure-software RGBA image via [`rune::render::cpu_boot`] and encodes it as PNG bytes
+    /// (zero GPU dependencies, exact Rune shader/instance ABI).
+    ///
+    /// # Errors
+    /// Returns an error if CPU rasterization or PNG encoding fails.
+    pub fn render_software_png(&self) -> Result<Vec<u8>> {
+        let (canvas, _report) = self.render_software_rgba()?;
+        let mut png_bytes = Vec::new();
+        canvas
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .context("encode headless software PNG")?;
+        Ok(png_bytes)
+    }
+
+    fn render_software_rgba(&self) -> Result<(RgbaImage, rune::render::cpu_boot::Report)> {
+        let width = (self.viewport_size.0 * self.scale).round().max(1.0) as u32;
+        let height = (self.viewport_size.1 * self.scale).round().max(1.0) as u32;
+        let clear = {
+            let c = self.runtime.clear_color();
+            if c[3] > 0.0 { c } else { [0.0, 0.0, 0.0, 1.0] }
+        };
+
+        let scene = rune::render::cpu_boot::Scene::new(
+            &self.runtime.instances,
+            &self.runtime.text.atlas,
+            &self.runtime.images,
+            (width, height),
+            clear,
+        )
+        .fade_stops(self.runtime.fade_stops())
+        .srgb_blend(self.runtime.srgb_blend())
+        .font_smoothing(self.runtime.font_smoothing())
+        .degraded(true);
+
+        let mut bgra = vec![0u8; width as usize * height as usize * 4];
+        let mut target = rune::render::cpu_boot::Target::new(&mut bgra, width, height);
+        let report = rune::render::cpu_boot::paint(&scene, &mut target, 1)
+            .map_err(|why| anyhow!("Rune cpu_boot software rasterization failed: {why:?}"))?;
+
+        // `cpu_boot::paint` writes BGRA8; swap B and R channels for PNG RGBA8 encoding.
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        let canvas = RgbaImage::from_raw(width, height, bgra)
+            .context("construct RGBA image from Rune cpu_boot buffer")?;
+        Ok((canvas, report))
     }
 }
 
@@ -1481,4 +1570,65 @@ fn load_wallpaper_pixels(path: &Path) -> Result<Pixels> {
         .to_rgba8();
     let (w, h) = img.dimensions();
     Ok(Pixels::from_rgba(w, h, img.into_raw()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn render_software_png_at_2x_scale_rasterizes_real_glyphs_across_full_width() {
+        let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("extensions");
+        let cfg = HarnessConfig {
+            mode: HarnessMode::Offline(FixtureProfile::Rich),
+            bar_mode: BarMode::LuauStatusBar,
+            viewport_size: (1280.0, 800.0),
+            scale: 2.0,
+            extensions_dir: Some(bundled),
+            embedded_fonts: true,
+            install_tree_hook: false,
+            ..HarnessConfig::default()
+        };
+        let harness = HeadlessHarness::new(cfg).expect("init 2x harness");
+
+        let (img, report) = harness
+            .render_software_rgba()
+            .expect("cpu_boot 2x software render");
+        assert_eq!(img.dimensions(), (2560, 1600));
+        assert!(
+            report.glyph_px > 100,
+            "expected real glyph atlas coverage pixels from Rune cpu_boot, got glyph_px={}",
+            report.glyph_px
+        );
+
+        // Verify the right half of the top status bar (device x = 1800..2560, y = 0..64) has
+        // multi-color rendered content — catching any double-scaling or coordinate bugs.
+        let mut right_bar_colors = HashSet::new();
+        for y in 0..64 {
+            for x in 1800..2560 {
+                right_bar_colors.insert(img.get_pixel(x, y).0);
+                if right_bar_colors.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            right_bar_colors.len() >= 8,
+            "2x status bar right zone must contain rich rendered pixels (got {} distinct colors)",
+            right_bar_colors.len()
+        );
+
+        let png = harness
+            .render_software_png()
+            .expect("encode 2x software PNG");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&png)
+            .expect("decode 2x PNG")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (2560, 1600));
+    }
 }

@@ -3,22 +3,30 @@
 //! Populates [`ServiceHub`] in memory without touching D-Bus, Wayland, or user XDG directories
 //! so PNG snapshots, `--tree` dumps, and integration tests are bit-reproducible across machines.
 
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use chrono::{FixedOffset, TimeZone};
+use image::{ImageFormat, Rgba, RgbaImage};
 use kylver_protocol::ipc::{
     CaptureAudioMode, CaptureEventPayload, CaptureStatusSnapshot, CaptureTarget,
-    CompositorSnapshot, OutputModeSummary, OutputSummary, WindowSummary, WorkspaceSnapshot,
+    CompositorSnapshot, InputSnapshot, KeyboardLayoutSnapshot, KeyboardLockState,
+    NightLightSnapshot, OutputModeSummary, OutputSummary, WindowSummary, WorkspaceSnapshot,
+    XkbLayoutEntry,
 };
 use kylver_services::launcher::{RecentFile, build_kylver_menu_tree};
+use kylver_services::network::VpnConnection;
 use kylver_services::notifications::{IncomingNotification, NotificationUrgency};
+use kylver_services::power::ChargeLimitSnapshot;
 use kylver_services::{
     AppBadge, AudioDevice, AudioStream, AudioStreamDirection, BatterySnapshot, BatteryState,
-    ClockSnapshot, ConnectivityState, DesktopApp, HourlyBatteryBucket, LauncherSnapshot,
-    MicPeakSnapshot, NetworkDeviceInfo, NetworkKind, NetworkSnapshot, NetworkStats,
-    OpenWindowEntry, PinStore, PipeWireSnapshot, PowerProfileSnapshot, PowerSnapshot, ServiceHub,
-    TrayItem, TraySnapshot, TrayStatus, WifiAccessPoint, bundled_preset_names,
+    BluetoothAdapter, BluetoothDevice, BluetoothSnapshot, BrightnessBackend, ClockSnapshot,
+    ConnectivityState, DesktopApp, DisplayBrightnessInfo, Fcitx5Group, Fcitx5InputMethod,
+    Fcitx5Snapshot, HourlyBatteryBucket, LauncherSnapshot, MicPeakSnapshot, MprisPlayer,
+    NetworkDeviceInfo, NetworkKind, NetworkSnapshot, NetworkStats, OpenWindowEntry, PinStore,
+    PipeWireSnapshot, PlaybackStatus, PowerProfileSnapshot, PowerSnapshot, ServiceHub, TrayItem,
+    TraySnapshot, TrayStatus, WifiAccessPoint, bundled_preset_names,
 };
 
 /// Named offline fixture profile populating [`ServiceHub`] with deterministic state.
@@ -94,8 +102,15 @@ pub fn apply_fixture(
     hub.network().set_snapshot(build_network_snapshot(profile));
     hub.power().set_snapshot(build_power_snapshot(profile));
     hub.tray().set_snapshot(build_tray_snapshot(profile));
+    hub.bluetooth()
+        .set_snapshot(build_bluetooth_snapshot(profile));
+    let _ = hub.media().set_players(build_media_players(profile), true);
+    hub.fcitx5().set_snapshot(build_fcitx5_snapshot(profile));
     hub.set_launcher_snapshot(build_launcher_snapshot(&comp));
 
+    apply_monitor_fixture(hub, profile);
+    apply_idle_fixture(hub, profile);
+    apply_clipboard_fixture(hub, profile);
     apply_notifications_fixture(hub, profile);
     apply_capture_fixture(hub, profile);
     hub.sync_service_snapshots();
@@ -146,6 +161,7 @@ pub fn build_compositor_snapshot(
                 refresh_mhz: 60_000,
             },
         ],
+        ..OutputSummary::default()
     };
 
     let secondary_output = OutputSummary {
@@ -177,6 +193,7 @@ pub fn build_compositor_snapshot(
                 refresh_mhz: 60_000,
             },
         ],
+        ..OutputSummary::default()
     };
 
     let layouts = vec![
@@ -186,7 +203,7 @@ pub fn build_compositor_snapshot(
         "kylver.floating".to_owned(),
     ];
 
-    match profile {
+    let mut snap = match profile {
         FixtureProfile::Minimal => CompositorSnapshot {
             wayland_display: "kylver-harness-0".to_owned(),
             xwayland_display: None,
@@ -212,6 +229,7 @@ pub fn build_compositor_snapshot(
             overview: None,
             compositor_fps: 60,
             compositor_cpu_tenths: 6,
+            ..CompositorSnapshot::default()
         },
         FixtureProfile::Stress => {
             let mut workspaces = Vec::new();
@@ -241,6 +259,8 @@ pub fn build_compositor_snapshot(
                     focused: true,
                     floating: true,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [80, 60, 1200, 760],
                 },
                 WindowSummary {
@@ -251,6 +271,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 32, 720, 868],
                 },
                 WindowSummary {
@@ -261,6 +283,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 32, 1440, 868],
                 },
                 WindowSummary {
@@ -271,6 +295,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 32, 1440, 868],
                 },
             ];
@@ -304,6 +330,7 @@ pub fn build_compositor_snapshot(
                 overview: None,
                 compositor_fps: 144,
                 compositor_cpu_tenths: 148,
+                ..CompositorSnapshot::default()
             }
         }
         FixtureProfile::Recording => {
@@ -389,6 +416,8 @@ pub fn build_compositor_snapshot(
                     focused: true,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 32, 720, 868],
                 },
                 WindowSummary {
@@ -399,6 +428,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [720, 32, 720, 434],
                 },
                 WindowSummary {
@@ -409,6 +440,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [720, 466, 720, 434],
                 },
                 WindowSummary {
@@ -419,6 +452,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 32, 1440, 868],
                 },
                 WindowSummary {
@@ -429,6 +464,8 @@ pub fn build_compositor_snapshot(
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 32, 1440, 868],
                 },
             ],
@@ -438,7 +475,126 @@ pub fn build_compositor_snapshot(
             overview: None,
             compositor_fps: 144,
             compositor_cpu_tenths: 18,
+            ..CompositorSnapshot::default()
         },
+    };
+    apply_compositor_extras(&mut snap, profile);
+    snap
+}
+
+fn apply_compositor_extras(snap: &mut CompositorSnapshot, profile: FixtureProfile) {
+    let us = XkbLayoutEntry {
+        index: 0,
+        code: "us".to_owned(),
+        variant: String::new(),
+        name: "English (US)".to_owned(),
+        short_code: "US".to_owned(),
+    };
+    let de = XkbLayoutEntry {
+        index: 1,
+        code: "de".to_owned(),
+        variant: String::new(),
+        name: "German".to_owned(),
+        short_code: "DE".to_owned(),
+    };
+    let jp = XkbLayoutEntry {
+        index: 2,
+        code: "jp".to_owned(),
+        variant: String::new(),
+        name: "Japanese".to_owned(),
+        short_code: "JP".to_owned(),
+    };
+
+    match profile {
+        FixtureProfile::Minimal => {
+            snap.night_light = Some(NightLightSnapshot::default());
+            snap.input = InputSnapshot {
+                keyboard: KeyboardLayoutSnapshot {
+                    active_index: 0,
+                    active_name: us.name.clone(),
+                    active_short_code: us.short_code.clone(),
+                    layouts: vec![us],
+                    ..KeyboardLayoutSnapshot::default()
+                },
+                ..InputSnapshot::default()
+            };
+            snap.keyboard_locks = KeyboardLockState::default();
+        }
+        FixtureProfile::Stress => {
+            snap.night_light = Some(NightLightSnapshot {
+                enabled: true,
+                active: true,
+                mode: "auto-solar".to_owned(),
+                effective_kelvin: 3200,
+                target_night_kelvin: 3200,
+                hardware_ctm_active: true,
+                yielded_outputs: vec!["DP-1".to_owned()],
+                next_transition_unix: None,
+            });
+            snap.input = InputSnapshot {
+                keyboard: KeyboardLayoutSnapshot {
+                    active_index: 1,
+                    active_name: de.name.clone(),
+                    active_short_code: de.short_code.clone(),
+                    layouts: vec![us, de, jp],
+                    options: "grp:win_space_toggle".to_owned(),
+                    ..KeyboardLayoutSnapshot::default()
+                },
+                ..InputSnapshot::default()
+            };
+            snap.keyboard_locks = KeyboardLockState {
+                caps_lock: true,
+                num_lock: true,
+            };
+        }
+        FixtureProfile::Rich => {
+            snap.night_light = Some(NightLightSnapshot {
+                enabled: false,
+                active: false,
+                mode: "off".to_owned(),
+                effective_kelvin: 6500,
+                target_night_kelvin: 4200,
+                hardware_ctm_active: false,
+                yielded_outputs: Vec::new(),
+                next_transition_unix: None,
+            });
+            snap.input = InputSnapshot {
+                keyboard: KeyboardLayoutSnapshot {
+                    active_index: 0,
+                    active_name: us.name.clone(),
+                    active_short_code: us.short_code.clone(),
+                    layouts: vec![us, de],
+                    options: "grp:win_space_toggle".to_owned(),
+                    ..KeyboardLayoutSnapshot::default()
+                },
+                ..InputSnapshot::default()
+            };
+            snap.keyboard_locks = KeyboardLockState::default();
+        }
+        FixtureProfile::Recording => {
+            snap.night_light = Some(NightLightSnapshot {
+                enabled: true,
+                active: true,
+                mode: "manual".to_owned(),
+                effective_kelvin: 4200,
+                target_night_kelvin: 4200,
+                hardware_ctm_active: true,
+                yielded_outputs: Vec::new(),
+                next_transition_unix: None,
+            });
+            snap.input = InputSnapshot {
+                keyboard: KeyboardLayoutSnapshot {
+                    active_index: 0,
+                    active_name: us.name.clone(),
+                    active_short_code: us.short_code.clone(),
+                    layouts: vec![us, de],
+                    options: "grp:win_space_toggle".to_owned(),
+                    ..KeyboardLayoutSnapshot::default()
+                },
+                ..InputSnapshot::default()
+            };
+            snap.keyboard_locks = KeyboardLockState::default();
+        }
     }
 }
 
@@ -659,6 +815,7 @@ fn build_network_snapshot(profile: FixtureProfile) -> NetworkSnapshot {
             }],
             access_points: Vec::new(),
             stats: None,
+            ..NetworkSnapshot::default()
         },
         FixtureProfile::Rich | FixtureProfile::Stress | FixtureProfile::Recording => {
             NetworkSnapshot {
@@ -732,6 +889,7 @@ fn build_network_snapshot(profile: FixtureProfile) -> NetworkSnapshot {
                         active: false,
                     },
                 ],
+                vpns: build_vpn_connections(profile),
                 stats: Some(NetworkStats {
                     iface: "wlan0".to_owned(),
                     rx_bytes_per_sec: 1_840_000.0,
@@ -739,8 +897,64 @@ fn build_network_snapshot(profile: FixtureProfile) -> NetworkSnapshot {
                     rx_bytes: 1_450_000_000,
                     tx_bytes: 310_000_000,
                 }),
+                ..NetworkSnapshot::default()
             }
         }
+    }
+}
+
+fn build_vpn_connections(profile: FixtureProfile) -> Vec<VpnConnection> {
+    match profile {
+        FixtureProfile::Minimal => Vec::new(),
+        FixtureProfile::Rich | FixtureProfile::Recording => vec![
+            VpnConnection {
+                uuid: "wg-office".to_owned(),
+                name: "Office WireGuard".to_owned(),
+                vpn_type: "wireguard".to_owned(),
+                active: true,
+                state: 2,
+                settings_path: Some("/org/freedesktop/NetworkManager/Settings/10".to_owned()),
+                active_path: Some("/org/freedesktop/NetworkManager/ActiveConnection/10".to_owned()),
+            },
+            VpnConnection {
+                uuid: "ovpn-home".to_owned(),
+                name: "Home OpenVPN".to_owned(),
+                vpn_type: "vpn".to_owned(),
+                active: false,
+                state: 0,
+                settings_path: Some("/org/freedesktop/NetworkManager/Settings/11".to_owned()),
+                active_path: None,
+            },
+        ],
+        FixtureProfile::Stress => vec![
+            VpnConnection {
+                uuid: "wg-office".to_owned(),
+                name: "Office WireGuard Mesh".to_owned(),
+                vpn_type: "wireguard".to_owned(),
+                active: true,
+                state: 2,
+                settings_path: Some("/org/freedesktop/NetworkManager/Settings/10".to_owned()),
+                active_path: Some("/org/freedesktop/NetworkManager/ActiveConnection/10".to_owned()),
+            },
+            VpnConnection {
+                uuid: "ovpn-eu".to_owned(),
+                name: "Frankfurt OpenVPN".to_owned(),
+                vpn_type: "vpn".to_owned(),
+                active: true,
+                state: 2,
+                settings_path: Some("/org/freedesktop/NetworkManager/Settings/11".to_owned()),
+                active_path: Some("/org/freedesktop/NetworkManager/ActiveConnection/11".to_owned()),
+            },
+            VpnConnection {
+                uuid: "wg-lab".to_owned(),
+                name: "Lab Staging Tunnel".to_owned(),
+                vpn_type: "wireguard".to_owned(),
+                active: false,
+                state: 0,
+                settings_path: Some("/org/freedesktop/NetworkManager/Settings/12".to_owned()),
+                active_path: None,
+            },
+        ],
     }
 }
 
@@ -778,7 +992,7 @@ fn build_power_snapshot(profile: FixtureProfile) -> PowerSnapshot {
         ],
     };
 
-    match profile {
+    let mut snap = match profile {
         FixtureProfile::Minimal => PowerSnapshot {
             available: true,
             on_battery: false,
@@ -796,6 +1010,7 @@ fn build_power_snapshot(profile: FixtureProfile) -> PowerSnapshot {
             },
             power_profiles: profiles,
             usage_24h: Vec::new(),
+            ..PowerSnapshot::default()
         },
         FixtureProfile::Stress => PowerSnapshot {
             available: true,
@@ -814,6 +1029,7 @@ fn build_power_snapshot(profile: FixtureProfile) -> PowerSnapshot {
             },
             power_profiles: profiles,
             usage_24h,
+            ..PowerSnapshot::default()
         },
         FixtureProfile::Rich | FixtureProfile::Recording => PowerSnapshot {
             available: true,
@@ -832,7 +1048,477 @@ fn build_power_snapshot(profile: FixtureProfile) -> PowerSnapshot {
             },
             power_profiles: profiles,
             usage_24h,
+            ..PowerSnapshot::default()
         },
+    };
+
+    let charge_limit = match profile {
+        FixtureProfile::Minimal => ChargeLimitSnapshot {
+            supported: false,
+            writable: false,
+            enabled: false,
+            percent: 100,
+            min_percent: 50,
+            max_percent: 95,
+            top_up_active: false,
+            device: None,
+        },
+        FixtureProfile::Stress => ChargeLimitSnapshot {
+            supported: true,
+            writable: false,
+            enabled: true,
+            percent: 80,
+            min_percent: 50,
+            max_percent: 95,
+            top_up_active: true,
+            device: Some("BAT0".to_owned()),
+        },
+        FixtureProfile::Rich | FixtureProfile::Recording => ChargeLimitSnapshot {
+            supported: true,
+            writable: true,
+            enabled: true,
+            percent: 80,
+            min_percent: 50,
+            max_percent: 95,
+            top_up_active: false,
+            device: Some("BAT0".to_owned()),
+        },
+    };
+    snap.set_charge_limit_snapshot(charge_limit);
+    snap
+}
+
+fn build_bluetooth_snapshot(profile: FixtureProfile) -> BluetoothSnapshot {
+    let adapter = BluetoothAdapter {
+        path: "/org/bluez/hci0".to_owned(),
+        alias: "Kylver Workstation".to_owned(),
+        powered: true,
+        discovering: matches!(profile, FixtureProfile::Stress),
+        discoverable: false,
+    };
+
+    let devices = match profile {
+        FixtureProfile::Minimal => Vec::new(),
+        FixtureProfile::Rich | FixtureProfile::Recording => vec![
+            BluetoothDevice {
+                path: "/org/bluez/hci0/dev_AA_BB_CC_11_22_33".to_owned(),
+                address: "AA:BB:CC:11:22:33".to_owned(),
+                name: "Sony WH-1000XM5".to_owned(),
+                alias: "Sony WH-1000XM5".to_owned(),
+                icon: Some("audio-headphones".to_owned()),
+                paired: true,
+                trusted: true,
+                connected: true,
+                blocked: false,
+                rssi: Some(-44),
+                battery_pct: Some(85),
+            },
+            BluetoothDevice {
+                path: "/org/bluez/hci0/dev_AA_BB_CC_11_22_44".to_owned(),
+                address: "AA:BB:CC:11:22:44".to_owned(),
+                name: "Keychron K3".to_owned(),
+                alias: "Keychron K3".to_owned(),
+                icon: Some("input-keyboard".to_owned()),
+                paired: true,
+                trusted: true,
+                connected: false,
+                blocked: false,
+                rssi: Some(-52),
+                battery_pct: None,
+            },
+            BluetoothDevice {
+                path: "/org/bluez/hci0/dev_AA_BB_CC_11_22_55".to_owned(),
+                address: "AA:BB:CC:11:22:55".to_owned(),
+                name: "JBL Flip 6".to_owned(),
+                alias: "JBL Flip 6".to_owned(),
+                icon: Some("audio-card".to_owned()),
+                paired: false,
+                trusted: false,
+                connected: false,
+                blocked: false,
+                rssi: Some(-59),
+                battery_pct: None,
+            },
+        ],
+        FixtureProfile::Stress => vec![
+            BluetoothDevice {
+                path: "/org/bluez/hci0/dev_AA_BB_CC_11_22_33".to_owned(),
+                address: "AA:BB:CC:11:22:33".to_owned(),
+                name: "Sony WH-1000XM5 Studio Edition".to_owned(),
+                alias: "Sony WH-1000XM5 Studio Edition".to_owned(),
+                icon: Some("audio-headphones".to_owned()),
+                paired: true,
+                trusted: true,
+                connected: true,
+                blocked: false,
+                rssi: Some(-42),
+                battery_pct: Some(18),
+            },
+            BluetoothDevice {
+                path: "/org/bluez/hci0/dev_AA_BB_CC_11_22_34".to_owned(),
+                address: "AA:BB:CC:11:22:34".to_owned(),
+                name: "MX Master 3S".to_owned(),
+                alias: "MX Master 3S".to_owned(),
+                icon: Some("input-mouse".to_owned()),
+                paired: true,
+                trusted: true,
+                connected: true,
+                blocked: false,
+                rssi: Some(-48),
+                battery_pct: Some(64),
+            },
+            BluetoothDevice {
+                path: "/org/bluez/hci0/dev_AA_BB_CC_11_22_44".to_owned(),
+                address: "AA:BB:CC:11:22:44".to_owned(),
+                name: "Keychron K3".to_owned(),
+                alias: "Keychron K3".to_owned(),
+                icon: Some("input-keyboard".to_owned()),
+                paired: true,
+                trusted: true,
+                connected: false,
+                blocked: false,
+                rssi: Some(-55),
+                battery_pct: None,
+            },
+            BluetoothDevice {
+                path: "/org/bluez/hci0/dev_AA_BB_CC_11_22_55".to_owned(),
+                address: "AA:BB:CC:11:22:55".to_owned(),
+                name: "JBL Flip 6".to_owned(),
+                alias: "JBL Flip 6".to_owned(),
+                icon: Some("audio-card".to_owned()),
+                paired: false,
+                trusted: false,
+                connected: false,
+                blocked: false,
+                rssi: Some(-61),
+                battery_pct: None,
+            },
+            BluetoothDevice {
+                path: "/org/bluez/hci0/dev_AA_BB_CC_11_22_66".to_owned(),
+                address: "AA:BB:CC:11:22:66".to_owned(),
+                name: "Xbox Wireless Controller".to_owned(),
+                alias: "Xbox Wireless Controller".to_owned(),
+                icon: Some("input-gaming".to_owned()),
+                paired: false,
+                trusted: false,
+                connected: false,
+                blocked: false,
+                rssi: Some(-70),
+                battery_pct: None,
+            },
+        ],
+    };
+
+    BluetoothSnapshot {
+        available: true,
+        adapters: vec![adapter],
+        devices,
+    }
+}
+
+fn build_media_players(profile: FixtureProfile) -> Vec<MprisPlayer> {
+    match profile {
+        FixtureProfile::Minimal => Vec::new(),
+        FixtureProfile::Rich | FixtureProfile::Recording => vec![
+            MprisPlayer {
+                bus_name: "org.mpris.MediaPlayer2.spotify".to_owned(),
+                key: "spotify".to_owned(),
+                identity: "Spotify".to_owned(),
+                playback_status: PlaybackStatus::Playing,
+                title: "Midnight City".to_owned(),
+                artist: "M83".to_owned(),
+                album: "Hurry Up, We're Dreaming".to_owned(),
+                art_url: None,
+                track_id: Some("/com/spotify/track/1".to_owned()),
+                length_us: Some(243_000_000),
+                position_us: Some(64_000_000),
+                position_updated_at_ms: Some(1_796_899_320_000),
+                can_play: true,
+                can_pause: true,
+                can_go_next: true,
+                can_go_previous: true,
+                can_seek: true,
+                can_control: true,
+                is_proxy: false,
+                has_active_audio_stream: true,
+            },
+            MprisPlayer {
+                bus_name: "org.mpris.MediaPlayer2.firefox.instance_1".to_owned(),
+                key: "firefox".to_owned(),
+                identity: "Firefox".to_owned(),
+                playback_status: PlaybackStatus::Paused,
+                title: "Kylver Architecture Walkthrough".to_owned(),
+                artist: "Kylver Dev".to_owned(),
+                album: String::new(),
+                art_url: None,
+                track_id: Some("/org/mozilla/firefox/track/2".to_owned()),
+                length_us: Some(600_000_000),
+                position_us: Some(120_000_000),
+                position_updated_at_ms: Some(1_796_899_320_000),
+                can_play: true,
+                can_pause: true,
+                can_go_next: false,
+                can_go_previous: false,
+                can_seek: true,
+                can_control: true,
+                is_proxy: false,
+                has_active_audio_stream: false,
+            },
+        ],
+        FixtureProfile::Stress => vec![
+            MprisPlayer {
+                bus_name: "org.mpris.MediaPlayer2.spotify".to_owned(),
+                key: "spotify".to_owned(),
+                identity: "Spotify".to_owned(),
+                playback_status: PlaybackStatus::Playing,
+                title: "A Very Long Ambient Synthwave Track Title Testing Horizontal Bar Marquee"
+                    .to_owned(),
+                artist: "Kylver Sound Collective feat. Wayland".to_owned(),
+                album: "Out-of-Process Compositor Sessions (Deluxe Edition)".to_owned(),
+                art_url: None,
+                track_id: Some("/com/spotify/track/99".to_owned()),
+                length_us: Some(365_000_000),
+                position_us: Some(182_000_000),
+                position_updated_at_ms: Some(1_796_899_320_000),
+                can_play: true,
+                can_pause: true,
+                can_go_next: true,
+                can_go_previous: true,
+                can_seek: true,
+                can_control: true,
+                is_proxy: false,
+                has_active_audio_stream: true,
+            },
+            MprisPlayer {
+                bus_name: "org.mpris.MediaPlayer2.firefox.instance_1".to_owned(),
+                key: "firefox".to_owned(),
+                identity: "Firefox".to_owned(),
+                playback_status: PlaybackStatus::Paused,
+                title: "Wayland Layer-Shell Deep Dive".to_owned(),
+                artist: "Desktop Engineering".to_owned(),
+                album: String::new(),
+                art_url: None,
+                track_id: Some("/org/mozilla/firefox/track/3".to_owned()),
+                length_us: Some(900_000_000),
+                position_us: Some(210_000_000),
+                position_updated_at_ms: Some(1_796_899_320_000),
+                can_play: true,
+                can_pause: true,
+                can_go_next: false,
+                can_go_previous: false,
+                can_seek: true,
+                can_control: true,
+                is_proxy: false,
+                has_active_audio_stream: false,
+            },
+            MprisPlayer {
+                bus_name: "org.mpris.MediaPlayer2.vlc".to_owned(),
+                key: "vlc".to_owned(),
+                identity: "VLC Media Player".to_owned(),
+                playback_status: PlaybackStatus::Paused,
+                title: "capture-demo.mp4".to_owned(),
+                artist: String::new(),
+                album: String::new(),
+                art_url: None,
+                track_id: Some("/org/videolan/vlc/1".to_owned()),
+                length_us: Some(42_000_000),
+                position_us: Some(10_000_000),
+                position_updated_at_ms: Some(1_796_899_320_000),
+                can_play: true,
+                can_pause: true,
+                can_go_next: true,
+                can_go_previous: true,
+                can_seek: true,
+                can_control: true,
+                is_proxy: false,
+                has_active_audio_stream: false,
+            },
+        ],
+    }
+}
+
+fn build_fcitx5_snapshot(profile: FixtureProfile) -> Fcitx5Snapshot {
+    let us = Fcitx5InputMethod {
+        name: "keyboard-us".to_owned(),
+        layout: "us".to_owned(),
+        short_label: "US".to_owned(),
+        is_keyboard: true,
+    };
+    let mozc = Fcitx5InputMethod {
+        name: "mozc".to_owned(),
+        layout: String::new(),
+        short_label: "あ".to_owned(),
+        is_keyboard: false,
+    };
+    let hangul = Fcitx5InputMethod {
+        name: "hangul".to_owned(),
+        layout: String::new(),
+        short_label: "한".to_owned(),
+        is_keyboard: false,
+    };
+
+    match profile {
+        FixtureProfile::Minimal => Fcitx5Snapshot::default(),
+        FixtureProfile::Rich | FixtureProfile::Recording => {
+            let items = vec![us, mozc];
+            Fcitx5Snapshot {
+                available: true,
+                active_im: "keyboard-us".to_owned(),
+                short_label: "US".to_owned(),
+                is_ime_active: false,
+                groups: vec![Fcitx5Group {
+                    name: "Default".to_owned(),
+                    default_layout: "us".to_owned(),
+                    default_im: "keyboard-us".to_owned(),
+                    items: items.clone(),
+                }],
+                input_methods: items,
+            }
+        }
+        FixtureProfile::Stress => {
+            let items = vec![us, mozc, hangul];
+            Fcitx5Snapshot {
+                available: true,
+                active_im: "mozc".to_owned(),
+                short_label: "あ".to_owned(),
+                is_ime_active: true,
+                groups: vec![Fcitx5Group {
+                    name: "Default".to_owned(),
+                    default_layout: "us".to_owned(),
+                    default_im: "keyboard-us".to_owned(),
+                    items: items.clone(),
+                }],
+                input_methods: items,
+            }
+        }
+    }
+}
+
+fn apply_monitor_fixture(hub: &ServiceHub, profile: FixtureProfile) {
+    match profile {
+        FixtureProfile::Minimal => {
+            let _ = hub.set_night_light(false, 6500);
+            hub.monitors()
+                .set_connector_info(DisplayBrightnessInfo::unavailable("DP-1"));
+        }
+        FixtureProfile::Rich => {
+            let _ = hub.set_night_light(false, 4200);
+            hub.monitors().set_connector_info(DisplayBrightnessInfo {
+                connector: "eDP-1".to_owned(),
+                available: true,
+                percent: 82,
+                backend: BrightnessBackend::Sysfs {
+                    device: "intel_backlight".to_owned(),
+                },
+            });
+            hub.monitors().set_connector_info(DisplayBrightnessInfo {
+                connector: "DP-1".to_owned(),
+                available: true,
+                percent: 72,
+                backend: BrightnessBackend::DdcCi { bus: 7 },
+            });
+        }
+        FixtureProfile::Recording => {
+            let _ = hub.set_night_light(true, 4200);
+            hub.monitors().set_connector_info(DisplayBrightnessInfo {
+                connector: "eDP-1".to_owned(),
+                available: true,
+                percent: 82,
+                backend: BrightnessBackend::Sysfs {
+                    device: "intel_backlight".to_owned(),
+                },
+            });
+            hub.monitors().set_connector_info(DisplayBrightnessInfo {
+                connector: "DP-1".to_owned(),
+                available: true,
+                percent: 72,
+                backend: BrightnessBackend::DdcCi { bus: 7 },
+            });
+        }
+        FixtureProfile::Stress => {
+            let _ = hub.set_night_light(true, 3200);
+            hub.monitors().set_connector_info(DisplayBrightnessInfo {
+                connector: "eDP-1".to_owned(),
+                available: true,
+                percent: 60,
+                backend: BrightnessBackend::Sysfs {
+                    device: "intel_backlight".to_owned(),
+                },
+            });
+            hub.monitors().set_connector_info(DisplayBrightnessInfo {
+                connector: "DP-1".to_owned(),
+                available: true,
+                percent: 45,
+                backend: BrightnessBackend::DdcCi { bus: 7 },
+            });
+        }
+    }
+}
+
+fn apply_idle_fixture(hub: &ServiceHub, profile: FixtureProfile) {
+    let stay_awake = matches!(profile, FixtureProfile::Stress | FixtureProfile::Recording);
+    let _ = hub.set_stay_awake(stay_awake);
+}
+
+fn fixture_png_bytes(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let img = RgbaImage::from_pixel(16, 12, Rgba([r, g, b, 255]));
+    let mut bytes = Vec::new();
+    let _ = img.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png);
+    bytes
+}
+
+fn apply_clipboard_fixture(hub: &ServiceHub, profile: FixtureProfile) {
+    let clip = hub.clipboard();
+    let _ = clip.clear_with_options(true);
+
+    let text_mimes = ["text/plain;charset=utf-8"];
+    let png_mimes = ["image/png"];
+
+    match profile {
+        FixtureProfile::Minimal => {}
+        FixtureProfile::Rich | FixtureProfile::Recording => {
+            if let Ok(Some(entry)) = clip.record_text("cargo test --workspace", &text_mimes) {
+                let _ = clip.set_pinned(&entry.id, true);
+            }
+            let _ = clip.record_text("https://kylver.dev/docs/extensions", &text_mimes);
+            let _ = clip.record_text(
+                "feat(WP-08-18): default bar layout & harness scenes",
+                &text_mimes,
+            );
+            let png = fixture_png_bytes(92, 148, 224);
+            if !png.is_empty() {
+                let _ = clip.record_image("image/png", &png, &png_mimes);
+            }
+        }
+        FixtureProfile::Stress => {
+            if let Ok(Some(entry)) = clip.record_text(
+                "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps",
+                &text_mimes,
+            ) {
+                let _ = clip.set_pinned(&entry.id, true);
+            }
+            if let Ok(Some(entry)) =
+                clip.record_text("kylverctl modal toggle clipboard", &text_mimes)
+            {
+                let _ = clip.set_pinned(&entry.id, true);
+            }
+            for idx in 1..=8 {
+                let _ = clip.record_text(
+                    &format!(
+                        "Stress clipboard snippet #{idx}: verifying virtualized preview rendering and search filtering"
+                    ),
+                    &text_mimes,
+                );
+            }
+            let png_a = fixture_png_bytes(235, 110, 130);
+            let png_b = fixture_png_bytes(110, 210, 145);
+            if !png_a.is_empty() {
+                let _ = clip.record_image("image/png", &png_a, &png_mimes);
+            }
+            if !png_b.is_empty() {
+                let _ = clip.record_image("image/png", &png_b, &png_mimes);
+            }
+        }
     }
 }
 
@@ -1157,6 +1843,7 @@ fn build_launcher_snapshot(comp: &CompositorSnapshot) -> LauncherSnapshot {
         recent_files,
         pins,
         menu_tree,
+        ..LauncherSnapshot::default()
     }
 }
 

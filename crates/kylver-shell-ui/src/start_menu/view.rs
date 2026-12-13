@@ -4,20 +4,23 @@
 use kylver_kit::icons::{self, AppIconSpec, IconName};
 use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::{ScrollBarLook, bounded_scroll_with_bar};
-use kylver_services::launcher::{AppBadge, DisplayRow, MenuKind, PowerActionKind};
+use kylver_services::launcher::{
+    AppBadge, DisplayRow, LauncherActionKind, MenuKind, PowerActionKind,
+};
 use kylver_services::{LauncherLayout, PinnedLayout};
 use kylver_shell_core::{ComponentHost, ShellAction, SurfaceContext};
 use rune::{
-    Color, Cursor, Cx, El, KeyEvent, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx, col,
-    el, row, spacer, text, text_input,
+    Color, Cursor, Cx, El, Family, KeyEvent, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx,
+    col, el, row, spacer, text, text_input,
 };
 use rune_kit::{MenuItem as KitMenuItem, TableStyle, context_menu, root};
 
+use crate::readable_accent_ink;
 use crate::start_menu::state::{
     ContextMenuOrigin, FOOTER_POWER_ACTIONS, HomeFocus, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY,
     PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY, SearchRow, SearchSection, StartMenuState,
     TreeRow, TreeRowKind, ViewMode, monogram_for, panel_size, pinned_tile_key, row_element_key,
-    tree_row_key,
+    session_power_action_for, tree_row_key,
 };
 
 const MENU_COL_WIDTH: f32 = 347.0;
@@ -201,14 +204,19 @@ fn launcher_scrim_color(look: &KylverLook, backdrop_dim: u8) -> Color {
 fn component_header_bar(state: &StartMenuState, look: &KylverLook) -> El {
     let kit = &look.kit;
     let is_omacast = state.config.layout == LauncherLayout::Omacast;
+    let command_mode = state.is_command_mode();
 
     let placeholder = match &state.mode {
-        ViewMode::Home => "Search apps, open windows, recent files, and actions...".to_owned(),
+        ViewMode::Home => "Search apps, windows, files, math, or > command...".to_owned(),
         ViewMode::Browse { .. } => format!("Search {}...", state.header_title()),
     };
 
     let search_icon = look.icon_el(
-        IconName::Search,
+        if command_mode {
+            IconName::Terminal
+        } else {
+            IconName::Search
+        },
         if is_omacast { 17.0 } else { 15.0 },
         kit.c.icon_accent,
     );
@@ -241,18 +249,22 @@ fn component_header_bar(state: &StartMenuState, look: &KylverLook) -> El {
             .truncate()
     };
 
-    let right_adornment = row()
-        .px(7.0)
-        .py(3.0)
-        .items_center()
-        .radius(look.round(4.0))
-        .fill(kit.c.layer_01)
-        .border(1.0, kit.c.border_muted)
-        .child(
-            text("Super Space")
-                .font(kit.ty.small)
-                .color(kit.c.text_weak),
-        );
+    let right_adornment = if command_mode {
+        command_mode_pill(look)
+    } else {
+        row()
+            .px(7.0)
+            .py(3.0)
+            .items_center()
+            .radius(look.round(4.0))
+            .fill(kit.c.layer_01)
+            .border(1.0, kit.c.border_muted)
+            .child(
+                text("Super Space")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_weak),
+            )
+    };
 
     if is_omacast {
         return row()
@@ -538,20 +550,8 @@ fn component_browse_body(state: &StartMenuState, breadcrumbs: &[String], look: &
 }
 
 fn component_search_body(state: &StartMenuState, look: &KylverLook) -> El {
-    let kit = &look.kit;
     if state.search_rows.is_empty() {
-        return col()
-            .key("startmenu-search-empty")
-            .w_full()
-            .grow(1.0)
-            .center()
-            .gap(6.0)
-            .child(look.icon_el(IconName::Search, 22.0, kit.c.icon_muted))
-            .child(
-                text("No matching apps, open windows, files, or actions")
-                    .font(kit.ty.ui)
-                    .color(kit.c.text_weak),
-            );
+        return search_empty_state(state.is_command_mode(), look);
     }
 
     let mut list_col = col()
@@ -573,7 +573,7 @@ fn component_search_body(state: &StartMenuState, look: &KylverLook) -> El {
         let active = idx == state.search_selected;
         let is_active_theme = matches!(
             &row.action_kind,
-            kylver_services::launcher::LauncherActionKind::SwitchTheme { preset }
+            LauncherActionKind::SwitchTheme { preset }
                 if preset == &state.active_theme_name
         );
         list_col = list_col.child(display_list_row_visual(
@@ -634,6 +634,9 @@ fn component_footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
         } else {
             (kit.c.icon_muted, kit.c.hover)
         };
+        let session_action = session_power_action_for(action.kind);
+        let default_skip =
+            matches!(action.kind, PowerActionKind::Lock) || !state.config.confirm_power_actions;
         let btn = row()
             .key(format!("startmenu-power-{idx}"))
             .role("button")
@@ -644,6 +647,13 @@ fn component_footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
             .radius(look.round(4.0))
             .hover(hover_bg)
             .cursor(Cursor::Pointer)
+            .on_press_tx(move |host: &mut ComponentHost, tx: &mut Tx| {
+                host.dispatch(ShellAction::HideLauncher);
+                host.dispatch(ShellAction::RequestSessionAction {
+                    action: session_action,
+                    skip_confirm: default_skip || tx.mods().shift,
+                });
+            })
             .child(look.icon_el(icon_name, 15.0, icon_color));
         actions_row = actions_row.child(btn);
     }
@@ -757,8 +767,9 @@ fn attach_context_menu(
                         .key("ctx-launch")
                         .icon(icons::icon(IconName::ChevronRight))
                         .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+                            let skip_confirm = tx.mods().shift;
                             s.close_context_menu();
-                            s.activate_item_by_id(&launch_id, Some(tx));
+                            s.activate_item_by_id_with_confirm(&launch_id, skip_confirm, Some(tx));
                         }),
                 );
             }
@@ -770,8 +781,13 @@ fn attach_context_menu(
                             .key("ctx-launch")
                             .icon(icons::icon(IconName::ChevronRight))
                             .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+                                let skip_confirm = tx.mods().shift;
                                 s.close_context_menu();
-                                s.activate_item_by_id(&launch_id, Some(tx));
+                                s.activate_item_by_id_with_confirm(
+                                    &launch_id,
+                                    skip_confirm,
+                                    Some(tx),
+                                );
                             }),
                     )
                     .separator()
@@ -795,17 +811,41 @@ fn attach_context_menu(
     menu.build(kit, layer)
 }
 
+fn command_mode_pill(look: &KylverLook) -> El {
+    let kit = &look.kit;
+    row()
+        .key("startmenu-command-mode-pill")
+        .px(8.0)
+        .py(3.0)
+        .gap(4.0)
+        .items_center()
+        .radius(look.round(4.0))
+        .fill(kit.alpha(look.accent, 0.16))
+        .border(1.0, kit.alpha(look.border_accent, 0.45))
+        .child(look.icon_el(IconName::Terminal, 11.0, kit.c.icon_accent))
+        .child(
+            text("Run Command")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_accent),
+        )
+}
+
 fn header_bar(state: &StartMenuState, look: &KylverLook) -> El {
     let kit = &look.kit;
     let is_omacast = state.config.layout == LauncherLayout::Omacast;
+    let command_mode = state.is_command_mode();
 
     let placeholder = match &state.mode {
-        ViewMode::Home => "Search apps, open windows, recent files, and actions...".to_owned(),
+        ViewMode::Home => "Search apps, windows, files, math, or > command...".to_owned(),
         ViewMode::Browse { .. } => format!("Search {}...", state.header_title()),
     };
 
     let search_icon = look.icon_el(
-        IconName::Search,
+        if command_mode {
+            IconName::Terminal
+        } else {
+            IconName::Search
+        },
         if is_omacast { 17.0 } else { 15.0 },
         kit.c.icon_accent,
     );
@@ -836,7 +876,7 @@ fn header_bar(state: &StartMenuState, look: &KylverLook) -> El {
         .on_input_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx));
 
     let right_adornment = if !state.query.text.is_empty() {
-        row()
+        let clear_btn = row()
             .key("startmenu-clear-btn")
             .role("button")
             .label("Clear search")
@@ -847,7 +887,16 @@ fn header_bar(state: &StartMenuState, look: &KylverLook) -> El {
             .hover(kit.c.hover)
             .cursor(Cursor::Pointer)
             .on_press_tx(|s: &mut StartMenuState, tx: &mut Tx| s.clear_query(Some(tx)))
-            .child(look.icon_el(IconName::Close, 13.0, kit.c.icon_muted))
+            .child(look.icon_el(IconName::Close, 13.0, kit.c.icon_muted));
+        if command_mode {
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(command_mode_pill(look))
+                .child(clear_btn)
+        } else {
+            clear_btn
+        }
     } else if !matches!(state.mode, ViewMode::Home) {
         row()
             .key("startmenu-home-btn")
@@ -1276,9 +1325,10 @@ fn tree_row(
             },
         )
         .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            let skip_confirm = tx.mods().shift;
             s.home_focus = HomeFocus::Menu;
             s.tree_selected = idx;
-            s.activate_tree_row(idx, Some(tx));
+            s.activate_tree_row_with_confirm(idx, skip_confirm, Some(tx));
         });
 
     if matches!(item.row_kind, TreeRowKind::Menu) {
@@ -1546,9 +1596,10 @@ fn pinned_list_row(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverL
             },
         )
         .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            let skip_confirm = tx.mods().shift;
             s.home_focus = HomeFocus::Pinned;
             s.pinned_selected = idx;
-            s.activate_pinned_tile(idx, Some(tx));
+            s.activate_pinned_tile_with_confirm(idx, skip_confirm, Some(tx));
         })
         .on_secondary_press(
             move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
@@ -1718,9 +1769,10 @@ fn pinned_tile(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverLook)
             },
         )
         .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            let skip_confirm = tx.mods().shift;
             s.home_focus = HomeFocus::Pinned;
             s.pinned_selected = idx;
-            s.activate_pinned_tile(idx, Some(tx));
+            s.activate_pinned_tile_with_confirm(idx, skip_confirm, Some(tx));
         })
         .on_secondary_press(
             move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
@@ -1899,21 +1951,32 @@ fn browse_body(state: &StartMenuState, breadcrumbs: &[String], look: &KylverLook
         ))
 }
 
-fn search_body(state: &StartMenuState, look: &KylverLook) -> El {
+fn search_empty_state(command_mode: bool, look: &KylverLook) -> El {
     let kit = &look.kit;
+    let (icon, message) = if command_mode {
+        (
+            IconName::Terminal,
+            "Type a command to run · Tab completes $PATH · Shift+Enter runs in terminal",
+        )
+    } else {
+        (
+            IconName::Search,
+            "No matching apps, open windows, files, or actions",
+        )
+    };
+    col()
+        .key("startmenu-search-empty")
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(6.0)
+        .child(look.icon_el(icon, 22.0, kit.c.icon_muted))
+        .child(text(message).font(kit.ty.ui).color(kit.c.text_weak))
+}
+
+fn search_body(state: &StartMenuState, look: &KylverLook) -> El {
     if state.search_rows.is_empty() {
-        return col()
-            .key("startmenu-search-empty")
-            .w_full()
-            .grow(1.0)
-            .center()
-            .gap(6.0)
-            .child(look.icon_el(IconName::Search, 22.0, kit.c.icon_muted))
-            .child(
-                text("No matching apps, open windows, files, or actions")
-                    .font(kit.ty.ui)
-                    .color(kit.c.text_weak),
-            );
+        return search_empty_state(state.is_command_mode(), look);
     }
 
     let mut list_col = col()
@@ -1932,7 +1995,7 @@ fn search_body(state: &StartMenuState, look: &KylverLook) -> El {
         let active = idx == state.search_selected;
         let is_active_theme = matches!(
             &row.action_kind,
-            kylver_services::launcher::LauncherActionKind::SwitchTheme { preset }
+            LauncherActionKind::SwitchTheme { preset }
                 if preset == &state.active_theme_name
         );
         list_col = list_col.child(display_list_row(
@@ -1994,6 +2057,130 @@ enum ListRowTarget {
     Browse,
 }
 
+fn calculator_result_card_visual(
+    item: &DisplayRow,
+    idx: usize,
+    active: bool,
+    look: &KylverLook,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+
+    let card_fill = if active {
+        kit.alpha(c.bg_accent, 0.12)
+    } else {
+        c.layer_01
+    };
+    let card_border = if active {
+        look.border_accent
+    } else {
+        c.border_muted
+    };
+    let tile_ink = readable_accent_ink(look, card_fill, c.bg_accent, c.bg_accent, c.bg_accent);
+
+    let icon_tile = row()
+        .w(40.0)
+        .h(40.0)
+        .center()
+        .radius(look.round(8.0))
+        .fill(c.bg_accent)
+        .a11y_hidden()
+        .child(look.icon_el(IconName::Calculator, 20.0, tile_ink));
+
+    let mut center_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(item.label.clone())
+            .font(
+                TextStyle {
+                    size: 20.0,
+                    weight: 700.0,
+                    ..kit.ty.ui
+                }
+                .lh(26.0),
+            )
+            .color(c.text_strong)
+            .truncate(),
+    );
+
+    if !item.detail.is_empty() {
+        center_col = center_col.child(
+            text(item.detail.clone())
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .truncate(),
+        );
+    }
+
+    if !item.path.is_empty() {
+        center_col = center_col.child(
+            text(item.path.clone())
+                .font(
+                    TextStyle {
+                        size: 11.0,
+                        ..kit.ty.small
+                    }
+                    .family(Family::Mono),
+                )
+                .color(c.text_weak)
+                .truncate(),
+        );
+    }
+
+    let copy_pill = row()
+        .key(format!("startmenu-calc-copy-pill-{idx}"))
+        .px(8.0)
+        .py(4.0)
+        .gap(5.0)
+        .items_center()
+        .radius(look.round(4.0))
+        .fill(if active {
+            kit.alpha(c.bg_accent, 0.16)
+        } else {
+            look.fill.muted
+        })
+        .border(
+            1.0,
+            if active {
+                kit.alpha(look.border_accent, 0.45)
+            } else {
+                c.border_muted
+            },
+        )
+        .a11y_hidden()
+        .child(look.icon_el(
+            IconName::Copy,
+            12.0,
+            if active { c.icon_accent } else { c.icon_muted },
+        ))
+        .child(text("Enter to copy").font(kit.ty.small).color(if active {
+            c.text_accent
+        } else {
+            c.text_weak
+        }));
+
+    let a11y_label = if item.detail.is_empty() {
+        item.label.clone()
+    } else {
+        format!("{} {}", item.detail, item.label)
+    };
+
+    row()
+        .key(row_element_key(idx))
+        .role("option")
+        .label(a11y_label)
+        .w_full()
+        .min_h(72.0)
+        .px(16.0)
+        .py(12.0)
+        .gap(14.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(card_fill)
+        .border(1.0, card_border)
+        .child(icon_tile)
+        .child(center_col)
+        .child(copy_pill)
+}
+
 fn display_list_row_visual(
     item: &DisplayRow,
     idx: usize,
@@ -2001,12 +2188,37 @@ fn display_list_row_visual(
     active_theme: bool,
     look: &KylverLook,
 ) -> El {
+    if item.kind == MenuKind::Calculator {
+        return calculator_result_card_visual(item, idx, active, look);
+    }
+
     let kit = &look.kit;
     let has_detail = !item.detail.is_empty();
     let height = if has_detail { 46.0 } else { 38.0 };
     let is_container = matches!(item.kind, MenuKind::Menu | MenuKind::Link);
 
-    let tile = if item.kind == MenuKind::RecentFile {
+    let tile = if item.kind == MenuKind::Command {
+        let mut cmd_tile = row()
+            .w(26.0)
+            .h(26.0)
+            .center()
+            .radius(look.round(4.0))
+            .fill(look.fill.tile)
+            .a11y_hidden()
+            .child(look.icon_el(
+                IconName::Terminal,
+                15.0,
+                if active {
+                    kit.c.icon_accent
+                } else {
+                    kit.c.icon_base
+                },
+            ));
+        if active {
+            cmd_tile = cmd_tile.border(1.0, kit.c.border_focus);
+        }
+        cmd_tile
+    } else if item.kind == MenuKind::RecentFile {
         let icon_name = recent_file_icon(&item.label, item.icon == "folder");
         row()
             .w(26.0)
@@ -2082,6 +2294,17 @@ fn display_list_row_visual(
 
     if item.kind == MenuKind::Window {
         row_el = row_el.child(badge_pill("WIN", look, true));
+    } else if item.kind == MenuKind::Command {
+        if matches!(
+            item.action_kind,
+            LauncherActionKind::RunCommand { terminal: true, .. }
+        ) {
+            row_el = row_el.child(badge_pill("TUI", look, true));
+        } else if item.item_id == "cmd.run" {
+            row_el = row_el.child(badge_pill("RUN", look, true));
+        } else if item.item_id.starts_with("cmd.path.") {
+            row_el = row_el.child(badge_pill("TAB", look, false));
+        }
     } else if let Some(badge_text) = short_badge_label(item.badge) {
         row_el = row_el.child(badge_pill(badge_text, look, false));
     }
@@ -2111,7 +2334,10 @@ fn display_list_row(
 ) -> El {
     let kit = &look.kit;
     let is_container = matches!(item.kind, MenuKind::Menu | MenuKind::Link);
-    let pinnable = !matches!(item.kind, MenuKind::Window | MenuKind::RecentFile);
+    let pinnable = !matches!(
+        item.kind,
+        MenuKind::Window | MenuKind::RecentFile | MenuKind::Calculator | MenuKind::Command
+    );
 
     let mut row_el = display_list_row_visual(item, idx, active, active_theme, look);
 
@@ -2129,14 +2355,17 @@ fn display_list_row(
                 }
             },
         )
-        .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| match target {
-            ListRowTarget::Search => {
-                s.search_selected = idx;
-                s.activate_search_index(idx, Some(tx));
-            }
-            ListRowTarget::Browse => {
-                s.browse_selected = idx;
-                s.activate_browse_index(idx, Some(tx));
+        .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            let skip_confirm = tx.mods().shift;
+            match target {
+                ListRowTarget::Search => {
+                    s.search_selected = idx;
+                    s.activate_search_index_with_confirm(idx, skip_confirm, Some(tx));
+                }
+                ListRowTarget::Browse => {
+                    s.browse_selected = idx;
+                    s.activate_browse_index_with_confirm(idx, skip_confirm, Some(tx));
+                }
             }
         });
 
@@ -2188,10 +2417,18 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
         format!("{count} items")
     };
 
-    let legend = state
-        .status_hint
-        .clone()
-        .unwrap_or_else(|| "↑↓ Navigate · ↵ Open · Alt+1–9 Pins · Esc Close".to_owned());
+    let legend = state.status_hint.clone().unwrap_or_else(|| {
+        if state.is_command_mode() {
+            "↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear".to_owned()
+        } else if state
+            .selected_search_row()
+            .is_some_and(|entry| entry.row.kind == MenuKind::Calculator)
+        {
+            "↵ Copy & Close · Ctrl+C Copy · Esc Clear".to_owned()
+        } else {
+            "↑↓ Navigate · ↵ Open · Alt+1–9 Pins · Esc Close".to_owned()
+        }
+    });
 
     row()
         .gap(10.0)
@@ -2282,7 +2519,8 @@ fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
             .hover(hover_bg)
             .cursor(Cursor::Pointer)
             .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
-                s.trigger_power_action(kind, Some(tx));
+                let skip_confirm = tx.mods().shift;
+                s.trigger_power_action_with_confirm(kind, skip_confirm, Some(tx));
             })
             .child(look.icon_el(icon_name, 15.0, icon_color));
         actions_row = actions_row.child(btn);

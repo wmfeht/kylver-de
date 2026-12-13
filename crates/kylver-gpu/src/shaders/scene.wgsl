@@ -17,19 +17,23 @@ const FLAG_SWAP_RB: u32 = 4u;
 const FLAG_TEXTURE_IS_STRAIGHT_ALPHA: u32 = 8u;
 
 struct QuadUniforms {
-    // Output render target dimensions in pixels `(width, height)`.
-    output_size: vec2<f32>,
-    // Top-left origin of the unscaled, unrotated logical window rect in output pixels.
+    // NDC basis vector along logical +X (`d_ndc / d_logical_x`).
+    ndc_x_axis: vec2<f32>,
+    // NDC basis vector along logical +Y (`d_ndc / d_logical_y`).
+    ndc_y_axis: vec2<f32>,
+    // NDC coordinate corresponding to logical origin `(0, 0)`.
+    ndc_origin: vec2<f32>,
+    // Top-left origin of the unscaled, unrotated logical window rect in output-local logical px.
     rect_origin: vec2<f32>,
     // Unscaled logical window rect size in pixels `(width, height)`.
     rect_size: vec2<f32>,
-    // Transform anchor in window-local pixels `(rect_size * pose.anchor)`.
+    // Transform anchor in window-local logical pixels `(rect_size * pose.anchor)`.
     anchor_px: vec2<f32>,
     // Uniform visual scale applied around `anchor_px`.
     scale: f32,
-    // Clockwise rotation in radians in screen space (+X right, +Y down).
+    // Clockwise rotation in radians in logical space (+X right, +Y down).
     rotation: f32,
-    // Rounded-rectangle corner radius in window-local pixels (`0.0` = sharp corners).
+    // Rounded-rectangle corner radius in window-local logical pixels (`0.0` = sharp corners).
     corner_radius_px: f32,
     // Effective quad opacity in `[0.0, 1.0]`.
     opacity: f32,
@@ -39,11 +43,12 @@ struct QuadUniforms {
     uv_size: vec2<f32>,
     // Straight RGBA fill color used when `FLAG_SOLID_COLOR` is set.
     solid_color: vec4<f32>,
+    // Output fractional scale factor (`scale_120 / 120.0`, e.g. `1.0`, `1.25`, `1.5`, `2.0`).
+    output_scale: f32,
     // Bitmask of `FLAG_*` constants.
     flags: u32,
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
 };
 
 @group(0) @binding(0)
@@ -82,13 +87,11 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
         rel.x * c - rel.y * s,
         rel.x * s + rel.y * c,
     );
-    let screen_pos = u.rect_origin + u.anchor_px + rotated;
+    let logical_pos = u.rect_origin + u.anchor_px + rotated;
 
-    let inv_output = 1.0 / max(u.output_size, vec2<f32>(1.0, 1.0));
-    let ndc = vec2<f32>(
-        screen_pos.x * inv_output.x * 2.0 - 1.0,
-        1.0 - screen_pos.y * inv_output.y * 2.0,
-    );
+    // Project output-local logical coordinates directly into physical NDC across all 8
+    // `OutputTransform` orientations and arbitrary fractional `output_scale` in 2 FMAs.
+    let ndc = u.ndc_origin + logical_pos.x * u.ndc_x_axis + logical_pos.y * u.ndc_y_axis;
 
     var out: VertexOut;
     out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
@@ -98,7 +101,7 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
 }
 
 // Analytical signed distance function for an axis-aligned rounded box centered at the origin.
-// Negative inside, zero on boundary, positive outside (in window-local pixels).
+// Negative inside, zero on boundary, positive outside (in window-local logical pixels).
 fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
     let q = abs(p) - half_size + vec2<f32>(radius, radius);
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
@@ -132,8 +135,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let half_size = 0.5 * u.rect_size;
         let p = in.local_pos - half_size;
         let d_local = sd_rounded_box(p, half_size, r);
-        // Scale SDF distance into output pixels so the 1px AA transition band stays crisp under zoom.
-        let d_screen = d_local * max(u.scale, 0.0001);
+        // Scale SDF distance into physical output pixels so the 1px AA transition band stays
+        // razor-sharp across both window zoom (`u.scale`) and fractional HiDPI (`u.output_scale`).
+        let d_screen = d_local * max(u.scale * u.output_scale, 0.0001);
         coverage = 1.0 - smoothstep(-0.5, 0.5, d_screen);
     }
 

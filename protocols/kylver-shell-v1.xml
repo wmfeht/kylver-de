@@ -15,7 +15,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="1">
+  <interface name="kylver_shell_manager_v1" version="5">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -63,6 +63,16 @@
       <entry name="none" value="0" summary="panel never takes keyboard focus"/>
       <entry name="on_demand" value="1" summary="panel takes keyboard focus when clicked or focused"/>
       <entry name="exclusive" value="2" summary="panel holds exclusive keyboard grab while visible"/>
+    </enum>
+
+    <enum name="dpms_mode" since="4">
+      <description summary="requested display power management state">
+        Specifies whether display outputs should be powered off, powered on, or
+        toggled from their current DPMS state.
+      </description>
+      <entry name="off" value="0" summary="power display outputs off"/>
+      <entry name="on" value="1" summary="power display outputs on"/>
+      <entry name="toggle" value="2" summary="toggle current display output power state"/>
     </enum>
 
     <request name="create_panel">
@@ -166,6 +176,57 @@
       </description>
     </request>
 
+    <request name="quit_session" since="2">
+      <description summary="request the compositor to end the user session cleanly">
+        Asks the compositor to perform a graceful logout shutdown (equivalent to
+        `Action::Quit` / `kylverctl quit`), tearing down the compositor, shell,
+        and systemd session targets cleanly.
+      </description>
+    </request>
+
+    <request name="set_night_light" since="3">
+      <description summary="update compositor Night Light state and color temperature">
+        Requests the compositor to enable or disable Night Light, adjust the target
+        night color temperature in Kelvin, or switch its scheduling mode (`off`,
+        `manual`, `schedule`, `auto-solar`).
+      </description>
+      <arg name="enabled" type="uint" summary="non-zero to enable Night Light, zero to disable"/>
+      <arg name="temperature_k" type="uint" summary="target night color temperature in Kelvin (1700..=6500), or 0 to keep current"/>
+      <arg name="mode" type="string" summary="scheduling mode name (off, manual, schedule, auto-solar), or empty to keep current"/>
+    </request>
+
+    <request name="set_dpms" since="4">
+      <description summary="set or toggle display output DPMS power state">
+        Requests the compositor to power display outputs on, off, or toggle their
+        DPMS state. An empty `output_name` targets all connected outputs.
+      </description>
+      <arg name="mode" type="uint" enum="dpms_mode" summary="requested DPMS power mode"/>
+      <arg name="output_name" type="string" summary="target connector name, or empty for all outputs"/>
+    </request>
+
+    <request name="request_lock" since="4">
+      <description summary="request compositor-supervised session lock">
+        Asks the compositor to immediately lock the user session, censor outputs,
+        and ensure a session locker is active.
+      </description>
+    </request>
+
+    <request name="switch_keyboard_layout" since="5">
+      <description summary="cycle the active XKB keyboard layout by a signed delta">
+        Requests the compositor to advance or step back the active XKB keyboard
+        layout group by `delta` (`+1` for next layout, `-1` for previous layout).
+      </description>
+      <arg name="delta" type="int" summary="signed layout group delta (+1 next, -1 previous)"/>
+    </request>
+
+    <request name="set_keyboard_layout_index" since="5">
+      <description summary="activate a specific zero-based XKB keyboard layout group">
+        Requests the compositor to switch directly to the configured XKB layout
+        slot identified by zero-based `index`.
+      </description>
+      <arg name="index" type="uint" summary="zero-based XKB layout group index"/>
+    </request>
+
     <event name="state_snapshot">
       <description summary="push updated compositor state snapshot to the shell">
         Delivers a JSON-encoded `CompositorSnapshot` whenever workspace, layout,
@@ -248,6 +309,23 @@
         starts or stops, or a capture error occurs.
       </description>
       <arg name="event_json" type="string" summary="JSON-encoded CaptureEventPayload"/>
+    </event>
+
+    <event name="dpms_changed" since="4">
+      <description summary="notify the shell that an output DPMS power state changed">
+        Sent when a display output's DPMS power state transitions on or off.
+      </description>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+      <arg name="powered" type="uint" summary="non-zero when powered on, zero when powered off"/>
+    </event>
+
+    <event name="lock_state_changed" since="4">
+      <description summary="notify the shell of session lock and security readiness transitions">
+        Sent when the compositor session lock state or frame-commit security
+        readiness changes.
+      </description>
+      <arg name="locked" type="uint" summary="non-zero when the session is locked"/>
+      <arg name="secure" type="uint" summary="non-zero when lock surfaces are committed on all outputs"/>
     </event>
   </interface>
 

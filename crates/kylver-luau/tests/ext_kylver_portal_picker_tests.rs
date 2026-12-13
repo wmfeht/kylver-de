@@ -1,0 +1,406 @@
+//! Integration tests for the bundled `kylver.portal-picker` `--!strict` Luau ScreenCast picker.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use kylver_luau::{
+    ExtensionManager, HostBridge, HostResult, ModalCtx, ServiceDomain, UiCommand, ViewNode,
+};
+use serde_json::{Value, json};
+
+#[derive(Default)]
+struct PortalMockState {
+    queue: VecDeque<Value>,
+    calls: Vec<(ServiceDomain, String, Value)>,
+    ui_commands: Vec<UiCommand>,
+}
+
+#[derive(Default)]
+struct PortalMockBridge {
+    state: Mutex<PortalMockState>,
+}
+
+impl PortalMockBridge {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PortalMockState> {
+        self.state.lock().expect("lock portal mock state")
+    }
+
+    fn push_request(&self, req: Value) {
+        self.lock_state().queue.push_back(req);
+    }
+
+    fn clear_calls(&self) {
+        let mut s = self.lock_state();
+        s.calls.clear();
+        s.ui_commands.clear();
+    }
+}
+
+impl HostBridge for PortalMockBridge {
+    fn ui_command(&self, _ext_id: &str, command: UiCommand) -> HostResult<Value> {
+        self.lock_state().ui_commands.push(command);
+        Ok(json!({ "ok": true }))
+    }
+
+    fn service_call(
+        &self,
+        _ext_id: &str,
+        domain: ServiceDomain,
+        method: &str,
+        params: Value,
+    ) -> HostResult<Value> {
+        let mut s = self.lock_state();
+        s.calls.push((domain, method.to_owned(), params.clone()));
+
+        if domain != ServiceDomain::Portal {
+            return Ok(json!({ "ok": true }));
+        }
+
+        match method {
+            "active" => Ok(s.queue.front().cloned().unwrap_or(Value::Null)),
+            "snapshot" | "state" | "status" => Ok(json!({
+                "active": s.queue.front().cloned(),
+                "queue_len": s.queue.len(),
+            })),
+            "confirm" => {
+                let req_id = params
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(id) = req_id
+                    && let Some(pos) = s
+                        .queue
+                        .iter()
+                        .position(|r| r["request_id"].as_str() == Some(&id))
+                {
+                    s.queue.remove(pos);
+                    return Ok(Value::Bool(true));
+                }
+                Ok(Value::Bool(false))
+            }
+            "cancel" => {
+                let req_id = params.as_str().map(str::to_owned).or_else(|| {
+                    s.queue
+                        .front()
+                        .and_then(|r| r["request_id"].as_str())
+                        .map(str::to_owned)
+                });
+                if let Some(id) = req_id
+                    && let Some(pos) = s
+                        .queue
+                        .iter()
+                        .position(|r| r["request_id"].as_str() == Some(&id))
+                {
+                    s.queue.remove(pos);
+                    return Ok(Value::Bool(true));
+                }
+                Ok(Value::Bool(false))
+            }
+            _ => Ok(Value::Null),
+        }
+    }
+}
+
+fn bundled_extensions_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions")
+}
+
+fn load_manager(bridge: Arc<PortalMockBridge>) -> ExtensionManager {
+    let mut mgr = ExtensionManager::with_dirs(
+        bridge as Arc<dyn HostBridge>,
+        Some(bundled_extensions_dir()),
+        None,
+    );
+    let errs = mgr.discover_and_load();
+    assert!(
+        errs.is_empty(),
+        "bundled extensions must load cleanly: {errs:?}"
+    );
+    mgr
+}
+
+fn default_modal_ctx() -> ModalCtx {
+    ModalCtx {
+        monitor_name: "DP-1".to_owned(),
+        monitor_width: 1920,
+        monitor_height: 1080,
+        scale: 1.0,
+        font_scale: 1.0,
+        corner_radius: 10.0,
+        reduce_motion: false,
+        is_light: false,
+        args: json!({}),
+        open_generation: 1,
+    }
+}
+
+fn find_node_by_key<'a>(node: &'a ViewNode, target_key: &str) -> Option<&'a ViewNode> {
+    let key = match node {
+        ViewNode::Row { props, .. }
+        | ViewNode::Col { props, .. }
+        | ViewNode::Stack { props, .. }
+        | ViewNode::Scroll { props, .. }
+        | ViewNode::Grid { props, .. }
+        | ViewNode::Box { props, .. }
+        | ViewNode::Text { props, .. }
+        | ViewNode::Button { props, .. }
+        | ViewNode::Toggle { props, .. }
+        | ViewNode::Segmented { props, .. }
+        | ViewNode::Image { props, .. }
+        | ViewNode::Icon { props, .. } => props.events.key.as_deref(),
+        _ => None,
+    };
+    if key == Some(target_key) {
+        return Some(node);
+    }
+    match node {
+        ViewNode::Row { children, .. }
+        | ViewNode::Col { children, .. }
+        | ViewNode::Stack { children, .. }
+        | ViewNode::Scroll { children, .. }
+        | ViewNode::Grid { children, .. }
+        | ViewNode::Box { children, .. } => {
+            for c in children {
+                if let Some(found) = find_node_by_key(c, target_key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn sample_request(
+    request_id: &str,
+    allow_monitors: bool,
+    allow_windows: bool,
+    multiple: bool,
+    allow_persist: bool,
+) -> Value {
+    json!({
+        "request_id": request_id,
+        "app_id": "com.obsproject.Studio",
+        "allow_monitors": allow_monitors,
+        "allow_windows": allow_windows,
+        "multiple": multiple,
+        "allow_persist": allow_persist,
+        "cursor_mode": 2,
+        "candidates": [
+            {
+                "id": "mon:DP-1",
+                "kind": "monitor",
+                "title": "DP-1",
+                "subtitle": "Studio Display",
+                "width": 2560,
+                "height": 1440,
+                "thumbnail_path": "/run/user/1000/kylver-portal-thumbs/dp1.png"
+            },
+            {
+                "id": "mon:HDMI-A-1",
+                "kind": "monitor",
+                "title": "HDMI-A-1",
+                "subtitle": "Side Monitor",
+                "width": 1920,
+                "height": 1080,
+                "thumbnail_path": null
+            },
+            {
+                "id": "win:101",
+                "kind": "window",
+                "title": "Kylver Architecture Docs",
+                "subtitle": "Firefox",
+                "app_id": "firefox",
+                "width": 1400,
+                "height": 900,
+                "thumbnail_path": "/run/user/1000/kylver-portal-thumbs/win101.png"
+            }
+        ]
+    })
+}
+
+#[test]
+fn portal_picker_single_select_keyboard_nav_thumbnails_and_persist_payload() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    bridge.push_request(sample_request("req-single", true, true, false, true));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+
+    assert_eq!(
+        mgr.resolve_modal_id("portal-picker").as_deref(),
+        Some("kylver.portal-picker")
+    );
+    let spec = mgr
+        .modal_spec("kylver.portal-picker")
+        .expect("portal-picker modal spec");
+    assert_eq!(spec.width, Some(560.0));
+    assert!(!spec.dismiss_on_escape);
+    assert!(spec.dismiss_on_outside_click);
+
+    let ctx = default_modal_ctx();
+    let _ = mgr
+        .on_modal_open("kylver.portal-picker", json!({}), &ctx)
+        .expect("on_modal_open");
+
+    let tree = mgr
+        .render_modal("kylver.portal-picker", &ctx)
+        .expect("render_modal");
+    // Both tabs allowed -> segmented tab control visible
+    assert!(find_node_by_key(&tree, "portal-source-tabs").is_some());
+    // Persist toggle visible when allow_persist == true
+    assert!(find_node_by_key(&tree, "portal-persist-toggle").is_some());
+    // Thumbnail Image node rendered for DP-1, fallback box for HDMI-A-1
+    let thumb = find_node_by_key(&tree, "portal-thumb-img:mon:DP-1")
+        .expect("expected Image node for DP-1 thumbnail");
+    assert!(matches!(
+        thumb,
+        ViewNode::Image { source, .. } if source == "/run/user/1000/kylver-portal-thumbs/dp1.png"
+    ));
+    assert!(find_node_by_key(&tree, "portal-thumb-fallback:mon:HDMI-A-1").is_some());
+
+    // Share button disabled until at least 1 source is selected; Enter does nothing yet.
+    let share_btn = find_node_by_key(&tree, "portal-share-btn").expect("share button");
+    assert!(matches!(share_btn, ViewNode::Button { disabled: true, .. }));
+    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Enter" })));
+    assert!(
+        !bridge
+            .lock_state()
+            .calls
+            .iter()
+            .any(|(_, m, _)| m == "confirm"),
+        "Enter must not confirm before a source is selected"
+    );
+
+    // ArrowRight moves focus to second monitor (HDMI-A-1), Space selects it.
+    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "ArrowRight" })));
+    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Space" })));
+
+    // Toggle "Remember this selection" ON.
+    mgr.on_action(
+        "kylver.portal-picker",
+        "toggle_persist",
+        json!({ "checked": true }),
+    )
+    .expect("toggle_persist");
+
+    // Enter confirms with selected_ids = ["mon:HDMI-A-1"] and persist = true.
+    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Enter" })));
+    let s = bridge.lock_state();
+    assert!(
+        s.calls.iter().any(|(dom, method, params)| {
+            *dom == ServiceDomain::Portal
+                && method == "confirm"
+                && *params == json!(["req-single", ["mon:HDMI-A-1"], true])
+        }),
+        "expected portal.confirm(['req-single', ['mon:HDMI-A-1'], true]), calls={:?}",
+        s.calls
+    );
+}
+
+#[test]
+fn portal_picker_multi_select_tab_switching_and_tab_filtering() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    bridge.push_request(sample_request("req-multi", true, true, true, false));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+
+    let _ = mgr
+        .on_modal_open("kylver.portal-picker", json!({}), &ctx)
+        .expect("open multi");
+    let tree = mgr
+        .render_modal("kylver.portal-picker", &ctx)
+        .expect("render multi");
+    // allow_persist == false hides toggle
+    assert!(find_node_by_key(&tree, "portal-persist-toggle").is_none());
+    // Multi-select renders checkbox badge on cards
+    assert!(find_node_by_key(&tree, "portal-card-check:mon:DP-1").is_some());
+
+    // Select first monitor with Space, switch to Windows tab with Tab, select window with Space.
+    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Space" })));
+    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Tab" })));
+    let win_tree = mgr
+        .render_modal("kylver.portal-picker", &ctx)
+        .expect("render windows tab");
+    assert!(find_node_by_key(&win_tree, "portal-card:win:101").is_some());
+    assert!(find_node_by_key(&win_tree, "portal-card:mon:DP-1").is_none());
+
+    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Space" })));
+    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Enter" })));
+
+    assert!(
+        bridge
+            .lock_state()
+            .calls
+            .iter()
+            .any(|(dom, method, params)| {
+                *dom == ServiceDomain::Portal
+                    && method == "confirm"
+                    && *params == json!(["req-multi", ["mon:DP-1", "win:101"], false])
+            }),
+        "expected multi-select confirm across tabs; calls={:?}",
+        bridge.lock_state().calls
+    );
+
+    // Windows-only request hides tab switcher and shows only window cards.
+    bridge.push_request(sample_request("req-win-only", false, true, false, false));
+    let _ = mgr
+        .on_modal_open("kylver.portal-picker", json!({}), &ctx)
+        .expect("open win-only");
+    let win_only_tree = mgr
+        .render_modal("kylver.portal-picker", &ctx)
+        .expect("render win-only");
+    assert!(find_node_by_key(&win_only_tree, "portal-source-tabs").is_none());
+    assert!(find_node_by_key(&win_only_tree, "portal-card:win:101").is_some());
+    assert!(find_node_by_key(&win_only_tree, "portal-card:mon:DP-1").is_none());
+
+    // Escape cancels cleanly via shell.portal.cancel(request_id).
+    assert!(mgr.on_modal_key("kylver.portal-picker", json!({ "key": "Escape" })));
+    assert!(
+        bridge
+            .lock_state()
+            .calls
+            .iter()
+            .any(|(dom, method, params)| {
+                *dom == ServiceDomain::Portal
+                    && method == "cancel"
+                    && *params == json!("req-win-only")
+            }),
+        "Escape must call shell.portal.cancel"
+    );
+}
+
+#[test]
+fn portal_picker_outside_click_cancels_request_and_closed_modal_ignores_events() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+
+    // Closed modal ignores portal.changed with zero host calls.
+    bridge.clear_calls();
+    let notified = mgr.deliver_event("portal.changed", json!({ "queue_len": 1 }));
+    assert!(!notified.iter().any(|id| id == "kylver.portal-picker"));
+    assert!(bridge.lock_state().calls.is_empty());
+
+    // Open with active request, then simulate outside_click close -> must call shell.portal.cancel!
+    bridge.push_request(sample_request("req-outside", true, false, false, false));
+    let _ = mgr
+        .on_modal_open("kylver.portal-picker", json!({}), &ctx)
+        .expect("open");
+    bridge.clear_calls();
+
+    mgr.on_modal_close("kylver.portal-picker", "outside_click");
+    assert!(
+        bridge
+            .lock_state()
+            .calls
+            .iter()
+            .any(|(dom, method, params)| {
+                *dom == ServiceDomain::Portal
+                    && method == "cancel"
+                    && *params == json!("req-outside")
+            }),
+        "on_close(outside_click) must cancel unresolved portal request; calls={:?}",
+        bridge.lock_state().calls
+    );
+}

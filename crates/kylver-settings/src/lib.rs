@@ -25,19 +25,27 @@ pub const MIN_WIDTH: f32 = 760.0;
 /// Minimum logical window height in pixels.
 pub const MIN_HEIGHT: f32 = 520.0;
 
+pub use controls::{
+    LogicalMonitorRect, MONITOR_SNAP_THRESHOLD_PX, MonitorCanvasState, battery_pill,
+    level_meter_bar, monitor_arrangement_canvas, readable_accent_ink, signal_badge,
+    snap_monitor_position,
+};
 pub use host::{
-    BASE_FONT_SIZE_STOPS, DecorationPackSummary, ExtensionHealth, ExtensionSettingsDescriptor,
-    InMemorySettingsHost, KeybindEntry, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry,
-    NotificationsRuntimeStatus, PinnedItemSummary, SettingsDiagnostics, ThemeCatalogEntry,
-    copy_theme_file_on_edit, default_bar_layout, format_theme_display_name,
-    parse_shell_extensions_payload, resolve_keybind_entries,
+    BASE_FONT_SIZE_STOPS, DecorationPackSummary, DisplaysSnapshot, ExtensionHealth,
+    ExtensionSettingsDescriptor, InMemorySettingsHost, InputConfigSnapshot, KeybindEntry,
+    KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot,
+    NightLightSettings, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
+    SavedNetworkProfile, SettingsDiagnostics, ThemeCatalogEntry, copy_theme_file_on_edit,
+    default_bar_layout, discover_cursor_themes, discover_cursor_themes_in,
+    format_theme_display_name, parse_shell_extensions_payload, resolve_keybind_entries,
 };
 pub use instance::{
     FocusRequest, SOCKET_NAME, SingleInstanceServer, default_socket_path, try_focus_existing,
     try_focus_existing_at,
 };
 pub use state::{
-    NAV_ENTRIES, NavEntry, SettingsPage, SettingsState, ThemeFilter, key_event_to_chord,
+    DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup,
+    NavSection, SettingsPage, SettingsState, ThemeFilter, key_event_to_chord,
 };
 pub use view::view;
 pub use watcher::{ConfigChange, ConfigWatcher, classify_path};

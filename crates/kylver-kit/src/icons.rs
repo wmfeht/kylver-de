@@ -299,6 +299,26 @@ define_icons! {
     LayoutFloating = "layout-floating" => lucide_svg!(r#"<rect width="12" height="10" x="3" y="4" rx="2"/><rect width="12" height="10" x="9" y="10" rx="2"/>"#),
     /// Symmetric grid tiling layout.
     LayoutGrid = "layout-grid" => lucide_svg!(r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/><path d="M12 3v18"/>"#),
+
+    // Daily-driver settings & launcher routes (Component 09)
+    /// Brightness & Night Light sun.
+    Sun = "sun" => lucide_svg!(r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>"#),
+    /// VPN & security shield.
+    Shield = "shield" => lucide_svg!(r#"<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>"#),
+    /// Pointer / mouse input device.
+    Mouse = "mouse" => lucide_svg!(r#"<rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 6v4"/>"#),
+    /// Laptop touchpad input device.
+    Touchpad = "touchpad" => lucide_svg!(r#"<rect width="20" height="16" x="2" y="4" rx="2"/><path d="M2 14h20"/><path d="M12 20v-6"/>"#),
+    /// Audio / Bluetooth headphones output.
+    Headphones = "headphones" => lucide_svg!(r#"<path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/>"#),
+    /// Power performance profile bolt.
+    Zap = "zap" => lucide_svg!(r#"<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>"#),
+    /// Startup applications rocket.
+    Rocket = "rocket" => lucide_svg!(r#"<path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>"#),
+    /// Emoji picker smiley face.
+    Smile = "smile" => lucide_svg!(r#"<circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" x2="9.01" y1="9" y2="9"/><line x1="15" x2="15.01" y1="9" y2="9"/>"#),
+    /// Theme color swatch book.
+    SwatchBook = "swatch-book" => lucide_svg!(r#"<path d="M11 17a4 4 0 0 1-8 0V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2Z"/><path d="M16.7 13H19a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H7"/><path d="M 7 17h.01"/><path d="m11 8 2.3-2.3a2.4 2.4 0 0 1 3.404.004L18.6 7.6a2.4 2.4 0 0 1 .026 3.434L9.9 19.8"/>"#),
 }
 
 /// Returns the standalone 24×24 Lucide SVG source string for `name`.
@@ -656,6 +676,34 @@ mod tests {
         for (variant, id) in expected {
             assert_eq!(variant.id(), id);
             assert_eq!(IconName::from_id(id), Some(variant));
+        }
+    }
+
+    #[test]
+    fn component_09_daily_driver_icons_round_trip_and_render_valid_svg() {
+        let expected = [
+            (IconName::Sun, "sun"),
+            (IconName::Shield, "shield"),
+            (IconName::Mouse, "mouse"),
+            (IconName::Touchpad, "touchpad"),
+            (IconName::Headphones, "headphones"),
+            (IconName::Zap, "zap"),
+            (IconName::Rocket, "rocket"),
+            (IconName::Smile, "smile"),
+            (IconName::SwatchBook, "swatch-book"),
+        ];
+        for (variant, id) in expected {
+            assert_eq!(variant.id(), id);
+            assert_eq!(IconName::from_id(id), Some(variant));
+            assert_eq!(IconName::from_id(&id.replace('-', "_")), Some(variant));
+            let svg = lucide(variant);
+            assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
+            assert!(svg.contains(r#"viewBox="0 0 24 24""#));
+            let cov = rune::text::icon_coverage(icon(variant), 24);
+            assert!(
+                cov.iter().any(|&px| px > 0),
+                "icon `{id}` must rasterize non-empty coverage"
+            );
         }
     }
 }

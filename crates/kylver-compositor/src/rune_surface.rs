@@ -604,6 +604,22 @@ impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
                     {
                         state.dispatch(Action::WindowCommittedSize { id: win_id, size });
                     }
+                    if !state.core.is_locked() && state.image_capture.has_damage_tracking_sessions()
+                    {
+                        state.image_capture.mark_window_dirty(win_id);
+                        if state.is_window_visible(win_id) {
+                            if let Some(out_name) = state
+                                .core
+                                .output_for_window(win_id)
+                                .and_then(|oid| state.outputs.get(oid))
+                                .map(|out| out.info.name.clone())
+                            {
+                                state.image_capture.mark_output_dirty(&out_name);
+                            } else {
+                                state.image_capture.mark_all_outputs_dirty();
+                            }
+                        }
+                    }
                 }
             }
             kylver_rune_surface_v1::Request::Destroy

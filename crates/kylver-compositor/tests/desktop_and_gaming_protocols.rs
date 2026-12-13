@@ -1,0 +1,1359 @@
+//! End-to-end integration tests for desktop & gaming Wayland protocols:
+//! - `xdg_toplevel` `set_maximized` / `unset_maximized` round-trip, usable-area geometry & floating
+//!   geometry restoration
+//! - `xdg_dialog_v1` modal child creation, auto-float above parent, focus redirection on parent
+//!   click, and parent focus restoration on modal destroy
+//! - `xdg_system_bell_v1` background-window urgency and rapid-burst rate-limiting
+//! - `ext_foreign_toplevel_list_v1` live create, title/app_id rename, and close lifecycle
+//! - `wp_presentation_time`, `wp_tearing_control_v1` (including `tearing_control_exists`), and
+//!   `wp_content_type_v1` wire round-trips
+
+use std::{
+    fs::File,
+    io::Write,
+    os::{fd::AsFd, unix::net::UnixStream},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use kylver_compositor::{
+    BackendKind, CompositorConfig, ShellOwnershipMode,
+    presentation::{
+        CLOCK_MONOTONIC_ID, PendingPresentationFeedbacks, compose_presentation_flags,
+        compute_presentation_refresh, mode_frame_interval, surface_content_type,
+        surface_presentation_hint, surface_wants_async_flip,
+    },
+    spawn_headless,
+    ssd_input::desired_window_content_insets,
+    state::{ClientState, KylverState},
+};
+use kylver_core::{Action, Rect, Size};
+use kylver_ssd::SsdNegotiationPolicy;
+use rustix::fs::MemfdFlags;
+use smithay::{
+    backend::input::ButtonState,
+    reexports::{
+        wayland_protocols::wp::{
+            content_type::v1::server::wp_content_type_v1 as server_ct,
+            presentation_time::server::wp_presentation_feedback as server_pres_fb,
+            tearing_control::v1::server::{
+                wp_tearing_control_manager_v1 as server_tearing_mgr,
+                wp_tearing_control_v1 as server_tearing,
+            },
+        },
+        wayland_server::Display,
+    },
+};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+    protocol::{wl_buffer, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+};
+use wayland_protocols::{
+    ext::foreign_toplevel_list::v1::client::{
+        ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
+        ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
+    },
+    wp::{
+        content_type::v1::client::{
+            wp_content_type_manager_v1::{self, WpContentTypeManagerV1},
+            wp_content_type_v1::{self, WpContentTypeV1},
+        },
+        presentation_time::client::{
+            wp_presentation::{self, WpPresentation},
+            wp_presentation_feedback::{self, WpPresentationFeedback},
+        },
+        tearing_control::v1::client::{
+            wp_tearing_control_manager_v1::{self, WpTearingControlManagerV1},
+            wp_tearing_control_v1::{self, WpTearingControlV1},
+        },
+    },
+    xdg::{
+        dialog::v1::client::{
+            xdg_dialog_v1::{self, XdgDialogV1},
+            xdg_wm_dialog_v1::{self, XdgWmDialogV1},
+        },
+        shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+        system_bell::v1::client::xdg_system_bell_v1::{self, XdgSystemBellV1},
+    },
+};
+
+// ---------------------------------------------------------------------------
+// Shared Desktop & Gaming Wayland client state
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone)]
+struct PresentationRecord {
+    sync_outputs: usize,
+    presented: Option<(u32, u32, u32, u32, u32, u32, u32)>,
+    discarded: bool,
+}
+
+#[derive(Default)]
+struct DesktopClient {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    wm_dialog: Option<XdgWmDialogV1>,
+    system_bell: Option<XdgSystemBellV1>,
+    presentation: Option<WpPresentation>,
+    presentation_clock_id: Option<u32>,
+    tearing_mgr: Option<WpTearingControlManagerV1>,
+    content_type_mgr: Option<WpContentTypeManagerV1>,
+    outputs: Vec<wl_output::WlOutput>,
+    last_configure_serial: Option<u32>,
+    configure_count: usize,
+    last_size: (i32, i32),
+    last_states: Vec<u32>,
+    feedbacks: Vec<PresentationRecord>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for DesktopClient {
+    fn event(
+        state: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        ev: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = ev
+        {
+            match interface.as_str() {
+                "wl_compositor" => state.compositor = Some(reg.bind(name, version.min(5), qh, ())),
+                "wl_shm" => state.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                "xdg_wm_base" => state.wm_base = Some(reg.bind(name, version.min(5), qh, ())),
+                "xdg_wm_dialog_v1" => {
+                    state.wm_dialog = Some(reg.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_system_bell_v1" => {
+                    state.system_bell = Some(reg.bind(name, version.min(1), qh, ()));
+                }
+                "wp_presentation" => {
+                    state.presentation = Some(reg.bind(name, version.min(2), qh, ()));
+                }
+                "wp_tearing_control_manager_v1" => {
+                    state.tearing_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                }
+                "wp_content_type_manager_v1" => {
+                    state.content_type_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                }
+                "wl_output" => {
+                    state.outputs.push(reg.bind(name, version.min(4), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_compositor::WlCompositor, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &wl_compositor::WlCompositor,
+        _: wl_compositor::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &wl_surface::WlSurface,
+        _: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_shm::WlShm, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &wl_shm::WlShm,
+        _: wl_shm::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_shm_pool::WlShmPool, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &wl_shm_pool::WlShmPool,
+        _: wl_shm_pool::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        _: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &wl_output::WlOutput,
+        _: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        wm: &xdg_wm_base::XdgWmBase,
+        ev: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = ev {
+            wm.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for DesktopClient {
+    fn event(
+        state: &mut Self,
+        xdg_surf: &xdg_surface::XdgSurface,
+        ev: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = ev {
+            state.last_configure_serial = Some(serial);
+            state.configure_count += 1;
+            xdg_surf.ack_configure(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for DesktopClient {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        ev: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } = ev
+        {
+            state.last_size = (width, height);
+            state.last_states = states
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_ne_bytes(c))
+                .collect();
+        }
+    }
+}
+
+impl Dispatch<XdgWmDialogV1, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &XdgWmDialogV1,
+        _: xdg_wm_dialog_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgDialogV1, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &XdgDialogV1,
+        _: xdg_dialog_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgSystemBellV1, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &XdgSystemBellV1,
+        _: xdg_system_bell_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpPresentation, ()> for DesktopClient {
+    fn event(
+        state: &mut Self,
+        _: &WpPresentation,
+        ev: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = ev {
+            state.presentation_clock_id = Some(clk_id);
+        }
+    }
+}
+
+impl Dispatch<WpPresentationFeedback, usize> for DesktopClient {
+    fn event(
+        state: &mut Self,
+        _: &WpPresentationFeedback,
+        ev: wp_presentation_feedback::Event,
+        &slot: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(rec) = state.feedbacks.get_mut(slot) else {
+            return;
+        };
+        match ev {
+            wp_presentation_feedback::Event::SyncOutput { .. } => {
+                rec.sync_outputs += 1;
+            }
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                seq_hi,
+                seq_lo,
+                flags,
+            } => {
+                let raw_flags = match flags {
+                    WEnum::Value(k) => k.bits(),
+                    WEnum::Unknown(v) => v,
+                };
+                rec.presented = Some((
+                    tv_sec_hi, tv_sec_lo, tv_nsec, refresh, seq_hi, seq_lo, raw_flags,
+                ));
+            }
+            wp_presentation_feedback::Event::Discarded => {
+                rec.discarded = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WpTearingControlManagerV1, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &WpTearingControlManagerV1,
+        _: wp_tearing_control_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpTearingControlV1, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &WpTearingControlV1,
+        _: wp_tearing_control_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpContentTypeManagerV1, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &WpContentTypeManagerV1,
+        _: wp_content_type_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpContentTypeV1, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &WpContentTypeV1,
+        _: wp_content_type_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+fn pump_desktop(
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+    clients: &mut [(
+        &Connection,
+        &mut EventQueue<DesktopClient>,
+        &mut DesktopClient,
+    )],
+) {
+    for _ in 0..4 {
+        for (conn, _, _) in clients.iter() {
+            let _ = conn.flush();
+        }
+        display.dispatch_clients(state).expect("dispatch");
+        display.flush_clients().expect("flush");
+        for (_, queue, client) in clients.iter_mut() {
+            if let Some(guard) = queue.prepare_read() {
+                let _ = guard.read();
+            }
+            queue.dispatch_pending(*client).expect("dispatch pending");
+        }
+    }
+}
+
+fn setup_inproc_client(
+    size: Size,
+) -> (
+    Display<KylverState>,
+    KylverState,
+    Connection,
+    EventQueue<DesktopClient>,
+    DesktopClient,
+) {
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "wayland-desktop-gaming".to_owned(),
+        size,
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("KylverState");
+    state.headless_mode = true;
+
+    let (srv, cli) = UnixStream::pair().expect("socketpair");
+    display
+        .handle()
+        .insert_client(srv, Arc::new(ClientState::default()))
+        .expect("insert client");
+    let conn = Connection::from_socket(cli).expect("client conn");
+    let mut queue = conn.new_event_queue::<DesktopClient>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut client = DesktopClient::default();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    (display, state, conn, queue, client)
+}
+
+fn attach_solid_shm(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<DesktopClient>,
+    surface: &wl_surface::WlSurface,
+    width: i32,
+    height: i32,
+) -> (File, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer) {
+    let fd = rustix::fs::memfd_create("kylver-desktop-shm", MemfdFlags::CLOEXEC).expect("memfd");
+    let mut file = File::from(fd);
+    let stride = width * 4;
+    let byte_len = usize::try_from(stride * height).expect("positive buffer bytes");
+    file.write_all(&vec![0xff_u8; byte_len]).expect("write shm");
+    let pool = shm.create_pool(file.as_fd(), stride * height, qh, ());
+    let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, qh, ());
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage_buffer(0, 0, width, height);
+    surface.commit();
+    (file, pool, buffer)
+}
+
+// ---------------------------------------------------------------------------
+// 1. `xdg_toplevel` `set_maximized` / `unset_maximized` round-trip
+// ---------------------------------------------------------------------------
+
+#[test]
+fn xdg_toplevel_set_and_unset_maximized_round_trip_usable_area_and_restore_geometry() {
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_inproc_client(Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+
+    let qh = queue.handle();
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+    let shm = client.shm.clone().expect("wl_shm");
+
+    let surf = comp.create_surface(&qh, ());
+    let xdg = wm.get_xdg_surface(&surf, &qh, ());
+    let toplevel = xdg.get_toplevel(&qh, ());
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _buf = attach_solid_shm(&shm, &qh, &surf, 640, 420);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let win_id = *state.windows.keys().next().expect("window mapped");
+    let floating_rect = Rect::new(180.0, 120.0, 640.0, 420.0);
+    state.dispatch(Action::SetFloatingRect {
+        id: win_id,
+        rect: floating_rect,
+    });
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let maximized_bit = u32::from(xdg_toplevel::State::Maximized);
+    assert!(
+        !client.last_states.contains(&maximized_bit),
+        "floating window must start unmaximized"
+    );
+
+    // Request `set_maximized` -> expect `State::Maximized`, usable-area rect `(0, 36, 1600, 864)`,
+    // and content size matching usable area minus SSD insets.
+    let cfg_before = client.configure_count;
+    toplevel.set_maximized();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    assert!(client.configure_count > cfg_before);
+    assert!(
+        client.last_states.contains(&maximized_bit),
+        "xdg_toplevel::configure must advertise State::Maximized"
+    );
+    let win_max = state.core.window(win_id).expect("maximized window");
+    assert!(win_max.maximized);
+    assert_eq!(
+        win_max.desired_pose.rect,
+        Rect::new(0.0, 36.0, 1600.0, 864.0)
+    );
+    assert_eq!(win_max.pre_maximize_floating_rect, Some(floating_rect));
+
+    let insets = desired_window_content_insets(&state, win_id, SsdNegotiationPolicy::default());
+    assert_eq!(
+        client.last_size,
+        (
+            (1600.0 - insets.left - insets.right).round() as i32,
+            (864.0 - insets.top - insets.bottom).round() as i32,
+        ),
+        "maximized configure dimensions must match usable output area minus SSD chrome"
+    );
+
+    // Request `unset_maximized` -> clears `State::Maximized` and restores exact floating geometry.
+    let cfg_unmax = client.configure_count;
+    toplevel.unset_maximized();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    assert!(client.configure_count > cfg_unmax);
+    assert!(
+        !client.last_states.contains(&maximized_bit),
+        "unset_maximized must remove State::Maximized from configure"
+    );
+    let win_restored = state.core.window(win_id).expect("restored window");
+    assert!(!win_restored.maximized);
+    assert_eq!(win_restored.pre_maximize_floating_rect, None);
+    assert_eq!(
+        win_restored.desired_pose.rect, floating_rect,
+        "unset_maximized must restore exact pre-maximize floating geometry"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. `xdg_dialog_v1` modal child stacking, focus redirection & restoration
+// ---------------------------------------------------------------------------
+
+#[test]
+fn xdg_dialog_v1_modal_auto_floats_redirects_parent_click_and_restores_parent_focus() {
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_inproc_client(Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+
+    let qh = queue.handle();
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm_dialog = client.wm_dialog.clone().expect("xdg_wm_dialog_v1 bound");
+
+    // Create and map parent window P at (160, 100, 900, 600).
+    let p_surf = comp.create_surface(&qh, ());
+    let p_xdg = wm.get_xdg_surface(&p_surf, &qh, ());
+    let p_tl = p_xdg.get_toplevel(&qh, ());
+    p_tl.set_title("parent-app".to_owned());
+    p_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _p_buf = attach_solid_shm(&shm, &qh, &p_surf, 900, 600);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let parent_id = *state.windows.keys().next().expect("parent window");
+    let parent_rect = Rect::new(160.0, 100.0, 900.0, 600.0);
+    state.dispatch(Action::SetFloatingRect {
+        id: parent_id,
+        rect: parent_rect,
+    });
+    for _ in 0..180 {
+        if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+            break;
+        }
+    }
+
+    // Create modal child M with `set_parent(P)` + `xdg_dialog_v1::set_modal()`.
+    let m_surf = comp.create_surface(&qh, ());
+    let m_xdg = wm.get_xdg_surface(&m_surf, &qh, ());
+    let m_tl = m_xdg.get_toplevel(&qh, ());
+    m_tl.set_title("modal-confirm".to_owned());
+    m_tl.set_parent(Some(&p_tl));
+    let m_dlg = wm_dialog.get_xdg_dialog(&m_tl, &qh, ());
+    m_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _m_buf = attach_solid_shm(&shm, &qh, &m_surf, 360, 220);
+    m_dlg.set_modal();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let modal_id = state
+        .windows
+        .keys()
+        .copied()
+        .find(|&id| id != parent_id)
+        .expect("modal window");
+
+    // Settle layout animations so pointer hit-testing matches final poses.
+    for _ in 0..180 {
+        if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+            break;
+        }
+    }
+
+    // Modal must auto-float above parent, be linked as modal child, and hold focus.
+    let m_win = state.core.window(modal_id).expect("modal window state");
+    assert!(m_win.floating, "modal child must auto-float");
+    assert_eq!(state.modal_parent_window(modal_id), Some(parent_id));
+    assert_eq!(state.topmost_modal_descendant(parent_id), Some(modal_id));
+    assert_eq!(state.core.focused_window(), Some(modal_id));
+
+    let p_pose = state.visual_pose(parent_id).expect("parent pose");
+    let m_pose = state.visual_pose(modal_id).expect("modal pose");
+    assert!(
+        m_pose.z_index >= p_pose.z_index,
+        "modal z_index ({}) must be >= parent z_index ({})",
+        m_pose.z_index,
+        p_pose.z_index
+    );
+
+    // Click directly on an exposed corner of parent window P (outside modal M's bounds):
+    // focus MUST redirect back to modal M (parent P must NOT steal focus!).
+    let click_x = f64::from(parent_rect.x + 24.0);
+    let click_y = f64::from(parent_rect.y + parent_rect.height - 24.0);
+    state.apply_pointer_motion((click_x, click_y).into(), 100);
+    state.apply_pointer_button(0x110, ButtonState::Pressed, 101);
+    state.apply_pointer_button(0x110, ButtonState::Released, 102);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    assert_eq!(
+        state.core.focused_window(),
+        Some(modal_id),
+        "clicking parent window while modal child is open MUST redirect focus to modal child"
+    );
+    assert!(
+        state.last_visual_bell().is_some(),
+        "clicking modal-blocked parent should pulse visual bell"
+    );
+
+    // Destroy modal child M -> parent P automatically regains focus!
+    m_dlg.destroy();
+    m_tl.destroy();
+    m_xdg.destroy();
+    m_surf.destroy();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    assert!(!state.has_active_modal_child(parent_id));
+    assert_eq!(
+        state.core.focused_window(),
+        Some(parent_id),
+        "destroying modal child MUST restore focus to parent window"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. `xdg_system_bell_v1` urgency + rapid-burst rate limiting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn xdg_system_bell_v1_marks_unfocused_window_urgent_and_rate_limits_rapid_bursts() {
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "wayland-bell-test".to_owned(),
+        Size::new(1280, 720),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("KylverState");
+    state.headless_mode = true;
+
+    // Client A (focused) and Client B (unfocused background window).
+    let (srv_a, cli_a) = UnixStream::pair().expect("pair A");
+    display
+        .handle()
+        .insert_client(srv_a, Arc::new(ClientState::default()))
+        .expect("insert A");
+    let conn_a = Connection::from_socket(cli_a).expect("conn A");
+    let mut q_a = conn_a.new_event_queue::<DesktopClient>();
+    let qh_a = q_a.handle();
+    let _reg_a = conn_a.display().get_registry(&qh_a, ());
+    let mut c_a = DesktopClient::default();
+
+    let (srv_b, cli_b) = UnixStream::pair().expect("pair B");
+    display
+        .handle()
+        .insert_client(srv_b, Arc::new(ClientState::default()))
+        .expect("insert B");
+    let conn_b = Connection::from_socket(cli_b).expect("conn B");
+    let mut q_b = conn_b.new_event_queue::<DesktopClient>();
+    let qh_b = q_b.handle();
+    let _reg_b = conn_b.display().get_registry(&qh_b, ());
+    let mut c_b = DesktopClient::default();
+
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut q_a, &mut c_a), (&conn_b, &mut q_b, &mut c_b)],
+    );
+
+    let surf_a = c_a
+        .compositor
+        .as_ref()
+        .expect("comp A")
+        .create_surface(&qh_a, ());
+    let xdg_a = c_a
+        .wm_base
+        .as_ref()
+        .expect("wm A")
+        .get_xdg_surface(&surf_a, &qh_a, ());
+    let _tl_a = xdg_a.get_toplevel(&qh_a, ());
+    surf_a.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut q_a, &mut c_a)],
+    );
+    let w_a = state.core.focused_window().expect("w_a");
+
+    state.dispatch(Action::SwitchWorkspace(2));
+    let surf_b = c_b
+        .compositor
+        .as_ref()
+        .expect("comp B")
+        .create_surface(&qh_b, ());
+    let xdg_b = c_b
+        .wm_base
+        .as_ref()
+        .expect("wm B")
+        .get_xdg_surface(&surf_b, &qh_b, ());
+    let _tl_b = xdg_b.get_toplevel(&qh_b, ());
+    surf_b.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn_b, &mut q_b, &mut c_b)],
+    );
+    let w_b = state.core.focused_window().expect("w_b");
+    assert_ne!(w_a, w_b);
+
+    // Focus w_a on workspace 1 so w_b is unfocused on workspace 2.
+    state.dispatch(Action::SwitchWorkspace(1));
+    state.dispatch(Action::FocusWindow { id: w_a });
+    assert_eq!(state.system_bell_count(), 0);
+
+    // First bell ring on unfocused w_b: accepted, sets urgent, pulses visual bell.
+    let bell_b = c_b
+        .system_bell
+        .as_ref()
+        .expect("xdg_system_bell_v1 bound")
+        .clone();
+    bell_b.ring(Some(&surf_b));
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn_b, &mut q_b, &mut c_b)],
+    );
+
+    assert_eq!(state.system_bell_count(), 1);
+    assert!(state.last_visual_bell().is_some());
+    assert_eq!(state.take_pending_bell_event(), Some(Some(w_b)));
+    assert!(
+        state.core.window(w_b).expect("w_b").urgent,
+        "bell on unfocused window must set urgent == true"
+    );
+    assert!(
+        state.core.workspace_has_urgent(2),
+        "workspace 2 must report urgent == true after background bell"
+    );
+
+    // Rapid burst of 5 consecutive bell rings from the same client MUST be rate-limited!
+    for _ in 0..5 {
+        bell_b.ring(Some(&surf_b));
+    }
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn_b, &mut q_b, &mut c_b)],
+    );
+    assert_eq!(
+        state.system_bell_count(),
+        1,
+        "rapid burst of xdg_system_bell_v1::ring must be rate-limited"
+    );
+    assert_eq!(state.take_pending_bell_event(), None);
+
+    // Focusing w_b clears its urgency.
+    state.dispatch(Action::SwitchWorkspace(2));
+    state.dispatch(Action::FocusWindow { id: w_b });
+    assert!(!state.core.window(w_b).expect("w_b").urgent);
+    assert!(!state.core.workspace_has_urgent(2));
+}
+
+// ---------------------------------------------------------------------------
+// 4. `ext_foreign_toplevel_list_v1` live create, rename & close lifecycle
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone)]
+struct ObservedForeignHandle {
+    identifier: Option<String>,
+    title: Option<String>,
+    app_id: Option<String>,
+    done_count: usize,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct ForeignListObserver {
+    list: Option<ExtForeignToplevelListV1>,
+    handles: Vec<(ExtForeignToplevelHandleV1, ObservedForeignHandle)>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for ForeignListObserver {
+    fn event(
+        state: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        ev: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = ev
+            && interface == "ext_foreign_toplevel_list_v1"
+        {
+            state.list = Some(reg.bind(name, version.min(1), qh, ()));
+        }
+    }
+}
+
+impl Dispatch<ExtForeignToplevelListV1, ()> for ForeignListObserver {
+    fn event(
+        state: &mut Self,
+        _: &ExtForeignToplevelListV1,
+        ev: ext_foreign_toplevel_list_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = ev {
+            state
+                .handles
+                .push((toplevel, ObservedForeignHandle::default()));
+        }
+    }
+
+    wayland_client::event_created_child!(
+        ForeignListObserver,
+        ExtForeignToplevelListV1,
+        [
+            ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+        ]
+    );
+}
+
+impl Dispatch<ExtForeignToplevelHandleV1, ()> for ForeignListObserver {
+    fn event(
+        state: &mut Self,
+        handle: &ExtForeignToplevelHandleV1,
+        ev: ext_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some((_, rec)) = state.handles.iter_mut().find(|(h, _)| h == handle) else {
+            return;
+        };
+        match ev {
+            ext_foreign_toplevel_handle_v1::Event::Identifier { identifier } => {
+                rec.identifier = Some(identifier);
+            }
+            ext_foreign_toplevel_handle_v1::Event::Title { title } => {
+                rec.title = Some(title);
+            }
+            ext_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                rec.app_id = Some(app_id);
+            }
+            ext_foreign_toplevel_handle_v1::Event::Done => {
+                rec.done_count += 1;
+            }
+            ext_foreign_toplevel_handle_v1::Event::Closed => {
+                rec.closed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn ext_foreign_toplevel_list_v1_tracks_create_rename_and_close_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("kylver-foreign-tl.sock");
+    let handle = spawn_headless(CompositorConfig {
+        backend: BackendKind::Headless,
+        socket_name: Some(sock.to_string_lossy().into_owned()),
+        initial_size: Size::new(1280, 720),
+        shell_ownership: ShellOwnershipMode::Disabled,
+        ..CompositorConfig::default()
+    })
+    .expect("spawn headless compositor");
+
+    // 1. Connect observer binding `ext_foreign_toplevel_list_v1`.
+    let obs_conn = Connection::from_socket(
+        UnixStream::connect(handle.socket_path()).expect("connect observer"),
+    )
+    .expect("obs conn");
+    let mut obs_q = obs_conn.new_event_queue::<ForeignListObserver>();
+    let obs_qh = obs_q.handle();
+    let _obs_reg = obs_conn.display().get_registry(&obs_qh, ());
+    let mut observer = ForeignListObserver::default();
+    obs_q.roundtrip(&mut observer).expect("observer registry");
+    assert!(
+        observer.list.is_some(),
+        "unsandboxed observer must bind ext_foreign_toplevel_list_v1"
+    );
+
+    // 2. Connect app client and map a toplevel with initial title & app_id.
+    let app_conn =
+        Connection::from_socket(UnixStream::connect(handle.socket_path()).expect("connect app"))
+            .expect("app conn");
+    let mut app_q = app_conn.new_event_queue::<DesktopClient>();
+    let app_qh = app_q.handle();
+    let _app_reg = app_conn.display().get_registry(&app_qh, ());
+    let mut app = DesktopClient::default();
+    app_q.roundtrip(&mut app).expect("app registry");
+
+    let surf = app
+        .compositor
+        .as_ref()
+        .expect("wl_compositor")
+        .create_surface(&app_qh, ());
+    let xdg = app
+        .wm_base
+        .as_ref()
+        .expect("xdg_wm_base")
+        .get_xdg_surface(&surf, &app_qh, ());
+    let toplevel = xdg.get_toplevel(&app_qh, ());
+    toplevel.set_title("Initial Editor".to_owned());
+    toplevel.set_app_id("org.kylver.Editor".to_owned());
+    surf.commit();
+    app_q.roundtrip(&mut app).expect("initial commit");
+    let _buf = attach_solid_shm(app.shm.as_ref().expect("wl_shm"), &app_qh, &surf, 64, 64);
+    app_q.roundtrip(&mut app).expect("attach commit");
+
+    // Observer receives create + identifier + title + app_id + done.
+    let dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl {
+        obs_q.roundtrip(&mut observer).expect("obs create poll");
+        if observer.handles.iter().any(|(_, r)| {
+            r.identifier.is_some()
+                && r.title.as_deref() == Some("Initial Editor")
+                && r.app_id.as_deref() == Some("org.kylver.Editor")
+                && r.done_count >= 1
+        }) {
+            break;
+        }
+    }
+    assert_eq!(observer.handles.len(), 1);
+    let initial_done = observer.handles[0].1.done_count;
+    assert_eq!(
+        observer.handles[0].1.title.as_deref(),
+        Some("Initial Editor")
+    );
+    assert_eq!(
+        observer.handles[0].1.app_id.as_deref(),
+        Some("org.kylver.Editor")
+    );
+    assert!(observer.handles[0].1.identifier.is_some());
+    assert!(!observer.handles[0].1.closed);
+
+    // 3. Rename both title and app_id -> observer receives updated metadata + fresh `done`.
+    toplevel.set_title("Renamed Editor".to_owned());
+    toplevel.set_app_id("org.kylver.EditorV2".to_owned());
+    surf.commit();
+    app_q.roundtrip(&mut app).expect("rename commit");
+
+    let rename_dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < rename_dl {
+        obs_q.roundtrip(&mut observer).expect("obs rename poll");
+        let rec = &observer.handles[0].1;
+        if rec.title.as_deref() == Some("Renamed Editor")
+            && rec.app_id.as_deref() == Some("org.kylver.EditorV2")
+            && rec.done_count > initial_done
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        observer.handles[0].1.title.as_deref(),
+        Some("Renamed Editor")
+    );
+    assert_eq!(
+        observer.handles[0].1.app_id.as_deref(),
+        Some("org.kylver.EditorV2")
+    );
+    assert!(observer.handles[0].1.done_count > initial_done);
+
+    // 4. Close/destroy toplevel -> observer receives `closed`.
+    toplevel.destroy();
+    xdg.destroy();
+    surf.destroy();
+    app_q.roundtrip(&mut app).expect("destroy commit");
+
+    let close_dl = Instant::now() + Duration::from_secs(2);
+    while !observer.handles[0].1.closed && Instant::now() < close_dl {
+        obs_q.roundtrip(&mut observer).expect("obs close poll");
+    }
+    assert!(
+        observer.handles[0].1.closed,
+        "observer must receive ext_foreign_toplevel_handle_v1::closed on window destroy"
+    );
+
+    handle.stop().expect("stop headless compositor");
+}
+
+// ---------------------------------------------------------------------------
+// 5. `wp_presentation_time`, `wp_tearing_control_v1`, and `wp_content_type_v1`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wp_presentation_time_tearing_control_and_content_type_wire_round_trips() {
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_inproc_client(Size::new(1920, 1080));
+    let qh = queue.handle();
+
+    // --- Part A: `wp_presentation_time` ---
+    assert_eq!(
+        client.presentation_clock_id,
+        Some(CLOCK_MONOTONIC_ID),
+        "wp_presentation must advertise CLOCK_MONOTONIC by default"
+    );
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+    let pres = client.presentation.clone().expect("wp_presentation");
+    let tearing_mgr = client
+        .tearing_mgr
+        .clone()
+        .expect("wp_tearing_control_manager_v1");
+    let ct_mgr = client
+        .content_type_mgr
+        .clone()
+        .expect("wp_content_type_manager_v1");
+
+    let surf = comp.create_surface(&qh, ());
+    let xdg = wm.get_xdg_surface(&surf, &qh, ());
+    let _tl = xdg.get_toplevel(&qh, ());
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let win_id = *state.windows.keys().next().expect("window registered");
+    let output_id = state.core.focused_output();
+    let server_surface = state
+        .windows
+        .get(&win_id)
+        .and_then(|w| w.wl_surface())
+        .expect("server wl_surface");
+
+    // Request presentation feedback, commit, collect on compositor, and deliver with Direct
+    // Scanout + hardware VBlank metadata.
+    let fb_slot = client.feedbacks.len();
+    client.feedbacks.push(PresentationRecord::default());
+    let _fb1 = pres.feedback(&surf, &qh, fb_slot);
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let batch = PendingPresentationFeedbacks::collect_for_output(
+        &state, output_id, None, true, true, false,
+    );
+    assert_eq!(
+        batch.len(),
+        1,
+        "committed presentation feedback must be drained"
+    );
+    let ts = Duration::new(1234, 567_890_123);
+    let interval = mode_frame_interval(144_000);
+    let refresh = compute_presentation_refresh(interval, false);
+    let expected_flags = compose_presentation_flags(true, true, false);
+    let smithay_out = state
+        .primary_output()
+        .expect("primary output")
+        .wl_output
+        .clone();
+    batch.deliver_with_flags(&smithay_out, ts, refresh, 42, expected_flags);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let rec1 = &client.feedbacks[fb_slot];
+    assert_eq!(rec1.sync_outputs, 1);
+    assert!(!rec1.discarded);
+    let (sec_hi, sec_lo, nsec, refresh_ns, seq_hi, seq_lo, flags_bits) =
+        rec1.presented.expect("presented event must be delivered");
+    assert_eq!((u64::from(sec_hi) << 32) | u64::from(sec_lo), 1234);
+    assert_eq!(nsec, 567_890_123);
+    assert_eq!(
+        u64::from(refresh_ns),
+        u64::try_from(interval.as_nanos()).expect("interval fits u64")
+    );
+    assert_eq!((u64::from(seq_hi) << 32) | u64::from(seq_lo), 42);
+    assert_eq!(
+        flags_bits,
+        (server_pres_fb::Kind::HwClock
+            | server_pres_fb::Kind::HwCompletion
+            | server_pres_fb::Kind::Vsync
+            | server_pres_fb::Kind::ZeroCopy)
+            .bits()
+    );
+
+    // Dropping an undelivered `PendingPresentationFeedbacks` batch emits `discarded`.
+    let fb_drop_slot = client.feedbacks.len();
+    client.feedbacks.push(PresentationRecord::default());
+    let _fb2 = pres.feedback(&surf, &qh, fb_drop_slot);
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let dropped_batch = PendingPresentationFeedbacks::collect_for_output(
+        &state, output_id, None, true, false, false,
+    );
+    assert_eq!(dropped_batch.len(), 1);
+    drop(dropped_batch);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert!(
+        client.feedbacks[fb_drop_slot].discarded,
+        "dropped presentation batch must deliver wp_presentation_feedback::discarded"
+    );
+
+    // --- Part B: `wp_content_type_v1` ---
+    assert_eq!(surface_content_type(&server_surface), server_ct::Type::None);
+    let ct = ct_mgr.get_surface_content_type(&surf, &qh, ());
+    ct.set_content_type(wp_content_type_v1::Type::Game);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        surface_content_type(&server_surface),
+        server_ct::Type::None,
+        "wp_content_type_v1 must be double-buffered until wl_surface::commit"
+    );
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(surface_content_type(&server_surface), server_ct::Type::Game);
+
+    state.dispatch(Action::ToggleFullscreen);
+    assert_eq!(
+        state.active_fullscreen_content_type(output_id),
+        server_ct::Type::Game
+    );
+    ct.set_content_type(wp_content_type_v1::Type::Video);
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        state.active_fullscreen_content_type(output_id),
+        server_ct::Type::Video
+    );
+    ct.destroy();
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(surface_content_type(&server_surface), server_ct::Type::None);
+
+    // --- Part C: `wp_tearing_control_v1` (including `tearing_control_exists` error) ---
+    assert_eq!(
+        surface_presentation_hint(&server_surface),
+        server_tearing::PresentationHint::Vsync
+    );
+    assert!(!surface_wants_async_flip(&server_surface));
+
+    let tc1 = tearing_mgr.get_tearing_control(&surf, &qh, ());
+    tc1.set_presentation_hint(wp_tearing_control_v1::PresentationHint::Async);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert!(
+        !surface_wants_async_flip(&server_surface),
+        "wp_tearing_control_v1 hint must be double-buffered until wl_surface::commit"
+    );
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        surface_presentation_hint(&server_surface),
+        server_tearing::PresentationHint::Async
+    );
+    assert!(surface_wants_async_flip(&server_surface));
+
+    // Destroy + commit reverts cleanly to Vsync, and re-attaching succeeds.
+    tc1.destroy();
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert!(!surface_wants_async_flip(&server_surface));
+
+    let tc2 = tearing_mgr.get_tearing_control(&surf, &qh, ());
+    tc2.set_presentation_hint(wp_tearing_control_v1::PresentationHint::Async);
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert!(surface_wants_async_flip(&server_surface));
+    assert!(conn.protocol_error().is_none());
+
+    // Creating a second `wp_tearing_control_v1` on the same surface raises `tearing_control_exists`.
+    let _tc_dup = tearing_mgr.get_tearing_control(&surf, &qh, ());
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let err = conn.protocol_error().expect(
+        "duplicate wp_tearing_control_v1 must trigger tearing_control_exists protocol error",
+    );
+    assert_eq!(
+        err.code,
+        server_tearing_mgr::Error::TearingControlExists as u32
+    );
+    assert_eq!(err.object_interface, "wp_tearing_control_manager_v1");
+    let _ = tc2.id();
+}

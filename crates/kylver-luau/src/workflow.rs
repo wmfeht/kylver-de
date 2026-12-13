@@ -13,13 +13,16 @@ use std::{
     time::Duration,
 };
 
-use kylver_core::{Action, Direction, KeyChord, LayoutValue, WindowId};
+use kylver_core::{
+    Action, AudioAction, BrightnessAction, BrightnessTarget, Direction, KeyChord, LayoutValue,
+    MediaAction, NotificationAction, WindowId,
+};
 use mlua::{Function, Lua, RegistryKey, Table, Value};
 use tracing::{info, warn};
 
 use crate::{
     error::LuauError,
-    keybinds::{KeybindOverrides, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX},
+    keybinds::{KeybindOverrides, LockscreenKeybindPolicy, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX},
     layout::lua_to_layout_value,
     manifest::{Capability, DefaultValue, PluginKind, PluginManifest},
     sandbox::{DEFAULT_LAYOUT_BUDGET, create_sandboxed_vm, run_with_budget},
@@ -274,29 +277,32 @@ impl WorkflowRegistry {
         registry
     }
 
-    /// Returns the standard workflow discovery roots in lowest-to-highest precedence order:
-    /// 1. `/usr/share/kylver/workflows` (immutable distro defaults)
-    /// 2. `./workflows` (in-repo dev tree)
-    /// 3. `$KYLVER_WORKFLOWS_DIR` or explicit override (if provided)
-    /// 4. `~/.config/kylver/workflows` (user overrides)
+    /// Returns the standard workflow discovery roots in ascending precedence order:
+    /// 1. `$XDG_DATA_DIRS` entries (reversed, e.g. `/usr/share/kylver/workflows`,
+    ///    `/usr/local/share/kylver/workflows`)
+    /// 2. `<exe_dir>/../share/kylver/workflows` (relocatable prefix installs)
+    /// 3. `$XDG_DATA_HOME/kylver/workflows` (fallback `~/.local/share/kylver/workflows`)
+    /// 4. In-repo development tree (`<exe_dir>/../../workflows`, `./workflows`)
+    /// 5. `$KYLVER_WORKFLOWS_DIR` (if set and non-empty)
+    /// 6. Explicit CLI/caller override (`explicit_dir`, if provided)
+    /// 7. `$XDG_CONFIG_HOME/kylver/workflows` (fallback `~/.config/kylver/workflows`)
     #[must_use]
     pub fn default_roots(explicit_dir: Option<&Path>) -> Vec<PathBuf> {
-        let mut roots = vec![
-            PathBuf::from("/usr/share/kylver/workflows"),
-            PathBuf::from("workflows"),
-        ];
-        if let Ok(env_dir) = std::env::var("KYLVER_WORKFLOWS_DIR")
-            && !env_dir.is_empty()
-        {
-            roots.push(PathBuf::from(env_dir));
-        }
-        if let Some(dir) = explicit_dir {
-            roots.push(dir.to_path_buf());
-        }
-        if let Some(config_dir) = user_workflows_dir() {
-            roots.push(config_dir);
-        }
-        roots
+        let env = kylver_tokens::XdgEnv::from_env();
+        let env_dir = std::env::var_os("KYLVER_WORKFLOWS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::default_roots_with(&env, env_dir.as_deref(), explicit_dir)
+    }
+
+    /// Deterministic helper backing [`Self::default_roots`] for isolated unit tests.
+    #[must_use]
+    pub fn default_roots_with(
+        env: &kylver_tokens::XdgEnv,
+        env_dir: Option<&Path>,
+        explicit_dir: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        kylver_tokens::kylver_layered_asset_dirs(env, "workflows", env_dir, explicit_dir, true)
     }
 
     /// Returns all search roots (for attaching a [`crate::PluginWatcher`]).
@@ -431,17 +437,131 @@ impl WorkflowRegistry {
         }
         None
     }
+
+    /// Resolves `chord` against loaded workflow plugins (or built-in fallback keybinds when no
+    /// workflow plugins are loaded), enforcing lock-screen allowlist filtering and key-repeat
+    /// policy.
+    ///
+    /// - When `locked` is `true`, only hardware actions permitted by
+    ///   [`action_allowed_when_locked`] and [`Self::overrides`]'s `lockscreen` policy survive; if
+    ///   no allowlisted actions remain, returns `None` so non-allowlisted chords are strictly
+    ///   suppressed while the session is locked.
+    /// - When `is_repeat` is `true`, non-repeatable actions (mute toggles, media transport,
+    ///   session lock, modals, spawns, etc.) are filtered out while continuous step actions
+    ///   (volume/brightness steps and window resizes) continue repeating.
+    #[must_use]
+    pub fn dispatch_key_with_policy(
+        &self,
+        chord: &KeyChord,
+        ctx: &WorkflowContext,
+        locked: bool,
+        is_repeat: bool,
+    ) -> Option<Vec<Action>> {
+        let mut actions = self.dispatch_key(chord, ctx)?;
+        if locked {
+            actions.retain(|action| {
+                action_allowed_when_locked(action)
+                    && action_allowed_when_locked_with_policy(action, &self.overrides.lockscreen)
+            });
+            if actions.is_empty() {
+                return None;
+            }
+        }
+        if is_repeat {
+            actions.retain(action_is_repeatable);
+        }
+        Some(actions)
+    }
+}
+
+/// Returns `true` when `action` belongs to the safe hardware keybind allowlist that may execute
+/// while `ext-session-lock-v1` is active (subject to [`LockscreenKeybindPolicy`]).
+#[must_use]
+pub const fn action_allowed_when_locked(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Audio(_) | Action::Media(_) | Action::Brightness(_)
+    )
+}
+
+/// Returns `true` when `action` is permitted while the session is locked under `policy`.
+#[must_use]
+pub const fn action_allowed_when_locked_with_policy(
+    action: &Action,
+    policy: &LockscreenKeybindPolicy,
+) -> bool {
+    match action {
+        Action::Audio(_) => policy.allow_audio_keys,
+        Action::Media(_) => policy.allow_media_keys,
+        Action::Brightness(_) => policy.allow_brightness_keys,
+        _ => false,
+    }
+}
+
+/// Returns `true` when holding a key should continuously repeat `action`.
+#[must_use]
+pub const fn action_is_repeatable(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Audio(AudioAction::VolumeStep { .. })
+            | Action::Brightness(BrightnessAction::Step { .. })
+            | Action::ResizeFocused { .. }
+            | Action::ResizeMaster { .. }
+    )
 }
 
 fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Action>> {
-    if !chord.modifiers.mod_key
-        && !chord.modifiers.ctrl
-        && !chord.modifiers.shift
-        && chord.key == "print"
-    {
-        return Some(vec![Action::OpenCaptureOverlay {
-            mode: Some("screenshot".to_owned()),
-        }]);
+    if !chord.modifiers.mod_key && !chord.modifiers.ctrl && !chord.modifiers.shift {
+        match chord.key.as_str() {
+            "print" => {
+                return Some(vec![Action::OpenCaptureOverlay {
+                    mode: Some("screenshot".to_owned()),
+                }]);
+            }
+            "xf86screensaver" => return Some(vec![Action::LockSession]),
+            "xf86audioraisevolume" => {
+                return Some(vec![Action::Audio(AudioAction::VolumeStep {
+                    delta_pct: 5,
+                })]);
+            }
+            "xf86audiolowervolume" => {
+                return Some(vec![Action::Audio(AudioAction::VolumeStep {
+                    delta_pct: -5,
+                })]);
+            }
+            "xf86audiomute" => return Some(vec![Action::Audio(AudioAction::ToggleMute)]),
+            "xf86audiomicmute" => return Some(vec![Action::Audio(AudioAction::ToggleMicMute)]),
+            "xf86audioplay" => return Some(vec![Action::Media(MediaAction::PlayPause)]),
+            "xf86audiopause" => return Some(vec![Action::Media(MediaAction::Pause)]),
+            "xf86audionext" => return Some(vec![Action::Media(MediaAction::Next)]),
+            "xf86audioprev" => return Some(vec![Action::Media(MediaAction::Previous)]),
+            "xf86audiostop" => return Some(vec![Action::Media(MediaAction::Stop)]),
+            "xf86monbrightnessup" => {
+                return Some(vec![Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Display,
+                    delta_pct: 5,
+                })]);
+            }
+            "xf86monbrightnessdown" => {
+                return Some(vec![Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Display,
+                    delta_pct: -5,
+                })]);
+            }
+            "xf86kbdbrightnessup" => {
+                return Some(vec![Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Keyboard,
+                    delta_pct: 5,
+                })]);
+            }
+            "xf86kbdbrightnessdown" => {
+                return Some(vec![Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Keyboard,
+                    delta_pct: -5,
+                })]);
+            }
+            _ => {}
+        }
     }
     if !chord.modifiers.mod_key || chord.modifiers.ctrl {
         return None;
@@ -469,33 +589,37 @@ fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Actio
         (false, "3") => Some(vec![Action::SwitchWorkspace(3)]),
         (false, "4") => Some(vec![Action::SwitchWorkspace(4)]),
         (false, "5") => Some(vec![Action::SwitchWorkspace(5)]),
+        (false, "6") => Some(vec![Action::SwitchWorkspace(6)]),
+        (false, "7") => Some(vec![Action::SwitchWorkspace(7)]),
+        (false, "8") => Some(vec![Action::SwitchWorkspace(8)]),
+        (false, "9") => Some(vec![Action::SwitchWorkspace(9)]),
         (true, "1") => Some(vec![Action::MoveFocusedToWorkspace(1)]),
         (true, "2") => Some(vec![Action::MoveFocusedToWorkspace(2)]),
         (true, "3") => Some(vec![Action::MoveFocusedToWorkspace(3)]),
         (true, "4") => Some(vec![Action::MoveFocusedToWorkspace(4)]),
         (true, "5") => Some(vec![Action::MoveFocusedToWorkspace(5)]),
+        (true, "6") => Some(vec![Action::MoveFocusedToWorkspace(6)]),
+        (true, "7") => Some(vec![Action::MoveFocusedToWorkspace(7)]),
+        (true, "8") => Some(vec![Action::MoveFocusedToWorkspace(8)]),
+        (true, "9") => Some(vec![Action::MoveFocusedToWorkspace(9)]),
         (false, "space") => Some(vec![Action::ToggleLauncher]),
         (false, "comma") => Some(vec![Action::OpenSettings { page: None }]),
         (false, "o") => Some(vec![Action::ToggleOverview]),
+        (false, "escape") => Some(vec![Action::LockSession]),
         (true, "e") => Some(vec![Action::Quit]),
         _ => None,
     }
-}
-
-fn user_workflows_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("kylver/workflows"));
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/kylver/workflows"))
 }
 
 fn required_capability(action: &Action) -> Capability {
     match action {
         Action::ResizeFocused { .. } | Action::ResizeMaster { .. } => Capability::WindowResize,
         Action::Spawn { .. } | Action::OpenSettings { .. } => Capability::ProcessSpawn,
-        Action::Quit => Capability::SessionControl,
+        Action::Quit | Action::LockSession | Action::OpenPowerMenu => Capability::SessionControl,
+        Action::Audio(_) | Action::Media(_) | Action::Brightness(_) => Capability::HardwareControl,
+        Action::OpenShellModal { .. } | Action::ToggleBar | Action::Notifications(_) => {
+            Capability::ShellControl
+        }
         _ => Capability::WindowManage,
     }
 }
@@ -653,6 +777,10 @@ fn build_kylver_api(
         lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_recording"))?,
     )?;
     action_tbl.set(
+        "lock_session",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "lock_session"))?,
+    )?;
+    action_tbl.set(
         "quit",
         lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "quit"))?,
     )?;
@@ -762,6 +890,131 @@ fn build_kylver_api(
             Ok(tbl)
         })?,
     )?;
+    action_tbl.set(
+        "cycle_keyboard_layout",
+        lua.create_function(|lua_ctx, delta: Option<f64>| {
+            let resolved = match delta {
+                None => 1_i32,
+                Some(raw) => parse_i32_arg("cycle_keyboard_layout", "delta", raw)?,
+            };
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "cycle_keyboard_layout")?;
+            tbl.set("delta", resolved)?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "set_keyboard_layout",
+        lua.create_function(|lua_ctx, index: f64| {
+            let resolved = parse_u32_arg("set_keyboard_layout", "index", index)?;
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "set_keyboard_layout")?;
+            tbl.set("index", resolved)?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "audio_volume_step",
+        lua.create_function(|lua_ctx, delta_pct: f64| {
+            let resolved = parse_i8_step_arg("audio_volume_step", "delta_pct", delta_pct)?;
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "audio_volume_step")?;
+            tbl.set("delta_pct", i32::from(resolved))?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "audio_toggle_mute",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "audio_toggle_mute"))?,
+    )?;
+    action_tbl.set(
+        "audio_toggle_mic_mute",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "audio_toggle_mic_mute"))?,
+    )?;
+    action_tbl.set(
+        "media_play_pause",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "media_play_pause"))?,
+    )?;
+    action_tbl.set(
+        "media_play",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "media_play"))?,
+    )?;
+    action_tbl.set(
+        "media_pause",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "media_pause"))?,
+    )?;
+    action_tbl.set(
+        "media_next",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "media_next"))?,
+    )?;
+    action_tbl.set(
+        "media_prev",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "media_prev"))?,
+    )?;
+    action_tbl.set(
+        "media_stop",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "media_stop"))?,
+    )?;
+    action_tbl.set(
+        "brightness_step",
+        lua.create_function(|lua_ctx, delta_pct: f64| {
+            let resolved = parse_i8_step_arg("brightness_step", "delta_pct", delta_pct)?;
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "brightness_step")?;
+            tbl.set("delta_pct", i32::from(resolved))?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "kbd_brightness_step",
+        lua.create_function(|lua_ctx, delta_pct: f64| {
+            let resolved = parse_i8_step_arg("kbd_brightness_step", "delta_pct", delta_pct)?;
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "kbd_brightness_step")?;
+            tbl.set("delta_pct", i32::from(resolved))?;
+            Ok(tbl)
+        })?,
+    )?;
+    action_tbl.set(
+        "notifications_toggle_dnd",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "notifications_toggle_dnd"))?,
+    )?;
+    action_tbl.set(
+        "notifications_dismiss",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "notifications_dismiss"))?,
+    )?;
+    action_tbl.set(
+        "notifications_dismiss_all",
+        lua.create_function(|lua_ctx, ()| {
+            make_simple_action(lua_ctx, "notifications_dismiss_all")
+        })?,
+    )?;
+    action_tbl.set(
+        "toggle_bar",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_bar"))?,
+    )?;
+    action_tbl.set(
+        "open_power_menu",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "open_power_menu"))?,
+    )?;
+    action_tbl.set(
+        "open_shell_modal",
+        lua.create_function(|lua_ctx, (modal_id, args): (String, Option<Table>)| {
+            let trimmed = modal_id.trim();
+            if trimmed.is_empty() {
+                return Err(mlua::Error::RuntimeError(
+                    "open_shell_modal: `modal_id` must not be empty".to_owned(),
+                ));
+            }
+            let tbl = lua_ctx.create_table()?;
+            tbl.set("type", "open_shell_modal")?;
+            tbl.set("modal_id", trimmed)?;
+            if let Some(args_tbl) = args {
+                tbl.set("args", args_tbl)?;
+            }
+            Ok(tbl)
+        })?,
+    )?;
     api.set("action", action_tbl)?;
 
     let defaults_tbl = build_defaults_table(lua, defaults)?;
@@ -854,6 +1107,7 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
             Ok(Action::OpenCaptureOverlay { mode })
         }
         "toggle_recording" => Ok(Action::ToggleScreenRecording),
+        "lock_session" => Ok(Action::LockSession),
         "quit" => Ok(Action::Quit),
         "resize_focused" => {
             let dx = read_finite_f32(tbl, "dx", 0.0)?;
@@ -909,10 +1163,321 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
             }
             Ok(Action::LayoutCommand { command, args })
         }
+        "cycle_keyboard_layout" => {
+            let delta = match tbl.get::<Option<f64>>("delta")? {
+                None => 1_i32,
+                Some(raw) => parse_i32_arg("cycle_keyboard_layout", "delta", raw)?,
+            };
+            Ok(Action::CycleKeyboardLayout { delta })
+        }
+        "set_keyboard_layout" => {
+            let raw: f64 = tbl.get("index")?;
+            let index = parse_u32_arg("set_keyboard_layout", "index", raw)?;
+            Ok(Action::SetKeyboardLayoutIndex(index))
+        }
+        "audio_volume_step" => {
+            let raw: f64 = tbl.get("delta_pct")?;
+            let delta_pct = parse_i8_step_arg("audio_volume_step", "delta_pct", raw)?;
+            Ok(Action::Audio(AudioAction::VolumeStep { delta_pct }))
+        }
+        "audio_toggle_mute" => Ok(Action::Audio(AudioAction::ToggleMute)),
+        "audio_toggle_mic_mute" => Ok(Action::Audio(AudioAction::ToggleMicMute)),
+        "media_play_pause" => Ok(Action::Media(MediaAction::PlayPause)),
+        "media_play" => Ok(Action::Media(MediaAction::Play)),
+        "media_pause" => Ok(Action::Media(MediaAction::Pause)),
+        "media_next" => Ok(Action::Media(MediaAction::Next)),
+        "media_prev" => Ok(Action::Media(MediaAction::Previous)),
+        "media_stop" => Ok(Action::Media(MediaAction::Stop)),
+        "brightness_step" => {
+            let raw: f64 = tbl.get("delta_pct")?;
+            let delta_pct = parse_i8_step_arg("brightness_step", "delta_pct", raw)?;
+            Ok(Action::Brightness(BrightnessAction::Step {
+                target: BrightnessTarget::Display,
+                delta_pct,
+            }))
+        }
+        "kbd_brightness_step" => {
+            let raw: f64 = tbl.get("delta_pct")?;
+            let delta_pct = parse_i8_step_arg("kbd_brightness_step", "delta_pct", raw)?;
+            Ok(Action::Brightness(BrightnessAction::Step {
+                target: BrightnessTarget::Keyboard,
+                delta_pct,
+            }))
+        }
+        "notifications_toggle_dnd" => Ok(Action::Notifications(NotificationAction::ToggleDnd)),
+        "notifications_dismiss" => Ok(Action::Notifications(NotificationAction::DismissLatest)),
+        "notifications_dismiss_all" => Ok(Action::Notifications(NotificationAction::DismissAll)),
+        "toggle_bar" => Ok(Action::ToggleBar),
+        "open_power_menu" => Ok(Action::OpenPowerMenu),
+        "open_shell_modal" => {
+            let raw_id: String = tbl.get("modal_id")?;
+            let modal_id = raw_id.trim().to_owned();
+            if modal_id.is_empty() {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "workflow `{plugin_id}` open_shell_modal requires a non-empty `modal_id`"
+                )));
+            }
+            let args_json = match tbl.get::<Option<Value>>("args")? {
+                None | Some(Value::Nil) => None,
+                Some(Value::String(s)) => {
+                    let text = s.to_str()?.trim().to_owned();
+                    if text.is_empty() {
+                        None
+                    } else if text.len() > MAX_MODAL_ARGS_JSON_BYTES {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "workflow `{plugin_id}` open_shell_modal `args` exceeds {MAX_MODAL_ARGS_JSON_BYTES} bytes"
+                        )));
+                    } else {
+                        let _: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
+                            mlua::Error::RuntimeError(format!(
+                                "workflow `{plugin_id}` open_shell_modal `args` is not valid JSON: {err}"
+                            ))
+                        })?;
+                        Some(text)
+                    }
+                }
+                Some(Value::Table(args_tbl)) => {
+                    let mut remaining_nodes = MAX_MODAL_ARGS_NODES;
+                    let mut remaining_bytes = MAX_MODAL_ARGS_JSON_BYTES;
+                    let json_val = lua_table_to_json_strict(
+                        plugin_id,
+                        &args_tbl,
+                        0,
+                        &mut remaining_nodes,
+                        &mut remaining_bytes,
+                    )?;
+                    let encoded = serde_json::to_string(&json_val).map_err(|err| {
+                        mlua::Error::RuntimeError(format!(
+                            "workflow `{plugin_id}` open_shell_modal failed to serialize `args`: {err}"
+                        ))
+                    })?;
+                    if encoded.len() > MAX_MODAL_ARGS_JSON_BYTES {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "workflow `{plugin_id}` open_shell_modal `args` exceeds {MAX_MODAL_ARGS_JSON_BYTES} bytes"
+                        )));
+                    }
+                    Some(encoded)
+                }
+                Some(other) => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "workflow `{plugin_id}` open_shell_modal `args` must be a table or JSON string, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            Ok(Action::OpenShellModal {
+                modal_id,
+                args_json,
+            })
+        }
         other => Err(mlua::Error::RuntimeError(format!(
             "workflow `{plugin_id}` returned unknown action type `{other}`"
         ))),
     }
+}
+
+const MAX_MODAL_ARGS_DEPTH: usize = 8;
+const MAX_MODAL_ARGS_NODES: usize = 1024;
+const MAX_MODAL_ARGS_JSON_BYTES: usize = 16 * 1024;
+
+fn consume_modal_budget(
+    plugin_id: &str,
+    remaining: &mut usize,
+    cost: usize,
+    label: &str,
+) -> mlua::Result<()> {
+    if cost > *remaining {
+        return Err(mlua::Error::RuntimeError(format!(
+            "workflow `{plugin_id}` open_shell_modal `args` exceeds {label} budget"
+        )));
+    }
+    *remaining -= cost;
+    Ok(())
+}
+
+fn parse_i8_step_arg(fn_name: &str, arg_name: &str, value: f64) -> mlua::Result<i8> {
+    if !value.is_finite() || value.fract() != 0.0 || !(-100.0..=100.0).contains(&value) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{fn_name}: `{arg_name}` must be a finite integer in -100..=100, got {value}"
+        )));
+    }
+    Ok(value as i8)
+}
+
+fn lua_value_to_json_strict(
+    plugin_id: &str,
+    value: Value,
+    depth: usize,
+    remaining_nodes: &mut usize,
+    remaining_bytes: &mut usize,
+) -> mlua::Result<serde_json::Value> {
+    match value {
+        Value::Nil => {
+            consume_modal_budget(plugin_id, remaining_bytes, 4, "byte")?;
+            Ok(serde_json::Value::Null)
+        }
+        Value::Boolean(b) => {
+            consume_modal_budget(plugin_id, remaining_bytes, if b { 4 } else { 5 }, "byte")?;
+            Ok(serde_json::Value::Bool(b))
+        }
+        Value::Integer(i) => {
+            consume_modal_budget(plugin_id, remaining_bytes, 2, "byte")?;
+            Ok(serde_json::Value::Number(serde_json::Number::from(i)))
+        }
+        Value::Number(n) => {
+            if !n.is_finite() {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "workflow `{plugin_id}` open_shell_modal `args` contains non-finite number {n}"
+                )));
+            }
+            consume_modal_budget(plugin_id, remaining_bytes, 2, "byte")?;
+            // `i64::MAX as f64` rounds up to `2^63`; strict `<` avoids saturating `2^63` to `i64::MAX`.
+            if n.fract() == 0.0 && n >= (i64::MIN as f64) && n < (i64::MAX as f64) {
+                Ok(serde_json::Value::Number(serde_json::Number::from(
+                    n as i64,
+                )))
+            } else {
+                serde_json::Number::from_f64(n)
+                    .map(serde_json::Value::Number)
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(format!(
+                            "workflow `{plugin_id}` open_shell_modal `args` contains unrepresentable number {n}"
+                        ))
+                    })
+            }
+        }
+        Value::String(s) => {
+            let borrowed = s.to_str()?;
+            consume_modal_budget(plugin_id, remaining_bytes, borrowed.len() + 2, "byte")?;
+            Ok(serde_json::Value::String(borrowed.to_owned()))
+        }
+        Value::Table(tbl) => {
+            lua_table_to_json_strict(plugin_id, &tbl, depth + 1, remaining_nodes, remaining_bytes)
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "workflow `{plugin_id}` open_shell_modal `args` contains unsupported value type {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn lua_table_to_json_strict(
+    plugin_id: &str,
+    tbl: &Table,
+    depth: usize,
+    remaining_nodes: &mut usize,
+    remaining_bytes: &mut usize,
+) -> mlua::Result<serde_json::Value> {
+    if depth > MAX_MODAL_ARGS_DEPTH {
+        return Err(mlua::Error::RuntimeError(format!(
+            "workflow `{plugin_id}` open_shell_modal `args` exceeds max nesting depth {MAX_MODAL_ARGS_DEPTH}"
+        )));
+    }
+    consume_modal_budget(plugin_id, remaining_nodes, 1, "node")?;
+    consume_modal_budget(plugin_id, remaining_bytes, 2, "byte")?;
+
+    let mut pairs: Vec<(Value, Value)> = Vec::new();
+    for entry in tbl.pairs::<Value, Value>() {
+        consume_modal_budget(plugin_id, remaining_nodes, 1, "node")?;
+        pairs.push(entry?);
+    }
+    if pairs.is_empty() {
+        return Ok(serde_json::Value::Object(serde_json::Map::new()));
+    }
+
+    let seq_len = pairs.len();
+    let mut seq_indices: Vec<usize> = Vec::with_capacity(seq_len);
+    let mut all_int_keys = true;
+    for (k, _) in &pairs {
+        match k {
+            Value::Integer(i) if *i >= 1 && (*i as usize) <= seq_len => {
+                seq_indices.push(*i as usize);
+            }
+            Value::Number(n)
+                if n.is_finite() && n.fract() == 0.0 && *n >= 1.0 && (*n as usize) <= seq_len =>
+            {
+                seq_indices.push(*n as usize);
+            }
+            _ => {
+                all_int_keys = false;
+                break;
+            }
+        }
+    }
+    if all_int_keys {
+        seq_indices.sort_unstable();
+        let contiguous = seq_indices
+            .iter()
+            .enumerate()
+            .all(|(pos, idx)| *idx == pos + 1);
+        if contiguous {
+            let mut ordered: Vec<(usize, Value)> = Vec::with_capacity(seq_len);
+            for (k, v) in pairs {
+                let idx = match k {
+                    Value::Integer(i) => i as usize,
+                    Value::Number(n) => n as usize,
+                    _ => 0,
+                };
+                ordered.push((idx, v));
+            }
+            ordered.sort_by_key(|(idx, _)| *idx);
+            let mut arr = Vec::with_capacity(seq_len);
+            for (_, v) in ordered {
+                arr.push(lua_value_to_json_strict(
+                    plugin_id,
+                    v,
+                    depth,
+                    remaining_nodes,
+                    remaining_bytes,
+                )?);
+            }
+            return Ok(serde_json::Value::Array(arr));
+        }
+    }
+
+    let mut map = serde_json::Map::new();
+    for (k, v) in pairs {
+        let key_str = match k {
+            Value::String(s) => {
+                let borrowed = s.to_str()?;
+                consume_modal_budget(plugin_id, remaining_bytes, borrowed.len() + 3, "byte")?;
+                borrowed.to_owned()
+            }
+            other => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "workflow `{plugin_id}` open_shell_modal `args` object keys must be strings, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        map.insert(
+            key_str,
+            lua_value_to_json_strict(plugin_id, v, depth, remaining_nodes, remaining_bytes)?,
+        );
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
+fn parse_i32_arg(fn_name: &str, arg_name: &str, value: f64) -> mlua::Result<i32> {
+    if !value.is_finite()
+        || value.fract() != 0.0
+        || value < f64::from(i32::MIN)
+        || value > f64::from(i32::MAX)
+    {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{fn_name}: `{arg_name}` must be a finite 32-bit integer, got {value}"
+        )));
+    }
+    Ok(value as i32)
+}
+
+fn parse_u32_arg(fn_name: &str, arg_name: &str, value: f64) -> mlua::Result<u32> {
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > f64::from(u32::MAX) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{fn_name}: `{arg_name}` must be a non-negative 32-bit integer, got {value}"
+        )));
+    }
+    Ok(value as u32)
 }
 
 fn parse_direction(plugin_id: &str, raw: &str) -> mlua::Result<Direction> {
@@ -1141,5 +1706,755 @@ return M
                 .expect("bound"),
             vec![Action::FocusWorkspaceDelta(-1)]
         );
+    }
+
+    fn sample_ctx() -> WorkflowContext {
+        WorkflowContext {
+            terminal: "foot".to_owned(),
+            focused_id: None,
+            window_count: 0,
+            master_ratio: 0.55,
+            focused_floating: false,
+            active_layout: "kylver.master".to_owned(),
+            overview_active: false,
+        }
+    }
+
+    #[test]
+    fn default_roots_with_follows_xdg_data_dirs_and_override_precedence() {
+        let env = kylver_tokens::XdgEnv {
+            home: Some(PathBuf::from("/home/alice")),
+            xdg_data_dirs: Some("/opt/distro/share:/usr/share".to_owned()),
+            exe_dir: Some(PathBuf::from("/opt/kylver/bin")),
+            cwd: Some(PathBuf::from("/work/kylver-de")),
+            ..kylver_tokens::XdgEnv::default()
+        };
+
+        let roots = WorkflowRegistry::default_roots_with(
+            &env,
+            Some(Path::new("/env/workflows")),
+            Some(Path::new("/cli/workflows")),
+        );
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/usr/share/kylver/workflows"),
+                PathBuf::from("/opt/distro/share/kylver/workflows"),
+                PathBuf::from("/opt/kylver/share/kylver/workflows"),
+                PathBuf::from("/home/alice/.local/share/kylver/workflows"),
+                PathBuf::from("/opt/workflows"),
+                PathBuf::from("/work/kylver-de/workflows"),
+                PathBuf::from("/env/workflows"),
+                PathBuf::from("/cli/workflows"),
+                PathBuf::from("/home/alice/.config/kylver/workflows"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lock_session_action_binds_mod_escape_and_xf86screensaver_and_enforces_capability() {
+        let ctx = sample_ctx();
+
+        // 1. Default bundled `workflows/keybinds` plugin binds Mod+Escape and XF86ScreenSaver.
+        let workspace_workflows =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows/keybinds");
+        let plugin = LuauWorkflowPlugin::load_dir(&workspace_workflows)
+            .expect("load bundled workflows/keybinds");
+
+        let mod_escape = KeyChord::parse("Mod+Escape").expect("parse Mod+Escape");
+        let screensaver = KeyChord::parse("XF86ScreenSaver").expect("parse XF86ScreenSaver");
+        assert_eq!(
+            plugin
+                .trigger(&mod_escape, &ctx)
+                .expect("trigger Mod+Escape"),
+            Some(vec![Action::LockSession])
+        );
+        assert_eq!(
+            plugin
+                .trigger(&screensaver, &ctx)
+                .expect("trigger XF86ScreenSaver"),
+            Some(vec![Action::LockSession])
+        );
+
+        // 2. `session_lock` is overridable via `KeybindOverrides` (`keybinds.toml`).
+        let overrides = KeybindOverrides {
+            resize_step_px: None,
+            bindings: BTreeMap::from([("session_lock".to_owned(), "Mod+Ctrl+X".to_owned())]),
+            ..KeybindOverrides::default()
+        };
+        let rebound = LuauWorkflowPlugin::load_dir_with_overrides(&workspace_workflows, &overrides)
+            .expect("load bundled workflows/keybinds with override");
+        let custom_chord = KeyChord::parse("Mod+Ctrl+X").expect("parse Mod+Ctrl+X");
+        assert_eq!(
+            rebound
+                .trigger(&mod_escape, &ctx)
+                .expect("old chord unbound"),
+            None
+        );
+        assert_eq!(
+            rebound
+                .trigger(&custom_chord, &ctx)
+                .expect("trigger overridden lock chord"),
+            Some(vec![Action::LockSession])
+        );
+
+        // 3. Fallback keybinds without plugins also map Mod+Escape and XF86ScreenSaver.
+        let empty_registry = WorkflowRegistry::discover(Vec::new());
+        assert_eq!(
+            empty_registry.dispatch_key(&mod_escape, &ctx),
+            Some(vec![Action::LockSession])
+        );
+        assert_eq!(
+            empty_registry.dispatch_key(&screensaver, &ctx),
+            Some(vec![Action::LockSession])
+        );
+
+        // 4. A workflow without `session.control` capability is denied `kylver.action.lock_session()`.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("manifest.toml"),
+            r#"
+id = "test.unprivileged_lock"
+name = "Unprivileged Lock"
+version = "0.1.0"
+kind = "workflow"
+entry = "init.luau"
+capabilities = ["window.manage"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            tmp.path().join("init.luau"),
+            r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+Escape", function(_ctx)
+        return { kylver.action.lock_session() }
+    end)
+end
+return M
+"#,
+        )
+        .expect("write init.luau");
+        let unpriv = LuauWorkflowPlugin::load_dir(tmp.path()).expect("load unprivileged plugin");
+        let err = unpriv
+            .trigger(&mod_escape, &ctx)
+            .expect_err("lock_session must require session.control capability");
+        assert!(
+            matches!(
+                err,
+                LuauError::CapabilityDenied {
+                    capability: "session.control",
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn keyboard_layout_workflow_actions_parse_and_validate_arguments() {
+        let ctx = sample_ctx();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("manifest.toml"),
+            r#"
+id = "test.keyboard_layouts"
+name = "Keyboard Layouts"
+version = "0.1.0"
+kind = "workflow"
+entry = "init.luau"
+capabilities = ["window.manage"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            tmp.path().join("init.luau"),
+            r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+Space", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout() }
+    end)
+    kylver.bind("Mod+Shift+Space", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout(-1) }
+    end)
+    kylver.bind("Mod+Ctrl+1", function(_ctx)
+        return { kylver.action.set_keyboard_layout(2) }
+    end)
+    kylver.bind("Mod+Ctrl+2", function(_ctx)
+        return { kylver.action.set_keyboard_layout(-1) }
+    end)
+    kylver.bind("Mod+Ctrl+3", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout(1.5) }
+    end)
+    kylver.bind("Mod+Ctrl+4", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout(0 / 0) }
+    end)
+    kylver.bind("Mod+Ctrl+5", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout(math.huge) }
+    end)
+    kylver.bind("Mod+Ctrl+6", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout(-math.huge) }
+    end)
+    kylver.bind("Mod+Ctrl+7", function(_ctx)
+        return { kylver.action.cycle_keyboard_layout(2 ^ 31) }
+    end)
+    kylver.bind("Mod+Ctrl+8", function(_ctx)
+        return { kylver.action.set_keyboard_layout(2 ^ 32) }
+    end)
+    kylver.bind("Mod+Ctrl+9", function(_ctx)
+        return { kylver.action.set_keyboard_layout(0 / 0) }
+    end)
+    kylver.bind("Mod+Ctrl+0", function(_ctx)
+        return { kylver.action.set_keyboard_layout(math.huge) }
+    end)
+end
+return M
+"#,
+        )
+        .expect("write init.luau");
+
+        let plugin = LuauWorkflowPlugin::load_dir(tmp.path()).expect("load keyboard layout plugin");
+        let next_chord = KeyChord::parse("Mod+Space").expect("parse Mod+Space");
+        let prev_chord = KeyChord::parse("Mod+Shift+Space").expect("parse Mod+Shift+Space");
+        let set_chord = KeyChord::parse("Mod+Ctrl+1").expect("parse Mod+Ctrl+1");
+
+        assert_eq!(
+            plugin.trigger(&next_chord, &ctx).expect("trigger next"),
+            Some(vec![Action::CycleKeyboardLayout { delta: 1 }])
+        );
+        assert_eq!(
+            plugin.trigger(&prev_chord, &ctx).expect("trigger prev"),
+            Some(vec![Action::CycleKeyboardLayout { delta: -1 }])
+        );
+        assert_eq!(
+            plugin.trigger(&set_chord, &ctx).expect("trigger set"),
+            Some(vec![Action::SetKeyboardLayoutIndex(2)])
+        );
+
+        for (chord_str, reason) in [
+            ("Mod+Ctrl+2", "negative layout index"),
+            ("Mod+Ctrl+3", "fractional delta"),
+            ("Mod+Ctrl+4", "NaN (0/0) delta"),
+            ("Mod+Ctrl+5", "+inf (math.huge) delta"),
+            ("Mod+Ctrl+6", "-inf (-math.huge) delta"),
+            ("Mod+Ctrl+7", "out-of-range i32 (2^31) delta"),
+            ("Mod+Ctrl+8", "out-of-range u32 (2^32) index"),
+            ("Mod+Ctrl+9", "NaN (0/0) index"),
+            ("Mod+Ctrl+0", "+inf (math.huge) index"),
+        ] {
+            let chord = KeyChord::parse(chord_str).expect("parse invalid test chord");
+            assert!(
+                plugin.trigger(&chord, &ctx).is_err(),
+                "{reason} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_workflow_and_fallback_cover_workspaces_1_to_9_and_hardware_keys() {
+        let ctx = sample_ctx();
+        let workflows_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+        let bundled = WorkflowRegistry::discover(vec![workflows_root]);
+        let fallback = WorkflowRegistry::discover(Vec::new());
+
+        // 1. Both bundled Luau workflow and fallback cover Mod+1..9 and Mod+Shift+1..9.
+        for ws in 1..=9_u32 {
+            let switch_chord =
+                KeyChord::parse(&format!("Mod+{ws}")).expect("parse workspace switch chord");
+            let move_chord =
+                KeyChord::parse(&format!("Mod+Shift+{ws}")).expect("parse workspace move chord");
+            assert_eq!(
+                bundled.dispatch_key(&switch_chord, &ctx),
+                Some(vec![Action::SwitchWorkspace(ws)]),
+                "bundled Mod+{ws}"
+            );
+            assert_eq!(
+                fallback.dispatch_key(&switch_chord, &ctx),
+                Some(vec![Action::SwitchWorkspace(ws)]),
+                "fallback Mod+{ws}"
+            );
+            assert_eq!(
+                bundled.dispatch_key(&move_chord, &ctx),
+                Some(vec![Action::MoveFocusedToWorkspace(ws)]),
+                "bundled Mod+Shift+{ws}"
+            );
+            assert_eq!(
+                fallback.dispatch_key(&move_chord, &ctx),
+                Some(vec![Action::MoveFocusedToWorkspace(ws)]),
+                "fallback Mod+Shift+{ws}"
+            );
+        }
+
+        // 2. Hardware XF86 audio, media, brightness, and lock keys match in both bundled & fallback.
+        let expected_hw = [
+            (
+                "XF86AudioRaiseVolume",
+                Action::Audio(AudioAction::VolumeStep { delta_pct: 5 }),
+            ),
+            (
+                "XF86AudioLowerVolume",
+                Action::Audio(AudioAction::VolumeStep { delta_pct: -5 }),
+            ),
+            ("XF86AudioMute", Action::Audio(AudioAction::ToggleMute)),
+            (
+                "XF86AudioMicMute",
+                Action::Audio(AudioAction::ToggleMicMute),
+            ),
+            ("XF86AudioPlay", Action::Media(MediaAction::PlayPause)),
+            ("XF86AudioPause", Action::Media(MediaAction::Pause)),
+            ("XF86AudioNext", Action::Media(MediaAction::Next)),
+            ("XF86AudioPrev", Action::Media(MediaAction::Previous)),
+            ("XF86AudioStop", Action::Media(MediaAction::Stop)),
+            (
+                "XF86MonBrightnessUp",
+                Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Display,
+                    delta_pct: 5,
+                }),
+            ),
+            (
+                "XF86MonBrightnessDown",
+                Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Display,
+                    delta_pct: -5,
+                }),
+            ),
+            (
+                "XF86KbdBrightnessUp",
+                Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Keyboard,
+                    delta_pct: 5,
+                }),
+            ),
+            (
+                "XF86KbdBrightnessDown",
+                Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Keyboard,
+                    delta_pct: -5,
+                }),
+            ),
+            ("XF86ScreenSaver", Action::LockSession),
+        ];
+        for (chord_str, expected_action) in expected_hw {
+            let chord = KeyChord::parse(chord_str).expect("parse hardware chord");
+            assert_eq!(
+                bundled.dispatch_key(&chord, &ctx),
+                Some(vec![expected_action.clone()]),
+                "bundled {chord_str}"
+            );
+            assert_eq!(
+                fallback.dispatch_key(&chord, &ctx),
+                Some(vec![expected_action]),
+                "fallback {chord_str}"
+            );
+        }
+
+        // 3. System overlay & utility modal bindings + Mod+Ctrl+V conflict resolution.
+        let expected_overlays = [
+            ("Mod+Ctrl+V", Action::SwitchFocusBetweenFloatingAndTiling),
+            (
+                "Mod+Shift+V",
+                Action::OpenShellModal {
+                    modal_id: "kylver.clipboard".to_owned(),
+                    args_json: None,
+                },
+            ),
+            (
+                "Mod+Period",
+                Action::OpenShellModal {
+                    modal_id: "kylver.emoji".to_owned(),
+                    args_json: None,
+                },
+            ),
+            (
+                "Mod+Shift+T",
+                Action::OpenShellModal {
+                    modal_id: "kylver.theme-picker".to_owned(),
+                    args_json: None,
+                },
+            ),
+            (
+                "Mod+Shift+N",
+                Action::Notifications(NotificationAction::ToggleDnd),
+            ),
+            (
+                "Mod+Ctrl+N",
+                Action::Notifications(NotificationAction::DismissLatest),
+            ),
+            ("Mod+Shift+P", Action::OpenPowerMenu),
+            ("Mod+Shift+B", Action::ToggleBar),
+            (
+                "Mod+Slash",
+                Action::OpenShellModal {
+                    modal_id: "menu.keybindings".to_owned(),
+                    args_json: None,
+                },
+            ),
+            (
+                "Mod+Shift+E",
+                Action::OpenShellModal {
+                    modal_id: "menu.confirm".to_owned(),
+                    args_json: Some(r#"{"action":"logout"}"#.to_owned()),
+                },
+            ),
+        ];
+        for (chord_str, expected_action) in expected_overlays {
+            let chord = KeyChord::parse(chord_str).expect("parse overlay chord");
+            assert_eq!(
+                bundled.dispatch_key(&chord, &ctx),
+                Some(vec![expected_action]),
+                "bundled {chord_str}"
+            );
+        }
+
+        // 4. Setting `confirm_session_quit = false` in a custom manifest routes Mod+Shift+E to Quit.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows/keybinds");
+        let raw_manifest =
+            std::fs::read_to_string(src_dir.join("manifest.toml")).expect("read manifest");
+        let raw_luau =
+            std::fs::read_to_string(src_dir.join("keybinds.luau")).expect("read keybinds.luau");
+        std::fs::write(
+            tmp.path().join("manifest.toml"),
+            raw_manifest.replace(
+                "confirm_session_quit = true",
+                "confirm_session_quit = false",
+            ),
+        )
+        .expect("write modified manifest");
+        std::fs::write(tmp.path().join("keybinds.luau"), raw_luau).expect("write keybinds.luau");
+        let direct_quit_plugin = LuauWorkflowPlugin::load_dir(tmp.path()).expect("load plugin");
+        let quit_chord = KeyChord::parse("Mod+Shift+E").expect("parse Mod+Shift+E");
+        assert_eq!(
+            direct_quit_plugin
+                .trigger(&quit_chord, &ctx)
+                .expect("trigger Mod+Shift+E"),
+            Some(vec![Action::Quit])
+        );
+    }
+
+    #[test]
+    fn dispatch_key_with_policy_enforces_lockscreen_allowlist_and_repeat_filtering() {
+        let ctx = sample_ctx();
+        let workflows_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+        let mut registry = WorkflowRegistry::discover(vec![workflows_root]);
+
+        let vol_up = KeyChord::parse("XF86AudioRaiseVolume").expect("parse vol up");
+        let mute = KeyChord::parse("XF86AudioMute").expect("parse mute");
+        let play = KeyChord::parse("XF86AudioPlay").expect("parse play");
+        let bright_up = KeyChord::parse("XF86MonBrightnessUp").expect("parse bright up");
+        let kbd_up = KeyChord::parse("XF86KbdBrightnessUp").expect("parse kbd up");
+        let terminal = KeyChord::parse("Mod+Return").expect("parse terminal");
+        let clipboard = KeyChord::parse("Mod+Shift+V").expect("parse clipboard");
+        let power = KeyChord::parse("Mod+Shift+P").expect("parse power");
+        let resize = KeyChord::parse("Mod+Shift+H").expect("parse resize");
+        let lock = KeyChord::parse("Mod+Escape").expect("parse lock");
+
+        // Locked with default policy: audio/media/brightness pass; terminal/clipboard/power/lock are blocked (None).
+        assert_eq!(
+            registry.dispatch_key_with_policy(&vol_up, &ctx, true, false),
+            Some(vec![Action::Audio(AudioAction::VolumeStep {
+                delta_pct: 5
+            })])
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&mute, &ctx, true, false),
+            Some(vec![Action::Audio(AudioAction::ToggleMute)])
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&play, &ctx, true, false),
+            Some(vec![Action::Media(MediaAction::PlayPause)])
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&bright_up, &ctx, true, false),
+            Some(vec![Action::Brightness(BrightnessAction::Step {
+                target: BrightnessTarget::Display,
+                delta_pct: 5,
+            })])
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&kbd_up, &ctx, true, false),
+            Some(vec![Action::Brightness(BrightnessAction::Step {
+                target: BrightnessTarget::Keyboard,
+                delta_pct: 5,
+            })])
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&terminal, &ctx, true, false),
+            None
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&clipboard, &ctx, true, false),
+            None
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&power, &ctx, true, false),
+            None
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&lock, &ctx, true, false),
+            None
+        );
+
+        // Repeat filtering (unlocked & locked): continuous steps repeat, discrete toggles do not.
+        assert_eq!(
+            registry.dispatch_key_with_policy(&vol_up, &ctx, false, true),
+            Some(vec![Action::Audio(AudioAction::VolumeStep {
+                delta_pct: 5
+            })])
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&bright_up, &ctx, true, true),
+            Some(vec![Action::Brightness(BrightnessAction::Step {
+                target: BrightnessTarget::Display,
+                delta_pct: 5,
+            })])
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&resize, &ctx, false, true),
+            Some(vec![Action::ResizeFocused { dx: -64.0, dy: 0.0 }])
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&mute, &ctx, false, true),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&mute, &ctx, true, true),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&play, &ctx, false, true),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&clipboard, &ctx, false, true),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&lock, &ctx, false, true),
+            Some(Vec::new())
+        );
+
+        // Disabling `allow_audio_keys` blocks audio while keeping media & brightness allowed.
+        registry.set_overrides(KeybindOverrides {
+            lockscreen: LockscreenKeybindPolicy {
+                allow_audio_keys: false,
+                allow_media_keys: true,
+                allow_brightness_keys: true,
+            },
+            ..KeybindOverrides::default()
+        });
+        assert_eq!(
+            registry.dispatch_key_with_policy(&vol_up, &ctx, true, false),
+            None
+        );
+        assert_eq!(
+            registry.dispatch_key_with_policy(&mute, &ctx, true, false),
+            None
+        );
+        assert!(
+            registry
+                .dispatch_key_with_policy(&play, &ctx, true, false)
+                .is_some()
+        );
+        assert!(
+            registry
+                .dispatch_key_with_policy(&bright_up, &ctx, true, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn hardware_and_shell_actions_enforce_capabilities_and_validate_arguments() {
+        let ctx = sample_ctx();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("manifest.toml"),
+            r#"
+id = "test.restricted"
+name = "Restricted"
+version = "0.1.0"
+kind = "workflow"
+entry = "init.luau"
+capabilities = ["window.manage"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            tmp.path().join("init.luau"),
+            r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("XF86AudioMute", function(_ctx)
+        return { kylver.action.audio_toggle_mute() }
+    end)
+    kylver.bind("Mod+Shift+B", function(_ctx)
+        return { kylver.action.toggle_bar() }
+    end)
+    kylver.bind("Mod+Shift+P", function(_ctx)
+        return { kylver.action.open_power_menu() }
+    end)
+    kylver.bind("Mod+Ctrl+1", function(_ctx)
+        return { kylver.action.audio_volume_step(150) }
+    end)
+    kylver.bind("Mod+Ctrl+2", function(_ctx)
+        return { kylver.action.brightness_step(0 / 0) }
+    end)
+    kylver.bind("Mod+Ctrl+3", function(_ctx)
+        return { kylver.action.kbd_brightness_step(1.5) }
+    end)
+    kylver.bind("Mod+Ctrl+4", function(_ctx)
+        return { kylver.action.open_shell_modal("   ") }
+    end)
+    kylver.bind("Mod+Ctrl+5", function(_ctx)
+        return { kylver.action.open_shell_modal("menu.confirm", { bad = 0 / 0 }) }
+    end)
+end
+return M
+"#,
+        )
+        .expect("write init.luau");
+
+        let plugin = LuauWorkflowPlugin::load_dir(tmp.path()).expect("load restricted plugin");
+
+        let err_hw = plugin
+            .trigger(&KeyChord::parse("XF86AudioMute").expect("parse"), &ctx)
+            .expect_err("hardware action must require hardware.control");
+        assert!(matches!(
+            err_hw,
+            LuauError::CapabilityDenied {
+                capability: "hardware.control",
+                ..
+            }
+        ));
+
+        let err_shell = plugin
+            .trigger(&KeyChord::parse("Mod+Shift+B").expect("parse"), &ctx)
+            .expect_err("toggle_bar must require shell.control");
+        assert!(matches!(
+            err_shell,
+            LuauError::CapabilityDenied {
+                capability: "shell.control",
+                ..
+            }
+        ));
+
+        let err_session = plugin
+            .trigger(&KeyChord::parse("Mod+Shift+P").expect("parse"), &ctx)
+            .expect_err("open_power_menu must require session.control");
+        assert!(matches!(
+            err_session,
+            LuauError::CapabilityDenied {
+                capability: "session.control",
+                ..
+            }
+        ));
+
+        for chord_str in [
+            "Mod+Ctrl+1",
+            "Mod+Ctrl+2",
+            "Mod+Ctrl+3",
+            "Mod+Ctrl+4",
+            "Mod+Ctrl+5",
+        ] {
+            let chord = KeyChord::parse(chord_str).expect("parse invalid arg chord");
+            assert!(
+                plugin.trigger(&chord, &ctx).is_err(),
+                "{chord_str} must reject invalid argument"
+            );
+        }
+    }
+
+    #[test]
+    fn modal_args_json_enforces_dag_node_budget_and_preserves_two_pow_63_float() {
+        let ctx = sample_ctx();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("manifest.toml"),
+            r#"
+id = "test.modal_args_bounds"
+name = "Modal Args Bounds"
+version = "0.1.0"
+kind = "workflow"
+entry = "init.luau"
+capabilities = ["shell.control"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            tmp.path().join("init.luau"),
+            r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+Ctrl+1", function(_ctx)
+        -- Shared-reference DAG of depth 7 (within depth limit 8) with 2^8 = 256 leaf tables
+        -- and 6 entries per leaf = 1536+ nodes, exceeding MAX_MODAL_ARGS_NODES (1024).
+        local t: any = { a = 1, b = 2, c = 3, d = 4, e = 5, f = 6 }
+        for _ = 1, 7 do
+            t = { l = t, r = t }
+        end
+        return { kylver.action.open_shell_modal("menu.confirm", t) }
+    end)
+    kylver.bind("Mod+Ctrl+2", function(_ctx)
+        local wide: { [string]: number } = {}
+        for i = 1, 2000 do
+            wide["k" .. tostring(i)] = i
+        end
+        return { kylver.action.open_shell_modal("menu.confirm", wide) }
+    end)
+    kylver.bind("Mod+Ctrl+3", function(_ctx)
+        return { kylver.action.open_shell_modal("menu.confirm", { big = 2 ^ 63, neg = -(2 ^ 63) }) }
+    end)
+end
+return M
+"#,
+        )
+        .expect("write init.luau");
+
+        let plugin = LuauWorkflowPlugin::load_dir(tmp.path()).expect("load modal args test plugin");
+
+        let dag_err = plugin
+            .trigger(&KeyChord::parse("Mod+Ctrl+1").expect("parse"), &ctx)
+            .expect_err("shared-reference DAG exceeding node budget must fail fast");
+        assert!(
+            dag_err.to_string().contains("budget"),
+            "unexpected DAG error: {dag_err}"
+        );
+
+        let wide_err = plugin
+            .trigger(&KeyChord::parse("Mod+Ctrl+2").expect("parse"), &ctx)
+            .expect_err("wide flat table exceeding node budget must fail fast");
+        assert!(
+            wide_err.to_string().contains("budget"),
+            "unexpected wide table error: {wide_err}"
+        );
+
+        let big_actions = plugin
+            .trigger(&KeyChord::parse("Mod+Ctrl+3").expect("parse"), &ctx)
+            .expect("trigger 2^63 args")
+            .expect("action list");
+        let Some(Action::OpenShellModal {
+            modal_id,
+            args_json: Some(json_str),
+        }) = big_actions.first()
+        else {
+            panic!("expected OpenShellModal with args_json, got {big_actions:?}");
+        };
+        assert_eq!(modal_id, "menu.confirm");
+        let parsed: serde_json::Value =
+            serde_json::from_str(json_str).expect("parse encoded modal args JSON");
+        assert_eq!(
+            parsed["big"].as_f64(),
+            Some(9_223_372_036_854_775_808.0_f64),
+            "2^63 must remain exact float 2^63, NOT saturate to i64::MAX (json={json_str})"
+        );
+        assert_ne!(
+            parsed["big"].as_i64(),
+            Some(i64::MAX),
+            "2^63 must NOT saturate to i64::MAX"
+        );
+        assert_eq!(parsed["neg"].as_i64(), Some(i64::MIN));
     }
 }

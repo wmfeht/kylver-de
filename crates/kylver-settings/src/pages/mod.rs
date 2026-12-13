@@ -1,10 +1,17 @@
-//! Settings page views for all eight Kylver configuration domains.
+//! Settings page views for all fifteen Kylver configuration domains.
 
 pub mod about;
 pub mod appearance;
+pub mod audio;
 pub mod bar;
+pub mod bluetooth;
+pub mod displays;
 pub mod extensions;
+pub mod input;
 pub mod keybinds;
 pub mod launcher;
+pub mod network;
 pub mod notifications;
+pub mod power_lock;
+pub mod startup;
 pub mod system;

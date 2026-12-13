@@ -67,8 +67,36 @@ fn scene_panel_monitor(host: &mut ComponentHost) {
     run_scene(host, "panel-monitor");
 }
 
+fn scene_panel_bluetooth(host: &mut ComponentHost) {
+    run_scene(host, "panel-bluetooth");
+}
+
+fn scene_panel_media(host: &mut ComponentHost) {
+    run_scene(host, "panel-media");
+}
+
+fn scene_panel_clock(host: &mut ComponentHost) {
+    run_scene(host, "panel-clock");
+}
+
+fn scene_panel_keyboard_layout(host: &mut ComponentHost) {
+    run_scene(host, "panel-keyboard-layout");
+}
+
 fn scene_modal_wallpaper(host: &mut ComponentHost) {
     run_scene(host, "modal-wallpaper");
+}
+
+fn scene_modal_clipboard(host: &mut ComponentHost) {
+    run_scene(host, "modal-clipboard");
+}
+
+fn scene_modal_theme_picker(host: &mut ComponentHost) {
+    run_scene(host, "modal-theme-picker");
+}
+
+fn scene_modal_emojis(host: &mut ComponentHost) {
+    run_scene(host, "modal-emojis");
 }
 
 fn scene_hud_osd(host: &mut ComponentHost) {
@@ -106,7 +134,14 @@ pub const SCENES: &[SceneEntry] = &[
     ("panel-tray", scene_panel_tray),
     ("panel-capture", scene_panel_capture),
     ("panel-monitor", scene_panel_monitor),
+    ("panel-bluetooth", scene_panel_bluetooth),
+    ("panel-media", scene_panel_media),
+    ("panel-clock", scene_panel_clock),
+    ("panel-keyboard-layout", scene_panel_keyboard_layout),
     ("modal-wallpaper", scene_modal_wallpaper),
+    ("modal-clipboard", scene_modal_clipboard),
+    ("modal-theme-picker", scene_modal_theme_picker),
+    ("modal-emojis", scene_modal_emojis),
     ("hud-osd", scene_hud_osd),
     ("toasts", scene_toasts),
     ("launcher", scene_launcher),

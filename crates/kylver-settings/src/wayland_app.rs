@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, LoopSignal, channel};
+use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken, channel};
 use calloop_wayland_source::WaylandSource;
 use kylver_kit::{apply_shell_fonts_to_runtime, register_shell_fonts_on_runtime, shell_fonts};
 use kylver_protocol::wayland::client::{
@@ -23,17 +23,24 @@ use kylver_protocol::wayland::client::{
     kylver_rune_surface_v1::{self, KylverRuneSurfaceV1},
 };
 use kylver_services::kylver_config_dir;
-use kylver_shell_core::CpuPanelRuntime;
-use kylver_shell_core::wayland::{KeyRepeatInfo, translate_linux_button, translate_xkb_key};
-use rune::{KeyEvent, KeyModifierState, Mods, PointerButton, Tx};
+use kylver_shell_core::wayland::{
+    KeyRepeatInfo, TextInputEvent, TextInputV3State, TouchTracker, apply_text_input_requests,
+    translate_linux_button, translate_xkb_key,
+};
+use kylver_shell_core::{CpuPanelRuntime, PanelImeState};
+use rune::{KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, Tx};
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::{
     wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
-    wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
+    wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface, wl_touch,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
+    zwp_text_input_v3::{self, ZwpTextInputV3},
 };
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
@@ -70,6 +77,59 @@ const IDLE_POLL_TICK: Duration = Duration::from_millis(120);
 /// Error message surfaced when launching `kylver-settings` outside the `kylver` compositor.
 pub const MISSING_COMPOSITOR_ERROR: &str =
     "kylver-settings requires the kylver compositor (kylver_rune_surface_v1)";
+
+/// Selects the adaptive hardware-polling cadence for the active Settings page and focus state.
+///
+/// - When `display_revert_pending` is `true`, returns `Some(100ms)` if focused on
+///   [`SettingsPage::Audio`] (keeping the live mic meter responsive while the 15-second revert
+///   countdown ticks strictly at 1s granularity), and `Some(1s)` otherwise (including when
+///   unfocused) so the safety countdown always auto-reverts at `0s`.
+/// - When `!focused` (and no display revert is pending), returns `None` (`0` hardware polls).
+/// - On [`SettingsPage::Audio`], returns `Some(100ms)` to drive the live microphone peak meter.
+/// - On [`SettingsPage::Bluetooth`], returns `Some(1s)` while actively discovering, else `None`.
+/// - On [`SettingsPage::Network`], [`SettingsPage::PowerLock`], and [`SettingsPage::Displays`],
+///   returns `Some(1500ms)`.
+/// - On all other pages, returns `None` (`0` hardware polls).
+#[must_use]
+pub(crate) const fn adaptive_poll_interval(
+    page: SettingsPage,
+    focused: bool,
+    bluetooth_discovering: bool,
+    display_revert_pending: bool,
+) -> Option<Duration> {
+    if display_revert_pending {
+        if focused && matches!(page, SettingsPage::Audio) {
+            return Some(Duration::from_millis(100));
+        }
+        return Some(Duration::from_secs(1));
+    }
+    if !focused {
+        return None;
+    }
+    match page {
+        SettingsPage::Audio => Some(Duration::from_millis(100)),
+        SettingsPage::Bluetooth => {
+            if bluetooth_discovering {
+                Some(Duration::from_secs(1))
+            } else {
+                None
+            }
+        }
+        SettingsPage::Network | SettingsPage::PowerLock | SettingsPage::Displays => {
+            Some(Duration::from_millis(1500))
+        }
+        SettingsPage::Appearance
+        | SettingsPage::Bar
+        | SettingsPage::Launcher
+        | SettingsPage::Notifications
+        | SettingsPage::Keybinds
+        | SettingsPage::Extensions
+        | SettingsPage::Input
+        | SettingsPage::Startup
+        | SettingsPage::System
+        | SettingsPage::About => None,
+    }
+}
 
 #[derive(Debug)]
 enum WindowEvent {
@@ -115,6 +175,55 @@ enum WindowEvent {
         mod_state: KeyModifierState,
     },
     KeyboardRepeatInfo(KeyRepeatInfo),
+    ImeFocus {
+        entered: bool,
+    },
+    ImePreedit {
+        text: Option<String>,
+        cursor_begin: i32,
+        cursor_end: i32,
+    },
+    ImeCommit {
+        text: String,
+    },
+    ImeDeleteSurrounding {
+        before_length: u32,
+        after_length: u32,
+    },
+    Touch {
+        id: i32,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+        time_ms: u32,
+    },
+}
+
+impl From<TextInputEvent> for WindowEvent {
+    fn from(event: TextInputEvent) -> Self {
+        match event {
+            TextInputEvent::Focus { entered, .. } => Self::ImeFocus { entered },
+            TextInputEvent::DeleteSurrounding {
+                before_length,
+                after_length,
+                ..
+            } => Self::ImeDeleteSurrounding {
+                before_length,
+                after_length,
+            },
+            TextInputEvent::Commit { text, .. } => Self::ImeCommit { text },
+            TextInputEvent::Preedit {
+                text,
+                cursor_begin,
+                cursor_end,
+                ..
+            } => Self::ImePreedit {
+                text,
+                cursor_begin,
+                cursor_end,
+            },
+        }
+    }
 }
 
 struct XkbState {
@@ -220,6 +329,12 @@ struct WaylandAppState {
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    touch: Option<wl_touch::WlTouch>,
+    touch_tracker: TouchTracker,
+    text_input_manager: Option<ZwpTextInputManagerV3>,
+    text_input_manager_global: Option<u32>,
+    text_input: Option<ZwpTextInputV3>,
+    text_input_state: TextInputV3State,
     data_device: Option<wl_data_device::WlDataDevice>,
     clipboard_offer: Option<wl_data_offer::WlDataOffer>,
     clipboard_offer_mime: Option<String>,
@@ -240,6 +355,22 @@ struct WaylandAppState {
     events: VecDeque<WindowEvent>,
 }
 
+impl Drop for WaylandAppState {
+    fn drop(&mut self) {
+        if let Some(text_input) = self.text_input.take() {
+            text_input.destroy();
+        }
+        if let Some(manager) = self.text_input_manager.take() {
+            manager.destroy();
+        }
+        if let Some(touch) = self.touch.take()
+            && touch.version() >= 3
+        {
+            touch.release();
+        }
+    }
+}
+
 impl WaylandAppState {
     fn new() -> Self {
         Self {
@@ -252,6 +383,12 @@ impl WaylandAppState {
             seat: None,
             pointer: None,
             keyboard: None,
+            touch: None,
+            touch_tracker: TouchTracker::new(),
+            text_input_manager: None,
+            text_input_manager_global: None,
+            text_input: None,
+            text_input_state: TextInputV3State::new(),
             data_device: None,
             clipboard_offer: None,
             clipboard_offer_mime: None,
@@ -272,6 +409,26 @@ impl WaylandAppState {
 
     fn drain_events(&mut self) -> Vec<WindowEvent> {
         self.events.drain(..).collect()
+    }
+
+    fn ensure_text_input(&mut self, qh: &QueueHandle<Self>) {
+        if self.text_input.is_none()
+            && let (Some(manager), Some(seat)) = (&self.text_input_manager, &self.seat)
+        {
+            self.text_input = Some(manager.get_text_input(seat, qh, ()));
+        }
+    }
+
+    fn sync_text_input(&mut self, ime_state: PanelImeState) -> bool {
+        let Some(proxy) = self.text_input.as_ref() else {
+            return false;
+        };
+        let requests = self.text_input_state.plan_sync(ime_state);
+        if requests.is_empty() {
+            return false;
+        }
+        apply_text_input_requests(proxy, &requests);
+        true
     }
 
     fn read_clipboard_utf8(&self, conn: &Connection) -> Option<String> {
@@ -316,6 +473,11 @@ struct LoopData {
     repeat_info: KeyRepeatInfo,
     held_key: Option<HeldKey>,
     last_frame_at: Instant,
+    last_hardware_poll: Option<Instant>,
+    last_polled_page: Option<SettingsPage>,
+    hardware_poll_token: Option<RegistrationToken>,
+    hardware_poll_cadence: Option<Duration>,
+    loop_handle: LoopHandle<'static, Self>,
     loop_signal: LoopSignal,
 }
 
@@ -451,10 +613,43 @@ impl LoopData {
                 WindowEvent::KeyboardRepeatInfo(info) => {
                     self.repeat_info = info;
                 }
+                WindowEvent::ImeFocus { entered } => {
+                    self.runtime.ime_focus(entered);
+                    if entered {
+                        let _ = self.wayland.sync_text_input(self.runtime.ime_state());
+                    }
+                }
+                WindowEvent::ImePreedit {
+                    text,
+                    cursor_begin,
+                    cursor_end,
+                } => {
+                    self.runtime.ime_preedit(text, cursor_begin, cursor_end);
+                }
+                WindowEvent::ImeCommit { text } => {
+                    self.runtime.ime_commit(text);
+                }
+                WindowEvent::ImeDeleteSurrounding {
+                    before_length,
+                    after_length,
+                } => {
+                    self.runtime
+                        .ime_delete_surrounding(before_length, after_length);
+                }
+                WindowEvent::Touch {
+                    id,
+                    phase,
+                    x,
+                    y,
+                    time_ms,
+                } => {
+                    self.runtime.touch(id, phase, x, y, time_ms);
+                }
             }
         }
-        // Flush pending protocol replies (such as `xdg_wm_base.pong` and
-        // `xdg_surface.ack_configure`) promptly even when no frame is committed this tick.
+        // Flush pending protocol replies (such as `xdg_wm_base.pong`,
+        // `xdg_surface.ack_configure`, and `zwp_text_input_v3` syncs) promptly even when no frame
+        // is committed this tick.
         let _ = self.conn.flush();
     }
 
@@ -498,6 +693,7 @@ impl LoopData {
         match self.runtime.step_frame(dt, glass) {
             Ok(Some(meta)) => {
                 let _ = reconcile_post_frame_recording(&mut self.runtime);
+                let _ = self.wayland.sync_text_input(self.runtime.ime_state());
                 if self.runtime.take_ring_reattach() {
                     self.rune_surface
                         .attach_ring(self.runtime.ring_fd(), self.runtime.ring_byte_size());
@@ -545,12 +741,12 @@ impl LoopData {
             true
         });
         self.poll_and_render();
+        self.sync_hardware_poll_timer();
     }
 
-    fn handle_config_change(&mut self, _change: ConfigChange) {
+    fn handle_config_change(&mut self, change: ConfigChange) {
         let _ = self.runtime.update_state(|state, tx| {
-            state.refresh_unfocused_editors();
-            state.refresh_from_host();
+            state.reload_for_change(change);
             if state.pending_font_sync {
                 state.pending_font_sync = false;
                 state.sync_font_families(tx);
@@ -558,6 +754,116 @@ impl LoopData {
             true
         });
         self.poll_and_render();
+        self.sync_hardware_poll_timer();
+    }
+
+    fn hardware_poll_inputs(&mut self) -> (SettingsPage, bool, bool, bool) {
+        self.runtime.inspect_state(|s| {
+            let discovering = s.bluetooth.default_adapter().is_some_and(|a| a.discovering);
+            (
+                s.page,
+                s.window_active,
+                discovering,
+                s.display_revert_pending.is_some(),
+            )
+        })
+    }
+
+    fn disarm_hardware_poll_timer(&mut self) {
+        if let Some(token) = self.hardware_poll_token.take() {
+            self.loop_handle.remove(token);
+        }
+        self.hardware_poll_cadence = None;
+        self.last_hardware_poll = None;
+        self.last_polled_page = None;
+    }
+
+    /// Synchronizes the `calloop` hardware-polling timer with the active page, focus state,
+    /// Bluetooth discovery flag, and display-revert countdown.
+    ///
+    /// Removes the timer registration completely whenever [`adaptive_poll_interval`] returns
+    /// `None` (zero timer wakeups while idle or unfocused), and immediately re-arms a fresh timer
+    /// on page or cadence transitions.
+    fn sync_hardware_poll_timer(&mut self) {
+        let (page, focused, bt_discovering, revert_pending) = self.hardware_poll_inputs();
+        let Some(cadence) = adaptive_poll_interval(page, focused, bt_discovering, revert_pending)
+        else {
+            self.disarm_hardware_poll_timer();
+            return;
+        };
+
+        let page_changed = self.last_polled_page != Some(page);
+        let cadence_changed = self.hardware_poll_cadence != Some(cadence);
+        if self.hardware_poll_token.is_some() && !page_changed && !cadence_changed {
+            return;
+        }
+
+        if let Some(token) = self.hardware_poll_token.take() {
+            self.loop_handle.remove(token);
+        }
+        if page_changed {
+            self.last_hardware_poll = None;
+        }
+        self.hardware_poll_cadence = Some(cadence);
+        self.last_polled_page = Some(page);
+
+        let timer = if page_changed {
+            Timer::immediate()
+        } else {
+            Timer::from_duration(cadence)
+        };
+
+        match self
+            .loop_handle
+            .insert_source(timer, |_, _, data: &mut Self| {
+                match data.tick_hardware_poll() {
+                    Some(next) => TimeoutAction::ToDuration(next),
+                    None => {
+                        data.hardware_poll_token = None;
+                        data.hardware_poll_cadence = None;
+                        data.last_hardware_poll = None;
+                        data.last_polled_page = None;
+                        TimeoutAction::Drop
+                    }
+                }
+            }) {
+            Ok(token) => {
+                self.hardware_poll_token = Some(token);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to arm adaptive hardware poll timer");
+                self.hardware_poll_cadence = None;
+                self.last_polled_page = None;
+            }
+        }
+    }
+
+    fn tick_hardware_poll(&mut self) -> Option<Duration> {
+        let (page, focused, bt_discovering, revert_pending) = self.hardware_poll_inputs();
+        let interval = adaptive_poll_interval(page, focused, bt_discovering, revert_pending)?;
+        let now = Instant::now();
+        if let Some(last) = self.last_hardware_poll {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < interval {
+                return Some(interval.saturating_sub(elapsed));
+            }
+        }
+        self.last_hardware_poll = Some(now);
+        self.last_polled_page = Some(page);
+        let _ = self.runtime.update_state(|state, _| {
+            let mut changed = state.tick_display_revert_countdown(now);
+            if state.window_active {
+                changed |= state.refresh_active_hardware_page();
+            }
+            changed
+        });
+        self.poll_and_render();
+
+        let (next_page, next_focused, next_bt, next_revert) = self.hardware_poll_inputs();
+        let next_interval = adaptive_poll_interval(next_page, next_focused, next_bt, next_revert)?;
+        self.hardware_poll_cadence = Some(next_interval);
+        self.last_polled_page = Some(next_page);
+        Some(next_interval)
     }
 }
 
@@ -736,6 +1042,7 @@ pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
             let count = queue.dispatch_pending(&mut data.wayland)?;
             data.process_wayland_events();
             data.poll_and_render();
+            data.sync_hardware_poll_timer();
             Ok(count)
         })
         .map_err(|err| anyhow::anyhow!("failed to insert WaylandSource into calloop: {err}"))?;
@@ -769,6 +1076,7 @@ pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
             |_, _, data: &mut LoopData| {
                 data.tick_key_repeat();
                 data.poll_and_render();
+                data.sync_hardware_poll_timer();
                 let active = data.runtime.needs_frame() || data.held_key.is_some();
                 TimeoutAction::ToDuration(if active { ACTIVE_TICK } else { IDLE_POLL_TICK })
             },
@@ -788,17 +1096,25 @@ pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
         repeat_info: KeyRepeatInfo::default(),
         held_key: None,
         last_frame_at: Instant::now(),
+        last_hardware_poll: None,
+        last_polled_page: None,
+        hardware_poll_token: None,
+        hardware_poll_cadence: None,
+        loop_handle,
         loop_signal,
     };
 
-    // Process any events captured during initial roundtrip and render the opening frame.
+    // Process any events captured during initial roundtrip, render the opening frame, and arm
+    // the adaptive hardware-polling timer only if the opening page requires it.
     data.process_wayland_events();
     data.poll_and_render();
+    data.sync_hardware_poll_timer();
 
     event_loop
         .run(None, &mut data, |d| {
             d.process_wayland_events();
             d.poll_and_render();
+            d.sync_hardware_poll_timer();
         })
         .context("kylver-settings calloop event loop failed")?;
 
@@ -824,13 +1140,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
                 "wl_compositor" if state.compositor.is_none() => {
                     state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
                         name,
@@ -858,6 +1173,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
                 "wl_seat" if state.seat.is_none() => {
                     state.seat =
                         Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(9), qh, ()));
+                    state.ensure_text_input(qh);
                 }
                 "zxdg_decoration_manager_v1" if state.decoration_manager.is_none() => {
                     state.decoration_manager = Some(
@@ -886,8 +1202,30 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
                         ),
                     );
                 }
+                "zwp_text_input_manager_v3" if state.text_input_manager.is_none() => {
+                    let manager =
+                        registry.bind::<ZwpTextInputManagerV3, _, _>(name, version.min(1), qh, ());
+                    state.text_input_manager = Some(manager);
+                    state.text_input_manager_global = Some(name);
+                    state.ensure_text_input(qh);
+                }
                 _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name }
+                if state.text_input_manager_global == Some(name) =>
+            {
+                state.text_input_manager_global = None;
+                if let Some(text_input) = state.text_input.take() {
+                    text_input.destroy();
+                }
+                if let Some(manager) = state.text_input_manager.take() {
+                    manager.destroy();
+                }
+                if let Some(leave_event) = state.text_input_state.on_global_removed() {
+                    state.events.push_back(leave_event.into());
+                }
             }
+            _ => {}
         }
     }
 }
@@ -1115,6 +1453,152 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandAppState {
                 }
                 state.events.push_back(WindowEvent::KeyboardLeave);
             }
+
+            if caps.contains(wl_seat::Capability::Touch) {
+                if state.touch.is_none() {
+                    state.touch = Some(seat.get_touch(qh, ()));
+                }
+            } else if let Some(touch) = state.touch.take() {
+                if touch.version() >= 3 {
+                    touch.release();
+                }
+                for cancelled in state.touch_tracker.on_cancel() {
+                    state.events.push_back(WindowEvent::Touch {
+                        id: cancelled.id,
+                        phase: cancelled.phase,
+                        x: cancelled.x,
+                        y: cancelled.y,
+                        time_ms: cancelled.time_ms,
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _touch: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_touch::Event::Down {
+                time,
+                surface,
+                id,
+                x,
+                y,
+                ..
+            } => {
+                let ev = state
+                    .touch_tracker
+                    .on_down(surface.id(), id, x as f32, y as f32, time);
+                state.events.push_back(WindowEvent::Touch {
+                    id: ev.id,
+                    phase: ev.phase,
+                    x: ev.x,
+                    y: ev.y,
+                    time_ms: ev.time_ms,
+                });
+            }
+            wl_touch::Event::Motion { time, id, x, y } => {
+                if let Some(ev) = state.touch_tracker.on_motion(id, x as f32, y as f32, time) {
+                    state.events.push_back(WindowEvent::Touch {
+                        id: ev.id,
+                        phase: ev.phase,
+                        x: ev.x,
+                        y: ev.y,
+                        time_ms: ev.time_ms,
+                    });
+                }
+            }
+            wl_touch::Event::Up { time, id, .. } => {
+                if let Some(ev) = state.touch_tracker.on_up(id, time) {
+                    state.events.push_back(WindowEvent::Touch {
+                        id: ev.id,
+                        phase: ev.phase,
+                        x: ev.x,
+                        y: ev.y,
+                        time_ms: ev.time_ms,
+                    });
+                }
+            }
+            wl_touch::Event::Cancel => {
+                for ev in state.touch_tracker.on_cancel() {
+                    state.events.push_back(WindowEvent::Touch {
+                        id: ev.id,
+                        phase: ev.phase,
+                        x: ev.x,
+                        y: ev.y,
+                        time_ms: ev.time_ms,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpTextInputManagerV3,
+        _event: zwp_text_input_manager_v3::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                let ev = state.text_input_state.on_enter(surface.id());
+                state.events.push_back(ev.into());
+            }
+            zwp_text_input_v3::Event::Leave { surface } => {
+                let ev = state.text_input_state.on_leave(surface.id());
+                state.events.push_back(ev.into());
+            }
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                state
+                    .text_input_state
+                    .on_preedit_string(text, cursor_begin, cursor_end);
+            }
+            zwp_text_input_v3::Event::CommitString { text } => {
+                state.text_input_state.on_commit_string(text);
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state
+                    .text_input_state
+                    .on_delete_surrounding_text(before_length, after_length);
+            }
+            zwp_text_input_v3::Event::Done { serial } => {
+                for ev in state.text_input_state.on_done(serial) {
+                    state.events.push_back(ev.into());
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1368,5 +1852,434 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandAppState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use kylver_protocol::shm_ring::PanelGlassSpec;
+
+    use super::*;
+    use crate::host::InMemorySettingsHost;
+
+    #[test]
+    fn wayland_app_state_binds_text_input_v3_in_either_order_and_applies_done_semantics() {
+        for manager_first in [true, false] {
+            let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+            let conn = Connection::from_socket(client_sock).expect("wayland connection");
+            let queue: EventQueue<WaylandAppState> = conn.new_event_queue();
+            let qh = queue.handle();
+            let mut state = WaylandAppState::new();
+            let registry = conn.display().get_registry(&qh, ());
+
+            let globals = if manager_first {
+                [
+                    ("wl_compositor", 1_u32, 4_u32),
+                    ("zwp_text_input_manager_v3", 2, 1),
+                    ("wl_seat", 3, 7),
+                ]
+            } else {
+                [
+                    ("wl_compositor", 1, 4),
+                    ("wl_seat", 3, 7),
+                    ("zwp_text_input_manager_v3", 2, 1),
+                ]
+            };
+
+            for (iface, name, version) in globals {
+                <WaylandAppState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+                    &mut state,
+                    &registry,
+                    wl_registry::Event::Global {
+                        name,
+                        interface: iface.to_owned(),
+                        version,
+                    },
+                    &(),
+                    &conn,
+                    &qh,
+                );
+            }
+            assert!(
+                state.text_input.is_some(),
+                "zwp_text_input_v3 must bind when manager_first={manager_first}"
+            );
+
+            let surface = state
+                .compositor
+                .as_ref()
+                .expect("compositor")
+                .create_surface(&qh, ());
+            let ti = state.text_input.clone().expect("text_input");
+
+            // Unfocused sync is a no-op.
+            assert!(!state.sync_text_input(PanelImeState {
+                enabled: true,
+                secure: false,
+                cursor_rect: Some([10, 20, 2, 16]),
+            }));
+
+            <WaylandAppState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti,
+                zwp_text_input_v3::Event::Enter {
+                    surface: surface.clone(),
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+            assert!(matches!(
+                state.drain_events().as_slice(),
+                [WindowEvent::ImeFocus { entered: true }]
+            ));
+
+            // First sync enables; duplicate sync deduplicates; password switch re-syncs.
+            assert!(state.sync_text_input(PanelImeState {
+                enabled: true,
+                secure: false,
+                cursor_rect: Some([10, 20, 2, 16]),
+            }));
+            assert!(!state.sync_text_input(PanelImeState {
+                enabled: true,
+                secure: false,
+                cursor_rect: Some([10, 20, 2, 16]),
+            }));
+            assert!(state.sync_text_input(PanelImeState {
+                enabled: true,
+                secure: true,
+                cursor_rect: None,
+            }));
+
+            // Double-buffered events buffer until done, then flush delete -> commit -> preedit.
+            <WaylandAppState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti,
+                zwp_text_input_v3::Event::PreeditString {
+                    text: Some("あ".to_owned()),
+                    cursor_begin: 0,
+                    cursor_end: 3,
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+            <WaylandAppState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti,
+                zwp_text_input_v3::Event::CommitString {
+                    text: Some("設定".to_owned()),
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+            <WaylandAppState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti,
+                zwp_text_input_v3::Event::DeleteSurroundingText {
+                    before_length: 1,
+                    after_length: 0,
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+            assert!(state.drain_events().is_empty());
+
+            <WaylandAppState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti,
+                zwp_text_input_v3::Event::Done { serial: 2 },
+                &(),
+                &conn,
+                &qh,
+            );
+            let done_events = state.drain_events();
+            assert_eq!(done_events.len(), 3);
+            assert!(matches!(
+                &done_events[0],
+                WindowEvent::ImeDeleteSurrounding {
+                    before_length: 1,
+                    after_length: 0
+                }
+            ));
+            assert!(matches!(
+                &done_events[1],
+                WindowEvent::ImeCommit { text } if text == "設定"
+            ));
+            assert!(matches!(
+                &done_events[2],
+                WindowEvent::ImePreedit {
+                    text: Some(t),
+                    cursor_begin: 0,
+                    cursor_end: 3
+                } if t == "あ"
+            ));
+
+            // Leave resets sync state so re-entry re-enables cleanly.
+            <WaylandAppState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti,
+                zwp_text_input_v3::Event::Leave { surface },
+                &(),
+                &conn,
+                &qh,
+            );
+            assert!(matches!(
+                state.drain_events().as_slice(),
+                [WindowEvent::ImeFocus { entered: false }]
+            ));
+            assert!(!state.sync_text_input(PanelImeState {
+                enabled: true,
+                secure: true,
+                cursor_rect: None,
+            }));
+        }
+    }
+
+    #[test]
+    fn wayland_app_state_tracks_wl_touch_and_cancels_on_capability_drop() {
+        let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client_sock).expect("wayland connection");
+        let queue: EventQueue<WaylandAppState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut state = WaylandAppState::new();
+        let registry = conn.display().get_registry(&qh, ());
+
+        for (name, iface, version) in [(1_u32, "wl_compositor", 4_u32), (2, "wl_seat", 7)] {
+            <WaylandAppState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+                &mut state,
+                &registry,
+                wl_registry::Event::Global {
+                    name,
+                    interface: iface.to_owned(),
+                    version,
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+        }
+
+        let seat = state.seat.clone().expect("seat");
+        <WaylandAppState as Dispatch<wl_seat::WlSeat, ()>>::event(
+            &mut state,
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Touch),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(state.touch.is_some());
+
+        let surface = state
+            .compositor
+            .as_ref()
+            .expect("compositor")
+            .create_surface(&qh, ());
+        let touch = state.touch.clone().expect("touch");
+
+        <WaylandAppState as Dispatch<wl_touch::WlTouch, ()>>::event(
+            &mut state,
+            &touch,
+            wl_touch::Event::Down {
+                serial: 1,
+                time: 50,
+                surface,
+                id: 3,
+                x: 42.0,
+                y: 64.0,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandAppState as Dispatch<wl_touch::WlTouch, ()>>::event(
+            &mut state,
+            &touch,
+            wl_touch::Event::Motion {
+                time: 70,
+                id: 3,
+                x: 48.0,
+                y: 80.0,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        let events = state.drain_events();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0],
+            WindowEvent::Touch {
+                id: 3,
+                phase: TouchPhase::Started,
+                time_ms: 50,
+                ..
+            }
+        ));
+        assert!(matches!(
+            events[1],
+            WindowEvent::Touch {
+                id: 3,
+                phase: TouchPhase::Moved,
+                time_ms: 70,
+                ..
+            }
+        ));
+
+        // Dropping Touch capability releases wl_touch and emits TouchPhase::Cancelled.
+        <WaylandAppState as Dispatch<wl_seat::WlSeat, ()>>::event(
+            &mut state,
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::empty()),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(state.touch.is_none());
+        let cancelled = state.drain_events();
+        assert_eq!(cancelled.len(), 1);
+        assert!(matches!(
+            cancelled[0],
+            WindowEvent::Touch {
+                id: 3,
+                phase: TouchPhase::Cancelled,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn settings_cpu_runtime_handles_ime_preedit_commit_and_touch_forwarding() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Keybinds);
+        state.search_query.focused = true;
+
+        let mut rt =
+            CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+                .expect("create settings runtime");
+        rt.set_keyboard_focus(true);
+        let _ = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("initial settings layout");
+
+        let ime = rt.ime_state();
+        assert!(
+            ime.enabled && !ime.secure && ime.cursor_rect.is_some(),
+            "focused settings search input must publish enabled IME state with cursor rect; got {ime:?}"
+        );
+
+        rt.ime_focus(true);
+        rt.ime_preedit(Some("きー".to_owned()), 0, 6);
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("preedit step");
+        assert!(rt.inspect_state(|s| s.search_query.is_composing()));
+
+        rt.ime_commit("キー".to_owned());
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("commit step");
+        assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "キー");
+        assert!(!rt.inspect_state(|s| s.search_query.is_composing()));
+
+        // Forward a touch tap cleanly without panicking.
+        rt.touch(0, TouchPhase::Started, 80.0, 80.0, 100);
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("touch start");
+        rt.touch(0, TouchPhase::Ended, 80.0, 80.0, 130);
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("touch end");
+    }
+
+    #[test]
+    fn adaptive_poll_interval_respects_page_focus_discovery_and_display_revert() {
+        // Pending 15s display revert ALWAYS polls at 1s when unfocused (and on non-Audio pages),
+        // while keeping focused Audio at 100ms for the live mic peak meter.
+        for page in SettingsPage::ALL {
+            assert_eq!(
+                adaptive_poll_interval(page, false, false, true),
+                Some(Duration::from_secs(1)),
+                "unfocused page {page:?} with pending display revert must tick at 1s"
+            );
+            let expected_focused = if page == SettingsPage::Audio {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(1)
+            };
+            assert_eq!(
+                adaptive_poll_interval(page, true, false, true),
+                Some(expected_focused),
+                "focused page {page:?} with pending display revert must tick at {expected_focused:?}"
+            );
+        }
+
+        // Unfocused window without display revert performs ZERO hardware polls on every page.
+        for page in SettingsPage::ALL {
+            assert_eq!(
+                adaptive_poll_interval(page, false, true, false),
+                None,
+                "unfocused page {page:?} must perform 0 hardware polls"
+            );
+        }
+
+        // Audio focused -> 100ms for live mic peak meter.
+        assert_eq!(
+            adaptive_poll_interval(SettingsPage::Audio, true, false, false),
+            Some(Duration::from_millis(100))
+        );
+
+        // Bluetooth focused -> 1s only while discovering, None when idle.
+        assert_eq!(
+            adaptive_poll_interval(SettingsPage::Bluetooth, true, true, false),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            adaptive_poll_interval(SettingsPage::Bluetooth, true, false, false),
+            None
+        );
+
+        // Network, PowerLock, Displays focused -> 1500ms telemetry refresh.
+        for page in [
+            SettingsPage::Network,
+            SettingsPage::PowerLock,
+            SettingsPage::Displays,
+        ] {
+            assert_eq!(
+                adaptive_poll_interval(page, true, false, false),
+                Some(Duration::from_millis(1500)),
+                "focused {page:?} must poll at 1500ms"
+            );
+        }
+
+        // Non-hardware pages -> 0 hardware polls even when focused.
+        for page in [
+            SettingsPage::Appearance,
+            SettingsPage::Bar,
+            SettingsPage::Launcher,
+            SettingsPage::Notifications,
+            SettingsPage::Keybinds,
+            SettingsPage::Extensions,
+            SettingsPage::Input,
+            SettingsPage::Startup,
+            SettingsPage::System,
+            SettingsPage::About,
+        ] {
+            assert_eq!(
+                adaptive_poll_interval(page, true, true, false),
+                None,
+                "non-hardware page {page:?} must perform 0 hardware polls"
+            );
+        }
     }
 }

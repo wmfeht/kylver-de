@@ -1,0 +1,32 @@
+id = "kylver.bluetooth"
+name = "Bluetooth"
+version = "1.0.0"
+description = "BlueZ Bluetooth bar indicator and popup panel with device pairing, battery readouts, and discovery controls"
+entry = "init.luau"
+kinds = ["bar", "panel"]
+capabilities = ["bluetooth", "ui", "ipc"]
+
+[panel]
+kind = "popup_card"
+width = 350
+max_height = 520
+
+[defaults]
+section = "right"
+priority = -15
+auto_scan_on_open = true
+show_badge = true
+
+[[settings_schema]]
+key = "auto_scan_on_open"
+label = "Auto-scan when panel opens"
+description = "Automatically start Bluetooth discovery when opening the panel and stop it on close"
+section = "Discovery"
+type = "bool"
+
+[[settings_schema]]
+key = "show_badge"
+label = "Show bar badge"
+description = "Display connected device battery percentage or connection count next to the bar icon"
+section = "Bar"
+type = "bool"

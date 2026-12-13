@@ -29,7 +29,10 @@ use kylver_luau::{
     NodeStyle, ScrollAxis, SliderTick, SpringSpec, SurfaceEffectsRole, TextAlign, TransitionSpec,
     ViewNode,
 };
-use kylver_shell_core::{BarEdge, ComponentHost, ShellAction, ShellDispatcher};
+use kylver_shell_core::{
+    BarEdge, ComponentHost, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, LogicalRect, ShellAction,
+    ShellDispatcher, translate_bar_rect_to_monitor_with_bleed,
+};
 use rune::el::{PointerPress, ScrollSpec};
 use rune::{
     Beat, Color, Cursor, Drag, Easing, Effect, El, Family, Key, KeyEvent, LineCap, LoopSpec, Phase,
@@ -518,20 +521,212 @@ pub struct RenderViewCtx<'a> {
     pub bar_metrics: BarMetrics,
     /// Active status bar edge orientation.
     pub bar_edge: BarEdge,
+    /// Effective status bar thickness in logical pixels (height for horizontal bars, width for
+    /// vertical bars).
+    pub bar_thickness: f32,
+    /// Active floating bar `(margin_x, margin_y)` insets when floating bar mode is enabled.
+    pub floating_margins: Option<(f32, f32)>,
+    /// Logical `(width, height)` of the host output in Wayland points.
+    pub output_size: (f32, f32),
+    /// Outward bar shadow/glow bleed expansion in logical pixels.
+    pub bleed_px: f32,
+    /// Optional connector name of the monitor hosting this surface (e.g. `"DP-1"`).
+    pub monitor_name: Option<String>,
+    /// Optional Wayland `wl_output` registry global ID hosting this surface.
+    pub monitor_global_id: Option<u32>,
     /// Panel corner radius & font scaling parameters.
     pub panel_style: PanelStyle,
     /// `true` when rendering inside a status bar surface.
     pub is_bar: bool,
+    /// `true` when rendering inside an anchored popup/panel/modal surface (tooltips place below
+    /// and flip above near the bottom monitor edge).
+    pub is_panel: bool,
+    /// Top-left `(x, y)` origin of a panel surface in output-local logical coordinates.
+    pub panel_origin: (f32, f32),
     /// Owning Luau extension identifier.
     pub ext_id: String,
     /// Action sink invoked when interactive controls fire.
     pub action_sink: Arc<dyn LuauActionSink>,
     /// Optional bounded raster image cache.
     pub image_pool: Option<Arc<ScaledImagePool>>,
+    /// Optional bounded LRU cache of raw panel-local tooltip anchor rectangles persisting across
+    /// frame rebuilds.
+    pub tooltip_anchors: Option<Arc<TooltipAnchorCache>>,
     /// Suppresses springs/loops when `true`.
     pub reduce_motion: bool,
     /// Stable prefix prepended to generated element keys.
     pub key_prefix: String,
+}
+
+/// Default maximum number of panel-local widget rectangles retained in a [`TooltipAnchorCache`]
+/// before evicting the least-recently-touched entry.
+pub const DEFAULT_TOOLTIP_ANCHOR_CAPACITY: usize = 512;
+
+#[derive(Debug)]
+struct TooltipAnchorCacheInner {
+    capacity: usize,
+    tick: u64,
+    entries: HashMap<String, (LogicalRect, u64)>,
+}
+
+/// Bounded LRU cache storing raw panel-local [`LogicalRect`]s for tooltip-bearing Luau widgets so
+/// hover tooltips survive Rune view rebuilds and immediately reflect dynamic bar-edge, floating,
+/// monitor-resize, or panel-origin changes without waiting for `El::on_layout` to re-fire.
+#[derive(Debug)]
+pub struct TooltipAnchorCache {
+    inner: Mutex<TooltipAnchorCacheInner>,
+}
+
+impl Default for TooltipAnchorCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_TOOLTIP_ANCHOR_CAPACITY)
+    }
+}
+
+impl TooltipAnchorCache {
+    /// Creates a new bounded [`TooltipAnchorCache`] holding at most `capacity` entries (`>= 1`).
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            inner: Mutex::new(TooltipAnchorCacheInner {
+                capacity: capacity.max(1),
+                tick: 0,
+                entries: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Looks up the cached panel-local rectangle for `key` and refreshes its recency stamp so
+    /// actively mounted widgets are never evicted under capacity pressure.
+    #[must_use]
+    pub fn get_and_touch(&self, key: &str) -> Option<LogicalRect> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.tick = inner.tick.wrapping_add(1);
+        let stamp = inner.tick;
+        let entry = inner.entries.get_mut(key)?;
+        entry.1 = stamp;
+        Some(entry.0)
+    }
+
+    /// Looks up the cached panel-local rectangle for `key` without modifying recency stamps.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<LogicalRect> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(key)
+            .map(|(rect, _)| *rect)
+    }
+
+    /// Stores or updates the raw panel-local `rect` for `key`, evicting only the single
+    /// least-recently-touched entry when inserting a new key at capacity.
+    pub fn insert(&self, key: String, rect: LogicalRect) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.tick = inner.tick.wrapping_add(1);
+        let stamp = inner.tick;
+        if let Some(existing) = inner.entries.get_mut(&key) {
+            *existing = (rect, stamp);
+            return;
+        }
+        if inner.entries.len() >= inner.capacity
+            && let Some(oldest_key) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            let _ = inner.entries.remove(&oldest_key);
+        }
+        inner.entries.insert(key, (rect, stamp));
+    }
+
+    /// Removes all cached panel-local anchor entries.
+    pub fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .clear();
+    }
+
+    /// Returns the number of cached entries currently held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    /// Returns `true` when the cache holds no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WidgetAnchorTransform {
+    bar_edge: BarEdge,
+    bar_thickness: f32,
+    floating_margins: Option<(f32, f32)>,
+    output_size: (f32, f32),
+    bleed_px: f32,
+    is_bar: bool,
+    is_panel: bool,
+    panel_origin: (f32, f32),
+    monitor_name: Option<String>,
+    monitor_global_id: Option<u32>,
+}
+
+fn sanitize_local_rect(rect: [f32; 4]) -> Option<LogicalRect> {
+    if !rect.iter().all(|v| v.is_finite()) || rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return None;
+    }
+    Some(LogicalRect::from_array(rect))
+}
+
+impl WidgetAnchorTransform {
+    fn translate_local_logical_rect(&self, local: LogicalRect) -> LogicalRect {
+        if self.is_bar && !self.is_panel {
+            translate_bar_rect_to_monitor_with_bleed(
+                local,
+                self.bar_edge,
+                self.bar_thickness,
+                self.floating_margins,
+                self.output_size,
+                self.bleed_px,
+            )
+        } else {
+            let ox = finite_or(self.panel_origin.0, 0.0);
+            let oy = finite_or(self.panel_origin.1, 0.0);
+            LogicalRect {
+                x: local.x + ox,
+                y: local.y + oy,
+                width: local.width,
+                height: local.height,
+            }
+        }
+    }
+
+    fn cache_key(&self, owner_key: &str) -> String {
+        let mon = self.monitor_name.as_deref().unwrap_or("primary");
+        let gid = self.monitor_global_id.unwrap_or(0);
+        format!("{mon}:{gid}:{}:{owner_key}", self.is_panel)
+    }
+}
+
+fn fallback_tooltip_anchors() -> Arc<TooltipAnchorCache> {
+    static CACHE: std::sync::OnceLock<Arc<TooltipAnchorCache>> = std::sync::OnceLock::new();
+    Arc::clone(CACHE.get_or_init(|| Arc::new(TooltipAnchorCache::default())))
 }
 
 impl<'a> RenderViewCtx<'a> {
@@ -543,16 +738,26 @@ impl<'a> RenderViewCtx<'a> {
         action_sink: Arc<dyn LuauActionSink>,
     ) -> Self {
         let id = ext_id.into();
+        let bar_metrics = BarMetrics::from_look(look);
         Self {
             look,
-            bar_metrics: BarMetrics::from_look(look),
+            bar_thickness: bar_metrics.bar_thickness(BarEdge::Top),
+            bar_metrics,
             bar_edge: BarEdge::Top,
+            floating_margins: None,
+            output_size: (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
+            bleed_px: 0.0,
+            monitor_name: None,
+            monitor_global_id: None,
             panel_style: PanelStyle::from_look(look),
             is_bar: false,
+            is_panel: true,
+            panel_origin: (0.0, 0.0),
             key_prefix: format!("luau:{id}"),
             ext_id: id,
             action_sink,
             image_pool: None,
+            tooltip_anchors: None,
             reduce_motion: !look.animations,
         }
     }
@@ -569,14 +774,23 @@ impl<'a> RenderViewCtx<'a> {
         let id = ext_id.into();
         Self {
             look,
+            bar_thickness: bar_metrics.bar_thickness(bar_edge),
             bar_metrics,
             bar_edge,
+            floating_margins: None,
+            output_size: (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
+            bleed_px: 0.0,
+            monitor_name: None,
+            monitor_global_id: None,
             panel_style: PanelStyle::from_look(look),
             is_bar: true,
+            is_panel: false,
+            panel_origin: (0.0, 0.0),
             key_prefix: format!("luau-bar:{id}"),
             ext_id: id,
             action_sink,
             image_pool: None,
+            tooltip_anchors: None,
             reduce_motion: !look.animations,
         }
     }
@@ -600,6 +814,69 @@ impl<'a> RenderViewCtx<'a> {
     pub const fn with_reduce_motion(mut self, reduce: bool) -> Self {
         self.reduce_motion = reduce;
         self
+    }
+
+    /// Attaches the host output's connector name and optional Wayland `wl_output` global ID.
+    #[must_use]
+    pub fn with_monitor(mut self, name: Option<String>, global_id: Option<u32>) -> Self {
+        self.monitor_name = name;
+        self.monitor_global_id = global_id;
+        self
+    }
+
+    /// Configures bar surface geometry used to translate bar-local widget rectangles into
+    /// output-local logical coordinates.
+    #[must_use]
+    pub const fn with_bar_geometry(
+        mut self,
+        bar_thickness: f32,
+        floating_margins: Option<(f32, f32)>,
+        output_size: (f32, f32),
+        bleed_px: f32,
+    ) -> Self {
+        self.bar_thickness = bar_thickness;
+        self.floating_margins = floating_margins;
+        self.output_size = output_size;
+        self.bleed_px = bleed_px;
+        self
+    }
+
+    /// Configures panel/modal surface origin and output dimensions used to translate panel-local
+    /// widget rectangles into output-local logical coordinates.
+    #[must_use]
+    pub const fn with_panel_surface(
+        mut self,
+        is_panel: bool,
+        panel_origin: (f32, f32),
+        output_size: (f32, f32),
+    ) -> Self {
+        self.is_panel = is_panel;
+        self.panel_origin = panel_origin;
+        self.output_size = output_size;
+        self
+    }
+
+    /// Attaches a shared bounded LRU [`TooltipAnchorCache`] persisting raw panel-local widget
+    /// rectangles across frame rebuilds.
+    #[must_use]
+    pub fn with_tooltip_anchors(mut self, anchors: Arc<TooltipAnchorCache>) -> Self {
+        self.tooltip_anchors = Some(anchors);
+        self
+    }
+
+    fn anchor_transform(&self) -> WidgetAnchorTransform {
+        WidgetAnchorTransform {
+            bar_edge: self.bar_edge,
+            bar_thickness: self.bar_thickness,
+            floating_margins: self.floating_margins,
+            output_size: self.output_size,
+            bleed_px: self.bleed_px,
+            is_bar: self.is_bar,
+            is_panel: self.is_panel,
+            panel_origin: self.panel_origin,
+            monitor_name: self.monitor_name.clone(),
+            monitor_global_id: self.monitor_global_id,
+        }
     }
 }
 
@@ -1477,7 +1754,7 @@ fn render_button_node<S: LuauHostTarget>(
     if disabled {
         btn = btn.opacity(0.5);
     }
-    apply_style_only(btn, &props.style, ctx)
+    apply_style_and_tooltip::<S>(btn, props, ctx, &key)
 }
 
 #[expect(
@@ -1537,7 +1814,7 @@ fn render_toggle_node<S: LuauHostTarget>(
         sw
     };
 
-    apply_style_only(wrapped, &props.style, ctx)
+    apply_style_and_tooltip::<S>(wrapped, props, ctx, &key)
 }
 
 #[expect(
@@ -1621,7 +1898,7 @@ fn render_slider_node<S: LuauHostTarget>(
     if disabled {
         slider_el = slider_el.opacity(0.5);
     }
-    apply_style_only(slider_el, &props.style, ctx)
+    apply_style_and_tooltip::<S>(slider_el, props, ctx, &key)
 }
 
 #[expect(
@@ -1725,7 +2002,7 @@ fn render_dropdown_node<S: LuauHostTarget>(
     if disabled {
         container = container.opacity(0.5);
     }
-    apply_style_only(container, &props.style, ctx)
+    apply_style_and_tooltip::<S>(container, props, ctx, &key)
 }
 
 fn render_segmented_node<S: LuauHostTarget>(
@@ -1782,7 +2059,7 @@ fn render_segmented_node<S: LuauHostTarget>(
     if disabled {
         seg = seg.opacity(0.5);
     }
-    apply_style_only(seg, &props.style, ctx)
+    apply_style_and_tooltip::<S>(seg, props, ctx, &key)
 }
 
 #[expect(
@@ -1879,7 +2156,7 @@ fn render_text_field_node<S: LuauHostTarget>(
     if disabled {
         field = field.opacity(0.5);
     }
-    apply_style_only(field, &props.style, ctx)
+    apply_style_and_tooltip::<S>(field, props, ctx, &key)
 }
 
 #[expect(
@@ -1991,7 +2268,7 @@ fn render_number_field_node<S: LuauHostTarget>(
     if disabled {
         bar = bar.opacity(0.5);
     }
-    apply_style_only(bar, &props.style, ctx)
+    apply_style_and_tooltip::<S>(bar, props, ctx, &key)
 }
 
 #[expect(
@@ -2178,7 +2455,7 @@ fn render_menu_row_node<S: LuauHostTarget>(
                 );
             });
         }
-        return apply_style_only(item, &props.style, ctx);
+        return apply_style_and_tooltip::<S>(item, props, ctx, &key);
     }
 
     let glyph =
@@ -2204,7 +2481,7 @@ fn render_menu_row_node<S: LuauHostTarget>(
             }
         },
     );
-    apply_style_only(row_el, &props.style, ctx)
+    apply_style_and_tooltip::<S>(row_el, props, ctx, &key)
 }
 
 /// Partitioned layer element produced from a [`ViewNode::Canvas`] op list.
@@ -2550,8 +2827,18 @@ fn apply_props<S: LuauHostTarget>(
     let key = make_key(ctx, props.events.key.as_deref(), path);
     node_el = node_el.key(&key);
     node_el = apply_style_only(node_el, &props.style, ctx);
-    node_el = apply_events::<S>(node_el, &props.events, ctx);
+    node_el = apply_events::<S>(node_el, &props.events, ctx, &key);
     node_el
+}
+
+fn apply_style_and_tooltip<S: LuauHostTarget>(
+    mut node_el: El,
+    props: &NodeProps,
+    ctx: &RenderViewCtx<'_>,
+    node_owner_key: &str,
+) -> El {
+    node_el = apply_style_only(node_el, &props.style, ctx);
+    attach_hover_and_tooltip::<S>(node_el, &props.events, ctx, node_owner_key)
 }
 
 fn apply_style_only(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>) -> El {
@@ -2806,6 +3093,7 @@ fn apply_events<S: LuauHostTarget>(
     mut node_el: El,
     events: &ActionBinding,
     ctx: &RenderViewCtx<'_>,
+    node_owner_key: &str,
 ) -> El {
     if events.hit_region {
         node_el = node_el.hit();
@@ -2908,38 +3196,7 @@ fn apply_events<S: LuauHostTarget>(
         });
     }
 
-    if let Some(action) = events.on_hover_change.clone() {
-        let sink = Arc::clone(&ctx.action_sink);
-        let ext_id = ctx.ext_id.clone();
-        let tooltip = events.tooltip.clone();
-        node_el = node_el.on_hover_change(move |s: &mut S, hovered: bool, _tx: &mut Tx| {
-            if let Some(tip) = &tooltip {
-                if hovered {
-                    s.emit_shell_action(ShellAction::ShowTooltip {
-                        owner: ext_id.clone(),
-                        text: tip.clone(),
-                    });
-                } else {
-                    s.emit_shell_action(ShellAction::HideTooltip);
-                }
-            }
-            let payload =
-                merge_event_payload(action.payload.as_ref(), json!({ "hovered": hovered }));
-            sink.dispatch_action(&ext_id, &action.handler, payload);
-        });
-    } else if let Some(tip) = events.tooltip.clone() {
-        let ext_id = ctx.ext_id.clone();
-        node_el = node_el.on_hover_change(move |s: &mut S, hovered: bool, _tx: &mut Tx| {
-            if hovered {
-                s.emit_shell_action(ShellAction::ShowTooltip {
-                    owner: ext_id.clone(),
-                    text: tip.clone(),
-                });
-            } else {
-                s.emit_shell_action(ShellAction::HideTooltip);
-            }
-        });
-    }
+    node_el = attach_hover_and_tooltip::<S>(node_el, events, ctx, node_owner_key);
 
     if let Some(action) = events.on_drag.clone() {
         let sink = Arc::clone(&ctx.action_sink);
@@ -2978,6 +3235,98 @@ fn apply_events<S: LuauHostTarget>(
     }
 
     node_el
+}
+
+fn attach_hover_and_tooltip<S: LuauHostTarget>(
+    mut node_el: El,
+    events: &ActionBinding,
+    ctx: &RenderViewCtx<'_>,
+    node_owner_key: &str,
+) -> El {
+    let tooltip = events
+        .tooltip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let hover_action = events.on_hover_change.clone();
+
+    if tooltip.is_none() && hover_action.is_none() {
+        return node_el;
+    }
+
+    let transform = ctx.anchor_transform();
+    let cache_key = transform.cache_key(node_owner_key);
+    let active_cache = tooltip.as_ref().map(|_| {
+        ctx.tooltip_anchors
+            .clone()
+            .unwrap_or_else(fallback_tooltip_anchors)
+    });
+    let anchor_cell: Option<Arc<Mutex<Option<LogicalRect>>>> = if let Some(cache) = &active_cache {
+        let initial_local = cache.get_and_touch(&cache_key);
+        let cell = Arc::new(Mutex::new(initial_local));
+        let cell_for_layout = Arc::clone(&cell);
+        let cache_for_layout = Arc::clone(cache);
+        let cache_key_for_layout = cache_key.clone();
+        node_el = node_el.on_layout(move |_s: &mut S, rect: [f32; 4]| {
+            if let Some(local) = sanitize_local_rect(rect) {
+                *cell_for_layout
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(local);
+                cache_for_layout.insert(cache_key_for_layout.clone(), local);
+            }
+        });
+        Some(cell)
+    } else {
+        None
+    };
+
+    let owner_key = node_owner_key.to_owned();
+    let monitor_name = transform.monitor_name.clone();
+    let monitor_global_id = transform.monitor_global_id;
+    let is_panel = transform.is_panel;
+    let transform_for_hover = transform;
+    let cache_for_hover = active_cache;
+    let sink = hover_action.as_ref().map(|_| Arc::clone(&ctx.action_sink));
+    let ext_id = ctx.ext_id.clone();
+
+    node_el.on_hover_change(move |s: &mut S, hovered: bool, _tx: &mut Tx| {
+        if let Some(tip) = &tooltip {
+            if hovered {
+                let local_rect = anchor_cell
+                    .as_ref()
+                    .and_then(|cell| {
+                        *cell
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    })
+                    .or_else(|| {
+                        cache_for_hover
+                            .as_ref()
+                            .and_then(|cache| cache.get(&cache_key))
+                    });
+                let captured_rect =
+                    local_rect.map(|local| transform_for_hover.translate_local_logical_rect(local));
+                s.emit_shell_action(ShellAction::ShowTooltip {
+                    owner: owner_key.clone(),
+                    text: tip.clone(),
+                    anchor_rect: captured_rect,
+                    monitor_name: monitor_name.clone(),
+                    monitor_global_id,
+                    is_panel,
+                });
+            } else {
+                s.emit_shell_action(ShellAction::HideTooltip {
+                    owner: Some(owner_key.clone()),
+                });
+            }
+        }
+        if let (Some(action), Some(action_sink)) = (&hover_action, &sink) {
+            let payload =
+                merge_event_payload(action.payload.as_ref(), json!({ "hovered": hovered }));
+            action_sink.dispatch_action(&ext_id, &action.handler, payload);
+        }
+    })
 }
 
 fn build_styled_text(
@@ -4166,5 +4515,429 @@ mod tests {
         let _ = rt
             .step_frame(1.0 / 60.0, Default::default())
             .expect("second frame must also step without panicking");
+    }
+
+    #[test]
+    fn multi_button_luau_bar_extension_captures_distinct_per_icon_tooltip_anchors() {
+        struct TrayTooltipTestState {
+            tree: Option<ViewNode>,
+            sink: Arc<RecordingSink>,
+            tooltip_anchors: Arc<TooltipAnchorCache>,
+            actions: Vec<ShellAction>,
+        }
+
+        impl LuauHostTarget for TrayTooltipTestState {
+            fn emit_shell_action(&mut self, action: ShellAction) {
+                self.actions.push(action);
+            }
+        }
+
+        let sink = Arc::new(RecordingSink::default());
+        let tooltip_anchors = Arc::new(TooltipAnchorCache::default());
+
+        let make_tray_btn = |key: &str, tip: &str| ViewNode::BarIconButton {
+            props: NodeProps {
+                style: NodeStyle::default(),
+                events: ActionBinding {
+                    key: Some(key.to_owned()),
+                    tooltip: Some(tip.to_owned()),
+                    ..ActionBinding::default()
+                },
+            },
+            glyph: Some("bell".to_owned()),
+            svg: None,
+            font_family: None,
+            slot: LuauBarSlotKind::Icon,
+            active: false,
+            opacity: None,
+            color: None,
+            label: None,
+        };
+
+        let tray_row = ViewNode::Row {
+            props: NodeProps {
+                style: NodeStyle {
+                    gap: Some(4.0),
+                    ..NodeStyle::default()
+                },
+                events: ActionBinding::default(),
+            },
+            children: vec![
+                make_tray_btn("tray-discord", "Discord"),
+                make_tray_btn("tray-slack", "Slack"),
+                make_tray_btn("tray-obs", "OBS Studio"),
+            ],
+        };
+
+        let state = TrayTooltipTestState {
+            tree: Some(tray_row),
+            sink: Arc::clone(&sink),
+            tooltip_anchors: Arc::clone(&tooltip_anchors),
+            actions: Vec::new(),
+        };
+        let mut rt = CpuPanelRuntime::new(
+            "test-tray-tooltips",
+            state,
+            |s: &TrayTooltipTestState, _cx| {
+                let look = KylverLook::default();
+                let metrics = BarMetrics::from_look(&look);
+                let ctx = RenderViewCtx::bar(
+                    &look,
+                    BarEdge::Top,
+                    metrics,
+                    "kylver.tray",
+                    Arc::clone(&s.sink) as Arc<dyn LuauActionSink>,
+                )
+                .with_monitor(Some("DP-1".to_owned()), Some(11))
+                .with_bar_geometry(30.0, Some((16.0, 8.0)), (1920.0, 1080.0), 0.0)
+                .with_tooltip_anchors(Arc::clone(&s.tooltip_anchors));
+                s.tree.as_ref().map_or_else(el, |node| {
+                    render_view_node_for::<TrayTooltipTestState>(node, &ctx)
+                })
+            },
+            (1888.0, 30.0),
+            1.0,
+        )
+        .expect("create tray tooltip runtime");
+
+        // Settle layout + on_layout callbacks across two frames.
+        let _ = rt.step_frame(0.0, Default::default()).expect("frame 1");
+        rt.mark_dirty();
+        let _ = rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("frame 2");
+
+        // Icon slot width is ~28px with 4px gap -> centers at ~14, ~46, ~78.
+        let mut captured = Vec::new();
+        for (px, expected_tip) in [(14.0, "Discord"), (46.0, "Slack"), (78.0, "OBS Studio")] {
+            rt.runtime_mut().state.actions.clear();
+            rt.pointer_move(px, 15.0);
+            let _ = rt
+                .step_frame(1.0 / 60.0, Default::default())
+                .expect("hover frame");
+
+            let show = rt
+                .runtime()
+                .state
+                .actions
+                .iter()
+                .find_map(|action| match action {
+                    ShellAction::ShowTooltip {
+                        owner,
+                        text,
+                        anchor_rect,
+                        monitor_name,
+                        monitor_global_id,
+                        is_panel,
+                    } => Some((
+                        owner.clone(),
+                        text.clone(),
+                        *anchor_rect,
+                        monitor_name.clone(),
+                        *monitor_global_id,
+                        *is_panel,
+                    )),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("expected ShowTooltip for `{expected_tip}` at x={px}"));
+
+            assert_eq!(show.1, expected_tip);
+            assert_eq!(show.3.as_deref(), Some("DP-1"));
+            assert_eq!(show.4, Some(11));
+            assert!(!show.5);
+
+            let rect = show.2.expect("captured anchor_rect must be Some");
+            assert!(
+                rect.width > 10.0 && rect.height > 10.0,
+                "captured rect must not be dummy [0,0,1,1]: {rect:?}"
+            );
+            // Floating margin_x=16, margin_y=8 shifts bar origin to (16, 8).
+            assert!(
+                rect.x >= 16.0 && (rect.y - 8.0).abs() < 1.0,
+                "bar rect must be translated by floating margins: {rect:?}"
+            );
+            captured.push((show.0, rect));
+        }
+
+        // All 3 icons must have distinct owner keys and strictly increasing x coordinates.
+        assert_ne!(captured[0].0, captured[1].0);
+        assert_ne!(captured[1].0, captured[2].0);
+        assert!(captured[0].1.x < captured[1].1.x);
+        assert!(captured[1].1.x < captured[2].1.x);
+
+        // Pointer leave emits HideTooltip for the last hovered icon owner.
+        rt.runtime_mut().state.actions.clear();
+        rt.pointer_leave();
+        let _ = rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("leave frame");
+        assert!(
+            rt.runtime()
+                .state
+                .actions
+                .contains(&ShellAction::HideTooltip {
+                    owner: Some(captured[2].0.clone()),
+                })
+        );
+    }
+
+    #[test]
+    fn luau_panel_button_captures_panel_origin_translated_tooltip_anchor() {
+        let sink = Arc::new(RecordingSink::default());
+        let btn_node = ViewNode::Button {
+            props: NodeProps {
+                style: NodeStyle {
+                    width: Some(120.0),
+                    height: Some(32.0),
+                    ..NodeStyle::default()
+                },
+                events: ActionBinding {
+                    key: Some("power-lock".to_owned()),
+                    tooltip: Some("Lock Screen".to_owned()),
+                    ..ActionBinding::default()
+                },
+            },
+            label: "Lock".to_owned(),
+            icon: None,
+            variant: ButtonVariant::Default,
+            disabled: false,
+            active: false,
+        };
+
+        let state = TestRuntimeState {
+            tree: Some(btn_node),
+            sink: Arc::clone(&sink),
+            actions: Vec::new(),
+        };
+        let mut rt = CpuPanelRuntime::new(
+            "test-panel-tooltip",
+            state,
+            |s: &TestRuntimeState, _cx| {
+                let look = KylverLook::default();
+                let ctx = RenderViewCtx::panel(
+                    &look,
+                    "kylver.power",
+                    Arc::clone(&s.sink) as Arc<dyn LuauActionSink>,
+                )
+                .with_monitor(Some("eDP-1".to_owned()), Some(3))
+                .with_panel_surface(true, (1000.0, 42.0), (1440.0, 900.0));
+                s.tree.as_ref().map_or_else(el, |node| {
+                    render_view_node_for::<TestRuntimeState>(node, &ctx)
+                })
+            },
+            (320.0, 200.0),
+            1.0,
+        )
+        .expect("create panel tooltip runtime");
+
+        let _ = rt.step_frame(0.0, Default::default()).expect("frame 1");
+        rt.mark_dirty();
+        let _ = rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("frame 2");
+
+        rt.pointer_move(40.0, 16.0);
+        let _ = rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("hover frame");
+
+        let found = rt
+            .runtime()
+            .state
+            .actions
+            .iter()
+            .find_map(|action| match action {
+                ShellAction::ShowTooltip {
+                    owner,
+                    text,
+                    anchor_rect,
+                    monitor_name,
+                    monitor_global_id,
+                    is_panel,
+                } => Some((
+                    owner.clone(),
+                    text.clone(),
+                    *anchor_rect,
+                    monitor_name.clone(),
+                    *monitor_global_id,
+                    *is_panel,
+                )),
+                _ => None,
+            })
+            .expect("expected ShowTooltip for panel button");
+
+        assert_eq!(found.0, "luau:kylver.power:power-lock");
+        assert_eq!(found.1, "Lock Screen");
+        assert_eq!(found.3.as_deref(), Some("eDP-1"));
+        assert_eq!(found.4, Some(3));
+        assert!(found.5, "panel control tooltip must set is_panel = true");
+        let rect = found.2.expect("panel button must capture anchor_rect");
+        assert!(
+            rect.x >= 1000.0 && rect.y >= 42.0 && rect.width >= 100.0 && rect.height >= 24.0,
+            "panel tooltip anchor must include panel_origin offset: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn luau_bar_tooltip_retranslates_immediately_on_bar_edge_change_without_relayout() {
+        struct DynamicEdgeState {
+            tree: ViewNode,
+            sink: Arc<RecordingSink>,
+            tooltip_anchors: Arc<TooltipAnchorCache>,
+            bar_edge: BarEdge,
+            floating_margins: Option<(f32, f32)>,
+            actions: Vec<ShellAction>,
+        }
+
+        impl LuauHostTarget for DynamicEdgeState {
+            fn emit_shell_action(&mut self, action: ShellAction) {
+                self.actions.push(action);
+            }
+        }
+
+        let btn = ViewNode::BarIconButton {
+            props: NodeProps {
+                style: NodeStyle::default(),
+                events: ActionBinding {
+                    key: Some("net-btn".to_owned()),
+                    tooltip: Some("Wi-Fi Connected".to_owned()),
+                    ..ActionBinding::default()
+                },
+            },
+            glyph: Some("wifi".to_owned()),
+            svg: None,
+            font_family: None,
+            slot: LuauBarSlotKind::Icon,
+            active: false,
+            opacity: None,
+            color: None,
+            label: None,
+        };
+
+        let state = DynamicEdgeState {
+            tree: btn,
+            sink: Arc::new(RecordingSink::default()),
+            tooltip_anchors: Arc::new(TooltipAnchorCache::default()),
+            bar_edge: BarEdge::Top,
+            floating_margins: None,
+            actions: Vec::new(),
+        };
+
+        let mut rt = CpuPanelRuntime::new(
+            "test-dynamic-edge-tooltip",
+            state,
+            |s: &DynamicEdgeState, _cx| {
+                let look = KylverLook::default();
+                let metrics = BarMetrics::from_look(&look);
+                let ctx = RenderViewCtx::bar(
+                    &look,
+                    s.bar_edge,
+                    metrics,
+                    "kylver.network",
+                    Arc::clone(&s.sink) as Arc<dyn LuauActionSink>,
+                )
+                .with_monitor(Some("DP-1".to_owned()), Some(9))
+                .with_bar_geometry(30.0, s.floating_margins, (1440.0, 900.0), 0.0)
+                .with_tooltip_anchors(Arc::clone(&s.tooltip_anchors));
+                render_view_node_for::<DynamicEdgeState>(&s.tree, &ctx)
+            },
+            (1440.0, 30.0),
+            1.0,
+        )
+        .expect("create dynamic edge tooltip runtime");
+
+        // Frame 1 & 2 lay out the widget at panel-local (0, 0) on BarEdge::Top.
+        let _ = rt.step_frame(0.0, Default::default()).expect("frame 1");
+        rt.mark_dirty();
+        let _ = rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("frame 2");
+
+        // Hover while on Top edge: anchor_rect.y must be ~0.0.
+        rt.pointer_move(14.0, 15.0);
+        let _ = rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("top hover");
+        let top_rect = rt
+            .runtime()
+            .state
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                ShellAction::ShowTooltip { anchor_rect, .. } => *anchor_rect,
+                _ => None,
+            })
+            .expect("top edge ShowTooltip must include anchor_rect");
+        assert!(
+            top_rect.y.abs() < 1.0,
+            "top bar tooltip anchor must sit near y=0: {top_rect:?}"
+        );
+
+        // Leave, then switch BarEdge::Top -> BarEdge::Bottom + floating margins without moving the
+        // widget's panel-local rect (so Rune does NOT re-fire on_layout).
+        rt.pointer_leave();
+        let _ = rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("leave");
+        let _ = rt.update_state(|s, _tx| {
+            s.actions.clear();
+            s.bar_edge = BarEdge::Bottom;
+            s.floating_margins = Some((12.0, 8.0));
+            true
+        });
+        let _ = rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("rebuild after edge switch");
+
+        // Hover again at the exact same panel-local coordinates: anchor_rect must immediately
+        // reflect Bottom edge (y = 900 - 30 - 8 = 862) and floating x offset (12).
+        rt.pointer_move(14.0, 15.0);
+        let _ = rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("bottom hover");
+        let bottom_rect = rt
+            .runtime()
+            .state
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                ShellAction::ShowTooltip { anchor_rect, .. } => *anchor_rect,
+                _ => None,
+            })
+            .expect("bottom edge ShowTooltip must include anchor_rect");
+        assert!(
+            (bottom_rect.x - 12.0).abs() < 1.0 && (bottom_rect.y - 862.0).abs() < 1.0,
+            "bottom floating bar tooltip anchor must re-translate dynamically without relayout: {bottom_rect:?}"
+        );
+    }
+
+    #[test]
+    fn tooltip_anchor_cache_lru_preserves_active_widgets_under_capacity_pressure() {
+        let cache = TooltipAnchorCache::new(3);
+        let rect = |x: f32| LogicalRect {
+            x,
+            y: 0.0,
+            width: 28.0,
+            height: 30.0,
+        };
+
+        cache.insert("mounted-a".to_owned(), rect(10.0));
+        cache.insert("stale-b".to_owned(), rect(40.0));
+        cache.insert("mounted-c".to_owned(), rect(70.0));
+        assert_eq!(cache.len(), 3);
+
+        // Simulate view rebuild touching actively mounted widgets `mounted-a` and `mounted-c`
+        // while `stale-b` is unmounted and untouched.
+        assert_eq!(cache.get_and_touch("mounted-a"), Some(rect(10.0)));
+        assert_eq!(cache.get_and_touch("mounted-c"), Some(rect(70.0)));
+
+        // Inserting a new entry at capacity must evict ONLY the oldest untouched key (`stale-b`),
+        // never clearing actively mounted entries.
+        cache.insert("new-d".to_owned(), rect(100.0));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get("stale-b"), None);
+        assert_eq!(cache.get("mounted-a"), Some(rect(10.0)));
+        assert_eq!(cache.get("mounted-c"), Some(rect(70.0)));
+        assert_eq!(cache.get("new-d"), Some(rect(100.0)));
     }
 }

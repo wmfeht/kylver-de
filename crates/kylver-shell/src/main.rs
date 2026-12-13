@@ -12,19 +12,25 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use clap::Parser;
 use kylver_luau::{ExtensionManager, HostBridge};
-use kylver_services::{ServiceHub, ServicePaths, ShellConfig};
+use kylver_services::{
+    BatterySnapshot, BatteryState, PamAuthenticator, ServiceHub, ServicePaths, ShellConfig,
+    SystemPamAuthenticator, ThemeService,
+};
+#[cfg(test)]
+use kylver_shell_core::PanelDriver;
 use kylver_shell_core::{
     CAPTURE_HUD_SURFACE_ID, ComponentPanelDriver, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH,
     DisplayCutouts, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
-    LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, NOTIFICATION_TOAST_SURFACE_ID, RealHostBridge,
-    ShellComponent, ShellDispatcher, ShellHost, SurfaceContext, discover_bundled_extensions_dir,
+    LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, LockRuntimeConfig, NOTIFICATION_TOAST_SURFACE_ID,
+    NativeSessionLocker, RealHostBridge, ShellComponent, ShellDispatcher, ShellHost,
+    SurfaceContext, TOOLTIP_SURFACE_ID, discover_bundled_extensions_dir,
     discover_user_extensions_dir, spawn_extension_hot_reload_with_bridge, sync_extensions_config,
     wire_service_events_to_extensions,
 };
 use kylver_shell_ui::{
     CaptureHudSurface, CaptureOverlay, LuauBarExtensions, LuauHudSurface, LuauModalSurface,
-    LuauPanelSurface, NotificationToastSurface, StartMenu, ZoneIndicatorsHook,
-    status_bar_factory_with_zone_indicators,
+    LuauPanelSurface, NotificationToastSurface, StartMenu, TooltipSurface, ZoneIndicatorsHook,
+    lock_screen_font_setup, lock_screen_view, status_bar_factory_with_zone_indicators_and_anchors,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -39,6 +45,16 @@ static TEMP_CONFIG_COUNTER: AtomicU64 = AtomicU64::new(1);
     about = "Kylver out-of-process GPU-free desktop shell daemon"
 )]
 struct Cli {
+    /// Run as the standalone GPU-free native Wayland `ext-session-lock-v1` + PAM screen locker
+    /// without mounting desktop bars, launcher, or Luau extensions.
+    #[arg(long, default_value_t = false)]
+    locker: bool,
+
+    /// Explicit Linux-PAM service name override used in `--locker` mode (defaults to
+    /// `[lock].pam_service` from `shell.toml`, then `kylver-lock`, then `login`).
+    #[arg(long, value_name = "SERVICE")]
+    pam_service: Option<String>,
+
     /// Force floating status bar mode (inset from monitor edges without an exclusive zone).
     #[arg(long, default_value_t = false)]
     floating: bool,
@@ -108,6 +124,10 @@ struct ShellRuntimeBundle {
     _ext_event_guard: Option<ExtensionEventGuard>,
     _ext_hot_reload_guard: Option<ExtensionHotReloadGuard>,
     loaded_extension_count: usize,
+    #[cfg(test)]
+    mounted_panel_ids: Vec<String>,
+    #[cfg(test)]
+    loaded_extension_ids: Vec<String>,
 }
 
 fn init_tracing() {
@@ -195,6 +215,8 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
     let launcher = StartMenu::new()
         .into_panel_driver()
         .context("failed to initialize Start Menu panel runtime")?;
+    #[cfg(test)]
+    let mut mounted_panel_ids = vec![launcher.spec().panel_id.clone()];
 
     let mut host = ShellHost::new(hub.clone())
         .with_cutouts(cutouts.clone())
@@ -210,10 +232,14 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         &hub,
         &dispatcher,
     )?;
+    #[cfg(test)]
+    mounted_panel_ids.push(NOTIFICATION_TOAST_SURFACE_ID.to_owned());
 
     // Mount the interactive screen/video capture overlay and click-through recording border HUD.
     let capture_overlay = CaptureOverlay::new(dispatcher.clone())
         .context("failed to initialize capture overlay panel runtime")?;
+    #[cfg(test)]
+    mounted_panel_ids.push(capture_overlay.spec().panel_id.clone());
     host.register_panel(Box::new(capture_overlay));
     mount_component(
         &mut host,
@@ -222,11 +248,28 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         &hub,
         &dispatcher,
     )?;
+    #[cfg(test)]
+    mounted_panel_ids.push(CAPTURE_HUD_SURFACE_ID.to_owned());
+
+    // Always mount the click-through floating tooltip surface outside `--no-extensions` so
+    // built-in StatusBar buttons always have live floating tooltips.
+    let tooltips = host.tooltips();
+    mount_component(
+        &mut host,
+        Box::new(TooltipSurface::new(tooltips)),
+        TOOLTIP_SURFACE_ID,
+        &hub,
+        &dispatcher,
+    )?;
+    #[cfg(test)]
+    mounted_panel_ids.push(TOOLTIP_SURFACE_ID.to_owned());
 
     let mut zone_indicators: Option<ZoneIndicatorsHook> = None;
     let mut ext_event_guard = None;
     let mut ext_hot_reload_guard = None;
     let mut loaded_extension_count = 0usize;
+    #[cfg(test)]
+    let mut loaded_extension_ids: Vec<String> = Vec::new();
 
     if !cli.no_extensions {
         let bundled_dir = cli
@@ -282,11 +325,22 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                     warn!(error = %err, "isolated Luau extension load error");
                 }
                 let _ = sync_extensions_config(&mut mgr, &hub.snapshot().config.extensions);
-                loaded_extension_count = mgr.list_extensions().len();
+                let loaded = mgr.list_extensions();
+                loaded_extension_count = loaded.len();
+                #[cfg(test)]
+                {
+                    loaded_extension_ids = loaded
+                        .into_iter()
+                        .filter(|ext| ext.status == kylver_luau::ExtensionStatus::Active)
+                        .map(|ext| ext.id)
+                        .collect();
+                }
                 bridge.refresh_modal_cache_from(&mgr);
             }
 
             host.set_extensions(Arc::clone(&ext_mgr));
+            host.attach_polkit_auto_modal();
+            host.attach_portal_picker_auto_modal();
 
             ext_event_guard = Some(wire_service_events_to_extensions(
                 &hub,
@@ -339,6 +393,8 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                 &hub,
                 &dispatcher,
             )?;
+            #[cfg(test)]
+            mounted_panel_ids.push(LUAU_PANEL_SURFACE_ID.to_owned());
             mount_component(
                 &mut host,
                 Box::new(LuauModalSurface::new(
@@ -350,6 +406,8 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                 &hub,
                 &dispatcher,
             )?;
+            #[cfg(test)]
+            mounted_panel_ids.push(LUAU_MODAL_SURFACE_ID.to_owned());
             mount_component(
                 &mut host,
                 Box::new(LuauHudSurface::new(
@@ -360,13 +418,17 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
                 &hub,
                 &dispatcher,
             )?;
+            #[cfg(test)]
+            mounted_panel_ids.push(LUAU_HUD_SURFACE_ID.to_owned());
         }
     }
 
-    let host = host.with_bar_factory(status_bar_factory_with_zone_indicators(
+    let bar_anchors = host.bar_anchors();
+    let host = host.with_bar_factory(status_bar_factory_with_zone_indicators_and_anchors(
         hub,
         cutouts,
         zone_indicators,
+        Some(bar_anchors),
     ));
 
     Ok(ShellRuntimeBundle {
@@ -375,13 +437,113 @@ fn build_shell_bundle(cli: &Cli) -> Result<ShellRuntimeBundle> {
         _ext_event_guard: ext_event_guard,
         _ext_hot_reload_guard: ext_hot_reload_guard,
         loaded_extension_count,
+        #[cfg(test)]
+        mounted_panel_ids,
+        #[cfg(test)]
+        loaded_extension_ids,
     })
+}
+
+fn resolve_locker_pam_override<'a>(
+    cli_override: Option<&'a str>,
+    config_override: Option<&'a str>,
+) -> Option<&'a str> {
+    cli_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| config_override.map(str::trim).filter(|s| !s.is_empty()))
+}
+
+fn read_sysfs_battery_snapshot_in(power_supply_dir: &Path) -> BatterySnapshot {
+    let Ok(entries) = std::fs::read_dir(power_supply_dir) else {
+        return BatterySnapshot::default();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let Ok(kind) = std::fs::read_to_string(path.join("type")) else {
+            continue;
+        };
+        if !kind.trim().eq_ignore_ascii_case("battery") {
+            continue;
+        }
+        let Ok(cap_raw) = std::fs::read_to_string(path.join("capacity")) else {
+            continue;
+        };
+        let Ok(pct) = cap_raw.trim().parse::<f64>() else {
+            continue;
+        };
+        let status_raw = std::fs::read_to_string(path.join("status")).unwrap_or_default();
+        let state = match status_raw.trim().to_ascii_lowercase().as_str() {
+            "charging" => BatteryState::Charging,
+            "discharging" => BatteryState::Discharging,
+            "full" => BatteryState::FullyCharged,
+            "not charging" => BatteryState::PendingCharge,
+            _ => BatteryState::Unknown,
+        };
+        return BatterySnapshot {
+            is_present: true,
+            percentage: pct.clamp(0.0, 100.0),
+            state,
+            ..BatterySnapshot::default()
+        };
+    }
+
+    BatterySnapshot::default()
+}
+
+fn build_native_locker(cli: &Cli) -> (NativeSessionLocker, String) {
+    let shell_cfg = if cli.no_watchers {
+        ShellConfig::default()
+    } else {
+        ShellConfig::load_default()
+    };
+    let theme_tokens = if cli.no_watchers {
+        ThemeService::offline().snapshot().tokens
+    } else {
+        ThemeService::load_default().snapshot().tokens
+    };
+    let battery = if cli.no_watchers {
+        BatterySnapshot::default()
+    } else {
+        read_sysfs_battery_snapshot_in(Path::new("/sys/class/power_supply"))
+    };
+
+    let pam_override = resolve_locker_pam_override(
+        cli.pam_service.as_deref(),
+        shell_cfg.lock.pam_service.as_deref(),
+    );
+    let authenticator = Arc::new(SystemPamAuthenticator::with_service_override(pam_override));
+    let resolved_pam = authenticator.service_name().to_owned();
+
+    let runtime_cfg = LockRuntimeConfig::from_system(theme_tokens, shell_cfg.lock, battery, None);
+    let locker = NativeSessionLocker::with_authenticator(authenticator, runtime_cfg)
+        .with_view(lock_screen_view)
+        .with_font_setup(lock_screen_font_setup());
+
+    (locker, resolved_pam)
 }
 
 fn main() -> Result<()> {
     init_tracing();
 
     let cli = Cli::parse();
+    if cli.locker {
+        let (locker, pam_service) = build_native_locker(&cli);
+        info!(
+            pam_service = %pam_service,
+            no_watchers = cli.no_watchers,
+            "starting GPU-free kylver-shell --locker"
+        );
+        return locker
+            .run()
+            .context("kylver-shell --locker exited with error");
+    }
+
     let bundle = build_shell_bundle(&cli)?;
 
     info!(
@@ -413,6 +575,8 @@ mod tests {
     #[test]
     fn cli_parses_default_and_explicit_daemon_flags() {
         let defaults = Cli::try_parse_from(["kylver-shell"]).expect("parse defaults");
+        assert!(!defaults.locker);
+        assert_eq!(defaults.pam_service, None);
         assert!(!defaults.floating);
         assert!(!defaults.no_watchers);
         assert_eq!(defaults.cutouts, None);
@@ -430,6 +594,7 @@ mod tests {
             "--no-extensions",
         ])
         .expect("parse custom flags");
+        assert!(!custom.locker);
         assert!(custom.floating);
         assert!(custom.no_watchers);
         assert_eq!(custom.cutouts, Some(PathBuf::from("/tmp/cutouts.json")));
@@ -441,8 +606,63 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_locker_mode_and_pam_service_flags() {
+        let locker_cli = Cli::try_parse_from([
+            "kylver-shell",
+            "--locker",
+            "--pam-service",
+            "kylver-lock",
+            "--no-watchers",
+        ])
+        .expect("parse locker flags");
+        assert!(locker_cli.locker);
+        assert_eq!(locker_cli.pam_service.as_deref(), Some("kylver-lock"));
+        assert!(locker_cli.no_watchers);
+
+        assert_eq!(
+            resolve_locker_pam_override(Some("  custom-pam  "), Some("cfg-pam")),
+            Some("custom-pam")
+        );
+        assert_eq!(
+            resolve_locker_pam_override(Some("   "), Some("cfg-pam")),
+            Some("cfg-pam")
+        );
+        assert_eq!(resolve_locker_pam_override(None, None), None);
+
+        let (locker, resolved) = build_native_locker(&locker_cli);
+        assert!(!resolved.is_empty());
+        assert_eq!(locker.is_locked_reply(), "false");
+    }
+
+    #[test]
+    fn sysfs_battery_reader_detects_laptop_battery_and_handles_desktop_absence() {
+        let tmp = TempDir::new().expect("tempdir");
+        let empty = read_sysfs_battery_snapshot_in(tmp.path());
+        assert!(!empty.is_present);
+
+        // AC adapter only -> still not a battery.
+        let ac = tmp.path().join("AC0");
+        std::fs::create_dir_all(&ac).expect("mkdir AC0");
+        std::fs::write(ac.join("type"), "Mains\n").expect("write type");
+        assert!(!read_sysfs_battery_snapshot_in(tmp.path()).is_present);
+
+        // Laptop battery entry -> parsed cleanly.
+        let bat = tmp.path().join("BAT0");
+        std::fs::create_dir_all(&bat).expect("mkdir BAT0");
+        std::fs::write(bat.join("type"), "Battery\n").expect("write type");
+        std::fs::write(bat.join("capacity"), "74\n").expect("write capacity");
+        std::fs::write(bat.join("status"), "Charging\n").expect("write status");
+        let snap = read_sysfs_battery_snapshot_in(tmp.path());
+        assert!(snap.is_present);
+        assert!((snap.percentage - 74.0).abs() < 0.01);
+        assert_eq!(snap.state, BatteryState::Charging);
+    }
+
+    #[test]
     fn build_service_hub_honors_offline_and_floating_override() {
         let offline_cli = Cli {
+            locker: false,
+            pam_service: None,
             floating: false,
             no_watchers: true,
             cutouts: None,
@@ -454,6 +674,8 @@ mod tests {
         assert!(!hub.snapshot().config.bar.floating);
 
         let floating_cli = Cli {
+            locker: false,
+            pam_service: None,
             floating: true,
             no_watchers: true,
             cutouts: None,
@@ -519,6 +741,8 @@ kinds = ["bar"]
         std::fs::write(bad_dir.join("init.luau"), "this is not valid luau !!!").expect("bad");
 
         let cli = Cli {
+            locker: false,
+            pam_service: None,
             floating: false,
             no_watchers: true,
             cutouts: None,
@@ -565,6 +789,8 @@ return ext
         .expect("script");
 
         let cli = Cli {
+            locker: false,
+            pam_service: None,
             floating: false,
             no_watchers: true,
             cutouts: None,
@@ -578,6 +804,96 @@ return ext
         assert!(
             timer_id.starts_with("timer:test.init-timer:"),
             "init() timer must schedule on RealHostBridge, got `{timer_id}`"
+        );
+    }
+
+    #[test]
+    fn build_shell_bundle_mounts_bar_tooltip_in_default_and_no_extensions_modes() {
+        let bundled_extensions = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+        assert!(
+            bundled_extensions.is_dir(),
+            "expected bundled extensions directory at {}",
+            bundled_extensions.display()
+        );
+
+        let default_cli = Cli {
+            locker: false,
+            pam_service: None,
+            floating: false,
+            no_watchers: true,
+            cutouts: None,
+            extensions_dir: Some(bundled_extensions),
+            no_extensions: false,
+        };
+        let default_bundle =
+            build_shell_bundle(&default_cli).expect("build default shell bundle with extensions");
+        assert!(
+            default_bundle
+                .mounted_panel_ids
+                .iter()
+                .any(|id| id == TOOLTIP_SURFACE_ID),
+            "default shell bundle must mount `{TOOLTIP_SURFACE_ID}`: {:?}",
+            default_bundle.mounted_panel_ids
+        );
+        assert!(
+            default_bundle
+                .mounted_panel_ids
+                .iter()
+                .any(|id| id == LUAU_MODAL_SURFACE_ID),
+            "default shell bundle must mount `{LUAU_MODAL_SURFACE_ID}`"
+        );
+        assert!(
+            default_bundle
+                .mounted_panel_ids
+                .iter()
+                .any(|id| id == LUAU_HUD_SURFACE_ID),
+            "default shell bundle must mount `{LUAU_HUD_SURFACE_ID}`"
+        );
+        assert!(
+            default_bundle
+                .loaded_extension_ids
+                .iter()
+                .any(|id| id == "kylver.menu-dialog"),
+            "bundled `kylver.menu-dialog` must be discovered and active: {:?}",
+            default_bundle.loaded_extension_ids
+        );
+        assert!(
+            default_bundle
+                .loaded_extension_ids
+                .iter()
+                .any(|id| id == "kylver.osd"),
+            "bundled `kylver.osd` must be discovered and active: {:?}",
+            default_bundle.loaded_extension_ids
+        );
+        assert!(!default_bundle.host.tooltips().is_visible());
+
+        let no_ext_cli = Cli {
+            locker: false,
+            pam_service: None,
+            floating: false,
+            no_watchers: true,
+            cutouts: None,
+            extensions_dir: None,
+            no_extensions: true,
+        };
+        let no_ext_bundle =
+            build_shell_bundle(&no_ext_cli).expect("build --no-extensions shell bundle");
+        assert_eq!(no_ext_bundle.loaded_extension_count, 0);
+        assert!(no_ext_bundle.loaded_extension_ids.is_empty());
+        assert!(
+            no_ext_bundle
+                .mounted_panel_ids
+                .iter()
+                .any(|id| id == TOOLTIP_SURFACE_ID),
+            "`--no-extensions` bundle must STILL mount `{TOOLTIP_SURFACE_ID}`: {:?}",
+            no_ext_bundle.mounted_panel_ids
+        );
+        assert!(
+            !no_ext_bundle
+                .mounted_panel_ids
+                .iter()
+                .any(|id| id == LUAU_MODAL_SURFACE_ID || id == LUAU_HUD_SURFACE_ID),
+            "`--no-extensions` bundle must not mount Luau overlay surfaces"
         );
     }
 }

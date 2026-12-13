@@ -35,9 +35,15 @@ pub enum Capability {
     /// Spawn child processes inside the Wayland session.
     #[serde(rename = "process.spawn")]
     ProcessSpawn,
-    /// Control compositor session lifecycle (e.g. quit/reload).
+    /// Control compositor session lifecycle (e.g. quit/reload/lock).
     #[serde(rename = "session.control")]
     SessionControl,
+    /// Control desktop audio volume, mute, MPRIS2 media transport, and backlight brightness.
+    #[serde(rename = "hardware.control")]
+    HardwareControl,
+    /// Toggle shell surfaces, modals, and notification controls.
+    #[serde(rename = "shell.control")]
+    ShellControl,
 }
 
 impl Capability {
@@ -49,6 +55,8 @@ impl Capability {
             Self::WindowResize => "window.resize",
             Self::ProcessSpawn => "process.spawn",
             Self::SessionControl => "session.control",
+            Self::HardwareControl => "hardware.control",
+            Self::ShellControl => "shell.control",
         }
     }
 }

@@ -30,14 +30,20 @@ pub enum KeybindCategory {
     WindowsLayout,
     /// Workspace switching and session exit.
     WorkspacesSession,
+    /// Audio volume/mute, MPRIS2 media transport, and display/keyboard brightness keys.
+    HardwareMedia,
+    /// System utility modals, notifications, bar visibility, and keybind cheatsheet.
+    SystemOverlays,
 }
 
 impl KeybindCategory {
     /// All keybind categories in canonical display order.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 5] = [
         Self::ShellApps,
         Self::WindowsLayout,
         Self::WorkspacesSession,
+        Self::HardwareMedia,
+        Self::SystemOverlays,
     ];
 
     /// Human-readable section title for this category.
@@ -47,6 +53,8 @@ impl KeybindCategory {
             Self::ShellApps => "Shell & Apps",
             Self::WindowsLayout => "Windows & Layout",
             Self::WorkspacesSession => "Workspaces & Session",
+            Self::HardwareMedia => "Hardware & Media",
+            Self::SystemOverlays => "System & Overlays",
         }
     }
 }
@@ -64,6 +72,11 @@ pub struct KeybindSpec {
     pub description: &'static str,
     /// Default key chord string matching `workflows/keybinds/keybinds.luau`.
     pub default_chord: &'static str,
+    /// Whether this binding may fire while `ext-session-lock-v1` is active (subject to user
+    /// `[lockscreen]` configuration in `keybinds.toml`).
+    pub allow_when_locked: bool,
+    /// Whether holding the key repeats this action continuously.
+    pub repeatable: bool,
 }
 
 /// Canonical catalog of standard built-in keybinds exposed for declarative chord rebinding.
@@ -78,6 +91,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Launcher",
         description: "Open or close the application launcher.",
         default_chord: "Mod+Space",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "terminal_open",
@@ -85,6 +100,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Open Terminal",
         description: "Launch the configured terminal emulator.",
         default_chord: "Mod+Return",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "settings_open",
@@ -92,6 +109,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Open Settings",
         description: "Open the Kylver Desktop Settings window.",
         default_chord: "Mod+Comma",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "wallpaper_picker",
@@ -99,6 +118,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Wallpaper Picker",
         description: "Open the wallpaper switcher modal.",
         default_chord: "Mod+Shift+W",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "wallpaper_next",
@@ -106,6 +127,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Next Wallpaper",
         description: "Cycle immediately to the next wallpaper.",
         default_chord: "Mod+Ctrl+Space",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "capture_screenshot",
@@ -113,6 +136,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Screenshot Overlay",
         description: "Open the interactive screenshot capture overlay.",
         default_chord: "Print",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "capture_screenshot_alt",
@@ -120,6 +145,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Screenshot Overlay (Alt)",
         description: "Secondary shortcut for the screenshot capture overlay.",
         default_chord: "Mod+Shift+S",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "capture_record_toggle",
@@ -127,6 +154,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Recording",
         description: "Start or stop native screen recording.",
         default_chord: "Mod+Shift+R",
+        allow_when_locked: false,
+        repeatable: false,
     },
     // Windows & Layout
     KeybindSpec {
@@ -135,6 +164,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Close Focused Window",
         description: "Request the focused window to close.",
         default_chord: "Mod+W",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "overview_toggle",
@@ -142,6 +173,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Overview",
         description: "Open or close the horizontal workspace window overview.",
         default_chord: "Mod+O",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "window_toggle_float",
@@ -149,6 +182,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Floating",
         description: "Toggle floating mode (or maximize column on scroll layout).",
         default_chord: "Mod+F",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "window_toggle_fullscreen",
@@ -156,6 +191,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Fullscreen",
         description: "Toggle fullscreen state for the focused window.",
         default_chord: "Mod+Shift+F",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "window_focus_next",
@@ -163,6 +200,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Focus Next Window",
         description: "Move keyboard focus to the next window.",
         default_chord: "Mod+Tab",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "window_focus_prev",
@@ -170,6 +209,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Focus Previous Window",
         description: "Move keyboard focus to the previous window.",
         default_chord: "Mod+Shift+Tab",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "window_swap_master",
@@ -177,13 +218,17 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Swap Master",
         description: "Promote or swap the focused window with the master slot.",
         default_chord: "Mod+Shift+Return",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "window_switch_float_tile",
         category: KeybindCategory::WindowsLayout,
         label: "Switch Floating / Tiling Focus",
         description: "Jump focus between floating and tiled windows.",
-        default_chord: "Mod+Shift+V",
+        default_chord: "Mod+Ctrl+V",
+        allow_when_locked: false,
+        repeatable: false,
     },
     // Workspaces & Session
     KeybindSpec {
@@ -192,6 +237,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Previous Workspace",
         description: "Switch back to the previously visited workspace.",
         default_chord: "Mod+Grave",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "workspace_up",
@@ -199,6 +246,8 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Workspace Up",
         description: "Switch to the previous workspace in order.",
         default_chord: "Mod+Prior",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "workspace_down",
@@ -206,6 +255,26 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Workspace Down",
         description: "Switch to the next workspace in order.",
         default_chord: "Mod+Next",
+        allow_when_locked: false,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "session_lock",
+        category: KeybindCategory::WorkspacesSession,
+        label: "Lock Session",
+        description: "Lock the active Kylver desktop session.",
+        default_chord: "Mod+Escape",
+        allow_when_locked: false,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "session_lock_hw",
+        category: KeybindCategory::WorkspacesSession,
+        label: "Lock Session (Hardware Key)",
+        description: "Lock the active Kylver desktop session via the hardware screensaver key.",
+        default_chord: "XF86ScreenSaver",
+        allow_when_locked: false,
+        repeatable: false,
     },
     KeybindSpec {
         id: "session_quit",
@@ -213,6 +282,190 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Quit Session",
         description: "Exit the Kylver compositor session.",
         default_chord: "Mod+Shift+E",
+        allow_when_locked: false,
+        repeatable: false,
+    },
+    // Hardware & Media
+    KeybindSpec {
+        id: "audio_volume_up",
+        category: KeybindCategory::HardwareMedia,
+        label: "Volume Up",
+        description: "Increase default audio output volume.",
+        default_chord: "XF86AudioRaiseVolume",
+        allow_when_locked: true,
+        repeatable: true,
+    },
+    KeybindSpec {
+        id: "audio_volume_down",
+        category: KeybindCategory::HardwareMedia,
+        label: "Volume Down",
+        description: "Decrease default audio output volume.",
+        default_chord: "XF86AudioLowerVolume",
+        allow_when_locked: true,
+        repeatable: true,
+    },
+    KeybindSpec {
+        id: "audio_mute_toggle",
+        category: KeybindCategory::HardwareMedia,
+        label: "Toggle Output Mute",
+        description: "Mute or unmute the default audio output sink.",
+        default_chord: "XF86AudioMute",
+        allow_when_locked: true,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "audio_mic_mute_toggle",
+        category: KeybindCategory::HardwareMedia,
+        label: "Toggle Microphone Mute",
+        description: "Mute or unmute the default microphone input source.",
+        default_chord: "XF86AudioMicMute",
+        allow_when_locked: true,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "media_play_pause",
+        category: KeybindCategory::HardwareMedia,
+        label: "Media Play / Pause",
+        description: "Toggle playback on the active MPRIS2 media player.",
+        default_chord: "XF86AudioPlay",
+        allow_when_locked: true,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "media_pause",
+        category: KeybindCategory::HardwareMedia,
+        label: "Media Pause",
+        description: "Pause playback on the active MPRIS2 media player.",
+        default_chord: "XF86AudioPause",
+        allow_when_locked: true,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "media_next",
+        category: KeybindCategory::HardwareMedia,
+        label: "Next Track",
+        description: "Skip to the next track on the active MPRIS2 media player.",
+        default_chord: "XF86AudioNext",
+        allow_when_locked: true,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "media_prev",
+        category: KeybindCategory::HardwareMedia,
+        label: "Previous Track",
+        description: "Return to the previous track on the active MPRIS2 media player.",
+        default_chord: "XF86AudioPrev",
+        allow_when_locked: true,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "brightness_up",
+        category: KeybindCategory::HardwareMedia,
+        label: "Brightness Up",
+        description: "Increase display backlight brightness.",
+        default_chord: "XF86MonBrightnessUp",
+        allow_when_locked: true,
+        repeatable: true,
+    },
+    KeybindSpec {
+        id: "brightness_down",
+        category: KeybindCategory::HardwareMedia,
+        label: "Brightness Down",
+        description: "Decrease display backlight brightness.",
+        default_chord: "XF86MonBrightnessDown",
+        allow_when_locked: true,
+        repeatable: true,
+    },
+    KeybindSpec {
+        id: "kbd_brightness_up",
+        category: KeybindCategory::HardwareMedia,
+        label: "Keyboard Brightness Up",
+        description: "Increase keyboard LED backlight brightness.",
+        default_chord: "XF86KbdBrightnessUp",
+        allow_when_locked: true,
+        repeatable: true,
+    },
+    KeybindSpec {
+        id: "kbd_brightness_down",
+        category: KeybindCategory::HardwareMedia,
+        label: "Keyboard Brightness Down",
+        description: "Decrease keyboard LED backlight brightness.",
+        default_chord: "XF86KbdBrightnessDown",
+        allow_when_locked: true,
+        repeatable: true,
+    },
+    // System & Overlays
+    KeybindSpec {
+        id: "clipboard_open",
+        category: KeybindCategory::SystemOverlays,
+        label: "Clipboard History",
+        description: "Open the clipboard history picker modal.",
+        default_chord: "Mod+Shift+V",
+        allow_when_locked: false,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "emoji_picker",
+        category: KeybindCategory::SystemOverlays,
+        label: "Emoji Picker",
+        description: "Open the emoji picker modal.",
+        default_chord: "Mod+Period",
+        allow_when_locked: false,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "theme_picker",
+        category: KeybindCategory::SystemOverlays,
+        label: "Theme Picker",
+        description: "Open the theme preset switcher modal.",
+        default_chord: "Mod+Shift+T",
+        allow_when_locked: false,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "notifications_dnd_toggle",
+        category: KeybindCategory::SystemOverlays,
+        label: "Toggle Do Not Disturb",
+        description: "Mute or unmute desktop notification popups.",
+        default_chord: "Mod+Shift+N",
+        allow_when_locked: false,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "notifications_dismiss",
+        category: KeybindCategory::SystemOverlays,
+        label: "Dismiss Notification",
+        description: "Dismiss the most recent active notification toast.",
+        default_chord: "Mod+Ctrl+N",
+        allow_when_locked: false,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "power_menu",
+        category: KeybindCategory::SystemOverlays,
+        label: "Power Menu",
+        description: "Open the unified session power and logout menu.",
+        default_chord: "Mod+Shift+P",
+        allow_when_locked: false,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "bar_toggle",
+        category: KeybindCategory::SystemOverlays,
+        label: "Toggle Status Bar",
+        description: "Show or hide the desktop status bar.",
+        default_chord: "Mod+Shift+B",
+        allow_when_locked: false,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "keybinds_cheatsheet",
+        category: KeybindCategory::SystemOverlays,
+        label: "Keybindings Cheatsheet",
+        description: "Open the searchable keyboard shortcuts cheatsheet modal.",
+        default_chord: "Mod+Slash",
+        allow_when_locked: false,
+        repeatable: false,
     },
 ];
 
@@ -222,6 +475,37 @@ pub fn builtin_keybind_by_id(id: &str) -> Option<&'static KeybindSpec> {
     BUILTIN_KEYBINDS.iter().find(|spec| spec.id == id)
 }
 
+/// User policy controlling which hardware keybind groups remain active while `ext-session-lock-v1`
+/// is engaged (`[lockscreen]` in `~/.config/kylver/keybinds.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockscreenKeybindPolicy {
+    /// Permit audio volume and mute keys while locked (default: `true`).
+    pub allow_audio_keys: bool,
+    /// Permit MPRIS2 media transport keys while locked (default: `true`).
+    pub allow_media_keys: bool,
+    /// Permit display and keyboard brightness keys while locked (default: `true`).
+    pub allow_brightness_keys: bool,
+}
+
+impl Default for LockscreenKeybindPolicy {
+    fn default() -> Self {
+        Self {
+            allow_audio_keys: true,
+            allow_media_keys: true,
+            allow_brightness_keys: true,
+        }
+    }
+}
+
+impl LockscreenKeybindPolicy {
+    /// Returns `true` when all lock-screen keybind policy flags match their defaults.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        self.allow_audio_keys && self.allow_media_keys && self.allow_brightness_keys
+    }
+}
+
 /// Sparse declarative keybind chord overrides loaded from `~/.config/kylver/keybinds.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -229,6 +513,9 @@ pub struct KeybindOverrides {
     /// Optional override for the incremental window resize step in logical pixels (`16..=160`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resize_step_px: Option<i32>,
+    /// Lock-screen hardware keybind allowlist policy (`[lockscreen]`).
+    #[serde(default, skip_serializing_if = "LockscreenKeybindPolicy::is_default")]
+    pub lockscreen: LockscreenKeybindPolicy,
     /// Map of canonical action ID (e.g. `"launcher_toggle"`) to overridden chord string
     /// (e.g. `"Mod+D"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -339,10 +626,11 @@ impl KeybindOverrides {
         self
     }
 
-    /// Returns `true` when no resize step override and no chord overrides are present.
+    /// Returns `true` when no resize step override, lockscreen override, or chord overrides are
+    /// present.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.resize_step_px.is_none() && self.bindings.is_empty()
+        self.resize_step_px.is_none() && self.lockscreen.is_default() && self.bindings.is_empty()
     }
 
     /// Returns the effective chord string for `action_id`: the trimmed user override when present
@@ -440,6 +728,22 @@ fn format_key_name(canonical: &str) -> String {
         "bracketright" => "BracketRight".to_owned(),
         "home" => "Home".to_owned(),
         "end" => "End".to_owned(),
+        "xf86audioraisevolume" => "XF86AudioRaiseVolume".to_owned(),
+        "xf86audiolowervolume" => "XF86AudioLowerVolume".to_owned(),
+        "xf86audiomute" => "XF86AudioMute".to_owned(),
+        "xf86audiomicmute" => "XF86AudioMicMute".to_owned(),
+        "xf86audioplay" => "XF86AudioPlay".to_owned(),
+        "xf86audiopause" => "XF86AudioPause".to_owned(),
+        "xf86audionext" => "XF86AudioNext".to_owned(),
+        "xf86audioprev" => "XF86AudioPrev".to_owned(),
+        "xf86audiostop" => "XF86AudioStop".to_owned(),
+        "xf86monbrightnessup" => "XF86MonBrightnessUp".to_owned(),
+        "xf86monbrightnessdown" => "XF86MonBrightnessDown".to_owned(),
+        "xf86kbdbrightnessup" => "XF86KbdBrightnessUp".to_owned(),
+        "xf86kbdbrightnessdown" => "XF86KbdBrightnessDown".to_owned(),
+        "xf86screensaver" => "XF86ScreenSaver".to_owned(),
+        "xf86sleep" => "XF86Sleep".to_owned(),
+        "xf86poweroff" => "XF86PowerOff".to_owned(),
         other
             if other.starts_with('f')
                 && other.len() >= 2
@@ -536,10 +840,34 @@ mod tests {
     fn builtin_catalog_has_unique_valid_default_chords() {
         assert!(!BUILTIN_KEYBINDS.is_empty());
         for spec in BUILTIN_KEYBINDS {
-            validate_chord(spec.default_chord)
+            let parsed = validate_chord(spec.default_chord)
                 .unwrap_or_else(|err| panic!("invalid default chord for {}: {err}", spec.id));
+            assert_eq!(
+                format_key_chord(&parsed),
+                spec.default_chord,
+                "default chord for {} must use canonical formatting",
+                spec.id
+            );
             assert_eq!(builtin_keybind_by_id(spec.id), Some(spec));
         }
+        // Every category in KeybindCategory::ALL must have at least one built-in keybind.
+        for category in KeybindCategory::ALL {
+            assert!(
+                BUILTIN_KEYBINDS
+                    .iter()
+                    .any(|spec| spec.category == category),
+                "category {category:?} has no built-in keybind entries"
+            );
+        }
+        // Verify conflict resolution: window_switch_float_tile moved to Mod+Ctrl+V, clipboard_open owns Mod+Shift+V.
+        assert_eq!(
+            builtin_keybind_by_id("window_switch_float_tile").map(|s| s.default_chord),
+            Some("Mod+Ctrl+V")
+        );
+        assert_eq!(
+            builtin_keybind_by_id("clipboard_open").map(|s| s.default_chord),
+            Some("Mod+Shift+V")
+        );
         let default_conflicts = detect_conflicts(BUILTIN_KEYBINDS, &KeybindOverrides::default());
         assert!(
             default_conflicts.is_empty(),
@@ -548,9 +876,75 @@ mod tests {
     }
 
     #[test]
+    fn xf86_key_chords_parse_and_format_round_trip() {
+        let canonical_keys = [
+            (
+                "XF86AudioRaiseVolume",
+                &["VolumeUp", "xf86audioraisevolume"][..],
+            ),
+            (
+                "XF86AudioLowerVolume",
+                &["VolumeDown", "xf86audiolowervolume"][..],
+            ),
+            ("XF86AudioMute", &["Mute", "xf86audiomute"][..]),
+            ("XF86AudioMicMute", &["MicMute", "xf86audiomicmute"][..]),
+            ("XF86AudioPlay", &["xf86audioplay"][..]),
+            ("XF86AudioPause", &["xf86audiopause"][..]),
+            ("XF86AudioNext", &["xf86audionext"][..]),
+            ("XF86AudioPrev", &["xf86audioprev"][..]),
+            ("XF86AudioStop", &["xf86audiostop"][..]),
+            ("XF86MonBrightnessUp", &["xf86monbrightnessup"][..]),
+            ("XF86MonBrightnessDown", &["xf86monbrightnessdown"][..]),
+            ("XF86KbdBrightnessUp", &["xf86kbdbrightnessup"][..]),
+            ("XF86KbdBrightnessDown", &["xf86kbdbrightnessdown"][..]),
+            ("XF86ScreenSaver", &["xf86screensaver"][..]),
+            ("XF86Sleep", &["xf86sleep"][..]),
+            ("XF86PowerOff", &["xf86poweroff"][..]),
+        ];
+
+        for (canonical, aliases) in canonical_keys {
+            let parsed = validate_chord(canonical)
+                .unwrap_or_else(|err| panic!("failed to parse `{canonical}`: {err}"));
+            assert_eq!(format_key_chord(&parsed), canonical);
+            for alias in aliases {
+                let parsed_alias = validate_chord(alias)
+                    .unwrap_or_else(|err| panic!("failed to parse alias `{alias}`: {err}"));
+                assert_eq!(parsed_alias, parsed);
+                assert_eq!(format_key_chord(&parsed_alias), canonical);
+            }
+        }
+    }
+
+    #[test]
+    fn lockscreen_policy_defaults_and_toml_round_trip() {
+        let default_overrides = KeybindOverrides::default();
+        assert!(default_overrides.is_empty());
+        assert!(default_overrides.lockscreen.allow_audio_keys);
+        assert!(default_overrides.lockscreen.allow_media_keys);
+        assert!(default_overrides.lockscreen.allow_brightness_keys);
+
+        let parsed = KeybindOverrides::from_toml_str(
+            r#"
+[lockscreen]
+allow_media_keys = false
+"#,
+        )
+        .expect("parse partial [lockscreen] table");
+        assert!(!parsed.is_empty());
+        assert!(parsed.lockscreen.allow_audio_keys);
+        assert!(!parsed.lockscreen.allow_media_keys);
+        assert!(parsed.lockscreen.allow_brightness_keys);
+
+        let serialized = parsed.to_toml_string_pretty().expect("serialize");
+        let reparsed = KeybindOverrides::from_toml_str(&serialized).expect("reparse");
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
     fn keybind_overrides_atomic_round_trip_and_normalization() {
         let mut overrides = KeybindOverrides {
             resize_step_px: Some(500),
+            lockscreen: LockscreenKeybindPolicy::default(),
             bindings: BTreeMap::from([
                 ("  launcher_toggle ".to_owned(), " Mod+D ".to_owned()),
                 ("window_close".to_owned(), "Mod+Q".to_owned()),
@@ -601,6 +995,7 @@ mod tests {
         // Rebinding launcher_toggle to "mod+enter" collides canonically with terminal_open ("Mod+Return").
         let overrides = KeybindOverrides {
             resize_step_px: None,
+            lockscreen: LockscreenKeybindPolicy::default(),
             bindings: BTreeMap::from([("launcher_toggle".to_owned(), "mod+enter".to_owned())]),
         };
         let conflicts = detect_conflicts(BUILTIN_KEYBINDS, &overrides);

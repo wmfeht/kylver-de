@@ -1,14 +1,22 @@
 id = "kylver.osd"
 name = "On-Screen Display"
 version = "1.0.0"
-description = "Transient bottom-center HUD pill for volume, brightness, and system feedback"
+description = "Transient bottom-center HUD pill for volume, microphone, brightness, keyboard layout, lock keys, power profile, and night light feedback"
 entry = "init.luau"
 kinds = ["hud"]
-capabilities = ["ui", "ipc", "timer", "pipewire"]
+capabilities = ["ui", "ipc", "timer", "pipewire", "power", "compositor"]
 
 [defaults]
 timeout_ms = 1500
 bottom_margin = 67
+show_volume = true
+show_mic = true
+show_brightness = true
+show_kbd_brightness = true
+show_kbd_layout = true
+show_lock_keys = true
+show_power_profile = true
+show_night_light = true
 
 [[settings_schema]]
 key = "timeout_ms"
@@ -31,3 +39,59 @@ min = 12
 max = 300
 step = 4
 unit = "px"
+
+[[settings_schema]]
+key = "show_volume"
+label = "Speaker volume"
+description = "Show OSD feedback when default output volume or mute state changes"
+section = "Domains"
+type = "bool"
+
+[[settings_schema]]
+key = "show_mic"
+label = "Microphone volume"
+description = "Show OSD feedback when default microphone volume or mute state changes"
+section = "Domains"
+type = "bool"
+
+[[settings_schema]]
+key = "show_brightness"
+label = "Display brightness"
+description = "Show OSD feedback when display backlight brightness changes"
+section = "Domains"
+type = "bool"
+
+[[settings_schema]]
+key = "show_kbd_brightness"
+label = "Keyboard brightness"
+description = "Show OSD feedback when keyboard backlight brightness changes"
+section = "Domains"
+type = "bool"
+
+[[settings_schema]]
+key = "show_kbd_layout"
+label = "Keyboard layout"
+description = "Show OSD feedback when the active XKB keyboard layout changes"
+section = "Domains"
+type = "bool"
+
+[[settings_schema]]
+key = "show_lock_keys"
+label = "Caps Lock & Num Lock"
+description = "Show OSD feedback when Caps Lock or Num Lock toggles"
+section = "Domains"
+type = "bool"
+
+[[settings_schema]]
+key = "show_power_profile"
+label = "Power profile"
+description = "Show OSD feedback when the active power profile changes"
+section = "Domains"
+type = "bool"
+
+[[settings_schema]]
+key = "show_night_light"
+label = "Night Light"
+description = "Show OSD feedback when Night Light state or warmth changes"
+section = "Domains"
+type = "bool"

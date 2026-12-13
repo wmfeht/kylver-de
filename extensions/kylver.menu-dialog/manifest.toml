@@ -1,0 +1,26 @@
+id = "kylver.menu-dialog"
+name = "Menu Dialog"
+version = "1.0.0"
+description = "Framed Rune utility modal for option selection, text input, keybind cheatsheet, power menu, and action confirmation"
+entry = "init.luau"
+kinds = ["modal"]
+capabilities = ["fs", "process", "ui", "ipc", "compositor", "power", "timer"]
+
+[modal]
+placement = "center"
+max_width_fraction = 0.90
+max_height_fraction = 0.85
+keys = "exclusive"
+backdrop_dim = true
+dismiss_on_outside_click = true
+dismiss_on_escape = false
+chrome = "card"
+preload_on_start = false
+commands = [
+  "menu-dialog",
+  "menu.select",
+  "menu.input",
+  "menu.keybindings",
+  "menu.confirm",
+  "menu.power",
+]

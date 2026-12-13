@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use kylver_gpu::TearingPolicy;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -42,6 +43,17 @@ pub struct SavedMonitorConfig {
     /// Optional mirrored target connector name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_of: Option<String>,
+    /// Optional enabled flag (`Some(false)` keeps the connected output disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Optional EDID serial fingerprint used as a fallback lookup key when connector numbering
+    /// changes across dock/MST reconnects (e.g. `DP-3` vs `DP-5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// Asynchronous page-flip (tearing) policy for this output (`"off"`, `"fullscreen"`, or
+    /// `"always"`; defaults to `"off"`).
+    #[serde(default)]
+    pub tearing: TearingPolicy,
 }
 
 /// Live output reconfiguration request queued on [`crate::state::KylverState`] for the active
@@ -64,6 +76,10 @@ pub struct PendingOutputChange {
     pub x: i32,
     /// Target logical Y coordinate.
     pub y: i32,
+    /// Whether this output head should be enabled (`false` disables CRTC/scanout).
+    pub enabled: bool,
+    /// Optional mirrored target connector name (`None` clears mirroring).
+    pub mirror_of: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -179,6 +195,20 @@ impl MonitorConfigStore {
         self.entries.get(name.trim())
     }
 
+    /// Looks up a saved monitor configuration by connector `name`, falling back to matching a
+    /// non-empty EDID `serial` fingerprint when connector numbering changed (e.g. DisplayPort MST
+    /// dock re-enumeration).
+    #[must_use]
+    pub fn get_for_output(&self, name: &str, serial: Option<&str>) -> Option<&SavedMonitorConfig> {
+        if let Some(exact) = self.entries.get(name) {
+            return Some(exact);
+        }
+        let trimmed_serial = serial.map(str::trim).filter(|s| !s.is_empty())?;
+        self.entries
+            .values()
+            .find(|cfg| cfg.serial.as_deref().map(str::trim) == Some(trimmed_serial))
+    }
+
     /// Inserts or updates the saved configuration for `cfg.name` and atomically writes
     /// `monitors.toml` when a backing path is configured.
     ///
@@ -284,11 +314,68 @@ mod tests {
             x: Some(1920),
             y: Some(0),
             mirror_of: None,
+            enabled: Some(true),
+            serial: Some("CN0X92K4".to_owned()),
+            tearing: TearingPolicy::Fullscreen,
         };
         store.upsert_and_save(cfg.clone()).expect("save monitors");
 
         let reloaded = MonitorConfigStore::load_from_path(&path);
         assert_eq!(reloaded.get("DP-1"), Some(&cfg));
+        // Connector re-numbered across dock MST reconnect matches via EDID serial fallback.
+        assert_eq!(reloaded.get("DP-5"), None);
+        assert_eq!(
+            reloaded.get_for_output("DP-5", Some("CN0X92K4")),
+            Some(&cfg)
+        );
+        assert_eq!(reloaded.get_for_output("DP-5", Some("")), None);
+        assert_eq!(reloaded.get_for_output("DP-5", None), None);
+    }
+
+    #[test]
+    fn tearing_policy_toml_defaults_to_off_and_parses_kebab_case_variants() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("monitors.toml");
+        fs::write(
+            &path,
+            r#"
+[[monitors]]
+name = "eDP-1"
+width = 1920
+height = 1080
+
+[[monitors]]
+name = "DP-1"
+tearing = "fullscreen"
+
+[[monitors]]
+name = "DP-2"
+tearing = "always"
+
+[[monitors]]
+name = "HDMI-A-1"
+tearing = "off"
+"#,
+        )
+        .expect("write monitors.toml");
+
+        let store = MonitorConfigStore::load_from_path(&path);
+        assert_eq!(
+            store.get("eDP-1").expect("eDP-1").tearing,
+            TearingPolicy::Off
+        );
+        assert_eq!(
+            store.get("DP-1").expect("DP-1").tearing,
+            TearingPolicy::Fullscreen
+        );
+        assert_eq!(
+            store.get("DP-2").expect("DP-2").tearing,
+            TearingPolicy::Always
+        );
+        assert_eq!(
+            store.get("HDMI-A-1").expect("HDMI-A-1").tearing,
+            TearingPolicy::Off
+        );
     }
 
     #[test]

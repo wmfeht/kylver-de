@@ -5,10 +5,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use kylver_tokens::{
+    AccelProfile, ClickMethod, DEFAULT_CURSOR_SIZE, DEFAULT_REPEAT_DELAY_MS, DEFAULT_REPEAT_RATE,
+    ScrollMethod, TapButtonMap,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -16,6 +22,8 @@ const DEFAULT_SOCKET_NAME: &str = "kylver.sock";
 const SOCKET_ENV: &str = "KYLVER_SOCKET";
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_IPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 104;
+static BIND_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Errors emitted by control IPC socket operations and framing.
 #[derive(Debug, Error)]
@@ -37,6 +45,14 @@ pub enum IpcError {
         /// Underlying OS error.
         #[source]
         source: std::io::Error,
+    },
+    /// Connected IPC peer UID does not match the compositor's effective user ID.
+    #[error("unauthorized IPC peer UID {peer_uid} (expected {expected_uid})")]
+    UnauthorizedPeer {
+        /// Peer UID reported by `SO_PEERCRED`.
+        peer_uid: u32,
+        /// Expected effective UID of the listening process.
+        expected_uid: u32,
     },
     /// Received an empty stream or a single JSON line exceeding the safety cap.
     #[error("invalid IPC frame: {reason}")]
@@ -505,11 +521,214 @@ pub enum MonitorCommand {
         /// Optional mirror target connector name (empty string clears mirroring).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mirror_of: Option<String>,
+        /// Optional enabled flag (`Some(false)` disables the head without physically unplugging it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
+}
+
+/// Night Light inspection and live configuration subcommands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum NightLightCommand {
+    /// Return the current Night Light configuration and active color temperature status.
+    Get,
+    /// Enable Night Light.
+    On,
+    /// Disable Night Light and restore neutral 6500K color temperature.
+    Off,
+    /// Toggle Night Light enabled state.
+    Toggle,
+    /// Update one or more Night Light configuration parameters.
+    Set {
+        /// Optional nighttime target color temperature in Kelvin (`1700..=6500`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temperature_k: Option<u32>,
+        /// Optional scheduling mode (`"off"`, `"manual"`, `"schedule"`, `"auto-solar"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        /// Optional fixed schedule start time in minutes since local midnight (`0..1440`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_minute: Option<u16>,
+        /// Optional fixed schedule end time in minutes since local midnight (`0..1440`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_minute: Option<u16>,
+        /// Optional observer latitude in degrees (`-90.0..=90.0`) for `auto-solar` mode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latitude_deg: Option<f64>,
+        /// Optional observer longitude in degrees (`-180.0..=180.0`) for `auto-solar` mode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        longitude_deg: Option<f64>,
+        /// Optional twilight transition duration in minutes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition_mins: Option<u16>,
+    },
+}
+
+/// Session lock control actions dispatched via IPC (`kylverctl lock`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LockAction {
+    /// Lock the session immediately.
+    Lock,
+    /// Query current session lock status.
+    Status,
+    /// Wake display outputs from DPMS sleep without unlocking the session.
+    Wake,
+}
+
+impl LockAction {
+    /// Returns the canonical wire/display string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lock => "lock",
+            Self::Status => "status",
+            Self::Wake => "wake",
+        }
+    }
+}
+
+/// Display power management (DPMS) actions dispatched via IPC (`kylverctl dpms`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DpmsAction {
+    /// Power output(s) on.
+    On,
+    /// Power output(s) off.
+    Off,
+    /// Toggle current output power state.
+    Toggle,
+    /// Query current DPMS power status.
+    Status,
+}
+
+impl DpmsAction {
+    /// Returns the canonical wire/display string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Toggle => "toggle",
+            Self::Status => "status",
+        }
+    }
+}
+
+/// Input device, keyboard layout, touchpad, pointer, and cursor inspection/configuration
+/// subcommands dispatched via IPC (`kylverctl input`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum InputCommand {
+    /// Return a complete [`InputSnapshot`] (keyboard layout, cursor, and connected devices).
+    Status,
+    /// List connected `libinput` devices with hardware metadata and capabilities.
+    Devices,
+    /// Reload `input.toml` layers from disk and re-apply settings live.
+    Reload,
+    /// Query the currently active XKB keyboard layout and repeat parameters.
+    LayoutGet,
+    /// Cycle forward to the next configured XKB keyboard layout (`+1`).
+    LayoutNext,
+    /// Cycle backward to the previous configured XKB keyboard layout (`-1`).
+    LayoutPrev,
+    /// Activate a specific XKB keyboard layout by 0-based index or layout code (e.g. `"de"`).
+    LayoutSet {
+        /// Zero-based layout index string (e.g. `"1"`) or XKB layout code / short code.
+        target: String,
+    },
+    /// Update and persist `[keyboard]` configuration fields in `~/.config/kylver/input.toml`.
+    KeyboardSet {
+        /// Optional comma-separated XKB layouts (e.g. `"us,de,jp"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout: Option<String>,
+        /// Optional comma-separated XKB layout variants.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variant: Option<String>,
+        /// Optional XKB keyboard model (e.g. `"pc105"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Optional comma-separated XKB options (e.g. `"grp:win_space_toggle"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<String>,
+        /// Optional repeat delay in milliseconds (`100..=2000`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_delay: Option<i32>,
+        /// Optional repeat rate in characters per second (`0..=200`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_rate: Option<i32>,
+    },
+    /// Update and persist `[touchpad]` configuration fields in `~/.config/kylver/input.toml`.
+    TouchpadSet {
+        /// Optional tap-to-click toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tap: Option<bool>,
+        /// Optional multi-finger tap button map (`lrm` or `lmr`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tap_button_map: Option<TapButtonMap>,
+        /// Optional natural scroll toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        natural_scroll: Option<bool>,
+        /// Optional clickpad click method (`button-areas`, `clickfinger`, or `none`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        click_method: Option<ClickMethod>,
+        /// Optional scroll method (`two-finger`, `edge`, `on-button-down`, or `no-scroll`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_method: Option<ScrollMethod>,
+        /// Optional disable-while-typing toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dwt: Option<bool>,
+        /// Optional acceleration speed (`-1.0..=1.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accel_speed: Option<f64>,
+        /// Optional acceleration profile (`adaptive` or `flat`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accel_profile: Option<AccelProfile>,
+        /// Optional middle-click emulation toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        middle_emulation: Option<bool>,
+        /// Optional left-handed button swap toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left_handed: Option<bool>,
+        /// Optional scroll multiplier (`0.1..=10.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_factor: Option<f64>,
+    },
+    /// Update and persist `[pointer]` configuration fields in `~/.config/kylver/input.toml`.
+    PointerSet {
+        /// Optional acceleration speed (`-1.0..=1.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accel_speed: Option<f64>,
+        /// Optional acceleration profile (`adaptive` or `flat`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accel_profile: Option<AccelProfile>,
+        /// Optional natural scroll toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        natural_scroll: Option<bool>,
+        /// Optional left-handed button swap toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left_handed: Option<bool>,
+        /// Optional middle-click emulation toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        middle_emulation: Option<bool>,
+        /// Optional scroll multiplier (`0.1..=10.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_factor: Option<f64>,
+    },
+    /// Update and persist `[cursor]` theme/size fields in `~/.config/kylver/input.toml`.
+    CursorSet {
+        /// Optional XCursor theme name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theme: Option<String>,
+        /// Optional cursor logical size in pixels (`16..=64`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u32>,
     },
 }
 
 /// Control request sent over the `kylver` Unix domain socket (typically by `kylverctl`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum ControlRequest {
     /// Health check.
@@ -600,6 +819,24 @@ pub enum ControlRequest {
         /// Monitor operation.
         command: MonitorCommand,
     },
+    /// Query or configure compositor Night Light color temperature and schedule.
+    NightLight {
+        /// Night Light operation.
+        command: NightLightCommand,
+    },
+    /// Lock the session, wake displays, or query session lock status.
+    Lock {
+        /// Session lock action to execute.
+        action: LockAction,
+    },
+    /// Power display outputs on/off, toggle DPMS, or query DPMS status.
+    Dpms {
+        /// DPMS action to execute.
+        action: DpmsAction,
+        /// Optional target Wayland output connector name (`None` targets all outputs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
     /// List shell panels registered by `kylver-shell`.
     ShellList,
     /// Show a shell panel by stable panel ID.
@@ -629,6 +866,10 @@ pub enum ControlRequest {
     },
     /// Ask `kylver-shell` to reload its configuration and extensions.
     ShellReload,
+    /// Reset any open shell supervisor circuit breaker and respawn `kylver-shell` in
+    /// compositor-owned mode (or report systemd restart guidance in external-systemd mode).
+    #[serde(rename = "shell-restart")]
+    ShellRestart,
     /// Open or focus the Kylver Desktop Settings window, optionally navigating to `page`.
     Settings {
         /// Optional settings page slug (e.g. `"appearance"`, `"bar"`, `"notifications"`).
@@ -641,6 +882,11 @@ pub enum ControlRequest {
     Capture {
         /// Capture operation to execute.
         action: CaptureAction,
+    },
+    /// Query or mutate keyboard layouts, touchpad/pointer settings, cursor, or input devices.
+    Input {
+        /// Input operation to execute.
+        command: InputCommand,
     },
     /// Shut down the compositor session cleanly.
     Quit,
@@ -744,6 +990,12 @@ pub struct WindowSummary {
     /// Whether this window is currently fullscreen.
     #[serde(default)]
     pub fullscreen: bool,
+    /// Whether this window is currently maximized.
+    #[serde(default)]
+    pub maximized: bool,
+    /// Whether this window currently demands attention (urgent).
+    #[serde(default)]
+    pub urgent: bool,
     /// Current logical on-screen bounds `[x, y, width, height]` in output coordinates.
     #[serde(default)]
     pub geometry: [i32; 4],
@@ -762,7 +1014,7 @@ pub struct OutputModeSummary {
 }
 
 /// Summary of a connected display output in [`CompositorSnapshot`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputSummary {
     /// Wayland output connector name (e.g. `"DP-1"`).
     pub name: String,
@@ -803,6 +1055,9 @@ pub struct OutputSummary {
     /// Optional monitor model string.
     #[serde(default)]
     pub model: String,
+    /// Optional monitor serial string parsed from EDID.
+    #[serde(default)]
+    pub serial: String,
     /// Human-readable display description.
     #[serde(default)]
     pub description: String,
@@ -812,6 +1067,87 @@ pub struct OutputSummary {
     /// Supported display modes reported by the backend.
     #[serde(default)]
     pub available_modes: Vec<OutputModeSummary>,
+    /// Whether this output is enabled and participating in the active desktop layout.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 1-based workspace ID currently displayed on this output (`0` when disabled/mirrored).
+    #[serde(default)]
+    pub active_workspace: u32,
+    /// Whether an external `zwlr_gamma_control_v1` client currently owns this output's gamma LUT.
+    #[serde(default)]
+    pub gamma_controlled: bool,
+}
+
+impl Default for OutputSummary {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            width: 0,
+            height: 0,
+            refresh_mhz: 0,
+            scale_120: default_scale_120(),
+            focused: false,
+            x: 0,
+            y: 0,
+            transform: 0,
+            physical_width_mm: 0,
+            physical_height_mm: 0,
+            internal: false,
+            make: String::new(),
+            model: String::new(),
+            serial: String::new(),
+            description: String::new(),
+            mirror_of: None,
+            available_modes: Vec::new(),
+            enabled: true,
+            active_workspace: 0,
+            gamma_controlled: false,
+        }
+    }
+}
+
+/// Live Night Light color-temperature status embedded in [`CompositorSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NightLightSnapshot {
+    /// Whether Night Light is enabled in configuration.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Whether Night Light is currently actively warming the display.
+    #[serde(default)]
+    pub active: bool,
+    /// Active scheduling mode name (`"off"`, `"manual"`, `"schedule"`, `"auto-solar"`).
+    #[serde(default)]
+    pub mode: String,
+    /// Effective color temperature currently applied in Kelvin (`1700..=6500`).
+    #[serde(default = "default_night_light_day_kelvin")]
+    pub effective_kelvin: u32,
+    /// Configured nighttime target color temperature in Kelvin (`1700..=6500`).
+    #[serde(default = "default_night_light_night_kelvin")]
+    pub target_night_kelvin: u32,
+    /// Whether hardware CRTC CTM offload is currently active on at least one output.
+    #[serde(default)]
+    pub hardware_ctm_active: bool,
+    /// Connector names currently yielded to an external `zwlr_gamma_control_v1` client.
+    #[serde(default)]
+    pub yielded_outputs: Vec<String>,
+    /// UTC unix timestamp of the next scheduled transition boundary, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_transition_unix: Option<i64>,
+}
+
+impl Default for NightLightSnapshot {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            active: false,
+            mode: "off".to_owned(),
+            effective_kelvin: default_night_light_day_kelvin(),
+            target_night_kelvin: default_night_light_night_kelvin(),
+            hardware_ctm_active: false,
+            yielded_outputs: Vec::new(),
+            next_transition_unix: None,
+        }
+    }
 }
 
 /// Summary of a registered `kylver_shell_panel_v1` surface in [`CompositorSnapshot`].
@@ -837,9 +1173,149 @@ pub struct PanelSummary {
     pub height: u32,
 }
 
+/// Summary of a single configured XKB keyboard layout slot in [`KeyboardLayoutSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XkbLayoutEntry {
+    /// Zero-based XKB layout group index.
+    #[serde(default)]
+    pub index: u32,
+    /// Configured XKB layout code (e.g. `"us"`, `"de"`, `"jp"`).
+    #[serde(default)]
+    pub code: String,
+    /// Configured XKB layout variant for this slot (empty when default).
+    #[serde(default)]
+    pub variant: String,
+    /// Human-readable XKB layout name (e.g. `"English (US)"`).
+    #[serde(default)]
+    pub name: String,
+    /// Short uppercase indicator badge code (e.g. `"US"`, `"DE"`, `"JP"`).
+    #[serde(default)]
+    pub short_code: String,
+}
+
+/// Live XKB keyboard layout and repeat state embedded in [`InputSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardLayoutSnapshot {
+    /// Currently active zero-based XKB layout group index.
+    #[serde(default)]
+    pub active_index: u32,
+    /// Human-readable name of the active XKB layout.
+    #[serde(default)]
+    pub active_name: String,
+    /// Short uppercase badge code of the active XKB layout (e.g. `"US"`).
+    #[serde(default)]
+    pub active_short_code: String,
+    /// Ordered list of configured XKB layout slots.
+    #[serde(default)]
+    pub layouts: Vec<XkbLayoutEntry>,
+    /// Active XKB keyboard model (empty for system default).
+    #[serde(default)]
+    pub model: String,
+    /// Active XKB options string (e.g. `"grp:win_space_toggle"`).
+    #[serde(default)]
+    pub options: String,
+    /// Key repeat delay in milliseconds.
+    #[serde(default = "default_repeat_delay")]
+    pub repeat_delay: i32,
+    /// Key repeat rate in characters per second (`0` disables repeat).
+    #[serde(default = "default_repeat_rate")]
+    pub repeat_rate: i32,
+}
+
+impl Default for KeyboardLayoutSnapshot {
+    fn default() -> Self {
+        Self {
+            active_index: 0,
+            active_name: String::new(),
+            active_short_code: String::new(),
+            layouts: Vec::new(),
+            model: String::new(),
+            options: String::new(),
+            repeat_delay: default_repeat_delay(),
+            repeat_rate: default_repeat_rate(),
+        }
+    }
+}
+
+/// Summary of a connected `libinput` input device embedded in [`InputSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputDeviceSummary {
+    /// Kernel sysfs device name (e.g. `"event3"`).
+    #[serde(default)]
+    pub sysname: String,
+    /// Human-readable hardware device name.
+    #[serde(default)]
+    pub name: String,
+    /// Classified device kind (e.g. `"keyboard"`, `"touchpad"`, `"pointer"`, `"touch"`, `"tablet"`).
+    #[serde(default)]
+    pub kind: String,
+    /// USB/PCI vendor identifier (`0` when unknown).
+    #[serde(default)]
+    pub vendor_id: u32,
+    /// USB/PCI product identifier (`0` when unknown).
+    #[serde(default)]
+    pub product_id: u32,
+    /// Whether the device supports tap-to-click configuration.
+    #[serde(default)]
+    pub tap_supported: bool,
+    /// Whether the device supports natural scrolling configuration.
+    #[serde(default)]
+    pub natural_scroll_supported: bool,
+    /// Optional Wayland output connector name mapped for touchscreen/tablet input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped_output: Option<String>,
+}
+
+/// Live compositor cursor theme and logical size embedded in [`InputSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorSnapshot {
+    /// Active XCursor theme name (e.g. `"Adwaita"`).
+    #[serde(default)]
+    pub theme: String,
+    /// Active cursor logical size in pixels.
+    #[serde(default = "default_cursor_size")]
+    pub size: u32,
+}
+
+impl Default for CursorSnapshot {
+    fn default() -> Self {
+        Self {
+            theme: String::new(),
+            size: default_cursor_size(),
+        }
+    }
+}
+
+/// Live Caps Lock and Num Lock keyboard modifier indicator state embedded in
+/// [`CompositorSnapshot`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardLockState {
+    /// Whether Caps Lock is currently active.
+    #[serde(default)]
+    pub caps_lock: bool,
+    /// Whether Num Lock is currently active.
+    #[serde(default)]
+    pub num_lock: bool,
+}
+
+/// Live compositor input, keyboard layout, cursor, and device state embedded in
+/// [`CompositorSnapshot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputSnapshot {
+    /// Active XKB keyboard layout and key-repeat state.
+    #[serde(default)]
+    pub keyboard: KeyboardLayoutSnapshot,
+    /// Active cursor theme and logical size.
+    #[serde(default)]
+    pub cursor: CursorSnapshot,
+    /// Connected input devices tracked by the compositor.
+    #[serde(default)]
+    pub devices: Vec<InputDeviceSummary>,
+}
+
 /// Live compositor state snapshot shared over `kylver_shell_v1.state_snapshot` and
 /// `kylverctl status`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompositorSnapshot {
     /// Active Wayland display socket name (e.g. `"wayland-1"`).
     #[serde(default)]
@@ -886,12 +1362,85 @@ pub struct CompositorSnapshot {
     /// Live horizontal window overview state, present when overview mode is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overview: Option<OverviewSnapshot>,
+    /// Live Night Light color-temperature status, when reported by the compositor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub night_light: Option<NightLightSnapshot>,
     /// Recent compositor presented frame rate (frames per second).
     #[serde(default)]
     pub compositor_fps: u32,
     /// Recent `kylver` compositor process CPU load in tenths of a percent (`34` = `3.4%`).
     #[serde(default)]
     pub compositor_cpu_tenths: u32,
+    /// Active shell ownership mode (`"compositor-owned"`, `"external-systemd"`, or `"disabled"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_ownership_mode: Option<String>,
+    /// Live shell supervisor state (`"running"`, `"backoff"`, `"circuit-open"`, `"external"`, or
+    /// `"disabled"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_supervisor_state: Option<String>,
+    /// Number of times the compositor has restarted `kylver-shell` in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_restart_count: Option<u32>,
+    /// Number of times the compositor has restarted XWayland in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xwayland_restart_count: Option<u32>,
+    /// Whether the compositor session is currently locked.
+    #[serde(default)]
+    pub locked: bool,
+    /// Whether display outputs are currently powered on (DPMS active).
+    #[serde(default = "default_true")]
+    pub dpms_on: bool,
+    /// Live keyboard layout, cursor, and connected input device state.
+    #[serde(default)]
+    pub input: InputSnapshot,
+    /// Live Caps Lock and Num Lock keyboard modifier indicator state.
+    #[serde(default)]
+    pub keyboard_locks: KeyboardLockState,
+}
+
+impl Default for CompositorSnapshot {
+    fn default() -> Self {
+        Self {
+            wayland_display: String::new(),
+            xwayland_display: None,
+            active_workspace: 0,
+            active_layout: String::new(),
+            available_layouts: Vec::new(),
+            focused_window_id: None,
+            shell_connected: false,
+            theme_name: String::new(),
+            roundness_percent: 0,
+            workspaces: Vec::new(),
+            windows: Vec::new(),
+            outputs: Vec::new(),
+            panels: Vec::new(),
+            capture: CaptureStatusSnapshot::default(),
+            overview: None,
+            night_light: None,
+            compositor_fps: 0,
+            compositor_cpu_tenths: 0,
+            shell_ownership_mode: None,
+            shell_supervisor_state: None,
+            shell_restart_count: None,
+            xwayland_restart_count: None,
+            locked: false,
+            dpms_on: true,
+            input: InputSnapshot::default(),
+            keyboard_locks: KeyboardLockState::default(),
+        }
+    }
+}
+
+const fn default_repeat_delay() -> i32 {
+    DEFAULT_REPEAT_DELAY_MS
+}
+
+const fn default_repeat_rate() -> i32 {
+    DEFAULT_REPEAT_RATE
+}
+
+const fn default_cursor_size() -> u32 {
+    DEFAULT_CURSOR_SIZE
 }
 
 const fn default_scale_120() -> u32 {
@@ -902,20 +1451,47 @@ const fn default_roundness_percent() -> u16 {
     100
 }
 
-/// Computes the compositor control socket path for an optional runtime directory and
-/// `WAYLAND_DISPLAY` name.
-///
-/// When `wayland_display` is `Some(non_empty)`, the filename is `kylver-<display>.sock`
-/// (with path separators normalized to `_`); otherwise it falls back to `kylver.sock`.
-/// When `runtime_dir` is `None` or empty, `/tmp` is used.
+const fn default_night_light_day_kelvin() -> u32 {
+    6500
+}
+
+const fn default_night_light_night_kelvin() -> u32 {
+    4000
+}
+
+fn is_non_empty_runtime_dir(dir: &Path) -> bool {
+    dir.to_str()
+        .map_or_else(|| !dir.as_os_str().is_empty(), |s| !s.trim().is_empty())
+}
+
+/// Returns the per-UID private fallback runtime directory (`$TMPDIR/kylver-runtime-<uid>`)
+/// used when `XDG_RUNTIME_DIR` is unset or empty so control sockets are never placed directly
+/// inside world-writable `/tmp`.
 #[must_use]
-pub fn socket_path_for_display(
+pub fn private_fallback_runtime_dir_with_uid(uid: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("kylver-runtime-{uid}"))
+}
+
+/// Returns the per-UID private fallback runtime directory for the current process effective UID.
+#[must_use]
+pub fn private_fallback_runtime_dir() -> PathBuf {
+    private_fallback_runtime_dir_with_uid(rustix::process::geteuid().as_raw())
+}
+
+/// Deterministic helper for [`socket_path_for_display`] accepting an explicit `uid` for the
+/// private fallback runtime directory.
+#[must_use]
+pub fn socket_path_for_display_with_uid(
     runtime_dir: Option<&Path>,
     wayland_display: Option<&str>,
+    uid: u32,
 ) -> PathBuf {
     let base = runtime_dir
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("/tmp"), Path::to_path_buf);
+        .filter(|dir| is_non_empty_runtime_dir(dir))
+        .map_or_else(
+            || private_fallback_runtime_dir_with_uid(uid),
+            Path::to_path_buf,
+        );
 
     let file_name = match wayland_display.filter(|disp| !disp.is_empty()) {
         Some(disp) => {
@@ -927,6 +1503,25 @@ pub fn socket_path_for_display(
     base.join(file_name)
 }
 
+/// Computes the compositor control socket path for an optional runtime directory and
+/// `WAYLAND_DISPLAY` name.
+///
+/// When `wayland_display` is `Some(non_empty)`, the filename is `kylver-<display>.sock`
+/// (with path separators normalized to `_`); otherwise it falls back to `kylver.sock`.
+/// When `runtime_dir` is `None`, empty, or whitespace-only, [`private_fallback_runtime_dir`] is
+/// used instead of world-writable `/tmp`.
+#[must_use]
+pub fn socket_path_for_display(
+    runtime_dir: Option<&Path>,
+    wayland_display: Option<&str>,
+) -> PathBuf {
+    socket_path_for_display_with_uid(
+        runtime_dir,
+        wayland_display,
+        rustix::process::geteuid().as_raw(),
+    )
+}
+
 /// Resolves the default `kylver` control socket path, honoring `KYLVER_SOCKET` first and then
 /// `$XDG_RUNTIME_DIR/kylver-<WAYLAND_DISPLAY>.sock`.
 #[must_use]
@@ -935,45 +1530,197 @@ pub fn default_socket_path() -> PathBuf {
         return PathBuf::from(explicit);
     }
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .filter(|dir| is_non_empty_runtime_dir(dir));
     let wayland_display = std::env::var("WAYLAND_DISPLAY")
         .ok()
         .filter(|v| !v.is_empty());
     socket_path_for_display(runtime_dir.as_deref(), wayland_display.as_deref())
 }
 
-/// Binds a Unix domain socket listener, cleaning up stale unowned sockets first while refusing
-/// to clobber an active listener.
+/// Binds a hardened Unix domain socket listener with `0o600` permissions, verifying directory
+/// ownership/non-symlink invariants, cleaning up stale unowned Unix sockets only, and refusing
+/// to clobber active listeners, regular files, or symlinks.
 ///
 /// # Errors
-/// Returns [`IpcError::Bind`] if parent directories cannot be created, another live daemon owns
-/// the socket, or binding fails.
+/// Returns [`IpcError::Bind`] if parent directories cannot be created or fail ownership/symlink
+/// validation, another live daemon owns the socket, `path` is a symlink or non-socket file, or
+/// binding/permission hardening fails.
 pub fn bind_listener(path: &Path) -> Result<UnixListener, IpcError> {
+    let expected_uid = rustix::process::geteuid().as_raw();
+    let mut parent_is_private = false;
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|source| IpcError::Bind {
+        let is_fallback = parent == private_fallback_runtime_dir_with_uid(expected_uid);
+        let existed = fs::symlink_metadata(parent).is_ok();
+        if !existed {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|source| IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+        }
+        let parent_meta = fs::symlink_metadata(parent).map_err(|source| IpcError::Bind {
             path: path.to_path_buf(),
             source,
         })?;
-    }
-    if path.exists() {
-        if UnixStream::connect(path).is_ok() {
+        if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
             return Err(IpcError::Bind {
                 path: path.to_path_buf(),
                 source: std::io::Error::new(
-                    std::io::ErrorKind::AddrInUse,
-                    "another kylver instance is already listening on this socket",
+                    std::io::ErrorKind::InvalidInput,
+                    "IPC socket parent directory must be a real directory, not a symlink",
                 ),
             });
         }
-        let _ = fs::remove_file(path);
+        if is_fallback || !existed {
+            if parent_meta.uid() != expected_uid {
+                return Err(IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "IPC socket parent directory is owned by UID {}, expected {expected_uid}",
+                            parent_meta.uid()
+                        ),
+                    ),
+                });
+            }
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|source| {
+                IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            })?;
+            parent_is_private = true;
+        } else {
+            parent_is_private =
+                parent_meta.uid() == expected_uid && (parent_meta.mode() & 0o077) == 0;
+        }
     }
-    UnixListener::bind(path).map_err(|source| IpcError::Bind {
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                return Err(IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to remove non-socket path (symlink or regular file)",
+                    ),
+                });
+            }
+            if UnixStream::connect(path).is_ok() {
+                return Err(IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        "another kylver instance is already listening on this socket",
+                    ),
+                });
+            }
+            fs::remove_file(path).map_err(|source| IpcError::Bind {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(IpcError::Bind {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    if !parent_is_private
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let seq = BIND_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let stage_dir = parent.join(format!(".k-{pid}-{seq}"));
+        let stage_sock = stage_dir.join("s");
+        if stage_sock.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&stage_dir)
+                .map_err(|source| IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            let listener = match UnixListener::bind(&stage_sock) {
+                Ok(listener) => listener,
+                Err(source) => {
+                    let _ = fs::remove_dir(&stage_dir);
+                    return Err(IpcError::Bind {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            };
+            if let Err(source) = fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600))
+            {
+                let _ = fs::remove_file(&stage_sock);
+                let _ = fs::remove_dir(&stage_dir);
+                return Err(IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+            if let Err(source) = fs::rename(&stage_sock, path) {
+                let _ = fs::remove_file(&stage_sock);
+                let _ = fs::remove_dir(&stage_dir);
+                return Err(IpcError::Bind {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+            let _ = fs::remove_dir(&stage_dir);
+            return Ok(listener);
+        }
+    }
+
+    let listener = UnixListener::bind(path).map_err(|source| IpcError::Bind {
         path: path.to_path_buf(),
         source,
-    })
+    })?;
+    if let Err(source) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(path);
+        return Err(IpcError::Bind {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(listener)
+}
+
+/// Verifies via `SO_PEERCRED` that the connected peer on `stream` shares the current process's
+/// effective user ID, returning the verified UID on success.
+///
+/// # Errors
+/// Returns [`IpcError::UnauthorizedPeer`] if the peer's UID differs from the current effective
+/// UID, or [`IpcError::Io`] if querying `SO_PEERCRED` fails.
+pub fn verify_peer_uid(stream: &UnixStream) -> Result<u32, IpcError> {
+    let cred = rustix::net::sockopt::socket_peercred(stream).map_err(std::io::Error::from)?;
+    let expected_uid = rustix::process::geteuid().as_raw();
+    check_peer_uid(cred.uid.as_raw(), expected_uid)
+}
+
+const fn check_peer_uid(peer_uid: u32, expected_uid: u32) -> Result<u32, IpcError> {
+    if peer_uid == expected_uid {
+        Ok(peer_uid)
+    } else {
+        Err(IpcError::UnauthorizedPeer {
+            peer_uid,
+            expected_uid,
+        })
+    }
 }
 
 /// Sends a single [`ControlRequest`] to `path` and awaits its [`ControlResponse`].
@@ -1026,9 +1773,19 @@ pub fn sd_notify_ready(status: &str) {
     sd_notify(&msg);
 }
 
+/// Updates systemd (`NOTIFY_SOCKET`) service status text without changing readiness state.
+pub fn sd_notify_status(status: &str) {
+    let msg = format_sd_notify_status(status);
+    sd_notify(&msg);
+}
+
 /// Notifies systemd (`NOTIFY_SOCKET`) that the daemon is shutting down.
 pub fn sd_notify_stopping() {
     sd_notify("STOPPING=1");
+}
+
+fn format_sd_notify_status(status: &str) -> String {
+    format!("STATUS={status}")
 }
 
 fn read_bounded_line(stream: &UnixStream) -> Result<String, IpcError> {
@@ -1092,8 +1849,26 @@ mod tests {
             PathBuf::from("/run/user/1000/kylver.sock")
         );
         assert_eq!(
+            socket_path_for_display_with_uid(None, Some("wayland-0"), 1042),
+            std::env::temp_dir()
+                .join("kylver-runtime-1042")
+                .join("kylver-wayland-0.sock")
+        );
+        assert_eq!(
+            socket_path_for_display_with_uid(Some(Path::new("")), None, 1042),
+            std::env::temp_dir()
+                .join("kylver-runtime-1042")
+                .join("kylver.sock")
+        );
+        assert_eq!(
+            socket_path_for_display_with_uid(Some(Path::new("   ")), Some("wayland-0"), 1042),
+            std::env::temp_dir()
+                .join("kylver-runtime-1042")
+                .join("kylver-wayland-0.sock")
+        );
+        assert_eq!(
             socket_path_for_display(None, Some("wayland-0")),
-            PathBuf::from("/tmp/kylver-wayland-0.sock")
+            private_fallback_runtime_dir().join("kylver-wayland-0.sock")
         );
         assert_eq!(
             socket_path_for_display(Some(dir), Some("nested/wayland-2")),
@@ -1199,7 +1974,56 @@ mod tests {
                     x: Some(0),
                     y: Some(0),
                     mirror_of: None,
+                    enabled: Some(true),
                 },
+            },
+            ControlRequest::NightLight {
+                command: NightLightCommand::Get,
+            },
+            ControlRequest::NightLight {
+                command: NightLightCommand::On,
+            },
+            ControlRequest::NightLight {
+                command: NightLightCommand::Off,
+            },
+            ControlRequest::NightLight {
+                command: NightLightCommand::Toggle,
+            },
+            ControlRequest::NightLight {
+                command: NightLightCommand::Set {
+                    temperature_k: Some(3800),
+                    mode: Some("auto-solar".to_owned()),
+                    start_minute: Some(21 * 60),
+                    end_minute: Some(7 * 60),
+                    latitude_deg: Some(51.5074),
+                    longitude_deg: Some(-0.1278),
+                    transition_mins: Some(30),
+                },
+            },
+            ControlRequest::Lock {
+                action: LockAction::Lock,
+            },
+            ControlRequest::Lock {
+                action: LockAction::Status,
+            },
+            ControlRequest::Lock {
+                action: LockAction::Wake,
+            },
+            ControlRequest::Dpms {
+                action: DpmsAction::On,
+                output: None,
+            },
+            ControlRequest::Dpms {
+                action: DpmsAction::Off,
+                output: Some("DP-1".to_owned()),
+            },
+            ControlRequest::Dpms {
+                action: DpmsAction::Toggle,
+                output: None,
+            },
+            ControlRequest::Dpms {
+                action: DpmsAction::Status,
+                output: Some("eDP-1".to_owned()),
             },
             ControlRequest::ShellList,
             ControlRequest::ShellShow {
@@ -1217,13 +2041,86 @@ mod tests {
                 args: vec!["apps".to_owned()],
             },
             ControlRequest::ShellReload,
+            ControlRequest::ShellRestart,
             ControlRequest::Settings { page: None },
             ControlRequest::Settings {
                 page: Some("notifications".to_owned()),
             },
             ControlRequest::WorkflowReload,
+            ControlRequest::Input {
+                command: InputCommand::Status,
+            },
+            ControlRequest::Input {
+                command: InputCommand::Devices,
+            },
+            ControlRequest::Input {
+                command: InputCommand::Reload,
+            },
+            ControlRequest::Input {
+                command: InputCommand::LayoutGet,
+            },
+            ControlRequest::Input {
+                command: InputCommand::LayoutNext,
+            },
+            ControlRequest::Input {
+                command: InputCommand::LayoutPrev,
+            },
+            ControlRequest::Input {
+                command: InputCommand::LayoutSet {
+                    target: "de".to_owned(),
+                },
+            },
+            ControlRequest::Input {
+                command: InputCommand::KeyboardSet {
+                    layout: Some("us,de,jp".to_owned()),
+                    variant: Some(",nodeadkeys,".to_owned()),
+                    model: Some("pc105".to_owned()),
+                    options: Some("grp:win_space_toggle".to_owned()),
+                    repeat_delay: Some(250),
+                    repeat_rate: Some(40),
+                },
+            },
+            ControlRequest::Input {
+                command: InputCommand::TouchpadSet {
+                    tap: Some(true),
+                    tap_button_map: Some(TapButtonMap::Lmr),
+                    natural_scroll: Some(true),
+                    click_method: Some(ClickMethod::Clickfinger),
+                    scroll_method: Some(ScrollMethod::TwoFinger),
+                    dwt: Some(true),
+                    accel_speed: Some(0.25),
+                    accel_profile: Some(AccelProfile::Adaptive),
+                    middle_emulation: Some(false),
+                    left_handed: Some(false),
+                    scroll_factor: Some(1.2),
+                },
+            },
+            ControlRequest::Input {
+                command: InputCommand::PointerSet {
+                    accel_speed: Some(-0.2),
+                    accel_profile: Some(AccelProfile::Flat),
+                    natural_scroll: Some(false),
+                    left_handed: Some(false),
+                    middle_emulation: Some(true),
+                    scroll_factor: Some(1.5),
+                },
+            },
+            ControlRequest::Input {
+                command: InputCommand::CursorSet {
+                    theme: Some("Adwaita".to_owned()),
+                    size: Some(32),
+                },
+            },
             ControlRequest::Quit,
         ];
+
+        assert_eq!(LockAction::Lock.as_str(), "lock");
+        assert_eq!(LockAction::Status.as_str(), "status");
+        assert_eq!(LockAction::Wake.as_str(), "wake");
+        assert_eq!(DpmsAction::On.as_str(), "on");
+        assert_eq!(DpmsAction::Off.as_str(), "off");
+        assert_eq!(DpmsAction::Toggle.as_str(), "toggle");
+        assert_eq!(DpmsAction::Status.as_str(), "status");
 
         for req in requests {
             let encoded = serde_json::to_string(&req).expect("serialize request");
@@ -1231,6 +2128,16 @@ mod tests {
                 serde_json::from_str(&encoded).expect("deserialize request");
             assert_eq!(decoded, req);
         }
+
+        assert_eq!(
+            serde_json::to_string(&ControlRequest::ShellRestart).expect("serialize shell-restart"),
+            r#"{"cmd":"shell-restart"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(r#"{"cmd":"shell-restart"}"#)
+                .expect("deserialize shell-restart"),
+            ControlRequest::ShellRestart
+        );
 
         let responses = vec![
             ControlResponse::ok("pong"),
@@ -1274,6 +2181,8 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                maximized: true,
+                urgent: true,
                 geometry: [12, 42, 1260, 1386],
             }],
             outputs: vec![OutputSummary {
@@ -1283,6 +2192,9 @@ mod tests {
                 refresh_mhz: 240_000,
                 scale_120: 120,
                 focused: true,
+                serial: "SN-4242".to_owned(),
+                active_workspace: 2,
+                gamma_controlled: false,
                 available_modes: vec![OutputModeSummary {
                     width: 2560,
                     height: 1440,
@@ -1308,8 +2220,69 @@ mod tests {
                 filter_query: "term".to_owned(),
                 total_window_count: 5,
             }),
+            night_light: Some(NightLightSnapshot {
+                enabled: true,
+                active: true,
+                mode: "auto-solar".to_owned(),
+                effective_kelvin: 4100,
+                target_night_kelvin: 4000,
+                hardware_ctm_active: true,
+                yielded_outputs: vec!["HDMI-A-1".to_owned()],
+                next_transition_unix: Some(1_742_500_000),
+            }),
             compositor_fps: 144,
             compositor_cpu_tenths: 34,
+            shell_ownership_mode: Some("compositor-owned".to_owned()),
+            shell_supervisor_state: Some("running".to_owned()),
+            shell_restart_count: Some(1),
+            xwayland_restart_count: Some(0),
+            locked: true,
+            dpms_on: false,
+            input: InputSnapshot {
+                keyboard: KeyboardLayoutSnapshot {
+                    active_index: 1,
+                    active_name: "German".to_owned(),
+                    active_short_code: "DE".to_owned(),
+                    layouts: vec![
+                        XkbLayoutEntry {
+                            index: 0,
+                            code: "us".to_owned(),
+                            variant: String::new(),
+                            name: "English (US)".to_owned(),
+                            short_code: "US".to_owned(),
+                        },
+                        XkbLayoutEntry {
+                            index: 1,
+                            code: "de".to_owned(),
+                            variant: "nodeadkeys".to_owned(),
+                            name: "German".to_owned(),
+                            short_code: "DE".to_owned(),
+                        },
+                    ],
+                    model: "pc105".to_owned(),
+                    options: "grp:win_space_toggle".to_owned(),
+                    repeat_delay: 250,
+                    repeat_rate: 35,
+                },
+                cursor: CursorSnapshot {
+                    theme: "Adwaita".to_owned(),
+                    size: 24,
+                },
+                devices: vec![InputDeviceSummary {
+                    sysname: "event3".to_owned(),
+                    name: "Logitech MX Master 3S".to_owned(),
+                    kind: "pointer".to_owned(),
+                    vendor_id: 0x046d,
+                    product_id: 0x4082,
+                    tap_supported: false,
+                    natural_scroll_supported: true,
+                    mapped_output: Some("DP-1".to_owned()),
+                }],
+            },
+            keyboard_locks: KeyboardLockState {
+                caps_lock: true,
+                num_lock: false,
+            },
         };
 
         let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");
@@ -1319,6 +2292,11 @@ mod tests {
 
         let inactive = CompositorSnapshot {
             overview: None,
+            night_light: None,
+            shell_ownership_mode: None,
+            shell_supervisor_state: None,
+            shell_restart_count: None,
+            xwayland_restart_count: None,
             ..snapshot
         };
         let inactive_json = serde_json::to_string(&inactive).expect("serialize inactive snapshot");
@@ -1326,9 +2304,59 @@ mod tests {
             !inactive_json.contains("\"overview\""),
             "inactive overview must be omitted from JSON"
         );
+        for omitted_key in [
+            "\"night_light\"",
+            "\"shell_ownership_mode\"",
+            "\"shell_supervisor_state\"",
+            "\"shell_restart_count\"",
+            "\"xwayland_restart_count\"",
+        ] {
+            assert!(
+                !inactive_json.contains(omitted_key),
+                "optional telemetry field {omitted_key} must be omitted when None"
+            );
+        }
         let parsed_inactive: CompositorSnapshot =
             serde_json::from_str(&inactive_json).expect("deserialize inactive snapshot");
         assert_eq!(parsed_inactive, inactive);
+
+        // Legacy CompositorSnapshot and OutputSummary JSON omitting new multi-output / night_light
+        // / lock / dpms / input fields must deserialize cleanly with backwards-compatible defaults.
+        let legacy_json = r#"{
+            "wayland_display": "wayland-1",
+            "active_workspace": 1,
+            "active_layout": "master",
+            "shell_connected": true,
+            "theme_name": "kylver-dark",
+            "roundness_percent": 100,
+            "outputs": [{
+                "name": "DP-1",
+                "width": 1920,
+                "height": 1080
+            }]
+        }"#;
+        let legacy: CompositorSnapshot =
+            serde_json::from_str(legacy_json).expect("deserialize legacy snapshot");
+        assert_eq!(legacy.wayland_display, "wayland-1");
+        assert_eq!(legacy.active_workspace, 1);
+        assert!(legacy.shell_connected);
+        assert_eq!(legacy.night_light, None);
+        assert_eq!(legacy.shell_ownership_mode, None);
+        assert_eq!(legacy.shell_supervisor_state, None);
+        assert_eq!(legacy.shell_restart_count, None);
+        assert_eq!(legacy.xwayland_restart_count, None);
+        assert!(!legacy.locked);
+        assert!(legacy.dpms_on);
+        assert_eq!(legacy.input, InputSnapshot::default());
+        assert_eq!(legacy.input.keyboard.repeat_delay, DEFAULT_REPEAT_DELAY_MS);
+        assert_eq!(legacy.input.keyboard.repeat_rate, DEFAULT_REPEAT_RATE);
+        assert_eq!(legacy.input.cursor.size, DEFAULT_CURSOR_SIZE);
+        assert!(legacy.input.devices.is_empty());
+        assert_eq!(legacy.outputs.len(), 1);
+        assert!(legacy.outputs[0].enabled);
+        assert_eq!(legacy.outputs[0].serial, "");
+        assert_eq!(legacy.outputs[0].active_workspace, 0);
+        assert!(!legacy.outputs[0].gamma_controlled);
     }
 
     #[test]
@@ -1442,16 +2470,33 @@ mod tests {
     #[test]
     fn unix_socket_round_trip_and_stale_socket_cleanup() {
         let temp = tempfile::tempdir().expect("create tempdir");
-        let sock_path = temp.path().join("nested").join("kylver-test.sock");
+        let nested_dir = temp.path().join("nested");
+        let sock_path = nested_dir.join("kylver-test.sock");
 
-        // Plant a stale regular file at the socket path and ensure bind_listener replaces it.
-        fs::create_dir_all(sock_path.parent().expect("parent")).expect("create parent");
-        fs::write(&sock_path, b"stale").expect("write stale file");
+        // Plant a stale Unix socket (listener bound then dropped) and ensure bind_listener replaces it.
+        fs::create_dir_all(&nested_dir).expect("create parent");
+        {
+            let _stale = UnixListener::bind(&sock_path).expect("bind stale socket");
+        }
+        assert!(
+            fs::symlink_metadata(&sock_path)
+                .expect("stale socket metadata")
+                .file_type()
+                .is_socket()
+        );
 
         let listener = bind_listener(&sock_path).expect("bind after stale cleanup");
+        let sock_mode = fs::symlink_metadata(&sock_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "bound IPC socket must be mode 0600");
 
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept client");
+            let uid = verify_peer_uid(&stream).expect("same-UID peer must pass SO_PEERCRED");
+            assert_eq!(uid, rustix::process::geteuid().as_raw());
             let req = read_request(&stream).expect("read request");
             assert_eq!(req, ControlRequest::SwitchWorkspace { id: 4 });
             write_response(&mut stream, &ControlResponse::ok("switched")).expect("write response");
@@ -1463,6 +2508,134 @@ mod tests {
         assert!(resp.is_ok());
 
         server.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn bind_listener_enforces_0700_new_parent_and_0600_socket_modes() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let new_parent = temp.path().join("fresh-runtime");
+        let sock_path = new_parent.join("kylver.sock");
+
+        let _listener = bind_listener(&sock_path).expect("bind in newly created dir");
+        let dir_mode = fs::symlink_metadata(&new_parent)
+            .expect("parent metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let sock_mode = fs::symlink_metadata(&sock_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "newly created parent dir must be mode 0700"
+        );
+        assert_eq!(sock_mode, 0o600, "bound socket must be mode 0600");
+
+        // Also test binding inside a pre-existing 0755 directory (exercises 0700 staging dir + rename path).
+        let shared_dir = temp.path().join("shared-dir");
+        fs::create_dir(&shared_dir).expect("create shared dir");
+        fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755 shared dir");
+        let shared_sock = shared_dir.join("kylver-shared.sock");
+        let shared_listener = bind_listener(&shared_sock).expect("bind in 0755 dir");
+        let shared_mode = fs::symlink_metadata(&shared_sock)
+            .expect("shared socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            shared_mode, 0o600,
+            "renamed staged socket must be mode 0600"
+        );
+        // Ensure the temporary 0700 staging directory was removed cleanly after rename.
+        let entries: Vec<_> = fs::read_dir(&shared_dir)
+            .expect("read shared dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("kylver-shared.sock")]
+        );
+        // Ensure connections to the renamed socket still reach the bound listener.
+        let _client = UnixStream::connect(&shared_sock).expect("connect to staged socket");
+        let (accepted, _) = shared_listener.accept().expect("accept staged connection");
+        assert_eq!(
+            verify_peer_uid(&accepted).expect("staged peercred"),
+            rustix::process::geteuid().as_raw()
+        );
+    }
+
+    #[test]
+    fn bind_listener_refuses_regular_file_and_symlinks() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+
+        // Regular file at socket path must NOT be unlinked or overwritten.
+        let regular_path = temp.path().join("regular.sock");
+        fs::write(&regular_path, b"do-not-delete").expect("write regular file");
+        assert!(matches!(
+            bind_listener(&regular_path),
+            Err(IpcError::Bind { source, .. }) if source.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(
+            fs::read(&regular_path).expect("regular file intact"),
+            b"do-not-delete"
+        );
+
+        // Symlink at socket path (even dangling) must be refused.
+        let symlink_path = temp.path().join("link.sock");
+        std::os::unix::fs::symlink(temp.path().join("nonexistent-target"), &symlink_path)
+            .expect("create dangling symlink");
+        assert!(matches!(
+            bind_listener(&symlink_path),
+            Err(IpcError::Bind { source, .. }) if source.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(
+            fs::symlink_metadata(&symlink_path)
+                .expect("symlink intact")
+                .file_type()
+                .is_symlink()
+        );
+
+        // Symlink as parent directory must be refused.
+        let real_dir = temp.path().join("real-dir");
+        fs::create_dir(&real_dir).expect("create real dir");
+        let parent_link = temp.path().join("link-dir");
+        std::os::unix::fs::symlink(&real_dir, &parent_link).expect("create parent symlink");
+        let under_link = parent_link.join("kylver.sock");
+        assert!(matches!(
+            bind_listener(&under_link),
+            Err(IpcError::Bind { source, .. }) if source.kind() == std::io::ErrorKind::InvalidInput
+        ));
+    }
+
+    #[test]
+    fn verify_peer_uid_accepts_same_uid_and_rejects_mismatch() {
+        let (client, server) = UnixStream::pair().expect("unix stream pair");
+        let my_uid = rustix::process::geteuid().as_raw();
+        assert_eq!(verify_peer_uid(&server).expect("server peercred"), my_uid);
+        assert_eq!(verify_peer_uid(&client).expect("client peercred"), my_uid);
+
+        let mismatch_uid = my_uid.wrapping_add(1);
+        assert!(matches!(
+            check_peer_uid(mismatch_uid, my_uid),
+            Err(IpcError::UnauthorizedPeer {
+                peer_uid,
+                expected_uid,
+            }) if peer_uid == mismatch_uid && expected_uid == my_uid
+        ));
+    }
+
+    #[test]
+    fn legacy_window_summary_json_defaults_maximized_and_urgent_to_false() {
+        let legacy: WindowSummary = serde_json::from_str(
+            r#"{"id":7,"app_id":"foot","title":"sh","workspace_id":1,"focused":true,"floating":false,"fullscreen":false,"geometry":[0,0,800,600]}"#,
+        )
+        .expect("deserialize legacy WindowSummary");
+        assert!(!legacy.maximized);
+        assert!(!legacy.urgent);
     }
 
     #[test]
@@ -1521,5 +2694,35 @@ mod tests {
         let mut buf = [0_u8; 64];
         let n = receiver.recv(&mut buf).expect("recv notify datagram");
         assert_eq!(&buf[..n], b"READY=1\nSTATUS=kylver ready");
+
+        let status_payload = format_sd_notify_status("xwayland ready on :0");
+        sd_notify_to(notify_path.as_os_str(), &status_payload);
+        let n = receiver.recv(&mut buf).expect("recv status datagram");
+        assert_eq!(&buf[..n], b"STATUS=xwayland ready on :0");
+    }
+
+    #[test]
+    fn compositor_snapshot_keyboard_locks_defaults_and_round_trips() {
+        let legacy: CompositorSnapshot =
+            serde_json::from_str(r#"{"wayland_display":"wayland-1","active_workspace":1}"#)
+                .expect("legacy CompositorSnapshot without keyboard_locks");
+        assert_eq!(legacy.keyboard_locks, KeyboardLockState::default());
+        assert!(!legacy.keyboard_locks.caps_lock);
+        assert!(!legacy.keyboard_locks.num_lock);
+
+        let snap = CompositorSnapshot {
+            wayland_display: "wayland-1".to_owned(),
+            keyboard_locks: KeyboardLockState {
+                caps_lock: true,
+                num_lock: false,
+            },
+            ..CompositorSnapshot::default()
+        };
+        let encoded = serde_json::to_string(&snap).expect("serialize snapshot");
+        let decoded: CompositorSnapshot =
+            serde_json::from_str(&encoded).expect("deserialize snapshot");
+        assert_eq!(decoded.keyboard_locks, snap.keyboard_locks);
+        assert!(decoded.keyboard_locks.caps_lock);
+        assert!(!decoded.keyboard_locks.num_lock);
     }
 }

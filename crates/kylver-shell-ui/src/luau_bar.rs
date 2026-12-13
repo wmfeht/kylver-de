@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use kylver_kit::look::KylverLook;
-use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, MonitorCtx};
+use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSource, MonitorCtx};
 use kylver_services::{BarLayoutConfig, BarZone, ServiceSlice};
 use kylver_shell_core::{
     BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, ComponentHost, LogicalRect,
@@ -28,7 +28,7 @@ use crate::bar::status_bar::{
 };
 use crate::luau_renderer::{
     ExtensionActionSink, LuauActionSink, LuauHostTarget, RenderViewCtx, ScaledImagePool,
-    default_image_cache, render_view_node_for,
+    TooltipAnchorCache, default_image_cache, render_view_node_for,
 };
 
 /// Slices subscribed to by [`LuauStatusBar`] so bar extensions refresh on any relevant state update.
@@ -40,6 +40,7 @@ pub const LUAU_BAR_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 pub struct LuauBarExtensions {
     extensions: Arc<Mutex<ExtensionManager>>,
     bar_anchors: Arc<BarAnchorRegistry>,
+    tooltip_anchors: Arc<TooltipAnchorCache>,
     image_pool: Arc<ScaledImagePool>,
     dispatcher: ShellDispatcher,
 }
@@ -64,6 +65,7 @@ impl LuauBarExtensions {
         Self {
             extensions,
             bar_anchors,
+            tooltip_anchors: Arc::new(TooltipAnchorCache::default()),
             image_pool: default_image_cache(),
             dispatcher,
         }
@@ -90,8 +92,12 @@ impl LuauBarExtensions {
 
     /// Returns active [`ExtensionKind::Bar`] extension IDs assigned to `section`, honoring an
     /// explicit [`BarLayoutConfig`] when provided (filtering out unlisted widgets and preserving
-    /// configured zone order) and falling back to manifest default `section` + `priority` when
-    /// `layout` is `None`.
+    /// configured zone order).
+    ///
+    /// When `layout` is `None`, bundled `kylver.*` widgets are placed using
+    /// [`BarLayoutConfig::default_bundled`] (excluding opt-in bundled widgets by default), while
+    /// any user-installed or non-bundled custom bar extensions not listed in `default_bundled()`
+    /// are appended in their manifest-declared `section` ordered by `(priority, id)`.
     #[must_use]
     pub fn extension_ids_for_section_with_layout(
         &self,
@@ -102,17 +108,18 @@ impl LuauBarExtensions {
             .extensions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active_bar_exts: Vec<_> = mgr
+            .list_extensions()
+            .into_iter()
+            .filter(|ext| {
+                ext.status == ExtensionStatus::Active && ext.manifest.has_kind(ExtensionKind::Bar)
+            })
+            .collect();
+        let active_bar_ids: HashSet<&str> =
+            active_bar_exts.iter().map(|ext| ext.id.as_str()).collect();
+        let zone = section_to_bar_zone(section);
+
         if let Some(layout_cfg) = layout {
-            let active_bar_ids: HashSet<String> = mgr
-                .list_extensions()
-                .into_iter()
-                .filter(|ext| {
-                    ext.status == ExtensionStatus::Active
-                        && ext.manifest.has_kind(ExtensionKind::Bar)
-                })
-                .map(|ext| ext.id)
-                .collect();
-            let zone = section_to_bar_zone(section);
             return layout_cfg
                 .zone(zone)
                 .iter()
@@ -120,12 +127,22 @@ impl LuauBarExtensions {
                 .cloned()
                 .collect();
         }
-        let mut matches: Vec<(i64, String)> = mgr
-            .list_extensions()
+
+        let default_layout = BarLayoutConfig::default_bundled();
+        let mut resolved: Vec<String> = default_layout
+            .zone(zone)
+            .iter()
+            .filter(|id| active_bar_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+
+        // Append any active user-installed or non-bundled custom bar extensions not already
+        // placed by `default_bundled()`. Opt-in bundled `kylver.*` extensions are excluded unless
+        // explicitly added to `bar.layout`.
+        let mut custom_matches: Vec<(i64, String)> = active_bar_exts
             .into_iter()
-            .filter(|ext| {
-                ext.status == ExtensionStatus::Active && ext.manifest.has_kind(ExtensionKind::Bar)
-            })
+            .filter(|ext| default_layout.contains(&ext.id).is_none())
+            .filter(|ext| !(ext.source == ManifestSource::Bundled && ext.id.starts_with("kylver.")))
             .filter(|ext| resolve_extension_section(&ext.manifest.defaults) == section)
             .map(|ext| {
                 let prio = ext
@@ -137,8 +154,9 @@ impl LuauBarExtensions {
                 (prio, ext.id)
             })
             .collect();
-        matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        matches.into_iter().map(|(_, id)| id).collect()
+        custom_matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        resolved.extend(custom_matches.into_iter().map(|(_, id)| id));
+        resolved
     }
 
     /// Returns all active [`ExtensionKind::Bar`] extension IDs across every section.
@@ -148,54 +166,19 @@ impl LuauBarExtensions {
     }
 
     /// Returns all active [`ExtensionKind::Bar`] extension IDs across every zone, honoring an
-    /// explicit [`BarLayoutConfig`] when provided.
+    /// explicit [`BarLayoutConfig`] when provided or [`BarLayoutConfig::default_bundled`] plus
+    /// non-bundled/user custom extensions when `layout` is `None`.
     #[must_use]
     pub fn all_bar_extension_ids_with_layout(
         &self,
         layout: Option<&BarLayoutConfig>,
     ) -> Vec<String> {
-        let mgr = self
-            .extensions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(layout_cfg) = layout {
-            let active_bar_ids: HashSet<String> = mgr
-                .list_extensions()
-                .into_iter()
-                .filter(|ext| {
-                    ext.status == ExtensionStatus::Active
-                        && ext.manifest.has_kind(ExtensionKind::Bar)
-                })
-                .map(|ext| ext.id)
-                .collect();
-            let mut ordered = Vec::new();
-            for zone in BarZone::ALL {
-                for id in layout_cfg.zone(zone) {
-                    if active_bar_ids.contains(id.as_str()) {
-                        ordered.push(id.clone());
-                    }
-                }
-            }
-            return ordered;
+        let mut ordered = Vec::new();
+        for zone in BarZone::ALL {
+            let section = bar_zone_to_section(zone);
+            ordered.extend(self.extension_ids_for_section_with_layout(section, layout));
         }
-        let mut ids: Vec<(i64, String)> = mgr
-            .list_extensions()
-            .into_iter()
-            .filter(|ext| {
-                ext.status == ExtensionStatus::Active && ext.manifest.has_kind(ExtensionKind::Bar)
-            })
-            .map(|ext| {
-                let prio = ext
-                    .manifest
-                    .defaults
-                    .get("priority")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0);
-                (prio, ext.id)
-            })
-            .collect();
-        ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        ids.into_iter().map(|(_, id)| id).collect()
+        ordered
     }
 
     /// Builds a [`RightIndicatorsHook`] that renders active `right`-section Luau bar extensions
@@ -221,8 +204,9 @@ impl LuauBarExtensions {
 
     /// Builds a [`ZoneIndicatorsHook`] that renders active Luau bar extensions across all 5 zones
     /// (`Left`, `CenterBegin`, `Center`, `CenterEnd`, `Right`) inside [`crate::bar::StatusBar`],
-    /// honoring `ShellConfig.bar.layout` when present and falling back to manifest `section` +
-    /// `priority` when `bar.layout` is `None`.
+    /// honoring `ShellConfig.bar.layout` when present and falling back to
+    /// [`BarLayoutConfig::default_bundled`] (plus user/non-bundled custom extensions) when
+    /// `bar.layout` is `None`.
     #[must_use]
     pub fn zone_indicators_hook(&self) -> ZoneIndicatorsHook {
         let composer = self.clone();
@@ -325,7 +309,10 @@ impl LuauBarExtensions {
                 ext_id.clone(),
                 Arc::clone(&action_sink),
             )
-            .with_image_pool(Arc::clone(&self.image_pool));
+            .with_image_pool(Arc::clone(&self.image_pool))
+            .with_monitor(Some(monitor_name.clone()), monitor_gid)
+            .with_bar_geometry(bar_thickness, floating_margins, output_size, bleed_px)
+            .with_tooltip_anchors(Arc::clone(&self.tooltip_anchors));
 
             let rendered = render_view_node_for::<S>(&view_node, &render_ctx);
             let anchors = Arc::clone(&self.bar_anchors);
@@ -383,7 +370,8 @@ impl LuauStatusBar {
     #[must_use]
     pub fn for_output(output: &OutputInfo, composer: LuauBarExtensions) -> Self {
         let panel_id = bar_panel_id(&output.connector_name);
-        let fallback = StatusBar::for_output(output);
+        let fallback =
+            StatusBar::for_output(output).with_bar_anchors(Arc::clone(&composer.bar_anchors));
         Self {
             panel_id,
             composer,
@@ -395,7 +383,9 @@ impl LuauStatusBar {
     #[must_use]
     pub fn new(panel_id: impl Into<String>, composer: LuauBarExtensions) -> Self {
         let id = panel_id.into();
-        let fallback = StatusBar::new().with_panel_id(id.clone());
+        let fallback = StatusBar::new()
+            .with_panel_id(id.clone())
+            .with_bar_anchors(Arc::clone(&composer.bar_anchors));
         Self {
             panel_id: id,
             composer,
@@ -482,6 +472,16 @@ const fn section_to_bar_zone(section: BarSection) -> BarZone {
         BarSection::Center => BarZone::Center,
         BarSection::CenterEnd => BarZone::CenterEnd,
         BarSection::Right => BarZone::Right,
+    }
+}
+
+const fn bar_zone_to_section(zone: BarZone) -> BarSection {
+    match zone {
+        BarZone::Left => BarSection::Left,
+        BarZone::CenterBegin => BarSection::CenterBegin,
+        BarZone::Center => BarSection::Center,
+        BarZone::CenterEnd => BarSection::CenterEnd,
+        BarZone::Right => BarSection::Right,
     }
 }
 
@@ -865,6 +865,117 @@ return ext
         assert!(
             xs.windows(2).all(|w| w[0] < w[1]),
             "5-zone widgets must lay out left-to-right across zones: {xs:?}"
+        );
+    }
+
+    #[test]
+    fn default_bar_config_with_all_bundled_extensions_matches_default_bundled_layout() {
+        let bundled_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("extensions");
+
+        let mut mgr =
+            ExtensionManager::with_dirs(Arc::new(NoopHostBridge), Some(bundled_dir.clone()), None);
+        let errs = mgr.discover_and_load();
+        assert!(
+            errs.is_empty(),
+            "all 22 bundled extensions must load: {errs:?}"
+        );
+        assert_eq!(
+            mgr.list_extensions().len(),
+            22,
+            "expected all 22 bundled extensions to be loaded"
+        );
+
+        let default_cfg = kylver_services::BarConfig::default();
+        assert!(default_cfg.layout.is_none());
+        let expected = BarLayoutConfig::default_bundled();
+
+        let mgr = Arc::new(Mutex::new(mgr));
+        let anchors = Arc::new(BarAnchorRegistry::new());
+        let composer = LuauBarExtensions::new(mgr, anchors, ShellDispatcher::noop());
+
+        for zone in BarZone::ALL {
+            let section = bar_zone_to_section(zone);
+            assert_eq!(
+                composer
+                    .extension_ids_for_section_with_layout(section, default_cfg.layout.as_ref()),
+                expected.zone(zone),
+                "zone {zone:?} mismatch with BarConfig::default() (layout = None)"
+            );
+        }
+
+        let all_ids = composer.all_bar_extension_ids_with_layout(default_cfg.layout.as_ref());
+        assert_eq!(all_ids.len(), 11);
+        assert_eq!(
+            composer
+                .extension_ids_for_section_with_layout(BarSection::Right, None)
+                .first()
+                .map(String::as_str),
+            Some("kylver.tray"),
+            "kylver.tray must be first in Right zone by default"
+        );
+        for opt_in in [
+            "kylver.perf",
+            "kylver.monitor",
+            "kylver.capture",
+            "kylver.clipboard",
+            "kylver.emojis",
+            "kylver.theme-picker",
+            "kylver.wallpaper-picker",
+        ] {
+            assert!(
+                !all_ids.iter().any(|id| id == opt_in),
+                "opt-in bundled extension `{opt_in}` must be excluded by default when bar.layout is None"
+            );
+        }
+
+        // A user-installed custom bar extension is preserved cleanly alongside default_bundled().
+        let user_tmp = TempDir::new().expect("user tempdir");
+        let custom_dir = user_tmp.path().join("acme.weather");
+        std::fs::create_dir_all(&custom_dir).expect("mkdir custom");
+        std::fs::write(
+            custom_dir.join("manifest.toml"),
+            r#"
+id = "acme.weather"
+name = "Weather"
+version = "0.1.0"
+kinds = ["bar"]
+[defaults]
+section = "center-end"
+priority = 10
+"#,
+        )
+        .expect("write custom manifest");
+        std::fs::write(
+            custom_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.render_bar() return ui.text("22C") end
+return M
+"#,
+        )
+        .expect("write custom script");
+
+        let mut mgr_with_user = ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            Some(bundled_dir),
+            Some(user_tmp.path().to_path_buf()),
+        );
+        let user_errs = mgr_with_user.discover_and_load();
+        assert!(
+            user_errs.is_empty(),
+            "load errors with user ext: {user_errs:?}"
+        );
+        let composer_with_user = LuauBarExtensions::new(
+            Arc::new(Mutex::new(mgr_with_user)),
+            Arc::new(BarAnchorRegistry::new()),
+            ShellDispatcher::noop(),
+        );
+        assert_eq!(
+            composer_with_user.extension_ids_for_section_with_layout(BarSection::CenterEnd, None),
+            vec!["kylver.indicators".to_owned(), "acme.weather".to_owned()],
+            "user custom bar extensions must be preserved alongside default_bundled()"
         );
     }
 }

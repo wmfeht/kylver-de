@@ -8,6 +8,7 @@
 use std::fmt;
 
 use kylver_core::{Rect, Size, WindowId};
+use serde::{Deserialize, Serialize};
 
 use crate::device::DrmFormatModifier;
 
@@ -20,6 +21,21 @@ const TRANSFORM_EPSILON: f32 = 1e-4;
 
 /// Minimum surface opacity considered fully opaque for Direct Scanout.
 const OPACITY_OPAQUE_THRESHOLD: f32 = 0.999;
+
+/// User-configured asynchronous page-flip (tearing) policy for a display output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TearingPolicy {
+    /// Always synchronize presentation to VBlank (tearing disabled).
+    #[default]
+    Off,
+    /// Allow asynchronous tearing flips during unobstructed fullscreen Direct Scanout when the
+    /// client requests `wp_tearing_control_v1::PresentationHint::Async`.
+    Fullscreen,
+    /// Always allow asynchronous tearing flips during unobstructed fullscreen Direct Scanout
+    /// regardless of the client's `wp_tearing_control_v1` presentation hint.
+    Always,
+}
 
 /// Linux DRM `(fourcc, modifier)` format pair supported by a KMS primary plane or client buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,6 +91,30 @@ pub enum OutputTransform {
     Flipped270,
 }
 
+impl OutputTransform {
+    /// Returns `true` when this transform swaps horizontal and vertical axes (`90°` or `270°`
+    /// rotations, with or without horizontal flip).
+    #[must_use]
+    pub const fn swaps_axes(self) -> bool {
+        matches!(
+            self,
+            Self::Rotate90 | Self::Rotate270 | Self::Flipped90 | Self::Flipped270
+        )
+    }
+
+    /// Converts a quarter-turn integer (`0` = 0°, `1` = 90°, `2` = 180°, `3` = 270°; reduced
+    /// modulo 4) into the corresponding unflipped [`OutputTransform`].
+    #[must_use]
+    pub const fn from_quarter_turns(turns: u8) -> Self {
+        match turns % 4 {
+            1 => Self::Rotate90,
+            2 => Self::Rotate180,
+            3 => Self::Rotate270,
+            _ => Self::Normal,
+        }
+    }
+}
+
 /// Per-output KMS primary plane and hardware scanout capabilities.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputScanoutCaps {
@@ -92,6 +132,11 @@ pub struct OutputScanoutCaps {
     pub has_hardware_cursor: bool,
     /// Whether a software color transform (e.g. Night Light without HW CRTC CTM) is active.
     pub has_ctm_color_override: bool,
+    /// Whether the active DRM driver/surface supports asynchronous page flips
+    /// (`DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP` or legacy `DRM_CAP_ASYNC_PAGE_FLIP`).
+    pub supports_async_flip: bool,
+    /// Per-output user tearing policy (`Off`, `Fullscreen`, or `Always`).
+    pub tearing_policy: TearingPolicy,
 }
 
 impl OutputScanoutCaps {
@@ -145,6 +190,8 @@ pub struct ScanoutCandidateSurface {
     pub has_active_animation_or_crossfade: bool,
     /// Whether the surface committed an explicit acquire sync point that must be honored.
     pub requires_explicit_sync: bool,
+    /// Whether the surface committed `wp_tearing_control_v1::PresentationHint::Async`.
+    pub wants_async_flip: bool,
 }
 
 impl ScanoutCandidateSurface {
@@ -240,6 +287,9 @@ pub enum DirectScanoutFallbackReason {
     UnsupportedFormatOrModifier,
     /// Candidate requires explicit synchronization not supported on this output.
     ExplicitSyncUnavailable,
+    /// Session is currently locked (`ext-session-lock-v1`), forcing GPU compositing so pre-lock
+    /// client framebuffers can never remain scanned out.
+    SessionLocked,
 }
 
 impl fmt::Display for DirectScanoutFallbackReason {
@@ -272,6 +322,7 @@ impl fmt::Display for DirectScanoutFallbackReason {
             Self::ExplicitSyncUnavailable => {
                 f.write_str("candidate requires explicit sync unavailable on this output")
             }
+            Self::SessionLocked => f.write_str("session is locked"),
         }
     }
 }
@@ -287,6 +338,8 @@ pub enum DirectScanoutDecision {
         buffer_id: u64,
         /// Matched KMS primary plane `(fourcc, modifier)` format pair.
         format: ScanoutFormatModifier,
+        /// Whether this scanout frame is eligible for an asynchronous tearing page flip.
+        allow_async_flip: bool,
     },
     /// Fall back to the single-pass `wgpu` compositor pipeline for this frame.
     Composite {
@@ -300,6 +353,18 @@ impl DirectScanoutDecision {
     #[must_use]
     pub const fn is_direct_scanout(&self) -> bool {
         matches!(self, Self::DirectScanout { .. })
+    }
+
+    /// Returns `true` if this decision allows an asynchronous tearing page flip.
+    #[must_use]
+    pub const fn allow_async_flip(&self) -> bool {
+        matches!(
+            self,
+            Self::DirectScanout {
+                allow_async_flip: true,
+                ..
+            }
+        )
     }
 
     /// Returns the structured fallback reason if this decision fell back to compositing.
@@ -365,6 +430,7 @@ impl DirectScanoutStats {
                 buffer_id,
                 format,
                 overlays,
+                allow_async_flip,
             } => {
                 self.scanout_frames = self.scanout_frames.saturating_add(1);
                 let is_multi_plane = !overlays.is_empty();
@@ -376,6 +442,7 @@ impl DirectScanoutStats {
                     window_id: *window_id,
                     buffer_id: *buffer_id,
                     format: *format,
+                    allow_async_flip: *allow_async_flip,
                 });
                 self.last_was_multi_plane = is_multi_plane;
             }
@@ -566,6 +633,9 @@ pub enum MultiPlaneScanoutDecision {
         format: ScanoutFormatModifier,
         /// Distinct hardware overlay plane assignments (empty for primary-only Direct Scanout).
         overlays: Vec<OverlayPlaneAssignment>,
+        /// Whether this scanout frame is eligible for an asynchronous tearing page flip (always
+        /// `false` when any hardware overlay plane is promoted).
+        allow_async_flip: bool,
     },
     /// Fall back to the single-pass `wgpu` compositor pipeline for this frame.
     Composite {
@@ -587,6 +657,18 @@ impl MultiPlaneScanoutDecision {
     #[must_use]
     pub fn is_multi_plane(&self) -> bool {
         matches!(self, Self::DirectScanout { overlays, .. } if !overlays.is_empty())
+    }
+
+    /// Returns `true` if this decision allows an asynchronous tearing page flip.
+    #[must_use]
+    pub const fn allow_async_flip(&self) -> bool {
+        matches!(
+            self,
+            Self::DirectScanout {
+                allow_async_flip: true,
+                ..
+            }
+        )
     }
 
     /// Returns the structured fallback reason if this decision fell back to compositing.
@@ -664,11 +746,15 @@ pub fn evaluate_direct_scanout(
 
     // 3. Evaluate top-most candidate surface.
     match evaluate_primary_candidate(caps, candidates) {
-        Ok((window_id, buffer_id, format)) => DirectScanoutDecision::DirectScanout {
-            window_id,
-            buffer_id,
-            format,
-        },
+        Ok((window_id, buffer_id, format, wants_async_flip)) => {
+            let allow_async_flip = should_allow_async_flip(caps, wants_async_flip, false);
+            DirectScanoutDecision::DirectScanout {
+                window_id,
+                buffer_id,
+                format,
+                allow_async_flip,
+            }
+        }
         Err(reason) => DirectScanoutDecision::Composite { reason },
     }
 }
@@ -819,13 +905,42 @@ pub fn evaluate_multi_plane_scanout(
 
     // 3. Evaluate top-most primary plane candidate surface.
     match evaluate_primary_candidate(caps, candidates) {
-        Ok((window_id, buffer_id, format)) => MultiPlaneScanoutDecision::DirectScanout {
-            window_id,
-            buffer_id,
-            format,
-            overlays,
-        },
+        Ok((window_id, buffer_id, format, wants_async_flip)) => {
+            let allow_async_flip =
+                should_allow_async_flip(caps, wants_async_flip, !overlays.is_empty());
+            MultiPlaneScanoutDecision::DirectScanout {
+                window_id,
+                buffer_id,
+                format,
+                overlays,
+                allow_async_flip,
+            }
+        }
         Err(reason) => MultiPlaneScanoutDecision::Composite { reason },
+    }
+}
+
+/// Determines whether a primary-plane Direct Scanout frame may use an asynchronous tearing flip.
+///
+/// Async flips are only permitted when:
+/// - the output driver advertises async page-flip support (`caps.supports_async_flip`),
+/// - no hardware overlay planes are promoted on the same commit (which conflict with KMS
+///   `DRM_MODE_PAGE_FLIP_ASYNC`), and
+/// - `caps.tearing_policy` is [`TearingPolicy::Always`], or [`TearingPolicy::Fullscreen`] while
+///   the client surface committed `wp_tearing_control_v1::PresentationHint::Async`.
+#[must_use]
+const fn should_allow_async_flip(
+    caps: &OutputScanoutCaps,
+    wants_async_flip: bool,
+    has_promoted_overlays: bool,
+) -> bool {
+    if !caps.supports_async_flip || has_promoted_overlays {
+        return false;
+    }
+    match caps.tearing_policy {
+        TearingPolicy::Off => false,
+        TearingPolicy::Fullscreen => wants_async_flip,
+        TearingPolicy::Always => true,
     }
 }
 
@@ -863,12 +978,13 @@ fn evaluate_global_blockers(
 fn evaluate_primary_candidate(
     caps: &OutputScanoutCaps,
     candidates: &[ScanoutCandidateSurface],
-) -> Result<(WindowId, u64, ScanoutFormatModifier), DirectScanoutFallbackReason> {
+) -> Result<(WindowId, u64, ScanoutFormatModifier, bool), DirectScanoutFallbackReason> {
     let Some(candidate) = candidates.last() else {
         return Err(DirectScanoutFallbackReason::NoCandidate);
     };
 
-    if !covers_output_exact(candidate.rect, caps.output_size) {
+    if !covers_output_exact_for_scale(candidate.rect, caps.output_size, caps.scale, caps.transform)
+    {
         return Err(DirectScanoutFallbackReason::NotFullscreen);
     }
 
@@ -912,7 +1028,12 @@ fn evaluate_primary_candidate(
         return Err(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
     }
 
-    Ok((candidate.window_id, candidate.buffer_id, format))
+    Ok((
+        candidate.window_id,
+        candidate.buffer_id,
+        format,
+        candidate.wants_async_flip,
+    ))
 }
 
 const fn is_promotable_overlay_kind(kind: OverlayBlockerKind) -> bool {
@@ -1057,21 +1178,58 @@ fn augment_overlay_match(
     false
 }
 
+/// Returns the maximum positional/dimensional deviation (in physical pixels) tolerated for exact
+/// fullscreen output coverage at `output_scale`.
+///
+/// For integer scales (`1.0`, `2.0`, `3.0`, …) or invalid scales, returns the strict half-pixel
+/// tolerance (`0.5 px`). For fractional scales (e.g. `1.25`, `1.5`, `1.75`), integer logical
+/// window dimensions (`round(physical / scale)`) mapped back into physical space via
+/// `logical * scale` can legitimately differ from the physical mode by up to `0.5 * scale` px
+/// while a `wp_viewport` client presents a native physical buffer; expanding the dimension
+/// tolerance to `max(0.5, 0.5 * scale + 1e-3)` accepts exact rounded fullscreen geometries while
+/// still rejecting surfaces that are at least 1 logical pixel short.
+#[must_use]
+pub fn fullscreen_tolerance_for_scale(output_scale: f32) -> f32 {
+    if !output_scale.is_finite() || output_scale <= 0.0 {
+        return FULLSCREEN_TOLERANCE_PX;
+    }
+    let is_integer_scale = (output_scale - output_scale.round()).abs() < TRANSFORM_EPSILON;
+    if is_integer_scale {
+        FULLSCREEN_TOLERANCE_PX
+    } else {
+        (0.5 * output_scale + 1e-3).max(FULLSCREEN_TOLERANCE_PX)
+    }
+}
+
 /// Returns `true` if `rect` matches `(0, 0, output_size.width, output_size.height)` within
-/// [`FULLSCREEN_TOLERANCE_PX`] across origin, dimensions, and right/bottom edges. Non-finite
+/// [`FULLSCREEN_TOLERANCE_PX`] at origin for [`OutputTransform::Normal`] (or
+/// [`fullscreen_tolerance_for_scale`] at origin for rotated/flipped transforms, where `pw - scaled`
+/// can shift origin by up to `0.5 * scale` px on rounded fractional modes) and
+/// [`fullscreen_tolerance_for_scale`] across dimensions and right/bottom edges. Non-finite
 /// coordinates or non-positive outputs always return `false`.
-fn covers_output_exact(rect: Rect, output_size: Size) -> bool {
+fn covers_output_exact_for_scale(
+    rect: Rect,
+    output_size: Size,
+    output_scale: f32,
+    transform: OutputTransform,
+) -> bool {
     if output_size.width <= 0 || output_size.height <= 0 {
         return false;
     }
     let out_w = output_size.width as f32;
     let out_h = output_size.height as f32;
-    rect.x.abs() < FULLSCREEN_TOLERANCE_PX
-        && rect.y.abs() < FULLSCREEN_TOLERANCE_PX
-        && (rect.width - out_w).abs() < FULLSCREEN_TOLERANCE_PX
-        && (rect.height - out_h).abs() < FULLSCREEN_TOLERANCE_PX
-        && (rect.x + rect.width - out_w).abs() < FULLSCREEN_TOLERANCE_PX
-        && (rect.y + rect.height - out_h).abs() < FULLSCREEN_TOLERANCE_PX
+    let size_tol = fullscreen_tolerance_for_scale(output_scale);
+    let origin_tol = if transform == OutputTransform::Normal {
+        FULLSCREEN_TOLERANCE_PX
+    } else {
+        size_tol
+    };
+    rect.x.abs() < origin_tol
+        && rect.y.abs() < origin_tol
+        && (rect.width - out_w).abs() < size_tol
+        && (rect.height - out_h).abs() < size_tol
+        && (rect.x + rect.width - out_w).abs() < size_tol
+        && (rect.y + rect.height - out_h).abs() < size_tol
 }
 
 /// Returns `true` if all four components of `rect` are finite.
@@ -1147,7 +1305,7 @@ mod tests {
         HardwareCursorCandidate, HardwareCursorCaps, MultiPlaneScanoutDecision, OutputScanoutCaps,
         OutputTransform, OverlayBlocker, OverlayBlockerKind, OverlayPlaneAssignment,
         OverlayPlaneCaps, OverlayPromotionCandidate, ScanoutCandidateSurface,
-        ScanoutFormatModifier, evaluate_direct_scanout, evaluate_hardware_cursor,
+        ScanoutFormatModifier, TearingPolicy, evaluate_direct_scanout, evaluate_hardware_cursor,
         evaluate_multi_plane_scanout,
     };
     use crate::device::DrmFormatModifier;
@@ -1169,6 +1327,8 @@ mod tests {
             supports_explicit_sync: true,
             has_hardware_cursor: true,
             has_ctm_color_override: false,
+            supports_async_flip: false,
+            tearing_policy: TearingPolicy::Off,
         }
     }
 
@@ -1188,6 +1348,7 @@ mod tests {
             has_subsurfaces_or_popups: false,
             has_active_animation_or_crossfade: false,
             requires_explicit_sync: true,
+            wants_async_flip: false,
         }
     }
 
@@ -1208,6 +1369,7 @@ mod tests {
         let decision = evaluate_direct_scanout(&caps, &[candidate], &[]);
 
         assert!(decision.is_direct_scanout());
+        assert!(!decision.allow_async_flip());
         assert_eq!(decision.fallback_reason(), None);
         assert_eq!(
             decision,
@@ -1215,6 +1377,7 @@ mod tests {
                 window_id: WindowId(101),
                 buffer_id: 777,
                 format: ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, MOD_AMD_TILED),
+                allow_async_flip: false,
             }
         );
 
@@ -1777,6 +1940,7 @@ mod tests {
                 window_id: WindowId(101),
                 buffer_id: 777,
                 format: ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, MOD_AMD_TILED),
+                allow_async_flip: false,
             }
         );
 
@@ -1880,6 +2044,7 @@ mod tests {
             DirectScanoutFallbackReason::ColorTransformRequiresComposite,
             DirectScanoutFallbackReason::UnsupportedFormatOrModifier,
             DirectScanoutFallbackReason::ExplicitSyncUnavailable,
+            DirectScanoutFallbackReason::SessionLocked,
         ];
 
         for reason in reasons {
@@ -2028,6 +2193,7 @@ mod tests {
                 buffer_id: 777,
                 format: ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, MOD_AMD_TILED),
                 overlays: Vec::new(),
+                allow_async_flip: false,
             }
         );
 
@@ -2057,6 +2223,7 @@ mod tests {
                     dst_rect: hud1_rect,
                     format: hud1_cand.format,
                 }],
+                allow_async_flip: false,
             }
         );
 
@@ -2100,6 +2267,7 @@ mod tests {
                         format: toast_cand.format,
                     },
                 ],
+                allow_async_flip: false,
             }
         );
     }
@@ -2340,6 +2508,7 @@ mod tests {
                         format: abgr_cand.format,
                     },
                 ],
+                allow_async_flip: false,
             }
         );
         assert_eq!(stats.total_frames, 2);
@@ -2526,5 +2695,292 @@ mod tests {
         assert_eq!(stats.scanout_frames, 1);
         assert_eq!(stats.multi_plane_overlay_frames, 1);
         assert_eq!(stats.composite_frames, 2);
+    }
+
+    #[test]
+    fn direct_scanout_fractional_scale_tolerance_accepts_rounded_wp_viewport_and_rejects_short() {
+        // 2560x1440 @ 1.5x -> logical 1707x960 -> scaled back to physical 2560.5x1440.0.
+        let mut caps = sample_caps();
+        caps.output_size = Size::new(2560, 1440);
+        caps.scale = 1.5;
+
+        let mut exact_rounded = fullscreen_game_candidate();
+        exact_rounded.rect = Rect::new(0.0, 0.0, 1707.0 * 1.5, 960.0 * 1.5);
+        assert!(
+            evaluate_direct_scanout(&caps, &[exact_rounded], &[]).is_direct_scanout(),
+            "2560x1440 @ 1.5x rounded logical fullscreen (2560.5x1440) must pass Direct Scanout"
+        );
+
+        // One logical pixel narrower (1706 * 1.5 = 2559.0, delta = 1.0 > 0.751) must fail.
+        let mut one_logical_px_short = fullscreen_game_candidate();
+        one_logical_px_short.rect = Rect::new(0.0, 0.0, 1706.0 * 1.5, 960.0 * 1.5);
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[one_logical_px_short], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
+
+        // 3840x2160 @ 1.75x -> logical 2194x1234 -> 3839.5x2159.5 (delta = 0.5 < 0.876).
+        caps.output_size = Size::new(3840, 2160);
+        caps.scale = 1.75;
+        let mut uhd_175 = fullscreen_game_candidate();
+        uhd_175.rect = Rect::new(0.0, 0.0, 2194.0 * 1.75, 1234.0 * 1.75);
+        assert!(
+            evaluate_direct_scanout(&caps, &[uhd_175], &[]).is_direct_scanout(),
+            "3840x2160 @ 1.75x rounded logical fullscreen must pass Direct Scanout"
+        );
+
+        // 1366x768 @ 1.25x -> logical 1093x614 -> 1366.25x767.5 (delta <= 0.5 < 0.626).
+        caps.output_size = Size::new(1366, 768);
+        caps.scale = 1.25;
+        let mut hd_125 = fullscreen_game_candidate();
+        hd_125.rect = Rect::new(0.0, 0.0, 1093.0 * 1.25, 614.0 * 1.25);
+        assert!(
+            evaluate_direct_scanout(&caps, &[hd_125], &[]).is_direct_scanout(),
+            "1366x768 @ 1.25x rounded logical fullscreen must pass Direct Scanout"
+        );
+
+        // Integer scale 2.0x must still enforce strict 0.5px tolerance (1919.5 fails).
+        let mut int_caps = sample_caps();
+        int_caps.scale = 2.0;
+        let mut half_px_short = fullscreen_game_candidate();
+        half_px_short.rect = Rect::new(0.0, 0.0, 1919.5, 1080.0);
+        assert_eq!(
+            evaluate_direct_scanout(&int_caps, &[half_px_short], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::NotFullscreen)
+        );
+    }
+
+    #[test]
+    fn direct_scanout_checks_ctm_override_and_all_eight_output_transforms() {
+        let all_transforms = [
+            OutputTransform::Normal,
+            OutputTransform::Rotate90,
+            OutputTransform::Rotate180,
+            OutputTransform::Rotate270,
+            OutputTransform::Flipped,
+            OutputTransform::Flipped90,
+            OutputTransform::Flipped180,
+            OutputTransform::Flipped270,
+        ];
+
+        for transform in all_transforms {
+            let mut caps = sample_caps();
+            caps.scale = 1.5;
+            caps.transform = transform;
+            let mut cand = fullscreen_game_candidate();
+            cand.buffer_transform = transform;
+            assert!(
+                evaluate_direct_scanout(&caps, std::slice::from_ref(&cand), &[])
+                    .is_direct_scanout(),
+                "matching transform {transform:?} at 1.5x scale must allow Direct Scanout"
+            );
+
+            // Software CTM override forces compositing even when scale/transform match.
+            caps.has_ctm_color_override = true;
+            assert_eq!(
+                evaluate_direct_scanout(&caps, &[cand], &[]).fallback_reason(),
+                Some(DirectScanoutFallbackReason::ColorTransformRequiresComposite),
+                "has_ctm_color_override must force Composite for {transform:?}"
+            );
+        }
+
+        assert!(!OutputTransform::Normal.swaps_axes());
+        assert!(OutputTransform::Rotate90.swaps_axes());
+        assert!(!OutputTransform::Rotate180.swaps_axes());
+        assert!(OutputTransform::Rotate270.swaps_axes());
+        assert!(!OutputTransform::Flipped.swaps_axes());
+        assert!(OutputTransform::Flipped90.swaps_axes());
+        assert!(!OutputTransform::Flipped180.swaps_axes());
+        assert!(OutputTransform::Flipped270.swaps_axes());
+
+        assert_eq!(
+            OutputTransform::from_quarter_turns(0),
+            OutputTransform::Normal
+        );
+        assert_eq!(
+            OutputTransform::from_quarter_turns(1),
+            OutputTransform::Rotate90
+        );
+        assert_eq!(
+            OutputTransform::from_quarter_turns(2),
+            OutputTransform::Rotate180
+        );
+        assert_eq!(
+            OutputTransform::from_quarter_turns(3),
+            OutputTransform::Rotate270
+        );
+        assert_eq!(
+            OutputTransform::from_quarter_turns(5),
+            OutputTransform::Rotate90
+        );
+    }
+
+    #[test]
+    fn direct_scanout_rotated_and_flipped_fractional_outputs_promote_exact_and_reject_offset() {
+        let modes = [
+            // (phys_w, phys_h, scale, logical_w, logical_h)
+            (2560_i32, 1440_i32, 1.5_f32),
+            (3840_i32, 2160_i32, 1.75_f32),
+            (1366_i32, 768_i32, 1.25_f32),
+        ];
+        let transforms = [
+            OutputTransform::Rotate90,
+            OutputTransform::Rotate180,
+            OutputTransform::Rotate270,
+            OutputTransform::Flipped,
+            OutputTransform::Flipped90,
+            OutputTransform::Flipped180,
+            OutputTransform::Flipped270,
+        ];
+
+        for (pw, ph, scale) in modes {
+            for transform in transforms {
+                let (lw, lh) = if transform.swaps_axes() {
+                    (((ph as f32) / scale).round(), ((pw as f32) / scale).round())
+                } else {
+                    (((pw as f32) / scale).round(), ((ph as f32) / scale).round())
+                };
+                let sw = lw * scale;
+                let sh = lh * scale;
+                let pw_f = pw as f32;
+                let ph_f = ph as f32;
+
+                // Map logical fullscreen (0, 0, lw, lh) using Wayland CCW transform.
+                let phys_rect = match transform {
+                    OutputTransform::Normal => Rect::new(0.0, 0.0, sw, sh),
+                    OutputTransform::Rotate90 => Rect::new(0.0, ph_f - sw, sh, sw),
+                    OutputTransform::Rotate180 => Rect::new(pw_f - sw, ph_f - sh, sw, sh),
+                    OutputTransform::Rotate270 => Rect::new(pw_f - sh, 0.0, sh, sw),
+                    OutputTransform::Flipped => Rect::new(pw_f - sw, 0.0, sw, sh),
+                    OutputTransform::Flipped90 => Rect::new(0.0, 0.0, sh, sw),
+                    OutputTransform::Flipped180 => Rect::new(0.0, ph_f - sh, sw, sh),
+                    OutputTransform::Flipped270 => Rect::new(pw_f - sh, ph_f - sw, sh, sw),
+                };
+
+                let mut caps = sample_caps();
+                caps.output_size = Size::new(pw, ph);
+                caps.scale = scale;
+                caps.transform = transform;
+
+                let mut cand = fullscreen_game_candidate();
+                cand.rect = phys_rect;
+                cand.buffer_transform = transform;
+                assert!(
+                    evaluate_direct_scanout(&caps, std::slice::from_ref(&cand), &[])
+                        .is_direct_scanout(),
+                    "{pw}x{ph}@{scale}x {transform:?}: rounded fullscreen {phys_rect:?} must promote"
+                );
+
+                // Shifting origin by 1 logical pixel (= scale physical pixels) must be rejected.
+                let mut shifted_x = cand.clone();
+                shifted_x.rect.x += scale;
+                assert_eq!(
+                    evaluate_direct_scanout(&caps, &[shifted_x], &[]).fallback_reason(),
+                    Some(DirectScanoutFallbackReason::NotFullscreen),
+                    "{pw}x{ph}@{scale}x {transform:?}: 1-logical-px x offset must fail"
+                );
+
+                let mut shifted_y = cand;
+                shifted_y.rect.y += scale;
+                assert_eq!(
+                    evaluate_direct_scanout(&caps, &[shifted_y], &[]).fallback_reason(),
+                    Some(DirectScanoutFallbackReason::NotFullscreen),
+                    "{pw}x{ph}@{scale}x {transform:?}: 1-logical-px y offset must fail"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn allow_async_flip_matrix_covers_policy_capability_hint_and_overlay_conflicts() {
+        let policies = [
+            TearingPolicy::Off,
+            TearingPolicy::Fullscreen,
+            TearingPolicy::Always,
+        ];
+        let planes = [OverlayPlaneCaps {
+            plane_index: 0,
+            formats: vec![ScanoutFormatModifier::new(
+                DRM_FORMAT_ARGB8888,
+                DRM_FORMAT_MOD_LINEAR,
+            )],
+            supports_alpha: true,
+        }];
+        let hud_rect = Rect::new(24.0, 24.0, 180.0, 42.0);
+        let hud_blocker = overlay(OverlayBlockerKind::HudOrOsd, hud_rect);
+        let hud_cand = OverlayPromotionCandidate {
+            panel_id: 77,
+            kind: OverlayBlockerKind::HudOrOsd,
+            rect: hud_rect,
+            blur_px: 0,
+            opacity_u8: u8::MAX,
+            format: ScanoutFormatModifier::new(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR),
+            has_dmabuf: true,
+        };
+
+        for &supports_async_flip in &[false, true] {
+            for &policy in &policies {
+                for &wants_async_flip in &[false, true] {
+                    let mut caps = sample_caps();
+                    caps.supports_async_flip = supports_async_flip;
+                    caps.tearing_policy = policy;
+
+                    let mut cand = fullscreen_game_candidate();
+                    cand.wants_async_flip = wants_async_flip;
+
+                    let expected_primary_only = supports_async_flip
+                        && match policy {
+                            TearingPolicy::Off => false,
+                            TearingPolicy::Fullscreen => wants_async_flip,
+                            TearingPolicy::Always => true,
+                        };
+
+                    let single = evaluate_direct_scanout(&caps, std::slice::from_ref(&cand), &[]);
+                    assert!(single.is_direct_scanout());
+                    assert_eq!(
+                        single.allow_async_flip(),
+                        expected_primary_only,
+                        "single-plane mismatch for supports={supports_async_flip}, policy={policy:?}, wants={wants_async_flip}"
+                    );
+
+                    let multi_no_overlay = evaluate_multi_plane_scanout(
+                        &caps,
+                        &planes,
+                        std::slice::from_ref(&cand),
+                        &[],
+                        &[],
+                    );
+                    assert!(multi_no_overlay.is_direct_scanout());
+                    assert_eq!(
+                        multi_no_overlay.allow_async_flip(),
+                        expected_primary_only,
+                        "multi-plane (no overlay) mismatch for supports={supports_async_flip}, policy={policy:?}, wants={wants_async_flip}"
+                    );
+
+                    // Promoting any hardware overlay plane must suppress async flip while keeping
+                    // zero-copy multi-plane Direct Scanout active.
+                    let multi_with_overlay = evaluate_multi_plane_scanout(
+                        &caps,
+                        &planes,
+                        std::slice::from_ref(&cand),
+                        &[hud_blocker],
+                        &[hud_cand],
+                    );
+                    assert!(multi_with_overlay.is_direct_scanout());
+                    assert!(multi_with_overlay.is_multi_plane());
+                    assert!(
+                        !multi_with_overlay.allow_async_flip(),
+                        "promoted hardware overlay must disable async flip for supports={supports_async_flip}, policy={policy:?}, wants={wants_async_flip}"
+                    );
+
+                    let mut stats = DirectScanoutStats::new();
+                    stats.record_multi_plane(&multi_no_overlay);
+                    assert_eq!(
+                        stats.last_decision.is_some_and(|d| d.allow_async_flip()),
+                        expected_primary_only
+                    );
+                }
+            }
+        }
     }
 }

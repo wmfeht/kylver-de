@@ -25,6 +25,7 @@ rune.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+signal-hook.workspace = true
 smithay.workspace = true
 tokio.workspace = true
 toml.workspace = true

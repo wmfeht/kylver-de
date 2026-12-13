@@ -3,13 +3,18 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget, ControlRequest,
-    DecorationCommand, LauncherAction, MonitorCommand, OverviewAction, ThemeCommand,
-    WallpaperCommand, default_socket_path,
+    DecorationCommand, DpmsAction, InputCommand, LauncherAction, LockAction, MonitorCommand,
+    NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand, default_socket_path,
 };
-use kylver_tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
+use kylver_tokens::{
+    AccelProfile, ClickMethod, MAX_ACCEL_SPEED, MAX_CURSOR_SIZE, MAX_REPEAT_DELAY_MS,
+    MAX_REPEAT_RATE, MAX_ROUNDNESS, MAX_SCROLL_FACTOR, MIN_ACCEL_SPEED, MIN_CURSOR_SIZE,
+    MIN_REPEAT_DELAY_MS, MIN_REPEAT_RATE, MIN_ROUNDNESS, MIN_SCROLL_FACTOR, ScrollMethod,
+    SemanticTokens, TapButtonMap, clamp_roundness,
+};
 
 /// Minimum valid parametric roundness percentage (`0%`, square corners).
 pub const MIN_ROUNDNESS_PERCENT: u16 = 0;
@@ -17,8 +22,14 @@ pub const MIN_ROUNDNESS_PERCENT: u16 = 0;
 /// Maximum valid parametric roundness percentage (`200%`, double base radius).
 pub const MAX_ROUNDNESS_PERCENT: u16 = 200;
 
+/// Minimum supported Night Light color temperature in Kelvin.
+pub const MIN_NIGHT_LIGHT_TEMP_K: u32 = 1700;
+
+/// Maximum supported Night Light color temperature in Kelvin.
+pub const MAX_NIGHT_LIGHT_TEMP_K: u32 = 6500;
+
 /// Native control CLI for the `kylver` Wayland compositor and `kylver-shell`.
-#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[derive(Debug, Clone, PartialEq, Parser)]
 #[command(
     name = "kylverctl",
     version,
@@ -52,15 +63,16 @@ impl Cli {
         self.socket.clone().unwrap_or_else(default_socket_path)
     }
 
-    /// Converts the parsed CLI subcommand into a wire [`ControlRequest`].
+    /// Converts the parsed CLI subcommand into a wire [`ControlRequest`], returning `None` for
+    /// local-only subcommands such as [`Command::Doctor`].
     #[must_use]
-    pub fn to_request(&self) -> ControlRequest {
+    pub fn to_request(&self) -> Option<ControlRequest> {
         self.command.to_request()
     }
 }
 
 /// Top-level `kylverctl` subcommands.
-#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+#[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum Command {
     /// Health-check the running `kylver` compositor.
     Ping,
@@ -138,6 +150,13 @@ pub enum Command {
         command: MonitorSubcommand,
     },
 
+    /// Inspect and configure compositor Night Light color temperature and schedule.
+    NightLight {
+        /// Night Light action to run.
+        #[command(subcommand)]
+        command: NightLightSubcommand,
+    },
+
     /// Inspect and dispatch commands to out-of-process `kylver-shell` panels.
     Shell {
         /// Shell action to run.
@@ -166,15 +185,48 @@ pub enum Command {
         command: CaptureSubcommand,
     },
 
+    /// Lock the session, query session lock status, or wake displays without unlocking.
+    Lock {
+        /// Optional lock subcommand (defaults to locking the session immediately).
+        #[command(subcommand)]
+        command: Option<LockSubcommand>,
+    },
+
+    /// Control display power management (DPMS) on, off, toggle, or status.
+    Dpms {
+        /// Optional output connector name to target (e.g. `DP-1`, `eDP-1`).
+        #[arg(long, global = true, value_name = "NAME", value_parser = parse_non_empty)]
+        output: Option<String>,
+
+        /// DPMS power action to run.
+        #[command(subcommand)]
+        command: DpmsSubcommand,
+    },
+
+    /// Inspect and configure input devices, keyboard layouts, touchpad, pointer, and cursor.
+    Input {
+        /// Input operation to run.
+        #[command(subcommand)]
+        command: InputSubcommand,
+    },
+
     /// Ask the compositor session to shut down cleanly.
     Quit,
+
+    /// Run local environment, asset, packaging, hardware, and live compositor diagnostics.
+    Doctor {
+        /// Treat warnings as failures (exit non-zero on `warn` as well as `fail`).
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+    },
 }
 
 impl Command {
-    /// Translates this CLI subcommand into a protocol [`ControlRequest`].
+    /// Translates this CLI subcommand into a protocol [`ControlRequest`], returning `None` for
+    /// local-only commands handled directly by `kylverctl` (such as [`Self::Doctor`]).
     #[must_use]
-    pub fn to_request(&self) -> ControlRequest {
-        match self {
+    pub fn to_request(&self) -> Option<ControlRequest> {
+        Some(match self {
             Self::Ping => ControlRequest::Ping,
             Self::Status => ControlRequest::Status,
             Self::Workspace { id } => ControlRequest::SwitchWorkspace { id: *id },
@@ -187,12 +239,20 @@ impl Command {
             Self::Decoration { command } => command.to_request(),
             Self::Wallpaper { command } => command.to_request(),
             Self::Monitor { command } => command.to_request(),
+            Self::NightLight { command } => command.to_request(),
             Self::Shell { command } => command.to_request(),
             Self::Settings { page } => ControlRequest::Settings { page: page.clone() },
             Self::Workflow { command } => command.to_request(),
             Self::Capture { command } => command.to_request(),
+            Self::Lock { command } => command.as_ref().map_or(
+                LockSubcommand::Lock.to_request(),
+                LockSubcommand::to_request,
+            ),
+            Self::Dpms { output, command } => command.to_request(output.clone()),
+            Self::Input { command } => command.to_request(),
             Self::Quit => ControlRequest::Quit,
-        }
+            Self::Doctor { .. } => return None,
+        })
     }
 }
 
@@ -730,6 +790,7 @@ impl MonitorSubcommand {
                 x: *x,
                 y: *y,
                 mirror_of: mirror_of.clone(),
+                enabled: None,
             },
         };
         ControlRequest::Monitor { command }
@@ -770,6 +831,203 @@ fn parse_rotation_turns(raw: &str) -> Result<u8, String> {
             "invalid rotation `{other}` (expected 0, 90, 180, or 270)"
         )),
     }
+}
+
+/// Scheduling mode CLI argument for `kylverctl night-light set --mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum NightLightModeArg {
+    /// Disable Night Light.
+    Off,
+    /// Constant nighttime temperature whenever enabled.
+    Manual,
+    /// Fixed daily local-time window (`--start HH:MM --end HH:MM`).
+    Schedule,
+    /// Automatic sunrise/sunset solar ephemeris (`--lat <DEG> --lon <DEG>`).
+    #[value(name = "solar", alias = "auto-solar")]
+    Solar,
+}
+
+impl NightLightModeArg {
+    /// Returns the canonical wire mode string understood by `kylver` IPC.
+    #[must_use]
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Manual => "manual",
+            Self::Schedule => "schedule",
+            Self::Solar => "auto-solar",
+        }
+    }
+}
+
+/// Subcommands under `kylverctl night-light`.
+#[derive(Debug, Clone, PartialEq, Subcommand)]
+pub enum NightLightSubcommand {
+    /// Show current Night Light state, active color temperature, mode, and yielded outputs.
+    #[command(alias = "get")]
+    Status,
+
+    /// Enable Night Light (activating manual mode if previously off).
+    On,
+
+    /// Disable Night Light and smoothly return to neutral 6500K daylight.
+    Off,
+
+    /// Toggle Night Light on or off with a smooth color-temperature ramp.
+    Toggle,
+
+    /// Configure Night Light target color temperature, scheduling mode, times, or coordinates.
+    #[command(arg_required_else_help = true)]
+    Set {
+        /// Nighttime target color temperature in Kelvin (`1700..=6500`, optional trailing `K`).
+        #[arg(long, alias = "temperature", value_name = "KELVIN", value_parser = parse_night_light_temp)]
+        temp: Option<u32>,
+
+        /// Scheduling mode (`manual`, `schedule`, `solar`, or `off`).
+        #[arg(long, value_enum)]
+        mode: Option<NightLightModeArg>,
+
+        /// Schedule start time in 24-hour local `HH:MM` format (e.g. `21:00`).
+        #[arg(long, value_name = "HH:MM", value_parser = parse_hhmm_minute)]
+        start: Option<u16>,
+
+        /// Schedule end time in 24-hour local `HH:MM` format (e.g. `07:00`).
+        #[arg(long, value_name = "HH:MM", value_parser = parse_hhmm_minute)]
+        end: Option<u16>,
+
+        /// Observer latitude in degrees (`-90.0..=90.0`) for `solar` mode.
+        #[arg(long, value_name = "DEG", allow_hyphen_values = true, value_parser = parse_latitude)]
+        lat: Option<f64>,
+
+        /// Observer longitude in degrees (`-180.0..=180.0`) for `solar` mode.
+        #[arg(long, value_name = "DEG", allow_hyphen_values = true, value_parser = parse_longitude)]
+        lon: Option<f64>,
+
+        /// Smooth twilight transition duration in minutes (`0..=720`).
+        #[arg(long, value_name = "MINS", value_parser = clap::value_parser!(u16).range(0..=720))]
+        transition: Option<u16>,
+    },
+}
+
+impl NightLightSubcommand {
+    /// Converts this Night Light subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self) -> ControlRequest {
+        let command = match self {
+            Self::Status => NightLightCommand::Get,
+            Self::On => NightLightCommand::On,
+            Self::Off => NightLightCommand::Off,
+            Self::Toggle => NightLightCommand::Toggle,
+            Self::Set {
+                temp,
+                mode,
+                start,
+                end,
+                lat,
+                lon,
+                transition,
+            } => NightLightCommand::Set {
+                temperature_k: *temp,
+                mode: mode.map(|m| m.as_wire_str().to_owned()),
+                start_minute: *start,
+                end_minute: *end,
+                latitude_deg: *lat,
+                longitude_deg: *lon,
+                transition_mins: *transition,
+            },
+        };
+        ControlRequest::NightLight { command }
+    }
+}
+
+/// Parses a Night Light temperature in Kelvin (`1700..=6500`, accepting an optional trailing `K`).
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not an integer within `1700..=6500`.
+pub fn parse_night_light_temp(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    let numeric = trimmed
+        .strip_suffix('K')
+        .or_else(|| trimmed.strip_suffix('k'))
+        .unwrap_or(trimmed)
+        .trim();
+    if numeric.is_empty() || !numeric.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid color temperature `{raw}` (expected integer in {MIN_NIGHT_LIGHT_TEMP_K}..={MAX_NIGHT_LIGHT_TEMP_K})"
+        ));
+    }
+    let kelvin: u32 = numeric.parse().map_err(|_| {
+        format!(
+            "invalid color temperature `{raw}` (expected integer in {MIN_NIGHT_LIGHT_TEMP_K}..={MAX_NIGHT_LIGHT_TEMP_K})"
+        )
+    })?;
+    if !(MIN_NIGHT_LIGHT_TEMP_K..=MAX_NIGHT_LIGHT_TEMP_K).contains(&kelvin) {
+        return Err(format!(
+            "color temperature must be between {MIN_NIGHT_LIGHT_TEMP_K} and {MAX_NIGHT_LIGHT_TEMP_K} K, got {kelvin}K"
+        ));
+    }
+    Ok(kelvin)
+}
+
+/// Parses a 24-hour local clock time `HH:MM` into minutes since local midnight (`0..1440`).
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not valid `HH:MM` (`00:00..=23:59`).
+pub fn parse_hhmm_minute(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    let Some((hh_str, mm_str)) = trimmed.split_once(':') else {
+        return Err(format!(
+            "invalid time `{raw}` (expected 24-hour HH:MM, e.g. 21:00)"
+        ));
+    };
+    if mm_str.len() != 2
+        || hh_str.is_empty()
+        || hh_str.len() > 2
+        || !hh_str.bytes().all(|b| b.is_ascii_digit())
+        || !mm_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!(
+            "invalid time `{raw}` (expected 24-hour HH:MM, e.g. 21:00)"
+        ));
+    }
+    let hours: u16 = hh_str
+        .parse()
+        .map_err(|_| format!("invalid hour in `{raw}` (expected 00..=23)"))?;
+    let mins: u16 = mm_str
+        .parse()
+        .map_err(|_| format!("invalid minute in `{raw}` (expected 00..=59)"))?;
+    if hours >= 24 || mins >= 60 {
+        return Err(format!(
+            "time `{raw}` out of range (expected 00:00..=23:59)"
+        ));
+    }
+    Ok(hours * 60 + mins)
+}
+
+fn parse_latitude(raw: &str) -> Result<f64, String> {
+    let lat: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid latitude `{raw}` (expected degrees in -90..=90)"))?;
+    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+        return Err(format!(
+            "latitude must be between -90.0 and 90.0 degrees, got `{raw}`"
+        ));
+    }
+    Ok(lat)
+}
+
+fn parse_longitude(raw: &str) -> Result<f64, String> {
+    let lon: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid longitude `{raw}` (expected degrees in -180..=180)"))?;
+    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+        return Err(format!(
+            "longitude must be between -180.0 and 180.0 degrees, got `{raw}`"
+        ));
+    }
+    Ok(lon)
 }
 
 /// Subcommands under `kylverctl shell`.
@@ -816,6 +1074,9 @@ pub enum ShellSubcommand {
 
     /// Ask `kylver-shell` to reload its configuration and extensions.
     Reload,
+
+    /// Reset any open shell supervisor circuit breaker and respawn `kylver-shell`.
+    Restart,
 }
 
 impl ShellSubcommand {
@@ -837,6 +1098,7 @@ impl ShellSubcommand {
                 args: args.clone(),
             },
             Self::Reload => ControlRequest::ShellReload,
+            Self::Restart => ControlRequest::ShellRestart,
         }
     }
 }
@@ -1057,6 +1319,645 @@ impl CaptureSubcommand {
     }
 }
 
+/// Subcommands under `kylverctl lock`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum LockSubcommand {
+    /// Lock the session immediately.
+    Lock,
+
+    /// Query live session lock phase, readiness, and DPMS status.
+    Status,
+
+    /// Wake sleeping displays from DPMS off without unlocking the session.
+    Wake,
+}
+
+impl LockSubcommand {
+    /// Converts this lock subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub const fn to_request(&self) -> ControlRequest {
+        let action = match self {
+            Self::Lock => LockAction::Lock,
+            Self::Status => LockAction::Status,
+            Self::Wake => LockAction::Wake,
+        };
+        ControlRequest::Lock { action }
+    }
+}
+
+/// Subcommands under `kylverctl dpms`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum DpmsSubcommand {
+    /// Power display output(s) on.
+    On,
+
+    /// Power display output(s) off.
+    Off,
+
+    /// Toggle current display power state.
+    Toggle,
+
+    /// Query current display power (DPMS) status.
+    Status,
+}
+
+impl DpmsSubcommand {
+    /// Converts this DPMS subcommand and optional target connector name into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self, output: Option<String>) -> ControlRequest {
+        let action = match self {
+            Self::On => DpmsAction::On,
+            Self::Off => DpmsAction::Off,
+            Self::Toggle => DpmsAction::Toggle,
+            Self::Status => DpmsAction::Status,
+        };
+        ControlRequest::Dpms { action, output }
+    }
+}
+
+/// Touchpad multi-finger tap button map CLI argument (`lrm` or `lmr`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TapButtonMapArg {
+    /// 1 finger = left, 2 fingers = right, 3 fingers = middle.
+    Lrm,
+    /// 1 finger = left, 2 fingers = middle, 3 fingers = right.
+    Lmr,
+}
+
+impl From<TapButtonMapArg> for TapButtonMap {
+    fn from(value: TapButtonMapArg) -> Self {
+        match value {
+            TapButtonMapArg::Lrm => Self::Lrm,
+            TapButtonMapArg::Lmr => Self::Lmr,
+        }
+    }
+}
+
+/// Touchpad clickpad click method CLI argument (`button-areas`, `clickfinger`, or `none`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ClickMethodArg {
+    /// Software button areas along the bottom edge.
+    #[value(name = "button-areas")]
+    ButtonAreas,
+    /// Multi-finger click detection (1 = left, 2 = right, 3 = middle).
+    Clickfinger,
+    /// Disable software click methods.
+    None,
+}
+
+impl From<ClickMethodArg> for ClickMethod {
+    fn from(value: ClickMethodArg) -> Self {
+        match value {
+            ClickMethodArg::ButtonAreas => Self::ButtonAreas,
+            ClickMethodArg::Clickfinger => Self::Clickfinger,
+            ClickMethodArg::None => Self::None,
+        }
+    }
+}
+
+/// Touchpad/pointer scroll method CLI argument (`two-finger`, `edge`, `on-button-down`, or `no-scroll`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ScrollMethodArg {
+    /// Two-finger touchpad scrolling.
+    #[value(name = "two-finger")]
+    TwoFinger,
+    /// Single-finger edge scrolling.
+    Edge,
+    /// Hold a designated button and move pointer to scroll.
+    #[value(name = "on-button-down")]
+    OnButtonDown,
+    /// Disable virtual scrolling.
+    #[value(name = "no-scroll")]
+    NoScroll,
+}
+
+impl From<ScrollMethodArg> for ScrollMethod {
+    fn from(value: ScrollMethodArg) -> Self {
+        match value {
+            ScrollMethodArg::TwoFinger => Self::TwoFinger,
+            ScrollMethodArg::Edge => Self::Edge,
+            ScrollMethodArg::OnButtonDown => Self::OnButtonDown,
+            ScrollMethodArg::NoScroll => Self::NoScroll,
+        }
+    }
+}
+
+/// Pointer/touchpad acceleration profile CLI argument (`adaptive` or `flat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AccelProfileArg {
+    /// Velocity-dependent pointer acceleration.
+    Adaptive,
+    /// Linear 1:1 unaccelerated pointer motion.
+    Flat,
+}
+
+impl From<AccelProfileArg> for AccelProfile {
+    fn from(value: AccelProfileArg) -> Self {
+        match value {
+            AccelProfileArg::Adaptive => Self::Adaptive,
+            AccelProfileArg::Flat => Self::Flat,
+        }
+    }
+}
+
+/// Subcommands under `kylverctl input`.
+#[derive(Debug, Clone, PartialEq, Subcommand)]
+pub enum InputSubcommand {
+    /// Show active keyboard layout, cursor theme/size, and connected input devices.
+    Status,
+
+    /// List connected `libinput` devices with kind, name, USB/PCI IDs, and mapped output.
+    Devices,
+
+    /// Reload `input.toml` layers from disk and re-apply settings live.
+    Reload,
+
+    /// Inspect or switch active XKB keyboard layouts.
+    Layout {
+        /// Keyboard layout action to run.
+        #[command(subcommand)]
+        command: InputLayoutSubcommand,
+    },
+
+    /// Configure keyboard XKB layout/model/options and repeat delay/rate.
+    Keyboard {
+        /// Keyboard configuration action to run.
+        #[command(subcommand)]
+        command: InputKeyboardSubcommand,
+    },
+
+    /// Configure touchpad tapping, natural scrolling, click/scroll methods, DWT, and acceleration.
+    Touchpad {
+        /// Touchpad configuration action to run.
+        #[command(subcommand)]
+        command: InputTouchpadSubcommand,
+    },
+
+    /// Configure external pointer/mouse acceleration, scrolling, and buttons.
+    Pointer {
+        /// Pointer configuration action to run.
+        #[command(subcommand)]
+        command: InputPointerSubcommand,
+    },
+
+    /// Configure cursor theme name and logical size.
+    Cursor {
+        /// Cursor configuration action to run.
+        #[command(subcommand)]
+        command: InputCursorSubcommand,
+    },
+}
+
+impl InputSubcommand {
+    /// Converts this input subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self) -> ControlRequest {
+        let command = match self {
+            Self::Status => InputCommand::Status,
+            Self::Devices => InputCommand::Devices,
+            Self::Reload => InputCommand::Reload,
+            Self::Layout { command } => command.to_command(),
+            Self::Keyboard { command } => command.to_command(),
+            Self::Touchpad { command } => command.to_command(),
+            Self::Pointer { command } => command.to_command(),
+            Self::Cursor { command } => command.to_command(),
+        };
+        ControlRequest::Input { command }
+    }
+}
+
+/// Subcommands under `kylverctl input layout`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum InputLayoutSubcommand {
+    /// Show the active XKB keyboard layout, configured layout slots, and repeat settings.
+    Get,
+
+    /// Cycle forward to the next configured XKB keyboard layout.
+    Next,
+
+    /// Cycle backward to the previous configured XKB keyboard layout.
+    Prev,
+
+    /// Activate a specific XKB keyboard layout by 0-based index or layout code (e.g. `1`, `de`).
+    Set {
+        /// Zero-based layout index or XKB layout code / short code.
+        #[arg(value_name = "TARGET", value_parser = parse_non_empty)]
+        target: String,
+    },
+}
+
+impl InputLayoutSubcommand {
+    /// Converts this input layout subcommand into an [`InputCommand`].
+    #[must_use]
+    pub fn to_command(&self) -> InputCommand {
+        match self {
+            Self::Get => InputCommand::LayoutGet,
+            Self::Next => InputCommand::LayoutNext,
+            Self::Prev => InputCommand::LayoutPrev,
+            Self::Set { target } => InputCommand::LayoutSet {
+                target: target.clone(),
+            },
+        }
+    }
+}
+
+/// Subcommands under `kylverctl input keyboard`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum InputKeyboardSubcommand {
+    /// Update and persist `[keyboard]` settings in `~/.config/kylver/input.toml`.
+    #[command(arg_required_else_help = true)]
+    Set {
+        /// Comma-separated XKB layout codes (e.g. `us,de,jp`).
+        #[arg(long, value_name = "LAYOUTS", value_parser = parse_non_empty)]
+        layout: Option<String>,
+
+        /// Comma-separated XKB layout variants (pass `""` to clear).
+        #[arg(long, value_name = "VARIANTS")]
+        variant: Option<String>,
+
+        /// XKB keyboard model (e.g. `pc105`, or `""` for default).
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+
+        /// Comma-separated XKB options (e.g. `grp:win_space_toggle`, or `""` to clear).
+        #[arg(long, value_name = "OPTIONS")]
+        options: Option<String>,
+
+        /// Key repeat delay in milliseconds (`100..=2000`).
+        #[arg(
+            long = "repeat-delay",
+            value_name = "MS",
+            allow_hyphen_values = true,
+            value_parser = parse_repeat_delay
+        )]
+        repeat_delay: Option<i32>,
+
+        /// Key repeat rate in characters per second (`0..=200`; `0` disables repeat).
+        #[arg(
+            long = "repeat-rate",
+            value_name = "CPS",
+            allow_hyphen_values = true,
+            value_parser = parse_repeat_rate
+        )]
+        repeat_rate: Option<i32>,
+    },
+}
+
+impl InputKeyboardSubcommand {
+    /// Converts this keyboard subcommand into an [`InputCommand`].
+    #[must_use]
+    pub fn to_command(&self) -> InputCommand {
+        match self {
+            Self::Set {
+                layout,
+                variant,
+                model,
+                options,
+                repeat_delay,
+                repeat_rate,
+            } => InputCommand::KeyboardSet {
+                layout: layout.clone(),
+                variant: variant.clone(),
+                model: model.clone(),
+                options: options.clone(),
+                repeat_delay: *repeat_delay,
+                repeat_rate: *repeat_rate,
+            },
+        }
+    }
+}
+
+/// Subcommands under `kylverctl input touchpad`.
+#[derive(Debug, Clone, PartialEq, Subcommand)]
+pub enum InputTouchpadSubcommand {
+    /// Update and persist `[touchpad]` settings in `~/.config/kylver/input.toml`.
+    #[command(arg_required_else_help = true)]
+    Set {
+        /// Enable or disable tap-to-click (`true`/`false`, `on`/`off`).
+        #[arg(long, value_name = "BOOL", action = ArgAction::Set, value_parser = parse_cli_bool)]
+        tap: Option<bool>,
+
+        /// Multi-finger tap button map (`lrm` or `lmr`).
+        #[arg(long = "tap-button-map", value_enum)]
+        tap_button_map: Option<TapButtonMapArg>,
+
+        /// Enable or disable natural scrolling (`true`/`false`, `on`/`off`).
+        #[arg(
+            long = "natural-scroll",
+            value_name = "BOOL",
+            action = ArgAction::Set,
+            value_parser = parse_cli_bool
+        )]
+        natural_scroll: Option<bool>,
+
+        /// Clickpad physical click method (`button-areas`, `clickfinger`, or `none`).
+        #[arg(long = "click-method", value_enum)]
+        click_method: Option<ClickMethodArg>,
+
+        /// Touchpad scroll method (`two-finger`, `edge`, `on-button-down`, or `no-scroll`).
+        #[arg(long = "scroll-method", value_enum)]
+        scroll_method: Option<ScrollMethodArg>,
+
+        /// Enable or disable disable-while-typing (`true`/`false`, `on`/`off`).
+        #[arg(long, value_name = "BOOL", action = ArgAction::Set, value_parser = parse_cli_bool)]
+        dwt: Option<bool>,
+
+        /// Pointer acceleration speed (`-1.0..=1.0`).
+        #[arg(
+            long = "accel-speed",
+            value_name = "F64",
+            allow_hyphen_values = true,
+            value_parser = parse_accel_speed
+        )]
+        accel_speed: Option<f64>,
+
+        /// Pointer acceleration profile (`adaptive` or `flat`).
+        #[arg(long = "accel-profile", value_enum)]
+        accel_profile: Option<AccelProfileArg>,
+
+        /// Enable or disable middle-click emulation (`true`/`false`, `on`/`off`).
+        #[arg(
+            long = "middle-emulation",
+            value_name = "BOOL",
+            action = ArgAction::Set,
+            value_parser = parse_cli_bool
+        )]
+        middle_emulation: Option<bool>,
+
+        /// Enable or disable left-handed button swap (`true`/`false`, `on`/`off`).
+        #[arg(
+            long = "left-handed",
+            value_name = "BOOL",
+            action = ArgAction::Set,
+            value_parser = parse_cli_bool
+        )]
+        left_handed: Option<bool>,
+
+        /// Scroll speed multiplier (`0.1..=10.0`).
+        #[arg(
+            long = "scroll-factor",
+            value_name = "F64",
+            allow_hyphen_values = true,
+            value_parser = parse_scroll_factor
+        )]
+        scroll_factor: Option<f64>,
+    },
+}
+
+impl InputTouchpadSubcommand {
+    /// Converts this touchpad subcommand into an [`InputCommand`].
+    #[must_use]
+    pub fn to_command(&self) -> InputCommand {
+        match self {
+            Self::Set {
+                tap,
+                tap_button_map,
+                natural_scroll,
+                click_method,
+                scroll_method,
+                dwt,
+                accel_speed,
+                accel_profile,
+                middle_emulation,
+                left_handed,
+                scroll_factor,
+            } => InputCommand::TouchpadSet {
+                tap: *tap,
+                tap_button_map: tap_button_map.map(Into::into),
+                natural_scroll: *natural_scroll,
+                click_method: click_method.map(Into::into),
+                scroll_method: scroll_method.map(Into::into),
+                dwt: *dwt,
+                accel_speed: *accel_speed,
+                accel_profile: accel_profile.map(Into::into),
+                middle_emulation: *middle_emulation,
+                left_handed: *left_handed,
+                scroll_factor: *scroll_factor,
+            },
+        }
+    }
+}
+
+/// Subcommands under `kylverctl input pointer`.
+#[derive(Debug, Clone, PartialEq, Subcommand)]
+pub enum InputPointerSubcommand {
+    /// Update and persist `[pointer]` settings in `~/.config/kylver/input.toml`.
+    #[command(arg_required_else_help = true)]
+    Set {
+        /// Pointer acceleration speed (`-1.0..=1.0`).
+        #[arg(
+            long = "accel-speed",
+            value_name = "F64",
+            allow_hyphen_values = true,
+            value_parser = parse_accel_speed
+        )]
+        accel_speed: Option<f64>,
+
+        /// Pointer acceleration profile (`adaptive` or `flat`).
+        #[arg(long = "accel-profile", value_enum)]
+        accel_profile: Option<AccelProfileArg>,
+
+        /// Enable or disable natural scrolling (`true`/`false`, `on`/`off`).
+        #[arg(
+            long = "natural-scroll",
+            value_name = "BOOL",
+            action = ArgAction::Set,
+            value_parser = parse_cli_bool
+        )]
+        natural_scroll: Option<bool>,
+
+        /// Enable or disable left-handed button swap (`true`/`false`, `on`/`off`).
+        #[arg(
+            long = "left-handed",
+            value_name = "BOOL",
+            action = ArgAction::Set,
+            value_parser = parse_cli_bool
+        )]
+        left_handed: Option<bool>,
+
+        /// Enable or disable middle-click emulation (`true`/`false`, `on`/`off`).
+        #[arg(
+            long = "middle-emulation",
+            value_name = "BOOL",
+            action = ArgAction::Set,
+            value_parser = parse_cli_bool
+        )]
+        middle_emulation: Option<bool>,
+
+        /// Scroll speed multiplier (`0.1..=10.0`).
+        #[arg(
+            long = "scroll-factor",
+            value_name = "F64",
+            allow_hyphen_values = true,
+            value_parser = parse_scroll_factor
+        )]
+        scroll_factor: Option<f64>,
+    },
+}
+
+impl InputPointerSubcommand {
+    /// Converts this pointer subcommand into an [`InputCommand`].
+    #[must_use]
+    pub fn to_command(&self) -> InputCommand {
+        match self {
+            Self::Set {
+                accel_speed,
+                accel_profile,
+                natural_scroll,
+                left_handed,
+                middle_emulation,
+                scroll_factor,
+            } => InputCommand::PointerSet {
+                accel_speed: *accel_speed,
+                accel_profile: accel_profile.map(Into::into),
+                natural_scroll: *natural_scroll,
+                left_handed: *left_handed,
+                middle_emulation: *middle_emulation,
+                scroll_factor: *scroll_factor,
+            },
+        }
+    }
+}
+
+/// Subcommands under `kylverctl input cursor`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum InputCursorSubcommand {
+    /// Update and persist `[cursor]` theme name or logical size in `~/.config/kylver/input.toml`.
+    #[command(arg_required_else_help = true)]
+    Set {
+        /// XCursor theme name (e.g. `Adwaita`, `breeze`).
+        #[arg(long, value_name = "NAME", value_parser = parse_non_empty)]
+        theme: Option<String>,
+
+        /// Cursor logical size in pixels (`16..=64`).
+        #[arg(
+            long,
+            value_name = "PX",
+            allow_hyphen_values = true,
+            value_parser = parse_cursor_size
+        )]
+        size: Option<u32>,
+    },
+}
+
+impl InputCursorSubcommand {
+    /// Converts this cursor subcommand into an [`InputCommand`].
+    #[must_use]
+    pub fn to_command(&self) -> InputCommand {
+        match self {
+            Self::Set { theme, size } => InputCommand::CursorSet {
+                theme: theme.clone(),
+                size: *size,
+            },
+        }
+    }
+}
+
+/// Parses a CLI boolean flag value (`true`/`false`, `on`/`off`, `yes`/`no`, `1`/`0`).
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not a recognized boolean literal.
+pub fn parse_cli_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Ok(true),
+        "false" | "off" | "no" | "0" => Ok(false),
+        _ => Err(format!(
+            "invalid boolean `{raw}` (expected `true` or `false`)"
+        )),
+    }
+}
+
+/// Parses and validates a pointer/touchpad acceleration speed in `-1.0..=1.0` (rejecting non-finite
+/// values).
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not a finite float in `-1.0..=1.0`.
+pub fn parse_accel_speed(raw: &str) -> Result<f64, String> {
+    let value: f64 = raw.trim().parse().map_err(|_| {
+        format!(
+            "invalid accel-speed `{raw}` (expected number in {MIN_ACCEL_SPEED}..={MAX_ACCEL_SPEED})"
+        )
+    })?;
+    if !value.is_finite() || !(MIN_ACCEL_SPEED..=MAX_ACCEL_SPEED).contains(&value) {
+        return Err(format!(
+            "accel-speed must be a finite number between {MIN_ACCEL_SPEED} and {MAX_ACCEL_SPEED}, got `{raw}`"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parses and validates a scroll speed multiplier in `0.1..=10.0` (rejecting non-finite values).
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not a finite float in `0.1..=10.0`.
+pub fn parse_scroll_factor(raw: &str) -> Result<f64, String> {
+    let value: f64 = raw.trim().parse().map_err(|_| {
+        format!(
+            "invalid scroll-factor `{raw}` (expected number in {MIN_SCROLL_FACTOR}..={MAX_SCROLL_FACTOR})"
+        )
+    })?;
+    if !value.is_finite() || !(MIN_SCROLL_FACTOR..=MAX_SCROLL_FACTOR).contains(&value) {
+        return Err(format!(
+            "scroll-factor must be a finite number between {MIN_SCROLL_FACTOR} and {MAX_SCROLL_FACTOR}, got `{raw}`"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parses and validates a logical cursor pixel size in `16..=64`.
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not an integer in `16..=64`.
+pub fn parse_cursor_size(raw: &str) -> Result<u32, String> {
+    let value: u32 = raw.trim().parse().map_err(|_| {
+        format!(
+            "invalid cursor size `{raw}` (expected integer in {MIN_CURSOR_SIZE}..={MAX_CURSOR_SIZE})"
+        )
+    })?;
+    if !(MIN_CURSOR_SIZE..=MAX_CURSOR_SIZE).contains(&value) {
+        return Err(format!(
+            "cursor size must be between {MIN_CURSOR_SIZE} and {MAX_CURSOR_SIZE} px, got {value}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parses and validates a keyboard repeat delay in milliseconds (`100..=2000`).
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not an integer in `100..=2000`.
+pub fn parse_repeat_delay(raw: &str) -> Result<i32, String> {
+    let value: i32 = raw.trim().parse().map_err(|_| {
+        format!(
+            "invalid repeat-delay `{raw}` (expected integer in {MIN_REPEAT_DELAY_MS}..={MAX_REPEAT_DELAY_MS})"
+        )
+    })?;
+    if !(MIN_REPEAT_DELAY_MS..=MAX_REPEAT_DELAY_MS).contains(&value) {
+        return Err(format!(
+            "repeat-delay must be between {MIN_REPEAT_DELAY_MS} and {MAX_REPEAT_DELAY_MS} ms, got {value}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parses and validates a keyboard repeat rate in characters per second (`0..=200`).
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not an integer in `0..=200`.
+pub fn parse_repeat_rate(raw: &str) -> Result<i32, String> {
+    let value: i32 = raw.trim().parse().map_err(|_| {
+        format!(
+            "invalid repeat-rate `{raw}` (expected integer in {MIN_REPEAT_RATE}..={MAX_REPEAT_RATE})"
+        )
+    })?;
+    if !(MIN_REPEAT_RATE..=MAX_REPEAT_RATE).contains(&value) {
+        return Err(format!(
+            "repeat-rate must be between {MIN_REPEAT_RATE} and {MAX_REPEAT_RATE} cps, got {value}"
+        ));
+    }
+    Ok(value)
+}
+
 /// Subcommands under `kylverctl capture record`.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum RecordSubcommand {
@@ -1226,37 +2127,56 @@ mod tests {
         let ping = parse(&["ping"]).expect("ping");
         assert!(!ping.json);
         assert_eq!(ping.socket, None);
-        assert_eq!(ping.to_request(), ControlRequest::Ping);
+        assert_eq!(
+            ping.to_request().expect("ipc request"),
+            ControlRequest::Ping
+        );
 
         let status = parse(&["status", "--json"]).expect("status --json");
         assert!(status.json);
-        assert_eq!(status.to_request(), ControlRequest::Status);
+        assert_eq!(
+            status.to_request().expect("ipc request"),
+            ControlRequest::Status
+        );
 
         let status_leading =
             parse(&["--json", "--socket", "/tmp/k.sock", "status"]).expect("leading global flags");
         assert!(status_leading.json);
         assert_eq!(status_leading.socket, Some(PathBuf::from("/tmp/k.sock")));
         assert_eq!(status_leading.socket_path(), PathBuf::from("/tmp/k.sock"));
-        assert_eq!(status_leading.to_request(), ControlRequest::Status);
+        assert_eq!(
+            status_leading.to_request().expect("ipc request"),
+            ControlRequest::Status
+        );
 
         let ws = parse(&["workspace", "3", "--socket", "/run/test.sock"]).expect("workspace 3");
         assert_eq!(ws.socket, Some(PathBuf::from("/run/test.sock")));
-        assert_eq!(ws.to_request(), ControlRequest::SwitchWorkspace { id: 3 });
+        assert_eq!(
+            ws.to_request().expect("ipc request"),
+            ControlRequest::SwitchWorkspace { id: 3 }
+        );
 
         let quit = parse(&["quit"]).expect("quit");
-        assert_eq!(quit.to_request(), ControlRequest::Quit);
+        assert_eq!(
+            quit.to_request().expect("ipc request"),
+            ControlRequest::Quit
+        );
     }
 
     #[test]
     fn parses_all_layout_subcommands() {
         assert_eq!(
-            parse(&["layout", "get"]).expect("layout get").to_request(),
+            parse(&["layout", "get"])
+                .expect("layout get")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::LayoutGet
         );
         assert_eq!(
             parse(&["layout", "set", "dwindle"])
                 .expect("layout set")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::LayoutSet {
                 id: "dwindle".to_owned()
             }
@@ -1264,19 +2184,22 @@ mod tests {
         assert_eq!(
             parse(&["layout", "cycle"])
                 .expect("layout cycle")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::LayoutCycle
         );
         assert_eq!(
             parse(&["layout", "list"])
                 .expect("layout list")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::LayoutList
         );
         assert_eq!(
             parse(&["layout", "cmd", "maximize_column"])
                 .expect("layout cmd no args")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::LayoutCommand {
                 command: "maximize_column".to_owned(),
                 args: BTreeMap::new(),
@@ -1298,7 +2221,8 @@ mod tests {
                 "target=up",
             ])
             .expect("layout cmd typed args")
-            .to_request(),
+            .to_request()
+            .expect("ipc request"),
             ControlRequest::LayoutCommand {
                 command: "set_column_width".to_owned(),
                 args: BTreeMap::from([
@@ -1321,7 +2245,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "toggle"])
                 .expect("overview toggle")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::Toggle,
             }
@@ -1329,7 +2254,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "open"])
                 .expect("overview open")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::Open,
             }
@@ -1337,7 +2263,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "close"])
                 .expect("overview close")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::Close { confirm: true },
             }
@@ -1345,7 +2272,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "close", "--cancel"])
                 .expect("overview close --cancel")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::Close { confirm: false },
             }
@@ -1353,7 +2281,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "filter", "firefox"])
                 .expect("overview filter firefox")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::SetFilter {
                     query: "firefox".to_owned(),
@@ -1363,7 +2292,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "filter", "code oss"])
                 .expect("overview filter multi-word")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::SetFilter {
                     query: "code oss".to_owned(),
@@ -1373,7 +2303,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "filter", ""])
                 .expect("overview filter empty")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::SetFilter {
                     query: String::new(),
@@ -1383,7 +2314,8 @@ mod tests {
         assert_eq!(
             parse(&["overview", "filter"])
                 .expect("overview filter omitted")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Overview {
                 action: OverviewAction::SetFilter {
                     query: String::new(),
@@ -1397,37 +2329,43 @@ mod tests {
         assert_eq!(
             parse(&["window", "list"])
                 .expect("window list")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WindowList
         );
         assert_eq!(
             parse(&["window", "focus", "42"])
                 .expect("window focus")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WindowFocus { id: 42 }
         );
         assert_eq!(
             parse(&["window", "close"])
                 .expect("window close focused")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WindowClose { id: None }
         );
         assert_eq!(
             parse(&["window", "close", "99"])
                 .expect("window close id")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WindowClose { id: Some(99) }
         );
         assert_eq!(
             parse(&["window", "float"])
                 .expect("window float focused")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WindowToggleFloat { id: None }
         );
         assert_eq!(
             parse(&["window", "float", "7"])
                 .expect("window float id")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WindowToggleFloat { id: Some(7) }
         );
     }
@@ -1437,7 +2375,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "toggle"])
                 .expect("launcher toggle")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Toggle,
                 route: None,
@@ -1447,7 +2386,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "toggle", "apps"])
                 .expect("launcher toggle route")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Toggle,
                 route: Some("apps".to_owned()),
@@ -1457,7 +2397,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "show"])
                 .expect("launcher show")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Show,
                 route: None,
@@ -1467,7 +2408,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "show", "windows"])
                 .expect("launcher show route")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Show,
                 route: Some("windows".to_owned()),
@@ -1477,7 +2419,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "close"])
                 .expect("launcher close")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Close,
                 route: None,
@@ -1487,7 +2430,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "refresh"])
                 .expect("launcher refresh")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Refresh,
                 route: None,
@@ -1497,7 +2441,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "pin", "org.mozilla.firefox"])
                 .expect("launcher pin")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Pin,
                 route: None,
@@ -1507,7 +2452,8 @@ mod tests {
         assert_eq!(
             parse(&["launcher", "unpin", "org.mozilla.firefox"])
                 .expect("launcher unpin")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Launcher {
                 action: LauncherAction::Unpin,
                 route: None,
@@ -1516,19 +2462,28 @@ mod tests {
         );
 
         assert_eq!(
-            parse(&["bar", "show"]).expect("bar show").to_request(),
+            parse(&["bar", "show"])
+                .expect("bar show")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Bar {
                 action: BarAction::Show,
             }
         );
         assert_eq!(
-            parse(&["bar", "hide"]).expect("bar hide").to_request(),
+            parse(&["bar", "hide"])
+                .expect("bar hide")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Bar {
                 action: BarAction::Hide,
             }
         );
         assert_eq!(
-            parse(&["bar", "toggle"]).expect("bar toggle").to_request(),
+            parse(&["bar", "toggle"])
+                .expect("bar toggle")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Bar {
                 action: BarAction::Toggle,
             }
@@ -1538,13 +2493,19 @@ mod tests {
     #[test]
     fn parses_all_theme_subcommands_and_roundness_bounds() {
         assert_eq!(
-            parse(&["theme", "get"]).expect("theme get").to_request(),
+            parse(&["theme", "get"])
+                .expect("theme get")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Theme {
                 command: ThemeCommand::Get,
             }
         );
         assert_eq!(
-            parse(&["theme", "list"]).expect("theme list").to_request(),
+            parse(&["theme", "list"])
+                .expect("theme list")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Theme {
                 command: ThemeCommand::List,
             }
@@ -1552,7 +2513,8 @@ mod tests {
         assert_eq!(
             parse(&["wallpaper", "get"])
                 .expect("wallpaper get")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Wallpaper {
                 command: WallpaperCommand::Get,
             }
@@ -1560,7 +2522,8 @@ mod tests {
         assert_eq!(
             parse(&["wallpaper", "list", "--all"])
                 .expect("wallpaper list --all")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Wallpaper {
                 command: WallpaperCommand::List { all: true },
             }
@@ -1568,7 +2531,8 @@ mod tests {
         assert_eq!(
             parse(&["wallpaper", "set", "/tmp/wall.png", "--fit", "contain"])
                 .expect("wallpaper set")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Wallpaper {
                 command: WallpaperCommand::Set {
                     path: "/tmp/wall.png".to_owned(),
@@ -1579,7 +2543,8 @@ mod tests {
         assert_eq!(
             parse(&["wallpaper", "next"])
                 .expect("wallpaper next")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Wallpaper {
                 command: WallpaperCommand::Next,
             }
@@ -1587,7 +2552,8 @@ mod tests {
         assert_eq!(
             parse(&["wallpaper", "picker"])
                 .expect("wallpaper picker")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Wallpaper {
                 command: WallpaperCommand::Picker,
             }
@@ -1595,7 +2561,8 @@ mod tests {
         assert_eq!(
             parse(&["monitor", "list"])
                 .expect("monitor list")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Monitor {
                 command: MonitorCommand::List,
             }
@@ -1603,7 +2570,8 @@ mod tests {
         assert_eq!(
             parse(&["monitor", "get", "DP-1"])
                 .expect("monitor get")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Monitor {
                 command: MonitorCommand::Get {
                     name: Some("DP-1".to_owned()),
@@ -1631,7 +2599,8 @@ mod tests {
                 "0",
             ])
             .expect("monitor set")
-            .to_request(),
+            .to_request()
+            .expect("ipc request"),
             ControlRequest::Monitor {
                 command: MonitorCommand::Set {
                     name: "DP-1".to_owned(),
@@ -1643,13 +2612,15 @@ mod tests {
                     x: Some(0),
                     y: Some(0),
                     mirror_of: None,
+                    enabled: None,
                 },
             }
         );
         assert_eq!(
             parse(&["theme", "reload"])
                 .expect("theme reload")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Theme {
                 command: ThemeCommand::Reload,
             }
@@ -1657,7 +2628,8 @@ mod tests {
         assert_eq!(
             parse(&["theme", "set", "tokyo-night"])
                 .expect("theme set")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Theme {
                 command: ThemeCommand::Set {
                     name: "tokyo-night".to_owned(),
@@ -1676,7 +2648,7 @@ mod tests {
         ] {
             let parsed = parse(&["theme", "roundness", raw]).expect("valid roundness");
             assert_eq!(
-                parsed.to_request(),
+                parsed.to_request().expect("ipc request"),
                 ControlRequest::Theme {
                     command: ThemeCommand::Roundness {
                         percent: expected_percent,
@@ -1708,13 +2680,17 @@ mod tests {
     #[test]
     fn parses_all_shell_subcommands() {
         assert_eq!(
-            parse(&["shell", "list"]).expect("shell list").to_request(),
+            parse(&["shell", "list"])
+                .expect("shell list")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::ShellList
         );
         assert_eq!(
             parse(&["shell", "show", "bar:DP-1"])
                 .expect("shell show")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::ShellShow {
                 id: "bar:DP-1".to_owned(),
             }
@@ -1722,7 +2698,8 @@ mod tests {
         assert_eq!(
             parse(&["shell", "hide", "bar:DP-1"])
                 .expect("shell hide")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::ShellHide {
                 id: "bar:DP-1".to_owned(),
             }
@@ -1730,7 +2707,8 @@ mod tests {
         assert_eq!(
             parse(&["shell", "toggle", "launcher"])
                 .expect("shell toggle")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::ShellToggle {
                 id: "launcher".to_owned(),
             }
@@ -1738,7 +2716,8 @@ mod tests {
         assert_eq!(
             parse(&["shell", "dispatch", "launcher", "toggle"])
                 .expect("shell dispatch no args")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::ShellDispatch {
                 target: "launcher".to_owned(),
                 action: "toggle".to_owned(),
@@ -1751,7 +2730,7 @@ mod tests {
         .expect("shell dispatch with args and trailing --json");
         assert!(dispatch_with_args.json);
         assert_eq!(
-            dispatch_with_args.to_request(),
+            dispatch_with_args.to_request().expect("ipc request"),
             ControlRequest::ShellDispatch {
                 target: "launcher".to_owned(),
                 action: "open".to_owned(),
@@ -1761,9 +2740,33 @@ mod tests {
         assert_eq!(
             parse(&["shell", "reload"])
                 .expect("shell reload")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::ShellReload
         );
+        assert_eq!(
+            parse(&["shell", "restart"])
+                .expect("shell restart")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::ShellRestart
+        );
+    }
+
+    #[test]
+    fn parses_doctor_subcommand_flags() {
+        let bare = parse(&["doctor"]).expect("doctor");
+        assert!(!bare.json);
+        assert_eq!(bare.socket, None);
+        assert_eq!(bare.command, Command::Doctor { strict: false });
+        assert_eq!(bare.to_request(), None);
+
+        let strict_json = parse(&["doctor", "--strict", "--json", "--socket", "/tmp/k.sock"])
+            .expect("doctor --strict --json");
+        assert!(strict_json.json);
+        assert_eq!(strict_json.socket, Some(PathBuf::from("/tmp/k.sock")));
+        assert_eq!(strict_json.command, Command::Doctor { strict: true });
+        assert_eq!(strict_json.to_request(), None);
     }
 
     #[test]
@@ -1771,7 +2774,8 @@ mod tests {
         assert_eq!(
             parse(&["capture", "overlay", "--mode", "video"])
                 .expect("capture overlay")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Capture {
                 action: CaptureAction::Overlay {
                     mode: Some(CaptureOverlayMode::Video),
@@ -1790,7 +2794,8 @@ mod tests {
                 "/tmp/out.png",
             ])
             .expect("capture screenshot region")
-            .to_request(),
+            .to_request()
+            .expect("ipc request"),
             ControlRequest::Capture {
                 action: CaptureAction::Screenshot {
                     target: CaptureTarget::Region {
@@ -1810,7 +2815,8 @@ mod tests {
                 "capture", "record", "start", "--window", "42", "--audio", "both", "--fps", "30",
             ])
             .expect("capture record start")
-            .to_request(),
+            .to_request()
+            .expect("ipc request"),
             ControlRequest::Capture {
                 action: CaptureAction::RecordStart {
                     target: CaptureTarget::Window { id: 42 },
@@ -1824,7 +2830,8 @@ mod tests {
         assert_eq!(
             parse(&["capture", "record", "stop"])
                 .expect("capture record stop")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Capture {
                 action: CaptureAction::RecordStop,
             }
@@ -1832,19 +2839,24 @@ mod tests {
         assert_eq!(
             parse(&["capture", "status"])
                 .expect("capture status")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Capture {
                 action: CaptureAction::Status,
             }
         );
         assert_eq!(
-            parse(&["settings"]).expect("settings bare").to_request(),
+            parse(&["settings"])
+                .expect("settings bare")
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Settings { page: None }
         );
         assert_eq!(
             parse(&["settings", "notifications"])
                 .expect("settings notifications")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::Settings {
                 page: Some("notifications".to_owned()),
             }
@@ -1852,7 +2864,8 @@ mod tests {
         assert_eq!(
             parse(&["workflow", "reload"])
                 .expect("workflow reload")
-                .to_request(),
+                .to_request()
+                .expect("ipc request"),
             ControlRequest::WorkflowReload
         );
     }
@@ -2061,6 +3074,693 @@ mod tests {
             assert!(
                 parse(case).is_err(),
                 "expected parse failure for invalid argv: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_night_light_subcommands_and_rejects_invalid_values() {
+        assert_eq!(
+            parse(&["night-light", "status"])
+                .expect("night-light status")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::NightLight {
+                command: NightLightCommand::Get,
+            }
+        );
+        assert_eq!(
+            parse(&["night-light", "get"])
+                .expect("night-light get alias")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::NightLight {
+                command: NightLightCommand::Get,
+            }
+        );
+        assert_eq!(
+            parse(&["night-light", "on"])
+                .expect("night-light on")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::NightLight {
+                command: NightLightCommand::On,
+            }
+        );
+        assert_eq!(
+            parse(&["night-light", "off"])
+                .expect("night-light off")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::NightLight {
+                command: NightLightCommand::Off,
+            }
+        );
+        assert_eq!(
+            parse(&["night-light", "toggle"])
+                .expect("night-light toggle")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::NightLight {
+                command: NightLightCommand::Toggle,
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "night-light",
+                "set",
+                "--temp",
+                "3400K",
+                "--mode",
+                "schedule",
+                "--start",
+                "21:30",
+                "--end",
+                "06:45",
+                "--transition",
+                "25",
+            ])
+            .expect("night-light set schedule")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::NightLight {
+                command: NightLightCommand::Set {
+                    temperature_k: Some(3400),
+                    mode: Some("schedule".to_owned()),
+                    start_minute: Some(21 * 60 + 30),
+                    end_minute: Some(6 * 60 + 45),
+                    latitude_deg: None,
+                    longitude_deg: None,
+                    transition_mins: Some(25),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "night-light",
+                "set",
+                "--temp",
+                "3200",
+                "--mode",
+                "solar",
+                "--lat",
+                "-33.8688",
+                "--lon",
+                "151.2093",
+            ])
+            .expect("night-light set solar")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::NightLight {
+                command: NightLightCommand::Set {
+                    temperature_k: Some(3200),
+                    mode: Some("auto-solar".to_owned()),
+                    start_minute: None,
+                    end_minute: None,
+                    latitude_deg: Some(-33.8688),
+                    longitude_deg: Some(151.2093),
+                    transition_mins: None,
+                },
+            }
+        );
+
+        let bad_night_light: &[&[&str]] = &[
+            &["night-light"],
+            &["night-light", "set"],
+            &["night-light", "set", "--temp", "1699"],
+            &["night-light", "set", "--temp", "6501"],
+            &["night-light", "set", "--temp", "+3400"],
+            &["night-light", "set", "--temp", "warm"],
+            &["night-light", "set", "--mode", "bogus"],
+            &["night-light", "set", "--start", "24:00"],
+            &["night-light", "set", "--start", "21:60"],
+            &["night-light", "set", "--start", "+9:30"],
+            &["night-light", "set", "--end", "21:+5"],
+            &["night-light", "set", "--end", "9:5"],
+            &["night-light", "set", "--lat", "91.0"],
+            &["night-light", "set", "--lon", "-181.0"],
+            &["night-light", "set", "--transition", "999"],
+        ];
+        for case in bad_night_light {
+            assert!(
+                parse(case).is_err(),
+                "expected parse failure for invalid night-light argv: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_lock_and_dpms_subcommands() {
+        assert_eq!(
+            parse(&["lock"])
+                .expect("bare lock")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Lock {
+                action: LockAction::Lock,
+            }
+        );
+        assert_eq!(
+            parse(&["lock", "lock"])
+                .expect("explicit lock")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Lock {
+                action: LockAction::Lock,
+            }
+        );
+        let lock_status = parse(&["lock", "status", "--json"]).expect("lock status --json");
+        assert!(lock_status.json);
+        assert_eq!(
+            lock_status.to_request().expect("ipc request"),
+            ControlRequest::Lock {
+                action: LockAction::Status,
+            }
+        );
+        assert_eq!(
+            parse(&["lock", "wake"])
+                .expect("lock wake")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Lock {
+                action: LockAction::Wake,
+            }
+        );
+
+        assert_eq!(
+            parse(&["dpms", "on"])
+                .expect("dpms on")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Dpms {
+                action: DpmsAction::On,
+                output: None,
+            }
+        );
+        assert_eq!(
+            parse(&["dpms", "off", "--output", "DP-1"])
+                .expect("dpms off --output DP-1")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Dpms {
+                action: DpmsAction::Off,
+                output: Some("DP-1".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse(&["dpms", "--output", "eDP-1", "toggle"])
+                .expect("dpms --output eDP-1 toggle")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Dpms {
+                action: DpmsAction::Toggle,
+                output: Some("eDP-1".to_owned()),
+            }
+        );
+        let dpms_status =
+            parse(&["dpms", "status", "--output", "HDMI-A-1", "--json"]).expect("dpms status");
+        assert!(dpms_status.json);
+        assert_eq!(
+            dpms_status.to_request().expect("ipc request"),
+            ControlRequest::Dpms {
+                action: DpmsAction::Status,
+                output: Some("HDMI-A-1".to_owned()),
+            }
+        );
+
+        for invalid in [
+            &["dpms"][..],
+            &["dpms", "off", "--output", "   "][..],
+            &["dpms", "invalid"][..],
+            &["lock", "unlock"][..],
+        ] {
+            assert!(
+                parse(invalid).is_err(),
+                "expected parse failure for invalid lock/dpms argv: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_all_input_subcommands_and_translates_requests() {
+        assert_eq!(
+            parse(&["input", "status"])
+                .expect("input status")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::Status,
+            }
+        );
+        assert_eq!(
+            parse(&["input", "devices"])
+                .expect("input devices")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::Devices,
+            }
+        );
+        assert_eq!(
+            parse(&["input", "reload"])
+                .expect("input reload")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::Reload,
+            }
+        );
+
+        // Layout subcommands
+        assert_eq!(
+            parse(&["input", "layout", "get"])
+                .expect("input layout get")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::LayoutGet,
+            }
+        );
+        assert_eq!(
+            parse(&["input", "layout", "next"])
+                .expect("input layout next")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::LayoutNext,
+            }
+        );
+        assert_eq!(
+            parse(&["input", "layout", "prev"])
+                .expect("input layout prev")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::LayoutPrev,
+            }
+        );
+        assert_eq!(
+            parse(&["input", "layout", "set", "de"])
+                .expect("input layout set de")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::LayoutSet {
+                    target: "de".to_owned(),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["input", "layout", "set", "1"])
+                .expect("input layout set 1")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::LayoutSet {
+                    target: "1".to_owned(),
+                },
+            }
+        );
+
+        // Keyboard set
+        assert_eq!(
+            parse(&[
+                "input",
+                "keyboard",
+                "set",
+                "--layout",
+                "us,de,jp",
+                "--variant",
+                ",nodeadkeys,",
+                "--model",
+                "pc105",
+                "--options",
+                "grp:win_space_toggle,caps:escape",
+                "--repeat-delay",
+                "200",
+                "--repeat-rate",
+                "50",
+            ])
+            .expect("input keyboard set all flags")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::KeyboardSet {
+                    layout: Some("us,de,jp".to_owned()),
+                    variant: Some(",nodeadkeys,".to_owned()),
+                    model: Some("pc105".to_owned()),
+                    options: Some("grp:win_space_toggle,caps:escape".to_owned()),
+                    repeat_delay: Some(200),
+                    repeat_rate: Some(50),
+                },
+            }
+        );
+        // Boundary repeat values & clearing options with empty string
+        assert_eq!(
+            parse(&[
+                "input",
+                "keyboard",
+                "set",
+                "--options",
+                "",
+                "--repeat-delay",
+                "100",
+                "--repeat-rate",
+                "0",
+            ])
+            .expect("input keyboard set min bounds")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::KeyboardSet {
+                    layout: None,
+                    variant: None,
+                    model: None,
+                    options: Some(String::new()),
+                    repeat_delay: Some(100),
+                    repeat_rate: Some(0),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "input",
+                "keyboard",
+                "set",
+                "--repeat-delay",
+                "2000",
+                "--repeat-rate",
+                "200",
+            ])
+            .expect("input keyboard set max bounds")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::KeyboardSet {
+                    layout: None,
+                    variant: None,
+                    model: None,
+                    options: None,
+                    repeat_delay: Some(2000),
+                    repeat_rate: Some(200),
+                },
+            }
+        );
+
+        // Touchpad set (all flags + negative accel_speed)
+        assert_eq!(
+            parse(&[
+                "input",
+                "touchpad",
+                "set",
+                "--tap",
+                "true",
+                "--tap-button-map",
+                "lmr",
+                "--natural-scroll",
+                "false",
+                "--click-method",
+                "button-areas",
+                "--scroll-method",
+                "two-finger",
+                "--dwt",
+                "on",
+                "--accel-speed",
+                "-0.35",
+                "--accel-profile",
+                "flat",
+                "--middle-emulation",
+                "yes",
+                "--left-handed",
+                "0",
+                "--scroll-factor",
+                "1.5",
+            ])
+            .expect("input touchpad set all flags")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::TouchpadSet {
+                    tap: Some(true),
+                    tap_button_map: Some(TapButtonMap::Lmr),
+                    natural_scroll: Some(false),
+                    click_method: Some(ClickMethod::ButtonAreas),
+                    scroll_method: Some(ScrollMethod::TwoFinger),
+                    dwt: Some(true),
+                    accel_speed: Some(-0.35),
+                    accel_profile: Some(AccelProfile::Flat),
+                    middle_emulation: Some(true),
+                    left_handed: Some(false),
+                    scroll_factor: Some(1.5),
+                },
+            }
+        );
+
+        // Touchpad alternative enum values
+        assert_eq!(
+            parse(&[
+                "input",
+                "touchpad",
+                "set",
+                "--tap-button-map",
+                "lrm",
+                "--click-method",
+                "clickfinger",
+                "--scroll-method",
+                "edge",
+                "--accel-profile",
+                "adaptive",
+            ])
+            .expect("touchpad enums 1")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::TouchpadSet {
+                    tap: None,
+                    tap_button_map: Some(TapButtonMap::Lrm),
+                    natural_scroll: None,
+                    click_method: Some(ClickMethod::Clickfinger),
+                    scroll_method: Some(ScrollMethod::Edge),
+                    dwt: None,
+                    accel_speed: None,
+                    accel_profile: Some(AccelProfile::Adaptive),
+                    middle_emulation: None,
+                    left_handed: None,
+                    scroll_factor: None,
+                },
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "input",
+                "touchpad",
+                "set",
+                "--click-method",
+                "none",
+                "--scroll-method",
+                "on-button-down",
+            ])
+            .expect("touchpad enums 2")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::TouchpadSet {
+                    tap: None,
+                    tap_button_map: None,
+                    natural_scroll: None,
+                    click_method: Some(ClickMethod::None),
+                    scroll_method: Some(ScrollMethod::OnButtonDown),
+                    dwt: None,
+                    accel_speed: None,
+                    accel_profile: None,
+                    middle_emulation: None,
+                    left_handed: None,
+                    scroll_factor: None,
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["input", "touchpad", "set", "--scroll-method", "no-scroll"])
+                .expect("touchpad no-scroll")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::TouchpadSet {
+                    tap: None,
+                    tap_button_map: None,
+                    natural_scroll: None,
+                    click_method: None,
+                    scroll_method: Some(ScrollMethod::NoScroll),
+                    dwt: None,
+                    accel_speed: None,
+                    accel_profile: None,
+                    middle_emulation: None,
+                    left_handed: None,
+                    scroll_factor: None,
+                },
+            }
+        );
+
+        // Pointer set (all flags + boundary values)
+        assert_eq!(
+            parse(&[
+                "input",
+                "pointer",
+                "set",
+                "--accel-speed",
+                "-1.0",
+                "--accel-profile",
+                "flat",
+                "--natural-scroll",
+                "true",
+                "--left-handed",
+                "true",
+                "--middle-emulation",
+                "false",
+                "--scroll-factor",
+                "0.1",
+            ])
+            .expect("input pointer set min bounds")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::PointerSet {
+                    accel_speed: Some(-1.0),
+                    accel_profile: Some(AccelProfile::Flat),
+                    natural_scroll: Some(true),
+                    left_handed: Some(true),
+                    middle_emulation: Some(false),
+                    scroll_factor: Some(0.1),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "input",
+                "pointer",
+                "set",
+                "--accel-speed",
+                "1.0",
+                "--scroll-factor",
+                "10.0",
+            ])
+            .expect("input pointer set max bounds")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::PointerSet {
+                    accel_speed: Some(1.0),
+                    accel_profile: None,
+                    natural_scroll: None,
+                    left_handed: None,
+                    middle_emulation: None,
+                    scroll_factor: Some(10.0),
+                },
+            }
+        );
+
+        // Cursor set
+        assert_eq!(
+            parse(&[
+                "input", "cursor", "set", "--theme", "Adwaita", "--size", "32"
+            ])
+            .expect("input cursor set")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::CursorSet {
+                    theme: Some("Adwaita".to_owned()),
+                    size: Some(32),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["input", "cursor", "set", "--size", "16"])
+                .expect("input cursor min size")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::CursorSet {
+                    theme: None,
+                    size: Some(16),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["input", "cursor", "set", "--size", "64"])
+                .expect("input cursor max size")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::CursorSet {
+                    theme: None,
+                    size: Some(64),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_input_subcommand_arguments_and_ranges() {
+        let bad_cases: &[&[&str]] = &[
+            &["input"],
+            &["input", "layout"],
+            &["input", "layout", "set"],
+            &["input", "layout", "set", "   "],
+            &["input", "keyboard"],
+            &["input", "keyboard", "set"],
+            &["input", "keyboard", "set", "--layout", "  "],
+            &["input", "keyboard", "set", "--repeat-delay", "99"],
+            &["input", "keyboard", "set", "--repeat-delay", "2001"],
+            &["input", "keyboard", "set", "--repeat-delay", "-10"],
+            &["input", "keyboard", "set", "--repeat-rate", "-1"],
+            &["input", "keyboard", "set", "--repeat-rate", "201"],
+            &["input", "touchpad"],
+            &["input", "touchpad", "set"],
+            &["input", "touchpad", "set", "--tap", "maybe"],
+            &["input", "touchpad", "set", "--tap-button-map", "rlm"],
+            &["input", "touchpad", "set", "--click-method", "invalid"],
+            &[
+                "input",
+                "touchpad",
+                "set",
+                "--scroll-method",
+                "three-finger",
+            ],
+            &["input", "touchpad", "set", "--accel-profile", "linear"],
+            &["input", "touchpad", "set", "--accel-speed", "-1.01"],
+            &["input", "touchpad", "set", "--accel-speed", "1.01"],
+            &["input", "touchpad", "set", "--accel-speed", "NaN"],
+            &["input", "touchpad", "set", "--accel-speed", "inf"],
+            &["input", "touchpad", "set", "--accel-speed", "-inf"],
+            &["input", "touchpad", "set", "--scroll-factor", "0.09"],
+            &["input", "touchpad", "set", "--scroll-factor", "10.01"],
+            &["input", "touchpad", "set", "--scroll-factor", "-1.0"],
+            &["input", "touchpad", "set", "--scroll-factor", "NaN"],
+            &["input", "touchpad", "set", "--scroll-factor", "inf"],
+            &["input", "pointer"],
+            &["input", "pointer", "set"],
+            &["input", "pointer", "set", "--accel-speed", "1.5"],
+            &["input", "pointer", "set", "--accel-speed", "-2.0"],
+            &["input", "pointer", "set", "--accel-speed", "NaN"],
+            &["input", "pointer", "set", "--scroll-factor", "0.0"],
+            &["input", "pointer", "set", "--scroll-factor", "12.0"],
+            &["input", "pointer", "set", "--scroll-factor", "inf"],
+            &["input", "pointer", "set", "--natural-scroll", "nope"],
+            &["input", "cursor"],
+            &["input", "cursor", "set"],
+            &["input", "cursor", "set", "--theme", "   "],
+            &["input", "cursor", "set", "--size", "15"],
+            &["input", "cursor", "set", "--size", "65"],
+            &["input", "cursor", "set", "--size", "0"],
+            &["input", "cursor", "set", "--size", "-24"],
+            &["input", "cursor", "set", "--size", "large"],
+        ];
+
+        for case in bad_cases {
+            assert!(
+                parse(case).is_err(),
+                "expected parse failure for invalid input argv: {case:?}"
             );
         }
     }

@@ -227,7 +227,7 @@ fn kylver_settings_e2e_memfd_render_single_instance_workflow_reload_and_clean_cl
         user_theme_path: Some(config_dir.join("kylver/theme.toml")),
         keybinds_path: Some(keybinds_path.clone()),
         settings_socket_path: Some(settings_sock),
-        spawn_shell: false,
+        shell_ownership: kylver_compositor::ShellOwnershipMode::Disabled,
         ..CompositorConfig::default()
     };
     let handle = spawn_headless(config).expect("spawn headless compositor");
@@ -421,7 +421,7 @@ fn kylver_shell_bar_survives_when_settings_runs_on_memfd_bridge() {
         user_theme_path: Some(config_dir.join("kylver/theme.toml")),
         keybinds_path: Some(keybinds_path),
         settings_socket_path: Some(settings_sock),
-        spawn_shell: false,
+        shell_ownership: kylver_compositor::ShellOwnershipMode::Disabled,
         ..CompositorConfig::default()
     };
     let handle = spawn_headless(config).expect("spawn headless compositor");

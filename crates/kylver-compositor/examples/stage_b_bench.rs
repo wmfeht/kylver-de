@@ -203,6 +203,8 @@ fn bench_suite_1_direct_scanout(rows: &mut Vec<BenchRow>) {
         supports_explicit_sync: true,
         has_hardware_cursor: true,
         has_ctm_color_override: false,
+        supports_async_flip: false,
+        tearing_policy: kylver_gpu::TearingPolicy::Off,
     };
 
     let candidates = [ScanoutCandidateSurface {
@@ -220,6 +222,7 @@ fn bench_suite_1_direct_scanout(rows: &mut Vec<BenchRow>) {
         has_subsurfaces_or_popups: false,
         has_active_animation_or_crossfade: false,
         requires_explicit_sync: true,
+        wants_async_flip: false,
     }];
     let no_blockers: [OverlayBlocker; 0] = [];
 
@@ -859,6 +862,7 @@ fn bench_suite_3_scene_compositor(rows: &mut Vec<BenchRow>) {
         output_height: out_h,
         clear_color: [0.06, 0.07, 0.10, 1.0],
         items: &items,
+        ..SceneFrame::default()
     };
 
     let ctx_ref = panel_host.context();
@@ -1892,6 +1896,8 @@ return Layout
         supports_explicit_sync: true,
         has_hardware_cursor: true,
         has_ctm_color_override: false,
+        supports_async_flip: false,
+        tearing_policy: kylver_gpu::TearingPolicy::Off,
     };
     let samples_5a = measure_samples(WARMUP_ITERS, MEASURED_ITERS, 1, || {
         let dec = scene_host.evaluate_output_scanout(black_box(&state), black_box(&scanout_caps));

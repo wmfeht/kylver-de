@@ -24,6 +24,12 @@ export type HourlyBucket = {
 	sample_count: number,
 }
 
+export type SessionCapabilities = {
+	can_suspend: boolean,
+	can_reboot: boolean,
+	can_poweroff: boolean,
+}
+
 export type PowerState = {
 	config: { [string]: any },
 	show_percentage: boolean,
@@ -33,11 +39,18 @@ export type PowerState = {
 	profiles_available: boolean,
 	active_profile: string,
 	profiles: { string },
+	charge_limit_supported: boolean,
+	charge_limit_writable: boolean,
 	charge_limit_enabled: boolean,
 	charge_limit_percent: number,
+	charge_limit_min_percent: number,
+	charge_limit_max_percent: number,
+	charge_limit_device: string?,
 	top_up_once: boolean,
+	status_message: string?,
 	usage_24h: { HourlyBucket },
 	hovered_bucket_idx: number?,
+	capabilities: SessionCapabilities,
 	panel_open: boolean,
 	panel_open_by_monitor: { [string]: boolean },
 }
@@ -46,12 +59,40 @@ local Panel = {}
 
 local DISCHARGING_GLYPHS = { "󰂎", "󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹" }
 local CHARGING_GLYPHS = { "󰢟", "󰢜", "󰂆", "󰂇", "󰂈", "󰢝", "󰂉", "󰢞", "󰂊", "󰂋", "󰂅" }
+local CHARGE_LIMIT_PRESETS = { 60, 80, 90 }
+local CHARGE_LIMIT_READONLY_HINT = "Hardware supports charge limit; configure udev permissions to edit"
 
 local PROFILE_META: { [string]: { label: string, icon: string } } = {
 	["power-saver"] = { label = "Power Saver", icon = "󰌪" },
 	["balanced"] = { label = "Balanced", icon = "󰊚" },
 	["performance"] = { label = "Performance", icon = "󰓅" },
 }
+
+type SessionActionSpec = {
+	action: SessionPowerAction,
+	glyph: string,
+	label: string,
+	danger: boolean,
+}
+
+local SESSION_ACTIONS: { SessionActionSpec } = {
+	{ action = "lock", glyph = "󰌾", label = "Lock", danger = false },
+	{ action = "suspend", glyph = "󰤄", label = "Suspend", danger = false },
+	{ action = "logout", glyph = "󰍃", label = "Log Out", danger = false },
+	{ action = "reboot", glyph = "󰜉", label = "Reboot", danger = false },
+	{ action = "shutdown", glyph = "󰐥", label = "Shut Down", danger = true },
+}
+
+local function is_session_action_enabled(caps: SessionCapabilities, action: SessionPowerAction): boolean
+	if action == "suspend" then
+		return caps.can_suspend == true
+	elseif action == "reboot" then
+		return caps.can_reboot == true
+	elseif action == "shutdown" then
+		return caps.can_poweroff == true
+	end
+	return true
+end
 
 function Panel.is_charging(batt_state: string): boolean
 	return batt_state == "charging" or batt_state == "pending-charge"
@@ -98,15 +139,18 @@ end
 function Panel.status_phrase(state: PowerState): string
 	local b = state.battery
 	if not b.is_present then
-		local meta = PROFILE_META[state.active_profile]
-		return if meta ~= nil then meta.label else state.active_profile
+		if state.profiles_available and #state.profiles > 0 then
+			local meta = PROFILE_META[state.active_profile]
+			return if meta ~= nil then meta.label else state.active_profile
+		end
+		return "Desktop / AC Power"
 	end
 	if b.state == "charging" then
 		return "Charging"
 	elseif b.state == "fully-charged" then
 		return "Fully charged"
 	elseif b.state == "pending-charge" then
-		if state.charge_limit_enabled then
+		if state.charge_limit_supported and state.charge_limit_enabled then
 			return string.format("Plugged in (%d%% limit)", state.charge_limit_percent)
 		end
 		return "Plugged in"
@@ -120,7 +164,10 @@ end
 
 function Panel.bar_tooltip(state: PowerState): string
 	if not state.battery.is_present then
-		return "Power profile: " .. Panel.status_phrase(state)
+		if state.profiles_available and #state.profiles > 0 then
+			return "Power profile: " .. Panel.status_phrase(state)
+		end
+		return "Power & Session"
 	end
 	local pct = math.floor(math.clamp(state.battery.percentage or 0, 0, 100) + 0.5)
 	local phrase = Panel.status_phrase(state)
@@ -196,7 +243,7 @@ function Panel.build_usage_chart(state: PowerState, width: number, height: numbe
 		)
 	end
 
-	if state.charge_limit_enabled and state.charge_limit_percent > 0 then
+	if state.charge_limit_supported and state.charge_limit_enabled and state.charge_limit_percent > 0 then
 		local ly = pad_top + plot_h * (1 - math.clamp(state.charge_limit_percent, 0, 100) / 100)
 		table.insert(
 			ops,
@@ -320,6 +367,63 @@ function Panel.build_usage_chart(state: PowerState, width: number, height: numbe
 	})
 end
 
+function Panel.build_session_footer(state: PowerState, panel_width: number): ViewNode
+	local btn_gap = 6
+	local btn_count = #SESSION_ACTIONS
+	local btn_w = math.max(36, math.floor((panel_width - btn_gap * (btn_count - 1)) / btn_count))
+	local buttons: { ViewNode } = {}
+
+	for _, item in ipairs(SESSION_ACTIONS) do
+		local enabled = is_session_action_enabled(state.capabilities, item.action)
+		local tip = if enabled then item.label else (item.label .. " unavailable")
+		local variant: ButtonVariant = if item.danger and enabled then "danger" else "default"
+		local action_payload: JsonObject = { action = item.action }
+		local on_press: ActionRef? = if enabled then ui.action("session_action", action_payload) else nil
+
+		table.insert(
+			buttons,
+			ui.button({
+				key = "power_session_" .. item.action,
+				label = "",
+				icon = item.glyph,
+				variant = variant,
+				disabled = not enabled,
+				width = btn_w,
+				height = 32,
+				justify = "center",
+				tooltip = tip,
+				on_press = on_press,
+			})
+		)
+	end
+
+	return ui.row({
+		key = "power_session_strip",
+		width = panel_width,
+		gap = btn_gap,
+		align = "center",
+		justify = "space-between",
+	}, buttons)
+end
+
+local function build_charge_limit_preset_options(min_pct: number, max_pct: number): { ChoiceOption }
+	local lo = math.clamp(math.floor(min_pct + 0.5), 1, 100)
+	local hi = math.clamp(math.floor(max_pct + 0.5), lo, 100)
+	local seen: { [number]: boolean } = {}
+	local options: { ChoiceOption } = {}
+	for _, raw_preset in ipairs(CHARGE_LIMIT_PRESETS) do
+		local pct = math.clamp(raw_preset, lo, hi)
+		if not seen[pct] then
+			seen[pct] = true
+			table.insert(options, {
+				value = tostring(pct),
+				label = string.format("%d%%", pct),
+			})
+		end
+	end
+	return options
+end
+
 function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 330
 	local panel_width = math.max(220, raw_width)
@@ -327,17 +431,20 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 	local stat_gap = 8
 	local half_w = math.floor((panel_width - stat_gap) / 2)
 
+	local has_profiles = state.profiles_available or #state.profiles > 0
 	local available_profiles = if #state.profiles > 0
 		then state.profiles
 		else { "power-saver", "balanced", "performance" }
 	local profile_options: { ChoiceOption } = {}
-	for _, prof in ipairs(available_profiles) do
-		local meta = PROFILE_META[prof]
-		table.insert(profile_options, {
-			value = prof,
-			label = if meta then meta.label else prof,
-			icon = if meta then meta.icon else nil,
-		})
+	if has_profiles then
+		for _, prof in ipairs(available_profiles) do
+			local meta = PROFILE_META[prof]
+			table.insert(profile_options, {
+				value = prof,
+				label = if meta then meta.label else prof,
+				icon = if meta then meta.icon else nil,
+			})
+		end
 	end
 
 	local children: { ViewNode } = {}
@@ -352,7 +459,7 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 		local time_label = if charging then "Time to full" else "Time left"
 		local time_secs = if charging then b.time_to_full else b.time_to_empty
 		local time_value = Panel.format_duration(time_secs)
-		local charge_limit_fraction: number? = if state.charge_limit_enabled
+		local charge_limit_fraction: number? = if state.charge_limit_supported and state.charge_limit_enabled
 			then math.clamp(state.charge_limit_percent / 100, 0, 1)
 			else nil
 
@@ -403,52 +510,117 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 		)
 		table.insert(children, ui.section_header({ width = panel_width, title = "Last 24 Hours" }))
 		table.insert(children, Panel.build_usage_chart(state, chart_width, 106))
-		table.insert(children, ui.separator({ width = panel_width }))
-		table.insert(
-			children,
-			ui.toggle({
-				key = "charge_limit_toggle",
-				label = string.format("Battery Saver (%d%% limit)", state.charge_limit_percent),
-				description = "Cap charging threshold to preserve battery health",
-				checked = state.charge_limit_enabled,
-				on_change = "toggle_charge_limit",
-			})
-		)
-		table.insert(
-			children,
-			ui.toggle({
-				key = "top_up_once_toggle",
-				label = "Top up to 100% once",
-				description = "Temporarily charge to 100% for the current cycle",
-				checked = state.top_up_once,
-				disabled = not state.charge_limit_enabled,
-				on_change = "top_up_once",
-			})
-		)
 	else
 		table.insert(
 			children,
 			ui.panel_hero({
 				key = "power_hero",
-				icon = Panel.profile_glyph(state.active_profile),
+				icon = if has_profiles then Panel.profile_glyph(state.active_profile) else "󰐥",
 				icon_size = 24,
-				title = "Power Profile",
+				title = if has_profiles then "Power Profile" else "Power & Session",
 				subtitle = "Desktop / AC Power",
 			})
 		)
 	end
 
-	table.insert(children, ui.section_header({ width = panel_width, title = "Power Profile" }))
-	table.insert(
-		children,
-		ui.segmented({
-			key = "power_profile_picker",
-			width = panel_width,
-			selected = state.active_profile,
-			options = profile_options,
-			on_change = "set_power_profile",
-		})
-	)
+	if state.charge_limit_supported then
+		local writable = state.charge_limit_writable == true
+		local saver_desc = if writable
+			then "Cap charging threshold to preserve battery health"
+			else CHARGE_LIMIT_READONLY_HINT
+		local top_up_desc = if writable
+			then "Temporarily charge to 100% for the current cycle"
+			else CHARGE_LIMIT_READONLY_HINT
+		local can_toggle_top_up = writable and (state.charge_limit_enabled or state.top_up_once)
+
+		table.insert(children, ui.separator({ key = "charge_limit_separator", width = panel_width }))
+		table.insert(
+			children,
+			ui.toggle({
+				key = "charge_limit_toggle",
+				label = string.format("Battery Saver (%d%% limit)", state.charge_limit_percent),
+				description = saver_desc,
+				checked = state.charge_limit_enabled,
+				disabled = not writable,
+				on_change = if writable then "toggle_charge_limit" else nil,
+			})
+		)
+		if state.charge_limit_enabled then
+			local preset_options =
+				build_charge_limit_preset_options(state.charge_limit_min_percent, state.charge_limit_max_percent)
+			table.insert(
+				children,
+				ui.segmented({
+					key = "charge_limit_presets",
+					width = panel_width,
+					selected = tostring(math.floor(state.charge_limit_percent + 0.5)),
+					options = preset_options,
+					disabled = not writable,
+					on_change = if writable then "set_charge_limit_percent" else nil,
+				})
+			)
+		end
+		table.insert(
+			children,
+			ui.toggle({
+				key = "top_up_once_toggle",
+				label = "Top up to 100% once",
+				description = top_up_desc,
+				checked = state.top_up_once,
+				disabled = not can_toggle_top_up,
+				on_change = if can_toggle_top_up then "top_up_once" else nil,
+			})
+		)
+	end
+
+	local status_msg = state.status_message
+	if type(status_msg) == "string" and status_msg ~= "" then
+		table.insert(
+			children,
+			ui.row({
+				key = "power_status_banner",
+				width = panel_width,
+				align = "center",
+				gap = 6,
+				padding = { v = 6, h = 10 },
+				bg = "urgent.bg",
+				border_color = "urgent",
+				border_width = 1,
+				radius = 6,
+			}, {
+				ui.icon({ glyph = "󰀦", size = 13, color = "urgent" }),
+				ui.text(status_msg, {
+					key = "power_status_message",
+					flex = 1,
+					min_width = 0,
+					font_size = 11,
+					color = "text.strong",
+					wrap = true,
+				}),
+			})
+		)
+	end
+
+	if has_profiles then
+		table.insert(
+			children,
+			ui.section_header({ key = "power_profile_header", width = panel_width, title = "Power Profile" })
+		)
+		table.insert(
+			children,
+			ui.segmented({
+				key = "power_profile_picker",
+				width = panel_width,
+				selected = state.active_profile,
+				options = profile_options,
+				on_change = "set_power_profile",
+			})
+		)
+	end
+
+	table.insert(children, ui.separator({ width = panel_width }))
+	table.insert(children, ui.section_header({ key = "power_session_header", width = panel_width, title = "Session" }))
+	table.insert(children, Panel.build_session_footer(state, panel_width))
 
 	return ui.col({
 		key = "power_panel_root",

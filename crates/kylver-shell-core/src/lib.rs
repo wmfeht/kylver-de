@@ -3,15 +3,28 @@
 //! panel coordinator, display cutout handling, tooltip/popup orchestration, and [`ShellHost`].
 
 pub mod cutout;
+pub mod hardware_dispatch;
 pub mod host;
+pub mod idle_daemon;
 pub mod luau_host;
 pub mod overlay_host;
 pub mod panel_runtime;
+pub mod session_lock;
+pub mod signals;
 pub mod surface;
 pub mod wayland;
 
 pub use cutout::{DEFAULT_CUTOUTS_PATH, DisplayCutouts, NotchSpec};
+pub use hardware_dispatch::{
+    DEFAULT_MAX_VOLUME, OVER_AMPLIFIED_MAX_VOLUME, dispatch_hardware_command,
+    dispatch_hardware_command_with_volume_cap, is_hardware_command_target, resolve_max_volume,
+};
 pub use host::{BarDriverFactory, DEFAULT_LAUNCHER_PANEL_ID, ShellHost, ShellHostError};
+pub use idle_daemon::{
+    BacklightController, BacklightDimmer, IdleCommandSink, IdleDaemon, IdleTimerSink,
+    LOGIND_BUS_NAME, LOGIND_MANAGER_INTERFACE, LOGIND_OBJECT_PATH, LOGIND_SUSPEND_TIMEOUT,
+    SysfsBacklightController, is_power_on_battery, suspend_via_logind,
+};
 pub use luau_host::{
     ActiveModal, ActiveModalState, EXTENSION_EVENT_SLICES, ExtensionEventGuard,
     ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
@@ -36,13 +49,27 @@ pub use overlay_host::{
 pub use panel_runtime::{
     ComponentPanelDriver, CpuPanelRuntime, PanelRuntimeError, RunePanelComponent,
 };
+pub use session_lock::{
+    LockAuthOutcome, LockFontSetupFn, LockMediaInfo, LockOutputRecord, LockPhase, LockPowerAction,
+    LockPowerExecutor, LockRequestReply, LockRuntimeConfig, LockShakeAnimation, LockStateMachine,
+    LockStatusSnapshot, LockSurfaceState, LockUiAction, LockViewFn, MAX_AVATAR_DECODE_ALLOC,
+    MAX_AVATAR_DIM, MAX_AVATAR_FILE_BYTES, MAX_DISPLAYED_PASSWORD_DOTS, MAX_PASSWORD_CHARS,
+    MAX_TARGET_RENDER_DIM, MAX_WALLPAPER_DECODE_ALLOC, MAX_WALLPAPER_DIM, MAX_WALLPAPER_FILE_BYTES,
+    NativeSessionLocker, POWER_CONFIRM_WINDOW, PowerConfirmState, PowerTapOutcome, RgbaImageBuffer,
+    SHAKE_AMPLITUDE_PX, SHAKE_ANIMATION_DURATION, SessionLockError, WallpaperBackdrop,
+    current_hostname, default_lock_view, dispatch_logind_power_action,
+    is_valid_lock_configure_dimensions, is_video_extension, load_bounded_avatar,
+};
+pub use signals::{ReceivedSignal, ShutdownSignalWatcher, SignalTrigger};
 pub use surface::{
     BarEdge, CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, ComponentHost,
-    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputChangeEvent, OutputInfo,
-    PanelDriver, PanelRole, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext,
-    SurfaceLayer, SurfacePlacement, SurfaceSpec, bar_edge_to_protocol, parse_bar_edge,
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, DpmsMode, KeyboardMode, OutputChangeEvent,
+    OutputInfo, PanelDriver, PanelImeState, PanelRole, ShellAction, ShellComponent,
+    ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
+    TOOLTIP_SURFACE_ID, bar_edge_to_protocol, parse_bar_edge,
 };
 pub use wayland::{
-    KeyRepeatInfo, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
-    WaylandShellState, translate_linux_button, translate_xkb_key,
+    KeyRepeatInfo, TextInputEvent, TextInputRequest, TextInputV3State, TouchTracker,
+    TrackedTouchEvent, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
+    WaylandShellState, apply_text_input_requests, translate_linux_button, translate_xkb_key,
 };

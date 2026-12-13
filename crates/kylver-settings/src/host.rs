@@ -2,7 +2,7 @@
 //! compositor/shell IPC ([`LiveSettingsHost`]) or deterministic in-memory fixtures for headless
 //! unit tests ([`InMemorySettingsHost`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -12,31 +12,43 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use kylver_kit::ShellFonts;
 use kylver_luau::{
     BUILTIN_KEYBINDS, DEFAULT_RESIZE_STEP_PX, EnumOption, KeybindCategory, KeybindOverrides,
-    SettingFieldKind, SettingFieldSchema, WorkspaceLayoutConfig, default_keybinds_path,
-    default_layouts_config_path, detect_conflicts, format_key_chord, validate_chord,
+    LockscreenKeybindPolicy, SettingFieldKind, SettingFieldSchema, WorkspaceLayoutConfig,
+    default_keybinds_path, default_layouts_config_path, detect_conflicts, format_key_chord,
+    validate_chord,
 };
 use kylver_protocol::ipc::{
     BarAction, CompositorSnapshot, ControlRequest, ControlResponse, DecorationCommand,
-    LauncherAction, ThemeCommand, WallpaperCommand, default_socket_path as compositor_socket_path,
-    send_request,
+    InputCommand, InputDeviceSummary, InputSnapshot, LauncherAction, MonitorCommand,
+    NightLightCommand, NightLightSnapshot, OutputModeSummary, OutputSummary, ThemeCommand,
+    WallpaperCommand, default_socket_path as compositor_socket_path, send_request,
 };
-use kylver_services::launcher::pins::default_pins_path;
+use kylver_services::bluetooth::validate_bluetooth_address;
+use kylver_services::network::VpnConnection;
+use kylver_services::pipewire::{clamp_volume, volume_to_percent};
 use kylver_services::{
-    BarLayoutConfig, EditorTarget, PinEntry, PinStore, ShellConfig, detect_editor_display_name,
-    kylver_config_dir, open_in_editor as services_open_in_editor,
+    AppInhibitor, AudioDevice, AudioStream, AudioStreamDirection, AutostartEntry, AutostartSource,
+    BacklightStatus, BarLayoutConfig, BatterySnapshot, BatteryState, BluetoothAdapter,
+    BluetoothDevice, BluetoothSnapshot, BrightnessBackend, ChargeLimitSnapshot,
+    CommandHistoryStore, ConnectivityState, DEFAULT_CHARGE_LIMIT_PERCENT, DisplayBrightnessInfo,
+    EditorTarget, IdleMonitorStatus, MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT,
+    MicPeakSnapshot, NetworkDeviceInfo, NetworkKind, NetworkSnapshot, NewAutostartSpec, PinEntry,
+    PinStore, PipeWireSnapshot, PowerProfileSnapshot, PowerSnapshot, ServicePaths, ShellConfig,
+    WifiAccessPoint, create_autostart_entry, create_autostart_entry_in, default_xdg_icon_dirs,
+    detect_editor_display_name, kylver_config_dir, list_autostart_entries,
+    list_autostart_entries_in, open_in_editor as services_open_in_editor, read_backlight_status,
+    remove_autostart_entry, remove_autostart_entry_in, set_autostart_enabled,
+    set_autostart_enabled_in, set_backlight_percent,
 };
 use kylver_tokens::{
-    DEFAULT_DECORATION_ID, SemanticTokens, ThemeCatalogInfo, ThemeOverride, ThemeSnapshot,
-    ThemeStore, WallpaperFit, bundled_presets, user_theme_path, user_themes_dir,
+    DEFAULT_DECORATION_ID, InputConfig, InputConfigStore, SemanticTokens, ThemeCatalogInfo,
+    ThemeOverride, ThemeSnapshot, ThemeStore, WallpaperFit, XdgEnv, bundled_presets,
+    kylver_data_dirs, user_theme_path, user_themes_dir,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Canonical base text size stops exposed on the Appearance page.
 pub const BASE_FONT_SIZE_STOPS: &[f32] = &[9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 20.0];
-
-/// System directories searched for immutable bundled Luau scripts/plugins.
-const SYSTEM_DATA_DIRS: &[&str] = &["/usr/share/kylver", "/usr/local/share/kylver"];
 
 /// Metadata and resolved tokens for a single Theme Library entry.
 #[derive(Clone, Debug, PartialEq)]
@@ -277,7 +289,207 @@ pub struct SettingsDiagnostics {
     pub extensions_dir: PathBuf,
 }
 
-/// Decoupled host interface backing all 8 Kylver Settings pages.
+const fn default_night_light_day_k() -> u32 {
+    6500
+}
+
+const fn default_night_light_target_k() -> u32 {
+    4000
+}
+
+const fn default_night_light_start_min() -> u16 {
+    21 * 60
+}
+
+const fn default_night_light_end_min() -> u16 {
+    7 * 60
+}
+
+const fn default_night_light_transition_mins() -> u16 {
+    30
+}
+
+fn default_night_light_mode() -> String {
+    "off".to_owned()
+}
+
+const fn default_charge_limit_pct() -> u8 {
+    DEFAULT_CHARGE_LIMIT_PERCENT
+}
+
+/// Complete input configuration and discovered cursor themes exposed to the Input settings page.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct InputConfigSnapshot {
+    /// Resolved `input.toml` configuration (keyboard, touchpad, pointer, cursor, gestures,
+    /// per-device overrides).
+    pub config: InputConfig,
+    /// Installed XCursor theme names discovered from XDG icon directories containing a
+    /// `cursors/` subdirectory.
+    #[serde(default)]
+    pub available_cursor_themes: Vec<String>,
+    /// Active zero-based XKB keyboard layout index reported by the compositor, if connected.
+    #[serde(default)]
+    pub active_layout_index: u32,
+    /// Connected `libinput` devices reported by the compositor, if connected.
+    #[serde(default)]
+    pub connected_devices: Vec<InputDeviceSummary>,
+}
+
+/// Configurable Night Light settings and live status exposed to the Displays & Color page.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NightLightSettings {
+    /// Whether Night Light is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Whether Night Light is currently actively warming the display.
+    #[serde(default)]
+    pub active: bool,
+    /// Scheduling mode (`"off"`, `"manual"`, `"schedule"`, `"auto-solar"`).
+    #[serde(default = "default_night_light_mode")]
+    pub mode: String,
+    /// Effective color temperature currently applied in Kelvin (`1700..=6500`).
+    #[serde(default = "default_night_light_day_k")]
+    pub effective_kelvin: u32,
+    /// Configured nighttime target color temperature in Kelvin (`1700..=6500`).
+    #[serde(default = "default_night_light_target_k")]
+    pub target_night_kelvin: u32,
+    /// Fixed schedule start time in minutes since local midnight (`0..1440`).
+    #[serde(default = "default_night_light_start_min")]
+    pub start_minute: u16,
+    /// Fixed schedule end time in minutes since local midnight (`0..1440`).
+    #[serde(default = "default_night_light_end_min")]
+    pub end_minute: u16,
+    /// Observer latitude in degrees (`-90.0..=90.0`) for `"auto-solar"` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latitude_deg: Option<f64>,
+    /// Observer longitude in degrees (`-180.0..=180.0`) for `"auto-solar"` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longitude_deg: Option<f64>,
+    /// Smooth twilight transition duration in minutes.
+    #[serde(default = "default_night_light_transition_mins")]
+    pub transition_mins: u16,
+    /// Whether hardware CRTC CTM offload is active on at least one output.
+    #[serde(default)]
+    pub hardware_ctm_active: bool,
+    /// Connector names currently yielded to an external `zwlr_gamma_control_v1` client.
+    #[serde(default)]
+    pub yielded_outputs: Vec<String>,
+}
+
+impl Default for NightLightSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            active: false,
+            mode: default_night_light_mode(),
+            effective_kelvin: default_night_light_day_k(),
+            target_night_kelvin: default_night_light_target_k(),
+            start_minute: default_night_light_start_min(),
+            end_minute: default_night_light_end_min(),
+            latitude_deg: None,
+            longitude_deg: None,
+            transition_mins: default_night_light_transition_mins(),
+            hardware_ctm_active: false,
+            yielded_outputs: Vec::new(),
+        }
+    }
+}
+
+impl From<NightLightSnapshot> for NightLightSettings {
+    fn from(snap: NightLightSnapshot) -> Self {
+        Self {
+            enabled: snap.enabled,
+            active: snap.active,
+            mode: if snap.mode.is_empty() {
+                default_night_light_mode()
+            } else {
+                snap.mode
+            },
+            effective_kelvin: snap.effective_kelvin,
+            target_night_kelvin: snap.target_night_kelvin,
+            hardware_ctm_active: snap.hardware_ctm_active,
+            yielded_outputs: snap.yielded_outputs,
+            ..Self::default()
+        }
+    }
+}
+
+/// Display outputs, Night Light configuration, and backlight/DDC brightness state.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DisplaysSnapshot {
+    /// Connected display outputs with geometry, scale, transform, and supported modes.
+    #[serde(default)]
+    pub outputs: Vec<OutputSummary>,
+    /// Active Night Light color-temperature settings and runtime status.
+    #[serde(default)]
+    pub night_light: NightLightSettings,
+    /// Primary internal panel sysfs backlight status.
+    #[serde(default)]
+    pub backlight: BacklightStatus,
+    /// External DDC/CI monitor brightness percentages keyed by connector name (e.g. `"DP-1"`).
+    #[serde(default)]
+    pub ddc_brightness: BTreeMap<String, u32>,
+}
+
+/// Summary of a saved NetworkManager connection profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedNetworkProfile {
+    /// NetworkManager connection UUID.
+    pub uuid: String,
+    /// Human-readable profile name (`connection.id`).
+    pub name: String,
+    /// NetworkManager connection type (`"802-11-wireless"`, `"802-3-ethernet"`, `"wireguard"`,
+    /// `"vpn"`, etc.).
+    pub kind: String,
+    /// Whether NetworkManager automatically connects this profile when in range.
+    pub autoconnect: bool,
+}
+
+/// Complete network state exposed to the Network settings page.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetworkSettingsSnapshot {
+    /// Live NetworkManager connectivity, devices, Wi-Fi APs, VPNs, and throughput snapshot.
+    #[serde(default)]
+    pub snapshot: NetworkSnapshot,
+    /// Saved NetworkManager connection profiles with auto-connect flags.
+    #[serde(default)]
+    pub saved_profiles: Vec<SavedNetworkProfile>,
+    /// Active DNS nameserver addresses (e.g. `["1.1.1.1", "9.9.9.9"]`).
+    #[serde(default)]
+    pub dns_servers: Vec<String>,
+    /// Hardware MAC address of the active primary interface, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+}
+
+/// Combined UPower, PowerProfilesDaemon, charge-limit, and idle inhibitor state exposed to the
+/// Power & Lock settings page.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PowerLockSnapshot {
+    /// Live UPower battery, 24h usage history, and PowerProfilesDaemon snapshot.
+    #[serde(default)]
+    pub power: PowerSnapshot,
+    /// Whether a supported sysfs battery charge-threshold file is present.
+    #[serde(default)]
+    pub charge_limit_supported: bool,
+    /// Whether battery charge limiting is currently enabled.
+    #[serde(default)]
+    pub charge_limit_enabled: bool,
+    /// Configured battery charge-threshold percentage (`50..=95`).
+    #[serde(default = "default_charge_limit_pct")]
+    pub charge_limit_pct: u8,
+    /// Whether persistent stay-awake idle inhibition is active.
+    #[serde(default)]
+    pub stay_awake: bool,
+    /// Active `org.freedesktop.ScreenSaver` application inhibit leases.
+    #[serde(default)]
+    pub active_inhibitors: Vec<AppInhibitor>,
+    /// Optional detailed idle monitor state machine snapshot from `kylver-shell`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_monitor: Option<IdleMonitorStatus>,
+}
+
+/// Decoupled host interface backing all Kylver Settings pages.
 pub trait KylverSettingsHost: Send + Sync {
     // ── Theme & Appearance ────────────────────────────────────────────────────
 
@@ -386,6 +598,9 @@ pub trait KylverSettingsHost: Send + Sync {
     /// Returns the active window resize step in logical pixels (`16..=160`).
     fn resize_step_px(&self) -> i32;
 
+    /// Returns the active lock-screen hardware keybind allowlist policy (`[lockscreen]`).
+    fn lockscreen_keybind_policy(&self) -> LockscreenKeybindPolicy;
+
     /// Validates and persists a chord override for `id` in `keybinds.toml`.
     ///
     /// # Errors
@@ -403,6 +618,12 @@ pub trait KylverSettingsHost: Send + Sync {
     /// # Errors
     /// Returns a human-readable error string if persistence fails.
     fn set_resize_step_px(&self, px: i32) -> Result<(), String>;
+
+    /// Persists the `[lockscreen]` hardware keybind allowlist policy in `keybinds.toml`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if persistence fails.
+    fn set_lockscreen_keybind_policy(&self, policy: LockscreenKeybindPolicy) -> Result<(), String>;
 
     /// Clears all overrides in `keybinds.toml`.
     ///
@@ -511,11 +732,306 @@ pub trait KylverSettingsHost: Send + Sync {
         sans: Option<&str>,
         mono: Option<&str>,
     ) -> Option<(String, String)>;
+
+    // ── Input (Keyboard, Mouse, Touchpad, Cursor) ─────────────────────────────
+
+    /// Loads the resolved `input.toml` configuration along with discovered XCursor themes and
+    /// live compositor input device metadata.
+    fn load_input_config(&self) -> InputConfigSnapshot;
+
+    /// Persists `config` atomically to `input.toml` and notifies the compositor to reload input
+    /// settings live.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if saving `input.toml` fails.
+    fn save_input_config(&self, config: &InputConfig) -> Result<(), String>;
+
+    // ── Displays, Backlight, DDC/CI & Night Light ─────────────────────────────
+
+    /// Loads connected display outputs, Night Light settings, sysfs backlight status, and
+    /// external DDC/CI monitor brightness values.
+    fn load_displays(&self) -> DisplaysSnapshot;
+
+    /// Dispatches a single [`MonitorCommand`] to the compositor, returning the resulting
+    /// [`OutputSummary`].
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if the compositor rejects or fails the update.
+    fn apply_monitor_command(&self, command: MonitorCommand) -> Result<OutputSummary, String>;
+
+    /// Applies and persists the full multi-monitor layout (`outputs`) via compositor IPC.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if any output update fails.
+    fn save_display_layout(&self, outputs: &[OutputSummary]) -> Result<(), String>;
+
+    /// Sets the internal display panel backlight brightness percentage (`1..=100`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if no backlight device is available or writing fails.
+    fn set_backlight_percent(&self, percent: u32) -> Result<BacklightStatus, String>;
+
+    /// Sets external monitor brightness (`0..=100`) for `connector` via DDC/CI.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if the connector is unsupported or IPC fails.
+    fn set_ddc_brightness(&self, connector: &str, percent: u32) -> Result<u32, String>;
+
+    /// Applies and persists Night Light settings via compositor IPC.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC fails or the compositor rejects the settings.
+    fn set_night_light(&self, settings: &NightLightSettings) -> Result<NightLightSettings, String>;
+
+    // ── Network ───────────────────────────────────────────────────────────────
+
+    /// Loads live NetworkManager connectivity, devices, Wi-Fi APs, saved profiles, VPNs, DNS
+    /// servers, and primary MAC address.
+    fn load_network(&self) -> NetworkSettingsSnapshot;
+
+    /// Enables or disables the Wi-Fi radio.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC or NetworkManager fails.
+    fn network_set_wifi(&self, enabled: bool) -> Result<(), String>;
+
+    /// Requests a fresh Wi-Fi access point scan.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC or NetworkManager fails.
+    fn network_scan(&self) -> Result<(), String>;
+
+    /// Connects to Wi-Fi network `ssid` with an optional WPA/WPA2/WPA3 `passphrase`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if validation, IPC, or NetworkManager fails.
+    fn network_connect(&self, ssid: &str, passphrase: Option<&str>) -> Result<(), String>;
+
+    /// Disconnects the specified network interface `iface` (or the active primary interface when
+    /// `None`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC or NetworkManager fails.
+    fn network_disconnect(&self, iface: Option<&str>) -> Result<(), String>;
+
+    /// Forgets a saved Wi-Fi connection profile matching `ssid`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC or NetworkManager fails.
+    fn network_forget(&self, ssid: &str) -> Result<(), String>;
+
+    /// Updates `connection.autoconnect` for the saved NetworkManager profile `uuid`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if validation, IPC, or NetworkManager fails.
+    fn network_set_autoconnect(&self, uuid: &str, autoconnect: bool) -> Result<(), String>;
+
+    /// Connects (`active == true`) or disconnects (`active == false`) VPN profile `uuid`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC or NetworkManager fails.
+    fn network_vpn_toggle(&self, uuid: &str, active: bool) -> Result<(), String>;
+
+    // ── Bluetooth ─────────────────────────────────────────────────────────────
+
+    /// Loads the live BlueZ adapter and device snapshot.
+    fn load_bluetooth(&self) -> BluetoothSnapshot;
+
+    /// Powers the default Bluetooth adapter on or off.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC or BlueZ fails.
+    fn bluetooth_set_powered(&self, powered: bool) -> Result<(), String>;
+
+    /// Sets whether the default Bluetooth adapter is discoverable by nearby peers.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC or BlueZ fails.
+    fn bluetooth_set_discoverable(&self, discoverable: bool) -> Result<(), String>;
+
+    /// Starts or stops active Bluetooth device discovery.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC or BlueZ fails.
+    fn bluetooth_set_discovery(&self, discovering: bool) -> Result<(), String>;
+
+    /// Connects to a Bluetooth device by MAC `address`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if validation, IPC, or BlueZ fails.
+    fn bluetooth_connect(&self, address: &str) -> Result<(), String>;
+
+    /// Disconnects a Bluetooth device by MAC `address`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if validation, IPC, or BlueZ fails.
+    fn bluetooth_disconnect(&self, address: &str) -> Result<(), String>;
+
+    /// Pairs a Bluetooth device by MAC `address`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if validation, IPC, or BlueZ fails.
+    fn bluetooth_pair(&self, address: &str) -> Result<(), String>;
+
+    /// Marks a Bluetooth device by MAC `address` as trusted or untrusted.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if validation, IPC, or BlueZ fails.
+    fn bluetooth_set_trusted(&self, address: &str, trusted: bool) -> Result<(), String>;
+
+    /// Removes (forgets) a Bluetooth device by MAC `address`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if validation, IPC, or BlueZ fails.
+    fn bluetooth_remove(&self, address: &str) -> Result<(), String>;
+
+    // ── Audio (PipeWire / WirePlumber) ────────────────────────────────────────
+
+    /// Loads the live PipeWire sinks, sources, application streams, and microphone peak snapshot.
+    fn load_audio(&self) -> PipeWireSnapshot;
+
+    /// Sets the default audio output sink to PipeWire node `id`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC or WirePlumber fails.
+    fn audio_set_default_sink(&self, id: u32) -> Result<(), String>;
+
+    /// Sets the default audio input source to PipeWire node `id`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC or WirePlumber fails.
+    fn audio_set_default_source(&self, id: u32) -> Result<(), String>;
+
+    /// Sets linear volume (`0.0..=1.5`) for audio sink or source `id`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if `volume` is invalid or IPC fails.
+    fn audio_set_volume(&self, id: u32, volume: f64) -> Result<(), String>;
+
+    /// Sets mute state for audio sink or source `id`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC fails.
+    fn audio_set_muted(&self, id: u32, muted: bool) -> Result<(), String>;
+
+    /// Sets linear volume (`0.0..=1.5`) for application playback/record stream `id`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if `volume` is invalid or IPC fails.
+    fn audio_set_stream_volume(&self, id: u32, volume: f64) -> Result<(), String>;
+
+    /// Sets mute state for application playback/record stream `id`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC fails.
+    fn audio_set_stream_muted(&self, id: u32, muted: bool) -> Result<(), String>;
+
+    /// Plays a brief test chime on the default audio output sink.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC fails.
+    fn audio_test_sound(&self) -> Result<(), String>;
+
+    // ── Power & Idle ──────────────────────────────────────────────────────────
+
+    /// Loads live battery telemetry, power profiles, charge-limit status, stay-awake state, and
+    /// active application inhibitors.
+    fn load_power_lock(&self) -> PowerLockSnapshot;
+
+    /// Switches the active `power-profiles-daemon` profile (`"power-saver"`, `"balanced"`,
+    /// `"performance"`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC or `power-profiles-daemon` fails.
+    fn power_set_profile(&self, profile: &str) -> Result<(), String>;
+
+    /// Enables or disables the sysfs battery charge-threshold limit (`pct` clamped to `50..=95`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if unsupported, permission denied, or IPC fails.
+    fn power_set_charge_limit(&self, enabled: bool, pct: u8) -> Result<(), String>;
+
+    /// Enables or disables persistent stay-awake idle inhibition.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if IPC fails.
+    fn power_set_stay_awake(&self, enabled: bool) -> Result<(), String>;
+
+    // ── XDG Autostart Applications ────────────────────────────────────────────
+
+    /// Lists all XDG autostart `.desktop` entries applicable to Kylver.
+    fn list_autostart(&self) -> Vec<AutostartEntry>;
+
+    /// Enables or disables XDG autostart entry `id`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if `id` is invalid, missing, or writing fails.
+    fn set_autostart_enabled(&self, id: &str, enabled: bool) -> Result<AutostartEntry, String>;
+
+    /// Creates a new user-owned XDG autostart `.desktop` entry from `spec`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if validation or atomic persistence fails.
+    fn create_autostart(&self, spec: &NewAutostartSpec) -> Result<AutostartEntry, String>;
+
+    /// Deletes a user-owned XDG autostart `.desktop` entry by `id` (rejecting pure system
+    /// entries).
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if `id` is invalid, system-only, or removal fails.
+    fn remove_autostart(&self, id: &str) -> Result<(), String>;
+
+    // ── Launcher Command Runner ───────────────────────────────────────────────
+
+    /// Clears all persisted `>` command runner history entries.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if clearing fails.
+    fn clear_command_history(&self) -> Result<(), String>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers shared between LiveSettingsHost and InMemorySettingsHost
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Discovers installed XCursor theme names across explicit `icon_dirs` by checking for
+/// `<dir>/<theme>/cursors/` subdirectories, deduplicating and sorting alphabetically.
+#[must_use]
+pub fn discover_cursor_themes_in(icon_dirs: &[PathBuf]) -> Vec<String> {
+    let mut themes = BTreeSet::new();
+    for dir in icon_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || !path.join("cursors").is_dir() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str()
+                && !name.is_empty()
+                && !name.starts_with('.')
+                && name != "default"
+            {
+                themes.insert(name.to_owned());
+            }
+        }
+    }
+    themes.into_iter().collect()
+}
+
+/// Discovers installed XCursor theme names from standard XDG icon directories.
+#[must_use]
+pub fn discover_cursor_themes() -> Vec<String> {
+    let mut dirs = default_xdg_icon_dirs();
+    for fallback in ["/usr/local/share/icons", "/usr/share/icons"] {
+        let path = PathBuf::from(fallback);
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    discover_cursor_themes_in(&dirs)
+}
 
 /// Performs non-destructive copy-on-edit for a theme `.toml` file.
 ///
@@ -677,6 +1193,188 @@ pub fn copy_theme_file_on_edit(
     }
 }
 
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| {
+        format!(
+            "Could not create config directory {}: {err}",
+            parent.display()
+        )
+    })?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let seq = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        });
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Could not write temporary file {}: {err}",
+            tmp.display()
+        ));
+    }
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Could not atomically replace {}: {err}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Maximum accepted night-light transition ramp duration in minutes, matching
+/// `kylver-compositor`'s `MAX_TRANSITION_MINS`.
+const MAX_NIGHT_LIGHT_TRANSITION_MINS: u16 = 720;
+
+/// Builds the exact sequence of [`NightLightCommand`] IPC messages for `settings` in compliance
+/// with `kylver-compositor`'s validation rules:
+/// - Populates `start_minute`/`end_minute` **only** when `mode == "schedule"`.
+/// - Populates `latitude_deg`/`longitude_deg` **only** when `mode` is `"auto-solar"` or `"solar"`.
+/// - Clamps `temperature_k` to `1700..=6500` and `transition_mins` to `<= 720`.
+/// - Avoids redundant `NightLightCommand::On` (active `Set` modes already enable night light) and
+///   avoids redundant `NightLightCommand::Off` after `Set { mode: Some("off"), .. }`.
+#[must_use]
+pub(crate) fn build_night_light_commands(settings: &NightLightSettings) -> Vec<NightLightCommand> {
+    let raw_mode = settings.mode.trim().to_ascii_lowercase();
+    let mode = if raw_mode.is_empty() {
+        if settings.enabled {
+            "manual".to_owned()
+        } else {
+            "off".to_owned()
+        }
+    } else {
+        raw_mode
+    };
+    let temp_k = settings.target_night_kelvin.clamp(1700, 6500);
+    let transition_mins = settings
+        .transition_mins
+        .min(MAX_NIGHT_LIGHT_TRANSITION_MINS);
+
+    let (start_minute, end_minute) = if mode == "schedule" {
+        (
+            Some(settings.start_minute % 1440),
+            Some(settings.end_minute % 1440),
+        )
+    } else {
+        (None, None)
+    };
+
+    let (latitude_deg, longitude_deg) = if matches!(mode.as_str(), "auto-solar" | "solar") {
+        (
+            settings
+                .latitude_deg
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(-90.0, 90.0)),
+            settings
+                .longitude_deg
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(-180.0, 180.0)),
+        )
+    } else {
+        (None, None)
+    };
+
+    let mut commands = vec![NightLightCommand::Set {
+        temperature_k: Some(temp_k),
+        mode: Some(mode.clone()),
+        start_minute,
+        end_minute,
+        latitude_deg,
+        longitude_deg,
+        transition_mins: Some(transition_mins),
+    }];
+
+    if !settings.enabled && mode != "off" {
+        commands.push(NightLightCommand::Off);
+    }
+
+    commands
+}
+
+fn is_independent_output(output: &OutputSummary) -> bool {
+    output.enabled
+        && output
+            .mirror_of
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .is_empty()
+}
+
+/// Validates a full display layout and orders [`MonitorCommand::Set`] operations so that no
+/// intermediate compositor call ever disables or mirrors the last independent active monitor:
+/// 1. Enabled independent outputs (`enabled && mirror_of` empty/None)
+/// 2. Enabled mirrored outputs (`enabled && mirror_of` non-empty)
+/// 3. Disabled outputs (`!enabled`)
+///
+/// # Errors
+/// Returns an error if `outputs` is empty, contains an unnamed output, or leaves zero enabled
+/// non-mirrored displays.
+pub(crate) fn order_display_layout_commands(
+    outputs: &[OutputSummary],
+) -> Result<Vec<MonitorCommand>, String> {
+    if outputs.is_empty() {
+        return Err("Display layout must contain at least one monitor".to_owned());
+    }
+    if outputs.iter().any(|o| o.name.trim().is_empty()) {
+        return Err("Display connector name must not be empty".to_owned());
+    }
+    if !outputs.iter().any(is_independent_output) {
+        return Err("At least one enabled, non-mirrored display must remain active".to_owned());
+    }
+
+    let mut ordered: Vec<&OutputSummary> = Vec::with_capacity(outputs.len());
+    ordered.extend(outputs.iter().filter(|o| is_independent_output(o)));
+    ordered.extend(
+        outputs
+            .iter()
+            .filter(|o| o.enabled && !is_independent_output(o)),
+    );
+    ordered.extend(outputs.iter().filter(|o| !o.enabled));
+
+    Ok(ordered
+        .into_iter()
+        .map(|output| {
+            let mirror = output
+                .mirror_of
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            MonitorCommand::Set {
+                name: output.name.trim().to_owned(),
+                width: (output.width > 0).then_some(output.width),
+                height: (output.height > 0).then_some(output.height),
+                refresh_mhz: (output.refresh_mhz > 0).then_some(output.refresh_mhz),
+                scale_120: (output.scale_120 > 0).then_some(output.scale_120),
+                transform: Some(output.transform % 4),
+                x: Some(output.x),
+                y: Some(output.y),
+                mirror_of: Some(mirror),
+                enabled: Some(output.enabled),
+            }
+        })
+        .collect())
+}
+
 /// Builds resolved [`KeybindEntry`] rows with active conflict annotations from `overrides`.
 #[must_use]
 pub fn resolve_keybind_entries(overrides: &KeybindOverrides) -> Vec<KeybindEntry> {
@@ -720,19 +1418,7 @@ pub fn resolve_keybind_entries(overrides: &KeybindOverrides) -> Vec<KeybindEntry
 /// Default 5-zone bar layout mirroring Kylver's bundled bar extensions.
 #[must_use]
 pub fn default_bar_layout() -> BarLayoutConfig {
-    BarLayoutConfig {
-        left: vec!["kylver.workspaces".to_owned()],
-        center_begin: Vec::new(),
-        center: vec!["kylver.clock".to_owned()],
-        center_end: Vec::new(),
-        right: vec![
-            "kylver.tray".to_owned(),
-            "kylver.audio".to_owned(),
-            "kylver.network".to_owned(),
-            "kylver.notifications".to_owned(),
-            "kylver.power".to_owned(),
-        ],
-    }
+    BarLayoutConfig::default_bundled()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -743,30 +1429,168 @@ pub fn default_bar_layout() -> BarLayoutConfig {
 /// `kylver_services::editor::open_in_editor`, and `kylver` compositor + `kylver-shell` IPC.
 pub struct LiveSettingsHost {
     theme_store: ThemeStore,
-    shell_config_path: Option<PathBuf>,
+    service_paths: ServicePaths,
     keybinds_path: Option<PathBuf>,
     layouts_config_path: Option<PathBuf>,
-    pins_path: Option<PathBuf>,
     socket_path: PathBuf,
     shell_fonts: Option<&'static ShellFonts>,
+    isolated_paths: bool,
     cached_bar_hidden: Mutex<bool>,
     cached_stay_awake: Mutex<bool>,
 }
 
 impl LiveSettingsHost {
-    /// Creates a new [`LiveSettingsHost`] using default XDG paths and compositor control socket.
+    /// Creates a new [`LiveSettingsHost`] using default XDG paths ([`ServicePaths::live`]) and
+    /// compositor control socket.
     #[must_use]
     pub fn new(shell_fonts: Option<&'static ShellFonts>) -> Self {
+        let service_paths = ServicePaths::live();
         Self {
             theme_store: ThemeStore::load_default(),
-            shell_config_path: ShellConfig::default_path(),
+            service_paths,
             keybinds_path: default_keybinds_path(),
             layouts_config_path: default_layouts_config_path(),
-            pins_path: default_pins_path(),
             socket_path: compositor_socket_path(),
             shell_fonts,
+            isolated_paths: false,
             cached_bar_hidden: Mutex::new(false),
             cached_stay_awake: Mutex::new(false),
+        }
+    }
+
+    /// Creates a [`LiveSettingsHost`] pinned to explicit [`ServicePaths`] and `socket_path`
+    /// (ideal for isolated `TempDir` integration tests).
+    #[must_use]
+    pub fn with_service_paths(
+        service_paths: ServicePaths,
+        keybinds_path: Option<PathBuf>,
+        socket_path: PathBuf,
+        shell_fonts: Option<&'static ShellFonts>,
+    ) -> Self {
+        let system_themes = if service_paths.system_themes.is_empty() {
+            service_paths.system_theme.clone().into_iter().collect()
+        } else {
+            service_paths.system_themes.clone()
+        };
+        let themes_dirs = if service_paths.themes_dirs.is_empty() {
+            kylver_tokens::loader::themes_dirs_for_layers(
+                &system_themes,
+                service_paths.user_theme.as_deref(),
+            )
+        } else {
+            service_paths.themes_dirs.clone()
+        };
+        let wallpaper_state_path = service_paths
+            .state_dir
+            .as_ref()
+            .map(|dir| dir.join("wallpapers.toml"));
+        let theme_store = ThemeStore::load_from_layers_full(
+            system_themes,
+            service_paths.user_theme.clone(),
+            themes_dirs,
+            wallpaper_state_path,
+            service_paths.wallpaper_dirs.clone(),
+        );
+        Self {
+            theme_store,
+            service_paths,
+            keybinds_path,
+            layouts_config_path: None,
+            socket_path,
+            shell_fonts,
+            isolated_paths: true,
+            cached_bar_hidden: Mutex::new(false),
+            cached_stay_awake: Mutex::new(false),
+        }
+    }
+
+    fn input_config_store(&self) -> InputConfigStore {
+        if !self.isolated_paths {
+            return InputConfigStore::load_default();
+        }
+        let system_paths: Vec<PathBuf> = self
+            .service_paths
+            .system_shell_configs
+            .iter()
+            .filter_map(|p| p.parent().map(|dir| dir.join("input.toml")))
+            .collect();
+        let user_path = self
+            .service_paths
+            .shell_config
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("input.toml"));
+        InputConfigStore::load_from_layers(system_paths, user_path)
+    }
+
+    fn autostart_dirs_isolated(&self) -> (PathBuf, Vec<PathBuf>) {
+        let user_dir = self.config_root().join("autostart");
+        let system_dirs: Vec<PathBuf> = self
+            .service_paths
+            .system_shell_configs
+            .iter()
+            .filter_map(|p| p.parent().map(|dir| dir.join("autostart")))
+            .collect();
+        (user_dir, system_dirs)
+    }
+
+    fn read_persisted_night_light_schedule(&self, target: &mut NightLightSettings) {
+        let path = self.config_root().join("night_light.toml");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+            return;
+        };
+        if let Some(enabled) = doc.get("enabled").and_then(toml::Value::as_bool) {
+            target.enabled = enabled;
+        }
+        if let Some(temp) = doc
+            .get("night_temp_k")
+            .and_then(toml::Value::as_integer)
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            target.target_night_kelvin = temp.clamp(1700, 6500);
+        }
+        if let Some(mins) = doc
+            .get("transition_mins")
+            .and_then(toml::Value::as_integer)
+            .and_then(|v| u16::try_from(v).ok())
+        {
+            target.transition_mins = mins.min(MAX_NIGHT_LIGHT_TRANSITION_MINS);
+        }
+        if let Some(mode_tbl) = doc.get("mode").and_then(toml::Value::as_table) {
+            if let Some(kind) = mode_tbl.get("kind").and_then(toml::Value::as_str) {
+                target.mode = kind.to_owned();
+            }
+            if let Some(start) = mode_tbl
+                .get("start_minute")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| u16::try_from(v).ok())
+            {
+                target.start_minute = start % 1440;
+            }
+            if let Some(end) = mode_tbl
+                .get("end_minute")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| u16::try_from(v).ok())
+            {
+                target.end_minute = end % 1440;
+            }
+            if let Some(lat) = mode_tbl
+                .get("latitude_deg")
+                .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
+                && lat.is_finite()
+            {
+                target.latitude_deg = Some(lat.clamp(-90.0, 90.0));
+            }
+            if let Some(lon) = mode_tbl
+                .get("longitude_deg")
+                .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
+                && lon.is_finite()
+            {
+                target.longitude_deg = Some(lon.clamp(-180.0, 180.0));
+            }
         }
     }
 
@@ -817,22 +1641,72 @@ impl LiveSettingsHost {
     }
 
     fn config_root(&self) -> PathBuf {
-        kylver_config_dir().unwrap_or_else(|| PathBuf::from(".config/kylver"))
+        self.service_paths
+            .shell_config
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(kylver_config_dir)
+            .unwrap_or_else(|| PathBuf::from(".config/kylver"))
     }
 
     fn find_bundled_subdir(sub: &str, name: &str) -> PathBuf {
-        for root in SYSTEM_DATA_DIRS {
-            let candidate = Path::new(root).join(sub).join(name);
-            if candidate.is_dir() {
-                return candidate;
+        let env = XdgEnv::from_env();
+        let env_var = match sub {
+            "extensions" => Some("KYLVER_EXTENSIONS_DIR"),
+            "layouts" => Some("KYLVER_LAYOUTS_DIR"),
+            "decorations" => Some("KYLVER_DECORATIONS_DIR"),
+            "workflows" => Some("KYLVER_WORKFLOWS_DIR"),
+            _ => None,
+        };
+        let env_override = env_var
+            .and_then(std::env::var_os)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::find_bundled_subdir_with(&env, env_override.as_deref(), sub, name)
+    }
+
+    /// Resolves a bundled plugin/asset subdirectory `<sub_root>/<name>` across `env_override`,
+    /// [`kylver_data_dirs`] (highest data priority first: `$XDG_DATA_HOME`, prefix share,
+    /// `$XDG_DATA_DIRS`), and development checkout fallbacks (`<cwd>/<sub>`, `<exe_dir>/../../<sub>`).
+    #[must_use]
+    pub fn find_bundled_subdir_with(
+        env: &XdgEnv,
+        env_override: Option<&Path>,
+        sub: &str,
+        name: &str,
+    ) -> PathBuf {
+        let mut candidates = Vec::new();
+        if let Some(dir) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+            candidates.push(dir.join(name));
+        }
+        let data_dirs = kylver_data_dirs(env, sub);
+        for root in data_dirs.iter().rev() {
+            let candidate = root.join(name);
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
             }
         }
-        // Development checkout fallback relative to CWD.
-        let cwd_candidate = PathBuf::from(sub).join(name);
-        if cwd_candidate.is_dir() {
-            return cwd_candidate;
+        if let Some(cwd) = env.cwd.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+            let candidate = cwd.join(sub).join(name);
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
         }
-        Path::new(SYSTEM_DATA_DIRS[0]).join(sub).join(name)
+        if let Some(exe_dir) = env.exe_dir.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+            let candidate = exe_dir.join("../..").join(sub).join(name);
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        if let Some(existing) = candidates.into_iter().find(|path| path.is_dir()) {
+            return existing;
+        }
+        data_dirs
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from("/usr/share/kylver").join(sub))
+            .join(name)
     }
 }
 
@@ -928,14 +1802,16 @@ impl KylverSettingsHost for LiveSettingsHost {
     }
 
     fn shell_config(&self) -> ShellConfig {
-        match self.shell_config_path.as_deref() {
-            Some(path) => ShellConfig::load_from_path(path).unwrap_or_default(),
-            None => ShellConfig::default(),
+        let layers = self.service_paths.shell_config_layers();
+        if layers.is_empty() {
+            ShellConfig::default()
+        } else {
+            ShellConfig::load_layered(&layers).unwrap_or_default()
         }
     }
 
     fn save_shell_config(&self, cfg: &ShellConfig) -> Result<(), String> {
-        let Some(path) = self.shell_config_path.as_deref() else {
+        let Some(path) = self.service_paths.shell_config.as_deref() else {
             return Err("Could not determine shell.toml path".to_owned());
         };
         cfg.save_atomic(path)
@@ -946,7 +1822,8 @@ impl KylverSettingsHost for LiveSettingsHost {
 
     fn pinned_items(&self) -> Vec<PinnedItemSummary> {
         let store = self
-            .pins_path
+            .service_paths
+            .pins
             .as_deref()
             .map(PinStore::load_or_default)
             .unwrap_or_default();
@@ -984,7 +1861,7 @@ impl KylverSettingsHost for LiveSettingsHost {
     }
 
     fn unpin_item(&self, id: &str) -> Result<(), String> {
-        let Some(path) = self.pins_path.as_deref() else {
+        let Some(path) = self.service_paths.pins.as_deref() else {
             return Err("Could not determine pins.toml path".to_owned());
         };
         let mut store = PinStore::load_or_default(path);
@@ -1057,6 +1934,25 @@ impl KylverSettingsHost for LiveSettingsHost {
         for builtin in [DEFAULT_DECORATION_ID, "kylver.neon", "kylver.minimal"] {
             if !ids.iter().any(|existing| existing == builtin) {
                 ids.push(builtin.to_owned());
+            }
+        }
+
+        for data_deco_root in kylver_data_dirs(&XdgEnv::from_env(), "decorations") {
+            if let Ok(entries) = fs::read_dir(&data_deco_root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir()
+                        && (path.join("manifest.toml").is_file()
+                            || path.join("decoration.luau").is_file())
+                        && let Some(dir_name) = entry.file_name().to_str()
+                        && !ids.iter().any(|existing| {
+                            existing == dir_name
+                                || existing.strip_prefix("kylver.") == Some(dir_name)
+                        })
+                    {
+                        ids.push(dir_name.to_owned());
+                    }
+                }
             }
         }
 
@@ -1133,6 +2029,10 @@ impl KylverSettingsHost for LiveSettingsHost {
             .unwrap_or(DEFAULT_RESIZE_STEP_PX)
     }
 
+    fn lockscreen_keybind_policy(&self) -> LockscreenKeybindPolicy {
+        self.load_keybind_overrides().lockscreen
+    }
+
     fn set_keybind(&self, id: &str, chord: &str) -> Result<(), String> {
         let parsed = validate_chord(chord).map_err(|err| err.to_string())?;
         let canonical = format_key_chord(&parsed);
@@ -1154,6 +2054,14 @@ impl KylverSettingsHost for LiveSettingsHost {
     fn set_resize_step_px(&self, px: i32) -> Result<(), String> {
         let mut overrides = self.load_keybind_overrides();
         overrides.resize_step_px = Some(px);
+        self.save_keybind_overrides(&overrides)?;
+        let _ = self.reload_workflows();
+        Ok(())
+    }
+
+    fn set_lockscreen_keybind_policy(&self, policy: LockscreenKeybindPolicy) -> Result<(), String> {
+        let mut overrides = self.load_keybind_overrides();
+        overrides.lockscreen = policy;
         self.save_keybind_overrides(&overrides)?;
         let _ = self.reload_workflows();
         Ok(())
@@ -1386,10 +2294,16 @@ impl KylverSettingsHost for LiveSettingsHost {
             .unwrap_or_else(|| self.cached_stay_awake.lock().map(|g| *g).unwrap_or(false));
 
         let config_dir = self.config_root();
-        let theme_path = user_theme_path().unwrap_or_else(|| config_dir.join("theme.toml"));
+        let theme_path = self
+            .service_paths
+            .user_theme
+            .clone()
+            .or_else(user_theme_path)
+            .unwrap_or_else(|| config_dir.join("theme.toml"));
         let themes_dir = user_themes_dir().unwrap_or_else(|| config_dir.join("themes"));
         let shell_config_path = self
-            .shell_config_path
+            .service_paths
+            .shell_config
             .clone()
             .unwrap_or_else(|| config_dir.join("shell.toml"));
         let keybinds_path = self
@@ -1401,7 +2315,8 @@ impl KylverSettingsHost for LiveSettingsHost {
             .clone()
             .unwrap_or_else(|| config_dir.join("layouts.toml"));
         let pins_path = self
-            .pins_path
+            .service_paths
+            .pins
             .clone()
             .unwrap_or_else(|| config_dir.join("pins.toml"));
 
@@ -1512,6 +2427,515 @@ impl KylverSettingsHost for LiveSettingsHost {
             mono.unwrap_or(kylver_kit::DEFAULT_MONO_FONT_FAMILY),
         );
         Some(fonts.families_for_look(&families))
+    }
+
+    // ── Input ─────────────────────────────────────────────────────────────────
+
+    fn load_input_config(&self) -> InputConfigSnapshot {
+        let store = self.input_config_store();
+        let config = store.snapshot().config;
+        let available_cursor_themes = if self.isolated_paths {
+            discover_cursor_themes_in(&self.service_paths.icon_dirs)
+        } else {
+            discover_cursor_themes()
+        };
+
+        let mut active_layout_index = 0;
+        let mut connected_devices = Vec::new();
+        if let Ok(ControlResponse::Ok {
+            data: Some(val), ..
+        }) = self.send_ipc(&ControlRequest::Input {
+            command: InputCommand::Status,
+        }) && let Ok(input_snap) = serde_json::from_value::<InputSnapshot>(val)
+        {
+            active_layout_index = input_snap.keyboard.active_index;
+            connected_devices = input_snap.devices;
+        } else if let Some(status) = self.query_compositor_status() {
+            active_layout_index = status.input.keyboard.active_index;
+            connected_devices = status.input.devices;
+        }
+
+        InputConfigSnapshot {
+            config,
+            available_cursor_themes,
+            active_layout_index,
+            connected_devices,
+        }
+    }
+
+    fn save_input_config(&self, config: &InputConfig) -> Result<(), String> {
+        let normalized = config.clone().normalized();
+        let store = self.input_config_store();
+        let Some(user_path) = store.user_path().map(Path::to_path_buf) else {
+            return Err("Could not determine input.toml path".to_owned());
+        };
+        let toml_body = normalized
+            .to_toml_string_pretty()
+            .map_err(|err| format!("Failed to serialize input.toml: {err}"))?;
+        write_file_atomic(&user_path, toml_body.as_bytes())
+            .map_err(|err| format!("Failed to save input.toml: {err}"))?;
+        let _ = self.send_ipc(&ControlRequest::Input {
+            command: InputCommand::Reload,
+        });
+        Ok(())
+    }
+
+    // ── Displays, Backlight, DDC/CI & Night Light ─────────────────────────────
+
+    fn load_displays(&self) -> DisplaysSnapshot {
+        let outputs = if let Ok(ControlResponse::Ok {
+            data: Some(val), ..
+        }) = self.send_ipc(&ControlRequest::Monitor {
+            command: MonitorCommand::List,
+        }) && let Ok(list) = serde_json::from_value::<Vec<OutputSummary>>(val)
+        {
+            list
+        } else {
+            self.query_compositor_status()
+                .map(|status| status.outputs)
+                .unwrap_or_default()
+        };
+
+        let mut night_light = NightLightSettings::default();
+        self.read_persisted_night_light_schedule(&mut night_light);
+        if let Ok(ControlResponse::Ok {
+            data: Some(val), ..
+        }) = self.send_ipc(&ControlRequest::NightLight {
+            command: NightLightCommand::Get,
+        }) && let Ok(live) = serde_json::from_value::<NightLightSnapshot>(val)
+        {
+            night_light.enabled = live.enabled;
+            night_light.active = live.active;
+            if !live.mode.is_empty() {
+                night_light.mode = live.mode;
+            }
+            night_light.effective_kelvin = live.effective_kelvin;
+            night_light.target_night_kelvin = live.target_night_kelvin;
+            night_light.hardware_ctm_active = live.hardware_ctm_active;
+            night_light.yielded_outputs = live.yielded_outputs;
+        }
+
+        let mut backlight = if self.isolated_paths {
+            BacklightStatus::default()
+        } else {
+            read_backlight_status()
+        };
+        let mut ddc_brightness = BTreeMap::new();
+        if let Ok(Some(val)) = self.dispatch_shell_settings("monitors-brightness", Vec::new())
+            && let Ok(map) = serde_json::from_value::<BTreeMap<String, DisplayBrightnessInfo>>(val)
+        {
+            for (connector, info) in map {
+                if !info.available {
+                    continue;
+                }
+                match info.backend {
+                    BrightnessBackend::DdcCi { .. } => {
+                        ddc_brightness.insert(connector, info.percent);
+                    }
+                    BrightnessBackend::Sysfs { device } if !backlight.available => {
+                        backlight = BacklightStatus {
+                            available: true,
+                            percent: info.percent,
+                            device: Some(device),
+                        };
+                    }
+                    BrightnessBackend::Sysfs { .. } | BrightnessBackend::Unavailable => {}
+                }
+            }
+        }
+
+        DisplaysSnapshot {
+            outputs,
+            night_light,
+            backlight,
+            ddc_brightness,
+        }
+    }
+
+    fn apply_monitor_command(&self, command: MonitorCommand) -> Result<OutputSummary, String> {
+        match self.send_ipc(&ControlRequest::Monitor { command })? {
+            ControlResponse::Ok {
+                data: Some(val), ..
+            } => serde_json::from_value::<OutputSummary>(val)
+                .map_err(|err| format!("Invalid monitor summary payload: {err}")),
+            ControlResponse::Ok { data: None, .. } => {
+                Err("Compositor returned no monitor summary payload".to_owned())
+            }
+            ControlResponse::Err { message } => Err(message),
+        }
+    }
+
+    fn save_display_layout(&self, outputs: &[OutputSummary]) -> Result<(), String> {
+        let commands = order_display_layout_commands(outputs)?;
+        for cmd in commands {
+            let _ = self.apply_monitor_command(cmd)?;
+        }
+        Ok(())
+    }
+
+    fn set_backlight_percent(&self, percent: u32) -> Result<BacklightStatus, String> {
+        let clamped = percent.clamp(1, 100);
+        if self.isolated_paths {
+            return Err("Backlight control is unavailable in isolated test paths".to_owned());
+        }
+        set_backlight_percent(clamped)
+    }
+
+    fn set_ddc_brightness(&self, connector: &str, percent: u32) -> Result<u32, String> {
+        let trimmed = connector.trim();
+        if trimmed.is_empty() {
+            return Err("Display connector name must not be empty".to_owned());
+        }
+        let clamped = percent.min(100);
+        let data = self.dispatch_shell_settings(
+            "monitor-set-brightness",
+            vec![trimmed.to_owned(), clamped.to_string()],
+        )?;
+        if let Some(val) = data
+            && let Ok(info) = serde_json::from_value::<DisplayBrightnessInfo>(val)
+        {
+            return Ok(info.percent);
+        }
+        Ok(clamped)
+    }
+
+    fn set_night_light(&self, settings: &NightLightSettings) -> Result<NightLightSettings, String> {
+        let start_minute = settings.start_minute % 1440;
+        let end_minute = settings.end_minute % 1440;
+        let latitude_deg = settings
+            .latitude_deg
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-90.0, 90.0));
+        let longitude_deg = settings
+            .longitude_deg
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-180.0, 180.0));
+        let transition_mins = settings
+            .transition_mins
+            .min(MAX_NIGHT_LIGHT_TRANSITION_MINS);
+
+        let commands = build_night_light_commands(settings);
+        let mut out = settings.clone();
+        for command in commands {
+            match self.send_ipc(&ControlRequest::NightLight { command })? {
+                ControlResponse::Ok {
+                    data: Some(val), ..
+                } => {
+                    if let Ok(snap) = serde_json::from_value::<NightLightSnapshot>(val) {
+                        out = NightLightSettings::from(snap);
+                    }
+                }
+                ControlResponse::Ok { data: None, .. } => {}
+                ControlResponse::Err { message } => return Err(message),
+            }
+        }
+        out.start_minute = start_minute;
+        out.end_minute = end_minute;
+        out.latitude_deg = latitude_deg;
+        out.longitude_deg = longitude_deg;
+        out.transition_mins = transition_mins;
+        Ok(out)
+    }
+
+    // ── Network ───────────────────────────────────────────────────────────────
+
+    fn load_network(&self) -> NetworkSettingsSnapshot {
+        if let Ok(Some(data)) = self.dispatch_shell_settings("network-status", Vec::new())
+            && let Ok(parsed) = serde_json::from_value::<NetworkSettingsSnapshot>(data)
+        {
+            return parsed;
+        }
+        NetworkSettingsSnapshot::default()
+    }
+
+    fn network_set_wifi(&self, enabled: bool) -> Result<(), String> {
+        let _ = self.dispatch_shell_settings("network-set-wifi", vec![enabled.to_string()])?;
+        Ok(())
+    }
+
+    fn network_scan(&self) -> Result<(), String> {
+        let _ = self.dispatch_shell_settings("network-scan", Vec::new())?;
+        Ok(())
+    }
+
+    fn network_connect(&self, ssid: &str, passphrase: Option<&str>) -> Result<(), String> {
+        let trimmed = ssid.trim();
+        if trimmed.is_empty() {
+            return Err("Wi-Fi SSID must not be empty".to_owned());
+        }
+        let mut args = vec![trimmed.to_owned()];
+        if let Some(secret) = passphrase.filter(|s| !s.is_empty()) {
+            args.push(secret.to_owned());
+        }
+        let _ = self.dispatch_shell_settings("network-connect", args)?;
+        Ok(())
+    }
+
+    fn network_disconnect(&self, iface: Option<&str>) -> Result<(), String> {
+        let args = iface
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_owned()])
+            .unwrap_or_default();
+        let _ = self.dispatch_shell_settings("network-disconnect", args)?;
+        Ok(())
+    }
+
+    fn network_forget(&self, ssid: &str) -> Result<(), String> {
+        let trimmed = ssid.trim();
+        if trimmed.is_empty() {
+            return Err("Wi-Fi SSID must not be empty".to_owned());
+        }
+        let _ = self.dispatch_shell_settings("network-forget", vec![trimmed.to_owned()])?;
+        Ok(())
+    }
+
+    fn network_set_autoconnect(&self, uuid: &str, autoconnect: bool) -> Result<(), String> {
+        let trimmed = uuid.trim();
+        if trimmed.is_empty() {
+            return Err("Network profile UUID must not be empty".to_owned());
+        }
+        let _ = self.dispatch_shell_settings(
+            "network-set-autoconnect",
+            vec![trimmed.to_owned(), autoconnect.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn network_vpn_toggle(&self, uuid: &str, active: bool) -> Result<(), String> {
+        let trimmed = uuid.trim();
+        if trimmed.is_empty() {
+            return Err("VPN profile UUID must not be empty".to_owned());
+        }
+        let _ = self.dispatch_shell_settings(
+            "network-vpn-toggle",
+            vec![trimmed.to_owned(), active.to_string()],
+        )?;
+        Ok(())
+    }
+
+    // ── Bluetooth ─────────────────────────────────────────────────────────────
+
+    fn load_bluetooth(&self) -> BluetoothSnapshot {
+        if let Ok(Some(data)) = self.dispatch_shell_settings("bluetooth-status", Vec::new())
+            && let Ok(parsed) = serde_json::from_value::<BluetoothSnapshot>(data)
+        {
+            return parsed;
+        }
+        BluetoothSnapshot::default()
+    }
+
+    fn bluetooth_set_powered(&self, powered: bool) -> Result<(), String> {
+        let _ = self.dispatch_shell_settings("bluetooth-set-powered", vec![powered.to_string()])?;
+        Ok(())
+    }
+
+    fn bluetooth_set_discoverable(&self, discoverable: bool) -> Result<(), String> {
+        let _ = self.dispatch_shell_settings(
+            "bluetooth-set-discoverable",
+            vec![discoverable.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn bluetooth_set_discovery(&self, discovering: bool) -> Result<(), String> {
+        let _ =
+            self.dispatch_shell_settings("bluetooth-set-discovery", vec![discovering.to_string()])?;
+        Ok(())
+    }
+
+    fn bluetooth_connect(&self, address: &str) -> Result<(), String> {
+        let addr = validate_bluetooth_address(address).map_err(|e| e.to_string())?;
+        let _ = self.dispatch_shell_settings("bluetooth-connect", vec![addr])?;
+        Ok(())
+    }
+
+    fn bluetooth_disconnect(&self, address: &str) -> Result<(), String> {
+        let addr = validate_bluetooth_address(address).map_err(|e| e.to_string())?;
+        let _ = self.dispatch_shell_settings("bluetooth-disconnect", vec![addr])?;
+        Ok(())
+    }
+
+    fn bluetooth_pair(&self, address: &str) -> Result<(), String> {
+        let addr = validate_bluetooth_address(address).map_err(|e| e.to_string())?;
+        let _ = self.dispatch_shell_settings("bluetooth-pair", vec![addr])?;
+        Ok(())
+    }
+
+    fn bluetooth_set_trusted(&self, address: &str, trusted: bool) -> Result<(), String> {
+        let addr = validate_bluetooth_address(address).map_err(|e| e.to_string())?;
+        let _ = self.dispatch_shell_settings("bluetooth-trust", vec![addr, trusted.to_string()])?;
+        Ok(())
+    }
+
+    fn bluetooth_remove(&self, address: &str) -> Result<(), String> {
+        let addr = validate_bluetooth_address(address).map_err(|e| e.to_string())?;
+        let _ = self.dispatch_shell_settings("bluetooth-remove", vec![addr])?;
+        Ok(())
+    }
+
+    // ── Audio ─────────────────────────────────────────────────────────────────
+
+    fn load_audio(&self) -> PipeWireSnapshot {
+        if let Ok(Some(data)) = self.dispatch_shell_settings("audio-status", Vec::new())
+            && let Ok(parsed) = serde_json::from_value::<PipeWireSnapshot>(data)
+        {
+            return parsed;
+        }
+        PipeWireSnapshot::default()
+    }
+
+    fn audio_set_default_sink(&self, id: u32) -> Result<(), String> {
+        let _ = self.dispatch_shell_settings("audio-set-default-sink", vec![id.to_string()])?;
+        Ok(())
+    }
+
+    fn audio_set_default_source(&self, id: u32) -> Result<(), String> {
+        let _ = self.dispatch_shell_settings("audio-set-default-source", vec![id.to_string()])?;
+        Ok(())
+    }
+
+    fn audio_set_volume(&self, id: u32, volume: f64) -> Result<(), String> {
+        if !volume.is_finite() {
+            return Err("Audio volume must be finite".to_owned());
+        }
+        let clamped = clamp_volume(volume);
+        let _ = self.dispatch_shell_settings(
+            "audio-set-volume",
+            vec![id.to_string(), format!("{clamped:.4}")],
+        )?;
+        Ok(())
+    }
+
+    fn audio_set_muted(&self, id: u32, muted: bool) -> Result<(), String> {
+        let _ = self
+            .dispatch_shell_settings("audio-set-muted", vec![id.to_string(), muted.to_string()])?;
+        Ok(())
+    }
+
+    fn audio_set_stream_volume(&self, id: u32, volume: f64) -> Result<(), String> {
+        if !volume.is_finite() {
+            return Err("Audio stream volume must be finite".to_owned());
+        }
+        let clamped = clamp_volume(volume);
+        let _ = self.dispatch_shell_settings(
+            "audio-set-stream-volume",
+            vec![id.to_string(), format!("{clamped:.4}")],
+        )?;
+        Ok(())
+    }
+
+    fn audio_set_stream_muted(&self, id: u32, muted: bool) -> Result<(), String> {
+        let _ = self.dispatch_shell_settings(
+            "audio-set-stream-muted",
+            vec![id.to_string(), muted.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn audio_test_sound(&self) -> Result<(), String> {
+        let _ = self.dispatch_shell_settings("audio-test-sound", Vec::new())?;
+        Ok(())
+    }
+
+    // ── Power & Idle ──────────────────────────────────────────────────────────
+
+    fn load_power_lock(&self) -> PowerLockSnapshot {
+        if let Ok(Some(data)) = self.dispatch_shell_settings("power-status", Vec::new())
+            && let Ok(parsed) = serde_json::from_value::<PowerLockSnapshot>(data)
+        {
+            return parsed;
+        }
+        PowerLockSnapshot {
+            stay_awake: self.cached_stay_awake.lock().map(|g| *g).unwrap_or(false),
+            ..PowerLockSnapshot::default()
+        }
+    }
+
+    fn power_set_profile(&self, profile: &str) -> Result<(), String> {
+        let trimmed = profile.trim();
+        if trimmed.is_empty() {
+            return Err("Power profile must not be empty".to_owned());
+        }
+        let _ = self.dispatch_shell_settings("power-set-profile", vec![trimmed.to_owned()])?;
+        Ok(())
+    }
+
+    fn power_set_charge_limit(&self, enabled: bool, pct: u8) -> Result<(), String> {
+        let clamped = pct.clamp(MIN_CHARGE_LIMIT_PERCENT, MAX_CHARGE_LIMIT_PERCENT);
+        let _ = self.dispatch_shell_settings(
+            "power-set-charge-limit",
+            vec![enabled.to_string(), clamped.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn power_set_stay_awake(&self, enabled: bool) -> Result<(), String> {
+        let _ = self.dispatch_shell_settings("power-set-stay-awake", vec![enabled.to_string()])?;
+        if let Ok(mut guard) = self.cached_stay_awake.lock() {
+            *guard = enabled;
+        }
+        Ok(())
+    }
+
+    // ── XDG Autostart Applications ────────────────────────────────────────────
+
+    fn list_autostart(&self) -> Vec<AutostartEntry> {
+        if self.isolated_paths {
+            let (user_dir, system_dirs) = self.autostart_dirs_isolated();
+            list_autostart_entries_in(&user_dir, &system_dirs)
+        } else {
+            list_autostart_entries()
+        }
+    }
+
+    fn set_autostart_enabled(&self, id: &str, enabled: bool) -> Result<AutostartEntry, String> {
+        let res = if self.isolated_paths {
+            let (user_dir, system_dirs) = self.autostart_dirs_isolated();
+            set_autostart_enabled_in(&user_dir, &system_dirs, id, enabled)
+        } else {
+            set_autostart_enabled(id, enabled)
+        };
+        res.map_err(|err| err.to_string())
+    }
+
+    fn create_autostart(&self, spec: &NewAutostartSpec) -> Result<AutostartEntry, String> {
+        let res = if self.isolated_paths {
+            let (user_dir, _) = self.autostart_dirs_isolated();
+            create_autostart_entry_in(&user_dir, spec)
+        } else {
+            create_autostart_entry(spec)
+        };
+        res.map_err(|err| err.to_string())
+    }
+
+    fn remove_autostart(&self, id: &str) -> Result<(), String> {
+        let res = if self.isolated_paths {
+            let (user_dir, system_dirs) = self.autostart_dirs_isolated();
+            remove_autostart_entry_in(&user_dir, &system_dirs, id)
+        } else {
+            remove_autostart_entry(id)
+        };
+        res.map_err(|err| err.to_string())
+    }
+
+    // ── Launcher Command Runner ───────────────────────────────────────────────
+
+    fn clear_command_history(&self) -> Result<(), String> {
+        match self.dispatch_shell_settings("clear-command-history", Vec::new()) {
+            Ok(_) => Ok(()),
+            Err(ipc_err) => {
+                if let Some(path) = self.service_paths.command_history.as_deref() {
+                    let mut store = CommandHistoryStore::default();
+                    store
+                        .clear_and_save_to_path(path)
+                        .map_err(|err| format!("Failed to clear command history: {err}"))?;
+                    Ok(())
+                } else {
+                    Err(ipc_err)
+                }
+            }
+        }
     }
 }
 
@@ -1651,12 +3075,22 @@ struct InMemoryInner {
     bar_hidden: bool,
     stay_awake: bool,
     notifications_status: NotificationsRuntimeStatus,
+    input_config: InputConfigSnapshot,
+    displays: DisplaysSnapshot,
+    network: NetworkSettingsSnapshot,
+    bluetooth: BluetoothSnapshot,
+    audio: PipeWireSnapshot,
+    power_lock: PowerLockSnapshot,
+    autostart: Vec<AutostartEntry>,
     test_notifications_sent: u32,
     wallpaper_picker_opened: u32,
     launcher_reloads: u32,
     workflow_reloads: u32,
     decoration_reloads: u32,
     reload_all_calls: u32,
+    network_scans: u32,
+    audio_test_sounds: u32,
+    command_history_clears: u32,
     extension_reloads: Vec<String>,
     reset_defaults_calls: Vec<Option<String>>,
     editor_opens: Vec<EditorTarget>,
@@ -1853,8 +3287,12 @@ impl InMemorySettingsHost {
 
         let extensions = vec![
             make_fixture_ext("kylver.workspaces", "Workspaces", true, true),
+            make_fixture_ext("kylver.media", "Media Player", true, true),
             clock_ext,
+            make_fixture_ext("kylver.indicators", "Status Indicators", true, true),
             make_fixture_ext("kylver.tray", "System Tray", true, true),
+            make_fixture_ext("kylver.keyboard-layout", "Keyboard Layout", true, true),
+            make_fixture_ext("kylver.bluetooth", "Bluetooth", true, true),
             make_fixture_ext("kylver.audio", "Audio", true, true),
             make_fixture_ext("kylver.network", "Network", true, true),
             make_fixture_ext("kylver.notifications", "Notifications", true, true),
@@ -1926,12 +3364,22 @@ impl InMemorySettingsHost {
                     active_count: 0,
                     history_count: 3,
                 },
+                input_config: default_fixture_input_config(),
+                displays: default_fixture_displays(),
+                network: default_fixture_network(),
+                bluetooth: default_fixture_bluetooth(),
+                audio: default_fixture_audio(),
+                power_lock: default_fixture_power_lock(),
+                autostart: default_fixture_autostart(),
                 test_notifications_sent: 0,
                 wallpaper_picker_opened: 0,
                 launcher_reloads: 0,
                 workflow_reloads: 0,
                 decoration_reloads: 0,
                 reload_all_calls: 0,
+                network_scans: 0,
+                audio_test_sounds: 0,
+                command_history_clears: 0,
                 extension_reloads: Vec::new(),
                 reset_defaults_calls: Vec::new(),
                 editor_opens: Vec::new(),
@@ -1993,6 +3441,33 @@ impl InMemorySettingsHost {
             .reload_all_calls
     }
 
+    /// Returns how many times `network_scan` was called in tests.
+    #[must_use]
+    pub fn network_scans(&self) -> u32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .network_scans
+    }
+
+    /// Returns how many times `audio_test_sound` was called in tests.
+    #[must_use]
+    pub fn audio_test_sounds(&self) -> u32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .audio_test_sounds
+    }
+
+    /// Returns how many times `clear_command_history` was called in tests.
+    #[must_use]
+    pub fn command_history_clears(&self) -> u32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .command_history_clears
+    }
+
     /// Returns extension IDs passed to `reload_extension` in tests.
     #[must_use]
     pub fn reloaded_extensions(&self) -> Vec<String> {
@@ -2022,6 +3497,531 @@ impl InMemorySettingsHost {
             .editor_opens
             .clone()
     }
+}
+
+fn default_fixture_input_config() -> InputConfigSnapshot {
+    let mut cfg = InputConfig::default();
+    cfg.keyboard.layout = "us,de".to_owned();
+    cfg.keyboard.variant = ",".to_owned();
+    cfg.keyboard.options = "grp:win_space_toggle".to_owned();
+    cfg.cursor.theme = Some("Adwaita".to_owned());
+    cfg.cursor.size = Some(24);
+    InputConfigSnapshot {
+        config: cfg,
+        available_cursor_themes: vec![
+            "Adwaita".to_owned(),
+            "Bibata-Modern-Classic".to_owned(),
+            "Breeze_Snow".to_owned(),
+        ],
+        active_layout_index: 0,
+        connected_devices: vec![
+            InputDeviceSummary {
+                sysname: "event0".to_owned(),
+                name: "AT Translated Set 2 keyboard".to_owned(),
+                kind: "keyboard".to_owned(),
+                vendor_id: 0x0001,
+                product_id: 0x0001,
+                tap_supported: false,
+                natural_scroll_supported: false,
+                mapped_output: None,
+            },
+            InputDeviceSummary {
+                sysname: "event4".to_owned(),
+                name: "PNP0C50:00 06CB:CE78 Touchpad".to_owned(),
+                kind: "touchpad".to_owned(),
+                vendor_id: 0x06cb,
+                product_id: 0xce78,
+                tap_supported: true,
+                natural_scroll_supported: true,
+                mapped_output: None,
+            },
+            InputDeviceSummary {
+                sysname: "event7".to_owned(),
+                name: "Logitech MX Master 3S".to_owned(),
+                kind: "pointer".to_owned(),
+                vendor_id: 0x046d,
+                product_id: 0xb034,
+                tap_supported: false,
+                natural_scroll_supported: true,
+                mapped_output: None,
+            },
+        ],
+    }
+}
+
+fn default_fixture_displays() -> DisplaysSnapshot {
+    let edp = OutputSummary {
+        name: "eDP-1".to_owned(),
+        width: 2560,
+        height: 1600,
+        refresh_mhz: 120_000,
+        scale_120: 180,
+        focused: true,
+        x: 0,
+        y: 0,
+        transform: 0,
+        physical_width_mm: 302,
+        physical_height_mm: 189,
+        internal: true,
+        make: "BOE".to_owned(),
+        model: "NE140QDM-NX1".to_owned(),
+        serial: "EDP-0001".to_owned(),
+        description: "BOE Built-in 14\" Display".to_owned(),
+        mirror_of: None,
+        available_modes: vec![
+            OutputModeSummary {
+                width: 2560,
+                height: 1600,
+                refresh_mhz: 120_000,
+            },
+            OutputModeSummary {
+                width: 2560,
+                height: 1600,
+                refresh_mhz: 60_000,
+            },
+            OutputModeSummary {
+                width: 1920,
+                height: 1200,
+                refresh_mhz: 60_000,
+            },
+        ],
+        enabled: true,
+        active_workspace: 1,
+        gamma_controlled: false,
+    };
+    let dp = OutputSummary {
+        name: "DP-1".to_owned(),
+        width: 3840,
+        height: 2160,
+        refresh_mhz: 144_000,
+        scale_120: 180,
+        focused: false,
+        x: 1707,
+        y: 0,
+        transform: 0,
+        physical_width_mm: 597,
+        physical_height_mm: 336,
+        internal: false,
+        make: "LG Electronics".to_owned(),
+        model: "27GN950".to_owned(),
+        serial: "LG-950-0042".to_owned(),
+        description: "LG UltraGear 27GN950".to_owned(),
+        mirror_of: None,
+        available_modes: vec![
+            OutputModeSummary {
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 144_000,
+            },
+            OutputModeSummary {
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 60_000,
+            },
+            OutputModeSummary {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 144_000,
+            },
+        ],
+        enabled: true,
+        active_workspace: 2,
+        gamma_controlled: false,
+    };
+    let mut ddc_brightness = BTreeMap::new();
+    ddc_brightness.insert("DP-1".to_owned(), 80);
+
+    DisplaysSnapshot {
+        outputs: vec![edp, dp],
+        night_light: NightLightSettings {
+            enabled: true,
+            active: true,
+            mode: "schedule".to_owned(),
+            effective_kelvin: 4200,
+            target_night_kelvin: 4000,
+            start_minute: 21 * 60,
+            end_minute: 7 * 60,
+            latitude_deg: None,
+            longitude_deg: None,
+            transition_mins: 30,
+            hardware_ctm_active: true,
+            yielded_outputs: Vec::new(),
+        },
+        backlight: BacklightStatus {
+            available: true,
+            percent: 72,
+            device: Some("amdgpu_bl0".to_owned()),
+        },
+        ddc_brightness,
+    }
+}
+
+fn default_fixture_network() -> NetworkSettingsSnapshot {
+    NetworkSettingsSnapshot {
+        snapshot: NetworkSnapshot {
+            available: true,
+            wireless_enabled: true,
+            connectivity: ConnectivityState::Full,
+            active_kind: NetworkKind::Ethernet,
+            active_iface: Some("enp4s0".to_owned()),
+            active_ssid: Some("Kylver-5G".to_owned()),
+            signal_strength: 86,
+            ethernet_speed_mbps: Some(1000),
+            ipv4_address: Some("192.168.1.42".to_owned()),
+            gateway: Some("192.168.1.1".to_owned()),
+            devices: vec![
+                NetworkDeviceInfo {
+                    object_path: "/org/freedesktop/NetworkManager/Devices/1".to_owned(),
+                    iface: "enp4s0".to_owned(),
+                    kind: NetworkKind::Ethernet,
+                    state: 100,
+                    connected: true,
+                    ipv4_address: Some("192.168.1.42".to_owned()),
+                    gateway: Some("192.168.1.1".to_owned()),
+                    speed_mbps: Some(1000),
+                },
+                NetworkDeviceInfo {
+                    object_path: "/org/freedesktop/NetworkManager/Devices/2".to_owned(),
+                    iface: "wlan0".to_owned(),
+                    kind: NetworkKind::Wifi,
+                    state: 100,
+                    connected: true,
+                    ipv4_address: Some("192.168.1.43".to_owned()),
+                    gateway: Some("192.168.1.1".to_owned()),
+                    speed_mbps: None,
+                },
+            ],
+            access_points: vec![
+                WifiAccessPoint {
+                    ssid: "Kylver-5G".to_owned(),
+                    bssid: "AA:BB:CC:11:22:33".to_owned(),
+                    strength: 86,
+                    frequency_mhz: 5180,
+                    band: "5ghz".to_owned(),
+                    secured: true,
+                    active: true,
+                },
+                WifiAccessPoint {
+                    ssid: "Studio-Guest".to_owned(),
+                    bssid: "AA:BB:CC:11:22:44".to_owned(),
+                    strength: 64,
+                    frequency_mhz: 2437,
+                    band: "2.4ghz".to_owned(),
+                    secured: true,
+                    active: false,
+                },
+                WifiAccessPoint {
+                    ssid: "Cafe-Open".to_owned(),
+                    bssid: "AA:BB:CC:11:22:55".to_owned(),
+                    strength: 42,
+                    frequency_mhz: 2412,
+                    band: "2.4ghz".to_owned(),
+                    secured: false,
+                    active: false,
+                },
+            ],
+            vpns: vec![VpnConnection {
+                uuid: "wg-work-0001".to_owned(),
+                name: "Work WireGuard".to_owned(),
+                vpn_type: "wireguard".to_owned(),
+                active: false,
+                state: 0,
+                settings_path: Some("/org/freedesktop/NetworkManager/Settings/10".to_owned()),
+                active_path: None,
+            }],
+            active_vpn: None,
+            stats: None,
+        },
+        saved_profiles: vec![
+            SavedNetworkProfile {
+                uuid: "wifi-kylver-0001".to_owned(),
+                name: "Kylver-5G".to_owned(),
+                kind: "802-11-wireless".to_owned(),
+                autoconnect: true,
+            },
+            SavedNetworkProfile {
+                uuid: "eth-wired-0001".to_owned(),
+                name: "Wired connection 1".to_owned(),
+                kind: "802-3-ethernet".to_owned(),
+                autoconnect: true,
+            },
+        ],
+        dns_servers: vec!["1.1.1.1".to_owned(), "9.9.9.9".to_owned()],
+        mac_address: Some("DC:A6:32:10:22:33".to_owned()),
+    }
+}
+
+fn default_fixture_bluetooth() -> BluetoothSnapshot {
+    BluetoothSnapshot {
+        available: true,
+        adapters: vec![BluetoothAdapter {
+            path: "/org/bluez/hci0".to_owned(),
+            alias: "kylver-laptop".to_owned(),
+            powered: true,
+            discovering: false,
+            discoverable: false,
+        }],
+        devices: vec![
+            BluetoothDevice {
+                path: "/org/bluez/hci0/dev_11_22_33_44_55_01".to_owned(),
+                address: "11:22:33:44:55:01".to_owned(),
+                name: "WH-1000XM5".to_owned(),
+                alias: "Sony WH-1000XM5".to_owned(),
+                icon: Some("audio-headphones".to_owned()),
+                paired: true,
+                trusted: true,
+                connected: true,
+                blocked: false,
+                rssi: Some(-48),
+                battery_pct: Some(85),
+            },
+            BluetoothDevice {
+                path: "/org/bluez/hci0/dev_11_22_33_44_55_02".to_owned(),
+                address: "11:22:33:44:55:02".to_owned(),
+                name: "MX Master 3S".to_owned(),
+                alias: "MX Master 3S".to_owned(),
+                icon: Some("input-mouse".to_owned()),
+                paired: true,
+                trusted: true,
+                connected: false,
+                blocked: false,
+                rssi: Some(-55),
+                battery_pct: Some(70),
+            },
+            BluetoothDevice {
+                path: "/org/bluez/hci0/dev_11_22_33_44_55_03".to_owned(),
+                address: "11:22:33:44:55:03".to_owned(),
+                name: "Keychron Q1 Pro".to_owned(),
+                alias: "Keychron Q1 Pro".to_owned(),
+                icon: Some("input-keyboard".to_owned()),
+                paired: false,
+                trusted: false,
+                connected: false,
+                blocked: false,
+                rssi: Some(-62),
+                battery_pct: None,
+            },
+        ],
+    }
+}
+
+fn default_fixture_audio() -> PipeWireSnapshot {
+    PipeWireSnapshot {
+        available: true,
+        nodes: Vec::new(),
+        active_playback_apps: vec!["Firefox".to_owned(), "Spotify".to_owned()],
+        mic_peak: MicPeakSnapshot {
+            active: true,
+            dbfs: -24.0,
+            normalized: 0.7,
+            node_id: Some(71),
+            recorder_app: Some("OBS Studio".to_owned()),
+        },
+        sinks: vec![
+            AudioDevice {
+                id: 42,
+                name: "alsa_output.pci-0000_00_1f.3.analog-stereo".to_owned(),
+                description: "Built-in Speakers".to_owned(),
+                volume: 0.65,
+                volume_pct: 65,
+                muted: false,
+                is_default: true,
+                active_port: Some("Speakers".to_owned()),
+                profile: Some("Analog Stereo Duplex".to_owned()),
+                state: "running".to_owned(),
+            },
+            AudioDevice {
+                id: 43,
+                name: "bluez_output.11_22_33_44_55_01.1".to_owned(),
+                description: "Sony WH-1000XM5".to_owned(),
+                volume: 0.80,
+                volume_pct: 80,
+                muted: false,
+                is_default: false,
+                active_port: Some("Headphones".to_owned()),
+                profile: Some("High Fidelity Playback (A2DP Sink)".to_owned()),
+                state: "idle".to_owned(),
+            },
+        ],
+        sources: vec![
+            AudioDevice {
+                id: 52,
+                name: "alsa_input.pci-0000_00_1f.3.analog-stereo".to_owned(),
+                description: "Built-in Microphone".to_owned(),
+                volume: 0.75,
+                volume_pct: 75,
+                muted: false,
+                is_default: true,
+                active_port: Some("Internal Microphone".to_owned()),
+                profile: Some("Analog Stereo Duplex".to_owned()),
+                state: "running".to_owned(),
+            },
+            AudioDevice {
+                id: 53,
+                name: "alsa_input.usb-shure-mv7.mono-fallback".to_owned(),
+                description: "USB Condenser Mic".to_owned(),
+                volume: 0.90,
+                volume_pct: 90,
+                muted: true,
+                is_default: false,
+                active_port: Some("USB Input".to_owned()),
+                profile: Some("Mono Input".to_owned()),
+                state: "idle".to_owned(),
+            },
+        ],
+        streams: vec![
+            AudioStream {
+                id: 61,
+                name: "firefox-playback".to_owned(),
+                description: "YouTube — Kylver Demo".to_owned(),
+                app_name: Some("Firefox".to_owned()),
+                direction: AudioStreamDirection::Playback,
+                volume: 1.0,
+                volume_pct: 100,
+                muted: false,
+                state: "running".to_owned(),
+            },
+            AudioStream {
+                id: 62,
+                name: "spotify-playback".to_owned(),
+                description: "Spotify".to_owned(),
+                app_name: Some("Spotify".to_owned()),
+                direction: AudioStreamDirection::Playback,
+                volume: 0.70,
+                volume_pct: 70,
+                muted: false,
+                state: "running".to_owned(),
+            },
+            AudioStream {
+                id: 71,
+                name: "obs-mic-capture".to_owned(),
+                description: "OBS Studio — Mic/Aux".to_owned(),
+                app_name: Some("OBS Studio".to_owned()),
+                direction: AudioStreamDirection::Record,
+                volume: 1.0,
+                volume_pct: 100,
+                muted: false,
+                state: "running".to_owned(),
+            },
+        ],
+        default_sink_id: Some(42),
+        default_source_id: Some(52),
+    }
+}
+
+fn default_fixture_power_lock() -> PowerLockSnapshot {
+    let charge_limit = ChargeLimitSnapshot {
+        supported: true,
+        writable: true,
+        enabled: true,
+        percent: 80,
+        min_percent: MIN_CHARGE_LIMIT_PERCENT,
+        max_percent: MAX_CHARGE_LIMIT_PERCENT,
+        top_up_active: false,
+        device: Some("BAT0".to_owned()),
+    };
+    let mut power = PowerSnapshot {
+        available: true,
+        on_battery: true,
+        battery: BatterySnapshot {
+            is_present: true,
+            percentage: 78.0,
+            state: BatteryState::Discharging,
+            time_to_empty: 14_400,
+            time_to_full: 0,
+            energy: 46.8,
+            energy_rate: 11.7,
+            energy_full: 60.0,
+            energy_full_design: 65.2,
+            capacity: 92.0,
+        },
+        power_profiles: PowerProfileSnapshot {
+            available: true,
+            active_profile: "balanced".to_owned(),
+            profiles: vec![
+                "power-saver".to_owned(),
+                "balanced".to_owned(),
+                "performance".to_owned(),
+            ],
+        },
+        usage_24h: Vec::new(),
+        ..PowerSnapshot::default()
+    };
+    power.set_charge_limit_snapshot(charge_limit);
+
+    PowerLockSnapshot {
+        power,
+        charge_limit_supported: true,
+        charge_limit_enabled: true,
+        charge_limit_pct: 80,
+        stay_awake: false,
+        active_inhibitors: vec![AppInhibitor {
+            app: "Firefox".to_owned(),
+            reason: "Playing video".to_owned(),
+        }],
+        idle_monitor: Some(IdleMonitorStatus {
+            enabled: false,
+            stay_awake: false,
+            stay_awake_state_loaded: true,
+            stay_awake_state_path: "/virtual/state/kylver/indicators/stay-awake".to_owned(),
+            app_inhibitors: vec![AppInhibitor {
+                app: "Firefox".to_owned(),
+                reason: "Playing video".to_owned(),
+            }],
+            screensaver: 150,
+            dpms_secs: 300,
+            lock: 300,
+            suspend_secs: 900,
+            dim_percent: 25,
+            suspend_on_battery_only: true,
+            on_battery: true,
+            ..IdleMonitorStatus::default()
+        }),
+    }
+}
+
+fn default_fixture_autostart() -> Vec<AutostartEntry> {
+    vec![
+        AutostartEntry {
+            id: "polkit-agent".to_owned(),
+            name: "Authentication Agent".to_owned(),
+            comment: "PolicyKit authentication helper".to_owned(),
+            exec: "/usr/lib/polkit-agent".to_owned(),
+            icon: "dialog-password".to_owned(),
+            enabled: true,
+            terminal: false,
+            source: AutostartSource::System,
+            desktop_path: PathBuf::from("/etc/xdg/autostart/polkit-agent.desktop"),
+            only_show_in: Vec::new(),
+            not_show_in: Vec::new(),
+        },
+        AutostartEntry {
+            id: "nm-applet".to_owned(),
+            name: "NetworkManager Applet".to_owned(),
+            comment: "Manage network connections".to_owned(),
+            exec: "nm-applet --indicator".to_owned(),
+            icon: "nm-device-wireless".to_owned(),
+            enabled: false,
+            terminal: false,
+            source: AutostartSource::SystemOverridden,
+            desktop_path: PathBuf::from("/virtual/config/autostart/nm-applet.desktop"),
+            only_show_in: Vec::new(),
+            not_show_in: Vec::new(),
+        },
+        AutostartEntry {
+            id: "syncthing".to_owned(),
+            name: "Syncthing".to_owned(),
+            comment: "Continuous file synchronization".to_owned(),
+            exec: "syncthing serve --no-browser".to_owned(),
+            icon: "syncthing".to_owned(),
+            enabled: true,
+            terminal: false,
+            source: AutostartSource::User,
+            desktop_path: PathBuf::from("/virtual/config/autostart/syncthing.desktop"),
+            only_show_in: Vec::new(),
+            not_show_in: Vec::new(),
+        },
+    ]
 }
 
 fn make_fixture_ext(
@@ -2245,6 +4245,14 @@ impl KylverSettingsHost for InMemorySettingsHost {
         g.keybinds.resize_step_px.unwrap_or(DEFAULT_RESIZE_STEP_PX)
     }
 
+    fn lockscreen_keybind_policy(&self) -> LockscreenKeybindPolicy {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.keybinds.lockscreen
+    }
+
     fn set_keybind(&self, id: &str, chord: &str) -> Result<(), String> {
         let parsed = validate_chord(chord).map_err(|err| err.to_string())?;
         let canonical = format_key_chord(&parsed);
@@ -2274,6 +4282,15 @@ impl KylverSettingsHost for InMemorySettingsHost {
         Ok(())
     }
 
+    fn set_lockscreen_keybind_policy(&self, policy: LockscreenKeybindPolicy) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.keybinds.lockscreen = policy;
+        Ok(())
+    }
+
     fn reset_all_keybinds(&self) -> Result<(), String> {
         let mut g = self
             .inner
@@ -2282,6 +4299,7 @@ impl KylverSettingsHost for InMemorySettingsHost {
         g.keybinds = KeybindOverrides {
             resize_step_px: Some(DEFAULT_RESIZE_STEP_PX),
             bindings: BTreeMap::new(),
+            ..KeybindOverrides::default()
         };
         Ok(())
     }
@@ -2376,12 +4394,7 @@ impl KylverSettingsHost for InMemorySettingsHost {
     }
 
     fn set_stay_awake(&self, enabled: bool) -> Result<(), String> {
-        let mut g = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.stay_awake = enabled;
-        Ok(())
+        self.power_set_stay_awake(enabled)
     }
 
     fn luau_configs(&self) -> Vec<LuauConfigEntry> {
@@ -2601,6 +4614,814 @@ impl KylverSettingsHost for InMemorySettingsHost {
                 .to_owned(),
         ))
     }
+
+    // ── Input ─────────────────────────────────────────────────────────────────
+
+    fn load_input_config(&self) -> InputConfigSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .input_config
+            .clone()
+    }
+
+    fn save_input_config(&self, config: &InputConfig) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.input_config.config = config.clone().normalized();
+        Ok(())
+    }
+
+    // ── Displays, Backlight, DDC/CI & Night Light ─────────────────────────────
+
+    fn load_displays(&self) -> DisplaysSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .displays
+            .clone()
+    }
+
+    fn apply_monitor_command(&self, command: MonitorCommand) -> Result<OutputSummary, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match command {
+            MonitorCommand::List => g
+                .displays
+                .outputs
+                .first()
+                .cloned()
+                .ok_or_else(|| "No connected displays".to_owned()),
+            MonitorCommand::Get { name } => {
+                if let Some(target) = name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    g.displays
+                        .outputs
+                        .iter()
+                        .find(|o| o.name == target)
+                        .cloned()
+                        .ok_or_else(|| format!("Unknown monitor `{target}`"))
+                } else {
+                    g.displays
+                        .outputs
+                        .iter()
+                        .find(|o| o.focused)
+                        .or_else(|| g.displays.outputs.first())
+                        .cloned()
+                        .ok_or_else(|| "No connected displays".to_owned())
+                }
+            }
+            MonitorCommand::Set {
+                name,
+                width,
+                height,
+                refresh_mhz,
+                scale_120,
+                transform,
+                x,
+                y,
+                mirror_of,
+                enabled,
+            } => {
+                let target = name.trim();
+                let enabled_count = g.displays.outputs.iter().filter(|o| o.enabled).count();
+                let Some(out) = g.displays.outputs.iter_mut().find(|o| o.name == target) else {
+                    return Err(format!("Unknown monitor `{target}`"));
+                };
+                if enabled == Some(false) && out.enabled && enabled_count <= 1 {
+                    return Err("Cannot disable the last active display".to_owned());
+                }
+                if let Some(w) = width {
+                    out.width = w;
+                }
+                if let Some(h) = height {
+                    out.height = h;
+                }
+                if let Some(r) = refresh_mhz {
+                    out.refresh_mhz = r;
+                }
+                if let Some(s) = scale_120 {
+                    out.scale_120 = s.clamp(60, 480);
+                }
+                if let Some(t) = transform {
+                    out.transform = t % 4;
+                }
+                if let Some(nx) = x {
+                    out.x = nx;
+                }
+                if let Some(ny) = y {
+                    out.y = ny;
+                }
+                if let Some(mirror) = mirror_of {
+                    let trimmed = mirror.trim();
+                    out.mirror_of = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+                if let Some(en) = enabled {
+                    out.enabled = en;
+                }
+                Ok(out.clone())
+            }
+        }
+    }
+
+    fn save_display_layout(&self, outputs: &[OutputSummary]) -> Result<(), String> {
+        let _ = order_display_layout_commands(outputs)?;
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.displays.outputs = outputs.to_vec();
+        Ok(())
+    }
+
+    fn set_backlight_percent(&self, percent: u32) -> Result<BacklightStatus, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.displays.backlight.available {
+            return Err("No backlight device available".to_owned());
+        }
+        g.displays.backlight.percent = percent.clamp(1, 100);
+        Ok(g.displays.backlight.clone())
+    }
+
+    fn set_ddc_brightness(&self, connector: &str, percent: u32) -> Result<u32, String> {
+        let trimmed = connector.trim();
+        if trimmed.is_empty() {
+            return Err("Display connector name must not be empty".to_owned());
+        }
+        let clamped = percent.min(100);
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.displays
+            .ddc_brightness
+            .insert(trimmed.to_owned(), clamped);
+        Ok(clamped)
+    }
+
+    fn set_night_light(&self, settings: &NightLightSettings) -> Result<NightLightSettings, String> {
+        let mut next = settings.clone();
+        next.target_night_kelvin = next.target_night_kelvin.clamp(1700, 6500);
+        next.transition_mins = next.transition_mins.min(MAX_NIGHT_LIGHT_TRANSITION_MINS);
+        next.start_minute %= 1440;
+        next.end_minute %= 1440;
+        next.latitude_deg = next
+            .latitude_deg
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-90.0, 90.0));
+        next.longitude_deg = next
+            .longitude_deg
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-180.0, 180.0));
+        next.active = next.enabled && next.mode != "off";
+        next.effective_kelvin = if next.active {
+            next.target_night_kelvin
+        } else {
+            6500
+        };
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.displays.night_light = next.clone();
+        Ok(next)
+    }
+
+    // ── Network ───────────────────────────────────────────────────────────────
+
+    fn load_network(&self) -> NetworkSettingsSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .network
+            .clone()
+    }
+
+    fn network_set_wifi(&self, enabled: bool) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.network.snapshot.wireless_enabled = enabled;
+        if !enabled {
+            g.network.snapshot.active_ssid = None;
+            for ap in &mut g.network.snapshot.access_points {
+                ap.active = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn network_scan(&self) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.network_scans = g.network_scans.saturating_add(1);
+        Ok(())
+    }
+
+    fn network_connect(&self, ssid: &str, _passphrase: Option<&str>) -> Result<(), String> {
+        let trimmed = ssid.trim();
+        if trimmed.is_empty() {
+            return Err("Wi-Fi SSID must not be empty".to_owned());
+        }
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.network.snapshot.wireless_enabled = true;
+        g.network.snapshot.active_ssid = Some(trimmed.to_owned());
+        let mut matched_strength = 75u8;
+        for ap in &mut g.network.snapshot.access_points {
+            ap.active = ap.ssid == trimmed;
+            if ap.active {
+                matched_strength = ap.strength;
+            }
+        }
+        g.network.snapshot.signal_strength = matched_strength;
+        if !g.network.saved_profiles.iter().any(|p| p.name == trimmed) {
+            g.network.saved_profiles.push(SavedNetworkProfile {
+                uuid: format!("wifi-{trimmed}"),
+                name: trimmed.to_owned(),
+                kind: "802-11-wireless".to_owned(),
+                autoconnect: true,
+            });
+        }
+        Ok(())
+    }
+
+    fn network_disconnect(&self, iface: Option<&str>) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target = iface
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| g.network.snapshot.active_iface.clone());
+        if let Some(target_iface) = target {
+            let mut disconnected_wifi = false;
+            for dev in &mut g.network.snapshot.devices {
+                if dev.iface == target_iface {
+                    dev.connected = false;
+                    dev.state = 30;
+                    if dev.kind == NetworkKind::Wifi {
+                        disconnected_wifi = true;
+                    }
+                }
+            }
+            if disconnected_wifi {
+                g.network.snapshot.active_ssid = None;
+                for ap in &mut g.network.snapshot.access_points {
+                    ap.active = false;
+                }
+            }
+            if g.network.snapshot.active_iface.as_deref() == Some(target_iface.as_str()) {
+                let next_active = g
+                    .network
+                    .snapshot
+                    .devices
+                    .iter()
+                    .find(|d| d.connected)
+                    .cloned();
+                match next_active {
+                    Some(dev) => {
+                        g.network.snapshot.active_kind = dev.kind;
+                        g.network.snapshot.active_iface = Some(dev.iface);
+                    }
+                    None => {
+                        g.network.snapshot.active_kind = NetworkKind::Disconnected;
+                        g.network.snapshot.active_iface = None;
+                        g.network.snapshot.connectivity = ConnectivityState::None;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn network_forget(&self, ssid: &str) -> Result<(), String> {
+        let trimmed = ssid.trim();
+        if trimmed.is_empty() {
+            return Err("Wi-Fi SSID must not be empty".to_owned());
+        }
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.network.saved_profiles.retain(|p| p.name != trimmed);
+        if g.network.snapshot.active_ssid.as_deref() == Some(trimmed) {
+            g.network.snapshot.active_ssid = None;
+            for ap in &mut g.network.snapshot.access_points {
+                if ap.ssid == trimmed {
+                    ap.active = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn network_set_autoconnect(&self, uuid: &str, autoconnect: bool) -> Result<(), String> {
+        let trimmed = uuid.trim();
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(profile) = g
+            .network
+            .saved_profiles
+            .iter_mut()
+            .find(|p| p.uuid == trimmed)
+        else {
+            return Err(format!("Unknown saved network profile `{trimmed}`"));
+        };
+        profile.autoconnect = autoconnect;
+        Ok(())
+    }
+
+    fn network_vpn_toggle(&self, uuid: &str, active: bool) -> Result<(), String> {
+        let trimmed = uuid.trim();
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(vpn) = g
+            .network
+            .snapshot
+            .vpns
+            .iter_mut()
+            .find(|v| v.uuid == trimmed || v.name == trimmed)
+        else {
+            return Err(format!("Unknown VPN profile `{trimmed}`"));
+        };
+        vpn.active = active;
+        vpn.state = if active { 2 } else { 0 };
+        vpn.active_path = active.then(|| {
+            format!(
+                "/org/freedesktop/NetworkManager/ActiveConnection/{}",
+                vpn.uuid
+            )
+        });
+        let active_name = g
+            .network
+            .snapshot
+            .vpns
+            .iter()
+            .find(|v| v.active)
+            .map(|v| v.name.clone());
+        g.network.snapshot.active_vpn = active_name;
+        Ok(())
+    }
+
+    // ── Bluetooth ─────────────────────────────────────────────────────────────
+
+    fn load_bluetooth(&self) -> BluetoothSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bluetooth
+            .clone()
+    }
+
+    fn bluetooth_set_powered(&self, powered: bool) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(adapter) = g.bluetooth.adapters.first_mut() else {
+            return Err("No Bluetooth adapter available".to_owned());
+        };
+        adapter.powered = powered;
+        if !powered {
+            adapter.discovering = false;
+            adapter.discoverable = false;
+            for dev in &mut g.bluetooth.devices {
+                dev.connected = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn bluetooth_set_discoverable(&self, discoverable: bool) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(adapter) = g.bluetooth.adapters.first_mut() else {
+            return Err("No Bluetooth adapter available".to_owned());
+        };
+        adapter.discoverable = discoverable;
+        Ok(())
+    }
+
+    fn bluetooth_set_discovery(&self, discovering: bool) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(adapter) = g.bluetooth.adapters.first_mut() else {
+            return Err("No Bluetooth adapter available".to_owned());
+        };
+        adapter.discovering = discovering;
+        Ok(())
+    }
+
+    fn bluetooth_connect(&self, address: &str) -> Result<(), String> {
+        let normalized = validate_bluetooth_address(address).map_err(|e| e.to_string())?;
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(dev) = g
+            .bluetooth
+            .devices
+            .iter_mut()
+            .find(|d| d.address.eq_ignore_ascii_case(&normalized))
+        else {
+            return Err(format!("Unknown Bluetooth device `{normalized}`"));
+        };
+        dev.connected = true;
+        dev.paired = true;
+        Ok(())
+    }
+
+    fn bluetooth_disconnect(&self, address: &str) -> Result<(), String> {
+        let normalized = validate_bluetooth_address(address).map_err(|e| e.to_string())?;
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(dev) = g
+            .bluetooth
+            .devices
+            .iter_mut()
+            .find(|d| d.address.eq_ignore_ascii_case(&normalized))
+        else {
+            return Err(format!("Unknown Bluetooth device `{normalized}`"));
+        };
+        dev.connected = false;
+        Ok(())
+    }
+
+    fn bluetooth_pair(&self, address: &str) -> Result<(), String> {
+        let normalized = validate_bluetooth_address(address).map_err(|e| e.to_string())?;
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(dev) = g
+            .bluetooth
+            .devices
+            .iter_mut()
+            .find(|d| d.address.eq_ignore_ascii_case(&normalized))
+        else {
+            return Err(format!("Unknown Bluetooth device `{normalized}`"));
+        };
+        dev.paired = true;
+        Ok(())
+    }
+
+    fn bluetooth_set_trusted(&self, address: &str, trusted: bool) -> Result<(), String> {
+        let normalized = validate_bluetooth_address(address).map_err(|e| e.to_string())?;
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(dev) = g
+            .bluetooth
+            .devices
+            .iter_mut()
+            .find(|d| d.address.eq_ignore_ascii_case(&normalized))
+        else {
+            return Err(format!("Unknown Bluetooth device `{normalized}`"));
+        };
+        dev.trusted = trusted;
+        Ok(())
+    }
+
+    fn bluetooth_remove(&self, address: &str) -> Result<(), String> {
+        let normalized = validate_bluetooth_address(address).map_err(|e| e.to_string())?;
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = g.bluetooth.devices.len();
+        g.bluetooth
+            .devices
+            .retain(|d| !d.address.eq_ignore_ascii_case(&normalized));
+        if g.bluetooth.devices.len() == before {
+            return Err(format!("Unknown Bluetooth device `{normalized}`"));
+        }
+        Ok(())
+    }
+
+    // ── Audio ─────────────────────────────────────────────────────────────────
+
+    fn load_audio(&self) -> PipeWireSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .audio
+            .clone()
+    }
+
+    fn audio_set_default_sink(&self, id: u32) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.audio.sinks.iter().any(|s| s.id == id) {
+            return Err(format!("Unknown audio sink `{id}`"));
+        }
+        g.audio.default_sink_id = Some(id);
+        for sink in &mut g.audio.sinks {
+            sink.is_default = sink.id == id;
+        }
+        Ok(())
+    }
+
+    fn audio_set_default_source(&self, id: u32) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.audio.sources.iter().any(|s| s.id == id) {
+            return Err(format!("Unknown audio source `{id}`"));
+        }
+        g.audio.default_source_id = Some(id);
+        for src in &mut g.audio.sources {
+            src.is_default = src.id == id;
+        }
+        Ok(())
+    }
+
+    fn audio_set_volume(&self, id: u32, volume: f64) -> Result<(), String> {
+        if !volume.is_finite() {
+            return Err("Audio volume must be finite".to_owned());
+        }
+        let clamped = clamp_volume(volume);
+        let pct = volume_to_percent(clamped);
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut found = false;
+        for sink in &mut g.audio.sinks {
+            if sink.id == id {
+                sink.volume = clamped;
+                sink.volume_pct = pct;
+                found = true;
+            }
+        }
+        for src in &mut g.audio.sources {
+            if src.id == id {
+                src.volume = clamped;
+                src.volume_pct = pct;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(format!("Unknown audio device `{id}`"));
+        }
+        Ok(())
+    }
+
+    fn audio_set_muted(&self, id: u32, muted: bool) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut found = false;
+        for sink in &mut g.audio.sinks {
+            if sink.id == id {
+                sink.muted = muted;
+                found = true;
+            }
+        }
+        for src in &mut g.audio.sources {
+            if src.id == id {
+                src.muted = muted;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(format!("Unknown audio device `{id}`"));
+        }
+        Ok(())
+    }
+
+    fn audio_set_stream_volume(&self, id: u32, volume: f64) -> Result<(), String> {
+        if !volume.is_finite() {
+            return Err("Audio stream volume must be finite".to_owned());
+        }
+        let clamped = clamp_volume(volume);
+        let pct = volume_to_percent(clamped);
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(stream) = g.audio.streams.iter_mut().find(|s| s.id == id) else {
+            return Err(format!("Unknown audio stream `{id}`"));
+        };
+        stream.volume = clamped;
+        stream.volume_pct = pct;
+        Ok(())
+    }
+
+    fn audio_set_stream_muted(&self, id: u32, muted: bool) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(stream) = g.audio.streams.iter_mut().find(|s| s.id == id) else {
+            return Err(format!("Unknown audio stream `{id}`"));
+        };
+        stream.muted = muted;
+        Ok(())
+    }
+
+    fn audio_test_sound(&self) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.audio_test_sounds = g.audio_test_sounds.saturating_add(1);
+        Ok(())
+    }
+
+    // ── Power & Idle ──────────────────────────────────────────────────────────
+
+    fn load_power_lock(&self) -> PowerLockSnapshot {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut snap = g.power_lock.clone();
+        snap.stay_awake = g.stay_awake;
+        snap
+    }
+
+    fn power_set_profile(&self, profile: &str) -> Result<(), String> {
+        let trimmed = profile.trim();
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g
+            .power_lock
+            .power
+            .power_profiles
+            .profiles
+            .iter()
+            .any(|p| p == trimmed)
+        {
+            return Err(format!("Unknown power profile `{trimmed}`"));
+        }
+        g.power_lock.power.power_profiles.active_profile = trimmed.to_owned();
+        Ok(())
+    }
+
+    fn power_set_charge_limit(&self, enabled: bool, pct: u8) -> Result<(), String> {
+        let clamped = pct.clamp(MIN_CHARGE_LIMIT_PERCENT, MAX_CHARGE_LIMIT_PERCENT);
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.power_lock.charge_limit_supported {
+            return Err("Battery charge limit is not supported".to_owned());
+        }
+        g.power_lock.charge_limit_enabled = enabled;
+        g.power_lock.charge_limit_pct = clamped;
+        let mut cl = g.power_lock.power.charge_limit.clone();
+        cl.enabled = enabled;
+        cl.percent = clamped;
+        cl.top_up_active = false;
+        g.power_lock.power.set_charge_limit_snapshot(cl);
+        Ok(())
+    }
+
+    fn power_set_stay_awake(&self, enabled: bool) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.stay_awake = enabled;
+        g.power_lock.stay_awake = enabled;
+        if let Some(mon) = &mut g.power_lock.idle_monitor {
+            mon.stay_awake = enabled;
+        }
+        Ok(())
+    }
+
+    // ── XDG Autostart Applications ────────────────────────────────────────────
+
+    fn list_autostart(&self) -> Vec<AutostartEntry> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .autostart
+            .clone()
+    }
+
+    fn set_autostart_enabled(&self, id: &str, enabled: bool) -> Result<AutostartEntry, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = g.autostart.iter_mut().find(|e| e.id == id) else {
+            return Err(format!("Autostart entry `{id}` not found"));
+        };
+        entry.enabled = enabled;
+        if entry.source == AutostartSource::System && !enabled {
+            entry.source = AutostartSource::SystemOverridden;
+            entry.desktop_path = PathBuf::from(format!("/virtual/config/autostart/{id}.desktop"));
+        } else if entry.source == AutostartSource::SystemOverridden && enabled {
+            entry.source = AutostartSource::System;
+            entry.desktop_path = PathBuf::from(format!("/etc/xdg/autostart/{id}.desktop"));
+        }
+        Ok(entry.clone())
+    }
+
+    fn create_autostart(&self, spec: &NewAutostartSpec) -> Result<AutostartEntry, String> {
+        let name = spec.name.trim();
+        let exec = spec.exec.trim();
+        if name.is_empty() || exec.is_empty() {
+            return Err("Autostart name and exec must not be empty".to_owned());
+        }
+        let base_slug = kylver_services::launcher::slugify(name);
+        let base_id = if base_slug.is_empty() {
+            "custom-app".to_owned()
+        } else {
+            base_slug
+        };
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut id = base_id.clone();
+        let mut suffix = 2u32;
+        while g.autostart.iter().any(|e| e.id == id) {
+            id = format!("{base_id}-{suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+        let entry = AutostartEntry {
+            desktop_path: PathBuf::from(format!("/virtual/config/autostart/{id}.desktop")),
+            id,
+            name: name.to_owned(),
+            comment: spec.comment.trim().to_owned(),
+            exec: exec.to_owned(),
+            icon: spec.icon.trim().to_owned(),
+            enabled: true,
+            terminal: spec.terminal,
+            source: AutostartSource::User,
+            only_show_in: Vec::new(),
+            not_show_in: Vec::new(),
+        };
+        g.autostart.push(entry.clone());
+        g.autostart.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(entry)
+    }
+
+    fn remove_autostart(&self, id: &str) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(pos) = g.autostart.iter().position(|e| e.id == id) else {
+            return Err(format!("Autostart entry `{id}` not found"));
+        };
+        if g.autostart[pos].source == AutostartSource::System {
+            return Err(format!(
+                "Cannot delete system autostart entry `{id}`; disable it instead"
+            ));
+        }
+        g.autostart.remove(pos);
+        Ok(())
+    }
+
+    // ── Launcher Command Runner ───────────────────────────────────────────────
+
+    fn clear_command_history(&self) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.command_history_clears = g.command_history_clears.saturating_add(1);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2772,5 +5593,624 @@ mod tests {
         assert_eq!(parsed[2].id, "kylver.perf");
         assert!(!parsed[2].enabled);
         assert_eq!(parsed[2].health, ExtensionHealth::Disabled);
+    }
+
+    #[test]
+    fn live_settings_host_loads_layered_shell_config_and_saves_only_user_path() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+        let sys_cfg = tmp.path().join("system/shell.toml");
+        let user_cfg = tmp.path().join("config/shell.toml");
+        fs::create_dir_all(sys_cfg.parent().expect("sys parent")).expect("mkdir sys");
+        fs::create_dir_all(user_cfg.parent().expect("user parent")).expect("mkdir user");
+
+        let sys_raw = "[bar]\nfloating = true\n\n[idle]\nlock_secs = 600\n";
+        fs::write(&sys_cfg, sys_raw).expect("write sys shell.toml");
+        fs::write(&user_cfg, "[bar]\nposition = \"bottom\"\n").expect("write user shell.toml");
+
+        let host = LiveSettingsHost::with_service_paths(
+            paths,
+            Some(tmp.path().join("config/keybinds.toml")),
+            tmp.path().join("missing.sock"),
+            None,
+        );
+
+        let loaded = host.shell_config();
+        assert!(loaded.bar.floating);
+        assert_eq!(loaded.idle.lock_secs, 600);
+        assert_eq!(loaded.bar.position, kylver_services::BarPosition::Bottom);
+
+        let mut updated = loaded;
+        updated.bar.position = kylver_services::BarPosition::Right;
+        host.save_shell_config(&updated)
+            .expect("save_shell_config must succeed");
+
+        assert_eq!(
+            fs::read_to_string(&sys_cfg).expect("read sys shell.toml"),
+            sys_raw
+        );
+        assert!(
+            fs::read_to_string(&user_cfg)
+                .expect("read user shell.toml")
+                .contains("position = \"right\"")
+        );
+    }
+
+    #[test]
+    fn find_bundled_subdir_with_resolves_xdg_data_home_xdg_data_dirs_and_dev_fallbacks() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home/alice");
+        let data_home_ext = home.join(".local/share/kylver/extensions/kylver.clock");
+        let xdg_hi = tmp.path().join("opt/hi/share");
+        let xdg_lo = tmp.path().join("opt/lo/share");
+        let hi_deco = xdg_hi.join("kylver/decorations/neon");
+        let lo_deco = xdg_lo.join("kylver/decorations/neon");
+        let cwd_repo = tmp.path().join("repo");
+        let cwd_layout = cwd_repo.join("layouts/master");
+
+        fs::create_dir_all(&data_home_ext).expect("mkdir data_home ext");
+        fs::create_dir_all(&hi_deco).expect("mkdir hi deco");
+        fs::create_dir_all(&lo_deco).expect("mkdir lo deco");
+        fs::create_dir_all(&cwd_layout).expect("mkdir cwd layout");
+
+        let env = XdgEnv {
+            home: Some(home),
+            xdg_data_dirs: Some(format!("{}:{}", xdg_hi.display(), xdg_lo.display())),
+            cwd: Some(cwd_repo),
+            ..XdgEnv::default()
+        };
+
+        // ~/.local/share/kylver/extensions wins over lower data dirs.
+        assert_eq!(
+            LiveSettingsHost::find_bundled_subdir_with(&env, None, "extensions", "kylver.clock"),
+            data_home_ext
+        );
+        // Higher-priority $XDG_DATA_DIRS entry wins over lower entry.
+        assert_eq!(
+            LiveSettingsHost::find_bundled_subdir_with(&env, None, "decorations", "neon"),
+            hi_deco
+        );
+        // Dev checkout fallback resolves when data dirs don't contain the layout.
+        assert_eq!(
+            LiveSettingsHost::find_bundled_subdir_with(&env, None, "layouts", "master"),
+            cwd_layout
+        );
+    }
+
+    #[test]
+    fn default_bar_layout_matches_five_zone_bundled_bar_spec() {
+        let layout = default_bar_layout();
+        assert_eq!(layout.left, vec!["kylver.workspaces"]);
+        assert_eq!(layout.center_begin, vec!["kylver.media"]);
+        assert_eq!(layout.center, vec!["kylver.clock"]);
+        assert_eq!(layout.center_end, vec!["kylver.indicators"]);
+        assert_eq!(
+            layout.right,
+            vec![
+                "kylver.tray",
+                "kylver.keyboard-layout",
+                "kylver.bluetooth",
+                "kylver.audio",
+                "kylver.network",
+                "kylver.notifications",
+                "kylver.power",
+            ]
+        );
+        // Normalized layout must preserve exact membership with zero duplicates.
+        assert_eq!(layout.clone().normalized(), layout);
+    }
+
+    #[test]
+    fn discover_cursor_themes_in_filters_valid_cursor_subdirectories() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir_a = tmp.path().join("icons_a");
+        let dir_b = tmp.path().join("icons_b");
+        fs::create_dir_all(dir_a.join("Adwaita/cursors")).expect("Adwaita");
+        fs::create_dir_all(dir_a.join("hicolor/scalable")).expect("non-cursor icon theme");
+        fs::create_dir_all(dir_a.join("default/cursors")).expect("default alias skipped");
+        fs::create_dir_all(dir_a.join(".hidden/cursors")).expect("hidden skipped");
+        fs::create_dir_all(dir_b.join("Bibata-Modern-Classic/cursors")).expect("Bibata");
+        fs::create_dir_all(dir_b.join("Adwaita/cursors")).expect("duplicate");
+
+        assert_eq!(
+            discover_cursor_themes_in(&[dir_a, dir_b]),
+            vec!["Adwaita".to_owned(), "Bibata-Modern-Classic".to_owned()]
+        );
+    }
+
+    #[test]
+    fn in_memory_settings_host_hardware_and_service_mutations_round_trip() {
+        let host = InMemorySettingsHost::new();
+
+        // 1. Input fixtures & mutation round-trip.
+        let input = host.load_input_config();
+        assert_eq!(input.config.keyboard.layout, "us,de");
+        assert!(
+            input
+                .available_cursor_themes
+                .contains(&"Adwaita".to_owned())
+        );
+        assert_eq!(input.connected_devices.len(), 3);
+        let mut updated_input = input.config;
+        updated_input.keyboard.layout = "us,de,jp".to_owned();
+        updated_input.touchpad.natural_scroll = false;
+        updated_input.cursor.size = Some(32);
+        host.save_input_config(&updated_input).expect("save input");
+        let reloaded_input = host.load_input_config();
+        assert_eq!(reloaded_input.config.keyboard.layout, "us,de,jp");
+        assert!(!reloaded_input.config.touchpad.natural_scroll);
+        assert_eq!(reloaded_input.config.cursor.size, Some(32));
+
+        // 2. Displays fixtures & mutation round-trip.
+        let displays = host.load_displays();
+        assert_eq!(displays.outputs.len(), 2);
+        assert_eq!(displays.outputs[0].name, "eDP-1");
+        assert_eq!(displays.outputs[1].name, "DP-1");
+        assert_eq!(displays.ddc_brightness.get("DP-1"), Some(&80));
+        let updated_dp = host
+            .apply_monitor_command(MonitorCommand::Set {
+                name: "DP-1".to_owned(),
+                width: None,
+                height: None,
+                refresh_mhz: None,
+                scale_120: Some(150),
+                transform: Some(1),
+                x: Some(1920),
+                y: Some(0),
+                mirror_of: None,
+                enabled: None,
+            })
+            .expect("apply monitor set");
+        assert_eq!(updated_dp.scale_120, 150);
+        assert_eq!(updated_dp.transform, 1);
+
+        let bl = host.set_backlight_percent(55).expect("set backlight");
+        assert_eq!(bl.percent, 55);
+        assert_eq!(host.set_ddc_brightness("DP-1", 65).expect("set ddc"), 65);
+
+        let mut nl = displays.night_light;
+        nl.target_night_kelvin = 3400;
+        nl.mode = "manual".to_owned();
+        let applied_nl = host.set_night_light(&nl).expect("set night light");
+        assert_eq!(applied_nl.effective_kelvin, 3400);
+        assert!(applied_nl.active);
+
+        let mut layout = host.load_displays().outputs;
+        layout[1].x = 2000;
+        host.save_display_layout(&layout).expect("save layout");
+        assert_eq!(host.load_displays().outputs[1].x, 2000);
+
+        // 3. Network fixtures & mutation round-trip.
+        let net = host.load_network();
+        assert_eq!(net.snapshot.access_points.len(), 3);
+        assert_eq!(net.saved_profiles.len(), 2);
+        assert_eq!(net.snapshot.vpns.len(), 1);
+        host.network_scan().expect("network scan");
+        assert_eq!(host.network_scans(), 1);
+        host.network_connect("Studio-Guest", Some("passphrase"))
+            .expect("wifi connect");
+        assert_eq!(
+            host.load_network().snapshot.active_ssid.as_deref(),
+            Some("Studio-Guest")
+        );
+        host.network_set_autoconnect("wifi-kylver-0001", false)
+            .expect("autoconnect");
+        assert!(
+            !host
+                .load_network()
+                .saved_profiles
+                .iter()
+                .find(|p| p.uuid == "wifi-kylver-0001")
+                .expect("profile")
+                .autoconnect
+        );
+        host.network_vpn_toggle("wg-work-0001", true)
+            .expect("vpn connect");
+        assert_eq!(
+            host.load_network().snapshot.active_vpn.as_deref(),
+            Some("Work WireGuard")
+        );
+        host.network_vpn_toggle("wg-work-0001", false)
+            .expect("vpn disconnect");
+        assert!(host.load_network().snapshot.active_vpn.is_none());
+        host.network_forget("Studio-Guest").expect("forget");
+        host.network_set_wifi(false).expect("disable wifi");
+        assert!(!host.load_network().snapshot.wireless_enabled);
+        host.network_disconnect(Some("enp4s0"))
+            .expect("disconnect eth");
+
+        // 4. Bluetooth fixtures & mutation round-trip.
+        let bt = host.load_bluetooth();
+        assert_eq!(bt.adapters.len(), 1);
+        assert_eq!(bt.devices.len(), 3);
+        host.bluetooth_set_discoverable(true)
+            .expect("bt discoverable");
+        host.bluetooth_set_discovery(true).expect("bt discovery");
+        assert!(host.load_bluetooth().adapters[0].discoverable);
+        assert!(host.load_bluetooth().adapters[0].discovering);
+        host.bluetooth_pair("11:22:33:44:55:03").expect("bt pair");
+        host.bluetooth_set_trusted("11:22:33:44:55:03", true)
+            .expect("bt trust");
+        host.bluetooth_connect("11:22:33:44:55:03")
+            .expect("bt connect");
+        let dev3 = host
+            .load_bluetooth()
+            .devices
+            .into_iter()
+            .find(|d| d.address == "11:22:33:44:55:03")
+            .expect("dev3");
+        assert!(dev3.paired && dev3.trusted && dev3.connected);
+        host.bluetooth_disconnect("11:22:33:44:55:03")
+            .expect("bt disconnect");
+        host.bluetooth_remove("11:22:33:44:55:03")
+            .expect("bt remove");
+        assert_eq!(host.load_bluetooth().devices.len(), 2);
+        host.bluetooth_set_powered(false).expect("bt power off");
+        assert!(!host.load_bluetooth().adapters[0].powered);
+
+        // 5. Audio fixtures & mutation round-trip.
+        let audio = host.load_audio();
+        assert_eq!(audio.sinks.len(), 2);
+        assert_eq!(audio.sources.len(), 2);
+        assert_eq!(audio.playback_streams().len(), 2);
+        assert_eq!(audio.record_streams().len(), 1);
+        assert!(audio.mic_peak.active);
+        host.audio_set_default_sink(43).expect("default sink");
+        host.audio_set_default_source(53).expect("default source");
+        host.audio_set_volume(43, 0.5).expect("sink volume");
+        host.audio_set_muted(43, true).expect("sink mute");
+        host.audio_set_stream_volume(61, 0.35)
+            .expect("stream volume");
+        host.audio_set_stream_muted(61, true).expect("stream mute");
+        host.audio_test_sound().expect("test sound");
+        assert_eq!(host.audio_test_sounds(), 1);
+        let audio_after = host.load_audio();
+        assert_eq!(audio_after.default_sink_id, Some(43));
+        assert_eq!(audio_after.default_source_id, Some(53));
+        assert_eq!(
+            audio_after
+                .sinks
+                .iter()
+                .find(|s| s.id == 43)
+                .expect("sink 43")
+                .volume_pct,
+            50
+        );
+        assert!(
+            audio_after
+                .streams
+                .iter()
+                .find(|s| s.id == 61)
+                .expect("stream 61")
+                .muted
+        );
+
+        // 6. Power & Idle fixtures & mutation round-trip.
+        let pl = host.load_power_lock();
+        assert!((pl.power.battery.percentage - 78.0).abs() < 1e-6);
+        assert!((pl.power.battery.capacity - 92.0).abs() < 1e-6);
+        assert!(pl.charge_limit_supported);
+        assert_eq!(pl.charge_limit_pct, 80);
+        host.power_set_profile("performance")
+            .expect("power profile");
+        host.power_set_charge_limit(true, 85).expect("charge limit");
+        host.power_set_stay_awake(true).expect("stay awake");
+        let pl_after = host.load_power_lock();
+        assert_eq!(pl_after.power.power_profiles.active_profile, "performance");
+        assert_eq!(pl_after.charge_limit_pct, 85);
+        assert!(pl_after.stay_awake);
+
+        // 7. Autostart fixtures & mutation round-trip.
+        let entries = host.list_autostart();
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().any(|e| e.source == AutostartSource::System));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.source == AutostartSource::SystemOverridden)
+        );
+        assert!(entries.iter().any(|e| e.source == AutostartSource::User));
+        let disabled_sys = host
+            .set_autostart_enabled("polkit-agent", false)
+            .expect("disable system entry");
+        assert!(!disabled_sys.enabled);
+        assert_eq!(disabled_sys.source, AutostartSource::SystemOverridden);
+        let reenabled_sys = host
+            .set_autostart_enabled("polkit-agent", true)
+            .expect("reenable system entry");
+        assert!(reenabled_sys.enabled);
+        assert_eq!(reenabled_sys.source, AutostartSource::System);
+        assert!(
+            host.remove_autostart("polkit-agent").is_err(),
+            "removing pure system autostart entry must fail"
+        );
+        let created = host
+            .create_autostart(&NewAutostartSpec {
+                name: "My Sync".to_owned(),
+                exec: "my-sync --daemon".to_owned(),
+                comment: "Sync daemon".to_owned(),
+                icon: "folder-sync".to_owned(),
+                terminal: false,
+            })
+            .expect("create autostart");
+        assert_eq!(created.source, AutostartSource::User);
+        host.remove_autostart(&created.id)
+            .expect("remove user autostart");
+
+        // 8. Launcher command history clear.
+        host.clear_command_history().expect("clear history");
+        assert_eq!(host.command_history_clears(), 1);
+    }
+
+    #[test]
+    fn live_settings_host_isolated_round_trips_input_autostart_and_command_history() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+        fs::create_dir_all(tmp.path().join("data/icons/TestCursor/cursors")).expect("cursor dir");
+        fs::create_dir_all(tmp.path().join("system/autostart")).expect("sys autostart dir");
+        fs::write(
+            tmp.path().join("system/autostart/sys-demo.desktop"),
+            "[Desktop Entry]\nType=Application\nName=System Demo\nExec=sys-demo\n",
+        )
+        .expect("write sys autostart");
+        let hist_path = paths.command_history.clone().expect("hist path");
+        let mut hist = CommandHistoryStore::default();
+        hist.record("foot", false, 100);
+        hist.save_to_path(&hist_path).expect("save hist");
+
+        let host = LiveSettingsHost::with_service_paths(
+            paths,
+            Some(tmp.path().join("config/keybinds.toml")),
+            tmp.path().join("missing.sock"),
+            None,
+        );
+
+        let loaded_input = host.load_input_config();
+        assert_eq!(loaded_input.available_cursor_themes, vec!["TestCursor"]);
+        let mut cfg = loaded_input.config;
+        cfg.keyboard.layout = "us,fr".to_owned();
+        cfg.cursor.theme = Some("TestCursor".to_owned());
+        host.save_input_config(&cfg).expect("save input.toml");
+        assert_eq!(host.load_input_config().config.keyboard.layout, "us,fr");
+
+        let autostart = host.list_autostart();
+        assert_eq!(autostart.len(), 1);
+        assert_eq!(autostart[0].id, "sys-demo");
+        let disabled = host
+            .set_autostart_enabled("sys-demo", false)
+            .expect("disable sys-demo");
+        assert_eq!(disabled.source, AutostartSource::SystemOverridden);
+        let created = host
+            .create_autostart(&NewAutostartSpec {
+                name: "Backup Agent".to_owned(),
+                exec: "backup-agent".to_owned(),
+                ..NewAutostartSpec::default()
+            })
+            .expect("create user autostart");
+        assert_eq!(created.source, AutostartSource::User);
+        host.remove_autostart(&created.id)
+            .expect("remove user autostart");
+
+        host.clear_command_history()
+            .expect("clear_command_history falls back to file path when IPC offline");
+        assert!(CommandHistoryStore::load_from_path(&hist_path).is_empty());
+    }
+
+    #[test]
+    fn build_night_light_commands_separates_schedule_and_solar_and_clamps_transition() {
+        let base = NightLightSettings {
+            enabled: true,
+            active: true,
+            effective_kelvin: 3800,
+            target_night_kelvin: 3800,
+            mode: "manual".to_owned(),
+            start_minute: 1320,
+            end_minute: 420,
+            latitude_deg: Some(48.1351),
+            longitude_deg: Some(11.5820),
+            transition_mins: 900,
+            ..NightLightSettings::default()
+        };
+
+        // Manual mode: omits both schedule and solar args, clamps transition_mins to 720, no On.
+        let manual = build_night_light_commands(&base);
+        assert_eq!(manual.len(), 1);
+        assert_eq!(
+            manual[0],
+            NightLightCommand::Set {
+                temperature_k: Some(3800),
+                mode: Some("manual".to_owned()),
+                start_minute: None,
+                end_minute: None,
+                latitude_deg: None,
+                longitude_deg: None,
+                transition_mins: Some(720),
+            }
+        );
+
+        // Schedule mode: populates start/end only (strips lat/lon even when populated), no On.
+        let sched = build_night_light_commands(&NightLightSettings {
+            mode: "schedule".to_owned(),
+            transition_mins: 45,
+            ..base.clone()
+        });
+        assert_eq!(sched.len(), 1);
+        assert_eq!(
+            sched[0],
+            NightLightCommand::Set {
+                temperature_k: Some(3800),
+                mode: Some("schedule".to_owned()),
+                start_minute: Some(1320),
+                end_minute: Some(420),
+                latitude_deg: None,
+                longitude_deg: None,
+                transition_mins: Some(45),
+            }
+        );
+
+        // Auto-solar & solar modes: populates lat/lon only (strips start/end), no On.
+        for solar_mode in ["auto-solar", "solar"] {
+            let solar = build_night_light_commands(&NightLightSettings {
+                mode: solar_mode.to_owned(),
+                transition_mins: 30,
+                ..base.clone()
+            });
+            assert_eq!(solar.len(), 1);
+            assert_eq!(
+                solar[0],
+                NightLightCommand::Set {
+                    temperature_k: Some(3800),
+                    mode: Some(solar_mode.to_owned()),
+                    start_minute: None,
+                    end_minute: None,
+                    latitude_deg: Some(48.1351),
+                    longitude_deg: Some(11.5820),
+                    transition_mins: Some(30),
+                }
+            );
+        }
+
+        // Off mode: single Set { mode: Some("off") } with no redundant trailing Off.
+        let off = build_night_light_commands(&NightLightSettings {
+            enabled: false,
+            mode: "off".to_owned(),
+            transition_mins: 30,
+            ..base.clone()
+        });
+        assert_eq!(off.len(), 1);
+        assert_eq!(
+            off[0],
+            NightLightCommand::Set {
+                temperature_k: Some(3800),
+                mode: Some("off".to_owned()),
+                start_minute: None,
+                end_minute: None,
+                latitude_deg: None,
+                longitude_deg: None,
+                transition_mins: Some(30),
+            }
+        );
+
+        // Disabled while preserving a schedule mode: Set followed by a single Off.
+        let disabled_sched = build_night_light_commands(&NightLightSettings {
+            enabled: false,
+            mode: "schedule".to_owned(),
+            transition_mins: 30,
+            ..base
+        });
+        assert_eq!(disabled_sched.len(), 2);
+        assert_eq!(disabled_sched[1], NightLightCommand::Off);
+    }
+
+    #[test]
+    fn order_display_layout_commands_orders_safely_and_rejects_invalid_layouts() {
+        let make_out = |name: &str, enabled: bool, mirror_of: Option<&str>| OutputSummary {
+            name: name.to_owned(),
+            make: "Test".to_owned(),
+            model: "Panel".to_owned(),
+            serial: "SN-001".to_owned(),
+            description: "Test Panel".to_owned(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            transform: 0,
+            physical_width_mm: 527,
+            physical_height_mm: 296,
+            internal: false,
+            enabled,
+            focused: false,
+            mirror_of: mirror_of.map(str::to_owned),
+            available_modes: Vec::new(),
+            active_workspace: 1,
+            gamma_controlled: false,
+        };
+
+        // Swapping the active output: DP-1 (enabled independent) must be sent before eDP-1 (disabled).
+        let swapped = order_display_layout_commands(&[
+            make_out("eDP-1", false, None),
+            make_out("DP-1", true, None),
+        ])
+        .expect("valid active swap");
+        let names: Vec<&str> = swapped
+            .iter()
+            .filter_map(|cmd| match cmd {
+                MonitorCommand::Set { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["DP-1", "eDP-1"]);
+
+        // Swapping mirror roles + disabling third display:
+        // independent -> mirrored -> disabled.
+        let mirrored_swap = order_display_layout_commands(&[
+            make_out("HDMI-A-1", false, None),
+            make_out("eDP-1", true, Some("DP-1")),
+            make_out("DP-1", true, None),
+        ])
+        .expect("valid mirror swap");
+        let mirror_names: Vec<&str> = mirrored_swap
+            .iter()
+            .filter_map(|cmd| match cmd {
+                MonitorCommand::Set { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mirror_names, vec!["DP-1", "eDP-1", "HDMI-A-1"]);
+
+        // Reject empty, all-disabled, and all-mirrored layouts up front.
+        assert!(order_display_layout_commands(&[]).is_err());
+        assert!(
+            order_display_layout_commands(&[
+                make_out("eDP-1", false, None),
+                make_out("DP-1", false, None),
+            ])
+            .is_err()
+        );
+        assert!(
+            order_display_layout_commands(&[
+                make_out("eDP-1", true, Some("DP-1")),
+                make_out("DP-1", true, Some("eDP-1")),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn in_memory_set_stay_awake_and_integer_solar_toml_coordinates_stay_consistent() {
+        let mem = InMemorySettingsHost::new();
+        mem.set_stay_awake(true).expect("set_stay_awake");
+        let power = mem.load_power_lock();
+        assert!(power.stay_awake);
+        assert!(power.idle_monitor.as_ref().is_some_and(|m| m.stay_awake));
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+        let nl_path = paths
+            .shell_config
+            .as_deref()
+            .and_then(Path::parent)
+            .expect("config dir")
+            .join("night_light.toml");
+        fs::create_dir_all(nl_path.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &nl_path,
+            "enabled = true\nnight_temp_k = 4100\ntransition_mins = 999\n[mode]\nkind = \"auto-solar\"\nlatitude_deg = 52\nlongitude_deg = 13\n",
+        )
+        .expect("write night_light.toml");
+
+        let live = LiveSettingsHost::with_service_paths(
+            paths,
+            Some(tmp.path().join("config/keybinds.toml")),
+            tmp.path().join("missing.sock"),
+            None,
+        );
+        let displays = live.load_displays();
+        assert_eq!(displays.night_light.mode, "auto-solar");
+        assert_eq!(displays.night_light.latitude_deg, Some(52.0));
+        assert_eq!(displays.night_light.longitude_deg, Some(13.0));
+        assert_eq!(displays.night_light.transition_mins, 720);
     }
 }

@@ -16,8 +16,8 @@ use kylver_shell_core::{
 use rune::{Cx, El, Key, KeyEvent, Tx, el};
 
 use crate::luau_renderer::{
-    ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, default_image_cache,
-    key_event_to_json, render_view_node,
+    ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, TooltipAnchorCache,
+    default_image_cache, key_event_to_json, render_view_node,
 };
 
 /// Slices subscribed to by [`LuauPanelSurface`] and [`LuauHudSurface`].
@@ -29,6 +29,7 @@ pub struct LuauPanelSurface {
     extensions: Arc<Mutex<ExtensionManager>>,
     popups: Arc<Mutex<PopupCoordinator>>,
     bar_anchors: Arc<BarAnchorRegistry>,
+    tooltip_anchors: Arc<TooltipAnchorCache>,
     image_pool: Arc<ScaledImagePool>,
     dispatcher: ShellDispatcher,
 }
@@ -52,6 +53,7 @@ impl LuauPanelSurface {
             extensions,
             popups,
             bar_anchors,
+            tooltip_anchors: Arc::new(TooltipAnchorCache::default()),
             image_pool: default_image_cache(),
             dispatcher,
         }
@@ -66,11 +68,22 @@ impl LuauPanelSurface {
         let owner = active.kind.owner_id().to_owned();
         let mut rect = active.kind.card_rect();
         if !rect.width.is_finite() || rect.width < 120.0 {
-            let output_size = ctx.output_size();
-            let bar_edge = ctx.snapshot.config.bar.position;
-            let bar_h = (ctx.snapshot.theme.tokens.space.bar_height
-                * ctx.snapshot.config.bar.bar_height_scale)
-                .max(24.0);
+            let raw_output = ctx.output_size();
+            let output_size = (
+                if raw_output.0.is_finite() && raw_output.0 > 0.0 {
+                    raw_output.0
+                } else {
+                    kylver_shell_core::DEFAULT_OUTPUT_WIDTH
+                },
+                if raw_output.1.is_finite() && raw_output.1 > 0.0 {
+                    raw_output.1
+                } else {
+                    kylver_shell_core::DEFAULT_OUTPUT_HEIGHT
+                },
+            );
+            let bar_cfg = &ctx.snapshot.config.bar;
+            let bar_edge = bar_cfg.position;
+            let bar_h = effective_bar_clearance(ctx);
             let anchor = self
                 .bar_anchors
                 .any_for_owner(&owner)
@@ -85,15 +98,72 @@ impl LuauPanelSurface {
                         output_size,
                     )
                 });
+            let default_y = match bar_edge {
+                kylver_shell_core::BarEdge::Bottom => {
+                    (output_size.1 - bar_h - 8.0 - 420.0).max(8.0)
+                }
+                _ => bar_h + 8.0,
+            };
             rect = LogicalRect {
                 x: (anchor.x + anchor.width - 360.0).clamp(8.0, (output_size.0 - 368.0).max(8.0)),
-                y: bar_h + 8.0,
+                y: default_y,
                 width: 360.0,
                 height: 420.0,
             };
         }
         Some((owner, rect))
     }
+}
+
+fn effective_bar_clearance(ctx: &SurfaceContext) -> f32 {
+    let bar_cfg = &ctx.snapshot.config.bar;
+    let base = (ctx.snapshot.theme.tokens.space.bar_height * bar_cfg.bar_height_scale).max(24.0);
+    let floating_gap_y = if bar_cfg.floating && bar_cfg.floating_margin_y.is_finite() {
+        bar_cfg.floating_margin_y.max(0.0)
+    } else {
+        0.0
+    };
+    base + floating_gap_y
+}
+
+/// Computes sanitized `(card_y, available_outer_height, inner_max_height)` for a popup panel so
+/// tall panels never overflow `raw_output_height` or overlap a bottom-positioned bar, even on
+/// tiny viewports or when `raw_output_height` is non-finite.
+fn compute_panel_vertical_bounds(
+    raw_card_y: f32,
+    raw_output_height: f32,
+    bar_edge: kylver_shell_core::BarEdge,
+    bar_thickness: f32,
+) -> (f32, f32, f32) {
+    let safe_output_h = if raw_output_height.is_finite() && raw_output_height > 0.0 {
+        raw_output_height
+    } else {
+        kylver_shell_core::DEFAULT_OUTPUT_HEIGHT
+    };
+    let safe_bar_thickness = if bar_thickness.is_finite() {
+        bar_thickness.max(0.0)
+    } else {
+        30.0
+    };
+    let top_margin = 8.0_f32;
+    let bottom_margin = match bar_edge {
+        kylver_shell_core::BarEdge::Bottom => safe_bar_thickness + 8.0,
+        _ => 8.0,
+    };
+    let max_bottom = (safe_output_h - bottom_margin).max(top_margin);
+    let max_usable_height = (max_bottom - top_margin).max(0.0);
+    let min_outer_height = 60.0_f32.min(max_usable_height);
+    let max_card_y = (max_bottom - min_outer_height).max(top_margin);
+    let initial_y = if raw_card_y.is_finite() {
+        raw_card_y.max(0.0)
+    } else {
+        38.0
+    };
+    let card_y = initial_y.clamp(top_margin, max_card_y);
+    let available_outer_height = (max_bottom - card_y).max(min_outer_height);
+    let inner_max_height =
+        (available_outer_height - 30.0).max(30.0_f32.min(available_outer_height));
+    (card_y, available_outer_height, inner_max_height)
 }
 
 impl ShellComponent for LuauPanelSurface {
@@ -117,6 +187,7 @@ impl ShellComponent for LuauPanelSurface {
 
     fn on_hide(&mut self) {
         self.image_pool.clear();
+        self.tooltip_anchors.clear();
     }
 
     fn on_key(
@@ -203,7 +274,18 @@ impl ShellComponent for LuauPanelSurface {
 
         let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
-        let output_size = ctx.output_size();
+        let raw_output_size = ctx.output_size();
+        let safe_output_w = if raw_output_size.0.is_finite() && raw_output_size.0 > 0.0 {
+            raw_output_size.0
+        } else {
+            kylver_shell_core::DEFAULT_OUTPUT_WIDTH
+        };
+        let safe_output_h = if raw_output_size.1.is_finite() && raw_output_size.1 > 0.0 {
+            raw_output_size.1
+        } else {
+            kylver_shell_core::DEFAULT_OUTPUT_HEIGHT
+        };
+        let output_size = (safe_output_w, safe_output_h);
         let outer_width = if card_rect.width.is_finite() {
             card_rect.width.clamp(220.0, 2400.0)
         } else {
@@ -214,19 +296,22 @@ impl ShellComponent for LuauPanelSurface {
         } else {
             8.0
         };
-        let card_y = if card_rect.y.is_finite() {
-            card_rect.y.max(0.0)
-        } else {
-            38.0
-        };
-        // `panel_card_frame_with_effects` applies 14px horizontal padding + 1px border on each
-        // side (30px total); pass the exact inner content width so Luau panel rows never clip.
+        // `panel_card_frame_with_effects` applies 14px padding + 1px border on each side (30px
+        // total); compute sanitized vertical bounds accounting for `BarEdge::Bottom` clearance
+        // and tiny/non-finite viewports so Luau panel rows never clip or overflow the viewport.
         let inner_content_width = (outer_width - 30.0).max(190.0);
+        let bar_clearance = effective_bar_clearance(ctx);
+        let (card_y, available_outer_height, inner_max_height) = compute_panel_vertical_bounds(
+            card_rect.y,
+            raw_output_size.1,
+            ctx.snapshot.config.bar.position,
+            bar_clearance,
+        );
         let panel_ctx = PanelCtx {
             monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),
             panel_id: Some(owner_id.clone()),
             width: inner_content_width,
-            max_height: (output_size.1 - 64.0).max(240.0),
+            max_height: inner_max_height,
             font_scale: panel_style.font_scale,
             reduce_motion: !look.animations,
         };
@@ -258,9 +343,14 @@ impl ShellComponent for LuauPanelSurface {
             Arc::clone(&self.extensions),
             self.dispatcher.clone(),
         ));
+        let monitor_name = ctx.output_name().map(str::to_owned);
+        let monitor_gid = ctx.output.as_ref().map(|o| o.global_name);
         let render_ctx = RenderViewCtx::panel(&look, owner_id.clone(), action_sink)
             .with_image_pool(Arc::clone(&self.image_pool))
-            .with_panel_style(panel_style);
+            .with_panel_style(panel_style)
+            .with_monitor(monitor_name, monitor_gid)
+            .with_panel_surface(true, (0.0, 0.0), output_size)
+            .with_tooltip_anchors(Arc::clone(&self.tooltip_anchors));
 
         let body = render_view_node(&view_node, &render_ctx);
         let card = panel_card_frame_with_effects(
@@ -273,6 +363,7 @@ impl ShellComponent for LuauPanelSurface {
             Some(&look.effects),
             [body],
         )
+        .max_h(available_outer_height)
         .on_background_press(|_host: &mut ComponentHost| {});
 
         let backdrop = el().key("luau-panel-backdrop").w_full().h_full().on_press(
@@ -655,5 +746,190 @@ return ext
             .expect("step hud")
             .expect("commit");
         assert!(meta.instance_count > 0);
+    }
+
+    fn render_tall_panel_card_rect(
+        viewport: (f32, f32),
+        ctx_logical_size: (f32, f32),
+        bar_edge: kylver_shell_core::BarEdge,
+        card_anchor: LogicalRect,
+    ) -> [f32; 4] {
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("tall-panel");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.tall"
+name = "Tall Panel"
+version = "0.1.0"
+kinds = ["panel"]
+"#,
+        )
+        .expect("manifest");
+        // Render 40 rows (~1000px natural height) to exercise strict height clamping.
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local ext = {}
+function ext.render_panel(_state, _ctx)
+    local rows = {}
+    for i = 1, 40 do
+        table.insert(rows, ui.row({ height = 24 }, { ui.text("Row " .. tostring(i)) }))
+    end
+    return ui.col({ gap = 4 }, rows)
+end
+return ext
+"#,
+        )
+        .expect("script");
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+
+        let mgr = Arc::new(Mutex::new(mgr));
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let anchors = Arc::new(BarAnchorRegistry::new());
+        let dispatcher = ShellDispatcher::noop();
+
+        {
+            let mut p = popups.lock().expect("popups lock");
+            let spec = PopupCardSpec {
+                panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+                owner_id: "test.tall".to_owned(),
+                section: kylver_shell_core::BarSection::Right,
+                anchor_rect: card_anchor,
+                size: (360.0, 420.0),
+                max_height: None,
+                bar_edge,
+                bar_thickness: 30.0,
+                gaps_out: 8.0,
+                monitor_size: viewport,
+                monitor_global_id: None,
+                outside_click_dismiss: true,
+            };
+            let _ = p.request_popout(PopoutKind::Card(spec), false, Instant::now());
+        }
+
+        let hub = ServiceHub::offline();
+        let mut snap = hub.snapshot();
+        snap.config.bar.position = bar_edge;
+        let ctx = SurfaceContext::new(
+            LUAU_PANEL_SURFACE_ID,
+            Arc::new(snap),
+            None,
+            ctx_logical_size,
+            1.0,
+            true,
+        );
+        let surface = LuauPanelSurface::new(mgr, popups, anchors, dispatcher.clone());
+        let host = ComponentHost::new(Box::new(surface), ctx, dispatcher);
+        let mut rt = rune::Runtime::new(
+            host,
+            |host: &ComponentHost, cx: &mut Cx<ComponentHost>| host.component.view(&host.ctx, cx),
+            viewport,
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("luau-panel-card:test.tall"))
+            .expect("luau-panel-card:test.tall must be laid out")
+            .rect
+    }
+
+    #[test]
+    fn bottom_bar_tall_panel_never_overlaps_bottom_bar() {
+        let viewport = (1440.0_f32, 900.0_f32);
+        let bar_h = 30.0_f32;
+        let (card_y, avail_h, inner_h) = compute_panel_vertical_bounds(
+            442.0,
+            viewport.1,
+            kylver_shell_core::BarEdge::Bottom,
+            bar_h,
+        );
+        assert!(card_y >= 8.0);
+        assert!(
+            card_y + avail_h <= viewport.1 - bar_h - 8.0 + 0.01,
+            "bottom-bar panel must reserve bar_thickness + 8px: card_y={card_y}, avail_h={avail_h}"
+        );
+        assert_eq!(inner_h, (avail_h - 30.0).max(30.0));
+
+        // End-to-end Rune layout check with a 1000px-tall Luau panel above a bottom bar.
+        let card_rect = render_tall_panel_card_rect(
+            viewport,
+            viewport,
+            kylver_shell_core::BarEdge::Bottom,
+            LogicalRect::from_array([1200.0, viewport.1 - bar_h, 40.0, bar_h]),
+        );
+        assert!(
+            card_rect[1] >= 0.0 && card_rect[1] + card_rect[3] <= viewport.1 - bar_h - 7.5,
+            "rendered tall bottom-bar panel overlapped bottom bar: {card_rect:?}"
+        );
+    }
+
+    #[test]
+    fn tiny_viewport_and_low_card_y_shift_upward_without_overflow() {
+        // Low card_y on a tiny 200px viewport must shift upward and never overflow output_h.
+        let (card_y, avail_h, inner_h) =
+            compute_panel_vertical_bounds(180.0, 200.0, kylver_shell_core::BarEdge::Top, 30.0);
+        assert!((8.0..180.0).contains(&card_y));
+        assert!(
+            card_y + avail_h <= 200.0 - 8.0 + 0.01,
+            "tiny viewport panel overflowed: card_y={card_y}, avail_h={avail_h}"
+        );
+        assert_eq!(inner_h, (avail_h - 30.0).max(30.0));
+
+        // Near-bottom anchor on BarEdge::Bottom must also shift upward and clear bottom bar.
+        let (b_y, b_h, _) =
+            compute_panel_vertical_bounds(850.0, 900.0, kylver_shell_core::BarEdge::Bottom, 30.0);
+        assert!((8.0..850.0).contains(&b_y));
+        assert!(b_y + b_h <= 900.0 - 38.0 + 0.01);
+
+        // End-to-end Rune layout check on a tiny 200px viewport.
+        let card_rect = render_tall_panel_card_rect(
+            (800.0, 200.0),
+            (800.0, 200.0),
+            kylver_shell_core::BarEdge::Top,
+            LogicalRect::from_array([600.0, 170.0, 40.0, 30.0]),
+        );
+        assert!(
+            card_rect[1] >= 0.0 && card_rect[1] + card_rect[3] <= 200.0 - 7.5,
+            "tiny viewport rendered panel overflowed: {card_rect:?}"
+        );
+    }
+
+    #[test]
+    fn non_finite_output_height_falls_back_safely() {
+        for bad_h in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, -100.0] {
+            let (card_y, avail_h, inner_h) =
+                compute_panel_vertical_bounds(38.0, bad_h, kylver_shell_core::BarEdge::Top, 30.0);
+            assert!(card_y.is_finite() && avail_h.is_finite() && inner_h.is_finite());
+            assert!(
+                card_y + avail_h <= kylver_shell_core::DEFAULT_OUTPUT_HEIGHT - 8.0 + 0.01,
+                "non-finite output height {bad_h} produced invalid bounds: card_y={card_y}, avail_h={avail_h}"
+            );
+            assert!(inner_h >= 30.0);
+        }
+
+        // End-to-end LuauPanelSurface render with non-finite SurfaceContext logical height.
+        let card_rect = render_tall_panel_card_rect(
+            (1440.0, 900.0),
+            (1440.0, f32::NAN),
+            kylver_shell_core::BarEdge::Top,
+            LogicalRect::from_array([1000.0, 0.0, 40.0, 30.0]),
+        );
+        assert!(
+            card_rect.iter().all(|v| v.is_finite()),
+            "panel card rect must remain finite when SurfaceContext height is NaN: {card_rect:?}"
+        );
+        assert!(
+            card_rect[1] + card_rect[3] <= kylver_shell_core::DEFAULT_OUTPUT_HEIGHT - 7.5,
+            "fallback height must clamp card within DEFAULT_OUTPUT_HEIGHT: {card_rect:?}"
+        );
     }
 }

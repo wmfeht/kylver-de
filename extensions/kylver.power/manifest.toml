@@ -1,7 +1,7 @@
 id = "kylver.power"
 name = "Power & Battery"
 version = "1.0.0"
-description = "Battery telemetry, 24-hour usage chart, charge limit controls, and power profile selector"
+description = "Battery telemetry, 24-hour usage chart, hardware-gated charge limit controls, power profile selector, and session actions"
 entry = "init.luau"
 kinds = ["bar", "panel"]
 capabilities = ["power", "config", "ui", "ipc"]

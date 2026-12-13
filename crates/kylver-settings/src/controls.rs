@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use kylver_kit::panel_ui::scale_text_style;
 use kylver_kit::{IconName, KylverLook, ScrollBar, ScrollBarLook};
+use kylver_protocol::ipc::OutputSummary;
 use rune::{
     Align, Color, Cursor, Drag, El, Family, Key, KeyEvent, Phase, ScrollSpec, TextEdit, TextStyle,
     Tx, WheelEvent, col, el, row, text, text_input,
@@ -718,12 +719,18 @@ pub fn group_card(look: &KylverLook, rows: Vec<Option<El>>) -> Option<El> {
         .fill(card_surface(look))
         .border(1.0, border);
     for (idx, item) in visible.into_iter().enumerate() {
+        let row_key = item.key_ref().map(|k| format!("card-row-{k}"));
         let wrapped = if idx > 0 {
-            col()
+            let mut slot = col()
                 .w_full()
                 .min_w(0.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], border)
-                .child(item)
+                .border_sides([1.0, 0.0, 0.0, 0.0], border);
+            if let Some(key) = row_key {
+                slot = slot.key(key);
+            }
+            slot.child(item)
+        } else if let Some(key) = row_key {
+            col().key(key).w_full().min_w(0.0).child(item)
         } else {
             item
         };
@@ -2657,8 +2664,761 @@ pub fn keyed_slider_control(
     )
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Hardware UI Primitives (Audio, Displays, Network, Bluetooth, Power)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const MIN_WCAG_CONTRAST: f32 = 3.0;
+const LEVEL_METER_WIDTH: f32 = 160.0;
+const LEVEL_METER_HEIGHT: f32 = 8.0;
+const MONITOR_CANVAS_HEIGHT: f32 = 210.0;
+const MONITOR_CANVAS_PADDING: f32 = 24.0;
+/// Logical pixel snap threshold for [`snap_monitor_position`].
+pub const MONITOR_SNAP_THRESHOLD_PX: i32 = 24;
+
+fn clamp_unit(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
+
+fn composite_srgb_over(fg: Color, bg: Color) -> Color {
+    let a = clamp_unit(fg.a, 1.0);
+    let blend = |f: f32, b: f32| {
+        let out_srgb = rune::color::srgb_encode(clamp_unit(f, 0.0)) * a
+            + rune::color::srgb_encode(clamp_unit(b, 0.0)) * (1.0 - a);
+        rune::color::srgb_decode(out_srgb)
+    };
+    Color {
+        r: blend(fg.r, bg.r),
+        g: blend(fg.g, bg.g),
+        b: blend(fg.b, bg.b),
+        a: 1.0,
+    }
+}
+
+fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
+    let lum = |c: Color| {
+        0.2126 * clamp_unit(c.r, 0.0)
+            + 0.7152 * clamp_unit(c.g, 0.0)
+            + 0.0722 * clamp_unit(c.b, 0.0)
+    };
+    let l1 = lum(a);
+    let l2 = lum(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Picks a foreground ink color for a tinted pill or badge that maintains at least `3.0:1` WCAG
+/// contrast against `fill` composited over `backdrop`, preferring `preferred` before falling back
+/// to theme and high-contrast inks.
+#[must_use]
+pub fn readable_accent_ink(
+    look: &KylverLook,
+    backdrop: Color,
+    fill: Color,
+    preferred: Color,
+) -> Color {
+    let c = &look.kit.c;
+    let base_surface = look.transparency.opaque(c.bg_base);
+    let opaque_backdrop = composite_srgb_over(backdrop, base_surface);
+    let surface = composite_srgb_over(fill, opaque_backdrop);
+    let contrast_of = |fg: Color| linear_contrast_ratio(composite_srgb_over(fg, surface), surface);
+
+    if contrast_of(preferred) >= MIN_WCAG_CONTRAST {
+        return preferred;
+    }
+
+    let best_of = |candidates: &[Color]| -> (Color, f32) {
+        let mut best = candidates[0];
+        let mut best_ratio = contrast_of(best);
+        for &candidate in &candidates[1..] {
+            let ratio = contrast_of(candidate);
+            if ratio > best_ratio {
+                best = candidate;
+                best_ratio = ratio;
+            }
+        }
+        (best, best_ratio)
+    };
+
+    let (theme_ink, theme_ratio) = best_of(&[c.text_strong, c.text_base, c.text_inverse]);
+    if theme_ratio >= MIN_WCAG_CONTRAST {
+        return theme_ink;
+    }
+
+    let (extreme_ink, extreme_ratio) = best_of(&[Color::BLACK, Color::WHITE]);
+    if extreme_ratio > theme_ratio {
+        extreme_ink
+    } else {
+        theme_ink
+    }
+}
+
+/// Live horizontal audio level meter (`160px × 8px`) smoothly transitioning from `icon_accent`
+/// (`0–70%`) through `warning` (`70–90%`) to `danger` (`90–100%`).
+///
+/// Non-finite or out-of-range `normalized` values are clamped safely to `0.0..=1.0`.
+#[must_use]
+pub fn level_meter_bar(
+    look: &KylverLook,
+    key: impl Into<String>,
+    normalized: f32,
+    active: bool,
+) -> El {
+    let c = &look.kit.c;
+    let key_str = key.into();
+    let level = if normalized.is_finite() {
+        normalized.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let radius = look.round(999.0).min(LEVEL_METER_HEIGHT * 0.5);
+    let fill_w = if active && level > 0.0 {
+        (level * LEVEL_METER_WIDTH).clamp(0.0, LEVEL_METER_WIDTH)
+    } else {
+        0.0
+    };
+
+    let fill_color = if level <= 0.70 {
+        c.icon_accent
+    } else if level <= 0.90 {
+        let t = ((level - 0.70) / 0.20).clamp(0.0, 1.0);
+        mix_srgb(c.icon_accent, c.warning.fg, t)
+    } else {
+        let t = ((level - 0.90) / 0.10).clamp(0.0, 1.0);
+        mix_srgb(c.warning.fg, c.danger.fg, t)
+    };
+
+    let mut track = el()
+        .key(key_str.clone())
+        .role("meter")
+        .label("Input level")
+        .range_value(
+            if active {
+                f64::from(level * 100.0)
+            } else {
+                0.0
+            },
+            0.0,
+            100.0,
+        )
+        .size(LEVEL_METER_WIDTH, LEVEL_METER_HEIGHT)
+        .radius(radius)
+        .fill(look.fill.muted)
+        .border(1.0, control_border(look));
+
+    if fill_w > 0.0 {
+        track = track.child(
+            el().key(format!("{key_str}-fill"))
+                .absolute(0.0, 0.0)
+                .size(fill_w, LEVEL_METER_HEIGHT)
+                .radius(radius)
+                .fill(fill_color)
+                .a11y_hidden(),
+        );
+    }
+
+    if active {
+        track
+    } else {
+        track.layer_opacity(0.65)
+    }
+}
+
+/// Logical monitor rectangle in multi-monitor compositor desktop coordinates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogicalMonitorRect {
+    /// Output connector name (e.g. `"eDP-1"`, `"DP-1"`).
+    pub name: String,
+    /// Logical X coordinate.
+    pub x: i32,
+    /// Logical Y coordinate.
+    pub y: i32,
+    /// Logical width in pixels (`>= 1`).
+    pub width: i32,
+    /// Logical height in pixels (`>= 1`).
+    pub height: i32,
+}
+
+impl LogicalMonitorRect {
+    /// Computes the logical monitor rectangle from an [`OutputSummary`], accounting for
+    /// fractional scale (`scale_120`) and quarter-turn rotation (`transform % 2 == 1` swaps
+    /// width and height).
+    #[must_use]
+    pub fn from_output(output: &OutputSummary) -> Self {
+        let scale = (f64::from(output.scale_120.max(1)) / 120.0).max(0.25);
+        let (phys_w, phys_h) = if output.transform % 2 == 1 {
+            (output.height, output.width)
+        } else {
+            (output.width, output.height)
+        };
+        let width = ((f64::from(phys_w) / scale).round() as i32).max(1);
+        let height = ((f64::from(phys_h) / scale).round() as i32).max(1);
+        Self {
+            name: output.name.clone(),
+            x: output.x,
+            y: output.y,
+            width,
+            height,
+        }
+    }
+}
+
+fn rects_overlap_i64(a: [i64; 4], b: [i64; 4]) -> bool {
+    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+}
+
+fn overlaps_any(x: i32, y: i32, w: i32, h: i32, others: &[&LogicalMonitorRect]) -> bool {
+    let a = [
+        i64::from(x),
+        i64::from(y),
+        i64::from(w.max(1)),
+        i64::from(h.max(1)),
+    ];
+    others.iter().any(|o| {
+        rects_overlap_i64(
+            a,
+            [
+                i64::from(o.x),
+                i64::from(o.y),
+                i64::from(o.width.max(1)),
+                i64::from(o.height.max(1)),
+            ],
+        )
+    })
+}
+
+fn dist_sq_i128(ax: i32, ay: i32, bx: i32, by: i32) -> i128 {
+    let dx = i128::from(ax) - i128::from(bx);
+    let dy = i128::from(ay) - i128::from(by);
+    dx * dx + dy * dy
+}
+
+/// Computes a snapped, non-overlapping logical `(x, y)` position for `dragged` relative to
+/// `others`.
+///
+/// - Snaps left/right/top/bottom edges (alignment and adjacency) within
+///   [`MONITOR_SNAP_THRESHOLD_PX`] (`24` logical px).
+/// - Guarantees the returned rectangle does not overlap any rectangle in `others`, pushing to
+///   the nearest non-overlapping edge when an overlap would otherwise occur.
+#[must_use]
+pub fn snap_monitor_position(
+    dragged: &LogicalMonitorRect,
+    others: &[LogicalMonitorRect],
+) -> (i32, i32) {
+    let w = dragged.width.max(1);
+    let h = dragged.height.max(1);
+    let peers: Vec<&LogicalMonitorRect> =
+        others.iter().filter(|o| o.name != dragged.name).collect();
+    if peers.is_empty() {
+        return (dragged.x, dragged.y);
+    }
+
+    let threshold = i64::from(MONITOR_SNAP_THRESHOLD_PX);
+    let mut best_x = dragged.x;
+    let mut best_x_dist = threshold + 1;
+    let mut best_y = dragged.y;
+    let mut best_y_dist = threshold + 1;
+
+    for o in &peers {
+        let ow = o.width.max(1);
+        let oh = o.height.max(1);
+        let x_candidates = [
+            o.x,
+            o.x.saturating_add(ow).saturating_sub(w),
+            o.x.saturating_add(ow),
+            o.x.saturating_sub(w),
+        ];
+        for cand in x_candidates {
+            let d = (i64::from(dragged.x) - i64::from(cand)).abs();
+            if d < best_x_dist || (d == best_x_dist && cand < best_x) {
+                best_x_dist = d;
+                best_x = cand;
+            }
+        }
+
+        let y_candidates = [
+            o.y,
+            o.y.saturating_add(oh).saturating_sub(h),
+            o.y.saturating_add(oh),
+            o.y.saturating_sub(h),
+        ];
+        for cand in y_candidates {
+            let d = (i64::from(dragged.y) - i64::from(cand)).abs();
+            if d < best_y_dist || (d == best_y_dist && cand < best_y) {
+                best_y_dist = d;
+                best_y = cand;
+            }
+        }
+    }
+
+    let snapped_x = if best_x_dist <= threshold {
+        best_x
+    } else {
+        dragged.x
+    };
+    let snapped_y = if best_y_dist <= threshold {
+        best_y
+    } else {
+        dragged.y
+    };
+
+    if !overlaps_any(snapped_x, snapped_y, w, h, &peers) {
+        return (snapped_x, snapped_y);
+    }
+
+    // Check single-axis snaps before falling back to full non-overlap edge resolution.
+    let single_axis_ok: Vec<(i32, i32)> = [(snapped_x, dragged.y), (dragged.x, snapped_y)]
+        .into_iter()
+        .filter(|&(x, y)| !overlaps_any(x, y, w, h, &peers))
+        .collect();
+    if let Some(&best) = single_axis_ok.iter().min_by(|&&(ax, ay), &&(bx, by)| {
+        dist_sq_i128(ax, ay, dragged.x, dragged.y)
+            .cmp(&dist_sq_i128(bx, by, dragged.x, dragged.y))
+            .then_with(|| (ax, ay).cmp(&(bx, by)))
+    }) {
+        return best;
+    }
+
+    let mut candidates: Vec<(i32, i32)> = Vec::with_capacity(peers.len() * 16 + 4);
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+
+    for o in &peers {
+        let ow = o.width.max(1);
+        let oh = o.height.max(1);
+        let right = o.x.saturating_add(ow);
+        let bottom = o.y.saturating_add(oh);
+        min_x = min_x.min(o.x);
+        min_y = min_y.min(o.y);
+        max_x = max_x.max(right);
+        max_y = max_y.max(bottom);
+
+        let left_x = o.x.saturating_sub(w);
+        let above_y = o.y.saturating_sub(h);
+        let align_bottom_y = bottom.saturating_sub(h);
+        let align_right_x = right.saturating_sub(w);
+
+        candidates.extend([
+            (left_x, snapped_y),
+            (left_x, dragged.y),
+            (left_x, o.y),
+            (left_x, align_bottom_y),
+            (right, snapped_y),
+            (right, dragged.y),
+            (right, o.y),
+            (right, align_bottom_y),
+            (snapped_x, above_y),
+            (dragged.x, above_y),
+            (o.x, above_y),
+            (align_right_x, above_y),
+            (snapped_x, bottom),
+            (dragged.x, bottom),
+            (o.x, bottom),
+            (align_right_x, bottom),
+        ]);
+    }
+
+    // Guaranteed non-overlapping fallback positions outside the combined bounding box.
+    candidates.extend([
+        (min_x.saturating_sub(w), snapped_y),
+        (max_x, snapped_y),
+        (snapped_x, min_y.saturating_sub(h)),
+        (snapped_x, max_y),
+    ]);
+
+    candidates
+        .into_iter()
+        .filter(|&(x, y)| !overlaps_any(x, y, w, h, &peers))
+        .min_by(|&(ax, ay), &(bx, by)| {
+            dist_sq_i128(ax, ay, dragged.x, dragged.y)
+                .cmp(&dist_sq_i128(bx, by, dragged.x, dragged.y))
+                .then_with(|| (ax, ay).cmp(&(bx, by)))
+        })
+        .unwrap_or((max_x, dragged.y))
+}
+
+/// Transient layout and drag state owned by [`SettingsState`] for [`monitor_arrangement_canvas`].
+#[derive(Clone, Debug, Default)]
+pub struct MonitorCanvasState {
+    /// Measured canvas width in logical pixels from `on_layout`.
+    pub canvas_width: f32,
+    /// Connector name of the monitor tile currently being dragged, if any.
+    pub dragging_name: Option<String>,
+    /// Starting logical `(x, y)` of the dragged monitor when the pointer pressed down.
+    pub drag_origin_logical: (i32, i32),
+    /// Starting pointer `(x, y)` in canvas-local pixels when the pointer pressed down.
+    pub drag_origin_px: (f32, f32),
+    /// Canvas transform scale locked for the duration of an active drag.
+    pub drag_scale: f32,
+    /// Canvas transform origin locked for the duration of an active drag.
+    pub drag_canvas_origin: (f32, f32),
+    /// Live snapped logical `(x, y)` preview while dragging.
+    pub drag_preview_logical: Option<(i32, i32)>,
+}
+
+/// Interactive multi-monitor arrangement canvas (`w_full`, `h: 210px`) scaling logical monitor
+/// rectangles into draggable tiles with click-to-select and [`snap_monitor_position`] snapping.
+#[must_use]
+pub fn monitor_arrangement_canvas(
+    state: &SettingsState,
+    look: &KylverLook,
+    outputs: &[OutputSummary],
+    selected_name: Option<&str>,
+    on_select: impl Fn(&mut SettingsState, String, &mut Tx) + 'static,
+    on_drag_end: impl Fn(&mut SettingsState, String, i32, i32, &mut Tx) + 'static,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+
+    if outputs.is_empty() {
+        return row()
+            .key("displays-arrangement-canvas-empty")
+            .w_full()
+            .h(MONITOR_CANVAS_HEIGHT)
+            .center()
+            .radius(look.round(10.0))
+            .fill(c.bg_base)
+            .border(1.0, panel_border(look))
+            .child(
+                text("No displays detected")
+                    .font(body_font(look))
+                    .color(c.text_muted),
+            );
+    }
+
+    let canvas_state = &state.display_canvas_state;
+    let canvas_w = if canvas_state.canvas_width.is_finite() && canvas_state.canvas_width > 120.0 {
+        canvas_state.canvas_width
+    } else {
+        560.0
+    };
+
+    let base_rects: Vec<LogicalMonitorRect> = outputs
+        .iter()
+        .map(LogicalMonitorRect::from_output)
+        .collect();
+    let display_rects: Vec<LogicalMonitorRect> = base_rects
+        .iter()
+        .map(|r| {
+            if canvas_state.dragging_name.as_deref() == Some(r.name.as_str())
+                && let Some((px, py)) = canvas_state.drag_preview_logical
+            {
+                LogicalMonitorRect {
+                    x: px,
+                    y: py,
+                    ..r.clone()
+                }
+            } else {
+                r.clone()
+            }
+        })
+        .collect();
+
+    let (scale, origin_x, origin_y) =
+        if canvas_state.dragging_name.is_some() && canvas_state.drag_scale > 0.001 {
+            (
+                canvas_state.drag_scale,
+                canvas_state.drag_canvas_origin.0,
+                canvas_state.drag_canvas_origin.1,
+            )
+        } else {
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for r in &base_rects {
+                min_x = min_x.min(r.x);
+                min_y = min_y.min(r.y);
+                max_x = max_x.max(r.x.saturating_add(r.width));
+                max_y = max_y.max(r.y.saturating_add(r.height));
+            }
+            let span_w = (f64::from(max_x) - f64::from(min_x)).max(1.0) as f32;
+            let span_h = (f64::from(max_y) - f64::from(min_y)).max(1.0) as f32;
+            let avail_w = (canvas_w - 2.0 * MONITOR_CANVAS_PADDING).max(40.0);
+            let avail_h = (MONITOR_CANVAS_HEIGHT - 2.0 * MONITOR_CANVAS_PADDING).max(40.0);
+            let s = (avail_w / span_w).min(avail_h / span_h).clamp(0.01, 0.22);
+            let ox = (canvas_w - span_w * s) * 0.5 - (min_x as f32) * s;
+            let oy = (MONITOR_CANVAS_HEIGHT - span_h * s) * 0.5 - (min_y as f32) * s;
+            (s, ox, oy)
+        };
+
+    let any_focused = outputs.iter().any(|o| o.focused);
+    let on_select = Rc::new(on_select);
+    let on_drag_end = Rc::new(on_drag_end);
+    let canvas_radius = look.round(10.0);
+
+    let mut canvas = el()
+        .key("displays-arrangement-canvas")
+        .role("region")
+        .label("Display arrangement canvas")
+        .w_full()
+        .h(MONITOR_CANVAS_HEIGHT)
+        .radius(canvas_radius)
+        .clip_rounded(canvas_radius)
+        .fill(c.bg_base)
+        .border(1.0, panel_border(look))
+        .on_layout_tx(|s: &mut SettingsState, rect: [f32; 4], tx: &mut Tx| {
+            let next_w = rect[2];
+            if next_w.is_finite() && (s.display_canvas_state.canvas_width - next_w).abs() > 0.5 {
+                s.display_canvas_state.canvas_width = next_w;
+            } else {
+                tx.live_only();
+            }
+        });
+
+    for (idx, (output, rect)) in outputs.iter().zip(display_rects.iter()).enumerate() {
+        let is_selected = selected_name == Some(output.name.as_str());
+        let is_primary = output.focused || (!any_focused && idx == 0);
+        let is_dragging = canvas_state.dragging_name.as_deref() == Some(output.name.as_str());
+
+        let tile_w = (rect.width as f32 * scale).max(60.0);
+        let tile_h = (rect.height as f32 * scale).max(42.0);
+        let tile_x = origin_x + rect.x as f32 * scale;
+        let tile_y = origin_y + rect.y as f32 * scale;
+
+        let (fill, border_w, border_color) = if is_selected || is_dragging {
+            (kit.alpha(c.bg_accent, 0.22), 2.0, look.border_accent)
+        } else {
+            (card_surface(look), 1.0, control_border(look))
+        };
+
+        let res_label = format!("{}×{}", output.width, output.height);
+        let name_drag = output.name.clone();
+        let name_click = output.name.clone();
+        let name_key = output.name.clone();
+        let base_rect = base_rects[idx].clone();
+        let peers: Vec<LogicalMonitorRect> = base_rects
+            .iter()
+            .filter(|other| other.name != output.name)
+            .cloned()
+            .collect();
+        let on_select_drag = Rc::clone(&on_select);
+        let on_select_click = Rc::clone(&on_select);
+        let on_select_key = Rc::clone(&on_select);
+        let on_drag_end_cb = Rc::clone(&on_drag_end);
+
+        let mut tile_body = col()
+            .center()
+            .gap(2.0)
+            .px(6.0)
+            .py(4.0)
+            .child(
+                text(output.name.clone())
+                    .font(small_medium_font(look))
+                    .color(if is_selected {
+                        c.text_accent
+                    } else {
+                        c.text_base
+                    })
+                    .truncate()
+                    .a11y_hidden(),
+            )
+            .child(
+                text(res_label)
+                    .font(row_desc_font(look))
+                    .color(c.text_muted)
+                    .truncate()
+                    .a11y_hidden(),
+            );
+
+        if is_primary && tile_h >= 62.0 {
+            tile_body = tile_body.child(badge_pill(
+                look,
+                if output.focused { "Focused" } else { "Primary" },
+                BadgeTone::Accent,
+            ));
+        }
+
+        let tile = el()
+            .key(format!("display-tile-{}", output.name))
+            .role("button")
+            .label(format!(
+                "Display {} ({}x{} at {}, {})",
+                output.name, output.width, output.height, rect.x, rect.y
+            ))
+            .checked(is_selected)
+            .absolute(tile_x, tile_y)
+            .size(tile_w, tile_h)
+            .center()
+            .radius(look.round(8.0))
+            .fill(fill)
+            .border(border_w, border_color)
+            .hover(if is_selected {
+                kit.alpha(c.bg_accent, 0.28)
+            } else {
+                c.hover
+            })
+            .cursor(Cursor::Pointer)
+            .focusable(true)
+            .focus_ring(2.0, -2.0, c.border_focus)
+            .drag_threshold(4.0)
+            .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
+                on_select_click(s, name_click.clone(), tx);
+            })
+            .on_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
+                if ev.key == Key::Enter || ev.key == Key::Text(" ".to_owned()) {
+                    on_select_key(s, name_key.clone(), tx);
+                    return true;
+                }
+                false
+            })
+            .on_drag(move |s: &mut SettingsState, d: &mut Drag, tx: &mut Tx| {
+                let pointer_x = tile_x + d.x;
+                let pointer_y = tile_y + d.y;
+                match d.phase {
+                    Phase::Down => {
+                        on_select_drag(s, name_drag.clone(), tx);
+                        let st = &mut s.display_canvas_state;
+                        st.dragging_name = Some(name_drag.clone());
+                        st.drag_origin_logical = (base_rect.x, base_rect.y);
+                        st.drag_origin_px = (pointer_x, pointer_y);
+                        st.drag_scale = scale;
+                        st.drag_canvas_origin = (origin_x, origin_y);
+                        st.drag_preview_logical = Some((base_rect.x, base_rect.y));
+                    }
+                    Phase::Move => {
+                        let st = &mut s.display_canvas_state;
+                        if st.dragging_name.as_deref() != Some(name_drag.as_str()) {
+                            return;
+                        }
+                        let active_scale = st.drag_scale.max(0.01);
+                        let ldx = ((pointer_x - st.drag_origin_px.0) / active_scale).round() as i32;
+                        let ldy = ((pointer_y - st.drag_origin_px.1) / active_scale).round() as i32;
+                        let candidate = LogicalMonitorRect {
+                            x: st.drag_origin_logical.0.saturating_add(ldx),
+                            y: st.drag_origin_logical.1.saturating_add(ldy),
+                            ..base_rect.clone()
+                        };
+                        let snapped = snap_monitor_position(&candidate, &peers);
+                        st.drag_preview_logical = Some(snapped);
+                    }
+                    Phase::Up => {
+                        let st = &mut s.display_canvas_state;
+                        if st.dragging_name.as_deref() != Some(name_drag.as_str()) {
+                            return;
+                        }
+                        let origin = st.drag_origin_logical;
+                        let preview = st.drag_preview_logical.take();
+                        st.dragging_name = None;
+                        if !d.cancelled()
+                            && let Some((fx, fy)) = preview
+                            && (fx, fy) != origin
+                        {
+                            on_drag_end_cb(s, name_drag.clone(), fx, fy, tx);
+                        }
+                    }
+                }
+            })
+            .child(tile_body);
+
+        canvas = canvas.child(tile);
+    }
+
+    canvas
+}
+
+/// Compact Wi-Fi signal strength badge with optional security lock icon, guaranteeing `>= 3.0:1`
+/// WCAG contrast via [`readable_accent_ink`].
+#[must_use]
+pub fn signal_badge(look: &KylverLook, strength_pct: u8, secured: bool) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let pct = strength_pct.min(100);
+    let (fill, border, preferred_ink) = if pct >= 70 {
+        (c.success.bg, c.success.border, c.success.fg)
+    } else if pct >= 40 {
+        (
+            kit.alpha(c.bg_accent, 0.16),
+            kit.alpha(c.bg_accent, 0.45),
+            c.text_accent,
+        )
+    } else {
+        (c.warning.bg, c.warning.border, c.warning.fg)
+    };
+    let ink = readable_accent_ink(look, card_surface(look), fill, preferred_ink);
+
+    let mut pill = row()
+        .px(8.0)
+        .py(2.0)
+        .gap(5.0)
+        .items_center()
+        .radius(look.round(999.0).min(10.0))
+        .fill(fill)
+        .border(1.0, border)
+        .child(look.icon_el(IconName::Wifi, 12.0, ink));
+    if secured {
+        pill = pill.child(look.icon_el(IconName::Lock, 11.0, ink));
+    }
+    pill.child(
+        text(format!("{pct}%"))
+            .font(small_medium_font(look))
+            .color(ink),
+    )
+}
+
+/// Compact battery level pill with charging/low status icon, guaranteeing `>= 3.0:1` WCAG
+/// contrast via [`readable_accent_ink`].
+#[must_use]
+pub fn battery_pill(look: &KylverLook, pct: u8, charging: bool) -> El {
+    let c = &look.kit.c;
+    let level = pct.min(100);
+    let (icon, fill, border, preferred_ink) = if charging {
+        (
+            IconName::BatteryCharging,
+            c.success.bg,
+            c.success.border,
+            c.success.fg,
+        )
+    } else if level <= 15 {
+        (
+            IconName::BatteryLow,
+            c.danger.bg,
+            c.danger.border,
+            c.danger.fg,
+        )
+    } else if level <= 30 {
+        (
+            IconName::BatteryLow,
+            c.warning.bg,
+            c.warning.border,
+            c.warning.fg,
+        )
+    } else {
+        (
+            IconName::Battery,
+            look.fill.muted,
+            panel_border(look),
+            c.text_base,
+        )
+    };
+    let ink = readable_accent_ink(look, card_surface(look), fill, preferred_ink);
+
+    row()
+        .px(8.0)
+        .py(2.0)
+        .gap(5.0)
+        .items_center()
+        .radius(look.round(999.0).min(10.0))
+        .fill(fill)
+        .border(1.0, border)
+        .child(look.icon_el(icon, 13.0, ink))
+        .child(
+            text(format!("{level}%"))
+                .font(small_medium_font(look))
+                .color(ink),
+        )
+}
+
 #[cfg(test)]
 mod tests {
+    use kylver_tokens::bundled_presets;
+
     use super::*;
 
     #[test]
@@ -2705,5 +3465,153 @@ mod tests {
         assert_eq!(non_finite.clamp(f64::NAN), non_finite.min());
         assert_eq!(non_finite.snap_to_grid(f64::NEG_INFINITY), non_finite.min());
         assert_eq!(non_finite.stepped(0.0, 1), non_finite.min());
+    }
+
+    #[test]
+    fn snap_monitor_position_snaps_within_24px_and_prevents_overlaps() {
+        let primary = LogicalMonitorRect {
+            name: "eDP-1".to_owned(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+
+        // Within 24px of right edge + top edge -> snaps cleanly to (1920, 0).
+        let near_right = LogicalMonitorRect {
+            name: "DP-1".to_owned(),
+            x: 1938,
+            y: 16,
+            width: 2560,
+            height: 1440,
+        };
+        assert_eq!(
+            snap_monitor_position(&near_right, std::slice::from_ref(&primary)),
+            (1920, 0)
+        );
+
+        // Outside 24px -> stays at dragged position without snapping.
+        let far_right = LogicalMonitorRect {
+            name: "DP-1".to_owned(),
+            x: 1960,
+            y: 50,
+            width: 2560,
+            height: 1440,
+        };
+        assert_eq!(
+            snap_monitor_position(&far_right, std::slice::from_ref(&primary)),
+            (1960, 50)
+        );
+
+        // Overlapping heavily -> pushed cleanly to nearest non-overlapping edge.
+        let overlapping = LogicalMonitorRect {
+            name: "DP-1".to_owned(),
+            x: 1700,
+            y: 40,
+            width: 2560,
+            height: 1440,
+        };
+        let (rx, ry) = snap_monitor_position(&overlapping, std::slice::from_ref(&primary));
+        assert!(
+            !rects_overlap_i64(
+                [
+                    i64::from(rx),
+                    i64::from(ry),
+                    i64::from(overlapping.width),
+                    i64::from(overlapping.height),
+                ],
+                [
+                    i64::from(primary.x),
+                    i64::from(primary.y),
+                    i64::from(primary.width),
+                    i64::from(primary.height),
+                ],
+            ),
+            "resolved monitor position ({rx}, {ry}) must not overlap primary"
+        );
+        assert_eq!(rx, 1920);
+
+        // Multi-monitor packed layout: overlap with two adjacent displays still resolves cleanly.
+        let left = LogicalMonitorRect {
+            name: "HDMI-A-1".to_owned(),
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let middle_overlap = LogicalMonitorRect {
+            name: "DP-2".to_owned(),
+            x: -500,
+            y: 100,
+            width: 1280,
+            height: 720,
+        };
+        let others = [left.clone(), primary.clone()];
+        let (mx, my) = snap_monitor_position(&middle_overlap, &others);
+        for other in &others {
+            assert!(
+                !rects_overlap_i64(
+                    [
+                        i64::from(mx),
+                        i64::from(my),
+                        i64::from(middle_overlap.width),
+                        i64::from(middle_overlap.height),
+                    ],
+                    [
+                        i64::from(other.x),
+                        i64::from(other.y),
+                        i64::from(other.width),
+                        i64::from(other.height),
+                    ],
+                ),
+                "resolved position ({mx}, {my}) must not overlap {}",
+                other.name
+            );
+        }
+    }
+
+    #[test]
+    fn readable_accent_ink_maintains_wcag_3_to_1_across_bundled_themes() {
+        for tokens in bundled_presets() {
+            let look = KylverLook::from_tokens_with_focus(&tokens, true);
+            let c = &look.kit.c;
+            let backdrop = card_surface(&look);
+            let opaque_backdrop =
+                composite_srgb_over(backdrop, look.transparency.opaque(c.bg_base));
+            let samples = [
+                (c.success.bg, c.success.fg),
+                (c.warning.bg, c.warning.fg),
+                (c.danger.bg, c.danger.fg),
+                (look.kit.alpha(c.bg_accent, 0.16), c.text_accent),
+                (look.fill.muted, c.text_base),
+            ];
+            for (fill, preferred) in samples {
+                let ink = readable_accent_ink(&look, backdrop, fill, preferred);
+                let surface = composite_srgb_over(fill, opaque_backdrop);
+                let effective_ink = composite_srgb_over(ink, surface);
+                let ratio = linear_contrast_ratio(effective_ink, surface);
+                assert!(
+                    ratio >= MIN_WCAG_CONTRAST,
+                    "expected >= 3.0:1 contrast, got {ratio:.2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn level_meter_bar_sanitizes_non_finite_and_out_of_range_values() {
+        let tokens = &bundled_presets()[0];
+        let look = KylverLook::from_tokens_with_focus(tokens, true);
+        let _ = level_meter_bar(&look, "m-nan", f32::NAN, true);
+        let _ = level_meter_bar(&look, "m-inf", f32::INFINITY, true);
+        let _ = level_meter_bar(&look, "m-neg", -2.5, true);
+        let _ = level_meter_bar(&look, "m-mid", 0.5, true);
+        let _ = level_meter_bar(&look, "m-warn", 0.8, true);
+        let _ = level_meter_bar(&look, "m-hot", 0.98, true);
+        let _ = level_meter_bar(&look, "m-idle", 0.6, false);
+        let _ = signal_badge(&look, 120, true);
+        let _ = signal_badge(&look, 30, false);
+        let _ = battery_pill(&look, 10, false);
+        let _ = battery_pill(&look, 85, true);
     }
 }

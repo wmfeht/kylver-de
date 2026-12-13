@@ -18,25 +18,29 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kylver_luau::{
-    ExtensionManager, ExtensionStatus, ExtensionWatcher, HostBridge, HostError, HostResult,
-    HttpRequest, HttpResponse, LuauError, MAX_TIMERS_PER_EXT, ModalCtx, ModalSpec,
-    OverlayInputMode, ProcessRunOutput, ProcessRunRequest, ProcessSpawnRequest, ServiceDomain,
-    TimerSpec, UiCommand, XdgPaths,
+    BUILTIN_KEYBINDS, ExtensionManager, ExtensionStatus, ExtensionWatcher, HostBridge, HostError,
+    HostResult, HttpRequest, HttpResponse, KeybindOverrides, LuauError, MAX_TIMERS_PER_EXT,
+    ModalCtx, ModalSpec, OverlayInputMode, ProcessRunOutput, ProcessRunRequest,
+    ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
 };
 use kylver_protocol::ipc::{
     CaptureAction, CaptureAudioMode, CaptureTarget, ControlRequest, ControlResponse,
-    MonitorCommand, default_socket_path, send_request, socket_path_for_display,
+    KeyboardLayoutSnapshot, MonitorCommand, NightLightSnapshot, default_socket_path, send_request,
+    socket_path_for_display,
 };
+use kylver_services::idle::LockStatusSnapshot;
 use kylver_services::io_host::{
     self, HttpHostRequest, ProcessRunSpec, ProcessSpawnSpec, TcpSocketManager, UnixSocketManager,
 };
 use kylver_services::notifications::{IncomingNotification, InvokeTarget, NotificationUrgency};
+use kylver_services::polkit::SubmitOutcome;
 use kylver_services::{
-    ExtensionsConfig, ServiceError, ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions,
-    ThemeService, tz,
+    ExtensionsConfig, ServiceError, ServiceHub, ServiceSlice, SessionPowerAction, ShellSnapshot,
+    SliceRevisions, ThemeService, tz,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinHandle as TokioJoinHandle;
+use zeroize::Zeroize;
 
 use crate::overlay_host::{
     BarAnchorRegistry, BarSection, LogicalRect, PopoutKind, PopoutTransition, PopupCardSpec,
@@ -67,6 +71,8 @@ const MAX_FS_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FS_WRITE_BYTES: usize = 2 * 1024 * 1024;
 /// Default anchored popup panel card size when an extension manifest omits explicit hints.
 const DEFAULT_LUAU_PANEL_SIZE: (f32, f32) = (360.0, 420.0);
+/// Tight upper bound for synchronous D-Bus/sysfs waits executed from the shell UI thread.
+const FAST_BRIDGE_OP_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Active standalone modal descriptor shared between [`RealHostBridge`], [`crate::ShellHost`],
 /// and the modal overlay surface.
@@ -158,39 +164,60 @@ impl ActiveModalState {
 ///
 /// 1. `KYLVER_EXTENSIONS_DIR` environment variable
 /// 2. `<exe_dir>/../share/kylver/extensions`
-/// 3. `./extensions`
-/// 4. `<exe_dir>/../../extensions`
+/// 3. `$XDG_DATA_HOME/kylver/extensions` (`~/.local/share/kylver/extensions`)
+/// 4. `$XDG_DATA_DIRS` (`<dir>/kylver/extensions`, e.g. `/usr/local/share/kylver/extensions`,
+///    `/usr/share/kylver/extensions`)
+/// 5. `./extensions`
+/// 6. `<exe_dir>/../../extensions`
 #[must_use]
 pub fn discover_bundled_extensions_dir() -> Option<PathBuf> {
-    let env_override = std::env::var_os("KYLVER_EXTENSIONS_DIR").map(PathBuf::from);
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let cwd = std::env::current_dir().ok();
-    discover_bundled_extensions_dir_with(env_override, exe_dir.as_deref(), cwd.as_deref())
+    let env = kylver_tokens::XdgEnv::from_env();
+    let env_override = std::env::var_os("KYLVER_EXTENSIONS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    discover_bundled_extensions_dir_with(&env, env_override.as_deref())
 }
 
 /// Deterministic helper backing [`discover_bundled_extensions_dir`] for isolated unit tests.
 #[must_use]
 pub fn discover_bundled_extensions_dir_with(
-    env_override: Option<PathBuf>,
-    exe_dir: Option<&Path>,
-    cwd: Option<&Path>,
+    env: &kylver_tokens::XdgEnv,
+    env_override: Option<&Path>,
 ) -> Option<PathBuf> {
-    let mut candidates = Vec::with_capacity(4);
-    if let Some(env_dir) = env_override
-        && !env_dir.as_os_str().is_empty()
+    let mut candidates = Vec::new();
+    if let Some(env_dir) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(env_dir.to_path_buf());
+    }
+    if let Some(exe_dir) = env.exe_dir.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+        let prefix_ext = exe_dir.join("../share/kylver/extensions");
+        if !candidates.contains(&prefix_ext) {
+            candidates.push(prefix_ext);
+        }
+    }
+    if let Some(data_home_ext) = env.kylver_data_home_dir().map(|dir| dir.join("extensions"))
+        && !candidates.contains(&data_home_ext)
     {
-        candidates.push(env_dir);
+        candidates.push(data_home_ext);
     }
-    if let Some(dir) = exe_dir {
-        candidates.push(dir.join("../share/kylver/extensions"));
+    for data_root in env.data_dirs() {
+        let dir = data_root
+            .join(kylver_tokens::SYSTEM_DATA_SUBDIR)
+            .join("extensions");
+        if !candidates.contains(&dir) {
+            candidates.push(dir);
+        }
     }
-    if let Some(dir) = cwd {
-        candidates.push(dir.join("extensions"));
+    if let Some(cwd) = env.cwd.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+        let cwd_ext = cwd.join("extensions");
+        if !candidates.contains(&cwd_ext) {
+            candidates.push(cwd_ext);
+        }
     }
-    if let Some(dir) = exe_dir {
-        candidates.push(dir.join("../../extensions"));
+    if let Some(exe_dir) = env.exe_dir.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+        let dev_ext = exe_dir.join("../../extensions");
+        if !candidates.contains(&dev_ext) {
+            candidates.push(dev_ext);
+        }
     }
     candidates.into_iter().find(|path| path.is_dir())
 }
@@ -199,9 +226,9 @@ pub fn discover_bundled_extensions_dir_with(
 /// `~/.config/kylver/extensions`).
 #[must_use]
 pub fn discover_user_extensions_dir() -> Option<PathBuf> {
-    let xdg_config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    discover_user_extensions_dir_with(xdg_config.as_deref(), home.as_deref())
+    kylver_tokens::XdgEnv::from_env()
+        .kylver_config_dir()
+        .map(|dir| dir.join("extensions"))
 }
 
 /// Deterministic helper backing [`discover_user_extensions_dir`] for isolated unit tests.
@@ -210,13 +237,12 @@ pub fn discover_user_extensions_dir_with(
     xdg_config_home: Option<&Path>,
     home: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_config_home
-        && !xdg.as_os_str().is_empty()
-    {
-        return Some(xdg.join("kylver/extensions"));
-    }
-    home.filter(|h| !h.as_os_str().is_empty())
-        .map(|h| h.join(".config/kylver/extensions"))
+    let env = kylver_tokens::XdgEnv {
+        home: home.map(Path::to_path_buf),
+        xdg_config_home: xdg_config_home.map(Path::to_path_buf),
+        ..kylver_tokens::XdgEnv::default()
+    };
+    env.kylver_config_dir().map(|dir| dir.join("extensions"))
 }
 
 struct ActiveTimer {
@@ -291,6 +317,7 @@ pub struct RealHostBridge {
     unix_pool: UnixSocketManager,
     xdg: XdgPaths,
     cache_dir: PathBuf,
+    keybinds_path: Option<PathBuf>,
     offline_io_sandbox: bool,
 }
 
@@ -338,6 +365,7 @@ impl RealHostBridge {
             unix_pool: UnixSocketManager::new(rt_handle),
             xdg,
             cache_dir,
+            keybinds_path: None,
             offline_io_sandbox: false,
         }
     }
@@ -353,6 +381,14 @@ impl RealHostBridge {
     #[must_use]
     pub fn with_bar_anchors(mut self, bar_anchors: Arc<BarAnchorRegistry>) -> Self {
         self.bar_anchors = bar_anchors;
+        self
+    }
+
+    /// Overrides the `keybinds.toml` path read by `shell.compositor.keybinds()` (ideal for
+    /// deterministic unit tests).
+    #[must_use]
+    pub fn with_keybinds_path(mut self, path: PathBuf) -> Self {
+        self.keybinds_path = Some(path);
         self
     }
 
@@ -520,8 +556,66 @@ impl RealHostBridge {
     /// # Errors
     /// Returns [`HostError`] if serializing the requested service snapshot fails.
     pub fn service_read(&self, domain: ServiceDomain) -> HostResult<Value> {
+        match domain {
+            ServiceDomain::Idle => self.live_idle_status_json(),
+            ServiceDomain::Lock => {
+                let status = self.effective_lock_status();
+                Ok(json!({
+                    "locked": status.locked,
+                    "secure": status.secure,
+                    "dpms_on": status.dpms_on,
+                }))
+            }
+            other => {
+                let snap = self.hub.snapshot();
+                snapshot_domain_to_json(&snap, other)
+            }
+        }
+    }
+
+    fn effective_lock_status(&self) -> LockStatusSnapshot {
+        let (live, synced) = self.hub.idle().lock_status_with_sync();
+        if synced {
+            return live;
+        }
+        let raw = self.hub.snapshot().compositor;
+        LockStatusSnapshot {
+            locked: raw.raw().locked,
+            secure: false,
+            dpms_on: raw.raw().dpms_on,
+        }
+    }
+
+    fn live_idle_status_json(&self) -> HostResult<Value> {
         let snap = self.hub.snapshot();
-        snapshot_domain_to_json(&snap, domain)
+        let mut status = self.hub.idle().monitor_status();
+        // Keep timeout/policy fields synced with live config even when running without IdleDaemon
+        // (e.g. offline tests).
+        if status.last_event == "service-ready" {
+            status.screensaver = snap.config.idle.screensaver_secs;
+            status.dpms_secs = snap.config.idle.dpms_secs;
+            status.lock = snap.config.idle.lock_secs;
+            status.suspend_secs = snap.config.idle.suspend_secs;
+            status.dim_percent = snap.config.idle.dim_percent;
+            status.suspend_on_battery_only = snap.config.idle.suspend_on_battery_only;
+        }
+        let active_inhibitors = self.hub.idle().snapshot().active_inhibitors;
+        let mut val = serialize_json(&status)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.entry("stay_awake")
+                .or_insert_with(|| json!(status.stay_awake));
+            obj.entry("active_inhibitors")
+                .or_insert_with(|| json!(active_inhibitors));
+            obj.entry("app_inhibitors")
+                .or_insert_with(|| json!(status.app_inhibitors));
+            obj.entry("dpms_secs")
+                .or_insert_with(|| json!(status.dpms_secs));
+            obj.entry("suspend_secs")
+                .or_insert_with(|| json!(status.suspend_secs));
+            obj.entry("dpms_off")
+                .or_insert_with(|| json!(status.dpms_off));
+        }
+        Ok(val)
     }
 
     fn upgrade_extensions(&self) -> Option<Arc<Mutex<ExtensionManager>>> {
@@ -556,6 +650,60 @@ impl RealHostBridge {
             );
             HostError::OperationFailed(format!("host operation panicked: {detail}"))
         })
+    }
+
+    fn try_block_on_timeout<F>(
+        &self,
+        timeout: Duration,
+        op_name: &str,
+        fut: F,
+    ) -> HostResult<F::Output>
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        let handle = self.hub.runtime_handle();
+        let outcome = if tokio::runtime::Handle::try_current().is_ok() {
+            thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        catch_unwind(AssertUnwindSafe(|| {
+                            handle.block_on(async move { tokio::time::timeout(timeout, fut).await })
+                        }))
+                    })
+                    .join()
+                    .unwrap_or_else(Err)
+            })
+        } else {
+            catch_unwind(AssertUnwindSafe(|| {
+                handle.block_on(async move { tokio::time::timeout(timeout, fut).await })
+            }))
+        };
+        match outcome {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(_elapsed)) => {
+                tracing::warn!(
+                    operation = op_name,
+                    timeout_ms = timeout.as_millis(),
+                    "synchronous host bridge operation timed out"
+                );
+                Err(HostError::OperationFailed(format!(
+                    "{op_name} timed out after {}ms",
+                    timeout.as_millis()
+                )))
+            }
+            Err(payload) => {
+                let detail = panic_payload_message(payload.as_ref());
+                tracing::error!(
+                    operation = op_name,
+                    panic = %detail,
+                    "isolated panic inside async host bridge operation"
+                );
+                Err(HostError::OperationFailed(format!(
+                    "host operation panicked: {detail}"
+                )))
+            }
+        }
     }
 
     fn open_or_toggle_panel(
@@ -830,6 +978,7 @@ impl RealHostBridge {
             "snapshot" | "status" | "read" => {
                 snapshot_domain_to_json(&snap, ServiceDomain::Compositor)
             }
+            "input_snapshot" => serialize_json(&snap.compositor.raw().input),
             "workspaces" => serialize_json(snap.compositor.workspaces()),
             "outputs" => serialize_json(snap.compositor.outputs()),
             "windows" => serialize_json(snap.compositor.open_windows()),
@@ -859,6 +1008,18 @@ impl RealHostBridge {
                 self.dispatcher
                     .dispatch(ShellAction::SetLayout(layout.to_owned()));
                 Ok(json!({ "ok": true, "layout": layout }))
+            }
+            "switch_keyboard_layout" | "cycle_xkb_layout" => {
+                let delta = parse_switch_keyboard_layout_delta(&params)?;
+                self.dispatcher
+                    .dispatch(ShellAction::SwitchKeyboardLayout(delta));
+                Ok(json!({ "ok": true, "delta": delta }))
+            }
+            "set_keyboard_layout" | "set_xkb_layout" => {
+                let index = parse_set_keyboard_layout_index(&params)?;
+                self.dispatcher
+                    .dispatch(ShellAction::SetKeyboardLayoutIndex(index));
+                Ok(json!({ "ok": true, "index": index }))
             }
             "focus_window" => {
                 let win_id = extract_u64(&params, &["window_id", "id"]).ok_or_else(|| {
@@ -921,6 +1082,7 @@ impl RealHostBridge {
                     .get("mirror_of")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let enabled = params.get("enabled").and_then(Value::as_bool);
 
                 let req = ControlRequest::Monitor {
                     command: MonitorCommand::Set {
@@ -933,6 +1095,7 @@ impl RealHostBridge {
                         x,
                         y,
                         mirror_of,
+                        enabled,
                     },
                 };
                 let sock = resolve_compositor_control_socket(&snap);
@@ -950,31 +1113,370 @@ impl RealHostBridge {
                     ))),
                 }
             }
+            "night_light_get" | "night_light_status" => {
+                let current = current_night_light_snapshot(&snap);
+                serialize_json(&current)
+            }
+            "night_light_set" | "set_night_light" => {
+                let current = current_night_light_snapshot(&snap);
+                let mode_opt = extract_str(&params, &["mode"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let enabled = extract_bool_at(&params, &["enabled"], 0).unwrap_or(
+                    match mode_opt.as_deref() {
+                        Some("off") => false,
+                        Some("manual" | "schedule" | "solar" | "auto-solar") => true,
+                        _ => current.enabled,
+                    },
+                );
+                let raw_kelvin_opt = match &params {
+                    Value::Array(arr) => arr.get(1).filter(|v| !v.is_null()),
+                    Value::Object(map) => [
+                        "temperature_k",
+                        "temperature",
+                        "temp",
+                        "kelvin",
+                        "target_night_kelvin",
+                    ]
+                    .iter()
+                    .find_map(|key| map.get(*key).filter(|v| !v.is_null())),
+                    _ => None,
+                };
+                let temperature_k = match raw_kelvin_opt {
+                    None => 0,
+                    Some(raw_k) => {
+                        let parsed = parse_json_strict_u32(raw_k, "night_light_set kelvin")?;
+                        if parsed == 0 {
+                            0
+                        } else {
+                            parsed.clamp(1700, 6500)
+                        }
+                    }
+                };
+                let mode = mode_opt.unwrap_or_default();
+                self.dispatcher.dispatch(ShellAction::SetNightLight {
+                    enabled,
+                    temperature_k,
+                    mode: mode.clone(),
+                });
+                let monitor_snap = self.hub.set_night_light(enabled, temperature_k);
+                let reported_temp = if temperature_k == 0 {
+                    current.target_night_kelvin
+                } else {
+                    temperature_k
+                };
+                let reported_mode = if mode.is_empty() {
+                    if enabled && (current.mode.is_empty() || current.mode == "off") {
+                        "manual".to_owned()
+                    } else {
+                        current.mode
+                    }
+                } else {
+                    mode
+                };
+                Ok(json!({
+                    "ok": true,
+                    "enabled": enabled,
+                    "temperature_k": reported_temp,
+                    "kelvin": monitor_snap.night_light_kelvin,
+                    "mode": reported_mode,
+                }))
+            }
+            "toggle_night_light" => {
+                let current = current_night_light_snapshot(&snap);
+                let next_enabled = !current.enabled;
+                let mode = if next_enabled {
+                    if current.mode.is_empty() || current.mode == "off" {
+                        "manual".to_owned()
+                    } else {
+                        current.mode.clone()
+                    }
+                } else {
+                    "off".to_owned()
+                };
+                self.dispatcher.dispatch(ShellAction::SetNightLight {
+                    enabled: next_enabled,
+                    temperature_k: 0,
+                    mode: mode.clone(),
+                });
+                let monitor_snap = self.hub.set_night_light(next_enabled, 0);
+                Ok(json!({
+                    "ok": true,
+                    "enabled": next_enabled,
+                    "temperature_k": current.target_night_kelvin,
+                    "kelvin": monitor_snap.night_light_kelvin,
+                    "mode": mode,
+                }))
+            }
+            "brightness_list" => serialize_json(&self.hub.monitors().entries()),
             "brightness_get" => {
-                let status = kylver_services::read_backlight_status();
-                serialize_json(&status)
+                let connector_opt =
+                    extract_str(&params, &["connector", "monitor", "name", "output"])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                if let Some(connector) = connector_opt {
+                    if let Some(info) = snap
+                        .brightness_by_connector
+                        .get(connector)
+                        .cloned()
+                        .or_else(|| self.hub.monitors().get_cached(connector))
+                    {
+                        return serialize_json(&info);
+                    }
+                    if kylver_services::is_internal_connector(connector)
+                        && snap.monitor.display_backlight.available
+                    {
+                        let bl = &snap.monitor.display_backlight;
+                        let backend = match &bl.device {
+                            Some(device) => kylver_services::BrightnessBackend::Sysfs {
+                                device: device.clone(),
+                            },
+                            None => kylver_services::BrightnessBackend::Unavailable,
+                        };
+                        return serialize_json(&kylver_services::DisplayBrightnessInfo {
+                            connector: connector.to_owned(),
+                            available: bl.available,
+                            percent: bl.percent,
+                            backend,
+                        });
+                    }
+                    return serialize_json(&kylver_services::DisplayBrightnessInfo::unavailable(
+                        connector,
+                    ));
+                }
+
+                if let Some(focused) = snap.compositor.focused_output()
+                    && let Some(info) = snap.brightness_by_connector.get(&focused.name)
+                    && (info.available
+                        || self.offline_io_sandbox
+                        || self.hub.monitors().is_offline()
+                        || !focused.internal)
+                {
+                    return serialize_json(info);
+                }
+                if let Some(any_avail) = snap
+                    .brightness_by_connector
+                    .values()
+                    .find(|info| info.available)
+                {
+                    return serialize_json(any_avail);
+                }
+                if snap.monitor.display_backlight.available {
+                    return serialize_json(&snap.monitor.display_backlight);
+                }
+
+                serialize_json(&kylver_services::BacklightStatus {
+                    available: false,
+                    percent: 100,
+                    device: None,
+                })
             }
             "brightness_set" => {
                 let pct = extract_u64(&params, &["percent", "value", "brightness"])
                     .and_then(|v| u32::try_from(v).ok())
+                    .or_else(|| {
+                        extract_f64(&params, &["percent", "value", "brightness"]).and_then(|v| {
+                            if v.is_finite() && v >= 0.0 {
+                                Some(v.round() as u32)
+                            } else {
+                                None
+                            }
+                        })
+                    })
                     .ok_or_else(|| {
                         HostError::InvalidArgument(
                             "brightness_set requires percent (1..=100)".to_owned(),
                         )
                     })?;
-                let status = kylver_services::set_backlight_percent(pct)
+                let connector_opt =
+                    extract_str_at(&params, &["connector", "monitor", "name", "output"], 1)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                let target_output = if let Some(connector) = connector_opt {
+                    Some(connector)
+                } else if let Some(focused) = snap.compositor.focused_output()
+                    && snap
+                        .brightness_by_connector
+                        .get(&focused.name)
+                        .is_some_and(|info| info.available)
+                {
+                    Some(focused.name.as_str())
+                } else {
+                    None
+                };
+
+                if self.offline_io_sandbox
+                    && target_output.is_none()
+                    && snap.brightness_by_connector.is_empty()
+                {
+                    return Err(HostError::OperationFailed(
+                        "backlight control unavailable in offline sandbox".to_owned(),
+                    ));
+                }
+
+                let entry = self
+                    .hub
+                    .monitors()
+                    .set_monitor_brightness(target_output, pct)
                     .map_err(HostError::OperationFailed)?;
-                serialize_json(&status)
+                Ok(monitor_brightness_entry_to_json(&entry))
             }
             "brightness_adjust" => {
                 let delta = extract_i64(&params, &["delta", "step"])
                     .and_then(|v| i32::try_from(v).ok())
+                    .or_else(|| {
+                        extract_f64(&params, &["delta", "step"]).and_then(|v| {
+                            if v.is_finite() {
+                                Some(v.round() as i32)
+                            } else {
+                                None
+                            }
+                        })
+                    })
                     .ok_or_else(|| {
                         HostError::InvalidArgument("brightness_adjust requires delta".to_owned())
                     })?;
-                let status = kylver_services::adjust_backlight_percent(delta)
+                let connector_opt =
+                    extract_str_at(&params, &["connector", "monitor", "name", "output"], 1)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                if let Some(connector) = connector_opt {
+                    let updated = self
+                        .hub
+                        .adjust_connector_brightness(connector, delta)
+                        .map_err(HostError::OperationFailed)?;
+                    return serialize_json(&updated);
+                }
+
+                if let Some(focused) = snap.compositor.focused_output()
+                    && let Some(info) = snap.brightness_by_connector.get(&focused.name)
+                    && info.available
+                {
+                    let updated = self
+                        .hub
+                        .adjust_connector_brightness(&focused.name, delta)
+                        .map_err(HostError::OperationFailed)?;
+                    return serialize_json(&updated);
+                }
+                if let Some(any_avail) = snap
+                    .brightness_by_connector
+                    .values()
+                    .find(|info| info.available)
+                {
+                    let updated = self
+                        .hub
+                        .adjust_connector_brightness(&any_avail.connector, delta)
+                        .map_err(HostError::OperationFailed)?;
+                    return serialize_json(&updated);
+                }
+
+                if self.offline_io_sandbox || self.hub.monitors().is_offline() {
+                    return Err(HostError::OperationFailed(
+                        "backlight control unavailable in offline sandbox".to_owned(),
+                    ));
+                }
+                let status = self
+                    .hub
+                    .adjust_display_brightness(delta)
                     .map_err(HostError::OperationFailed)?;
                 serialize_json(&status)
+            }
+            "monitor_snapshot" => serialize_json(&snap.monitor),
+            "kbd_brightness_get" => {
+                if snap.monitor.kbd_backlight.available
+                    || self.offline_io_sandbox
+                    || self.hub.monitors().is_offline()
+                {
+                    return serialize_json(&snap.monitor.kbd_backlight);
+                }
+                let status = kylver_services::read_kbd_backlight_status();
+                serialize_json(&status)
+            }
+            "kbd_brightness_set" => {
+                let raw_pct = match &params {
+                    Value::Object(map) => ["percent", "value", "brightness"]
+                        .iter()
+                        .find_map(|k| map.get(*k)),
+                    Value::Array(arr) => arr.first(),
+                    other if !other.is_null() => Some(other),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    HostError::InvalidArgument(
+                        "kbd_brightness_set requires percent (0..=100)".to_owned(),
+                    )
+                })?;
+                let pct = parse_json_strict_u32(raw_pct, "kbd_brightness_set percent")?;
+                if pct > 100 {
+                    return Err(HostError::InvalidArgument(format!(
+                        "kbd_brightness_set expects percent in 0..=100, got {pct}"
+                    )));
+                }
+                if self.offline_io_sandbox && !snap.monitor.kbd_backlight.available {
+                    return Err(HostError::OperationFailed(
+                        "keyboard backlight control unavailable in offline sandbox".to_owned(),
+                    ));
+                }
+                let status = self
+                    .hub
+                    .set_kbd_brightness(pct)
+                    .map_err(HostError::OperationFailed)?;
+                serialize_json(&status)
+            }
+            "kbd_brightness_adjust" => {
+                let raw_delta = match &params {
+                    Value::Object(map) => ["delta", "step"].iter().find_map(|k| map.get(*k)),
+                    Value::Array(arr) => arr.first(),
+                    other if !other.is_null() => Some(other),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    HostError::InvalidArgument("kbd_brightness_adjust requires delta".to_owned())
+                })?;
+                let delta = parse_json_strict_i32(raw_delta, "kbd_brightness_adjust delta")?;
+                if !(-100..=100).contains(&delta) {
+                    return Err(HostError::InvalidArgument(format!(
+                        "kbd_brightness_adjust expects delta in -100..=100, got {delta}"
+                    )));
+                }
+                if self.offline_io_sandbox && !snap.monitor.kbd_backlight.available {
+                    return Err(HostError::OperationFailed(
+                        "keyboard backlight control unavailable in offline sandbox".to_owned(),
+                    ));
+                }
+                let status = self
+                    .hub
+                    .adjust_kbd_brightness(delta)
+                    .map_err(HostError::OperationFailed)?;
+                serialize_json(&status)
+            }
+            "keybinds" => {
+                let overrides = if let Some(ref path) = self.keybinds_path {
+                    KeybindOverrides::load_from_path(path).unwrap_or_default()
+                } else if self.offline_io_sandbox {
+                    KeybindOverrides::default()
+                } else {
+                    KeybindOverrides::load_default()
+                };
+                let entries: Vec<Value> = BUILTIN_KEYBINDS
+                    .iter()
+                    .map(|spec| {
+                        let chord = overrides.effective_chord(spec.id, spec.default_chord);
+                        json!({
+                            "id": spec.id,
+                            "chord": chord,
+                            "default_chord": spec.default_chord,
+                            "label": spec.label,
+                            "description": spec.description,
+                            "category": spec.category.label(),
+                            "overridden": chord != spec.default_chord,
+                        })
+                    })
+                    .collect();
+                Ok(Value::Array(entries))
             }
             other => Err(HostError::Unsupported(format!(
                 "service.compositor.{other}"
@@ -995,16 +1497,18 @@ impl RealHostBridge {
                 }
                 Ok(value)
             }
-            "list" => Ok(json!(self.hub.available_themes())),
-            "current" => Ok(json!(snap.theme.active_preset)),
+            "list" => serialize_json(&self.hub.list_theme_entries()),
+            "current" => serialize_json(&self.hub.current_theme_info()),
             "reload" => {
                 self.dispatcher.dispatch(ShellAction::ReloadTheme);
                 let next = self.hub.reload_theme();
                 Ok(json!({ "ok": true, "preset": next.active_preset }))
             }
             "apply" | "preset" => {
-                let preset =
-                    extract_str(&params, &["preset", "name", "theme"]).ok_or_else(|| {
+                let preset = extract_str(&params, &["slug", "preset", "name", "theme"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
                         HostError::InvalidArgument("theme.apply requires preset name".to_owned())
                     })?;
                 let next = self
@@ -1015,7 +1519,34 @@ impl RealHostBridge {
                     .dispatch(ShellAction::ApplyThemePreset(preset.to_owned()));
                 Ok(json!({ "ok": true, "preset": next.active_preset }))
             }
-            "preview_colors" => self.theme_tokens(),
+            "preview_colors" => {
+                let slug = parse_theme_preview_slug(&params)?;
+                let next = self
+                    .hub
+                    .preview_theme_preset(slug.as_deref())
+                    .map_err(service_err_to_host)?;
+                self.dispatcher.dispatch(ShellAction::RequestRedraw);
+                Ok(json!({
+                    "ok": true,
+                    "preset": next.active_preset,
+                    "previewing": slug.is_some(),
+                    "revision": next.revision,
+                    "tokens": next.tokens,
+                }))
+            }
+            "remove" => {
+                let slug = extract_str(&params, &["slug", "preset", "name", "theme"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("theme.remove requires theme slug".to_owned())
+                    })?;
+                self.hub
+                    .remove_user_theme(slug)
+                    .map_err(service_err_to_host)?;
+                self.dispatcher.dispatch(ShellAction::RequestRedraw);
+                Ok(json!({ "ok": true, "slug": slug }))
+            }
             "backgrounds" => {
                 let (theme_override, all_themes) = extract_background_query(&params);
                 let entries = self.hub.list_wallpapers(theme_override, all_themes);
@@ -1097,14 +1628,17 @@ impl RealHostBridge {
             }
             "text_size" => Ok(json!(snap.theme.tokens.typography.base_size)),
             "set_text_size" => {
-                let px = extract_f64(&params, &["size", "px", "base_size", "value"]).ok_or_else(
-                    || {
+                let px_f64 = extract_f64(&params, &["size", "px", "base_size", "value"])
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| {
                         HostError::InvalidArgument(
-                            "theme.set_text_size requires numeric px size".to_owned(),
+                            "theme.set_text_size requires finite numeric px size".to_owned(),
                         )
-                    },
-                )? as f32;
-                let next = self.hub.set_text_size(px).map_err(service_err_to_host)?;
+                    })?;
+                let next = self
+                    .hub
+                    .set_text_size(px_f64 as f32)
+                    .map_err(service_err_to_host)?;
                 self.dispatcher.dispatch(ShellAction::ReloadTheme);
                 Ok(json!({
                     "ok": true,
@@ -1272,6 +1806,7 @@ impl RealHostBridge {
                     .media()
                     .select_player(key)
                     .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
             "play_pause" => {
@@ -1299,6 +1834,113 @@ impl RealHostBridge {
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
+            "seek" => {
+                let offset_us = parse_media_seek_offset_json(&params)?;
+                if self.offline_io_sandbox {
+                    let active = self.hub.media().snapshot().active.ok_or_else(|| {
+                        HostError::OperationFailed("no active MPRIS player".to_owned())
+                    })?;
+                    if !active.can_seek {
+                        return Err(HostError::InvalidArgument(format!(
+                            "active MPRIS player `{}` does not support seeking",
+                            active.key
+                        )));
+                    }
+                    let next_pos = kylver_services::media::apply_relative_seek_us(
+                        active.position_us,
+                        offset_us,
+                        active.length_us,
+                    );
+                    let now_ms = now_unix_epoch_ms();
+                    let next_i64 = i64::try_from(next_pos).unwrap_or(i64::MAX);
+                    let _ =
+                        self.hub
+                            .media()
+                            .apply_seeked_signal(&active.bus_name, next_i64, now_ms);
+                    self.hub.sync_service_snapshots();
+                    return Ok(json!({
+                        "ok": true,
+                        "offset_us": offset_us,
+                        "position_us": next_pos,
+                    }));
+                }
+                self.try_block_on_timeout(
+                    FAST_BRIDGE_OP_TIMEOUT,
+                    "media.seek",
+                    self.hub.media().seek(offset_us),
+                )?
+                .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                let pos = self
+                    .hub
+                    .media()
+                    .snapshot()
+                    .active
+                    .and_then(|p| p.position_us);
+                Ok(json!({
+                    "ok": true,
+                    "offset_us": offset_us,
+                    "position_us": pos,
+                }))
+            }
+            "set_position" => {
+                let position_us = parse_media_position_json(&params)?;
+                if self.offline_io_sandbox {
+                    let active = self.hub.media().snapshot().active.ok_or_else(|| {
+                        HostError::OperationFailed("no active MPRIS player".to_owned())
+                    })?;
+                    if !active.can_seek {
+                        return Err(HostError::InvalidArgument(format!(
+                            "active MPRIS player `{}` does not support seeking",
+                            active.key
+                        )));
+                    }
+                    let clamped =
+                        kylver_services::media::clamp_position_us(position_us, active.length_us);
+                    let now_ms = now_unix_epoch_ms();
+                    let clamped_i64 = i64::try_from(clamped).unwrap_or(i64::MAX);
+                    let _ =
+                        self.hub
+                            .media()
+                            .apply_seeked_signal(&active.bus_name, clamped_i64, now_ms);
+                    self.hub.sync_service_snapshots();
+                    return Ok(json!({
+                        "ok": true,
+                        "position_us": clamped,
+                    }));
+                }
+                self.try_block_on_timeout(
+                    FAST_BRIDGE_OP_TIMEOUT,
+                    "media.set_position",
+                    self.hub.media().set_position(position_us),
+                )?
+                .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                let pos = self
+                    .hub
+                    .media()
+                    .snapshot()
+                    .active
+                    .and_then(|p| p.position_us);
+                Ok(json!({
+                    "ok": true,
+                    "position_us": pos,
+                }))
+            }
+            "refresh_position" => {
+                let pos = self
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "media.refresh_position",
+                        self.hub.media().refresh_position(),
+                    )?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                Ok(json!({
+                    "ok": true,
+                    "position_us": pos,
+                }))
+            }
             other => Err(HostError::Unsupported(format!("service.media.{other}"))),
         }
     }
@@ -1310,6 +1952,83 @@ impl RealHostBridge {
                 snapshot_domain_to_json(&snap, ServiceDomain::Network)
             }
             "wifi_list" => serialize_json(&snap.network.access_points),
+            "vpn_list" => serialize_json(&snap.network.vpns),
+            "vpn_connect" => {
+                let target = extract_str(&params, &["uuid", "name", "id", "vpn"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "network.vpn_connect requires VPN uuid or name".to_owned(),
+                        )
+                    })?;
+                let resolved =
+                    kylver_services::network::resolve_vpn_connection(&snap.network.vpns, target)
+                        .map_err(service_err_to_host)?;
+                if self.offline_io_sandbox || !snap.network.available {
+                    return Err(HostError::OperationFailed(
+                        "NetworkManager system D-Bus not connected".to_owned(),
+                    ));
+                }
+                let uuid = resolved.uuid.clone();
+                let spawn_uuid = uuid.clone();
+                let hub = self.hub.clone();
+                self.hub.runtime_handle().spawn(async move {
+                    if let Err(err) = hub.network().vpn_connect(&spawn_uuid).await {
+                        tracing::warn!(
+                            uuid = %spawn_uuid,
+                            error = %err,
+                            "async network.vpn_connect failed"
+                        );
+                    }
+                    hub.sync_service_snapshots();
+                });
+                Ok(json!({ "ok": true, "uuid": uuid, "pending": true }))
+            }
+            "vpn_disconnect" => {
+                let target = extract_str(&params, &["uuid", "name", "id", "vpn"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "network.vpn_disconnect requires VPN uuid or name".to_owned(),
+                        )
+                    })?;
+                let resolved =
+                    kylver_services::network::resolve_vpn_connection(&snap.network.vpns, target)
+                        .map_err(service_err_to_host)?;
+                let disconnectable = resolved.active
+                    || resolved.active_path.is_some()
+                    || resolved.state
+                        == kylver_services::network::NM_ACTIVE_CONNECTION_STATE_ACTIVATING
+                    || resolved.state
+                        == kylver_services::network::NM_ACTIVE_CONNECTION_STATE_DEACTIVATING;
+                if !disconnectable {
+                    return Err(HostError::InvalidArgument(format!(
+                        "VPN connection `{}` is not active",
+                        resolved.name
+                    )));
+                }
+                if self.offline_io_sandbox || !snap.network.available {
+                    return Err(HostError::OperationFailed(
+                        "NetworkManager system D-Bus not connected".to_owned(),
+                    ));
+                }
+                let uuid = resolved.uuid.clone();
+                let spawn_uuid = uuid.clone();
+                let hub = self.hub.clone();
+                self.hub.runtime_handle().spawn(async move {
+                    if let Err(err) = hub.network().vpn_disconnect(&spawn_uuid).await {
+                        tracing::warn!(
+                            uuid = %spawn_uuid,
+                            error = %err,
+                            "async network.vpn_disconnect failed"
+                        );
+                    }
+                    hub.sync_service_snapshots();
+                });
+                Ok(json!({ "ok": true, "uuid": uuid, "pending": true }))
+            }
             "stats" => {
                 let iface = extract_str(&params, &["iface", "interface"]);
                 let stats = self
@@ -1365,6 +2084,97 @@ impl RealHostBridge {
         match method {
             "snapshot" | "status" | "read" | "state" => {
                 snapshot_domain_to_json(&snap, ServiceDomain::Power)
+            }
+            "capabilities" => serialize_json(&self.hub.power().capabilities()),
+            "set_charge_limit" => {
+                let (enabled, percent) = parse_power_charge_limit_params(&params)?;
+                let power = self.hub.power().clone();
+                let updated = self
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "power.set_charge_limit",
+                        self.hub
+                            .spawn_blocking(move || power.set_charge_limit(enabled, percent)),
+                    )?
+                    .map_err(|err| {
+                        HostError::OperationFailed(format!("power charge limit task failed: {err}"))
+                    })?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                Ok(charge_limit_response_json(&updated))
+            }
+            "top_up_once" => {
+                let power = self.hub.power().clone();
+                let updated = self
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "power.top_up_once",
+                        self.hub.spawn_blocking(move || power.top_up_once()),
+                    )?
+                    .map_err(|err| {
+                        HostError::OperationFailed(format!("power top_up_once task failed: {err}"))
+                    })?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                Ok(charge_limit_response_json(&updated))
+            }
+            "cancel_top_up" => {
+                let power = self.hub.power().clone();
+                let updated = self
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "power.cancel_top_up",
+                        self.hub.spawn_blocking(move || power.cancel_top_up()),
+                    )?
+                    .map_err(|err| {
+                        HostError::OperationFailed(format!(
+                            "power cancel_top_up task failed: {err}"
+                        ))
+                    })?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                Ok(charge_limit_response_json(&updated))
+            }
+            "session_action" => {
+                let raw_action = extract_str_at(&params, &["action", "kind", "name"], 0)
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "power.session_action requires action string".to_owned(),
+                        )
+                    })?;
+                let action = SessionPowerAction::parse(raw_action).ok_or_else(|| {
+                    HostError::InvalidArgument(format!(
+                        "power.session_action unsupported action `{raw_action}` (expected lock, logout, suspend, reboot, or shutdown)"
+                    ))
+                })?;
+                let raw_skip = match &params {
+                    Value::Object(map) => map.get("skip_confirm"),
+                    Value::Array(arr) => arr.get(1),
+                    _ => None,
+                };
+                let skip_confirm = match raw_skip {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(other) => {
+                        return Err(HostError::InvalidArgument(format!(
+                            "power.session_action expects optional boolean `skip_confirm`, got {other}"
+                        )));
+                    }
+                };
+                if skip_confirm {
+                    self.dispatcher
+                        .dispatch(ShellAction::ExecuteSessionAction(action));
+                } else {
+                    self.dispatcher.dispatch(ShellAction::RequestSessionAction {
+                        action,
+                        skip_confirm: false,
+                    });
+                }
+                Ok(json!({
+                    "ok": true,
+                    "action": action.as_str(),
+                    "skip_confirm": skip_confirm,
+                }))
             }
             "profiles" => serialize_json(&snap.power.power_profiles.profiles),
             "active_profile" => Ok(json!(snap.power.power_profiles.active_profile)),
@@ -1643,33 +2453,55 @@ impl RealHostBridge {
     }
 
     fn handle_idle_call(&self, method: &str, params: Value) -> HostResult<Value> {
-        let snap = self.hub.snapshot();
         match method {
-            "snapshot" | "status" | "read" | "monitor_status" => {
-                snapshot_domain_to_json(&snap, ServiceDomain::Idle)
+            "snapshot" | "status" | "read" | "monitor_status" => self.live_idle_status_json(),
+            "is_inhibited" => {
+                let inhibited = self.hub.idle().snapshot().is_inhibited()
+                    || self.hub.idle().monitor_status().is_inhibited();
+                Ok(json!(inhibited))
             }
-            "is_inhibited" => Ok(json!(snap.idle.is_inhibited())),
             "set_inhibited" | "set_stay_awake" | "set_enabled" => {
                 let enabled = extract_bool(&params, &["inhibited", "enabled", "value"])
                     .ok_or_else(|| {
                         HostError::InvalidArgument("idle.set_inhibited requires boolean".to_owned())
                     })?;
-                let next = self
+                let _ = self
                     .try_block_on(self.hub.idle().set_inhibited(enabled))?
                     .map_err(service_err_to_host)?;
-                serialize_json(&next)
+                self.hub.sync_service_snapshots();
+                self.live_idle_status_json()
             }
             "toggle" | "toggle_stay_awake" | "toggle_enabled" => {
-                let next = self
+                let _ = self
                     .try_block_on(self.hub.idle().toggle())?
                     .map_err(service_err_to_host)?;
-                serialize_json(&next)
+                self.hub.sync_service_snapshots();
+                self.live_idle_status_json()
             }
             other => Err(HostError::Unsupported(format!("service.idle.{other}"))),
         }
     }
 
-    fn handle_fcitx5_call(&self, method: &str, _params: Value) -> HostResult<Value> {
+    fn handle_lock_call(&self, method: &str) -> HostResult<Value> {
+        match method {
+            "status" | "snapshot" | "read" => {
+                let status = self.effective_lock_status();
+                Ok(json!({
+                    "locked": status.locked,
+                    "secure": status.secure,
+                    "dpms_on": status.dpms_on,
+                }))
+            }
+            "is_locked" => Ok(json!(self.effective_lock_status().locked)),
+            "lock" => {
+                self.dispatcher.dispatch(ShellAction::RequestLock);
+                Ok(json!(true))
+            }
+            other => Err(HostError::Unsupported(format!("lock.{other}"))),
+        }
+    }
+
+    fn handle_fcitx5_call(&self, method: &str, params: Value) -> HostResult<Value> {
         let snap = self.hub.snapshot();
         match method {
             "snapshot" | "status" | "read" | "state" => {
@@ -1677,8 +2509,43 @@ impl RealHostBridge {
             }
             "cycle" => {
                 let next = self
-                    .try_block_on(self.hub.fcitx5().next_input_method())?
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "fcitx5.cycle",
+                        self.hub.fcitx5().next_input_method(),
+                    )?
                     .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                serialize_json(&next)
+            }
+            "toggle" => {
+                let next = self
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "fcitx5.toggle",
+                        self.hub.fcitx5().toggle(),
+                    )?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                serialize_json(&next)
+            }
+            "set_current_im" | "set_im" => {
+                let im_name = extract_str(&params, &["im_name", "im", "name"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "fcitx5.set_current_im requires non-empty input method name".to_owned(),
+                        )
+                    })?;
+                let next = self
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "fcitx5.set_current_im",
+                        self.hub.fcitx5().set_current_im(im_name),
+                    )?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
             other => Err(HostError::Unsupported(format!("service.fcitx5.{other}"))),
@@ -1801,9 +2668,69 @@ impl RealHostBridge {
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": removed, "deleted": removed }))
             }
+            "pin" => {
+                let id = extract_str(&params, &["id", "entry_id"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("clipboard.pin requires id".to_owned())
+                    })?;
+                let changed = self
+                    .hub
+                    .clipboard()
+                    .set_pinned(id, true)
+                    .map_err(service_err_to_host)?;
+                Ok(json!({
+                    "ok": true,
+                    "id": id,
+                    "pinned": true,
+                    "changed": changed,
+                }))
+            }
+            "unpin" => {
+                let id = extract_str(&params, &["id", "entry_id"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("clipboard.unpin requires id".to_owned())
+                    })?;
+                let changed = self
+                    .hub
+                    .clipboard()
+                    .set_pinned(id, false)
+                    .map_err(service_err_to_host)?;
+                Ok(json!({
+                    "ok": true,
+                    "id": id,
+                    "pinned": false,
+                    "changed": changed,
+                }))
+            }
+            "toggle_pin" => {
+                let id = extract_str(&params, &["id", "entry_id"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("clipboard.toggle_pin requires id".to_owned())
+                    })?;
+                let pinned = self
+                    .hub
+                    .clipboard()
+                    .toggle_pin(id)
+                    .map_err(service_err_to_host)?;
+                Ok(json!({
+                    "ok": true,
+                    "id": id,
+                    "pinned": pinned,
+                }))
+            }
             "clear" => {
-                self.hub.clipboard().clear().map_err(service_err_to_host)?;
-                Ok(json!({ "ok": true }))
+                let include_pinned = parse_clipboard_clear_include_pinned_json(&params)?;
+                self.hub
+                    .clipboard()
+                    .clear_with_options(include_pinned)
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true, "include_pinned": include_pinned }))
             }
             other => Err(HostError::Unsupported(format!("service.clipboard.{other}"))),
         }
@@ -2029,6 +2956,333 @@ impl RealHostBridge {
         }
     }
 
+    fn handle_polkit_call(&self, method: &str, mut params: Value) -> HostResult<Value> {
+        match method {
+            "snapshot" | "state" | "status" => serialize_json(&self.hub.polkit().snapshot()),
+            "active" => serialize_json(&self.hub.polkit().snapshot().active),
+            "queue" => serialize_json(&self.hub.polkit().snapshot().queue),
+            "select_identity" => {
+                let (cookie, username) = match &params {
+                    Value::String(u) => {
+                        let cookie = self
+                            .hub
+                            .polkit()
+                            .snapshot()
+                            .active
+                            .map(|p| p.cookie)
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "polkit.select_identity requires active prompt or cookie"
+                                        .to_owned(),
+                                )
+                            })?;
+                        (cookie, u.as_str())
+                    }
+                    Value::Array(arr) if arr.len() == 1 => {
+                        let username = arr[0].as_str().ok_or_else(|| {
+                            HostError::InvalidArgument(
+                                "polkit.select_identity requires username".to_owned(),
+                            )
+                        })?;
+                        let cookie = self
+                            .hub
+                            .polkit()
+                            .snapshot()
+                            .active
+                            .map(|p| p.cookie)
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "polkit.select_identity requires active prompt or cookie"
+                                        .to_owned(),
+                                )
+                            })?;
+                        (cookie, username)
+                    }
+                    _ => {
+                        let cookie = extract_str_at(&params, &["cookie"], 0)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| self.hub.polkit().snapshot().active.map(|p| p.cookie))
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "polkit.select_identity requires cookie".to_owned(),
+                                )
+                            })?;
+                        let username = extract_str_at(&params, &["username", "user"], 1)
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "polkit.select_identity requires username".to_owned(),
+                                )
+                            })?;
+                        (cookie, username)
+                    }
+                };
+                Ok(Value::Bool(
+                    self.hub.polkit().select_identity(&cookie, username),
+                ))
+            }
+            "submit" | "respond" => {
+                let extracted = self.extract_polkit_submit_args(&mut params);
+                zeroize_json_value(&mut params);
+                let (cookie, username, mut password) = extracted?;
+                let res = self.try_block_on(self.hub.polkit().submit(
+                    &cookie,
+                    &username,
+                    std::mem::take(&mut password),
+                ));
+                password.zeroize();
+                let outcome = res?.map_err(service_err_to_host)?;
+                Ok(match outcome {
+                    SubmitOutcome::Succeeded => json!({
+                        "ok": true,
+                        "outcome": "succeeded",
+                    }),
+                    SubmitOutcome::Failed(msg) => json!({
+                        "ok": false,
+                        "outcome": "failed",
+                        "error": msg,
+                    }),
+                    SubmitOutcome::Cancelled => json!({
+                        "ok": false,
+                        "outcome": "cancelled",
+                    }),
+                })
+            }
+            "cancel" => {
+                let cookie = extract_str(&params, &["cookie"])
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.hub.polkit().snapshot().active.map(|p| p.cookie));
+                let cancelled = cookie
+                    .as_deref()
+                    .is_some_and(|c| self.hub.polkit().cancel(c));
+                Ok(Value::Bool(cancelled))
+            }
+            "unlock_drive" => {
+                let device = extract_str_at(&params, &["device", "block_device"], 0)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("polkit.unlock_drive requires device".to_owned())
+                    })?;
+                let label = extract_str_at(&params, &["label"], 1)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(device);
+                let cookie = self
+                    .hub
+                    .polkit()
+                    .unlock_drive(device, label)
+                    .map_err(service_err_to_host)?;
+                Ok(Value::String(cookie))
+            }
+            other => Err(HostError::Unsupported(format!("service.polkit.{other}"))),
+        }
+    }
+
+    fn extract_polkit_submit_args(
+        &self,
+        params: &mut Value,
+    ) -> HostResult<(String, String, String)> {
+        match params {
+            Value::Object(map) => {
+                let cookie = map
+                    .get("cookie")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.hub.polkit().snapshot().active.map(|p| p.cookie))
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "polkit.submit requires active prompt or cookie".to_owned(),
+                        )
+                    })?;
+                let username = map
+                    .get("username")
+                    .or_else(|| map.get("user"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let password = match map.remove("password") {
+                    Some(Value::String(pw)) => pw,
+                    _ => {
+                        return Err(HostError::InvalidArgument(
+                            "polkit.submit requires password".to_owned(),
+                        ));
+                    }
+                };
+                Ok((cookie, username, password))
+            }
+            Value::Array(arr) if arr.len() >= 3 => {
+                let cookie = arr[0]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.hub.polkit().snapshot().active.map(|p| p.cookie))
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("polkit.submit requires cookie".to_owned())
+                    })?;
+                let username = arr[1].as_str().unwrap_or("").to_owned();
+                let password = match std::mem::replace(&mut arr[2], Value::Null) {
+                    Value::String(pw) => pw,
+                    _ => {
+                        return Err(HostError::InvalidArgument(
+                            "polkit.submit requires password".to_owned(),
+                        ));
+                    }
+                };
+                Ok((cookie, username, password))
+            }
+            Value::Array(arr) if arr.len() == 2 => {
+                let cookie = arr[0]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.hub.polkit().snapshot().active.map(|p| p.cookie))
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("polkit.submit requires cookie".to_owned())
+                    })?;
+                let password = match std::mem::replace(&mut arr[1], Value::Null) {
+                    Value::String(pw) => pw,
+                    _ => {
+                        return Err(HostError::InvalidArgument(
+                            "polkit.submit requires password".to_owned(),
+                        ));
+                    }
+                };
+                Ok((cookie, String::new(), password))
+            }
+            Value::Array(arr) if arr.len() == 1 => {
+                let cookie = self
+                    .hub
+                    .polkit()
+                    .snapshot()
+                    .active
+                    .map(|p| p.cookie)
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("no active polkit prompt".to_owned())
+                    })?;
+                let password = match std::mem::replace(&mut arr[0], Value::Null) {
+                    Value::String(pw) => pw,
+                    _ => {
+                        return Err(HostError::InvalidArgument(
+                            "polkit.submit requires password".to_owned(),
+                        ));
+                    }
+                };
+                Ok((cookie, String::new(), password))
+            }
+            Value::String(_) => {
+                let cookie = self
+                    .hub
+                    .polkit()
+                    .snapshot()
+                    .active
+                    .map(|p| p.cookie)
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("no active polkit prompt".to_owned())
+                    })?;
+                let password = match std::mem::take(params) {
+                    Value::String(pw) => pw,
+                    _ => unreachable!(),
+                };
+                Ok((cookie, String::new(), password))
+            }
+            _ => Err(HostError::InvalidArgument(
+                "polkit.submit requires (cookie, username?, password)".to_owned(),
+            )),
+        }
+    }
+
+    fn handle_portal_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        match method {
+            "snapshot" | "state" | "status" => serialize_json(&self.hub.portal_picker().snapshot()),
+            "active" => serialize_json(&self.hub.portal_picker().snapshot().active),
+            "confirm" => {
+                let (request_id, selected_ids, persist) = match &params {
+                    Value::Object(map) => {
+                        let request_id = map
+                            .get("request_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                self.hub
+                                    .portal_picker()
+                                    .snapshot()
+                                    .active
+                                    .map(|r| r.request_id)
+                            })
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "portal.confirm requires request_id".to_owned(),
+                                )
+                            })?;
+                        let selected_ids = extract_string_list(map.get("selected_ids"))
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "portal.confirm requires selected_ids".to_owned(),
+                                )
+                            })?;
+                        let persist = map.get("persist").and_then(Value::as_bool).unwrap_or(false);
+                        (request_id, selected_ids, persist)
+                    }
+                    Value::Array(arr) if arr.len() >= 2 => {
+                        let request_id = arr[0]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                self.hub
+                                    .portal_picker()
+                                    .snapshot()
+                                    .active
+                                    .map(|r| r.request_id)
+                            })
+                            .ok_or_else(|| {
+                                HostError::InvalidArgument(
+                                    "portal.confirm requires request_id".to_owned(),
+                                )
+                            })?;
+                        let selected_ids = extract_string_list(arr.get(1)).ok_or_else(|| {
+                            HostError::InvalidArgument(
+                                "portal.confirm requires selected_ids".to_owned(),
+                            )
+                        })?;
+                        let persist = arr.get(2).and_then(Value::as_bool).unwrap_or(false);
+                        (request_id, selected_ids, persist)
+                    }
+                    _ => {
+                        return Err(HostError::InvalidArgument(
+                            "portal.confirm requires (request_id, selected_ids, persist?)"
+                                .to_owned(),
+                        ));
+                    }
+                };
+                Ok(Value::Bool(self.hub.portal_picker().confirm(
+                    &request_id,
+                    selected_ids,
+                    persist,
+                )))
+            }
+            "cancel" => {
+                let request_id = extract_str(&params, &["request_id"])
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.hub
+                            .portal_picker()
+                            .snapshot()
+                            .active
+                            .map(|r| r.request_id)
+                    });
+                let cancelled = request_id
+                    .as_deref()
+                    .is_some_and(|id| self.hub.portal_picker().cancel(id));
+                Ok(Value::Bool(cancelled))
+            }
+            other => Err(HostError::Unsupported(format!("service.portal.{other}"))),
+        }
+    }
+
     fn copy_clipboard_text(&self, text: &str) -> HostResult<()> {
         let _ = self.hub.clipboard().record_text(text, &["text/plain"]);
         if self.offline_io_sandbox {
@@ -2190,11 +3444,17 @@ impl HostBridge for RealHostBridge {
                 self.dispatcher.dispatch(ShellAction::ShowTooltip {
                     owner: ext_id.to_owned(),
                     text,
+                    anchor_rect: None,
+                    monitor_name: None,
+                    monitor_global_id: None,
+                    is_panel: false,
                 });
                 Ok(json!({ "ok": true }))
             }
             UiCommand::HideTooltip => {
-                self.dispatcher.dispatch(ShellAction::HideTooltip);
+                self.dispatcher.dispatch(ShellAction::HideTooltip {
+                    owner: Some(ext_id.to_owned()),
+                });
                 Ok(json!({ "ok": true }))
             }
             UiCommand::Custom { name, payload } => match name.as_str() {
@@ -2786,6 +4046,9 @@ impl HostBridge for RealHostBridge {
             ServiceDomain::Clipboard => self.handle_clipboard_call(method, params),
             ServiceDomain::Notifications => self.handle_notifications_call(ext_id, method, params),
             ServiceDomain::Capture => self.handle_capture_call(method, params),
+            ServiceDomain::Polkit => self.handle_polkit_call(method, params),
+            ServiceDomain::Portal => self.handle_portal_call(method, params),
+            ServiceDomain::Lock => self.handle_lock_call(method),
         }
     }
 
@@ -3057,6 +4320,7 @@ pub fn wire_service_events_to_extensions(
     let initial_snap = hub.snapshot();
     let initial_slices = initial_snap.slices;
     let initial_wallpaper = initial_snap.theme.tokens.wallpaper;
+    let initial_keyboard_layout = initial_snap.compositor.raw().input.keyboard.clone();
     let initial_ext_cfg = initial_snap.config.extensions;
     let weak_ext = Arc::downgrade(&extensions);
     let (tx, rx) = mpsc::channel::<Option<ShellSnapshot>>();
@@ -3067,6 +4331,7 @@ pub fn wire_service_events_to_extensions(
         .spawn(move || {
             let mut prev_slices = initial_slices;
             let mut prev_wallpaper = initial_wallpaper;
+            let mut prev_keyboard_layout = initial_keyboard_layout;
             let mut prev_ext_cfg = initial_ext_cfg;
             while let Ok(Some(snap)) = rx.recv() {
                 if !active_worker.load(Ordering::Relaxed) {
@@ -3099,10 +4364,30 @@ pub fn wire_service_events_to_extensions(
                         }
                         let domain = slice_to_domain(slice);
                         let topic = service_event_topic(slice);
-                        if let Ok(payload) = snapshot_domain_to_json(&snap, domain) {
+                        let payload_res = if slice == ServiceSlice::Monitor {
+                            serialize_json(&snap.monitor)
+                        } else {
+                            snapshot_domain_to_json(&snap, domain)
+                        };
+                        if let Ok(payload) = payload_res {
                             let touched = mgr.deliver_event(topic, payload);
                             if !touched.is_empty() {
                                 delivered = true;
+                            }
+                        }
+                        if slice == ServiceSlice::Compositor {
+                            let next_keyboard = &snap.compositor.raw().input.keyboard;
+                            if keyboard_layout_changed(&prev_keyboard_layout, next_keyboard) {
+                                prev_keyboard_layout = next_keyboard.clone();
+                                if let Ok(kb_payload) = serialize_json(next_keyboard) {
+                                    let touched = mgr.deliver_event(
+                                        "compositor.keyboard_layout_changed",
+                                        kb_payload,
+                                    );
+                                    if !touched.is_empty() {
+                                        delivered = true;
+                                    }
+                                }
                             }
                         }
                         if slice == ServiceSlice::Theme {
@@ -3329,6 +4614,10 @@ pub const fn slice_to_domain(slice: ServiceSlice) -> ServiceDomain {
         ServiceSlice::Clipboard => ServiceDomain::Clipboard,
         ServiceSlice::Notifications => ServiceDomain::Notifications,
         ServiceSlice::Capture => ServiceDomain::Capture,
+        ServiceSlice::Monitors => ServiceDomain::Compositor,
+        ServiceSlice::Monitor => ServiceDomain::Compositor,
+        ServiceSlice::Polkit => ServiceDomain::Polkit,
+        ServiceSlice::PortalPicker => ServiceDomain::Portal,
     }
 }
 
@@ -3352,6 +4641,10 @@ pub const fn service_event_topic(slice: ServiceSlice) -> &'static str {
         ServiceSlice::Clipboard => "clipboard.changed",
         ServiceSlice::Notifications => "notifications.changed",
         ServiceSlice::Capture => "capture.changed",
+        ServiceSlice::Monitors => "compositor.brightness",
+        ServiceSlice::Monitor => "monitor.changed",
+        ServiceSlice::Polkit => "polkit.changed",
+        ServiceSlice::PortalPicker => "portal.changed",
     }
 }
 
@@ -3377,6 +4670,11 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
             "theme_name": snap.compositor.theme_name(),
             "compositor_fps": snap.compositor.compositor_fps(),
             "compositor_cpu_tenths": snap.compositor.compositor_cpu_tenths(),
+            "night_light": snap.compositor.raw().night_light,
+            "brightness_by_connector": snap.brightness_by_connector,
+            "monitor": snap.monitor,
+            "input": snap.compositor.raw().input,
+            "keyboard_locks": snap.compositor.raw().keyboard_locks,
         })),
         ServiceDomain::Theme => Ok(json!({
             "preset": snap.theme.active_preset,
@@ -3467,6 +4765,13 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
         })),
         ServiceDomain::Notifications => serialize_json(&snap.notifications),
         ServiceDomain::Capture => serialize_json(&snap.capture),
+        ServiceDomain::Polkit => serialize_json(&snap.polkit),
+        ServiceDomain::Portal => serialize_json(&snap.portal_picker),
+        ServiceDomain::Lock => Ok(json!({
+            "locked": snap.compositor.raw().locked,
+            "secure": false,
+            "dpms_on": snap.compositor.raw().dpms_on,
+        })),
     }
 }
 
@@ -3865,6 +5170,385 @@ fn extract_bool_at(params: &Value, keys: &[&str], pos: usize) -> Option<bool> {
     None
 }
 
+fn keyboard_layout_changed(prev: &KeyboardLayoutSnapshot, next: &KeyboardLayoutSnapshot) -> bool {
+    prev.active_index != next.active_index
+        || prev.active_name != next.active_name
+        || prev.active_short_code != next.active_short_code
+        || prev.layouts != next.layouts
+}
+
+fn parse_json_strict_i32(val: &Value, label: &str) -> HostResult<i32> {
+    if let Some(i) = val.as_i64() {
+        return i32::try_from(i).map_err(|_| {
+            HostError::InvalidArgument(format!("{label} must be a finite 32-bit integer, got {i}"))
+        });
+    }
+    if let Some(u) = val.as_u64() {
+        return i32::try_from(u).map_err(|_| {
+            HostError::InvalidArgument(format!("{label} must be a finite 32-bit integer, got {u}"))
+        });
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f >= f64::from(i32::MIN) && f <= f64::from(i32::MAX)
+        {
+            return Ok(f as i32);
+        }
+        return Err(HostError::InvalidArgument(format!(
+            "{label} must be a finite 32-bit integer, got {f}"
+        )));
+    }
+    Err(HostError::InvalidArgument(format!(
+        "{label} must be a finite 32-bit integer"
+    )))
+}
+
+fn parse_json_strict_u32(val: &Value, label: &str) -> HostResult<u32> {
+    if let Some(u) = val.as_u64() {
+        return u32::try_from(u).map_err(|_| {
+            HostError::InvalidArgument(format!(
+                "{label} must be a non-negative 32-bit integer, got {u}"
+            ))
+        });
+    }
+    if let Some(i) = val.as_i64() {
+        return u32::try_from(i).map_err(|_| {
+            HostError::InvalidArgument(format!(
+                "{label} must be a non-negative 32-bit integer, got {i}"
+            ))
+        });
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f <= f64::from(u32::MAX) {
+            return Ok(f as u32);
+        }
+        return Err(HostError::InvalidArgument(format!(
+            "{label} must be a non-negative 32-bit integer, got {f}"
+        )));
+    }
+    Err(HostError::InvalidArgument(format!(
+        "{label} must be a non-negative 32-bit integer"
+    )))
+}
+
+fn parse_switch_keyboard_layout_delta(params: &Value) -> HostResult<i32> {
+    match params {
+        Value::Null => Ok(1),
+        Value::Object(map) => match map.get("delta") {
+            Some(Value::Null) => Ok(1),
+            Some(v) => parse_json_strict_i32(v, "switch_keyboard_layout delta"),
+            None if map.is_empty() => Ok(1),
+            None => Err(HostError::InvalidArgument(
+                "switch_keyboard_layout expects optional finite 32-bit integer `delta`".to_owned(),
+            )),
+        },
+        Value::Array(arr) => match arr.first() {
+            None | Some(Value::Null) => Ok(1),
+            Some(v) => parse_json_strict_i32(v, "switch_keyboard_layout delta"),
+        },
+        other => parse_json_strict_i32(other, "switch_keyboard_layout delta"),
+    }
+}
+
+fn parse_set_keyboard_layout_index(params: &Value) -> HostResult<u32> {
+    let raw = match params {
+        Value::Object(map) => map.get("index").ok_or_else(|| {
+            HostError::InvalidArgument(
+                "set_keyboard_layout requires non-negative integer `index`".to_owned(),
+            )
+        })?,
+        Value::Array(arr) => arr.first().ok_or_else(|| {
+            HostError::InvalidArgument(
+                "set_keyboard_layout requires non-negative integer `index`".to_owned(),
+            )
+        })?,
+        Value::Null => {
+            return Err(HostError::InvalidArgument(
+                "set_keyboard_layout requires non-negative integer `index`".to_owned(),
+            ));
+        }
+        other => other,
+    };
+    parse_json_strict_u32(raw, "set_keyboard_layout index")
+}
+
+fn current_night_light_snapshot(snap: &ShellSnapshot) -> NightLightSnapshot {
+    snap.compositor
+        .raw()
+        .night_light
+        .clone()
+        .unwrap_or_else(|| NightLightSnapshot {
+            enabled: snap.monitor.night_light_enabled,
+            active: snap.monitor.night_light_enabled,
+            mode: if snap.monitor.night_light_enabled {
+                "manual".to_owned()
+            } else {
+                "off".to_owned()
+            },
+            effective_kelvin: if snap.monitor.night_light_enabled {
+                snap.monitor.night_light_kelvin
+            } else {
+                NightLightSnapshot::default().effective_kelvin
+            },
+            target_night_kelvin: snap.monitor.night_light_kelvin,
+            ..NightLightSnapshot::default()
+        })
+}
+
+fn monitor_brightness_entry_to_json(entry: &kylver_services::MonitorBrightnessEntry) -> Value {
+    json!({
+        "connector": entry.output_name,
+        "output_name": entry.output_name,
+        "available": entry.available,
+        "percent": entry.percent,
+        "backend": entry.backend,
+        "device": entry.device,
+    })
+}
+
+fn charge_limit_response_json(limit: &kylver_services::ChargeLimitSnapshot) -> Value {
+    json!({
+        "ok": true,
+        "charge_limit": limit,
+        "supported": limit.supported,
+        "writable": limit.writable,
+        "enabled": limit.enabled,
+        "percent": limit.percent,
+        "top_up_active": limit.top_up_active,
+        "device": limit.device,
+    })
+}
+
+fn now_unix_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn parse_json_strict_i64(val: &Value, label: &str) -> HostResult<i64> {
+    if let Some(i) = val.as_i64() {
+        return Ok(i);
+    }
+    if let Some(u) = val.as_u64() {
+        return i64::try_from(u).map_err(|_| {
+            HostError::InvalidArgument(format!("{label} must be a finite 64-bit integer, got {u}"))
+        });
+    }
+    if let Some(f) = val.as_f64() {
+        const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0;
+        const TWO_POW_63_F64: f64 = 9_223_372_036_854_775_808.0;
+        if f.is_finite() && f.fract() == 0.0 && (MIN_I64_F64..TWO_POW_63_F64).contains(&f) {
+            return Ok(f as i64);
+        }
+        return Err(HostError::InvalidArgument(format!(
+            "{label} must be a finite 64-bit integer, got {f}"
+        )));
+    }
+    Err(HostError::InvalidArgument(format!(
+        "{label} must be a finite 64-bit integer"
+    )))
+}
+
+fn parse_media_seek_offset_json(params: &Value) -> HostResult<i64> {
+    let raw = match params {
+        Value::Object(map) => ["offset_us", "offset", "delta_us", "delta"]
+            .iter()
+            .find_map(|k| map.get(*k))
+            .ok_or_else(|| {
+                HostError::InvalidArgument("media.seek requires finite `offset_us`".to_owned())
+            })?,
+        Value::Array(arr) => arr.first().ok_or_else(|| {
+            HostError::InvalidArgument("media.seek requires finite `offset_us`".to_owned())
+        })?,
+        Value::Null => {
+            return Err(HostError::InvalidArgument(
+                "media.seek requires finite `offset_us`".to_owned(),
+            ));
+        }
+        other => other,
+    };
+    parse_json_strict_i64(raw, "media.seek offset_us")
+}
+
+fn parse_media_position_json(params: &Value) -> HostResult<i64> {
+    let raw = match params {
+        Value::Object(map) => ["position_us", "position"]
+            .iter()
+            .find_map(|k| map.get(*k))
+            .ok_or_else(|| {
+                HostError::InvalidArgument(
+                    "media.set_position requires non-negative finite `position_us`".to_owned(),
+                )
+            })?,
+        Value::Array(arr) => arr.first().ok_or_else(|| {
+            HostError::InvalidArgument(
+                "media.set_position requires non-negative finite `position_us`".to_owned(),
+            )
+        })?,
+        Value::Null => {
+            return Err(HostError::InvalidArgument(
+                "media.set_position requires non-negative finite `position_us`".to_owned(),
+            ));
+        }
+        other => other,
+    };
+    let parsed = parse_json_strict_i64(raw, "media.set_position position_us")?;
+    if parsed < 0 {
+        return Err(HostError::InvalidArgument(format!(
+            "media.set_position position_us must be non-negative, got {parsed}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn parse_theme_preview_slug(params: &Value) -> HostResult<Option<String>> {
+    let raw = match params {
+        Value::Null => return Ok(None),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            return Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+        }
+        Value::Array(arr) => match arr.first() {
+            None | Some(Value::Null) => return Ok(None),
+            Some(v) => v,
+        },
+        Value::Object(map) => {
+            if map.is_empty() {
+                return Ok(None);
+            }
+            match ["slug", "preset", "name", "theme"]
+                .iter()
+                .find_map(|k| map.get(*k))
+            {
+                None | Some(Value::Null) => return Ok(None),
+                Some(v) => v,
+            }
+        }
+        other => other,
+    };
+    match raw {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        other => Err(HostError::InvalidArgument(format!(
+            "theme.preview_colors expects optional string slug, got {other}"
+        ))),
+    }
+}
+
+fn parse_power_charge_limit_params(params: &Value) -> HostResult<(bool, Option<u8>)> {
+    let (raw_enabled, raw_percent) = match params {
+        Value::Bool(_) => (params, None),
+        Value::Array(arr) => {
+            let enabled = arr.first().ok_or_else(|| {
+                HostError::InvalidArgument(
+                    "power.set_charge_limit requires boolean `enabled`".to_owned(),
+                )
+            })?;
+            let pct = arr.get(1).filter(|v| !v.is_null());
+            (enabled, pct)
+        }
+        Value::Object(map) => {
+            let enabled = map.get("enabled").ok_or_else(|| {
+                HostError::InvalidArgument(
+                    "power.set_charge_limit requires boolean `enabled`".to_owned(),
+                )
+            })?;
+            let pct = map.get("percent").filter(|v| !v.is_null());
+            (enabled, pct)
+        }
+        _ => {
+            return Err(HostError::InvalidArgument(
+                "power.set_charge_limit requires boolean `enabled` and optional `percent` (50..=95)"
+                    .to_owned(),
+            ));
+        }
+    };
+    let enabled = raw_enabled.as_bool().ok_or_else(|| {
+        HostError::InvalidArgument(format!(
+            "power.set_charge_limit expects boolean `enabled`, got {raw_enabled}"
+        ))
+    })?;
+    let percent = match raw_percent {
+        None => None,
+        Some(v) => {
+            let parsed = parse_json_strict_u32(v, "power.set_charge_limit percent")?;
+            if !(u32::from(kylver_services::MIN_CHARGE_LIMIT_PERCENT)
+                ..=u32::from(kylver_services::MAX_CHARGE_LIMIT_PERCENT))
+                .contains(&parsed)
+            {
+                return Err(HostError::InvalidArgument(format!(
+                    "power.set_charge_limit percent must be in {}..={}, got {parsed}",
+                    kylver_services::MIN_CHARGE_LIMIT_PERCENT,
+                    kylver_services::MAX_CHARGE_LIMIT_PERCENT
+                )));
+            }
+            Some(parsed as u8)
+        }
+    };
+    Ok((enabled, percent))
+}
+
+fn parse_clipboard_clear_include_pinned_json(params: &Value) -> HostResult<bool> {
+    match params {
+        Value::Null => Ok(false),
+        Value::Bool(b) => Ok(*b),
+        Value::Array(arr) => match arr.first() {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(other) => Err(HostError::InvalidArgument(format!(
+                "clipboard.clear expects optional boolean `include_pinned`, got {other}"
+            ))),
+        },
+        Value::Object(map) => match map.get("include_pinned") {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(other) => Err(HostError::InvalidArgument(format!(
+                "clipboard.clear expects optional boolean `include_pinned`, got {other}"
+            ))),
+        },
+        other => Err(HostError::InvalidArgument(format!(
+            "clipboard.clear expects optional boolean `include_pinned`, got {other}"
+        ))),
+    }
+}
+
+fn zeroize_json_value(value: &mut Value) {
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn extract_string_list(value: Option<&Value>) -> Option<Vec<String>> {
+    match value? {
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    out.push(s.to_owned());
+                }
+            }
+            Some(out)
+        }
+        Value::String(single) => Some(vec![single.clone()]),
+        _ => None,
+    }
+}
+
 /// Checks whether any [`ServiceSlice`] revision changed between `prev` and `next`.
 #[must_use]
 pub fn slices_changed(prev: &SliceRevisions, next: &SliceRevisions) -> bool {
@@ -4126,33 +5810,107 @@ mod tests {
     fn discovery_helpers_follow_precedence_rules() {
         let tmp = TempDir::new().expect("tempdir");
         let env_dir = tmp.path().join("from-env");
-        let share_dir = tmp.path().join("usr/share/kylver/extensions");
-        let cwd_dir = tmp.path().join("repo/extensions");
-        let exe_dir = tmp.path().join("usr/bin");
-        std::fs::create_dir_all(&env_dir).expect("mkdir env");
-        std::fs::create_dir_all(&share_dir).expect("mkdir share");
-        std::fs::create_dir_all(&cwd_dir).expect("mkdir cwd");
-        std::fs::create_dir_all(&exe_dir).expect("mkdir exe");
+        let exe_prefix_dir = tmp.path().join("prefix/share/kylver/extensions");
+        let exe_dir = tmp.path().join("prefix/bin");
+        let home_dir = tmp.path().join("home/alice");
+        let data_home_ext = home_dir.join(".local/share/kylver/extensions");
+        let xdg_hi_share = tmp.path().join("opt/hi/share");
+        let xdg_lo_share = tmp.path().join("opt/lo/share");
+        let xdg_hi_ext = xdg_hi_share.join("kylver/extensions");
+        let xdg_lo_ext = xdg_lo_share.join("kylver/extensions");
+        let cwd_repo = tmp.path().join("repo");
+        let cwd_ext = cwd_repo.join("extensions");
+        let dev_exe_dir = tmp.path().join("devtree/target/debug");
+        let dev_exe_ext = tmp.path().join("devtree/extensions");
 
+        std::fs::create_dir_all(&env_dir).expect("mkdir env");
+        std::fs::create_dir_all(&exe_prefix_dir).expect("mkdir prefix");
+        std::fs::create_dir_all(&exe_dir).expect("mkdir exe");
+        std::fs::create_dir_all(&data_home_ext).expect("mkdir data_home");
+        std::fs::create_dir_all(&xdg_hi_ext).expect("mkdir xdg_hi");
+        std::fs::create_dir_all(&xdg_lo_ext).expect("mkdir xdg_lo");
+        std::fs::create_dir_all(&cwd_ext).expect("mkdir cwd");
+        std::fs::create_dir_all(&dev_exe_dir).expect("mkdir dev_exe_dir");
+        std::fs::create_dir_all(&dev_exe_ext).expect("mkdir dev_exe_ext");
+
+        let xdg_data_dirs = format!("{}:{}", xdg_hi_share.display(), xdg_lo_share.display());
+        let empty_xdg_data_dir = tmp.path().join("empty-xdg-share").display().to_string();
+
+        // 1. KYLVER_EXTENSIONS_DIR wins over everything.
+        let full_env = kylver_tokens::XdgEnv {
+            home: Some(home_dir.clone()),
+            xdg_data_dirs: Some(xdg_data_dirs.clone()),
+            exe_dir: Some(exe_dir.clone()),
+            cwd: Some(cwd_repo.clone()),
+            ..kylver_tokens::XdgEnv::default()
+        };
         assert_eq!(
-            discover_bundled_extensions_dir_with(
-                Some(env_dir.clone()),
-                Some(&exe_dir),
-                Some(&tmp.path().join("repo")),
-            ),
+            discover_bundled_extensions_dir_with(&full_env, Some(&env_dir)),
             Some(env_dir)
         );
+
+        // 2. <exe_dir>/../share/kylver/extensions wins over XDG_DATA_HOME / XDG_DATA_DIRS.
         assert_eq!(
-            discover_bundled_extensions_dir_with(
-                None,
-                Some(&exe_dir),
-                Some(&tmp.path().join("repo")),
-            ),
+            discover_bundled_extensions_dir_with(&full_env, None),
             Some(exe_dir.join("../share/kylver/extensions"))
         );
+
+        // 3. $XDG_DATA_HOME/kylver/extensions wins over $XDG_DATA_DIRS when prefix lacks extensions.
+        let no_prefix_env = kylver_tokens::XdgEnv {
+            exe_dir: None,
+            ..full_env.clone()
+        };
         assert_eq!(
-            discover_bundled_extensions_dir_with(None, None, Some(&tmp.path().join("repo"))),
-            Some(cwd_dir)
+            discover_bundled_extensions_dir_with(&no_prefix_env, None),
+            Some(data_home_ext)
+        );
+
+        // 4. $XDG_DATA_DIRS in descending XDG order (hi before lo) wins over ./extensions.
+        let xdg_only_env = kylver_tokens::XdgEnv {
+            home: Some(tmp.path().join("home/empty")),
+            xdg_data_dirs: Some(xdg_data_dirs),
+            exe_dir: None,
+            cwd: Some(cwd_repo.clone()),
+            ..kylver_tokens::XdgEnv::default()
+        };
+        assert_eq!(
+            discover_bundled_extensions_dir_with(&xdg_only_env, None),
+            Some(xdg_hi_ext)
+        );
+
+        let xdg_lo_only_env = kylver_tokens::XdgEnv {
+            xdg_data_dirs: Some(xdg_lo_share.display().to_string()),
+            ..xdg_only_env.clone()
+        };
+        assert_eq!(
+            discover_bundled_extensions_dir_with(&xdg_lo_only_env, None),
+            Some(xdg_lo_ext)
+        );
+
+        // 5. ./extensions (cwd) when no data dirs match.
+        let cwd_only_env = kylver_tokens::XdgEnv {
+            home: None,
+            xdg_data_dirs: Some(empty_xdg_data_dir.clone()),
+            exe_dir: Some(dev_exe_dir.clone()),
+            cwd: Some(cwd_repo),
+            ..kylver_tokens::XdgEnv::default()
+        };
+        assert_eq!(
+            discover_bundled_extensions_dir_with(&cwd_only_env, None),
+            Some(cwd_ext)
+        );
+
+        // 6. <exe_dir>/../../extensions fallback when cwd lacks extensions.
+        let dev_fallback_env = kylver_tokens::XdgEnv {
+            home: None,
+            xdg_data_dirs: Some(empty_xdg_data_dir),
+            exe_dir: Some(dev_exe_dir.clone()),
+            cwd: Some(tmp.path().join("no-extensions-cwd")),
+            ..kylver_tokens::XdgEnv::default()
+        };
+        assert_eq!(
+            discover_bundled_extensions_dir_with(&dev_fallback_env, None),
+            Some(dev_exe_dir.join("../../extensions"))
         );
 
         assert_eq!(
@@ -4761,5 +6519,2553 @@ return M
             err.to_string().contains("simulated async future panic"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn compositor_brightness_per_connector_bridge_and_backwards_compat() {
+        let drm_dir = tempfile::tempdir().expect("drm tempdir");
+        let bl_dir = tempfile::tempdir().expect("bl tempdir");
+        std::fs::create_dir_all(drm_dir.path().join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+
+        let intel_bl = bl_dir.path().join("intel_backlight");
+        std::fs::create_dir_all(&intel_bl).expect("mkdir backlight");
+        std::fs::write(intel_bl.join("brightness"), "800\n").expect("write brightness");
+        std::fs::write(intel_bl.join("max_brightness"), "1000\n").expect("write max_brightness");
+
+        let transport = Arc::new(kylver_services::InMemoryDdcTransport::new().with_bus(7, 65));
+        let monitors = kylver_services::MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            transport.clone(),
+            kylver_services::DEFAULT_BRIGHTNESS_CACHE_TTL,
+            kylver_services::DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(20),
+            None,
+        );
+        let hub = ServiceHub::offline_with_monitors(monitors);
+        let dispatcher = ShellDispatcher::noop();
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge =
+            RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true);
+
+        let edp = kylver_protocol::ipc::OutputSummary {
+            name: "eDP-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            internal: true,
+            focused: true,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        };
+        let dp = kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            width: 2560,
+            height: 1440,
+            internal: false,
+            focused: false,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        };
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            outputs: vec![edp, dp],
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if hub
+                .snapshot()
+                .brightness_by_connector
+                .get("DP-1")
+                .is_some_and(|b| b.available && b.percent == 65)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // Verify ServiceSlice::Monitors mapping and Compositor snapshot exposure.
+        assert_eq!(
+            slice_to_domain(ServiceSlice::Monitors),
+            ServiceDomain::Compositor
+        );
+        assert_eq!(
+            service_event_topic(ServiceSlice::Monitors),
+            "compositor.brightness"
+        );
+        let comp_snap = bridge
+            .service_read(ServiceDomain::Compositor)
+            .expect("compositor snapshot");
+        assert_eq!(
+            comp_snap["brightness_by_connector"]["DP-1"]["percent"],
+            json!(65)
+        );
+        assert_eq!(
+            comp_snap["brightness_by_connector"]["DP-1"]["backend"]["kind"],
+            json!("ddc-ci")
+        );
+        assert_eq!(
+            comp_snap["brightness_by_connector"]["DP-1"]["backend"]["bus"],
+            json!(7)
+        );
+
+        // 0-arg backwards-compatible brightness_get targets focused output (eDP-1).
+        let focused_get = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_get",
+                Value::Null,
+            )
+            .expect("0-arg brightness_get");
+        assert_eq!(focused_get["connector"], json!("eDP-1"));
+        assert_eq!(focused_get["available"], json!(true));
+        assert_eq!(focused_get["percent"], json!(80));
+
+        // 1-arg string and table brightness_get target explicit external connector DP-1.
+        let dp_get = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_get",
+                json!("DP-1"),
+            )
+            .expect("1-arg string brightness_get");
+        assert_eq!(dp_get["connector"], json!("DP-1"));
+        assert_eq!(dp_get["percent"], json!(65));
+        assert_eq!(dp_get["backend"]["kind"], json!("ddc-ci"));
+
+        let dp_get_tbl = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_get",
+                json!({ "connector": "DP-1" }),
+            )
+            .expect("table brightness_get");
+        assert_eq!(dp_get_tbl["percent"], json!(65));
+
+        // Unknown connector reports clean Unavailable payload.
+        let unknown_get = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_get",
+                json!("HDMI-A-9"),
+            )
+            .expect("unknown brightness_get");
+        assert_eq!(unknown_get["connector"], json!("HDMI-A-9"));
+        assert_eq!(unknown_get["available"], json!(false));
+        assert_eq!(unknown_get["backend"]["kind"], json!("unavailable"));
+
+        // 2-arg positional brightness_set(45, "DP-1") updates DP-1 without altering eDP-1.
+        let dp_set = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_set",
+                json!([45, "DP-1"]),
+            )
+            .expect("positional 2-arg brightness_set");
+        assert_eq!(dp_set["connector"], json!("DP-1"));
+        assert_eq!(dp_set["percent"], json!(45));
+        assert_eq!(
+            hub.brightness_for_connector("eDP-1").map(|b| b.percent),
+            Some(80)
+        );
+
+        // Table brightness_set({ percent = 30, connector = "DP-1" }).
+        let dp_set_tbl = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_set",
+                json!({ "percent": 30, "connector": "DP-1" }),
+            )
+            .expect("table brightness_set");
+        assert_eq!(dp_set_tbl["percent"], json!(30));
+
+        // 1-arg backwards-compatible brightness_set(60) targets focused eDP-1 and writes mock sysfs.
+        let edp_set = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_set",
+                json!(60),
+            )
+            .expect("1-arg brightness_set");
+        assert_eq!(edp_set["connector"], json!("eDP-1"));
+        assert_eq!(edp_set["percent"], json!(60));
+        assert_eq!(
+            std::fs::read_to_string(intel_bl.join("brightness"))
+                .expect("read mock sysfs")
+                .trim(),
+            "600"
+        );
+
+        // Per-connector brightness_adjust([15, "DP-1"]) moves DP-1 from 30 -> 45.
+        let dp_adj = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_adjust",
+                json!([15, "DP-1"]),
+            )
+            .expect("positional brightness_adjust");
+        assert_eq!(dp_adj["connector"], json!("DP-1"));
+        assert_eq!(dp_adj["percent"], json!(45));
+
+        // Wait for coalesced DDC/CI write to commit to transport.
+        let write_deadline = Instant::now() + Duration::from_secs(1);
+        while transport.brightness_for_bus(7) != Some(45) && Instant::now() < write_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.brightness_for_bus(7), Some(45));
+
+        // Offline sandbox fallback (empty brightness_by_connector) stays 100% hermetic.
+        let offline_hub = ServiceHub::offline();
+        let offline_bridge = RealHostBridge::new(
+            offline_hub.clone(),
+            ShellDispatcher::noop(),
+            Arc::new(Mutex::new(PopupCoordinator::new())),
+        )
+        .with_offline_io_sandbox(true);
+        let offline_get = offline_bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "brightness_get",
+                Value::Null,
+            )
+            .expect("offline brightness_get");
+        assert_eq!(offline_get["available"], json!(false));
+        assert_eq!(offline_get["percent"], json!(100));
+        assert!(
+            offline_bridge
+                .service_call(
+                    "kylver.monitor",
+                    ServiceDomain::Compositor,
+                    "brightness_set",
+                    json!(50),
+                )
+                .is_err()
+        );
+        assert!(
+            offline_bridge
+                .service_call(
+                    "kylver.monitor",
+                    ServiceDomain::Compositor,
+                    "brightness_adjust",
+                    json!(5),
+                )
+                .is_err()
+        );
+        offline_hub.stop();
+
+        hub.stop();
+    }
+
+    #[test]
+    fn polkit_and_portal_slice_mappings_and_service_calls_round_trip() {
+        use std::collections::BTreeMap;
+
+        use kylver_services::polkit::PolkitIdentity;
+        use kylver_services::portal_picker::{
+            PortalCandidate, PortalPickerRequest, PortalSourceKind,
+        };
+
+        assert_eq!(slice_to_domain(ServiceSlice::Polkit), ServiceDomain::Polkit);
+        assert_eq!(
+            slice_to_domain(ServiceSlice::PortalPicker),
+            ServiceDomain::Portal
+        );
+        assert_eq!(service_event_topic(ServiceSlice::Polkit), "polkit.changed");
+        assert_eq!(
+            service_event_topic(ServiceSlice::PortalPicker),
+            "portal.changed"
+        );
+
+        let (bridge, hub, _rx) = make_bridge();
+
+        // 1. Polkit empty snapshot/state/status/active/queue
+        let snap = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "snapshot",
+                Value::Null,
+            )
+            .expect("polkit.snapshot");
+        assert_eq!(snap["registered"], json!(false));
+        assert!(snap["active"].is_null());
+        let state = bridge
+            .service_call("kylver.polkit", ServiceDomain::Polkit, "state", Value::Null)
+            .expect("polkit.state");
+        assert_eq!(state, snap);
+        let status = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "status",
+                Value::Null,
+            )
+            .expect("polkit.status");
+        assert_eq!(status, snap);
+        let active_none = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "active",
+                Value::Null,
+            )
+            .expect("polkit.active");
+        assert!(active_none.is_null());
+        let queue_empty = bridge
+            .service_call("kylver.polkit", ServiceDomain::Polkit, "queue", Value::Null)
+            .expect("polkit.queue");
+        assert_eq!(queue_empty, json!([]));
+
+        // 2. Enqueue Polkit prompt with details & multiple identities, then select_identity & cancel
+        let mut details = BTreeMap::new();
+        details.insert("program".to_owned(), "/usr/bin/gparted".to_owned());
+        let _reply_rx = hub.polkit().enqueue_test_prompt_with_details(
+            "cookie-alpha",
+            "org.freedesktop.policykit.exec",
+            "Authentication is required to run GParted",
+            "gparted",
+            details,
+            vec![
+                PolkitIdentity {
+                    kind: "unix-user".to_owned(),
+                    uid: Some(1000),
+                    username: "alice".to_owned(),
+                },
+                PolkitIdentity {
+                    kind: "unix-user".to_owned(),
+                    uid: Some(0),
+                    username: "root".to_owned(),
+                },
+            ],
+        );
+
+        let active = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "active",
+                Value::Null,
+            )
+            .expect("polkit.active after enqueue");
+        assert_eq!(active["cookie"], json!("cookie-alpha"));
+        assert_eq!(active["selected_identity"], json!("alice"));
+        assert_eq!(active["details"]["program"], json!("/usr/bin/gparted"));
+
+        let selected = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "select_identity",
+                json!(["cookie-alpha", "root"]),
+            )
+            .expect("polkit.select_identity");
+        assert_eq!(selected, json!(true));
+        let active_after_sel = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "active",
+                Value::Null,
+            )
+            .expect("polkit.active after select_identity");
+        assert_eq!(active_after_sel["selected_identity"], json!("root"));
+
+        // Submit/respond validation rejects unknown cookie or missing password cleanly
+        assert!(
+            bridge
+                .service_call(
+                    "kylver.polkit",
+                    ServiceDomain::Polkit,
+                    "submit",
+                    json!(["unknown-cookie", "root", "secret-pw"]),
+                )
+                .is_err()
+        );
+        assert!(
+            bridge
+                .service_call(
+                    "kylver.polkit",
+                    ServiceDomain::Polkit,
+                    "respond",
+                    json!({ "cookie": "cookie-alpha" }),
+                )
+                .is_err()
+        );
+
+        let cancelled = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "cancel",
+                json!("cookie-alpha"),
+            )
+            .expect("polkit.cancel");
+        assert_eq!(cancelled, json!(true));
+        assert!(hub.polkit().snapshot().active.is_none());
+
+        // 3. unlock_drive creates a DriveUnlock prompt and returns its cookie
+        let drive_cookie = bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "unlock_drive",
+                json!(["/dev/nvme0n1p3", "Backup"]),
+            )
+            .expect("polkit.unlock_drive");
+        assert_eq!(drive_cookie, json!("drive-unlock:/dev/nvme0n1p3"));
+        assert_eq!(
+            bridge
+                .service_call(
+                    "kylver.polkit",
+                    ServiceDomain::Polkit,
+                    "cancel",
+                    Value::Null
+                )
+                .expect("polkit.cancel active drive unlock"),
+            json!(true)
+        );
+
+        // 4. PortalPicker snapshot, active, confirm, cancel round-trip
+        let picker_empty = bridge
+            .service_call(
+                "kylver.portal-picker",
+                ServiceDomain::Portal,
+                "snapshot",
+                Value::Null,
+            )
+            .expect("portal.snapshot");
+        assert_eq!(picker_empty["queue_len"], json!(0));
+        assert!(picker_empty["active"].is_null());
+
+        let req1 = PortalPickerRequest {
+            request_id: "pick-1".to_owned(),
+            app_id: "com.obsproject.Studio".to_owned(),
+            allow_monitors: true,
+            allow_windows: true,
+            multiple: true,
+            allow_persist: true,
+            cursor_mode: 2,
+            candidates: vec![
+                PortalCandidate {
+                    id: "mon:DP-1".to_owned(),
+                    kind: PortalSourceKind::Monitor,
+                    title: "DP-1".to_owned(),
+                    subtitle: "2560×1440".to_owned(),
+                    app_id: None,
+                    width: 2560,
+                    height: 1440,
+                    thumbnail_path: None,
+                },
+                PortalCandidate {
+                    id: "win:42".to_owned(),
+                    kind: PortalSourceKind::Window,
+                    title: "Terminal".to_owned(),
+                    subtitle: "foot".to_owned(),
+                    app_id: Some("foot".to_owned()),
+                    width: 1200,
+                    height: 800,
+                    thumbnail_path: None,
+                },
+            ],
+        };
+        let mut rx1 = hub.portal_picker().enqueue_test_request(req1);
+        let active_pick = bridge
+            .service_call(
+                "kylver.portal-picker",
+                ServiceDomain::Portal,
+                "active",
+                Value::Null,
+            )
+            .expect("portal.active");
+        assert_eq!(active_pick["request_id"], json!("pick-1"));
+
+        let confirmed = bridge
+            .service_call(
+                "kylver.portal-picker",
+                ServiceDomain::Portal,
+                "confirm",
+                json!(["pick-1", ["mon:DP-1", "win:42"], true]),
+            )
+            .expect("portal.confirm");
+        assert_eq!(confirmed, json!(true));
+        let reply1 = rx1
+            .try_recv()
+            .expect("pick-1 reply delivered")
+            .expect("pick-1 ok");
+        assert_eq!(reply1, (true, r#"["mon:DP-1","win:42"]"#.to_owned(), true));
+
+        let req2 = PortalPickerRequest {
+            request_id: "pick-2".to_owned(),
+            app_id: "firefox".to_owned(),
+            allow_monitors: true,
+            allow_windows: false,
+            multiple: false,
+            allow_persist: false,
+            cursor_mode: 1,
+            candidates: vec![],
+        };
+        let mut rx2 = hub.portal_picker().enqueue_test_request(req2);
+        let cancelled_pick = bridge
+            .service_call(
+                "kylver.portal-picker",
+                ServiceDomain::Portal,
+                "cancel",
+                Value::Null,
+            )
+            .expect("portal.cancel");
+        assert_eq!(cancelled_pick, json!(true));
+        let reply2 = rx2
+            .try_recv()
+            .expect("pick-2 reply delivered")
+            .expect("pick-2 cancelled reply");
+        assert_eq!(reply2, (false, "[]".to_owned(), false));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn compositor_night_light_get_and_set_bridge_round_trip() {
+        use kylver_protocol::ipc::{CompositorSnapshot, NightLightSnapshot};
+
+        let hub = ServiceHub::offline();
+        let comp_snap = CompositorSnapshot {
+            night_light: Some(NightLightSnapshot {
+                enabled: true,
+                active: true,
+                mode: "auto-solar".to_owned(),
+                effective_kelvin: 3600,
+                target_night_kelvin: 3600,
+                hardware_ctm_active: true,
+                yielded_outputs: vec!["DP-1".to_owned()],
+                next_transition_unix: None,
+            }),
+            ..CompositorSnapshot::default()
+        };
+        hub.update_compositor_snapshot(comp_snap);
+
+        let recorded: Arc<Mutex<Vec<ShellAction>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let dispatcher = ShellDispatcher::new(move |act| {
+            rec_clone.lock().expect("lock").push(act);
+        });
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = RealHostBridge::new(hub.clone(), dispatcher, popups);
+
+        let snap_json = bridge
+            .service_read(ServiceDomain::Compositor)
+            .expect("compositor snapshot");
+        assert_eq!(snap_json["night_light"]["enabled"], json!(true));
+        assert_eq!(snap_json["night_light"]["mode"], json!("auto-solar"));
+        assert_eq!(snap_json["night_light"]["effective_kelvin"], json!(3600));
+        assert_eq!(snap_json["night_light"]["yielded_outputs"], json!(["DP-1"]));
+
+        let nl = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "night_light_get",
+                Value::Null,
+            )
+            .expect("night_light_get");
+        assert_eq!(nl["target_night_kelvin"], json!(3600));
+
+        // Partial update changes temperature while preserving existing mode (mode = "").
+        let res = bridge
+            .service_call(
+                "kylver.monitor",
+                ServiceDomain::Compositor,
+                "night_light_set",
+                json!({ "enabled": true, "temperature_k": 3200 }),
+            )
+            .expect("night_light_set");
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["temperature_k"], json!(3200));
+
+        let actions = recorded.lock().expect("lock");
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ShellAction::SetNightLight {
+                enabled: true,
+                temperature_k: 3200,
+                mode,
+            } if mode.is_empty()
+        )));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn real_host_bridge_lock_domain_enforces_capability_and_dispatches_request_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ext_root = tmp.path().join("extensions");
+
+        let denied_dir = ext_root.join("test.no_lock");
+        std::fs::create_dir_all(&denied_dir).expect("mkdir denied");
+        std::fs::write(
+            denied_dir.join("manifest.toml"),
+            r#"
+id = "test.no_lock"
+name = "No Lock"
+version = "0.1.0"
+capabilities = ["ipc"]
+kinds = ["service"]
+"#,
+        )
+        .expect("write denied manifest");
+        std::fs::write(
+            denied_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init() return {} end
+function M.on_ipc(_state, action)
+    if action == "status" then return shell.lock.status()
+    elseif action == "is_locked" then return shell.lock.is_locked()
+    elseif action == "lock" then return shell.lock.lock()
+    end
+end
+return M
+"#,
+        )
+        .expect("write denied script");
+
+        let allowed_dir = ext_root.join("test.with_lock");
+        std::fs::create_dir_all(&allowed_dir).expect("mkdir allowed");
+        std::fs::write(
+            allowed_dir.join("manifest.toml"),
+            r#"
+id = "test.with_lock"
+name = "With Lock"
+version = "0.1.0"
+capabilities = ["lock", "ipc"]
+kinds = ["service"]
+"#,
+        )
+        .expect("write allowed manifest");
+        std::fs::write(
+            allowed_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init() return {} end
+function M.on_ipc(_state, action)
+    if action == "status" then return shell.lock.status()
+    elseif action == "is_locked" then return shell.lock.is_locked()
+    elseif action == "lock" then return shell.lock.lock()
+    end
+end
+return M
+"#,
+        )
+        .expect("write allowed script");
+
+        let (bridge, hub, rx) = make_bridge();
+        hub.idle().update_lock_status(LockStatusSnapshot {
+            locked: true,
+            secure: true,
+            dpms_on: false,
+        });
+
+        let bridge_arc = Arc::new(bridge);
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::clone(&bridge_arc) as Arc<dyn HostBridge>,
+            Some(ext_root),
+            None,
+        );
+        let errors = mgr.discover_and_load();
+        assert!(errors.is_empty(), "load errors: {errors:?}");
+
+        // Extension without `lock` capability must be denied on all lock methods.
+        for method in ["status", "is_locked", "lock"] {
+            let err = mgr
+                .on_ipc("test.no_lock", method, Vec::new())
+                .expect_err("expected capability denial");
+            assert!(
+                err.to_string().contains("lock"),
+                "expected lock capability error for {method}, got: {err}"
+            );
+        }
+        assert!(rx.try_recv().is_err(), "denied lock() must not dispatch");
+
+        // Extension with `lock` capability reads live `{ locked, secure, dpms_on }` and dispatches RequestLock.
+        let status = mgr
+            .on_ipc("test.with_lock", "status", Vec::new())
+            .expect("lock.status");
+        assert_eq!(
+            status,
+            json!({ "locked": true, "secure": true, "dpms_on": false })
+        );
+        let is_locked = mgr
+            .on_ipc("test.with_lock", "is_locked", Vec::new())
+            .expect("lock.is_locked");
+        assert_eq!(is_locked, json!(true));
+
+        let locked_req = mgr
+            .on_ipc("test.with_lock", "lock", Vec::new())
+            .expect("lock.lock");
+        assert_eq!(locked_req, json!(true));
+        assert_eq!(
+            rx.try_recv().expect("lock action"),
+            ShellAction::RequestLock
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn real_host_bridge_idle_domain_exposes_live_monitor_status_and_inhibitors() {
+        let (bridge, hub, _rx) = make_bridge();
+        hub.idle().set_local_screensaver_owned(true);
+
+        let mut daemon = crate::idle_daemon::IdleDaemon::new(
+            &kylver_services::IdleConfig {
+                screensaver_secs: 90,
+                dim_percent: 25,
+                dpms_secs: 180,
+                lock_secs: 240,
+                suspend_secs: 600,
+                suspend_on_battery_only: true,
+            },
+            PathBuf::from("/tmp/stay-awake"),
+        );
+        let _ = daemon.on_idle_notification(kylver_services::IdleNotificationKind::Dim, true);
+        let _ = daemon.on_idle_notification(kylver_services::IdleNotificationKind::Dpms, true);
+        daemon.sync_to_service(hub.idle());
+
+        let iface = hub.idle().screensaver_interface();
+        let cookie = iface
+            .inhibit_for_owner(":1.55", "mpv", "Playing film")
+            .expect("inhibit");
+        hub.sync_service_snapshots();
+
+        let status = bridge
+            .service_call("test-ext", ServiceDomain::Idle, "status", Value::Null)
+            .expect("idle.status");
+        assert_eq!(status["dpms_secs"], json!(180));
+        assert_eq!(status["suspend_secs"], json!(600));
+        assert_eq!(status["dpms_off"], json!(true));
+        assert_eq!(status["dimmed"], json!(true));
+        assert_eq!(status["stay_awake"], json!(false));
+        assert_eq!(
+            status["app_inhibitors"],
+            json!([{ "app": "mpv", "reason": "Playing film" }])
+        );
+
+        let is_inhibited = bridge
+            .service_call("test-ext", ServiceDomain::Idle, "is_inhibited", Value::Null)
+            .expect("idle.is_inhibited");
+        assert_eq!(is_inhibited, json!(true));
+
+        // Toggling stay_awake updates stay_awake in returned live status.
+        let toggled = bridge
+            .service_call("test-ext", ServiceDomain::Idle, "toggle", Value::Null)
+            .expect("idle.toggle");
+        assert_eq!(toggled["stay_awake"], json!(true));
+
+        assert!(iface.uninhibit_for_owner(":1.55", cookie));
+        hub.stop();
+    }
+
+    #[test]
+    fn compositor_keyboard_layout_bridge_and_input_snapshot() {
+        use kylver_protocol::ipc::{
+            CompositorSnapshot, CursorSnapshot, InputDeviceSummary, InputSnapshot, XkbLayoutEntry,
+        };
+
+        let (bridge, hub, rx) = make_bridge();
+        let initial_comp = CompositorSnapshot {
+            active_workspace: 1,
+            input: InputSnapshot {
+                keyboard: KeyboardLayoutSnapshot {
+                    active_index: 0,
+                    active_name: "English (US)".to_owned(),
+                    active_short_code: "US".to_owned(),
+                    layouts: vec![
+                        XkbLayoutEntry {
+                            index: 0,
+                            code: "us".to_owned(),
+                            variant: String::new(),
+                            name: "English (US)".to_owned(),
+                            short_code: "US".to_owned(),
+                        },
+                        XkbLayoutEntry {
+                            index: 1,
+                            code: "de".to_owned(),
+                            variant: "nodeadkeys".to_owned(),
+                            name: "German (no dead keys)".to_owned(),
+                            short_code: "DE".to_owned(),
+                        },
+                    ],
+                    model: "pc105".to_owned(),
+                    options: "grp:win_space_toggle".to_owned(),
+                    repeat_delay: 400,
+                    repeat_rate: 30,
+                },
+                cursor: CursorSnapshot {
+                    theme: "Adwaita".to_owned(),
+                    size: 24,
+                },
+                devices: vec![InputDeviceSummary {
+                    sysname: "event3".to_owned(),
+                    name: "AT Translated Set 2 keyboard".to_owned(),
+                    kind: "keyboard".to_owned(),
+                    vendor_id: 0x0001,
+                    product_id: 0x0001,
+                    tap_supported: false,
+                    natural_scroll_supported: false,
+                    mapped_output: None,
+                }],
+            },
+            ..CompositorSnapshot::default()
+        };
+        hub.update_compositor_snapshot(initial_comp);
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("test.kbd");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.kbd"
+name = "Keyboard Layout Test"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["compositor", "ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init()
+    return {}
+end
+function M.on_ipc(_state, action, args)
+    if action == "input_snapshot" then
+        return shell.compositor.input_snapshot()
+    elseif action == "snapshot" then
+        return shell.compositor.snapshot()
+    elseif action == "switch_default" then
+        return shell.compositor.switch_keyboard_layout()
+    elseif action == "switch_prev" then
+        return shell.compositor.switch_keyboard_layout(-1)
+    elseif action == "switch_table" then
+        return shell.compositor.switch_keyboard_layout({ delta = 2 })
+    elseif action == "switch_bad_str" then
+        local ok, err = pcall(function() return shell.compositor.switch_keyboard_layout("next") end)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "switch_bad_frac" then
+        local ok, err = pcall(function() return shell.compositor.switch_keyboard_layout(1.5) end)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "switch_bad_nan" then
+        local ok, err = pcall(function() return shell.compositor.switch_keyboard_layout(0 / 0) end)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "switch_bad_inf" then
+        local ok, err = pcall(function() return shell.compositor.switch_keyboard_layout(math.huge) end)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "set_index" then
+        return shell.compositor.set_keyboard_layout(args[1])
+    elseif action == "set_index_table" then
+        return shell.compositor.set_keyboard_layout({ index = 1 })
+    elseif action == "set_bad_neg" then
+        local ok, err = pcall(function() return shell.compositor.set_keyboard_layout(-1) end)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "set_bad_nan" then
+        local ok, err = pcall(function() return shell.compositor.set_keyboard_layout(0 / 0) end)
+        return { ok = ok, err = tostring(err) }
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let bridge_arc = Arc::new(bridge);
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::clone(&bridge_arc) as Arc<dyn HostBridge>,
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+
+        // 1. input_snapshot returns serialized CompositorSnapshot.input cleanly.
+        let input_snap = mgr
+            .on_ipc("test.kbd", "input_snapshot", Vec::new())
+            .expect("input_snapshot");
+        assert_eq!(input_snap["keyboard"]["active_short_code"], json!("US"));
+        assert_eq!(input_snap["keyboard"]["layouts"][1]["code"], json!("de"));
+        assert_eq!(input_snap["cursor"]["theme"], json!("Adwaita"));
+        assert_eq!(input_snap["devices"][0]["sysname"], json!("event3"));
+
+        let full_snap = mgr
+            .on_ipc("test.kbd", "snapshot", Vec::new())
+            .expect("snapshot");
+        assert_eq!(full_snap["input"]["keyboard"]["active_index"], json!(0));
+
+        // 2. switch_keyboard_layout default (+1), explicit (-1), and table ({ delta = 2 }).
+        let res_def = mgr
+            .on_ipc("test.kbd", "switch_default", Vec::new())
+            .expect("switch_default");
+        assert_eq!(res_def, json!({ "ok": true, "delta": 1 }));
+        assert_eq!(
+            rx.try_recv().expect("action 1"),
+            ShellAction::SwitchKeyboardLayout(1)
+        );
+
+        let res_prev = mgr
+            .on_ipc("test.kbd", "switch_prev", Vec::new())
+            .expect("switch_prev");
+        assert_eq!(res_prev, json!({ "ok": true, "delta": -1 }));
+        assert_eq!(
+            rx.try_recv().expect("action 2"),
+            ShellAction::SwitchKeyboardLayout(-1)
+        );
+
+        let res_tbl = mgr
+            .on_ipc("test.kbd", "switch_table", Vec::new())
+            .expect("switch_table");
+        assert_eq!(res_tbl, json!({ "ok": true, "delta": 2 }));
+        assert_eq!(
+            rx.try_recv().expect("action 3"),
+            ShellAction::SwitchKeyboardLayout(2)
+        );
+
+        // 3. Invalid switch_keyboard_layout arguments are rejected without dispatching actions.
+        for bad in [
+            "switch_bad_str",
+            "switch_bad_frac",
+            "switch_bad_nan",
+            "switch_bad_inf",
+        ] {
+            let outcome = mgr
+                .on_ipc("test.kbd", bad, Vec::new())
+                .expect("pcall wrapper");
+            assert_eq!(
+                outcome["ok"],
+                json!(false),
+                "{bad} must fail validation, got {outcome}"
+            );
+        }
+        assert!(
+            bridge_arc
+                .compositor_call(
+                    "test.kbd",
+                    "switch_keyboard_layout",
+                    json!(3_000_000_000_i64)
+                )
+                .is_err()
+        );
+        assert!(
+            bridge_arc
+                .compositor_call("test.kbd", "switch_keyboard_layout", json!({ "other": 1 }))
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err(), "invalid calls must not dispatch");
+
+        // 4. set_keyboard_layout positional & table forms dispatch SetKeyboardLayoutIndex.
+        let res_idx = mgr
+            .on_ipc("test.kbd", "set_index", vec![json!(1)])
+            .expect("set_index");
+        assert_eq!(res_idx, json!({ "ok": true, "index": 1 }));
+        assert_eq!(
+            rx.try_recv().expect("action 4"),
+            ShellAction::SetKeyboardLayoutIndex(1)
+        );
+
+        let res_idx_tbl = mgr
+            .on_ipc("test.kbd", "set_index_table", Vec::new())
+            .expect("set_index_table");
+        assert_eq!(res_idx_tbl, json!({ "ok": true, "index": 1 }));
+        assert_eq!(
+            rx.try_recv().expect("action 5"),
+            ShellAction::SetKeyboardLayoutIndex(1)
+        );
+
+        // 5. Invalid set_keyboard_layout arguments are rejected cleanly.
+        for bad in ["set_bad_neg", "set_bad_nan"] {
+            let outcome = mgr
+                .on_ipc("test.kbd", bad, Vec::new())
+                .expect("pcall wrapper");
+            assert_eq!(
+                outcome["ok"],
+                json!(false),
+                "{bad} must fail validation, got {outcome}"
+            );
+        }
+        assert!(
+            bridge_arc
+                .compositor_call("test.kbd", "set_keyboard_layout", Value::Null)
+                .is_err()
+        );
+        assert!(
+            bridge_arc
+                .compositor_call("test.kbd", "set_keyboard_layout", json!(-2))
+                .is_err()
+        );
+        assert!(
+            bridge_arc
+                .compositor_call("test.kbd", "set_keyboard_layout", json!(5_000_000_000_u64))
+                .is_err()
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "invalid set_keyboard_layout must not dispatch"
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn compositor_keyboard_layout_changed_event_fires_only_on_layout_changes() {
+        use kylver_protocol::ipc::{CompositorSnapshot, InputSnapshot, XkbLayoutEntry};
+
+        let (bridge, hub, _rx) = make_bridge();
+        let us = XkbLayoutEntry {
+            index: 0,
+            code: "us".to_owned(),
+            variant: String::new(),
+            name: "English (US)".to_owned(),
+            short_code: "US".to_owned(),
+        };
+        let de = XkbLayoutEntry {
+            index: 1,
+            code: "de".to_owned(),
+            variant: String::new(),
+            name: "German".to_owned(),
+            short_code: "DE".to_owned(),
+        };
+        let jp = XkbLayoutEntry {
+            index: 2,
+            code: "jp".to_owned(),
+            variant: String::new(),
+            name: "Japanese".to_owned(),
+            short_code: "JP".to_owned(),
+        };
+
+        let mut comp = CompositorSnapshot {
+            active_workspace: 1,
+            input: InputSnapshot {
+                keyboard: KeyboardLayoutSnapshot {
+                    active_index: 0,
+                    active_name: "English (US)".to_owned(),
+                    active_short_code: "US".to_owned(),
+                    layouts: vec![us.clone(), de.clone()],
+                    ..KeyboardLayoutSnapshot::default()
+                },
+                ..InputSnapshot::default()
+            },
+            ..CompositorSnapshot::default()
+        };
+        hub.update_compositor_snapshot(comp.clone());
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("test.kbd_events");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.kbd_events"
+name = "Keyboard Layout Events"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["compositor", "ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init()
+    shell.compositor.on_change()
+    shell.compositor.on_event("keyboard_layout_changed")
+    return {
+        comp_events = 0,
+        kbd_events = 0,
+        last_code = "",
+        last_index = -1,
+        layout_count = 0,
+    }
+end
+function M.on_event(state, topic, payload)
+    if topic == "compositor.changed" then
+        state.comp_events += 1
+        return true
+    elseif topic == "compositor.keyboard_layout_changed" then
+        state.kbd_events += 1
+        state.last_code = payload.active_short_code or ""
+        state.last_index = payload.active_index or -1
+        state.layout_count = if payload.layouts then #payload.layouts else 0
+        return true
+    end
+    return false
+end
+function M.on_ipc(state, action, _args)
+    if action == "stats" then
+        return {
+            comp_events = state.comp_events,
+            kbd_events = state.kbd_events,
+            last_code = state.last_code,
+            last_index = state.last_index,
+            layout_count = state.layout_count,
+        }
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let bridge_arc = Arc::new(bridge);
+        let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::clone(&bridge_arc) as Arc<dyn HostBridge>,
+            Some(tmp.path().to_path_buf()),
+            None,
+        )));
+        bridge_arc.attach_extensions(&ext_mgr);
+        {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            assert!(mgr.discover_and_load().is_empty());
+        }
+
+        let guard =
+            wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), ShellDispatcher::noop());
+
+        let wait_stats = |expected_comp: i64| -> Value {
+            for _ in 0..50 {
+                let stats = {
+                    let mut mgr = ext_mgr.lock().expect("ext lock");
+                    mgr.on_ipc("test.kbd_events", "stats", Vec::new())
+                        .expect("stats")
+                };
+                if stats["comp_events"].as_i64() == Some(expected_comp) {
+                    return stats;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.kbd_events", "stats", Vec::new())
+                .expect("stats")
+        };
+
+        // 1. Unrelated workspace/repeat update must NOT emit compositor.keyboard_layout_changed.
+        comp.active_workspace = 2;
+        comp.input.keyboard.repeat_rate = 45;
+        hub.update_compositor_snapshot(comp.clone());
+        let stats1 = wait_stats(1);
+        assert_eq!(stats1["comp_events"], json!(1));
+        assert_eq!(stats1["kbd_events"], json!(0));
+
+        // 2. Switching active layout (US -> DE) emits compositor.keyboard_layout_changed once.
+        comp.input.keyboard.active_index = 1;
+        comp.input.keyboard.active_name = "German".to_owned();
+        comp.input.keyboard.active_short_code = "DE".to_owned();
+        hub.update_compositor_snapshot(comp.clone());
+        let stats2 = wait_stats(2);
+        assert_eq!(stats2["comp_events"], json!(2));
+        assert_eq!(stats2["kbd_events"], json!(1));
+        assert_eq!(stats2["last_code"], json!("DE"));
+        assert_eq!(stats2["last_index"], json!(1));
+        assert_eq!(stats2["layout_count"], json!(2));
+
+        // 3. Another unrelated update (workspace 2 -> 3) must NOT re-emit layout event.
+        comp.active_workspace = 3;
+        hub.update_compositor_snapshot(comp.clone());
+        let stats3 = wait_stats(3);
+        assert_eq!(stats3["comp_events"], json!(3));
+        assert_eq!(stats3["kbd_events"], json!(1));
+
+        // 4. Changing configured layouts vector emits compositor.keyboard_layout_changed again.
+        comp.input.keyboard.layouts = vec![us, de, jp];
+        hub.update_compositor_snapshot(comp);
+        let stats4 = wait_stats(4);
+        assert_eq!(stats4["comp_events"], json!(4));
+        assert_eq!(stats4["kbd_events"], json!(2));
+        assert_eq!(stats4["layout_count"], json!(3));
+
+        drop(guard);
+        hub.stop();
+    }
+
+    #[test]
+    fn fcitx5_luau_bridge_status_cycle_toggle_set_current_im_offline() {
+        let tmp_home = TempDir::new().expect("tempdir home");
+        let fcitx5_dir = tmp_home.path().join("config/fcitx5");
+        std::fs::create_dir_all(&fcitx5_dir).expect("mkdir fcitx5");
+        std::fs::write(
+            fcitx5_dir.join("profile"),
+            r#"
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=mozc
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=mozc
+Layout=
+
+[Groups/0/Items/2]
+Name=hangul
+Layout=
+
+[GroupOrder]
+0=Default
+"#,
+        )
+        .expect("write profile");
+
+        let hub = ServiceHub::with_paths(kylver_services::ServicePaths::in_dir(tmp_home.path()));
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = Arc::new(
+            RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true),
+        );
+
+        let ext_root = TempDir::new().expect("tempdir ext");
+        let ext_dir = ext_root.path().join("test.fcitx5");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.fcitx5"
+name = "Fcitx5 Test"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["fcitx5", "ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init()
+    shell.fcitx5.on_change()
+    return { changes = 0, last_im = "" }
+end
+function M.on_event(state, topic, payload)
+    if topic == "fcitx5.changed" then
+        state.changes += 1
+        state.last_im = payload.active_im or ""
+        return true
+    end
+    return false
+end
+function M.on_ipc(state, action, args)
+    if action == "status" then
+        return shell.fcitx5.status()
+    elseif action == "cycle" then
+        return shell.fcitx5.cycle()
+    elseif action == "toggle" then
+        return shell.fcitx5.toggle()
+    elseif action == "set_current_im" then
+        return shell.fcitx5.set_current_im(args[1])
+    elseif action == "set_current_im_try" then
+        local ok, err = pcall(function() return shell.fcitx5.set_current_im(args[1]) end)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "stats" then
+        return { changes = state.changes, last_im = state.last_im }
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(ext_root.path().to_path_buf()),
+            None,
+        )));
+        bridge.attach_extensions(&ext_mgr);
+        {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            assert!(mgr.discover_and_load().is_empty());
+        }
+        let guard =
+            wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), ShellDispatcher::noop());
+
+        // status -> starts at mozc
+        let st = {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.fcitx5", "status", Vec::new())
+                .expect("status")
+        };
+        assert_eq!(st["available"], json!(true));
+        assert_eq!(st["active_im"], json!("mozc"));
+        assert_eq!(st["short_label"], json!("あ"));
+        assert_eq!(st["is_ime_active"], json!(true));
+
+        // toggle -> turns IME off to keyboard-us
+        let t1 = {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.fcitx5", "toggle", Vec::new())
+                .expect("toggle 1")
+        };
+        assert_eq!(t1["active_im"], json!("keyboard-us"));
+        assert_eq!(t1["short_label"], json!("US"));
+        assert_eq!(t1["is_ime_active"], json!(false));
+
+        // toggle -> restores remembered mozc
+        let t2 = {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.fcitx5", "toggle", Vec::new())
+                .expect("toggle 2")
+        };
+        assert_eq!(t2["active_im"], json!("mozc"));
+        assert_eq!(t2["short_label"], json!("あ"));
+
+        // cycle -> mozc -> hangul
+        let cyc = {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.fcitx5", "cycle", Vec::new())
+                .expect("cycle")
+        };
+        assert_eq!(cyc["active_im"], json!("hangul"));
+        assert_eq!(cyc["short_label"], json!("한"));
+
+        // set_current_im -> keyboard-us
+        let set_ok = {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.fcitx5", "set_current_im", vec![json!("keyboard-us")])
+                .expect("set_current_im")
+        };
+        assert_eq!(set_ok["active_im"], json!("keyboard-us"));
+        assert_eq!(set_ok["short_label"], json!("US"));
+
+        // set_current_im rejects empty, whitespace, and unknown IM names cleanly.
+        for bad in ["", "   ", "unknown-im"] {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            let outcome = mgr
+                .on_ipc("test.fcitx5", "set_current_im_try", vec![json!(bad)])
+                .expect("pcall wrapper");
+            assert_eq!(
+                outcome["ok"],
+                json!(false),
+                "set_current_im(`{bad}`) must fail, got {outcome}"
+            );
+        }
+
+        // Reactive fcitx5.changed worker delivered updates cleanly without deadlocking.
+        let mut saw_last_im = false;
+        for _ in 0..50 {
+            let stats = {
+                let mut mgr = ext_mgr.lock().expect("ext lock");
+                mgr.on_ipc("test.fcitx5", "stats", Vec::new())
+                    .expect("stats")
+            };
+            if stats["last_im"] == json!("keyboard-us")
+                && stats["changes"].as_i64().unwrap_or(0) >= 1
+            {
+                saw_last_im = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_last_im,
+            "fcitx5.changed event must be delivered to subscribed Luau extensions"
+        );
+
+        drop(guard);
+        hub.stop();
+    }
+
+    #[test]
+    fn monitor_slice_fan_out_delivers_monitor_changed_payload_to_subscribed_extensions() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bl_dir = tmp.path().join("backlight/intel_backlight");
+        let kbd_dir = tmp.path().join("leds/tpacpi::kbd_backlight");
+        std::fs::create_dir_all(&bl_dir).expect("mkdir bl");
+        std::fs::create_dir_all(&kbd_dir).expect("mkdir kbd");
+        std::fs::write(bl_dir.join("max_brightness"), "1000\n").expect("write bl max");
+        std::fs::write(bl_dir.join("brightness"), "500\n").expect("write bl cur");
+        std::fs::write(kbd_dir.join("max_brightness"), "2\n").expect("write kbd max");
+        std::fs::write(kbd_dir.join("brightness"), "1\n").expect("write kbd cur");
+
+        let hub = ServiceHub::offline();
+        hub.set_monitor_sysfs_roots(
+            Some(tmp.path().join("backlight")),
+            Some(tmp.path().join("leds")),
+        );
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = Arc::new(
+            RealHostBridge::new(hub.clone(), ShellDispatcher::noop(), popups)
+                .with_offline_io_sandbox(true),
+        );
+
+        let ext_root = TempDir::new().expect("tempdir ext");
+        let ext_dir = ext_root.path().join("test.monitor_osd");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.monitor_osd"
+name = "Monitor OSD Test"
+version = "0.1.0"
+kinds = ["hud"]
+capabilities = ["compositor", "ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init()
+    shell.on("monitor.changed")
+    return { events = 0, last = nil }
+end
+function M.on_event(state, topic, payload)
+    if topic == "monitor.changed" then
+        state.events += 1
+        state.last = payload
+        return true
+    end
+    return false
+end
+function M.on_ipc(state, action, _args)
+    if action == "stats" then
+        return { events = state.events, last = state.last }
+    elseif action == "snapshot" then
+        return shell.monitor.snapshot()
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(ext_root.path().to_path_buf()),
+            None,
+        )));
+        bridge.attach_extensions(&ext_mgr);
+        {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            assert!(mgr.discover_and_load().is_empty());
+        }
+        let guard =
+            wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), ShellDispatcher::noop());
+
+        assert_eq!(
+            slice_to_domain(ServiceSlice::Monitor),
+            ServiceDomain::Compositor
+        );
+        assert_eq!(
+            service_event_topic(ServiceSlice::Monitor),
+            "monitor.changed"
+        );
+
+        let _ = hub.adjust_display_brightness(15).expect("display +15");
+        let _ = hub.adjust_kbd_brightness(50).expect("kbd +50");
+        let _ = hub.set_night_light(true, 3_600);
+
+        let mut received = None;
+        for _ in 0..80 {
+            let stats = {
+                let mut mgr = ext_mgr.lock().expect("ext lock");
+                mgr.on_ipc("test.monitor_osd", "stats", Vec::new())
+                    .expect("stats")
+            };
+            if stats["last"]["display_backlight"]["percent"] == json!(65)
+                && stats["last"]["kbd_backlight"]["percent"] == json!(100)
+                && stats["last"]["night_light_enabled"] == json!(true)
+                && stats["last"]["night_light_kelvin"] == json!(3600)
+            {
+                received = Some(stats);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let stats = received.expect("monitor.changed event must deliver updated MonitorSnapshot");
+        assert!(stats["events"].as_i64().unwrap_or(0) >= 1);
+
+        let mon_snap = {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.monitor_osd", "snapshot", Vec::new())
+                .expect("monitor snapshot")
+        };
+        assert_eq!(mon_snap["display_backlight"]["percent"], json!(65));
+        assert_eq!(mon_snap["kbd_backlight"]["percent"], json!(100));
+        assert_eq!(mon_snap["night_light_enabled"], json!(true));
+        assert_eq!(mon_snap["night_light_kelvin"], json!(3600));
+
+        drop(guard);
+        hub.stop();
+    }
+
+    #[test]
+    fn compositor_keybinds_merges_builtin_catalog_with_keybind_overrides() {
+        use std::collections::BTreeMap;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let kb_path = tmp.path().join("keybinds.toml");
+        let overrides = KeybindOverrides {
+            bindings: BTreeMap::from([
+                ("launcher_toggle".to_owned(), "Mod+D".to_owned()),
+                ("keybinds_cheatsheet".to_owned(), "Mod+F1".to_owned()),
+            ]),
+            ..KeybindOverrides::default()
+        };
+        overrides.save_atomic(&kb_path).expect("save keybinds.toml");
+
+        let hub = ServiceHub::offline();
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = Arc::new(
+            RealHostBridge::new(hub.clone(), ShellDispatcher::noop(), popups)
+                .with_offline_io_sandbox(true)
+                .with_keybinds_path(kb_path),
+        );
+
+        let ext_root = TempDir::new().expect("tempdir ext");
+        let ext_dir = ext_root.path().join("test.kb");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.kb"
+name = "Keybinds Test"
+version = "0.1.0"
+kinds = ["service"]
+capabilities = ["compositor", "ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init() return {} end
+function M.on_ipc(_state, action, _args)
+    if action == "keybinds" then
+        return shell.compositor.keybinds()
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(ext_root.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+
+        let result = mgr
+            .on_ipc("test.kb", "keybinds", Vec::new())
+            .expect("shell.compositor.keybinds()");
+        let list = result.as_array().expect("keybinds must be array");
+        assert_eq!(list.len(), BUILTIN_KEYBINDS.len());
+
+        let launcher = list
+            .iter()
+            .find(|row| row["id"] == json!("launcher_toggle"))
+            .expect("launcher_toggle entry");
+        assert_eq!(launcher["chord"], json!("Mod+D"));
+        assert_eq!(launcher["default_chord"], json!("Mod+Space"));
+        assert_eq!(launcher["category"], json!("Shell & Apps"));
+        assert_eq!(launcher["overridden"], json!(true));
+
+        let cheatsheet = list
+            .iter()
+            .find(|row| row["id"] == json!("keybinds_cheatsheet"))
+            .expect("keybinds_cheatsheet entry");
+        assert_eq!(cheatsheet["chord"], json!("Mod+F1"));
+        assert_eq!(cheatsheet["default_chord"], json!("Mod+Slash"));
+        assert_eq!(cheatsheet["category"], json!("System & Overlays"));
+        assert_eq!(cheatsheet["overridden"], json!(true));
+
+        let vol_up = list
+            .iter()
+            .find(|row| row["id"] == json!("audio_volume_up"))
+            .expect("audio_volume_up entry");
+        assert_eq!(vol_up["chord"], vol_up["default_chord"]);
+        assert_eq!(vol_up["category"], json!("Hardware & Media"));
+        assert_eq!(vol_up["overridden"], json!(false));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn compositor_kbd_brightness_and_night_light_bridges_update_monitor_state() {
+        let tmp = TempDir::new().expect("tempdir");
+        let kbd_dir = tmp.path().join("leds/tpacpi::kbd_backlight");
+        std::fs::create_dir_all(&kbd_dir).expect("mkdir kbd");
+        std::fs::write(kbd_dir.join("max_brightness"), "2\n").expect("write kbd max");
+        std::fs::write(kbd_dir.join("brightness"), "1\n").expect("write kbd cur");
+
+        let hub = ServiceHub::offline();
+        hub.set_monitor_sysfs_roots(None, Some(tmp.path().join("leds")));
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = Arc::new(
+            RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true),
+        );
+
+        let kbd_initial = bridge
+            .compositor_call("test.ext", "kbd_brightness_get", Value::Null)
+            .expect("kbd_brightness_get");
+        assert_eq!(kbd_initial["available"], json!(true));
+        assert_eq!(kbd_initial["percent"], json!(50));
+
+        // Regression: absolute kbd_brightness_set(55) on a 2-step backlight currently at raw 1
+        // (50%) must quantize directly to raw 1 (50%) rather than taking a forced +1 relative step
+        // up to 100%.
+        let kbd_set_55 = bridge
+            .compositor_call("test.ext", "kbd_brightness_set", json!({ "percent": 55 }))
+            .expect("kbd_brightness_set 55");
+        assert_eq!(kbd_set_55["percent"], json!(50));
+        assert_eq!(
+            std::fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read sysfs after set 55")
+                .trim(),
+            "1"
+        );
+
+        let kbd_set = bridge
+            .compositor_call("test.ext", "kbd_brightness_set", json!({ "percent": 100 }))
+            .expect("kbd_brightness_set 100");
+        assert_eq!(kbd_set["percent"], json!(100));
+        assert_eq!(
+            std::fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read sysfs")
+                .trim(),
+            "2"
+        );
+
+        let kbd_adj = bridge
+            .compositor_call("test.ext", "kbd_brightness_adjust", json!({ "delta": -50 }))
+            .expect("kbd_brightness_adjust -50");
+        assert_eq!(kbd_adj["percent"], json!(50));
+
+        // Night Light positional (enabled, kelvin) updates MonitorSnapshot AND dispatches SetNightLight.
+        let nl_res = bridge
+            .compositor_call("test.ext", "night_light_set", json!([true, 3400]))
+            .expect("night_light_set");
+        assert_eq!(nl_res["ok"], json!(true));
+        assert_eq!(nl_res["enabled"], json!(true));
+        assert_eq!(nl_res["kelvin"], json!(3400));
+        assert!(hub.snapshot().monitor.night_light_enabled);
+        assert_eq!(hub.snapshot().monitor.night_light_kelvin, 3400);
+
+        let nl_get = bridge
+            .compositor_call("test.ext", "night_light_get", Value::Null)
+            .expect("night_light_get");
+        assert_eq!(nl_get["enabled"], json!(true));
+        assert_eq!(nl_get["effective_kelvin"], json!(3400));
+
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        assert_eq!(
+            actions,
+            vec![ShellAction::SetNightLight {
+                enabled: true,
+                temperature_k: 3400,
+                mode: String::new(),
+            }]
+        );
+
+        // Out-of-bounds keyboard brightness rejected.
+        assert!(
+            bridge
+                .compositor_call("test.ext", "kbd_brightness_set", json!({ "percent": 101 }))
+                .is_err()
+        );
+        assert!(
+            bridge
+                .compositor_call("test.ext", "kbd_brightness_adjust", json!({ "delta": 200 }))
+                .is_err()
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn power_capabilities_and_session_action_enforce_dispatch_and_capability_gating() {
+        let hub = ServiceHub::offline();
+        hub.power()
+            .set_capabilities(kylver_services::PowerCapabilities {
+                can_suspend: true,
+                can_reboot: true,
+                can_poweroff: false,
+            });
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = Arc::new(
+            RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true),
+        );
+
+        let ext_root = TempDir::new().expect("tempdir ext");
+        // Extension with power capability
+        let allowed_dir = ext_root.path().join("test.power_ok");
+        std::fs::create_dir_all(&allowed_dir).expect("mkdir allowed");
+        std::fs::write(
+            allowed_dir.join("manifest.toml"),
+            r#"
+id = "test.power_ok"
+name = "Power Allowed"
+version = "0.1.0"
+kinds = ["service"]
+capabilities = ["power", "ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            allowed_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init() return {} end
+function M.on_ipc(_state, action, args)
+    if action == "caps" then
+        return shell.power.capabilities()
+    elseif action == "act" then
+        return shell.power.session_action(args[1], args[2])
+    elseif action == "act_try" then
+        local ok, err = pcall(function() return shell.power.session_action(args[1], args[2]) end)
+        return { ok = ok, err = tostring(err) }
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        // Extension without power capability
+        let denied_dir = ext_root.path().join("test.power_denied");
+        std::fs::create_dir_all(&denied_dir).expect("mkdir denied");
+        std::fs::write(
+            denied_dir.join("manifest.toml"),
+            r#"
+id = "test.power_denied"
+name = "Power Denied"
+version = "0.1.0"
+kinds = ["service"]
+capabilities = ["ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            denied_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init() return {} end
+function M.on_ipc(_state, action, _args)
+    if action == "try_caps" then
+        local ok, err = pcall(shell.power.capabilities)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "try_act" then
+        local ok, err = pcall(function() return shell.power.session_action("reboot", false) end)
+        return { ok = ok, err = tostring(err) }
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(ext_root.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+
+        let caps = mgr
+            .on_ipc("test.power_ok", "caps", Vec::new())
+            .expect("power.capabilities()");
+        assert_eq!(
+            caps,
+            json!({
+                "can_suspend": true,
+                "can_reboot": true,
+                "can_poweroff": false,
+            })
+        );
+
+        let _ = mgr
+            .on_ipc("test.power_ok", "act", vec![json!("logout")])
+            .expect("session_action logout default");
+        let _ = mgr
+            .on_ipc("test.power_ok", "act", vec![json!("reboot"), json!(false)])
+            .expect("session_action reboot confirm");
+        let _ = mgr
+            .on_ipc("test.power_ok", "act", vec![json!("shutdown"), json!(true)])
+            .expect("session_action shutdown execute");
+
+        let bad = mgr
+            .on_ipc("test.power_ok", "act_try", vec![json!("hibernate")])
+            .expect("invalid action pcall");
+        assert_eq!(bad["ok"], json!(false));
+
+        let denied_caps = mgr
+            .on_ipc("test.power_denied", "try_caps", Vec::new())
+            .expect("denied caps");
+        assert_eq!(denied_caps["ok"], json!(false));
+        let denied_act = mgr
+            .on_ipc("test.power_denied", "try_act", Vec::new())
+            .expect("denied act");
+        assert_eq!(denied_act["ok"], json!(false));
+
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        assert_eq!(
+            actions,
+            vec![
+                ShellAction::RequestSessionAction {
+                    action: SessionPowerAction::Logout,
+                    skip_confirm: false,
+                },
+                ShellAction::RequestSessionAction {
+                    action: SessionPowerAction::Reboot,
+                    skip_confirm: false,
+                },
+                ShellAction::ExecuteSessionAction(SessionPowerAction::Shutdown),
+            ]
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn ui_command_show_and_hide_tooltip_emit_owner_scoped_shell_actions() {
+        let hub = ServiceHub::offline();
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge =
+            RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true);
+
+        let show_res = bridge
+            .ui_command(
+                "kylver.audio",
+                UiCommand::ShowTooltip {
+                    text: "Volume 75%".to_owned(),
+                },
+            )
+            .expect("ShowTooltip");
+        assert_eq!(show_res["ok"], json!(true));
+
+        let hide_res = bridge
+            .ui_command("kylver.audio", UiCommand::HideTooltip)
+            .expect("HideTooltip");
+        assert_eq!(hide_res["ok"], json!(true));
+
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        assert_eq!(
+            actions,
+            vec![
+                ShellAction::ShowTooltip {
+                    owner: "kylver.audio".to_owned(),
+                    text: "Volume 75%".to_owned(),
+                    anchor_rect: None,
+                    monitor_name: None,
+                    monitor_global_id: None,
+                    is_panel: false,
+                },
+                ShellAction::HideTooltip {
+                    owner: Some("kylver.audio".to_owned()),
+                },
+            ]
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn compositor_snapshot_domain_json_includes_keyboard_locks() {
+        let hub = ServiceHub::offline();
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            keyboard_locks: kylver_protocol::ipc::KeyboardLockState {
+                caps_lock: true,
+                num_lock: false,
+            },
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+        let snap = hub.snapshot();
+        let Ok(json) = snapshot_domain_to_json(&snap, ServiceDomain::Compositor) else {
+            panic!("snapshot_domain_to_json(ServiceDomain::Compositor) must succeed");
+        };
+        assert_eq!(
+            json["keyboard_locks"],
+            json!({
+                "caps_lock": true,
+                "num_lock": false,
+            })
+        );
+        hub.stop();
+    }
+
+    #[test]
+    fn wave8_media_seek_set_position_and_refresh_position_bridge() {
+        let (bridge, hub, _rx) = make_bridge();
+
+        hub.media().set_players(
+            vec![kylver_services::media::MprisPlayer {
+                bus_name: "org.mpris.MediaPlayer2.spotify".to_owned(),
+                key: "spotify".to_owned(),
+                identity: "Spotify".to_owned(),
+                playback_status: kylver_services::media::PlaybackStatus::Playing,
+                title: "Track One".to_owned(),
+                artist: "Artist".to_owned(),
+                album: "Album".to_owned(),
+                art_url: None,
+                track_id: Some("/org/mpris/MediaPlayer2/Track/1".to_owned()),
+                length_us: Some(180_000_000),
+                position_us: Some(30_000_000),
+                position_updated_at_ms: Some(1_000),
+                can_play: true,
+                can_pause: true,
+                can_go_next: true,
+                can_go_previous: true,
+                can_seek: true,
+                can_control: true,
+                is_proxy: false,
+                has_active_audio_stream: true,
+            }],
+            true,
+        );
+        hub.sync_service_snapshots();
+
+        let refreshed = bridge
+            .media_call("test.media", "refresh_position", Value::Null)
+            .expect("refresh_position");
+        assert_eq!(refreshed["ok"], json!(true));
+        assert_eq!(refreshed["position_us"], json!(30_000_000));
+
+        let set_res = bridge
+            .media_call(
+                "test.media",
+                "set_position",
+                json!({ "position_us": 60_000_000 }),
+            )
+            .expect("set_position");
+        assert_eq!(set_res["ok"], json!(true));
+        assert_eq!(set_res["position_us"], json!(60_000_000));
+        assert_eq!(
+            hub.snapshot().media.active.and_then(|p| p.position_us),
+            Some(60_000_000)
+        );
+
+        let seek_res = bridge
+            .media_call("test.media", "seek", json!({ "offset_us": -15_000_000 }))
+            .expect("seek backward");
+        assert_eq!(seek_res["ok"], json!(true));
+        assert_eq!(seek_res["position_us"], json!(45_000_000));
+
+        // Clamps above track length cleanly.
+        let clamped_res = bridge
+            .media_call("test.media", "set_position", json!(999_000_000))
+            .expect("clamped set_position");
+        assert_eq!(clamped_res["position_us"], json!(180_000_000));
+
+        // Negative position_us and non-integer inputs are strictly rejected.
+        assert!(
+            bridge
+                .media_call("test.media", "set_position", json!(-5))
+                .is_err()
+        );
+        assert!(bridge.media_call("test.media", "seek", json!(1.5)).is_err());
+
+        // Player with can_seek == false rejects seek & set_position.
+        hub.media().set_players(
+            vec![kylver_services::media::MprisPlayer {
+                bus_name: "org.mpris.MediaPlayer2.radio".to_owned(),
+                key: "radio".to_owned(),
+                identity: "Radio".to_owned(),
+                playback_status: kylver_services::media::PlaybackStatus::Playing,
+                title: "Live".to_owned(),
+                artist: String::new(),
+                album: String::new(),
+                art_url: None,
+                track_id: None,
+                length_us: None,
+                position_us: Some(0),
+                position_updated_at_ms: Some(1_000),
+                can_play: true,
+                can_pause: true,
+                can_go_next: false,
+                can_go_previous: false,
+                can_seek: false,
+                can_control: true,
+                is_proxy: false,
+                has_active_audio_stream: true,
+            }],
+            true,
+        );
+        assert!(
+            bridge
+                .media_call("test.media", "set_position", json!(5_000_000))
+                .is_err()
+        );
+        assert!(
+            bridge
+                .media_call("test.media", "seek", json!(5_000_000))
+                .is_err()
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn wave8_clipboard_pin_unpin_toggle_pin_and_clear_options_bridge() {
+        let (bridge, hub, _rx) = make_bridge();
+
+        let _ = hub.clipboard().record_text("first note", &["text/plain"]);
+        let _ = hub.clipboard().record_text("second note", &["text/plain"]);
+        let entries = hub.clipboard().list();
+        assert_eq!(entries.len(), 2);
+        let id_first = entries
+            .iter()
+            .find(|e| e.text.as_deref() == Some("first note"))
+            .expect("first entry")
+            .id
+            .clone();
+
+        let pin_res = bridge
+            .clipboard_call("test.clip", "pin", json!({ "id": id_first }))
+            .expect("clipboard.pin");
+        assert_eq!(pin_res["ok"], json!(true));
+        assert_eq!(pin_res["pinned"], json!(true));
+
+        // clear(false) preserves pinned entry and removes unpinned entry.
+        let clear_unpinned = bridge
+            .clipboard_call("test.clip", "clear", json!({ "include_pinned": false }))
+            .expect("clipboard.clear(false)");
+        assert_eq!(clear_unpinned["ok"], json!(true));
+        assert_eq!(clear_unpinned["include_pinned"], json!(false));
+        let remaining = hub.clipboard().list();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, id_first);
+        assert!(remaining[0].pinned);
+
+        // toggle_pin flips true -> false -> true, and unpin sets false.
+        let toggle_off = bridge
+            .clipboard_call("test.clip", "toggle_pin", json!(id_first))
+            .expect("clipboard.toggle_pin off");
+        assert_eq!(toggle_off["pinned"], json!(false));
+        let toggle_on = bridge
+            .clipboard_call("test.clip", "toggle_pin", json!(id_first))
+            .expect("clipboard.toggle_pin on");
+        assert_eq!(toggle_on["pinned"], json!(true));
+        let unpin_res = bridge
+            .clipboard_call("test.clip", "unpin", json!(id_first))
+            .expect("clipboard.unpin");
+        assert_eq!(unpin_res["pinned"], json!(false));
+
+        // Re-pin then clear(true) wipes everything including pinned.
+        bridge
+            .clipboard_call("test.clip", "pin", json!(id_first))
+            .expect("re-pin");
+        let clear_all = bridge
+            .clipboard_call("test.clip", "clear", json!(true))
+            .expect("clipboard.clear(true)");
+        assert_eq!(clear_all["include_pinned"], json!(true));
+        assert!(hub.clipboard().list().is_empty());
+
+        // Non-boolean include_pinned is rejected.
+        assert!(
+            bridge
+                .clipboard_call("test.clip", "clear", json!("yes"))
+                .is_err()
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn wave8_theme_list_current_preview_colors_revert_and_remove_bridge() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = kylver_services::ServicePaths::in_dir(tmp.path());
+        let user_themes_dir = tmp.path().join("config/themes");
+        std::fs::create_dir_all(&user_themes_dir).expect("mkdir user themes");
+        let user_theme_file = user_themes_dir.join("my-sunset.toml");
+        std::fs::write(
+            &user_theme_file,
+            r##"
+name = "My Sunset"
+is_light = false
+
+[surface]
+base = "#1c1418"
+accent = "#e87a5d"
+"##,
+        )
+        .expect("write user theme");
+        let user_theme_toml = tmp.path().join("config/theme.toml");
+        std::fs::write(&user_theme_toml, "preset = \"tokyo-night\"\n").expect("write theme.toml");
+
+        let hub = ServiceHub::with_paths(paths);
+        let (tx, rx) = mpsc::channel();
+        let bridge = RealHostBridge::new(
+            hub.clone(),
+            ShellDispatcher::from_mpsc(tx),
+            Arc::new(Mutex::new(PopupCoordinator::new())),
+        )
+        .with_offline_io_sandbox(true);
+
+        // 1. theme.list returns rich ThemeEntry objects including stock + user themes.
+        let list = bridge
+            .theme_call("test.theme", "list", Value::Null)
+            .expect("theme.list");
+        let entries = list.as_array().expect("list array");
+        let custom = entries
+            .iter()
+            .find(|e| e["slug"] == "my-sunset")
+            .expect("custom my-sunset entry");
+        assert_eq!(custom["is_user"], json!(true));
+        assert_eq!(custom["deletable"], json!(true));
+        assert!(custom["palette"]["background"].as_str().is_some());
+        assert!(custom["palette"]["accent"].as_str().is_some());
+
+        let stock = entries
+            .iter()
+            .find(|e| e["slug"] == "tokyo-night")
+            .expect("stock tokyo-night entry");
+        assert_eq!(stock["is_stock"], json!(true));
+        assert_eq!(stock["is_active"], json!(true));
+        assert_eq!(stock["deletable"], json!(false));
+
+        // 2. theme.current returns committed ThemeCurrentInfo.
+        let current = bridge
+            .theme_call("test.theme", "current", Value::Null)
+            .expect("theme.current");
+        assert_eq!(current["slug"], json!("tokyo-night"));
+        assert_eq!(current["is_light"], json!(false));
+
+        // 3. theme.preview_colors("nord") previews in-memory without writing theme.toml.
+        let preview = bridge
+            .theme_call("test.theme", "preview_colors", json!("nord"))
+            .expect("theme.preview_colors(nord)");
+        assert_eq!(preview["ok"], json!(true));
+        assert_eq!(preview["preset"], json!("nord"));
+        assert_eq!(preview["previewing"], json!(true));
+        assert_eq!(hub.snapshot().theme.active_preset, "nord");
+        assert_eq!(
+            std::fs::read_to_string(&user_theme_toml).expect("read theme.toml"),
+            "preset = \"tokyo-night\"\n"
+        );
+        assert!(
+            rx.try_iter()
+                .any(|a| matches!(a, ShellAction::RequestRedraw)),
+            "preview_colors must dispatch RequestRedraw"
+        );
+
+        // 4. theme.preview_colors(null) reverts cleanly to committed theme.
+        let reverted = bridge
+            .theme_call("test.theme", "preview_colors", Value::Null)
+            .expect("theme.preview_colors(nil)");
+        assert_eq!(reverted["ok"], json!(true));
+        assert_eq!(reverted["preset"], json!("tokyo-night"));
+        assert_eq!(reverted["previewing"], json!(false));
+        assert_eq!(hub.snapshot().theme.active_preset, "tokyo-night");
+        assert!(
+            rx.try_iter()
+                .any(|a| matches!(a, ShellAction::RequestRedraw)),
+            "preview_colors revert must dispatch RequestRedraw"
+        );
+
+        // 5. theme.remove deletes inactive user theme and rejects stock/traversal slugs.
+        assert!(
+            bridge
+                .theme_call("test.theme", "remove", json!("tokyo-night"))
+                .is_err()
+        );
+        assert!(
+            bridge
+                .theme_call("test.theme", "remove", json!("../escape"))
+                .is_err()
+        );
+        let removed = bridge
+            .theme_call("test.theme", "remove", json!("my-sunset"))
+            .expect("theme.remove(my-sunset)");
+        assert_eq!(removed["ok"], json!(true));
+        assert!(!user_theme_file.exists());
+
+        hub.stop();
+    }
+
+    #[test]
+    fn wave8_network_vpn_list_connect_and_disconnect_bridge() {
+        let (bridge, hub, _rx) = make_bridge();
+
+        let mut net = hub.network().snapshot();
+        net.vpns = vec![
+            kylver_services::network::VpnConnection {
+                uuid: "11111111-1111-1111-1111-111111111111".to_owned(),
+                name: "Work WireGuard".to_owned(),
+                vpn_type: "wireguard".to_owned(),
+                active: true,
+                state: kylver_services::network::NM_ACTIVE_CONNECTION_STATE_ACTIVATED,
+                settings_path: Some("/org/freedesktop/NetworkManager/Settings/1".to_owned()),
+                active_path: Some("/org/freedesktop/NetworkManager/ActiveConnection/1".to_owned()),
+            },
+            kylver_services::network::VpnConnection {
+                uuid: "22222222-2222-2222-2222-222222222222".to_owned(),
+                name: "Home OpenVPN".to_owned(),
+                vpn_type: "vpn".to_owned(),
+                active: false,
+                state: kylver_services::network::NM_ACTIVE_CONNECTION_STATE_UNKNOWN,
+                settings_path: Some("/org/freedesktop/NetworkManager/Settings/2".to_owned()),
+                active_path: None,
+            },
+        ];
+        net.active_vpn = Some("Work WireGuard".to_owned());
+        hub.network().set_snapshot(net);
+        hub.sync_service_snapshots();
+
+        let vpn_list = bridge
+            .network_call("test.net", "vpn_list", Value::Null)
+            .expect("network.vpn_list");
+        let arr = vpn_list.as_array().expect("vpn array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["name"], json!("Work WireGuard"));
+        assert_eq!(arr[0]["vpn_type"], json!("wireguard"));
+        assert_eq!(arr[0]["active"], json!(true));
+        assert_eq!(arr[1]["name"], json!("Home OpenVPN"));
+        assert_eq!(arr[1]["active"], json!(false));
+
+        // Unknown/unsafe VPN returns InvalidArgument; inactive disconnect returns InvalidArgument;
+        // valid VPN in offline/sandbox mode returns OperationFailed synchronously.
+        assert!(matches!(
+            bridge.network_call("test.net", "vpn_connect", json!("nonexistent")),
+            Err(HostError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            bridge.network_call("test.net", "vpn_disconnect", json!("Home OpenVPN")),
+            Err(HostError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            bridge.network_call("test.net", "vpn_connect", json!("Home OpenVPN")),
+            Err(HostError::OperationFailed(_))
+        ));
+        assert!(matches!(
+            bridge.network_call("test.net", "vpn_disconnect", json!("Work WireGuard")),
+            Err(HostError::OperationFailed(_))
+        ));
+
+        // When NetworkManager is available and not sandboxed, vpn_connect/vpn_disconnect resolve
+        // synchronously and spawn async work immediately without blocking the UI thread.
+        let mut live_net = hub.network().snapshot();
+        live_net.available = true;
+        hub.network().set_snapshot(live_net);
+        hub.sync_service_snapshots();
+        let (tx_live, _rx_live) = mpsc::channel();
+        let live_bridge = RealHostBridge::new(
+            hub.clone(),
+            ShellDispatcher::from_mpsc(tx_live),
+            Arc::new(Mutex::new(PopupCoordinator::new())),
+        );
+        let connect_res = live_bridge
+            .network_call("test.net", "vpn_connect", json!("Home OpenVPN"))
+            .expect("live vpn_connect returns pending immediately");
+        assert_eq!(
+            connect_res,
+            json!({
+                "ok": true,
+                "uuid": "22222222-2222-2222-2222-222222222222",
+                "pending": true,
+            })
+        );
+        let disconnect_res = live_bridge
+            .network_call("test.net", "vpn_disconnect", json!("Work WireGuard"))
+            .expect("live vpn_disconnect returns pending immediately");
+        assert_eq!(
+            disconnect_res,
+            json!({
+                "ok": true,
+                "uuid": "11111111-1111-1111-1111-111111111111",
+                "pending": true,
+            })
+        );
+
+        // `try_block_on_timeout` must bound stalled futures and report a timeout error.
+        let timeout_err = live_bridge
+            .try_block_on_timeout(Duration::from_millis(25), "test.stalled", async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            })
+            .expect_err("stalled future must time out cleanly");
+        assert!(
+            matches!(timeout_err, HostError::OperationFailed(ref msg) if msg.contains("timed out")),
+            "expected timeout OperationFailed, got {timeout_err:?}"
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn wave8_power_charge_limit_top_up_once_and_cancel_top_up_bridge() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sysfs_root = tmp.path().join("power_supply");
+        let bat0 = sysfs_root.join("BAT0");
+        std::fs::create_dir_all(&bat0).expect("mkdir BAT0");
+        let threshold_file = bat0.join("charge_control_end_threshold");
+        std::fs::write(&threshold_file, "100\n").expect("write threshold");
+        let state_file = tmp.path().join("charge-limit.json");
+
+        let (bridge, hub, _rx) = make_bridge();
+        let initial = hub
+            .power()
+            .set_charge_limit_paths(sysfs_root, Some(state_file));
+        assert!(initial.supported);
+        assert!(initial.writable);
+        hub.sync_service_snapshots();
+
+        let power_events = Arc::new(AtomicU64::new(0));
+        let power_events_sub = Arc::clone(&power_events);
+        hub.subscribe_slices(&[ServiceSlice::Power], move |_| {
+            power_events_sub.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let rev_before = hub.snapshot().slices.get(ServiceSlice::Power);
+
+        // Enable 80% charge limit.
+        let enabled_res = bridge
+            .power_call("test.power", "set_charge_limit", json!([true, 80]))
+            .expect("power.set_charge_limit(true, 80)");
+        assert_eq!(enabled_res["ok"], json!(true));
+        assert_eq!(enabled_res["enabled"], json!(true));
+        assert_eq!(enabled_res["percent"], json!(80));
+        assert_eq!(enabled_res["top_up_active"], json!(false));
+        assert_eq!(
+            std::fs::read_to_string(&threshold_file)
+                .expect("read threshold")
+                .trim(),
+            "80"
+        );
+        assert!(hub.snapshot().slices.get(ServiceSlice::Power) > rev_before);
+        assert!(power_events.load(Ordering::SeqCst) >= 1);
+
+        // One-shot top-up writes 100 and marks top_up_active = true.
+        let top_up_res = bridge
+            .power_call("test.power", "top_up_once", Value::Null)
+            .expect("power.top_up_once");
+        assert_eq!(top_up_res["ok"], json!(true));
+        assert_eq!(top_up_res["top_up_active"], json!(true));
+        assert_eq!(
+            std::fs::read_to_string(&threshold_file)
+                .expect("read threshold after top_up_once")
+                .trim(),
+            "100"
+        );
+        assert!(hub.snapshot().power.top_up_active);
+
+        // Cancel top-up re-arms 80% immediately.
+        let cancel_res = bridge
+            .power_call("test.power", "cancel_top_up", Value::Null)
+            .expect("power.cancel_top_up");
+        assert_eq!(cancel_res["ok"], json!(true));
+        assert_eq!(cancel_res["top_up_active"], json!(false));
+        assert_eq!(cancel_res["percent"], json!(80));
+        assert_eq!(
+            std::fs::read_to_string(&threshold_file)
+                .expect("read threshold after cancel_top_up")
+                .trim(),
+            "80"
+        );
+
+        // Disable charge limit writes 100 while preserving saved percent.
+        let disable_res = bridge
+            .power_call(
+                "test.power",
+                "set_charge_limit",
+                json!({ "enabled": false }),
+            )
+            .expect("power.set_charge_limit(false)");
+        assert_eq!(disable_res["enabled"], json!(false));
+        assert_eq!(
+            std::fs::read_to_string(&threshold_file)
+                .expect("read threshold after disable")
+                .trim(),
+            "100"
+        );
+
+        // Out-of-bounds percent and non-bool enabled are rejected cleanly.
+        assert!(matches!(
+            bridge.power_call("test.power", "set_charge_limit", json!([true, 49])),
+            Err(HostError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            bridge.power_call("test.power", "set_charge_limit", json!([true, 96])),
+            Err(HostError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            bridge.power_call("test.power", "set_charge_limit", json!(["yes", 80])),
+            Err(HostError::InvalidArgument(_))
+        ));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn wave8_fcitx5_set_im_and_compositor_aliases_bridge() {
+        let tmp = TempDir::new().expect("tempdir");
+        let profile_path = tmp.path().join("config/fcitx5/profile");
+        std::fs::create_dir_all(profile_path.parent().expect("parent")).expect("mkdir fcitx5");
+        std::fs::write(
+            &profile_path,
+            r#"
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=keyboard-us
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=mozc
+Layout=
+
+[GroupOrder]
+0=Default
+"#,
+        )
+        .expect("write fcitx5 profile");
+
+        let drm_dir = tmp.path().join("drm");
+        let bl_dir = tmp.path().join("backlight");
+        std::fs::create_dir_all(drm_dir.join("card0-DP-1/ddc/i2c-5")).expect("mkdir ddc");
+        std::fs::create_dir_all(&bl_dir).expect("mkdir backlight");
+        let transport = Arc::new(kylver_services::InMemoryDdcTransport::new().with_bus(5, 70));
+        let monitors = kylver_services::MonitorBrightnessService::with_deps(
+            drm_dir,
+            bl_dir,
+            transport,
+            kylver_services::DEFAULT_BRIGHTNESS_CACHE_TTL,
+            kylver_services::DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(20),
+            None,
+        );
+        let paths = kylver_services::ServicePaths::in_dir(tmp.path());
+        let hub = ServiceHub::with_paths_and_monitors(paths, monitors);
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            outputs: vec![kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                internal: false,
+                focused: true,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            }],
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if hub
+                .snapshot()
+                .brightness_by_connector
+                .get("DP-1")
+                .is_some_and(|b| b.available && b.percent == 70)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let bridge = RealHostBridge::new(
+            hub.clone(),
+            ShellDispatcher::from_mpsc(tx),
+            Arc::new(Mutex::new(PopupCoordinator::new())),
+        )
+        .with_offline_io_sandbox(true);
+
+        // fcitx5.set_im switches active input method cleanly.
+        let im_snap = bridge
+            .fcitx5_call("test.im", "set_im", json!("mozc"))
+            .expect("fcitx5.set_im");
+        assert_eq!(im_snap["active_im"], json!("mozc"));
+        assert_eq!(im_snap["is_ime_active"], json!(true));
+
+        // compositor.brightness_list returns MonitorBrightnessEntry array.
+        let blist = bridge
+            .compositor_call("test.comp", "brightness_list", Value::Null)
+            .expect("brightness_list");
+        let blist_arr = blist.as_array().expect("brightness_list array");
+        assert_eq!(blist_arr.len(), 1);
+        assert_eq!(blist_arr[0]["output_name"], json!("DP-1"));
+        assert_eq!(blist_arr[0]["percent"], json!(70));
+        assert_eq!(blist_arr[0]["device"], json!("i2c-5"));
+
+        // brightness_set accepts `output` key and updates MonitorBrightnessService.
+        let bset = bridge
+            .compositor_call(
+                "test.comp",
+                "brightness_set",
+                json!({ "percent": 55, "output": "DP-1" }),
+            )
+            .expect("brightness_set with output");
+        assert_eq!(bset["output_name"], json!("DP-1"));
+        assert_eq!(bset["connector"], json!("DP-1"));
+        assert_eq!(bset["percent"], json!(55));
+
+        // night_light_status, set_night_light, toggle_night_light.
+        let nl0 = bridge
+            .compositor_call("test.comp", "night_light_status", Value::Null)
+            .expect("night_light_status");
+        assert_eq!(nl0["enabled"], json!(false));
+
+        let nl1 = bridge
+            .compositor_call("test.comp", "set_night_light", json!([true, 3600]))
+            .expect("set_night_light");
+        assert_eq!(nl1["enabled"], json!(true));
+        assert_eq!(nl1["kelvin"], json!(3600));
+
+        let nl2 = bridge
+            .compositor_call("test.comp", "toggle_night_light", Value::Null)
+            .expect("toggle_night_light off");
+        assert_eq!(nl2["enabled"], json!(false));
+
+        let nl3 = bridge
+            .compositor_call("test.comp", "toggle_night_light", Value::Null)
+            .expect("toggle_night_light on");
+        assert_eq!(nl3["enabled"], json!(true));
+
+        // cycle_xkb_layout & set_xkb_layout dispatch expected ShellActions.
+        let cyc = bridge
+            .compositor_call("test.comp", "cycle_xkb_layout", json!(1))
+            .expect("cycle_xkb_layout");
+        assert_eq!(cyc["delta"], json!(1));
+        let set_xkb = bridge
+            .compositor_call("test.comp", "set_xkb_layout", json!(2))
+            .expect("set_xkb_layout");
+        assert_eq!(set_xkb["index"], json!(2));
+
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        assert!(actions.contains(&ShellAction::SwitchKeyboardLayout(1)));
+        assert!(actions.contains(&ShellAction::SetKeyboardLayoutIndex(2)));
+        assert!(
+            actions
+                .iter()
+                .filter(|a| matches!(a, ShellAction::SetNightLight { .. }))
+                .count()
+                >= 3
+        );
+
+        hub.stop();
     }
 }

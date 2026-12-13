@@ -374,8 +374,8 @@ impl HarnessActionLoop {
             ShellAction::HideLauncher => {
                 self.launcher_visible = false;
             }
-            ShellAction::OpenModal(id_or_alias) => {
-                let _ = self.open_extension_modal(&id_or_alias, extensions, active_modal, popups);
+            ShellAction::OpenModal { modal_id, .. } => {
+                let _ = self.open_extension_modal(&modal_id, extensions, active_modal, popups);
             }
             ShellAction::DismissPopout => {
                 let _ = popups
@@ -384,17 +384,56 @@ impl HarnessActionLoop {
                     .dismiss();
                 self.panel_visible = false;
             }
-            ShellAction::ShowTooltip { owner, text } => {
+            ShellAction::ShowTooltip { owner, text, .. } => {
                 self.active_tooltip = Some((owner, text));
             }
-            ShellAction::HideTooltip => {
-                self.active_tooltip = None;
+            ShellAction::HideTooltip { owner } => {
+                if owner.is_none()
+                    || self
+                        .active_tooltip
+                        .as_ref()
+                        .is_some_and(|(cur, _)| owner.as_deref() == Some(cur.as_str()))
+                {
+                    self.active_tooltip = None;
+                }
             }
             ShellAction::PinItem(item_id) => {
                 let _ = hub.pin_item(&item_id);
             }
             ShellAction::UnpinItem(item_id) => {
                 let _ = hub.unpin_item(&item_id);
+            }
+            ShellAction::SwitchKeyboardLayout(delta) => {
+                if let Some(comp) = self.compositor_state.as_mut()
+                    && !comp.input.keyboard.layouts.is_empty()
+                {
+                    let len = comp.input.keyboard.layouts.len() as i64;
+                    let cur = i64::from(comp.input.keyboard.active_index);
+                    let next_idx = (cur + i64::from(delta)).rem_euclid(len) as usize;
+                    if let Some(entry) = comp.input.keyboard.layouts.get(next_idx).cloned() {
+                        comp.input.keyboard.active_index = entry.index;
+                        comp.input.keyboard.active_name = entry.name;
+                        comp.input.keyboard.active_short_code = entry.short_code;
+                        hub.update_compositor_snapshot(comp.clone());
+                    }
+                }
+            }
+            ShellAction::SetKeyboardLayoutIndex(index) => {
+                if let Some(comp) = self.compositor_state.as_mut()
+                    && let Some(entry) = comp
+                        .input
+                        .keyboard
+                        .layouts
+                        .iter()
+                        .find(|entry| entry.index == index)
+                        .or_else(|| comp.input.keyboard.layouts.get(index as usize))
+                        .cloned()
+                {
+                    comp.input.keyboard.active_index = entry.index;
+                    comp.input.keyboard.active_name = entry.name;
+                    comp.input.keyboard.active_short_code = entry.short_code;
+                    hub.update_compositor_snapshot(comp.clone());
+                }
             }
             ShellAction::SetKeyboardMode { .. }
             | ShellAction::LaunchApp { .. }
@@ -403,8 +442,17 @@ impl HarnessActionLoop {
             | ShellAction::CloseCaptureOverlay
             | ShellAction::CaptureRequest { .. }
             | ShellAction::OpenSettings(_)
+            | ShellAction::SetNightLight { .. }
+            | ShellAction::SetDpms { .. }
+            | ShellAction::RequestLock
+            | ShellAction::RequestSessionAction { .. }
+            | ShellAction::ExecuteSessionAction(_)
+            | ShellAction::SimulateUserActivity
             | ShellAction::RequestRedraw
-            | ShellAction::Quit => {}
+            | ShellAction::CopyToClipboard { .. }
+            | ShellAction::RunCommand { .. }
+            | ShellAction::Quit
+            | ShellAction::QuitSession => {}
         }
     }
 
@@ -467,12 +515,31 @@ fn action_to_json(action: &ShellAction) -> Value {
         ShellAction::ApplyThemePreset(name) => {
             json!({ "kind": "ApplyThemePreset", "name": name })
         }
-        ShellAction::OpenModal(id) => json!({ "kind": "OpenModal", "id": id }),
-        ShellAction::DismissPopout => json!({ "kind": "DismissPopout" }),
-        ShellAction::ShowTooltip { owner, text } => {
-            json!({ "kind": "ShowTooltip", "owner": owner, "text": text })
+        ShellAction::OpenModal { modal_id, args } => {
+            json!({ "kind": "OpenModal", "id": modal_id, "args": args })
         }
-        ShellAction::HideTooltip => json!({ "kind": "HideTooltip" }),
+        ShellAction::DismissPopout => json!({ "kind": "DismissPopout" }),
+        ShellAction::ShowTooltip {
+            owner,
+            text,
+            anchor_rect,
+            monitor_name,
+            monitor_global_id,
+            is_panel,
+        } => {
+            json!({
+                "kind": "ShowTooltip",
+                "owner": owner,
+                "text": text,
+                "anchor_rect": anchor_rect,
+                "monitor_name": monitor_name,
+                "monitor_global_id": monitor_global_id,
+                "is_panel": is_panel,
+            })
+        }
+        ShellAction::HideTooltip { owner } => {
+            json!({ "kind": "HideTooltip", "owner": owner })
+        }
         ShellAction::OpenCaptureOverlay(mode) => {
             json!({ "kind": "OpenCaptureOverlay", "mode": mode })
         }
@@ -483,7 +550,54 @@ fn action_to_json(action: &ShellAction) -> Value {
         ShellAction::OpenSettings(page) => {
             json!({ "kind": "OpenSettings", "page": page })
         }
+        ShellAction::SetNightLight {
+            enabled,
+            temperature_k,
+            mode,
+        } => {
+            json!({
+                "kind": "SetNightLight",
+                "enabled": enabled,
+                "temperature_k": temperature_k,
+                "mode": mode,
+            })
+        }
+        ShellAction::SetDpms { mode, output_name } => {
+            json!({
+                "kind": "SetDpms",
+                "mode": mode,
+                "output_name": output_name,
+            })
+        }
+        ShellAction::RequestLock => json!({ "kind": "RequestLock" }),
+        ShellAction::SwitchKeyboardLayout(delta) => {
+            json!({ "kind": "SwitchKeyboardLayout", "delta": delta })
+        }
+        ShellAction::SetKeyboardLayoutIndex(index) => {
+            json!({ "kind": "SetKeyboardLayoutIndex", "index": index })
+        }
+        ShellAction::RequestSessionAction {
+            action,
+            skip_confirm,
+        } => {
+            json!({
+                "kind": "RequestSessionAction",
+                "action": action,
+                "skip_confirm": skip_confirm,
+            })
+        }
+        ShellAction::ExecuteSessionAction(action) => {
+            json!({ "kind": "ExecuteSessionAction", "action": action })
+        }
+        ShellAction::SimulateUserActivity => json!({ "kind": "SimulateUserActivity" }),
         ShellAction::RequestRedraw => json!({ "kind": "RequestRedraw" }),
+        ShellAction::CopyToClipboard { text, feedback } => {
+            json!({ "kind": "CopyToClipboard", "text": text, "feedback": feedback })
+        }
+        ShellAction::RunCommand { command, terminal } => {
+            json!({ "kind": "RunCommand", "command": command, "terminal": terminal })
+        }
         ShellAction::Quit => json!({ "kind": "Quit" }),
+        ShellAction::QuitSession => json!({ "kind": "QuitSession" }),
     }
 }

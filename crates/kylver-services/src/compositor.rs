@@ -80,6 +80,8 @@ impl KylverCompositorSnapshot {
                     focused: true,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [12, 42, 1896, 1026],
                 }],
                 outputs: vec![OutputSummary {
@@ -96,6 +98,7 @@ impl KylverCompositorSnapshot {
                 overview: None,
                 compositor_fps: 60,
                 compositor_cpu_tenths: 12,
+                ..CompositorSnapshot::default()
             },
             connected: false,
         }
@@ -293,6 +296,8 @@ mod tests {
                     focused: false,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [0, 30, 1280, 1410],
                 },
                 WindowSummary {
@@ -303,6 +308,8 @@ mod tests {
                     focused: true,
                     floating: false,
                     fullscreen: false,
+                    maximized: false,
+                    urgent: false,
                     geometry: [1280, 30, 1280, 1410],
                 },
             ],
@@ -320,6 +327,7 @@ mod tests {
             overview: None,
             compositor_fps: 144,
             compositor_cpu_tenths: 28,
+            ..CompositorSnapshot::default()
         };
 
         let snap = KylverCompositorSnapshot::from_protocol(proto);

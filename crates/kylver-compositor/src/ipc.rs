@@ -18,17 +18,24 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{Action, LayoutValue, WindowId};
+use kylver_core::{Action, DpmsMode, LayoutValue, WindowId};
 use kylver_protocol::ipc::{
-    CaptureAction, ControlRequest, ControlResponse, DecorationCommand, MonitorCommand,
-    OverviewAction, ThemeCommand, WallpaperCommand, bind_listener, socket_path_for_display,
+    CaptureAction, ControlRequest, ControlResponse, DecorationCommand, DpmsAction, InputCommand,
+    LockAction, MonitorCommand, NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand,
+    bind_listener, socket_path_for_display,
 };
-use kylver_tokens::WallpaperFit;
+use kylver_tokens::{
+    CursorConfigOverride, KeyboardConfigOverride, MAX_ACCEL_SPEED, MAX_CURSOR_SIZE,
+    MAX_REPEAT_DELAY_MS, MAX_REPEAT_RATE, MAX_SCROLL_FACTOR, MIN_ACCEL_SPEED, MIN_CURSOR_SIZE,
+    MIN_REPEAT_DELAY_MS, MIN_REPEAT_RATE, MIN_SCROLL_FACTOR, PointerConfigOverride,
+    TouchpadConfigOverride, WallpaperFit,
+};
 use serde_json::json;
 use tracing::{debug, info, warn};
 
 use crate::{
     shell_protocol::ShellCommandReply,
+    shell_supervisor::ShellOwnershipMode,
     state::{KylverState, SettingsLaunchOutcome},
 };
 
@@ -89,6 +96,24 @@ pub fn resolve_control_socket_path(explicit: Option<&Path>, wayland_display: &st
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     socket_path_for_display(runtime_dir.as_deref(), Some(wayland_display))
+}
+
+fn accept_peer_if_authorized(
+    socket_path: &Path,
+    stream: UnixStream,
+    verifier: impl FnOnce(&UnixStream) -> Result<u32, kylver_protocol::ipc::IpcError>,
+) -> Option<UnixStream> {
+    match verifier(&stream) {
+        Ok(_uid) => Some(stream),
+        Err(err) => {
+            warn!(
+                path = %socket_path.display(),
+                error = %err,
+                "rejecting control IPC connection from unauthorized peer UID"
+            );
+            None
+        }
+    }
 }
 
 /// Non-blocking Unix domain socket server implementing the `kylverctl` JSON-line control plane.
@@ -164,24 +189,32 @@ impl IpcServer {
     pub fn poll(&mut self, state: &mut KylverState) -> bool {
         let mut handled_any = false;
         let now = Instant::now();
+        let _ = state.poll_session_lock();
 
         // 1. Resolve completed shell_reply events first.
         for reply in state.shell.take_shell_replies() {
             if let Some(pending) = self.pending_replies.remove(&reply.seq) {
-                let response = format_shell_reply(&reply);
+                let response = if state.core.is_locked() {
+                    ControlResponse::err("session is locked")
+                } else {
+                    format_shell_reply(&reply)
+                };
                 self.enqueue_response(pending.stream, &response, now);
                 handled_any = true;
             }
         }
 
-        // 2. Fail pending relayed commands cleanly if kylver-shell disconnected or timed out.
+        // 2. Fail pending relayed commands cleanly if locked, kylver-shell disconnected, or timed out.
         if !self.pending_replies.is_empty() {
+            let locked = state.core.is_locked();
             let shell_connected = state.shell.is_connected();
             let expired: Vec<(u32, &'static str)> = self
                 .pending_replies
                 .iter()
                 .filter_map(|(&seq, pending)| {
-                    if !shell_connected {
+                    if locked {
+                        Some((seq, "session is locked"))
+                    } else if !shell_connected {
                         Some((seq, "kylver-shell disconnected"))
                     } else if now >= pending.deadline {
                         Some((seq, "timed out waiting for kylver-shell reply"))
@@ -202,6 +235,13 @@ impl IpcServer {
         loop {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
+                    let Some(stream) = accept_peer_if_authorized(
+                        &self.socket_path,
+                        stream,
+                        kylver_protocol::ipc::verify_peer_uid,
+                    ) else {
+                        continue;
+                    };
                     if let Err(err) = stream.set_nonblocking(true) {
                         debug!(error = %err, "failed to set accepted IPC client non-blocking");
                         continue;
@@ -440,10 +480,28 @@ fn format_shell_reply(reply: &ShellCommandReply) -> ControlResponse {
 }
 
 fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchOutcome {
+    if state.core.is_locked()
+        && !matches!(
+            request,
+            ControlRequest::Ping
+                | ControlRequest::Status
+                | ControlRequest::Lock { .. }
+                | ControlRequest::Dpms { .. }
+                | ControlRequest::Input {
+                    command: InputCommand::LayoutGet
+                        | InputCommand::LayoutNext
+                        | InputCommand::LayoutPrev
+                        | InputCommand::LayoutSet { .. }
+                }
+        )
+    {
+        return DispatchOutcome::Immediate(ControlResponse::err("session is locked"));
+    }
+
     match request {
         ControlRequest::Ping => DispatchOutcome::Immediate(ControlResponse::ok("pong")),
         ControlRequest::Status => {
-            let snapshot = state.compositor_snapshot();
+            let snapshot = state.public_compositor_snapshot();
             match serde_json::to_value(&snapshot) {
                 Ok(data) => DispatchOutcome::Immediate(ControlResponse::ok_data("status", data)),
                 Err(err) => DispatchOutcome::Immediate(ControlResponse::err(format!(
@@ -680,6 +738,20 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
             args,
         } => relay_shell_command(state, &target, &action, &args),
         ControlRequest::ShellReload => relay_shell_command(state, "shell", "reload", &[]),
+        ControlRequest::ShellRestart => match state.shell_ownership_mode {
+            ShellOwnershipMode::CompositorOwned => {
+                state.pending_shell_restart = true;
+                DispatchOutcome::Immediate(ControlResponse::ok("kylver-shell restarted"))
+            }
+            ShellOwnershipMode::ExternalSystemd => {
+                DispatchOutcome::Immediate(ControlResponse::err(
+                    "shell is managed externally by systemd; run `systemctl --user restart kylver-shell.service`",
+                ))
+            }
+            ShellOwnershipMode::Disabled => DispatchOutcome::Immediate(ControlResponse::err(
+                "kylver-shell is disabled (--no-shell)",
+            )),
+        },
         ControlRequest::Settings { page } => {
             let clean_page = page
                 .as_deref()
@@ -748,9 +820,429 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                 Err(err) => DispatchOutcome::Immediate(ControlResponse::err(err)),
             },
         },
+        ControlRequest::NightLight { command } => {
+            DispatchOutcome::Immediate(handle_night_light_command(state, command))
+        }
+        ControlRequest::Lock { action } => {
+            let resp = match action {
+                LockAction::Lock => {
+                    state.dispatch(Action::LockSession);
+                    ControlResponse::ok_data(
+                        "session lock requested",
+                        json!({
+                            "locked": state.core.is_locked(),
+                            "phase": state.core.session_lock_phase().as_str(),
+                            "secure": state.is_session_lock_secure(),
+                            "dpms_on": state.core.is_dpms_on(),
+                        }),
+                    )
+                }
+                LockAction::Status => ControlResponse::ok_data(
+                    "lock-status",
+                    json!({
+                        "locked": state.core.is_locked(),
+                        "phase": state.core.session_lock_phase().as_str(),
+                        "secure": state.is_session_lock_secure(),
+                        "dpms_on": state.core.is_dpms_on(),
+                    }),
+                ),
+                LockAction::Wake => {
+                    state.dispatch(Action::SetDpms(DpmsMode::On));
+                    ControlResponse::ok_data(
+                        "displays woken",
+                        json!({
+                            "locked": state.core.is_locked(),
+                            "phase": state.core.session_lock_phase().as_str(),
+                            "secure": state.is_session_lock_secure(),
+                            "dpms_on": state.core.is_dpms_on(),
+                        }),
+                    )
+                }
+            };
+            DispatchOutcome::Immediate(resp)
+        }
+        ControlRequest::Dpms { action, output } => {
+            let resp = match action {
+                DpmsAction::On => {
+                    state.request_dpms(DpmsMode::On, output.clone());
+                    ControlResponse::ok_data(
+                        "dpms on",
+                        json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
+                    )
+                }
+                DpmsAction::Off => {
+                    state.request_dpms(DpmsMode::Off, output.clone());
+                    ControlResponse::ok_data(
+                        "dpms off",
+                        json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
+                    )
+                }
+                DpmsAction::Toggle => {
+                    state.request_dpms(DpmsMode::Toggle, output.clone());
+                    ControlResponse::ok_data(
+                        "dpms toggled",
+                        json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
+                    )
+                }
+                DpmsAction::Status => ControlResponse::ok_data(
+                    "dpms-status",
+                    json!({ "dpms_on": state.core.is_dpms_on(), "output": output }),
+                ),
+            };
+            DispatchOutcome::Immediate(resp)
+        }
+        ControlRequest::Input { command } => {
+            DispatchOutcome::Immediate(handle_input_command(state, command))
+        }
         ControlRequest::Quit => {
             state.dispatch(Action::Quit);
             DispatchOutcome::Immediate(ControlResponse::ok("Compositor shutdown requested"))
+        }
+    }
+}
+
+fn validate_accel_speed(value: Option<f64>) -> Result<(), String> {
+    if let Some(v) = value
+        && (!v.is_finite() || !(MIN_ACCEL_SPEED..=MAX_ACCEL_SPEED).contains(&v))
+    {
+        return Err(format!(
+            "accel_speed {v} out of range ({MIN_ACCEL_SPEED}..={MAX_ACCEL_SPEED})"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_scroll_factor(value: Option<f64>) -> Result<(), String> {
+    if let Some(v) = value
+        && (!v.is_finite() || !(MIN_SCROLL_FACTOR..=MAX_SCROLL_FACTOR).contains(&v))
+    {
+        return Err(format!(
+            "scroll_factor {v} out of range ({MIN_SCROLL_FACTOR}..={MAX_SCROLL_FACTOR})"
+        ));
+    }
+    Ok(())
+}
+
+fn handle_input_command(state: &mut KylverState, command: InputCommand) -> ControlResponse {
+    match command {
+        InputCommand::Status => {
+            let input = state.public_compositor_snapshot().input;
+            match serde_json::to_value(&input) {
+                Ok(data) => ControlResponse::ok_data("input-status", data),
+                Err(err) => {
+                    ControlResponse::err(format!("failed to serialize input status: {err}"))
+                }
+            }
+        }
+        InputCommand::Devices => {
+            let devices = state.public_compositor_snapshot().input.devices;
+            match serde_json::to_value(&devices) {
+                Ok(data) => ControlResponse::ok_data("input-devices", data),
+                Err(err) => {
+                    ControlResponse::err(format!("failed to serialize input devices: {err}"))
+                }
+            }
+        }
+        InputCommand::LayoutGet => {
+            let keyboard = state.public_compositor_snapshot().input.keyboard;
+            match serde_json::to_value(&keyboard) {
+                Ok(data) => ControlResponse::ok_data("keyboard-layout", data),
+                Err(err) => {
+                    ControlResponse::err(format!("failed to serialize keyboard layout: {err}"))
+                }
+            }
+        }
+        InputCommand::LayoutNext => {
+            state.dispatch(Action::CycleKeyboardLayout { delta: 1 });
+            let kb = state.public_compositor_snapshot().input.keyboard;
+            let msg = format!(
+                "Active layout: {} [{}] (index {})",
+                kb.active_name, kb.active_short_code, kb.active_index
+            );
+            match serde_json::to_value(&kb) {
+                Ok(data) => ControlResponse::ok_data(msg, data),
+                Err(err) => {
+                    ControlResponse::err(format!("failed to serialize keyboard layout: {err}"))
+                }
+            }
+        }
+        InputCommand::LayoutPrev => {
+            state.dispatch(Action::CycleKeyboardLayout { delta: -1 });
+            let kb = state.public_compositor_snapshot().input.keyboard;
+            let msg = format!(
+                "Active layout: {} [{}] (index {})",
+                kb.active_name, kb.active_short_code, kb.active_index
+            );
+            match serde_json::to_value(&kb) {
+                Ok(data) => ControlResponse::ok_data(msg, data),
+                Err(err) => {
+                    ControlResponse::err(format!("failed to serialize keyboard layout: {err}"))
+                }
+            }
+        }
+        InputCommand::LayoutSet { target } => match state.set_keyboard_layout_by_target(&target) {
+            Ok(kb) => {
+                let msg = format!(
+                    "Active layout: {} [{}] (index {})",
+                    kb.active_name, kb.active_short_code, kb.active_index
+                );
+                match serde_json::to_value(&kb) {
+                    Ok(data) => ControlResponse::ok_data(msg, data),
+                    Err(err) => {
+                        ControlResponse::err(format!("failed to serialize keyboard layout: {err}"))
+                    }
+                }
+            }
+            Err(err) => ControlResponse::err(err),
+        },
+        InputCommand::Reload => match state.reload_input_config() {
+            Ok(_changed) => {
+                let input = state.public_compositor_snapshot().input;
+                match serde_json::to_value(&input) {
+                    Ok(data) => ControlResponse::ok_data("Input configuration reloaded", data),
+                    Err(err) => {
+                        ControlResponse::err(format!("failed to serialize input status: {err}"))
+                    }
+                }
+            }
+            Err(err) => ControlResponse::err(format!("failed to reload input.toml: {err}")),
+        },
+        InputCommand::KeyboardSet {
+            layout,
+            variant,
+            model,
+            options,
+            repeat_delay,
+            repeat_rate,
+        } => {
+            if let Some(delay) = repeat_delay
+                && !(MIN_REPEAT_DELAY_MS..=MAX_REPEAT_DELAY_MS).contains(&delay)
+            {
+                return ControlResponse::err(format!(
+                    "repeat_delay {delay} out of range ({MIN_REPEAT_DELAY_MS}..={MAX_REPEAT_DELAY_MS})"
+                ));
+            }
+            if let Some(rate) = repeat_rate
+                && !(MIN_REPEAT_RATE..=MAX_REPEAT_RATE).contains(&rate)
+            {
+                return ControlResponse::err(format!(
+                    "repeat_rate {rate} out of range ({MIN_REPEAT_RATE}..={MAX_REPEAT_RATE})"
+                ));
+            }
+
+            // Validate and live-compile the proposed XKB configuration before persisting so an
+            // invalid layout or model never corrupts `~/.config/kylver/input.toml`.
+            let prev_keyboard = state.input_config().keyboard;
+            let mut candidate = prev_keyboard.clone();
+            if let Some(ref v) = layout {
+                candidate.layout = v.trim().to_owned();
+            }
+            if let Some(ref v) = variant {
+                candidate.variant = v.trim().to_owned();
+            }
+            if let Some(ref v) = model {
+                candidate.model = v.trim().to_owned();
+            }
+            if let Some(ref v) = options {
+                candidate.options = v.trim().to_owned();
+            }
+            if let Some(v) = repeat_delay {
+                candidate.repeat_delay = v;
+            }
+            if let Some(v) = repeat_rate {
+                candidate.repeat_rate = v;
+            }
+            if let Err(err) = state.apply_keyboard_config_live(&candidate) {
+                return ControlResponse::err(err);
+            }
+
+            match state.update_input_override(|ov| {
+                let kb = ov
+                    .keyboard
+                    .get_or_insert_with(KeyboardConfigOverride::default);
+                if let Some(v) = layout {
+                    kb.layout = Some(v);
+                }
+                if let Some(v) = variant {
+                    kb.variant = Some(v);
+                }
+                if let Some(v) = model {
+                    kb.model = Some(v);
+                }
+                if let Some(v) = options {
+                    kb.options = Some(v);
+                }
+                if let Some(v) = repeat_delay {
+                    kb.repeat_delay = Some(v);
+                }
+                if let Some(v) = repeat_rate {
+                    kb.repeat_rate = Some(v);
+                }
+            }) {
+                Ok(_) => {
+                    let kb = state.public_compositor_snapshot().input.keyboard;
+                    match serde_json::to_value(&kb) {
+                        Ok(data) => ControlResponse::ok_data("Keyboard settings updated", data),
+                        Err(err) => ControlResponse::err(format!(
+                            "failed to serialize keyboard layout: {err}"
+                        )),
+                    }
+                }
+                Err(err) => {
+                    // Roll back live XKB state so live and persisted configs never drift.
+                    let _ = state.apply_keyboard_config_live(&prev_keyboard);
+                    ControlResponse::err(format!("failed to persist input.toml: {err}"))
+                }
+            }
+        }
+        InputCommand::TouchpadSet {
+            tap,
+            tap_button_map,
+            natural_scroll,
+            click_method,
+            scroll_method,
+            dwt,
+            accel_speed,
+            accel_profile,
+            middle_emulation,
+            left_handed,
+            scroll_factor,
+        } => {
+            if let Err(err) = validate_accel_speed(accel_speed) {
+                return ControlResponse::err(err);
+            }
+            if let Err(err) = validate_scroll_factor(scroll_factor) {
+                return ControlResponse::err(err);
+            }
+            match state.update_input_override(|ov| {
+                let tp = ov
+                    .touchpad
+                    .get_or_insert_with(TouchpadConfigOverride::default);
+                if let Some(v) = tap {
+                    tp.tap = Some(v);
+                }
+                if let Some(v) = tap_button_map {
+                    tp.tap_button_map = Some(v);
+                }
+                if let Some(v) = natural_scroll {
+                    tp.natural_scroll = Some(v);
+                }
+                if let Some(v) = click_method {
+                    tp.click_method = Some(v);
+                }
+                if let Some(v) = scroll_method {
+                    tp.scroll_method = Some(v);
+                }
+                if let Some(v) = dwt {
+                    tp.dwt = Some(v);
+                }
+                if let Some(v) = accel_speed {
+                    tp.accel_speed = Some(v);
+                }
+                if let Some(v) = accel_profile {
+                    tp.accel_profile = Some(v);
+                }
+                if let Some(v) = middle_emulation {
+                    tp.middle_emulation = Some(v);
+                }
+                if let Some(v) = left_handed {
+                    tp.left_handed = Some(v);
+                }
+                if let Some(v) = scroll_factor {
+                    tp.scroll_factor = Some(v);
+                }
+            }) {
+                Ok(snap) => match serde_json::to_value(&snap.config.touchpad) {
+                    Ok(data) => ControlResponse::ok_data("Touchpad settings updated", data),
+                    Err(err) => {
+                        ControlResponse::err(format!("failed to serialize touchpad config: {err}"))
+                    }
+                },
+                Err(err) => ControlResponse::err(format!("failed to persist input.toml: {err}")),
+            }
+        }
+        InputCommand::PointerSet {
+            accel_speed,
+            accel_profile,
+            natural_scroll,
+            left_handed,
+            middle_emulation,
+            scroll_factor,
+        } => {
+            if let Err(err) = validate_accel_speed(accel_speed) {
+                return ControlResponse::err(err);
+            }
+            if let Err(err) = validate_scroll_factor(scroll_factor) {
+                return ControlResponse::err(err);
+            }
+            match state.update_input_override(|ov| {
+                let ptr = ov
+                    .pointer
+                    .get_or_insert_with(PointerConfigOverride::default);
+                if let Some(v) = accel_speed {
+                    ptr.accel_speed = Some(v);
+                }
+                if let Some(v) = accel_profile {
+                    ptr.accel_profile = Some(v);
+                }
+                if let Some(v) = natural_scroll {
+                    ptr.natural_scroll = Some(v);
+                }
+                if let Some(v) = left_handed {
+                    ptr.left_handed = Some(v);
+                }
+                if let Some(v) = middle_emulation {
+                    ptr.middle_emulation = Some(v);
+                }
+                if let Some(v) = scroll_factor {
+                    ptr.scroll_factor = Some(v);
+                }
+            }) {
+                Ok(snap) => match serde_json::to_value(&snap.config.pointer) {
+                    Ok(data) => ControlResponse::ok_data("Pointer settings updated", data),
+                    Err(err) => {
+                        ControlResponse::err(format!("failed to serialize pointer config: {err}"))
+                    }
+                },
+                Err(err) => ControlResponse::err(format!("failed to persist input.toml: {err}")),
+            }
+        }
+        InputCommand::CursorSet { theme, size } => {
+            if let Some(ref raw_theme) = theme {
+                let trimmed = raw_theme.trim();
+                if !trimmed.is_empty() && !crate::xwayland::is_valid_cursor_theme(trimmed) {
+                    return ControlResponse::err(
+                        "invalid cursor theme name (must be <= 128 bytes and contain no control characters, '=', '/', '\\', or '.'/'..')",
+                    );
+                }
+            }
+            if let Some(sz) = size
+                && !(MIN_CURSOR_SIZE..=MAX_CURSOR_SIZE).contains(&sz)
+            {
+                return ControlResponse::err(format!(
+                    "cursor size {sz} out of range ({MIN_CURSOR_SIZE}..={MAX_CURSOR_SIZE})"
+                ));
+            }
+            match state.update_input_override(|ov| {
+                let cur = ov.cursor.get_or_insert_with(CursorConfigOverride::default);
+                if let Some(v) = theme {
+                    cur.theme = Some(v.trim().to_owned());
+                }
+                if let Some(v) = size {
+                    cur.size = Some(v);
+                }
+            }) {
+                Ok(_) => {
+                    let cursor = state.public_compositor_snapshot().input.cursor;
+                    match serde_json::to_value(&cursor) {
+                        Ok(data) => ControlResponse::ok_data("Cursor settings updated", data),
+                        Err(err) => ControlResponse::err(format!(
+                            "failed to serialize cursor snapshot: {err}"
+                        )),
+                    }
+                }
+                Err(err) => ControlResponse::err(format!("failed to persist input.toml: {err}")),
+            }
         }
     }
 }
@@ -1006,25 +1498,40 @@ fn handle_wallpaper_command(state: &mut KylverState, command: WallpaperCommand) 
 fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> ControlResponse {
     match command {
         MonitorCommand::List => {
-            let outputs = vec![state.output_info.clone()];
+            let outputs = state.ordered_output_summaries();
             match serde_json::to_value(&outputs) {
                 Ok(data) => ControlResponse::ok_data("monitors", data),
                 Err(err) => ControlResponse::err(format!("failed to serialize monitors: {err}")),
             }
         }
         MonitorCommand::Get { name } => {
-            if let Some(ref requested) = name
+            let outputs = state.ordered_output_summaries();
+            let target = if let Some(ref requested) = name
                 && !requested.trim().is_empty()
-                && requested.trim() != state.output_info.name
             {
-                return ControlResponse::err(format!(
-                    "unknown monitor `{}` (connected: {})",
-                    requested.trim(),
-                    state.output_info.name
-                ));
-            }
-            match serde_json::to_value(&state.output_info) {
-                Ok(data) => ControlResponse::ok_data(state.output_info.name.clone(), data),
+                let trimmed = requested.trim();
+                match outputs.into_iter().find(|out| out.name == trimmed) {
+                    Some(found) => found,
+                    None => {
+                        return ControlResponse::err(format!(
+                            "unknown monitor `{trimmed}` (connected: {})",
+                            state.outputs.connected_names().join(", ")
+                        ));
+                    }
+                }
+            } else {
+                match outputs
+                    .iter()
+                    .find(|out| out.focused)
+                    .or_else(|| outputs.first())
+                    .cloned()
+                {
+                    Some(found) => found,
+                    None => return ControlResponse::err("no connected monitors"),
+                }
+            };
+            match serde_json::to_value(&target) {
+                Ok(data) => ControlResponse::ok_data(target.name, data),
                 Err(err) => ControlResponse::err(format!("failed to serialize monitor: {err}")),
             }
         }
@@ -1038,6 +1545,7 @@ fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> C
             x,
             y,
             mirror_of,
+            enabled,
         } => match state.apply_monitor_set(
             &name,
             width,
@@ -1048,17 +1556,23 @@ fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> C
             x,
             y,
             mirror_of,
+            enabled,
         ) {
             Ok(updated) => match serde_json::to_value(&updated) {
                 Ok(data) => ControlResponse::ok_data(
                     format!(
-                        "Monitor {} set to {}x{}@{:.2}Hz (scale {:.2}x, rot {}°)",
+                        "Monitor {} set to {}x{}@{:.2}Hz (scale {:.2}x, rot {}°, {})",
                         updated.name,
                         updated.width,
                         updated.height,
                         f64::from(updated.refresh_mhz) / 1000.0,
                         f64::from(updated.scale_120) / 120.0,
                         u16::from(updated.transform % 4) * 90,
+                        if updated.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
                     ),
                     data,
                 ),
@@ -1066,6 +1580,31 @@ fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> C
             },
             Err(err) => ControlResponse::err(err),
         },
+    }
+}
+
+fn handle_night_light_command(
+    state: &mut KylverState,
+    command: NightLightCommand,
+) -> ControlResponse {
+    let is_get = matches!(command, NightLightCommand::Get);
+    let snapshot = match state.apply_night_light_command(command) {
+        Ok(snap) => snap,
+        Err(err) => return ControlResponse::err(err),
+    };
+    let message = if is_get {
+        "night-light".to_owned()
+    } else if snapshot.enabled {
+        format!(
+            "Night Light enabled ({}K, mode: {})",
+            snapshot.target_night_kelvin, snapshot.mode
+        )
+    } else {
+        format!("Night Light disabled (mode: {})", snapshot.mode)
+    };
+    match serde_json::to_value(&snapshot) {
+        Ok(data) => ControlResponse::ok_data(message, data),
+        Err(err) => ControlResponse::err(format!("failed to serialize night-light status: {err}")),
     }
 }
 
@@ -1193,8 +1732,15 @@ mod tests {
             assert_eq!(trigger("Mod+Shift+F", ctx), vec![Action::ToggleFullscreen]);
             assert_eq!(trigger("Mod+V", ctx), vec![Action::ToggleFocusedFloating]);
             assert_eq!(
-                trigger("Mod+Shift+V", ctx),
+                trigger("Mod+Ctrl+V", ctx),
                 vec![Action::SwitchFocusBetweenFloatingAndTiling]
+            );
+            assert_eq!(
+                trigger("Mod+Shift+V", ctx),
+                vec![Action::OpenShellModal {
+                    modal_id: "kylver.clipboard".to_owned(),
+                    args_json: None,
+                }]
             );
             assert_eq!(
                 trigger("Mod+Prior", ctx),
@@ -1236,14 +1782,25 @@ mod tests {
                 }]
             );
             assert_eq!(trigger("Mod+1", ctx), vec![Action::SwitchWorkspace(1)]);
+            assert_eq!(trigger("Mod+9", ctx), vec![Action::SwitchWorkspace(9)]);
             assert_eq!(
                 trigger("Mod+Shift+3", ctx),
                 vec![Action::MoveFocusedToWorkspace(3)]
             );
+            assert_eq!(
+                trigger("Mod+Shift+9", ctx),
+                vec![Action::MoveFocusedToWorkspace(9)]
+            );
             assert_eq!(trigger("Mod+Tab", ctx), vec![Action::FocusNext]);
             assert_eq!(trigger("Mod+Shift+Tab", ctx), vec![Action::FocusPrev]);
             assert_eq!(trigger("Mod+Shift+Return", ctx), vec![Action::SwapMaster]);
-            assert_eq!(trigger("Mod+Shift+E", ctx), vec![Action::Quit]);
+            assert_eq!(
+                trigger("Mod+Shift+E", ctx),
+                vec![Action::OpenShellModal {
+                    modal_id: "menu.confirm".to_owned(),
+                    args_json: Some(r#"{"action":"logout"}"#.to_owned()),
+                }]
+            );
         }
 
         // Layout-aware arrows & Mod+F
@@ -1744,7 +2301,7 @@ mod tests {
         );
         assert_eq!(
             settings_socket_path_with(None),
-            PathBuf::from("/tmp/kylver-settings.sock")
+            kylver_protocol::ipc::private_fallback_runtime_dir().join("kylver-settings.sock")
         );
 
         let display: Display<KylverState> = Display::new().expect("create Wayland display");
@@ -1825,5 +2382,946 @@ mod tests {
         let decoded: serde_json::Value =
             serde_json::from_str(received.trim()).expect("valid focus JSON");
         assert_eq!(decoded, json!({ "op": "focus", "page": "notifications" }));
+    }
+
+    #[test]
+    fn shell_restart_request_dispatches_across_all_ownership_modes() {
+        use kylver_core::Size;
+        use smithay::reexports::wayland_server::Display;
+
+        use crate::shell_supervisor::SupervisorStatus;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-shell-restart-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // 1. Disabled mode refuses restart and does not queue a pending restart.
+        state.sync_shell_supervisor_telemetry(
+            ShellOwnershipMode::Disabled,
+            SupervisorStatus::Disabled,
+            0,
+        );
+        let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+            handle_request(&mut state, ControlRequest::ShellRestart)
+        else {
+            panic!("expected Err response for ShellRestart in Disabled mode");
+        };
+        assert_eq!(message, "kylver-shell is disabled (--no-shell)");
+        assert!(!state.pending_shell_restart);
+
+        // 2. ExternalSystemd mode returns a clear systemctl hint and does not queue a restart.
+        state.sync_shell_supervisor_telemetry(
+            ShellOwnershipMode::ExternalSystemd,
+            SupervisorStatus::External,
+            0,
+        );
+        let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+            handle_request(&mut state, ControlRequest::ShellRestart)
+        else {
+            panic!("expected Err response for ShellRestart in ExternalSystemd mode");
+        };
+        assert_eq!(
+            message,
+            "shell is managed externally by systemd; run `systemctl --user restart kylver-shell.service`"
+        );
+        assert!(!state.pending_shell_restart);
+
+        // 3. CompositorOwned mode queues `pending_shell_restart` and responds Ok.
+        state.sync_shell_supervisor_telemetry(
+            ShellOwnershipMode::CompositorOwned,
+            SupervisorStatus::Idle,
+            0,
+        );
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, .. }) =
+            handle_request(&mut state, ControlRequest::ShellRestart)
+        else {
+            panic!("expected Ok response for ShellRestart in CompositorOwned mode");
+        };
+        assert_eq!(message.as_deref(), Some("kylver-shell restarted"));
+        assert!(state.take_pending_shell_restart());
+        assert!(!state.take_pending_shell_restart());
+    }
+
+    #[test]
+    fn session_lock_gates_mutating_ipc_and_redacts_status() {
+        use kylver_core::{SessionLockPhase, Size};
+        use kylver_protocol::ipc::{BarAction, CompositorSnapshot, LauncherAction};
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-lock-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let win_id = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: win_id });
+        state.dispatch(Action::WindowMetadataChanged {
+            id: win_id,
+            app_id: "org.example.Secret".to_owned(),
+            title: "Sensitive Document".to_owned(),
+        });
+
+        // 1. Unlocked Status includes window summaries and reports locked == false.
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(unlocked_data),
+            ..
+        }) = handle_request(&mut state, ControlRequest::Status)
+        else {
+            panic!("expected Ok Status when unlocked");
+        };
+        let unlocked_snap: CompositorSnapshot =
+            serde_json::from_value(unlocked_data).expect("decode unlocked snapshot");
+        assert!(!unlocked_snap.locked);
+        assert!(unlocked_snap.dpms_on);
+        assert_eq!(unlocked_snap.windows.len(), 1);
+        assert_eq!(unlocked_snap.focused_window_id, Some(win_id.0));
+
+        // 2. Request Lock via IPC -> transitions to Locking.
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(lock_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Lock {
+                action: LockAction::Lock,
+            },
+        )
+        else {
+            panic!("expected Ok Lock response");
+        };
+        assert_eq!(lock_data["locked"], json!(true));
+        assert_eq!(lock_data["phase"], json!("locking"));
+        assert_eq!(lock_data["secure"], json!(false));
+        assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
+
+        // 3. Ping, redacted Status, Lock::{Status, Wake}, and Dpms::{Off, On, Toggle, Status} remain allowed.
+        let DispatchOutcome::Immediate(ControlResponse::Ok { message, .. }) =
+            handle_request(&mut state, ControlRequest::Ping)
+        else {
+            panic!("Ping must remain allowed while locked");
+        };
+        assert_eq!(message.as_deref(), Some("pong"));
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(locked_status_data),
+            ..
+        }) = handle_request(&mut state, ControlRequest::Status)
+        else {
+            panic!("Status must remain allowed while locked");
+        };
+        let locked_snap: CompositorSnapshot =
+            serde_json::from_value(locked_status_data).expect("decode locked snapshot");
+        assert!(locked_snap.locked);
+        assert!(
+            locked_snap.windows.is_empty(),
+            "locked Status must redact windows list"
+        );
+        assert!(locked_snap.focused_window_id.is_none());
+        assert!(locked_snap.overview.is_none());
+        assert!(
+            locked_snap.input.devices.is_empty(),
+            "locked Status must redact connected input devices"
+        );
+        assert!(
+            state.public_compositor_snapshot().input.devices.is_empty(),
+            "public_compositor_snapshot must redact connected input devices while locked"
+        );
+
+        // Safe keyboard layout query/switch commands remain allowed while locked so users can pick
+        // their XKB layout when entering their lock password.
+        for allowed_input_cmd in [
+            InputCommand::LayoutGet,
+            InputCommand::LayoutNext,
+            InputCommand::LayoutPrev,
+            InputCommand::LayoutSet {
+                target: "0".to_owned(),
+            },
+        ] {
+            let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+                &mut state,
+                ControlRequest::Input {
+                    command: allowed_input_cmd.clone(),
+                },
+            ) else {
+                panic!("{allowed_input_cmd:?} must remain allowed while locked");
+            };
+        }
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(lock_status_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Lock {
+                action: LockAction::Status,
+            },
+        )
+        else {
+            panic!("Lock::Status must remain allowed while locked");
+        };
+        assert_eq!(lock_status_data["locked"], json!(true));
+        assert_eq!(lock_status_data["phase"], json!("locking"));
+        assert_eq!(lock_status_data["secure"], json!(false));
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(dpms_off),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Dpms {
+                action: DpmsAction::Off,
+                output: None,
+            },
+        )
+        else {
+            panic!("Dpms::Off must remain allowed while locked");
+        };
+        assert_eq!(dpms_off["dpms_on"], json!(false));
+        assert!(!state.core.is_dpms_on());
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(wake_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Lock {
+                action: LockAction::Wake,
+            },
+        )
+        else {
+            panic!("Lock::Wake must remain allowed while locked");
+        };
+        assert_eq!(wake_data["dpms_on"], json!(true));
+        assert_eq!(wake_data["locked"], json!(true));
+        assert!(state.core.is_dpms_on());
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(dpms_toggle),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Dpms {
+                action: DpmsAction::Toggle,
+                output: Some("DP-1".to_owned()),
+            },
+        )
+        else {
+            panic!("Dpms::Toggle must remain allowed while locked");
+        };
+        assert_eq!(dpms_toggle["dpms_on"], json!(false));
+        assert_eq!(dpms_toggle["output"], json!("DP-1"));
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(dpms_on),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Dpms {
+                action: DpmsAction::On,
+                output: None,
+            },
+        )
+        else {
+            panic!("Dpms::On must remain allowed while locked");
+        };
+        assert_eq!(dpms_on["dpms_on"], json!(true));
+
+        // 4. Every non-allowlisted request is rejected with "session is locked" in both Locking
+        //    and LockedCrashed phases.
+        for phase_transition in [None, Some(Action::SessionLockCrashed)] {
+            if let Some(act) = phase_transition {
+                state.dispatch(act);
+                assert_eq!(
+                    state.core.session_lock_phase(),
+                    SessionLockPhase::LockedCrashed
+                );
+            }
+            let blocked_requests = vec![
+                ControlRequest::SwitchWorkspace { id: 2 },
+                ControlRequest::LayoutList,
+                ControlRequest::LayoutGet,
+                ControlRequest::LayoutSet {
+                    id: "kylver.master".to_owned(),
+                },
+                ControlRequest::LayoutCycle,
+                ControlRequest::LayoutCommand {
+                    command: "swap".to_owned(),
+                    args: BTreeMap::new(),
+                },
+                ControlRequest::Overview {
+                    action: OverviewAction::Toggle,
+                },
+                ControlRequest::WindowList,
+                ControlRequest::WindowFocus { id: win_id.0 },
+                ControlRequest::WindowClose { id: Some(win_id.0) },
+                ControlRequest::WindowToggleFloat { id: Some(win_id.0) },
+                ControlRequest::Theme {
+                    command: ThemeCommand::Get,
+                },
+                ControlRequest::Decoration {
+                    command: DecorationCommand::Get,
+                },
+                ControlRequest::Wallpaper {
+                    command: WallpaperCommand::Get,
+                },
+                ControlRequest::Monitor {
+                    command: MonitorCommand::List,
+                },
+                ControlRequest::Launcher {
+                    action: LauncherAction::Toggle,
+                    route: None,
+                    item_id: None,
+                },
+                ControlRequest::Bar {
+                    action: BarAction::Toggle,
+                },
+                ControlRequest::ShellList,
+                ControlRequest::ShellShow {
+                    id: "bar".to_owned(),
+                },
+                ControlRequest::ShellHide {
+                    id: "bar".to_owned(),
+                },
+                ControlRequest::ShellToggle {
+                    id: "bar".to_owned(),
+                },
+                ControlRequest::ShellDispatch {
+                    target: "bar".to_owned(),
+                    action: "ping".to_owned(),
+                    args: Vec::new(),
+                },
+                ControlRequest::ShellReload,
+                ControlRequest::ShellRestart,
+                ControlRequest::Settings { page: None },
+                ControlRequest::WorkflowReload,
+                ControlRequest::Capture {
+                    action: CaptureAction::Status,
+                },
+                ControlRequest::NightLight {
+                    command: NightLightCommand::Get,
+                },
+                ControlRequest::Input {
+                    command: InputCommand::Status,
+                },
+                ControlRequest::Input {
+                    command: InputCommand::Devices,
+                },
+                ControlRequest::Input {
+                    command: InputCommand::Reload,
+                },
+                ControlRequest::Input {
+                    command: InputCommand::KeyboardSet {
+                        layout: Some("us".to_owned()),
+                        variant: None,
+                        model: None,
+                        options: None,
+                        repeat_delay: None,
+                        repeat_rate: None,
+                    },
+                },
+                ControlRequest::Input {
+                    command: InputCommand::TouchpadSet {
+                        tap: Some(false),
+                        tap_button_map: None,
+                        natural_scroll: None,
+                        click_method: None,
+                        scroll_method: None,
+                        dwt: None,
+                        accel_speed: None,
+                        accel_profile: None,
+                        middle_emulation: None,
+                        left_handed: None,
+                        scroll_factor: None,
+                    },
+                },
+                ControlRequest::Input {
+                    command: InputCommand::PointerSet {
+                        accel_speed: Some(0.0),
+                        accel_profile: None,
+                        natural_scroll: None,
+                        left_handed: None,
+                        middle_emulation: None,
+                        scroll_factor: None,
+                    },
+                },
+                ControlRequest::Input {
+                    command: InputCommand::CursorSet {
+                        theme: Some("Adwaita".to_owned()),
+                        size: None,
+                    },
+                },
+                ControlRequest::Quit,
+            ];
+            for req in blocked_requests {
+                let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+                    handle_request(&mut state, req)
+                else {
+                    panic!("expected session-locked Err response while locked");
+                };
+                assert_eq!(message, "session is locked");
+            }
+        }
+
+        // 5. Unlock restores normal IPC and unredacted Status.
+        state.dispatch(Action::SessionUnlocked);
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(restored_data),
+            ..
+        }) = handle_request(&mut state, ControlRequest::Status)
+        else {
+            panic!("expected Ok Status after unlock");
+        };
+        let restored_snap: CompositorSnapshot =
+            serde_json::from_value(restored_data).expect("decode restored snapshot");
+        assert!(!restored_snap.locked);
+        assert_eq!(restored_snap.windows.len(), 1);
+    }
+
+    #[test]
+    fn dpms_ipc_forwards_target_output_to_pending_dpms_apply() {
+        use kylver_core::Size;
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ipc-dpms-output-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Dpms {
+                action: DpmsAction::Off,
+                output: Some("DP-1".to_owned()),
+            },
+        ) else {
+            panic!("expected Ok response for DpmsAction::Off");
+        };
+        assert_eq!(
+            state.take_pending_dpms_apply(),
+            Some((false, Some("DP-1".to_owned())))
+        );
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Dpms {
+                action: DpmsAction::On,
+                output: Some("eDP-1".to_owned()),
+            },
+        ) else {
+            panic!("expected Ok response for DpmsAction::On");
+        };
+        assert_eq!(
+            state.take_pending_dpms_apply(),
+            Some((true, Some("eDP-1".to_owned())))
+        );
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Dpms {
+                action: DpmsAction::Toggle,
+                output: Some("HDMI-A-1".to_owned()),
+            },
+        ) else {
+            panic!("expected Ok response for DpmsAction::Toggle");
+        };
+        assert_eq!(
+            state.take_pending_dpms_apply(),
+            Some((false, Some("HDMI-A-1".to_owned())))
+        );
+    }
+
+    #[test]
+    fn peer_uid_enforcement_accepts_same_uid_and_drops_unauthorized_peer() {
+        use std::io::{BufRead, BufReader};
+
+        use kylver_core::Size;
+        use kylver_protocol::ipc::IpcError;
+        use smithay::reexports::wayland_server::Display;
+
+        // 1. Rejection helper drops unauthorized stream immediately so the peer observes EOF.
+        let (server_sock, mut client_sock) = UnixStream::pair().expect("socket pair");
+        let rejected =
+            accept_peer_if_authorized(Path::new("/run/user/1000/kylver.sock"), server_sock, |_| {
+                Err(IpcError::UnauthorizedPeer {
+                    peer_uid: 65_534,
+                    expected_uid: 1000,
+                })
+            });
+        assert!(rejected.is_none());
+        client_sock
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("set read timeout");
+        let mut probe = [0_u8; 8];
+        let n = client_sock.read(&mut probe).expect("peer sees clean EOF");
+        assert_eq!(n, 0, "rejected peer socket must be closed immediately");
+
+        // 2. Real `verify_peer_uid` accepts same-UID socket pair.
+        let (srv_ok, _cli_ok) = UnixStream::pair().expect("socket pair");
+        let accepted = accept_peer_if_authorized(
+            Path::new("/run/user/1000/kylver.sock"),
+            srv_ok,
+            kylver_protocol::ipc::verify_peer_uid,
+        );
+        assert!(accepted.is_some());
+
+        // 3. Live `IpcServer::poll` verifies `SO_PEERCRED` and serves a same-UID Status request.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock_path = tmp.path().join("kylver-peercred.sock");
+        let mut server = IpcServer::bind(sock_path.clone()).expect("bind IpcServer");
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-peercred-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let mut peer = UnixStream::connect(&sock_path).expect("connect to IpcServer");
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let mut req_line = serde_json::to_string(&ControlRequest::Status).expect("encode");
+        req_line.push('\n');
+        peer.write_all(req_line.as_bytes()).expect("write request");
+        peer.flush().expect("flush request");
+
+        for _ in 0..10 {
+            let _ = server.poll(&mut state);
+            if !server.has_active_io() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut reader = BufReader::new(peer);
+        let mut reply_line = String::new();
+        reader.read_line(&mut reply_line).expect("read reply");
+        let resp: ControlResponse =
+            serde_json::from_str(reply_line.trim()).expect("decode ControlResponse");
+        assert!(matches!(resp, ControlResponse::Ok { .. }));
+    }
+
+    #[test]
+    fn input_ipc_round_trip_atomic_persistence_reload_and_lock_policy() {
+        use kylver_protocol::ipc::{InputDeviceSummary, InputSnapshot, KeyboardLayoutSnapshot};
+        use kylver_tokens::{
+            AccelProfile, ClickMethod, InputConfigStore, ScrollMethod, TapButtonMap,
+        };
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("kylver-ipc-input-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let user_input_path = temp_dir.join("input.toml");
+
+        let display = smithay::reexports::wayland_server::Display::<KylverState>::new()
+            .expect("create display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-ipc-input-test".to_owned(),
+            kylver_core::Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+        state.set_input_store(InputConfigStore::load_from_paths(
+            None,
+            Some(user_input_path.clone()),
+        ));
+        let _ = state.take_pending_device_reconfig();
+
+        // Populate a sample device summary so `Devices` and `Status` return structured devices.
+        state.set_input_devices(vec![InputDeviceSummary {
+            sysname: "event4".to_owned(),
+            name: "ELAN Touchscreen".to_owned(),
+            kind: "touch".to_owned(),
+            vendor_id: 0x04f3,
+            product_id: 0x2a1c,
+            tap_supported: false,
+            natural_scroll_supported: false,
+            mapped_output: Some("eDP-1".to_owned()),
+        }]);
+
+        // 1. KeyboardSet persists atomically to `input.toml` and live-applies XKB layouts + repeat.
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(kb_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::KeyboardSet {
+                    layout: Some("us,de,fr".to_owned()),
+                    variant: Some(",nodeadkeys,".to_owned()),
+                    model: Some("pc105".to_owned()),
+                    options: Some("grp:win_space_toggle".to_owned()),
+                    repeat_delay: Some(300),
+                    repeat_rate: Some(45),
+                },
+            },
+        )
+        else {
+            panic!("KeyboardSet must succeed");
+        };
+        let kb: KeyboardLayoutSnapshot = serde_json::from_value(kb_data).expect("decode kb");
+        assert_eq!(kb.layouts.len(), 3);
+        assert_eq!(kb.active_index, 0);
+        assert_eq!(kb.active_short_code, "US");
+        assert_eq!(kb.repeat_delay, 300);
+        assert_eq!(kb.repeat_rate, 45);
+        assert!(
+            user_input_path.is_file(),
+            "input.toml must be written atomically"
+        );
+        let saved_toml = std::fs::read_to_string(&user_input_path).expect("read persisted toml");
+        assert!(saved_toml.contains("layout = \"us,de,fr\""));
+
+        // 2. Invalid XKB layout must fail cleanly WITHOUT corrupting live state or `input.toml`.
+        let DispatchOutcome::Immediate(ControlResponse::Err { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::KeyboardSet {
+                    layout: Some("nonexistent_bogus_layout_xyz".to_owned()),
+                    variant: None,
+                    model: None,
+                    options: None,
+                    repeat_delay: None,
+                    repeat_rate: None,
+                },
+            },
+        ) else {
+            panic!("invalid XKB layout must be rejected");
+        };
+        assert_eq!(state.xkb_runtime.layout_count(), 3);
+        let saved_after_err = std::fs::read_to_string(&user_input_path).expect("read toml");
+        assert!(saved_after_err.contains("layout = \"us,de,fr\""));
+
+        // 3. LayoutNext / LayoutPrev / LayoutSet (by short code, code, and index) + LayoutGet.
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(next_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::LayoutNext,
+            },
+        )
+        else {
+            panic!("LayoutNext must succeed");
+        };
+        let next_kb: KeyboardLayoutSnapshot = serde_json::from_value(next_data).expect("kb");
+        assert_eq!(next_kb.active_index, 1);
+        assert_eq!(next_kb.active_short_code, "DE");
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(fr_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::LayoutSet {
+                    target: "FR".to_owned(),
+                },
+            },
+        )
+        else {
+            panic!("LayoutSet(FR) must succeed");
+        };
+        let fr_kb: KeyboardLayoutSnapshot = serde_json::from_value(fr_data).expect("kb");
+        assert_eq!(fr_kb.active_index, 2);
+        assert_eq!(fr_kb.active_short_code, "FR");
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(prev_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::LayoutPrev,
+            },
+        )
+        else {
+            panic!("LayoutPrev must succeed");
+        };
+        let prev_kb: KeyboardLayoutSnapshot = serde_json::from_value(prev_data).expect("kb");
+        assert_eq!(prev_kb.active_index, 1);
+
+        let DispatchOutcome::Immediate(ControlResponse::Err { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::LayoutSet {
+                    target: "unknown-layout".to_owned(),
+                },
+            },
+        ) else {
+            panic!("unknown LayoutSet target must fail");
+        };
+
+        // 4. TouchpadSet, PointerSet, and CursorSet persist and flag device reconfig / cursor gen.
+        let _ = state.take_pending_device_reconfig();
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::TouchpadSet {
+                    tap: Some(false),
+                    tap_button_map: Some(TapButtonMap::Lmr),
+                    natural_scroll: Some(false),
+                    click_method: Some(ClickMethod::ButtonAreas),
+                    scroll_method: Some(ScrollMethod::Edge),
+                    dwt: Some(false),
+                    accel_speed: Some(0.4),
+                    accel_profile: Some(AccelProfile::Flat),
+                    middle_emulation: Some(true),
+                    left_handed: Some(true),
+                    scroll_factor: Some(1.75),
+                },
+            },
+        ) else {
+            panic!("TouchpadSet must succeed");
+        };
+        assert!(state.take_pending_device_reconfig());
+        let tp = state.input_config().touchpad;
+        assert!(!tp.tap);
+        assert_eq!(tp.tap_button_map, TapButtonMap::Lmr);
+        assert_eq!(tp.click_method, ClickMethod::ButtonAreas);
+        assert_eq!(tp.scroll_method, ScrollMethod::Edge);
+        assert!((tp.scroll_factor - 1.75).abs() < 1e-6);
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::PointerSet {
+                    accel_speed: Some(-0.25),
+                    accel_profile: Some(AccelProfile::Flat),
+                    natural_scroll: Some(true),
+                    left_handed: Some(false),
+                    middle_emulation: Some(true),
+                    scroll_factor: Some(2.25),
+                },
+            },
+        ) else {
+            panic!("PointerSet must succeed");
+        };
+        assert!(state.take_pending_device_reconfig());
+        assert!((state.input_config().pointer.scroll_factor - 2.25).abs() < 1e-6);
+
+        let gen_before = state.cursor_generation();
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::CursorSet {
+                    theme: Some("breeze".to_owned()),
+                    size: Some(32),
+                },
+            },
+        ) else {
+            panic!("CursorSet must succeed");
+        };
+        assert_eq!(state.cursor_generation(), gen_before + 1);
+        assert_eq!(state.effective_cursor_config(), ("breeze".to_owned(), 32));
+
+        // 5. Status & Devices reflect live state.
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(status_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::Status,
+            },
+        )
+        else {
+            panic!("Input::Status must succeed");
+        };
+        let input_snap: InputSnapshot = serde_json::from_value(status_data).expect("decode status");
+        assert_eq!(input_snap.cursor.theme, "breeze");
+        assert_eq!(input_snap.cursor.size, 32);
+        assert_eq!(input_snap.keyboard.active_index, 1);
+        assert_eq!(input_snap.devices.len(), 1);
+        assert_eq!(input_snap.devices[0].sysname, "event4");
+
+        // 6. Range validation rejects out-of-bounds values cleanly.
+        for bad_cmd in [
+            InputCommand::KeyboardSet {
+                layout: None,
+                variant: None,
+                model: None,
+                options: None,
+                repeat_delay: Some(10),
+                repeat_rate: None,
+            },
+            InputCommand::TouchpadSet {
+                tap: None,
+                tap_button_map: None,
+                natural_scroll: None,
+                click_method: None,
+                scroll_method: None,
+                dwt: None,
+                accel_speed: Some(2.0),
+                accel_profile: None,
+                middle_emulation: None,
+                left_handed: None,
+                scroll_factor: None,
+            },
+            InputCommand::PointerSet {
+                accel_speed: None,
+                accel_profile: None,
+                natural_scroll: None,
+                left_handed: None,
+                middle_emulation: None,
+                scroll_factor: Some(50.0),
+            },
+            InputCommand::CursorSet {
+                theme: None,
+                size: Some(128),
+            },
+            InputCommand::CursorSet {
+                theme: Some("evil\ntheme".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some("foo=bar".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some("../escape".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some("sub/dir".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some("sub\\dir".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some(".".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some("..".to_owned()),
+                size: None,
+            },
+            InputCommand::CursorSet {
+                theme: Some("a".repeat(129)),
+                size: None,
+            },
+        ] {
+            assert!(
+                matches!(
+                    handle_request(&mut state, ControlRequest::Input { command: bad_cmd }),
+                    DispatchOutcome::Immediate(ControlResponse::Err { .. })
+                ),
+                "out-of-range or invalid IPC input mutation must be rejected"
+            );
+        }
+        assert_eq!(
+            crate::xwayland::sanitize_cursor_theme("bad\nname"),
+            "default"
+        );
+        assert_eq!(
+            crate::xwayland::sanitize_cursor_theme("breeze_cursors"),
+            "breeze_cursors"
+        );
+
+        // 7. External edit on disk + `InputCommand::Reload` applies live.
+        std::fs::write(
+            &user_input_path,
+            "[keyboard]\nlayout = \"us,de\"\n[cursor]\ntheme = \"Adwaita\"\nsize = 48\n",
+        )
+        .expect("write external edit");
+        let gen_pre_reload = state.cursor_generation();
+        let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::Reload,
+            },
+        ) else {
+            panic!("Input::Reload must succeed");
+        };
+        assert_eq!(state.cursor_generation(), gen_pre_reload + 1);
+        assert_eq!(state.effective_cursor_config(), ("Adwaita".to_owned(), 48));
+        assert_eq!(state.xkb_runtime.layout_count(), 2);
+
+        // 8. Lock-screen policy: LayoutGet/Next/Prev/Set remain allowed while locked, while
+        //    Devices/Status/Reload/Set* are strictly denied and public snapshot redacts devices.
+        state.dispatch(Action::LockSession);
+        assert!(state.core.is_locked());
+        assert!(state.public_compositor_snapshot().input.devices.is_empty());
+        assert_eq!(
+            state
+                .public_compositor_snapshot()
+                .input
+                .keyboard
+                .layouts
+                .len(),
+            2
+        );
+
+        let DispatchOutcome::Immediate(ControlResponse::Ok {
+            data: Some(locked_set_data),
+            ..
+        }) = handle_request(
+            &mut state,
+            ControlRequest::Input {
+                command: InputCommand::LayoutSet {
+                    target: "de".to_owned(),
+                },
+            },
+        )
+        else {
+            panic!("LayoutSet(de) must remain allowed while locked");
+        };
+        let locked_kb: KeyboardLayoutSnapshot =
+            serde_json::from_value(locked_set_data).expect("decode locked kb");
+        assert_eq!(locked_kb.active_index, 1);
+        assert_eq!(locked_kb.active_short_code, "DE");
+
+        for denied in [
+            InputCommand::Status,
+            InputCommand::Devices,
+            InputCommand::Reload,
+            InputCommand::CursorSet {
+                theme: Some("breeze".to_owned()),
+                size: Some(24),
+            },
+        ] {
+            let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+                handle_request(&mut state, ControlRequest::Input { command: denied })
+            else {
+                panic!("privileged input command must be denied while locked");
+            };
+            assert_eq!(message, "session is locked");
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

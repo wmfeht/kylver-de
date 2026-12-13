@@ -123,9 +123,40 @@ mod tests {
     #[test]
     fn client_bindings_expose_expected_enums_and_events() {
         use super::client::kylver_shell_manager_v1::{
-            Edge, Event as ManagerEvent, KeyboardInteractivity, PanelLayer, PanelRole,
+            DpmsMode, Edge, Event as ManagerEvent, KeyboardInteractivity, KylverShellManagerV1,
+            PanelLayer, PanelRole,
         };
         use super::client::kylver_shell_panel_v1::Event as PanelEvent;
+        use wayland_client::Proxy;
+
+        let iface = KylverShellManagerV1::interface();
+        assert_eq!(iface.version, 5);
+        assert_eq!(iface.requests[12].name, "quit_session");
+        assert_eq!(iface.requests[12].since, 2);
+        assert_eq!(iface.requests[13].name, "set_night_light");
+        assert_eq!(iface.requests[13].since, 3);
+        assert_eq!(iface.requests[14].name, "set_dpms");
+        assert_eq!(iface.requests[14].since, 4);
+        assert_eq!(iface.requests[15].name, "request_lock");
+        assert_eq!(iface.requests[15].since, 4);
+        assert_eq!(iface.requests[16].name, "switch_keyboard_layout");
+        assert_eq!(iface.requests[16].since, 5);
+        assert_eq!(iface.requests[17].name, "set_keyboard_layout_index");
+        assert_eq!(iface.requests[17].since, 5);
+        assert_eq!(iface.events[10].name, "dpms_changed");
+        assert_eq!(iface.events[10].since, 4);
+        assert_eq!(iface.events[11].name, "lock_state_changed");
+        assert_eq!(iface.events[11].since, 4);
+        let _assert_quit_session: fn(&KylverShellManagerV1) = KylverShellManagerV1::quit_session;
+        let _assert_set_night_light: fn(&KylverShellManagerV1, u32, u32, String) =
+            KylverShellManagerV1::set_night_light;
+        let _assert_set_dpms: fn(&KylverShellManagerV1, DpmsMode, String) =
+            KylverShellManagerV1::set_dpms;
+        let _assert_request_lock: fn(&KylverShellManagerV1) = KylverShellManagerV1::request_lock;
+        let _assert_switch_keyboard_layout: fn(&KylverShellManagerV1, i32) =
+            KylverShellManagerV1::switch_keyboard_layout;
+        let _assert_set_keyboard_layout_index: fn(&KylverShellManagerV1, u32) =
+            KylverShellManagerV1::set_keyboard_layout_index;
 
         assert_eq!(PanelRole::Bar as u32, 0);
         assert_eq!(PanelRole::Launcher as u32, 1);
@@ -149,6 +180,10 @@ mod tests {
         assert_eq!(KeyboardInteractivity::None as u32, 0);
         assert_eq!(KeyboardInteractivity::OnDemand as u32, 1);
         assert_eq!(KeyboardInteractivity::Exclusive as u32, 2);
+
+        assert_eq!(DpmsMode::Off as u32, 0);
+        assert_eq!(DpmsMode::On as u32, 1);
+        assert_eq!(DpmsMode::Toggle as u32, 2);
 
         // Compile-time verification of all client event variants & fields.
         let _assert_manager_events = |ev: ManagerEvent| match ev {
@@ -184,6 +219,15 @@ mod tests {
             }
             ManagerEvent::CaptureEvent { event_json } => {
                 let _ = event_json;
+            }
+            ManagerEvent::DpmsChanged {
+                output_name,
+                powered,
+            } => {
+                let _ = (output_name, powered);
+            }
+            ManagerEvent::LockStateChanged { locked, secure } => {
+                let _ = (locked, secure);
             }
         };
 
@@ -234,15 +278,39 @@ mod tests {
     #[test]
     fn server_bindings_expose_expected_enums_and_requests() {
         use super::server::kylver_shell_manager_v1::{
-            Edge, KeyboardInteractivity, PanelLayer, PanelRole, Request as ManagerRequest,
+            DpmsMode, Edge, KeyboardInteractivity, KylverShellManagerV1, PanelLayer, PanelRole,
+            Request as ManagerRequest,
         };
         use super::server::kylver_shell_panel_v1::Request as PanelRequest;
+        use wayland_server::Resource;
+
+        let iface = KylverShellManagerV1::interface();
+        assert_eq!(iface.version, 5);
+        assert_eq!(iface.requests[12].name, "quit_session");
+        assert_eq!(iface.requests[12].since, 2);
+        assert_eq!(iface.requests[13].name, "set_night_light");
+        assert_eq!(iface.requests[13].since, 3);
+        assert_eq!(iface.requests[14].name, "set_dpms");
+        assert_eq!(iface.requests[14].since, 4);
+        assert_eq!(iface.requests[15].name, "request_lock");
+        assert_eq!(iface.requests[15].since, 4);
+        assert_eq!(iface.requests[16].name, "switch_keyboard_layout");
+        assert_eq!(iface.requests[16].since, 5);
+        assert_eq!(iface.requests[17].name, "set_keyboard_layout_index");
+        assert_eq!(iface.requests[17].since, 5);
+        assert_eq!(iface.events[10].name, "dpms_changed");
+        assert_eq!(iface.events[10].since, 4);
+        assert_eq!(iface.events[11].name, "lock_state_changed");
+        assert_eq!(iface.events[11].since, 4);
 
         assert_eq!(PanelRole::Bar as u32, 0);
         assert_eq!(PanelRole::Notification as u32, 5);
         assert_eq!(PanelLayer::Overlay as u32, 4);
         assert_eq!(Edge::Right as u32, 4);
         assert_eq!(KeyboardInteractivity::Exclusive as u32, 2);
+        assert_eq!(DpmsMode::Off as u32, 0);
+        assert_eq!(DpmsMode::On as u32, 1);
+        assert_eq!(DpmsMode::Toggle as u32, 2);
 
         // Compile-time verification of all server request variants & fields.
         let _assert_manager_requests = |req: ManagerRequest| match req {
@@ -297,6 +365,24 @@ mod tests {
                 let _ = (action, args_json);
             }
             ManagerRequest::Destroy => {}
+            ManagerRequest::QuitSession => {}
+            ManagerRequest::SetNightLight {
+                enabled,
+                temperature_k,
+                mode,
+            } => {
+                let _ = (enabled, temperature_k, mode);
+            }
+            ManagerRequest::SetDpms { mode, output_name } => {
+                let _ = (mode, output_name);
+            }
+            ManagerRequest::RequestLock => {}
+            ManagerRequest::SwitchKeyboardLayout { delta } => {
+                let _ = delta;
+            }
+            ManagerRequest::SetKeyboardLayoutIndex { index } => {
+                let _ = index;
+            }
         };
 
         let _assert_panel_requests = |req: PanelRequest| match req {
