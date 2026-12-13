@@ -73,12 +73,12 @@ pub struct LastVBlankSample {
 }
 
 /// Probes `drm` for `DRM_CAP_TIMESTAMP_MONOTONIC` and returns [`CLOCK_MONOTONIC_ID`] (`1`) when
-/// supported, falling back to [`CLOCK_REALTIME_ID`] (`0`) only for legacy drivers that report `0`
-/// or fail the capability query.
+/// the driver reports `1` (matching Smithay's `DrmDevice::new` clock selection), falling back to
+/// [`CLOCK_REALTIME_ID`] (`0`) otherwise.
 #[must_use]
 pub fn probe_drm_presentation_clock_id(drm: &impl BasicDrmDevice) -> u32 {
     match drm.get_driver_capability(DriverCapability::MonotonicTimestamp) {
-        Ok(val) if val != 0 => CLOCK_MONOTONIC_ID,
+        Ok(1) => CLOCK_MONOTONIC_ID,
         _ => CLOCK_REALTIME_ID,
     }
 }
@@ -95,24 +95,29 @@ pub fn current_clock_duration(clk_id: u32) -> Duration {
     }
 }
 
-/// Converts optional Smithay DRM VBlank [`DrmEventMetadata`] into a `(timestamp, sequence)` pair
-/// matching `clk_id`.
+/// Converts optional Smithay DRM VBlank [`DrmEventMetadata`] into a
+/// `(timestamp, sequence, has_hw_metadata)` tuple strictly matching `clk_id`.
 ///
-/// When `meta` is `None`, falls back to [`current_clock_duration`] and sequence `0`.
+/// Only timestamps whose clock domain matches `clk_id` (`DrmTime::Monotonic` with
+/// [`CLOCK_MONOTONIC_ID`], or `DrmTime::Realtime` with [`CLOCK_REALTIME_ID`]) are reported with
+/// `has_hw_metadata = true`. When `meta` is `None` or its clock domain differs from `clk_id`,
+/// falls back to `(current_clock_duration(clk_id), 0, false)`.
 #[must_use]
 pub fn drm_event_metadata_to_timestamp(
     meta: Option<DrmEventMetadata>,
     clk_id: u32,
-) -> (Duration, u64) {
+) -> (Duration, u64, bool) {
     match meta {
-        Some(m) => {
-            let timestamp = match m.time {
-                DrmTime::Monotonic(dur) => dur,
-                DrmTime::Realtime(sys) => sys.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO),
-            };
-            (timestamp, u64::from(m.sequence))
-        }
-        None => (current_clock_duration(clk_id), 0),
+        Some(m) => match (m.time, clk_id) {
+            (DrmTime::Monotonic(dur), CLOCK_MONOTONIC_ID) => (dur, u64::from(m.sequence), true),
+            (DrmTime::Realtime(sys), CLOCK_REALTIME_ID) => (
+                sys.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO),
+                u64::from(m.sequence),
+                true,
+            ),
+            _ => (current_clock_duration(clk_id), 0, false),
+        },
+        None => (current_clock_duration(clk_id), 0, false),
     }
 }
 
@@ -1478,14 +1483,14 @@ mod tests {
             Refresh::Unknown
         );
 
-        // Monotonic and Realtime metadata conversion.
+        // Monotonic and Realtime metadata conversion with matching clock domains.
         let mono_meta = DrmEventMetadata {
             time: DrmTime::Monotonic(Duration::new(123, 456_789_000)),
             sequence: 9001,
         };
         assert_eq!(
             drm_event_metadata_to_timestamp(Some(mono_meta), CLOCK_MONOTONIC_ID),
-            (Duration::new(123, 456_789_000), 9001)
+            (Duration::new(123, 456_789_000), 9001, true)
         );
 
         let rt_meta = DrmEventMetadata {
@@ -1494,11 +1499,24 @@ mod tests {
         };
         assert_eq!(
             drm_event_metadata_to_timestamp(Some(rt_meta), CLOCK_REALTIME_ID),
-            (Duration::new(1_700_000_000, 123_000), 42)
+            (Duration::new(1_700_000_000, 123_000), 42, true)
         );
 
-        let (fallback_ts, fallback_seq) = drm_event_metadata_to_timestamp(None, CLOCK_MONOTONIC_ID);
+        // Clock-domain mismatches must fall back cleanly with has_hw_metadata = false and seq = 0.
+        let (_, mismatch_mono_seq, mismatch_mono_hw) =
+            drm_event_metadata_to_timestamp(Some(mono_meta), CLOCK_REALTIME_ID);
+        assert_eq!(mismatch_mono_seq, 0);
+        assert!(!mismatch_mono_hw);
+
+        let (_, mismatch_rt_seq, mismatch_rt_hw) =
+            drm_event_metadata_to_timestamp(Some(rt_meta), CLOCK_MONOTONIC_ID);
+        assert_eq!(mismatch_rt_seq, 0);
+        assert!(!mismatch_rt_hw);
+
+        let (fallback_ts, fallback_seq, fallback_hw) =
+            drm_event_metadata_to_timestamp(None, CLOCK_MONOTONIC_ID);
         assert_eq!(fallback_seq, 0);
+        assert!(!fallback_hw);
         assert!(fallback_ts > Duration::ZERO || SystemTime::now() >= UNIX_EPOCH);
     }
 
@@ -2138,5 +2156,76 @@ mod tests {
             locked_visible.is_empty(),
             "collect_visible must not drain pre-lock surfaces while session is locked"
         );
+    }
+
+    #[test]
+    fn bufferless_presentation_feedback_and_content_type_commits_mark_needs_redraw() {
+        let (mut display, mut state, conn, mut queue, mut client) = setup_headless_client();
+        let qh = queue.handle();
+
+        let compositor = client.compositor.clone().expect("wl_compositor bound");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base bound");
+        let presentation = client.presentation.clone().expect("wp_presentation bound");
+        let ct_mgr = client
+            .content_type_mgr
+            .clone()
+            .expect("wp_content_type_manager_v1 bound");
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // Baseline: an empty commit with no buffer, feedback, or content-type change stays idle.
+        state.needs_redraw = false;
+        surface.commit();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            !state.needs_redraw,
+            "pure no-op commit without feedback or state change must not force redraw"
+        );
+
+        // 1. Bufferless wp_presentation::feedback commit MUST wake needs_redraw.
+        state.needs_redraw = false;
+        let _fb = presentation.feedback(&surface, &qh, ());
+        surface.commit();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            state.needs_redraw,
+            "bufferless wp_presentation::feedback commit must set needs_redraw = true"
+        );
+        // Drain feedback cleanly before next step.
+        let drained = PendingPresentationFeedbacks::collect_visible(&state, false, false);
+        assert_eq!(drained.len(), 1);
+        drop(drained);
+
+        // 2. Bufferless wp_content_type_v1::set_content_type change MUST wake needs_redraw.
+        let ct = ct_mgr.get_surface_content_type(&surface, &qh, ());
+        state.needs_redraw = false;
+        ct.set_content_type(client_content_type::Type::Game);
+        surface.commit();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            state.needs_redraw,
+            "bufferless wp_content_type_v1 change commit must set needs_redraw = true"
+        );
+
+        // 3. Re-committing the exact same content type without a new buffer stays idle.
+        state.needs_redraw = false;
+        ct.set_content_type(client_content_type::Type::Game);
+        surface.commit();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            !state.needs_redraw,
+            "unchanged wp_content_type_v1 commit without a new buffer must not force redraw"
+        );
+
+        // 4. Verify last_output_vblanks record & clear lifecycle.
+        let output_id = state.core.focused_output();
+        state.record_output_vblank(output_id, Duration::from_secs(10), 123);
+        assert!(state.last_output_vblank(output_id).is_some());
+        state.clear_output_vblank(output_id);
+        assert!(state.last_output_vblank(output_id).is_none());
     }
 }

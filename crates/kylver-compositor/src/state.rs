@@ -104,7 +104,7 @@ use smithay::{
             SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, add_blocker,
             add_pre_commit_hook, get_parent, with_states, with_surface_tree_downward,
         },
-        content_type::ContentTypeState,
+        content_type::{ContentTypeState, ContentTypeSurfaceCachedState},
         cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufFeedback, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         drm_syncobj::{
@@ -119,7 +119,7 @@ use smithay::{
             PointerConstraint, PointerConstraintsHandler, PointerConstraintsState,
             with_pointer_constraint,
         },
-        presentation::PresentationState,
+        presentation::{PresentationFeedbackCachedState, PresentationState},
         relative_pointer::RelativePointerManagerState,
         seat::WaylandFocus,
         security_context::SecurityContext,
@@ -1110,6 +1110,11 @@ impl KylverState {
     #[must_use]
     pub fn last_output_vblank(&self, output_id: OutputId) -> Option<LastVBlankSample> {
         self.last_output_vblanks.get(&output_id).copied()
+    }
+
+    /// Removes any retained VBlank timing sample for a disconnected or removed output.
+    pub fn clear_output_vblank(&mut self, output_id: OutputId) {
+        self.last_output_vblanks.remove(&output_id);
     }
 
     /// Returns the committed `wp_content_type_v1::Type` of the active fullscreen surface on
@@ -3372,6 +3377,7 @@ impl KylverState {
 
         let (removed, unmirrored) = self.outputs.remove_output(&self.display_handle, id)?;
         let _ = self.gamma_control.handle_output_removed(id);
+        self.clear_output_vblank(id);
 
         for other_id in unmirrored {
             self.sync_output_to_core(other_id);
@@ -6092,6 +6098,20 @@ impl CompositorHandler for KylverState {
                     let cur_loc = sub.current().location;
                     let pending_loc = sub.pending().location;
                     if pending_loc != cur_loc {
+                        visual_dirty = true;
+                    }
+                }
+                if !visual_dirty {
+                    let mut pres = states.cached_state.get::<PresentationFeedbackCachedState>();
+                    if !pres.pending().callbacks.is_empty() {
+                        visual_dirty = true;
+                    }
+                }
+                if !visual_dirty {
+                    let mut ct = states.cached_state.get::<ContentTypeSurfaceCachedState>();
+                    let cur_ct = *ct.current().content_type();
+                    let pending_ct = *ct.pending().content_type();
+                    if pending_ct != cur_ct {
                         visual_dirty = true;
                     }
                 }

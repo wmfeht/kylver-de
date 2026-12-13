@@ -1190,6 +1190,28 @@ const fn cursor_plane_origin(pos: (i32, i32), hotspot: (i32, i32)) -> (i32, i32)
     )
 }
 
+/// Snapshot of the last atomic KMS hardware cursor state committed to the CRTC.
+type AtomicCursorAppliedState = (framebuffer::Handle, (i32, i32), (i32, i32), Transform);
+
+/// Returns `true` when an atomic KMS hardware cursor plane has an uncommitted attach/detach
+/// transition or a modified `(fb, pos, hotspot, transform)` state that requires a synchronized
+/// multi-plane commit instead of a primary-plane-only async page flip.
+#[must_use]
+fn atomic_cursor_has_pending_update(
+    is_legacy: bool,
+    tracker: AtomicCursorPlaneTracker,
+    current_state: Option<AtomicCursorAppliedState>,
+    last_applied: Option<AtomicCursorAppliedState>,
+) -> bool {
+    if is_legacy {
+        return false;
+    }
+    if tracker.plane_attached != tracker.is_active() {
+        return true;
+    }
+    tracker.is_active() && current_state != last_applied
+}
+
 /// KMS hardware cursor plane (`DRM_PLANE_TYPE_CURSOR`) controller with 100% safe double-buffered
 /// `DumbBuffer` uploads, scale/rotation-aware `CursorIcon` theme support, per-output activation
 /// gating, and transparent software-cursor fallback.
@@ -1210,6 +1232,7 @@ struct DrmHardwareCursor {
     uploaded_hotspot: (i32, i32),
     tracker: AtomicCursorPlaneTracker,
     applied_legacy_hotspot: Option<(i32, i32)>,
+    last_applied_atomic: Option<AtomicCursorAppliedState>,
     target_pos: (i32, i32),
     target_hotspot: (i32, i32),
     target_transform: Transform,
@@ -1254,6 +1277,7 @@ impl DrmHardwareCursor {
             uploaded_hotspot: (0, 0),
             tracker: AtomicCursorPlaneTracker::default(),
             applied_legacy_hotspot: None,
+            last_applied_atomic: None,
             target_pos: (0, 0),
             target_hotspot: (0, 0),
             target_transform: Transform::Normal,
@@ -1435,6 +1459,7 @@ impl DrmHardwareCursor {
         self.active_slot = 0;
         self.uploaded_key = None;
         self.applied_legacy_hotspot = None;
+        self.last_applied_atomic = None;
         self.target_transform = Transform::Normal;
         self.tracker.reset_after_pause();
     }
@@ -1641,14 +1666,35 @@ impl DrmHardwareCursor {
         )
     }
 
+    fn current_atomic_state(&self) -> Option<AtomicCursorAppliedState> {
+        self.storage[self.active_slot].as_ref().map(|s| {
+            (
+                s.fb,
+                self.target_pos,
+                self.target_hotspot,
+                self.target_transform,
+            )
+        })
+    }
+
     fn mark_atomic_commit_applied(&mut self) {
         if !self.is_legacy {
             self.tracker.mark_atomic_commit_applied();
+            self.last_applied_atomic = if self.tracker.is_active() {
+                self.current_atomic_state()
+            } else {
+                None
+            };
         }
     }
 
-    const fn has_pending_atomic_attach_transition(&self) -> bool {
-        !self.is_legacy && self.tracker.plane_attached != self.tracker.is_active()
+    fn has_pending_atomic_update(&self) -> bool {
+        atomic_cursor_has_pending_update(
+            self.is_legacy,
+            self.tracker,
+            self.current_atomic_state(),
+            self.last_applied_atomic,
+        )
     }
 
     /// Handles an atomic commit failure while the hardware cursor plane was active.
@@ -2444,7 +2490,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         &mut slot.locked_frame_presented,
                     );
                     slot.last_client_frame_cb = Instant::now();
-                    let (vblank_ts, vblank_seq) =
+                    let (vblank_ts, vblank_seq, has_hw_metadata) =
                         drm_event_metadata_to_timestamp(*meta, rt.state.presentation_clock_id());
                     slot.last_vblank = Some(LastVBlankSample {
                         timestamp: vblank_ts,
@@ -2471,7 +2517,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                 vblank_ts,
                                 refresh,
                                 vblank_seq,
-                                meta.is_some(),
+                                has_hw_metadata,
                             );
                         } else {
                             let _ = feedbacks.discard();
@@ -3439,6 +3485,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             rt.crtc_to_output.remove(&slot.crtc);
             drop(slot);
             flush_overlay_frame_dones(&rt.state, overlay_dones);
+            rt.state.clear_output_vblank(output_id);
             let _ = rt.state.remove_output(output_id);
         }
     }
@@ -4210,6 +4257,7 @@ fn wake_drm_slots(
         slot.last_frame_direct_scanout = false;
         slot.hw_cursor.reinitialize();
         slot.ctm.reset(&rt.drm, slot.crtc);
+        slot.content_type.reset(&rt.drm, slot.connector);
         let active_lut = rt.state.gamma_control.active_lut(output_id).cloned();
         slot.gamma
             .reapply_or_reset(&rt.drm, slot.crtc, active_lut.as_ref());
@@ -5043,6 +5091,37 @@ enum CompositedFrameError {
     RetryLater(String),
 }
 
+/// Evaluates all runtime DRM/KMS safety guards before attempting a primary-plane-only asynchronous
+/// tearing page flip.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "async page-flip eligibility combines independent KMS surface, VRR, transform, overlay, cursor, and driver capability guards"
+)]
+#[must_use]
+const fn can_attempt_drm_async_flip(
+    allow_async_flip: bool,
+    first_frame: bool,
+    commit_pending: bool,
+    surface_is_active: bool,
+    vrr_enabled: bool,
+    primary_kms_transform: Transform,
+    has_new_overlays: bool,
+    has_active_overlays: bool,
+    cursor_has_pending_atomic_update: bool,
+    driver_supports_async_flip: bool,
+) -> bool {
+    allow_async_flip
+        && !first_frame
+        && !commit_pending
+        && surface_is_active
+        && !vrr_enabled
+        && matches!(primary_kms_transform, Transform::Normal)
+        && !has_new_overlays
+        && !has_active_overlays
+        && !cursor_has_pending_atomic_update
+        && driver_supports_async_flip
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Direct Scanout submission forwards runtime, output slot, candidate buffer, overlays, async-flip flag, and pointer membership"
@@ -5321,15 +5400,19 @@ fn try_direct_scanout_frame_for_slot(
 
     let fb_handle: framebuffer::Handle = *fb.as_ref().as_ref();
     let cursor_was_active = slot.hw_cursor.is_active();
-    let can_attempt_async_flip = allow_async_flip
-        && !slot.first_frame
-        && !slot.drm_surface.commit_pending()
-        && overlays.is_empty()
-        && slot.active_overlay_planes.is_empty()
-        && !slot.hw_cursor.has_pending_atomic_attach_transition()
-        && rt
-            .async_flip_caps
-            .supports_for_surface(slot.drm_surface.is_legacy());
+    let can_attempt_async_flip = can_attempt_drm_async_flip(
+        allow_async_flip,
+        slot.first_frame,
+        slot.drm_surface.commit_pending(),
+        slot.drm_surface.is_active(),
+        slot.drm_surface.vrr_enabled(),
+        primary_transform_plan.kms_transform,
+        !overlays.is_empty(),
+        !slot.active_overlay_planes.is_empty(),
+        slot.hw_cursor.has_pending_atomic_update(),
+        rt.async_flip_caps
+            .supports_for_surface(slot.drm_surface.is_legacy()),
+    );
 
     let mut was_async_flip = false;
     let queue_res = if can_attempt_async_flip {
@@ -8175,6 +8258,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             slot.hw_cursor.release();
             slot.ctm.reset(&rt.drm, slot.crtc);
             slot.gamma.reset(&rt.drm, slot.crtc);
+            slot.content_type.reset(&rt.drm, slot.connector);
             slot.current_frame = None;
             slot.pending_frame = None;
             slot.vblank_pending = false;
@@ -10585,5 +10669,258 @@ mod tests {
             ),
             Duration::from_millis(80)
         );
+    }
+
+    #[test]
+    fn atomic_cursor_pending_update_detects_motion_hotspot_fb_transform_and_clears_on_commit() {
+        use std::num::NonZeroU32;
+
+        use smithay::utils::Transform;
+
+        use super::{AtomicCursorPlaneTracker, atomic_cursor_has_pending_update};
+
+        let fb1 = framebuffer::Handle::from(NonZeroU32::new(101).expect("non-zero fb1"));
+        let fb2 = framebuffer::Handle::from(NonZeroU32::new(102).expect("non-zero fb2"));
+
+        let mut tracker = AtomicCursorPlaneTracker::default();
+        tracker.mark_ready();
+        let mut last_applied = None;
+
+        // Hidden and detached -> no pending atomic cursor update.
+        assert!(!atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            Some((fb1, (10, 20), (0, 0), Transform::Normal)),
+            last_applied,
+        ));
+
+        // Activating cursor while detached -> pending attach transition.
+        tracker.set_active(true);
+        let state_a = Some((fb1, (10, 20), (2, 3), Transform::Normal));
+        assert!(atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            state_a,
+            last_applied,
+        ));
+
+        // After synchronized atomic commit applies, stationary cursor has NO pending update.
+        tracker.mark_atomic_commit_applied();
+        last_applied = state_a;
+        assert!(!atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            state_a,
+            last_applied,
+        ));
+
+        // Pointer motion sets pending update until next atomic commit applies.
+        let moved = Some((fb1, (14, 20), (2, 3), Transform::Normal));
+        assert!(atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            moved,
+            last_applied,
+        ));
+        last_applied = moved;
+        assert!(!atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            moved,
+            last_applied,
+        ));
+
+        // Hotspot update sets pending update.
+        let hotspot_changed = Some((fb1, (14, 20), (8, 8), Transform::Normal));
+        assert!(atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            hotspot_changed,
+            last_applied,
+        ));
+
+        // Sprite double-buffer FB swap sets pending update.
+        let fb_swapped = Some((fb2, (14, 20), (2, 3), Transform::Normal));
+        assert!(atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            fb_swapped,
+            last_applied,
+        ));
+
+        // Rotation transform change sets pending update.
+        let rotated = Some((fb1, (14, 20), (2, 3), Transform::_90));
+        assert!(atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            rotated,
+            last_applied,
+        ));
+
+        // Hiding while still attached triggers pending detach transition until commit applies.
+        tracker.set_active(false);
+        assert!(atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            moved,
+            last_applied,
+        ));
+        tracker.mark_atomic_commit_applied();
+        last_applied = None;
+        assert!(!atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            moved,
+            last_applied,
+        ));
+
+        // Legacy KMS never reports pending atomic cursor updates (uses legacy move/set ioctls).
+        tracker.set_active(true);
+        assert!(!atomic_cursor_has_pending_update(
+            true, tracker, fb_swapped, None,
+        ));
+    }
+
+    #[test]
+    fn drm_async_flip_guards_block_vrr_inactive_rotated_overlays_and_pending_cursor_updates() {
+        use smithay::utils::Transform;
+
+        use super::can_attempt_drm_async_flip;
+
+        // Baseline: all conditions satisfied -> async flip allowed.
+        assert!(can_attempt_drm_async_flip(
+            true,
+            false,
+            false,
+            true,
+            false,
+            Transform::Normal,
+            false,
+            false,
+            false,
+            true,
+        ));
+
+        // Each individual guard must block async flip cleanly.
+        assert!(!can_attempt_drm_async_flip(
+            false,
+            false,
+            false,
+            true,
+            false,
+            Transform::Normal,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!can_attempt_drm_async_flip(
+            true,
+            true,
+            false,
+            true,
+            false,
+            Transform::Normal,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!can_attempt_drm_async_flip(
+            true,
+            false,
+            true,
+            true,
+            false,
+            Transform::Normal,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!can_attempt_drm_async_flip(
+            true,
+            false,
+            false,
+            false,
+            false,
+            Transform::Normal,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!can_attempt_drm_async_flip(
+            true,
+            false,
+            false,
+            true,
+            true,
+            Transform::Normal,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!can_attempt_drm_async_flip(
+            true,
+            false,
+            false,
+            true,
+            false,
+            Transform::_90,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!can_attempt_drm_async_flip(
+            true,
+            false,
+            false,
+            true,
+            false,
+            Transform::Normal,
+            true,
+            false,
+            false,
+            true,
+        ));
+        assert!(!can_attempt_drm_async_flip(
+            true,
+            false,
+            false,
+            true,
+            false,
+            Transform::Normal,
+            false,
+            true,
+            false,
+            true,
+        ));
+        assert!(!can_attempt_drm_async_flip(
+            true,
+            false,
+            false,
+            true,
+            false,
+            Transform::Normal,
+            false,
+            false,
+            true,
+            true,
+        ));
+        assert!(!can_attempt_drm_async_flip(
+            true,
+            false,
+            false,
+            true,
+            false,
+            Transform::Normal,
+            false,
+            false,
+            false,
+            false,
+        ));
     }
 }
