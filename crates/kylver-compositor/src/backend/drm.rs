@@ -7186,6 +7186,7 @@ fn evaluate_drm_multi_plane_scanout(
     if state.capture.has_work_due()
         || state.capture.is_recording()
         || state.has_active_image_copy_captures()
+        || state.image_capture.has_in_flight_frames()
     {
         blockers.push(OverlayBlocker {
             kind: OverlayBlockerKind::CaptureInProgress,

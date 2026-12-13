@@ -1818,7 +1818,7 @@ impl KylverState {
         if let Some(removed_id) = removed_window_id {
             self.image_capture.handle_window_removed(removed_id);
         }
-        if self.image_capture.has_active_sessions() {
+        if !self.core.is_locked() && self.image_capture.has_damage_tracking_sessions() {
             self.image_capture.mark_all_content_dirty();
             self.sync_image_copy_constraints();
         }
@@ -4428,7 +4428,7 @@ impl KylverState {
         }
         let time_ms = self.elapsed_ms();
         self.refresh_pointer_focus(time_ms);
-        if enabled {
+        if enabled && !self.core.is_locked() {
             self.image_capture.mark_output_dirty(&updated_summary.name);
             self.sync_image_copy_constraints();
         }
@@ -5404,6 +5404,7 @@ impl KylverState {
         time_msec: u32,
     ) {
         self.pointer_location = next;
+        self.sync_image_copy_cursors();
         self.needs_redraw = true;
         if self.overview_pan_drag {
             if delta.x != 0.0 {
@@ -5477,6 +5478,7 @@ impl KylverState {
         if self.core.active_grab().is_some() {
             let next = self.clamp_pointer(self.pointer_location + delta);
             self.pointer_location = next;
+            self.sync_image_copy_cursors();
             self.dispatch(Action::UpdateGrab {
                 pointer: (next.x as f32, next.y as f32),
             });
@@ -5564,6 +5566,7 @@ impl KylverState {
                             self.pointer_location
                         };
                         self.pointer_location = next;
+                        self.sync_image_copy_cursors();
                         let pointer = self.pointer.clone();
                         pointer.motion(
                             self,
@@ -7167,18 +7170,23 @@ impl CompositorHandler for KylverState {
         } else if commit_buffer_kind == PendingBufferCommitKind::NewBuffer {
             self.inactive_sync_commit = true;
         }
-        if commit_info.visual_dirty && self.image_capture.has_active_sessions() {
+        if commit_info.visual_dirty
+            && !self.core.is_locked()
+            && self.image_capture.has_damage_tracking_sessions()
+        {
             if let Some(win_id) = owning_window {
                 self.image_capture.mark_window_dirty(win_id);
-                if let Some(out_name) = self
-                    .core
-                    .output_for_window(win_id)
-                    .and_then(|oid| self.outputs.get(oid))
-                    .map(|out| out.info.name.clone())
-                {
-                    self.image_capture.mark_output_dirty(&out_name);
-                } else {
-                    self.image_capture.mark_all_outputs_dirty();
+                if surface_visible {
+                    if let Some(out_name) = self
+                        .core
+                        .output_for_window(win_id)
+                        .and_then(|oid| self.outputs.get(oid))
+                        .map(|out| out.info.name.clone())
+                    {
+                        self.image_capture.mark_output_dirty(&out_name);
+                    } else {
+                        self.image_capture.mark_all_outputs_dirty();
+                    }
                 }
             } else {
                 let is_cursor_surf = matches!(
@@ -7187,7 +7195,7 @@ impl CompositorHandler for KylverState {
                 );
                 if is_cursor_surf {
                     self.image_capture.mark_cursor_dirty(true);
-                } else {
+                } else if surface_visible {
                     self.image_capture.mark_all_outputs_dirty();
                 }
             }

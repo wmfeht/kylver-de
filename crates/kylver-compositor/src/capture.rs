@@ -1921,7 +1921,20 @@ pub(crate) fn write_rgba_to_shm_argb8888(
     let expected_w = i32::try_from(width).map_err(|_| "capture width overflow".to_owned())?;
     let expected_h = i32::try_from(height).map_err(|_| "capture height overflow".to_owned())?;
 
-    let mut row_bgra = vec![0_u8; (width as usize) * 4];
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "capture row bytes overflow".to_owned())?;
+    let expected_rgba_len = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| "capture byte size overflow".to_owned())?;
+    if rgba.len() < expected_rgba_len {
+        return Err(format!(
+            "source RGBA slice too small: got {} bytes, need {expected_rgba_len}",
+            rgba.len()
+        ));
+    }
+
+    let mut row_scratch = vec![0_u8; row_bytes];
     with_buffer_contents_mut(buffer, |ptr, pool_len, data| {
         if data.width != expected_w || data.height != expected_h {
             return Err(format!(
@@ -1931,7 +1944,6 @@ pub(crate) fn write_rgba_to_shm_argb8888(
         }
         let offset = usize::try_from(data.offset).map_err(|_| "negative shm offset".to_owned())?;
         let stride = usize::try_from(data.stride).map_err(|_| "negative shm stride".to_owned())?;
-        let row_bytes = (width as usize) * 4;
         if stride < row_bytes {
             return Err("shm buffer stride smaller than row bytes".to_owned());
         }
@@ -1946,9 +1958,11 @@ pub(crate) fn write_rgba_to_shm_argb8888(
             return Err("shm pool smaller than declared buffer geometry".to_owned());
         }
 
-        let is_abgr = matches!(
+        let is_abgr = data.format == wl_shm::Format::Abgr8888;
+        let is_xbgr = data.format == wl_shm::Format::Xbgr8888;
+        let force_opaque = matches!(
             data.format,
-            wl_shm::Format::Abgr8888 | wl_shm::Format::Xbgr8888
+            wl_shm::Format::Xrgb8888 | wl_shm::Format::Xbgr8888
         );
         for y in 0..(height as usize) {
             let src_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
@@ -1956,7 +1970,7 @@ pub(crate) fn write_rgba_to_shm_argb8888(
             let dst_ptr = ptr.wrapping_add(dst_offset);
             if is_abgr {
                 // SAFETY: `dst_offset + row_bytes <= required <= pool_len`, and `src_row` is a
-                // disjoint Rust Vec. Writing through raw pointer avoids creating `&mut [u8]` over
+                // disjoint Rust slice. Writing through raw pointer avoids creating `&mut [u8]` over
                 // client-mapped shared memory.
                 unsafe {
                     std::ptr::copy_nonoverlapping(src_row.as_ptr(), dst_ptr, row_bytes);
@@ -1966,17 +1980,24 @@ pub(crate) fn write_rgba_to_shm_argb8888(
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .zip(row_bgra.as_chunks_mut::<4>().0.iter_mut())
+                    .zip(row_scratch.as_chunks_mut::<4>().0.iter_mut())
                 {
-                    dst_px[0] = src_px[2]; // B
-                    dst_px[1] = src_px[1]; // G
-                    dst_px[2] = src_px[0]; // R
-                    dst_px[3] = src_px[3]; // A
+                    if is_xbgr {
+                        dst_px[0] = src_px[0]; // R
+                        dst_px[1] = src_px[1]; // G
+                        dst_px[2] = src_px[2]; // B
+                        dst_px[3] = 0xff; // X
+                    } else {
+                        dst_px[0] = src_px[2]; // B
+                        dst_px[1] = src_px[1]; // G
+                        dst_px[2] = src_px[0]; // R
+                        dst_px[3] = if force_opaque { 0xff } else { src_px[3] }; // A/X
+                    }
                 }
-                // SAFETY: `dst_offset + row_bytes <= required <= pool_len`, and `row_bgra` is a
+                // SAFETY: `dst_offset + row_bytes <= required <= pool_len`, and `row_scratch` is a
                 // disjoint local scratch buffer.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(row_bgra.as_ptr(), dst_ptr, row_bytes);
+                    std::ptr::copy_nonoverlapping(row_scratch.as_ptr(), dst_ptr, row_bytes);
                 }
             }
         }

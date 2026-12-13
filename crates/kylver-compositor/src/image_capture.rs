@@ -20,7 +20,14 @@
 //!
 //! This module is 100% safe Rust (zero `unsafe`).
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use kylver_core::{OutputId, Rect as CoreRect, WindowId};
 use kylver_gpu::{
@@ -65,7 +72,9 @@ use smithay::{
 use tracing::{debug, warn};
 
 use crate::{
-    backend::scene::{OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost},
+    backend::scene::{
+        OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost, resolve_isolated_window_pose,
+    },
     capture::{
         output_render_target_spec, screencopy_dmabuf_flags_supported, synthetic_rgba_frame,
         write_rgba_to_shm_argb8888,
@@ -143,6 +152,97 @@ pub struct ImageCopyFrameId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ImageCopyCursorSessionId(pub u64);
 
+/// User data attached to each `ext_image_copy_capture_session_v1` resource.
+///
+/// Tracks whether a live `ext_image_copy_capture_frame_v1` child object currently exists via an
+/// atomic flag so `Error::DuplicateFrame` is enforced unconditionally even on immediately-stopped
+/// or cap-rejected sessions without retaining dead entries in [`ImageCopyCaptureManager`].
+#[derive(Debug)]
+pub struct ImageCopySessionData {
+    /// Monotonic identifier for this session.
+    pub id: ImageCopySessionId,
+    live_frame: Arc<AtomicBool>,
+}
+
+impl ImageCopySessionData {
+    fn new(id: ImageCopySessionId) -> Self {
+        Self {
+            id,
+            live_frame: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// User data attached to each `ext_image_copy_capture_frame_v1` resource.
+///
+/// Carries an optional reference to the parent session's `live_frame` atomic flag (cleared on
+/// destroy/disconnect) plus lightweight per-frame atomics so frames created on immediately-stopped
+/// sessions enforce `NoBuffer`, `InvalidBufferDamage`, `AlreadyCaptured`, and
+/// `FailureReason::Stopped` without allocating entries in [`ImageCopyCaptureManager`].
+#[derive(Debug)]
+pub struct ImageCopyFrameData {
+    /// Monotonic identifier for this frame (`ImageCopyFrameId(0)` for stopped/inert frames).
+    pub id: ImageCopyFrameId,
+    session_live_frame: Option<Arc<AtomicBool>>,
+    stopped_has_buffer: AtomicBool,
+    stopped_captured: AtomicBool,
+}
+
+impl ImageCopyFrameData {
+    const fn active(id: ImageCopyFrameId, session_live_frame: Arc<AtomicBool>) -> Self {
+        Self {
+            id,
+            session_live_frame: Some(session_live_frame),
+            stopped_has_buffer: AtomicBool::new(false),
+            stopped_captured: AtomicBool::new(false),
+        }
+    }
+
+    const fn stopped(session_live_frame: Arc<AtomicBool>) -> Self {
+        Self {
+            id: ImageCopyFrameId(0),
+            session_live_frame: Some(session_live_frame),
+            stopped_has_buffer: AtomicBool::new(false),
+            stopped_captured: AtomicBool::new(false),
+        }
+    }
+
+    const fn inert() -> Self {
+        Self {
+            id: ImageCopyFrameId(0),
+            session_live_frame: None,
+            stopped_has_buffer: AtomicBool::new(false),
+            stopped_captured: AtomicBool::new(false),
+        }
+    }
+
+    fn release_session_slot(&self) {
+        if let Some(ref live_frame) = self.session_live_frame {
+            live_frame.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// User data attached to each `ext_image_copy_capture_cursor_session_v1` resource.
+///
+/// Tracks `get_capture_session` invocation atomically so `Error::DuplicateSession` is enforced
+/// unconditionally even on cap-rejected or immediately-stopped cursor sessions.
+#[derive(Debug)]
+pub struct ImageCopyCursorSessionData {
+    /// Monotonic identifier for this cursor session.
+    pub id: ImageCopyCursorSessionId,
+    capture_session_created: AtomicBool,
+}
+
+impl ImageCopyCursorSessionData {
+    const fn new(id: ImageCopyCursorSessionId) -> Self {
+        Self {
+            id,
+            capture_session_created: AtomicBool::new(false),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionKind {
     Content { paint_cursors: bool },
@@ -159,10 +259,9 @@ enum CursorSignature {
 #[derive(Debug, Clone)]
 struct ResolvedTargetGeometry {
     output_id: OutputId,
+    output_logical_rect: CoreRect,
     target_spec: OutputRenderTargetSpec,
     crop: CaptureCropRect,
-    logical_origin: (f64, f64),
-    scale: f64,
     only_window: Option<WindowId>,
 }
 
@@ -181,6 +280,10 @@ struct ImageCopySession {
 impl ImageCopySession {
     const fn is_active(&self) -> bool {
         !self.stopped && !self.resource_destroyed
+    }
+
+    const fn tracks_damage(&self) -> bool {
+        !self.stopped && (!self.resource_destroyed || self.live_frame.is_some())
     }
 
     const fn is_cursor(&self) -> bool {
@@ -211,7 +314,6 @@ struct ImageCopyFrame {
 struct ImageCopyCursorSession {
     resource: ExtImageCopyCaptureCursorSessionV1,
     target: CaptureSourceTarget,
-    capture_session_created: bool,
     inner_session_id: Option<ImageCopySessionId>,
     entered: bool,
     last_position: Option<(i32, i32)>,
@@ -259,10 +361,32 @@ impl ImageCopyCaptureManager {
         self.sessions.values().filter(|s| s.is_active()).count()
     }
 
+    /// Returns the count of currently active (non-stopped)
+    /// `ext_image_copy_capture_cursor_session_v1` sessions.
+    #[must_use]
+    pub fn active_cursor_session_count(&self) -> usize {
+        self.cursor_sessions.values().filter(|c| !c.stopped).count()
+    }
+
     /// Returns `true` if at least one `ext_image_copy_capture_session_v1` session is active.
     #[must_use]
     pub fn has_active_sessions(&self) -> bool {
         self.sessions.values().any(ImageCopySession::is_active)
+    }
+
+    /// Returns `true` if any live or detached-with-in-flight-frame session is tracking damage.
+    #[must_use]
+    pub fn has_damage_tracking_sessions(&self) -> bool {
+        self.sessions.values().any(ImageCopySession::tracks_damage)
+    }
+
+    /// Returns `true` if any `ext_image_copy_capture_frame_v1` is currently parked/pending
+    /// fulfillment (even if its parent session resource was already destroyed).
+    #[must_use]
+    pub fn has_in_flight_frames(&self) -> bool {
+        self.frames
+            .values()
+            .any(|frame| frame.pending_capture && !frame.completed)
     }
 
     /// Returns `true` if any pending `ext_image_copy_capture_frame_v1` is ready to be fulfilled
@@ -279,19 +403,20 @@ impl ImageCopyCaptureManager {
         })
     }
 
-    /// Marks all active non-cursor sessions dirty so parked frames capture on the next render pass.
+    /// Marks all damage-tracking non-cursor sessions dirty so parked frames capture on the next
+    /// render pass.
     pub fn mark_all_content_dirty(&mut self) {
         for session in self.sessions.values_mut() {
-            if session.is_active() && !session.is_cursor() {
+            if session.tracks_damage() && !session.is_cursor() {
                 session.dirty = true;
             }
         }
     }
 
-    /// Marks all active sessions targeting `output_name` dirty.
+    /// Marks all damage-tracking sessions targeting `output_name` dirty.
     pub fn mark_output_dirty(&mut self, output_name: &str) {
         for session in self.sessions.values_mut() {
-            if session.is_active()
+            if session.tracks_damage()
                 && !session.is_cursor()
                 && matches!(session.target, CaptureSourceTarget::Output(ref name) if name == output_name)
             {
@@ -300,10 +425,10 @@ impl ImageCopyCaptureManager {
         }
     }
 
-    /// Marks all active content sessions targeting `CaptureSourceTarget::Output(_)` dirty.
+    /// Marks all damage-tracking content sessions targeting `CaptureSourceTarget::Output(_)` dirty.
     pub fn mark_all_outputs_dirty(&mut self) {
         for session in self.sessions.values_mut() {
-            if session.is_active()
+            if session.tracks_damage()
                 && !session.is_cursor()
                 && matches!(session.target, CaptureSourceTarget::Output(_))
             {
@@ -312,10 +437,10 @@ impl ImageCopyCaptureManager {
         }
     }
 
-    /// Marks all active sessions targeting `CaptureSourceTarget::Toplevel(window_id)` dirty.
+    /// Marks all damage-tracking sessions targeting `CaptureSourceTarget::Toplevel(window_id)` dirty.
     pub fn mark_window_dirty(&mut self, window_id: WindowId) {
         for session in self.sessions.values_mut() {
-            if session.is_active()
+            if session.tracks_damage()
                 && !session.is_cursor()
                 && session.target == CaptureSourceTarget::Toplevel(window_id)
             {
@@ -324,10 +449,10 @@ impl ImageCopyCaptureManager {
         }
     }
 
-    /// Marks all active cursor sessions (and content sessions with `paint_cursors`) dirty.
+    /// Marks all damage-tracking cursor sessions (and content sessions with `paint_cursors`) dirty.
     pub fn mark_cursor_dirty(&mut self, cursor_image_changed: bool) {
         for session in self.sessions.values_mut() {
-            if !session.is_active() {
+            if !session.tracks_damage() {
                 continue;
             }
             if session.paint_cursors() || (cursor_image_changed && session.is_cursor()) {
@@ -360,6 +485,7 @@ impl ImageCopyCaptureManager {
             if frame.pending_capture && !frame.completed {
                 frame.pending_capture = false;
                 frame.completed = true;
+                frame.attached_buffer = None;
                 if frame.resource.is_alive() {
                     frame.resource.failed(FailureReason::Unknown);
                 }
@@ -396,26 +522,33 @@ impl ImageCopyCaptureManager {
     }
 
     fn stop_session(&mut self, session_id: ImageCopySessionId) {
-        let Some(session) = self.sessions.get_mut(&session_id) else {
-            return;
-        };
-        if !session.stopped {
-            session.stopped = true;
-            if !session.resource_destroyed && session.resource.is_alive() {
-                session.resource.stopped();
-            }
-        }
-        if let Some(frame_id) = session.live_frame
-            && let Some(frame) = self.frames.get_mut(&frame_id)
-        {
-            frame.session_stopped = true;
-            if frame.pending_capture && !frame.completed {
-                frame.pending_capture = false;
-                frame.completed = true;
-                if frame.resource.is_alive() {
-                    frame.resource.failed(FailureReason::Stopped);
+        let remove_now = {
+            let Some(session) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            if !session.stopped {
+                session.stopped = true;
+                if !session.resource_destroyed && session.resource.is_alive() {
+                    session.resource.stopped();
                 }
             }
+            if let Some(frame_id) = session.live_frame
+                && let Some(frame) = self.frames.get_mut(&frame_id)
+            {
+                frame.session_stopped = true;
+                if frame.pending_capture && !frame.completed {
+                    frame.pending_capture = false;
+                    frame.completed = true;
+                    frame.attached_buffer = None;
+                    if frame.resource.is_alive() {
+                        frame.resource.failed(FailureReason::Stopped);
+                    }
+                }
+            }
+            session.live_frame.is_none()
+        };
+        if remove_now {
+            self.sessions.remove(&session_id);
         }
     }
 
@@ -432,13 +565,16 @@ impl ImageCopyCaptureManager {
             self.stop_session(id);
         }
 
-        for cursor_session in self.cursor_sessions.values_mut() {
-            if !cursor_session.stopped && predicate(&cursor_session.target) {
+        let matching_cursors: Vec<ImageCopyCursorSessionId> = self
+            .cursor_sessions
+            .iter()
+            .filter_map(|(&id, cs)| predicate(&cs.target).then_some(id))
+            .collect();
+        for cursor_id in matching_cursors {
+            if let Some(mut cursor_session) = self.cursor_sessions.remove(&cursor_id) {
                 cursor_session.stopped = true;
                 if cursor_session.entered {
                     cursor_session.entered = false;
-                    cursor_session.last_position = None;
-                    cursor_session.last_hotspot = None;
                     if cursor_session.resource.is_alive() {
                         cursor_session.resource.leave();
                     }
@@ -459,13 +595,17 @@ impl ImageCopyCaptureManager {
         }
     }
 
-    fn handle_frame_destroyed(&mut self, frame_id: ImageCopyFrameId) {
-        if let Some(frame) = self.frames.remove(&frame_id) {
+    fn handle_frame_destroyed(&mut self, data: &ImageCopyFrameData) {
+        data.release_session_slot();
+        if data.id.0 == 0 {
+            return;
+        }
+        if let Some(frame) = self.frames.remove(&data.id) {
             let remove_session = if let Some(session) = self.sessions.get_mut(&frame.session_id) {
-                if session.live_frame == Some(frame_id) {
+                if session.live_frame == Some(data.id) {
                     session.live_frame = None;
                 }
-                session.resource_destroyed && session.live_frame.is_none()
+                (session.resource_destroyed || session.stopped) && session.live_frame.is_none()
             } else {
                 false
             };
@@ -554,7 +694,7 @@ impl KylverState {
                 .image_capture
                 .sessions
                 .values()
-                .any(|s| s.is_active() && (s.is_cursor() || s.paint_cursors()))
+                .any(|s| s.tracks_damage() && (s.is_cursor() || s.paint_cursors()))
         {
             return;
         }
@@ -589,10 +729,20 @@ impl KylverState {
             };
 
             let inside_state = sprite.as_ref().and_then(|spr| {
-                let lx = pointer.x - geom.logical_origin.0;
-                let ly = pointer.y - geom.logical_origin.1;
-                let px = (lx * geom.scale).round() as i32;
-                let py = (ly * geom.scale).round() as i32;
+                let local_x = pointer.x - f64::from(geom.output_logical_rect.x);
+                let local_y = pointer.y - f64::from(geom.output_logical_rect.y);
+                let (phys_x, phys_y) = logical_point_to_physical_transformed(
+                    local_x,
+                    local_y,
+                    (
+                        f64::from(geom.output_logical_rect.width.max(1.0)),
+                        f64::from(geom.output_logical_rect.height.max(1.0)),
+                    ),
+                    geom.target_spec.physical_size,
+                    geom.target_spec.transform,
+                );
+                let px = (phys_x - f64::from(geom.crop.x)).round() as i32;
+                let py = (phys_y - f64::from(geom.crop.y)).round() as i32;
                 let cur_w = i32::try_from(spr.width).unwrap_or(1);
                 let cur_h = i32::try_from(spr.height).unwrap_or(1);
                 let target_w = i32::try_from(geom.crop.width).unwrap_or(1);
@@ -727,6 +877,7 @@ impl KylverState {
             {
                 frame.pending_capture = false;
                 frame.completed = true;
+                frame.attached_buffer = None;
                 if frame.resource.is_alive() {
                     frame.resource.failed(FailureReason::BufferConstraints);
                 }
@@ -907,7 +1058,13 @@ impl KylverState {
                 ) {
                     Ok(()) => {
                         let ts = presentation_timestamp_for_output(self, geom.output_id);
-                        emit_frame_ready(&frame_res, live_size.0, live_size.1, ts);
+                        emit_frame_ready(
+                            &frame_res,
+                            wl_output::Transform::Normal,
+                            live_size.0,
+                            live_size.1,
+                            ts,
+                        );
                         mark_session_delivered(&mut self.image_capture, session_id);
                     }
                     Err(err) => {
@@ -934,6 +1091,7 @@ impl KylverState {
                     only_window: geom.only_window,
                     target_source_key: None,
                 };
+                let wl_transform = output_transform_to_wl(geom.target_spec.transform);
                 let ts = presentation_timestamp_for_output(self, geom.output_id);
 
                 match get_dmabuf(&buffer) {
@@ -952,7 +1110,13 @@ impl KylverState {
                         );
                         match dmabuf_res {
                             Ok(()) => {
-                                emit_frame_ready(&frame_res, live_size.0, live_size.1, ts);
+                                emit_frame_ready(
+                                    &frame_res,
+                                    wl_transform,
+                                    live_size.0,
+                                    live_size.1,
+                                    ts,
+                                );
                                 mark_session_delivered(&mut self.image_capture, session_id);
                             }
                             Err(reason) => {
@@ -978,7 +1142,13 @@ impl KylverState {
                                 result.height,
                             ) {
                                 Ok(()) => {
-                                    emit_frame_ready(&frame_res, result.width, result.height, ts);
+                                    emit_frame_ready(
+                                        &frame_res,
+                                        wl_transform,
+                                        result.width,
+                                        result.height,
+                                        ts,
+                                    );
                                     mark_session_delivered(&mut self.image_capture, session_id);
                                 }
                                 Err(err) => {
@@ -1032,15 +1202,23 @@ impl KylverState {
             return;
         }
 
-        let (live_size, rgba) = match kind {
+        let (live_size, rgba, wl_transform) = match kind {
             SessionKind::Cursor => {
                 let spr = resolve_current_cursor_sprite(&self.cursor_status)
                     .unwrap_or_else(|| fallback_cursor_sprite(CursorIcon::Default));
-                ((spr.width.max(1), spr.height.max(1)), spr.rgba8_premul)
+                (
+                    (spr.width.max(1), spr.height.max(1)),
+                    spr.rgba8_premul,
+                    wl_output::Transform::Normal,
+                )
             }
             SessionKind::Content { .. } => {
                 let sz = (geom.crop.width, geom.crop.height);
-                (sz, synthetic_rgba_frame(sz.0, sz.1))
+                (
+                    sz,
+                    synthetic_rgba_frame(sz.0, sz.1),
+                    output_transform_to_wl(geom.target_spec.transform),
+                )
             }
         };
 
@@ -1057,7 +1235,7 @@ impl KylverState {
         match write_rgba_to_shm_argb8888(&buffer, &rgba, live_size.0, live_size.1) {
             Ok(()) => {
                 let ts = presentation_timestamp_for_output(self, geom.output_id);
-                emit_frame_ready(&frame_res, live_size.0, live_size.1, ts);
+                emit_frame_ready(&frame_res, wl_transform, live_size.0, live_size.1, ts);
                 mark_session_delivered(&mut self.image_capture, session_id);
             }
             Err(err) => {
@@ -1086,6 +1264,49 @@ fn mark_session_delivered(mgr: &mut ImageCopyCaptureManager, session_id: ImageCo
     if let Some(session) = mgr.sessions.get_mut(&session_id) {
         session.dirty = false;
         session.has_delivered_frame = true;
+    }
+}
+
+/// Maps a Kylver [`OutputTransform`] onto the corresponding Wayland [`wl_output::Transform`].
+#[must_use]
+pub(crate) const fn output_transform_to_wl(transform: OutputTransform) -> wl_output::Transform {
+    match transform {
+        OutputTransform::Normal => wl_output::Transform::Normal,
+        OutputTransform::Rotate90 => wl_output::Transform::_90,
+        OutputTransform::Rotate180 => wl_output::Transform::_180,
+        OutputTransform::Rotate270 => wl_output::Transform::_270,
+        OutputTransform::Flipped => wl_output::Transform::Flipped,
+        OutputTransform::Flipped90 => wl_output::Transform::Flipped90,
+        OutputTransform::Flipped180 => wl_output::Transform::Flipped180,
+        OutputTransform::Flipped270 => wl_output::Transform::Flipped270,
+    }
+}
+
+/// Maps an output-local logical point `(local_x, local_y)` into transformed physical framebuffer
+/// coordinates matching [`kylver_gpu::logical_rect_to_physical_transformed`].
+#[must_use]
+fn logical_point_to_physical_transformed(
+    local_x: f64,
+    local_y: f64,
+    logical_size: (f64, f64),
+    phys_size: (u32, u32),
+    transform: OutputTransform,
+) -> (f64, f64) {
+    let lw = logical_size.0.max(1.0);
+    let lh = logical_size.1.max(1.0);
+    let pw = f64::from(phys_size.0.max(1));
+    let ph = f64::from(phys_size.1.max(1));
+    let sx = local_x / lw;
+    let sy = local_y / lh;
+    match transform {
+        OutputTransform::Normal => (sx * pw, sy * ph),
+        OutputTransform::Rotate90 => (sy * pw, (1.0 - sx) * ph),
+        OutputTransform::Rotate180 => ((1.0 - sx) * pw, (1.0 - sy) * ph),
+        OutputTransform::Rotate270 => ((1.0 - sy) * pw, sx * ph),
+        OutputTransform::Flipped => ((1.0 - sx) * pw, sy * ph),
+        OutputTransform::Flipped90 => (sy * pw, sx * ph),
+        OutputTransform::Flipped180 => (sx * pw, (1.0 - sy) * ph),
+        OutputTransform::Flipped270 => ((1.0 - sy) * pw, (1.0 - sx) * ph),
     }
 }
 
@@ -1154,18 +1375,13 @@ fn resolve_target_geometry(
             let (phys_w, phys_h) = target_spec.physical_size;
             Some(ResolvedTargetGeometry {
                 output_id: managed.id,
+                output_logical_rect: managed.logical_rect,
                 target_spec,
                 crop: CaptureCropRect::new(0, 0, phys_w, phys_h),
-                logical_origin: (
-                    f64::from(managed.logical_rect.x),
-                    f64::from(managed.logical_rect.y),
-                ),
-                scale: f64::from(target_spec.scale),
                 only_window: None,
             })
         }
         CaptureSourceTarget::Toplevel(win_id) => {
-            let win = state.core.window(*win_id)?;
             let output_id = state
                 .core
                 .output_for_window(*win_id)
@@ -1175,24 +1391,10 @@ fn resolve_target_geometry(
                 .get(output_id)
                 .filter(|out| out.enabled)
                 .or_else(|| state.primary_output())?;
+            let pose = resolve_isolated_window_pose(state, *win_id, managed.id)?;
             let target_spec = output_render_target_spec(managed);
             let (phys_w, phys_h) = target_spec.physical_size;
-
-            let pose = state
-                .visual_pose(*win_id)
-                .unwrap_or_else(|| win.desired_pose.clone());
-            let rect = if pose.rect.width > 0.0 && pose.rect.height > 0.0 {
-                pose.rect
-            } else if win.desired_pose.rect.width > 0.0 && win.desired_pose.rect.height > 0.0 {
-                win.desired_pose.rect
-            } else {
-                CoreRect::new(
-                    managed.logical_rect.x,
-                    managed.logical_rect.y,
-                    win.committed_size.width.max(1) as f32,
-                    win.committed_size.height.max(1) as f32,
-                )
-            };
+            let rect = pose.rect;
 
             let local_x = rect.x - managed.logical_rect.x;
             let local_y = rect.y - managed.logical_rect.y;
@@ -1252,13 +1454,9 @@ fn resolve_target_geometry(
 
             Some(ResolvedTargetGeometry {
                 output_id: managed.id,
+                output_logical_rect: managed.logical_rect,
                 target_spec,
                 crop,
-                logical_origin: (
-                    f64::from(managed.logical_rect.x + local_rect.x),
-                    f64::from(managed.logical_rect.y + local_rect.y),
-                ),
-                scale: f64::from(target_spec.scale),
                 only_window: Some(*win_id),
             })
         }
@@ -1457,6 +1655,7 @@ fn presentation_timestamp_for_output(state: &KylverState, output_id: OutputId) -
 
 fn emit_frame_ready(
     resource: &ExtImageCopyCaptureFrameV1,
+    transform: wl_output::Transform,
     width: u32,
     height: u32,
     timestamp: Duration,
@@ -1468,7 +1667,7 @@ fn emit_frame_ready(
     let tv_sec_lo = (secs & 0xffff_ffff) as u32;
     let tv_nsec = timestamp.subsec_nanos();
 
-    resource.transform(wl_output::Transform::Normal);
+    resource.transform(transform);
     resource.damage(0, 0, w_i32, h_i32);
     resource.presentation_time(tv_sec_hi, tv_sec_lo, tv_nsec);
     resource.ready();
@@ -1614,7 +1813,7 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for KylverState {
                 options,
             } => {
                 let session_id = state.image_capture.allocate_session_id();
-                let session_res = data_init.init(session, session_id);
+                let session_res = data_init.init(session, ImageCopySessionData::new(session_id));
 
                 let paint_cursors = match options {
                     WEnum::Value(opts) => opts.contains(CaptureOptions::PaintCursors),
@@ -1677,9 +1876,10 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for KylverState {
                 pointer: _,
             } => {
                 let cursor_id = state.image_capture.allocate_cursor_session_id();
-                let cursor_res = data_init.init(session, cursor_id);
+                let cursor_res =
+                    data_init.init(session, ImageCopyCursorSessionData::new(cursor_id));
 
-                if state.image_capture.cursor_sessions.len() >= MAX_IMAGE_COPY_SESSIONS {
+                if state.image_capture.active_cursor_session_count() >= MAX_IMAGE_COPY_SESSIONS {
                     warn!(
                         limit = MAX_IMAGE_COPY_SESSIONS,
                         "rejecting ext_image_copy_capture_cursor_session_v1: max concurrent sessions reached"
@@ -1690,68 +1890,77 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for KylverState {
                 let target = source
                     .data::<ImageCaptureSourceData>()
                     .map_or(CaptureSourceTarget::Invalid, |d| d.target.clone());
-                let stopped = resolve_target_geometry(state, &target).is_none();
+                if resolve_target_geometry(state, &target).is_none() {
+                    return;
+                }
 
                 state.image_capture.cursor_sessions.insert(
                     cursor_id,
                     ImageCopyCursorSession {
                         resource: cursor_res,
                         target,
-                        capture_session_created: false,
                         inner_session_id: None,
                         entered: false,
                         last_position: None,
                         last_hotspot: None,
-                        stopped,
+                        stopped: false,
                     },
                 );
 
-                if !stopped {
-                    state.sync_image_copy_cursors();
-                }
+                state.sync_image_copy_cursors();
             }
             ext_image_copy_capture_manager_v1::Request::Destroy | _ => {}
         }
     }
 }
 
-impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ImageCopyCursorSessionId> for KylverState {
+impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ImageCopyCursorSessionData> for KylverState {
     fn request(
         state: &mut Self,
         _client: &Client,
         resource: &ExtImageCopyCaptureCursorSessionV1,
         request: ext_image_copy_capture_cursor_session_v1::Request,
-        cursor_id: &ImageCopyCursorSessionId,
+        cursor_data: &ImageCopyCursorSessionData,
         _dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
             ext_image_copy_capture_cursor_session_v1::Request::GetCaptureSession { session } => {
                 let session_id = state.image_capture.allocate_session_id();
-                let session_res = data_init.init(session, session_id);
+                let session_res = data_init.init(session, ImageCopySessionData::new(session_id));
 
-                let Some(cursor_session) = state.image_capture.cursor_sessions.get_mut(cursor_id)
-                else {
-                    session_res.stopped();
-                    return;
-                };
-                if cursor_session.capture_session_created {
+                if cursor_data
+                    .capture_session_created
+                    .swap(true, Ordering::AcqRel)
+                {
                     resource.post_error(
                         ext_image_copy_capture_cursor_session_v1::Error::DuplicateSession,
                         "get_capture_session has already been called on this cursor session",
                     );
                     return;
                 }
-                cursor_session.capture_session_created = true;
-                let target = cursor_session.target.clone();
-                let cursor_stopped = cursor_session.stopped;
+
+                let Some((target, cursor_stopped)) = state
+                    .image_capture
+                    .cursor_sessions
+                    .get(&cursor_data.id)
+                    .map(|cs| (cs.target.clone(), cs.stopped))
+                else {
+                    session_res.stopped();
+                    return;
+                };
 
                 if cursor_stopped
                     || resolve_target_geometry(state, &target).is_none()
                     || state.image_capture.active_session_count() >= MAX_IMAGE_COPY_SESSIONS
                 {
-                    if let Some(cs) = state.image_capture.cursor_sessions.get_mut(cursor_id) {
+                    if let Some(mut cs) =
+                        state.image_capture.cursor_sessions.remove(&cursor_data.id)
+                    {
                         cs.stopped = true;
+                        if cs.entered && cs.resource.is_alive() {
+                            cs.resource.leave();
+                        }
                     }
                     session_res.stopped();
                     return;
@@ -1762,7 +1971,7 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ImageCopyCursorSessionId> for 
                 let size = (sprite.width.max(1), sprite.height.max(1));
                 emit_session_constraints(state, &session_res, size, false);
 
-                if let Some(cs) = state.image_capture.cursor_sessions.get_mut(cursor_id) {
+                if let Some(cs) = state.image_capture.cursor_sessions.get_mut(&cursor_data.id) {
                     cs.inner_session_id = Some(session_id);
                 }
                 state.image_capture.sessions.insert(
@@ -1783,7 +1992,7 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ImageCopyCursorSessionId> for 
             ext_image_copy_capture_cursor_session_v1::Request::Destroy => {
                 state
                     .image_capture
-                    .handle_cursor_session_destroyed(*cursor_id);
+                    .handle_cursor_session_destroyed(cursor_data.id);
             }
             _ => {}
         }
@@ -1793,45 +2002,54 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ImageCopyCursorSessionId> for 
         state: &mut Self,
         _client: ClientId,
         _resource: &ExtImageCopyCaptureCursorSessionV1,
-        cursor_id: &ImageCopyCursorSessionId,
+        cursor_data: &ImageCopyCursorSessionData,
     ) {
         state
             .image_capture
-            .handle_cursor_session_destroyed(*cursor_id);
+            .handle_cursor_session_destroyed(cursor_data.id);
     }
 }
 
-impl Dispatch<ExtImageCopyCaptureSessionV1, ImageCopySessionId> for KylverState {
+impl Dispatch<ExtImageCopyCaptureSessionV1, ImageCopySessionData> for KylverState {
     fn request(
         state: &mut Self,
         _client: &Client,
         resource: &ExtImageCopyCaptureSessionV1,
         request: ext_image_copy_capture_session_v1::Request,
-        session_id: &ImageCopySessionId,
+        session_data: &ImageCopySessionData,
         _dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
             ext_image_copy_capture_session_v1::Request::CreateFrame { frame } => {
-                let frame_id = state.image_capture.allocate_frame_id();
-                let frame_res = data_init.init(frame, frame_id);
+                if session_data.live_frame.swap(true, Ordering::AcqRel) {
+                    data_init.init(frame, ImageCopyFrameData::inert());
+                    resource.post_error(
+                        ext_image_copy_capture_session_v1::Error::DuplicateFrame,
+                        "create_frame sent before destroying previous frame",
+                    );
+                    return;
+                }
 
-                if let Some(session) = state.image_capture.sessions.get_mut(session_id) {
-                    if session.live_frame.is_some() {
-                        resource.post_error(
-                            ext_image_copy_capture_session_v1::Error::DuplicateFrame,
-                            "create_frame sent before destroying previous frame",
-                        );
-                        return;
+                let live_flag = Arc::clone(&session_data.live_frame);
+                let session_active = state
+                    .image_capture
+                    .sessions
+                    .get(&session_data.id)
+                    .is_some_and(|session| !session.stopped);
+                if session_active {
+                    let frame_id = state.image_capture.allocate_frame_id();
+                    let frame_res =
+                        data_init.init(frame, ImageCopyFrameData::active(frame_id, live_flag));
+                    if let Some(session) = state.image_capture.sessions.get_mut(&session_data.id) {
+                        session.live_frame = Some(frame_id);
                     }
-                    session.live_frame = Some(frame_id);
-                    let session_stopped = session.stopped;
                     state.image_capture.frames.insert(
                         frame_id,
                         ImageCopyFrame {
                             resource: frame_res,
-                            session_id: *session_id,
-                            session_stopped,
+                            session_id: session_data.id,
+                            session_stopped: false,
                             attached_buffer: None,
                             damage_rects: Vec::new(),
                             captured: false,
@@ -1840,26 +2058,16 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ImageCopySessionId> for KylverState 
                         },
                     );
                 } else {
-                    // Session was stopped before creation completed (e.g. dead source or session
-                    // limit); track an inert stopped frame so `capture` cleanly emits
-                    // `FailureReason::Stopped` after enforcing protocol errors.
-                    state.image_capture.frames.insert(
-                        frame_id,
-                        ImageCopyFrame {
-                            resource: frame_res,
-                            session_id: *session_id,
-                            session_stopped: true,
-                            attached_buffer: None,
-                            damage_rects: Vec::new(),
-                            captured: false,
-                            completed: false,
-                            pending_capture: false,
-                        },
-                    );
+                    // Session is stopped or cap-rejected: enforce per-frame protocol errors and
+                    // emit `FailureReason::Stopped` using resource-local atomics without inserting
+                    // into `self.frames` (preventing unbounded allocation from stopped sessions).
+                    data_init.init(frame, ImageCopyFrameData::stopped(live_flag));
                 }
             }
             ext_image_copy_capture_session_v1::Request::Destroy => {
-                state.image_capture.handle_session_destroyed(*session_id);
+                state
+                    .image_capture
+                    .handle_session_destroyed(session_data.id);
             }
             _ => {}
         }
@@ -1869,25 +2077,88 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ImageCopySessionId> for KylverState 
         state: &mut Self,
         _client: ClientId,
         _resource: &ExtImageCopyCaptureSessionV1,
-        session_id: &ImageCopySessionId,
+        session_data: &ImageCopySessionData,
     ) {
-        state.image_capture.handle_session_destroyed(*session_id);
+        state
+            .image_capture
+            .handle_session_destroyed(session_data.id);
     }
 }
 
-impl Dispatch<ExtImageCopyCaptureFrameV1, ImageCopyFrameId> for KylverState {
+impl Dispatch<ExtImageCopyCaptureFrameV1, ImageCopyFrameData> for KylverState {
     fn request(
         state: &mut Self,
         _client: &Client,
         resource: &ExtImageCopyCaptureFrameV1,
         request: ext_image_copy_capture_frame_v1::Request,
-        frame_id: &ImageCopyFrameId,
+        frame_data: &ImageCopyFrameData,
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        // Handle frames belonging to immediately-stopped or evicted sessions without touching
+        // `state.image_capture.frames`.
+        if frame_data.id.0 == 0 {
+            match request {
+                ext_image_copy_capture_frame_v1::Request::AttachBuffer { .. } => {
+                    if frame_data.stopped_captured.load(Ordering::Acquire) {
+                        resource.post_error(
+                            ext_image_copy_capture_frame_v1::Error::AlreadyCaptured,
+                            "attach_buffer sent after capture",
+                        );
+                        return;
+                    }
+                    frame_data.stopped_has_buffer.store(true, Ordering::Release);
+                }
+                ext_image_copy_capture_frame_v1::Request::DamageBuffer {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    if frame_data.stopped_captured.load(Ordering::Acquire) {
+                        resource.post_error(
+                            ext_image_copy_capture_frame_v1::Error::AlreadyCaptured,
+                            "damage_buffer sent after capture",
+                        );
+                        return;
+                    }
+                    if !is_valid_buffer_damage(x, y, width, height) {
+                        resource.post_error(
+                            ext_image_copy_capture_frame_v1::Error::InvalidBufferDamage,
+                            "damage_buffer requires x >= 0, y >= 0, width > 0, height > 0 without overflow",
+                        );
+                    }
+                }
+                ext_image_copy_capture_frame_v1::Request::Capture => {
+                    if frame_data.stopped_captured.load(Ordering::Acquire) {
+                        resource.post_error(
+                            ext_image_copy_capture_frame_v1::Error::AlreadyCaptured,
+                            "capture has already been sent on this frame",
+                        );
+                        return;
+                    }
+                    if !frame_data.stopped_has_buffer.load(Ordering::Acquire) {
+                        resource.post_error(
+                            ext_image_copy_capture_frame_v1::Error::NoBuffer,
+                            "capture sent without attach_buffer",
+                        );
+                        return;
+                    }
+                    frame_data.stopped_captured.store(true, Ordering::Release);
+                    resource.failed(FailureReason::Stopped);
+                }
+                ext_image_copy_capture_frame_v1::Request::Destroy => {
+                    state.image_capture.handle_frame_destroyed(frame_data);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let frame_id = frame_data.id;
         match request {
             ext_image_copy_capture_frame_v1::Request::AttachBuffer { buffer } => {
-                let Some(frame) = state.image_capture.frames.get_mut(frame_id) else {
+                let Some(frame) = state.image_capture.frames.get_mut(&frame_id) else {
                     return;
                 };
                 if frame.captured {
@@ -1905,7 +2176,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ImageCopyFrameId> for KylverState {
                 width,
                 height,
             } => {
-                let Some(frame) = state.image_capture.frames.get_mut(frame_id) else {
+                let Some(frame) = state.image_capture.frames.get_mut(&frame_id) else {
                     return;
                 };
                 if frame.captured {
@@ -1915,10 +2186,10 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ImageCopyFrameId> for KylverState {
                     );
                     return;
                 }
-                if x < 0 || y < 0 || width <= 0 || height <= 0 {
+                if !is_valid_buffer_damage(x, y, width, height) {
                     resource.post_error(
                         ext_image_copy_capture_frame_v1::Error::InvalidBufferDamage,
-                        "damage_buffer requires x >= 0, y >= 0, width > 0, height > 0",
+                        "damage_buffer requires x >= 0, y >= 0, width > 0, height > 0 without overflow",
                     );
                     return;
                 }
@@ -1928,7 +2199,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ImageCopyFrameId> for KylverState {
             }
             ext_image_copy_capture_frame_v1::Request::Capture => {
                 let (session_id, session_stopped, buffer) = {
-                    let Some(frame) = state.image_capture.frames.get_mut(frame_id) else {
+                    let Some(frame) = state.image_capture.frames.get_mut(&frame_id) else {
                         return;
                     };
                     if frame.captured {
@@ -1956,8 +2227,9 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ImageCopyFrameId> for KylverState {
                         .get(&session_id)
                         .is_none_or(|s| s.stopped)
                 {
-                    if let Some(frame) = state.image_capture.frames.get_mut(frame_id) {
+                    if let Some(frame) = state.image_capture.frames.get_mut(&frame_id) {
                         frame.completed = true;
+                        frame.attached_buffer = None;
                     }
                     resource.failed(FailureReason::Stopped);
                     return;
@@ -1967,8 +2239,9 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ImageCopyFrameId> for KylverState {
                     debug!(
                         "rejecting ext_image_copy_capture_frame_v1::capture while session is locked"
                     );
-                    if let Some(frame) = state.image_capture.frames.get_mut(frame_id) {
+                    if let Some(frame) = state.image_capture.frames.get_mut(&frame_id) {
                         frame.completed = true;
+                        frame.attached_buffer = None;
                     }
                     resource.failed(FailureReason::Unknown);
                     return;
@@ -1989,16 +2262,18 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ImageCopyFrameId> for KylverState {
                         )
                     })
                 else {
-                    if let Some(frame) = state.image_capture.frames.get_mut(frame_id) {
+                    if let Some(frame) = state.image_capture.frames.get_mut(&frame_id) {
                         frame.completed = true;
+                        frame.attached_buffer = None;
                     }
                     resource.failed(FailureReason::Stopped);
                     return;
                 };
 
                 if stopped {
-                    if let Some(frame) = state.image_capture.frames.get_mut(frame_id) {
+                    if let Some(frame) = state.image_capture.frames.get_mut(&frame_id) {
                         frame.completed = true;
+                        frame.attached_buffer = None;
                     }
                     resource.failed(FailureReason::Stopped);
                     return;
@@ -2011,14 +2286,15 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ImageCopyFrameId> for KylverState {
                         ?current_size,
                         "failing ext_image_copy_capture_frame_v1: buffer constraints mismatch"
                     );
-                    if let Some(frame) = state.image_capture.frames.get_mut(frame_id) {
+                    if let Some(frame) = state.image_capture.frames.get_mut(&frame_id) {
                         frame.completed = true;
+                        frame.attached_buffer = None;
                     }
                     resource.failed(FailureReason::BufferConstraints);
                     return;
                 }
 
-                if let Some(frame) = state.image_capture.frames.get_mut(frame_id) {
+                if let Some(frame) = state.image_capture.frames.get_mut(&frame_id) {
                     frame.pending_capture = true;
                 }
                 if is_due_now {
@@ -2026,7 +2302,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ImageCopyFrameId> for KylverState {
                 }
             }
             ext_image_copy_capture_frame_v1::Request::Destroy => {
-                state.image_capture.handle_frame_destroyed(*frame_id);
+                state.image_capture.handle_frame_destroyed(frame_data);
             }
             _ => {}
         }
@@ -2036,10 +2312,19 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ImageCopyFrameId> for KylverState {
         state: &mut Self,
         _client: ClientId,
         _resource: &ExtImageCopyCaptureFrameV1,
-        frame_id: &ImageCopyFrameId,
+        frame_data: &ImageCopyFrameData,
     ) {
-        state.image_capture.handle_frame_destroyed(*frame_id);
+        state.image_capture.handle_frame_destroyed(frame_data);
     }
+}
+
+const fn is_valid_buffer_damage(x: i32, y: i32, width: i32, height: i32) -> bool {
+    x >= 0
+        && y >= 0
+        && width > 0
+        && height > 0
+        && x.checked_add(width).is_some()
+        && y.checked_add(height).is_some()
 }
 
 #[cfg(test)]
@@ -3768,5 +4053,600 @@ mod tests {
         state.apply_pointer_motion((220.0, 150.0).into(), 3);
         cap.pump(&mut display, &mut state);
         assert_eq!(cap.state.cursors[cur_slot].leaves, 1);
+    }
+
+    #[test]
+    fn stopped_and_cap_rejected_sessions_enforce_duplicate_frame_duplicate_session_and_zero_slot_leak()
+     {
+        let (mut display, mut state) = init_test_compositor(128, 96);
+
+        // 1. Saturate `MAX_IMAGE_COPY_SESSIONS` active content sessions, then create one more
+        //    cap-rejected session -> must emit `stopped()`, MUST NOT insert into `self.sessions`
+        //    or `self.frames`, and MUST still enforce `Error::DuplicateFrame` and
+        //    `FailureReason::Stopped`!
+        let mut holder = ConnectedTestClient::connect(
+            &mut display,
+            &mut state,
+            Arc::new(ClientState::default()),
+        );
+        let h_qh = holder.queue.handle();
+        let h_src = holder
+            .state
+            .output_source_mgr
+            .clone()
+            .expect("out_src_mgr")
+            .create_source(&holder.state.outputs[0], &h_qh, ());
+        let h_mgr = holder.state.copy_mgr.clone().expect("copy_mgr");
+        let mut live_sessions = Vec::new();
+        for _ in 0..MAX_IMAGE_COPY_SESSIONS {
+            let slot = holder.state.alloc_session_slot();
+            live_sessions.push(h_mgr.create_session(
+                &h_src,
+                ext_image_copy_capture_manager_v1::Options::empty(),
+                &h_qh,
+                slot,
+            ));
+        }
+        holder.pump(&mut display, &mut state);
+        assert_eq!(state.image_copy_session_count(), MAX_IMAGE_COPY_SESSIONS);
+        assert_eq!(state.image_capture.sessions.len(), MAX_IMAGE_COPY_SESSIONS);
+        assert_eq!(state.image_capture.frames.len(), 0);
+
+        // Cap-rejected session: capture fails with Stopped with 0 entries in `self.frames`, and
+        // creating two frames before destroying the first triggers `DuplicateFrame`.
+        let mut cap_client = ConnectedTestClient::connect(
+            &mut display,
+            &mut state,
+            Arc::new(ClientState::default()),
+        );
+        let c_qh = cap_client.queue.handle();
+        let c_src = cap_client
+            .state
+            .output_source_mgr
+            .clone()
+            .expect("out_src_mgr")
+            .create_source(&cap_client.state.outputs[0], &c_qh, ());
+        let c_mgr = cap_client.state.copy_mgr.clone().expect("copy_mgr");
+        let c_shm = cap_client.state.shm.clone().expect("wl_shm");
+        let (_f, _p, buf) =
+            create_shm_buffer(&c_shm, &c_qh, 128, 96, wl_shm::Format::Argb8888, [0; 4]);
+
+        let rej_slot = cap_client.state.alloc_session_slot();
+        let rej_sess = c_mgr.create_session(
+            &c_src,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            &c_qh,
+            rej_slot,
+        );
+        cap_client.pump(&mut display, &mut state);
+        assert!(cap_client.state.sessions[rej_slot].stopped);
+        assert_eq!(state.image_capture.sessions.len(), MAX_IMAGE_COPY_SESSIONS);
+
+        let f1_slot = cap_client.state.alloc_frame_slot();
+        let f1 = rej_sess.create_frame(&c_qh, f1_slot);
+        f1.attach_buffer(&buf);
+        f1.capture();
+        cap_client.pump(&mut display, &mut state);
+        assert_eq!(
+            cap_client.state.frames[f1_slot].failed,
+            Some(ext_image_copy_capture_frame_v1::FailureReason::Stopped)
+        );
+        assert_eq!(
+            state.image_capture.frames.len(),
+            0,
+            "stopped session frames must not allocate entries in manager.frames"
+        );
+
+        // Destroy f1, then create f2 + f3 without destroying f2 -> MUST post DuplicateFrame!
+        f1.destroy();
+        cap_client.pump(&mut display, &mut state);
+        let f2_slot = cap_client.state.alloc_frame_slot();
+        let _f2 = rej_sess.create_frame(&c_qh, f2_slot);
+        let f3_slot = cap_client.state.alloc_frame_slot();
+        let _f3 = rej_sess.create_frame(&c_qh, f3_slot);
+        cap_client.pump_expect_protocol_error(
+            &mut display,
+            &mut state,
+            "ext_image_copy_capture_session_v1",
+            ext_image_copy_capture_session_v1::Error::DuplicateFrame as u32,
+        );
+
+        // 2. Saturate `MAX_IMAGE_COPY_SESSIONS` cursor sessions, then create a cap-rejected cursor
+        //    session and call `get_capture_session` twice -> MUST post `DuplicateSession`!
+        let h_ptr = holder.state.pointer.clone().expect("wl_pointer");
+        let mut live_cursors = Vec::new();
+        for _ in 0..MAX_IMAGE_COPY_SESSIONS {
+            let slot = holder.state.alloc_cursor_slot();
+            live_cursors.push(h_mgr.create_pointer_cursor_session(&h_src, &h_ptr, &h_qh, slot));
+        }
+        holder.pump(&mut display, &mut state);
+        assert_eq!(
+            state.image_capture.active_cursor_session_count(),
+            MAX_IMAGE_COPY_SESSIONS
+        );
+
+        let mut cur_client = ConnectedTestClient::connect(
+            &mut display,
+            &mut state,
+            Arc::new(ClientState::default()),
+        );
+        let cc_qh = cur_client.queue.handle();
+        let cc_src = cur_client
+            .state
+            .output_source_mgr
+            .clone()
+            .expect("out_src_mgr")
+            .create_source(&cur_client.state.outputs[0], &cc_qh, ());
+        let cc_ptr = cur_client.state.pointer.clone().expect("wl_pointer");
+        let cc_slot = cur_client.state.alloc_cursor_slot();
+        let rej_cur = cur_client
+            .state
+            .copy_mgr
+            .clone()
+            .expect("copy_mgr")
+            .create_pointer_cursor_session(&cc_src, &cc_ptr, &cc_qh, cc_slot);
+        let s1 = cur_client.state.alloc_session_slot();
+        let _inner1 = rej_cur.get_capture_session(&cc_qh, s1);
+        let s2 = cur_client.state.alloc_session_slot();
+        let _inner2 = rej_cur.get_capture_session(&cc_qh, s2);
+        cur_client.pump_expect_protocol_error(
+            &mut display,
+            &mut state,
+            "ext_image_copy_capture_cursor_session_v1",
+            ext_image_copy_capture_cursor_session_v1::Error::DuplicateSession as u32,
+        );
+
+        // 3. Stopping a window evicts its stopped sessions/cursor sessions immediately so slots
+        //    never leak or starve new sessions.
+        for s in live_sessions {
+            s.destroy();
+        }
+        for c in live_cursors {
+            c.destroy();
+        }
+        holder.pump(&mut display, &mut state);
+        assert_eq!(state.image_capture.sessions.len(), 0);
+        assert_eq!(state.image_capture.cursor_sessions.len(), 0);
+
+        let mut app = ConnectedTestClient::connect(
+            &mut display,
+            &mut state,
+            Arc::new(ClientState::default()),
+        );
+        let a_qh = app.queue.handle();
+        let surf = app
+            .state
+            .compositor
+            .clone()
+            .expect("comp")
+            .create_surface(&a_qh, ());
+        let xdg_s = app
+            .state
+            .wm_base
+            .clone()
+            .expect("wm_base")
+            .get_xdg_surface(&surf, &a_qh, ());
+        let tl = xdg_s.get_toplevel(&a_qh, ());
+        tl.set_title("evict-me".to_owned());
+        surf.commit();
+        app.pump(&mut display, &mut state);
+
+        let mut watcher = ConnectedTestClient::connect(
+            &mut display,
+            &mut state,
+            Arc::new(ClientState::default()),
+        );
+        let w_qh = watcher.queue.handle();
+        let handle = watcher
+            .state
+            .foreign_handles
+            .iter()
+            .find(|r| r.title == "evict-me")
+            .and_then(|r| r.handle.clone())
+            .expect("handle");
+        let tl_src = watcher
+            .state
+            .toplevel_source_mgr
+            .clone()
+            .expect("tl_src_mgr")
+            .create_source(&handle, &w_qh, ());
+        let w_mgr = watcher.state.copy_mgr.clone().expect("copy_mgr");
+        let w_ptr = watcher.state.pointer.clone().expect("wl_pointer");
+        let ts_slot = watcher.state.alloc_session_slot();
+        let _ts = w_mgr.create_session(
+            &tl_src,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            &w_qh,
+            ts_slot,
+        );
+        let cs_slot = watcher.state.alloc_cursor_slot();
+        let _cs = w_mgr.create_pointer_cursor_session(&tl_src, &w_ptr, &w_qh, cs_slot);
+        watcher.pump(&mut display, &mut state);
+
+        assert!(!watcher.state.sessions[ts_slot].stopped);
+        assert_eq!(state.image_capture.sessions.len(), 1);
+        assert_eq!(state.image_capture.cursor_sessions.len(), 1);
+        tl.destroy();
+        xdg_s.destroy();
+        surf.destroy();
+        app.pump(&mut display, &mut state);
+        watcher.pump(&mut display, &mut state);
+        assert!(watcher.state.sessions[ts_slot].stopped);
+        assert_eq!(state.image_capture.sessions.len(), 0);
+        assert_eq!(state.image_capture.cursor_sessions.len(), 0);
+
+        // 4. `damage_buffer` integer overflow (x + width > i32::MAX) must post InvalidBufferDamage.
+        let mut ovf = ConnectedTestClient::connect(
+            &mut display,
+            &mut state,
+            Arc::new(ClientState::default()),
+        );
+        let o_qh = ovf.queue.handle();
+        let o_src = ovf
+            .state
+            .output_source_mgr
+            .clone()
+            .expect("out_src_mgr")
+            .create_source(&ovf.state.outputs[0], &o_qh, ());
+        let o_slot = ovf.state.alloc_session_slot();
+        let o_sess = ovf
+            .state
+            .copy_mgr
+            .clone()
+            .expect("copy_mgr")
+            .create_session(
+                &o_src,
+                ext_image_copy_capture_manager_v1::Options::empty(),
+                &o_qh,
+                o_slot,
+            );
+        let of_slot = ovf.state.alloc_frame_slot();
+        let o_frame = o_sess.create_frame(&o_qh, of_slot);
+        o_frame.damage_buffer(i32::MAX, 0, 1, 1);
+        ovf.pump_expect_protocol_error(
+            &mut display,
+            &mut state,
+            "ext_image_copy_capture_frame_v1",
+            ext_image_copy_capture_frame_v1::Error::InvalidBufferDamage as u32,
+        );
+    }
+
+    #[test]
+    fn rotated_output_reports_wl_output_transform_and_transforms_cursor_coordinates() {
+        let (mut display, mut state) = init_test_compositor(160, 120);
+        let output_id = state.primary_output().expect("primary output").id;
+
+        // Rotate primary output 90 degrees: physical 160x120 -> logical 120x160.
+        let mut rotated = state.primary_output().expect("primary").info.clone();
+        rotated.transform = 1; // OutputTransform::Rotate90
+        state
+            .reconfigure_output(output_id, rotated)
+            .expect("reconfigure output to Rotate90");
+
+        let mut client = ConnectedTestClient::connect(
+            &mut display,
+            &mut state,
+            Arc::new(ClientState::default()),
+        );
+        let qh = client.queue.handle();
+        let src = client
+            .state
+            .output_source_mgr
+            .clone()
+            .expect("out_src_mgr")
+            .create_source(&client.state.outputs[0], &qh, ());
+        let mgr = client.state.copy_mgr.clone().expect("copy_mgr");
+        let ptr = client.state.pointer.clone().expect("wl_pointer");
+        let shm = client.state.shm.clone().expect("wl_shm");
+
+        let sess_slot = client.state.alloc_session_slot();
+        let sess = mgr.create_session(
+            &src,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            &qh,
+            sess_slot,
+        );
+        let cur_slot = client.state.alloc_cursor_slot();
+        let _cur = mgr.create_pointer_cursor_session(&src, &ptr, &qh, cur_slot);
+        client.pump(&mut display, &mut state);
+
+        // Move pointer to logical (20, 30) on 120x160 logical -> physical Rotate90:
+        //   px = (30 / 160) * 160 = 30
+        //   py = (1 - 20 / 120) * 120 = 100
+        state.apply_pointer_motion((20.0, 30.0).into(), 10);
+        client.pump(&mut display, &mut state);
+        assert_eq!(
+            client.state.cursors[cur_slot].positions.last().copied(),
+            Some((30, 100)),
+            "Rotate90 cursor position must match transformed physical framebuffer space"
+        );
+
+        // Capture frame into Xrgb8888 buffer: must emit Transform::_90 and opaque X=0xff byte.
+        let (mut shm_file, _pool, buf) =
+            create_shm_buffer(&shm, &qh, 160, 120, wl_shm::Format::Xrgb8888, [0, 0, 0, 0]);
+        let f1_slot = client.state.alloc_frame_slot();
+        let f1 = sess.create_frame(&qh, f1_slot);
+        f1.attach_buffer(&buf);
+        f1.capture();
+        client.pump(&mut display, &mut state);
+        state.process_headless_captures();
+        client.pump(&mut display, &mut state);
+
+        assert!(client.state.frames[f1_slot].ready);
+        assert_eq!(
+            client.state.frames[f1_slot].transforms,
+            vec![wl_output::Transform::_90]
+        );
+        let px = read_shm_pixel(&mut shm_file, 160, 4, 4);
+        assert_eq!(px[3], 0xff, "Xrgb8888 padding byte must be forced to 0xff");
+        f1.destroy();
+
+        // Switch to Rotate180: physical 160x120 -> logical 160x120.
+        // Logical (20, 30) -> physical ((1 - 20/160)*160, (1 - 30/120)*120) = (140, 90).
+        let mut rot180 = state.primary_output().expect("primary").info.clone();
+        rot180.transform = 2; // OutputTransform::Rotate180
+        state
+            .reconfigure_output(output_id, rot180)
+            .expect("reconfigure output to Rotate180");
+        state.apply_pointer_motion((20.0, 30.0).into(), 20);
+        client.pump(&mut display, &mut state);
+        assert_eq!(
+            client.state.cursors[cur_slot].positions.last().copied(),
+            Some((140, 90)),
+            "Rotate180 cursor position must match transformed physical framebuffer space"
+        );
+
+        let f2_slot = client.state.alloc_frame_slot();
+        let f2 = sess.create_frame(&qh, f2_slot);
+        f2.attach_buffer(&buf);
+        f2.capture();
+        client.pump(&mut display, &mut state);
+        state.process_headless_captures();
+        client.pump(&mut display, &mut state);
+        assert!(client.state.frames[f2_slot].ready);
+        assert_eq!(
+            client.state.frames[f2_slot].transforms,
+            vec![wl_output::Transform::_180]
+        );
+    }
+
+    #[test]
+    fn off_workspace_and_overview_toplevel_capture_uses_full_desired_pose() {
+        let out_w = 240_u32;
+        let out_h = 160_u32;
+        let (mut display, mut state) = init_test_compositor(out_w as i32, out_h as i32);
+
+        let mut app = ConnectedTestClient::connect(
+            &mut display,
+            &mut state,
+            Arc::new(ClientState::default()),
+        );
+        let a_qh = app.queue.handle();
+        let surf = app
+            .state
+            .compositor
+            .clone()
+            .expect("comp")
+            .create_surface(&a_qh, ());
+        let xdg_s = app
+            .state
+            .wm_base
+            .clone()
+            .expect("wm_base")
+            .get_xdg_surface(&surf, &a_qh, ());
+        let tl = xdg_s.get_toplevel(&a_qh, ());
+        tl.set_title("off-ws-green".to_owned());
+        surf.commit();
+        app.pump(&mut display, &mut state);
+
+        let app_shm = app.state.shm.clone().expect("wl_shm");
+        let (_f, _p, win_buf) = create_shm_buffer(
+            &app_shm,
+            &a_qh,
+            120,
+            90,
+            wl_shm::Format::Argb8888,
+            [0, 235, 0, 255],
+        );
+        surf.attach(Some(&win_buf), 0, 0);
+        surf.damage_buffer(0, 0, 120, 90);
+        surf.commit();
+        app.pump(&mut display, &mut state);
+
+        let win_id = *state.windows.keys().next().expect("window id");
+        state.dispatch(Action::SetFloatingRect {
+            id: win_id,
+            rect: Rect::new(20.0, 20.0, 120.0, 90.0),
+        });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        // Switch away to workspace 2 so Window A is off-workspace (and hidden in visual_pose).
+        state.dispatch(Action::SwitchWorkspace(2));
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        let mut cap = ConnectedTestClient::connect(
+            &mut display,
+            &mut state,
+            Arc::new(ClientState::default()),
+        );
+        let c_qh = cap.queue.handle();
+        let handle = cap
+            .state
+            .foreign_handles
+            .iter()
+            .find(|r| r.title == "off-ws-green")
+            .and_then(|r| r.handle.clone())
+            .expect("foreign handle");
+        let src = cap
+            .state
+            .toplevel_source_mgr
+            .clone()
+            .expect("tl_src_mgr")
+            .create_source(&handle, &c_qh, ());
+        let mgr = cap.state.copy_mgr.clone().expect("copy_mgr");
+        let shm = cap.state.shm.clone().expect("wl_shm");
+
+        let sess_slot = cap.state.alloc_session_slot();
+        let sess = mgr.create_session(
+            &src,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            &c_qh,
+            sess_slot,
+        );
+        cap.pump(&mut display, &mut state);
+        assert_eq!(
+            cap.state.sessions[sess_slot].sizes,
+            vec![(120, 90)],
+            "off-workspace toplevel capture must report full desired_pose dimensions"
+        );
+
+        let (mut cap_file, _pool, cap_buf) =
+            create_shm_buffer(&shm, &c_qh, 120, 90, wl_shm::Format::Argb8888, [0; 4]);
+        let f_slot = cap.state.alloc_frame_slot();
+        let frame = sess.create_frame(&c_qh, f_slot);
+        frame.attach_buffer(&cap_buf);
+        frame.capture();
+        cap.pump(&mut display, &mut state);
+
+        let ctx = VulkanHostContext::new().expect("VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+        state.process_wgpu_captures(&mut scene_host, &mut panel_host, None, false);
+        cap.pump(&mut display, &mut state);
+        assert!(cap.state.frames[f_slot].ready);
+        let px = read_shm_pixel(&mut cap_file, 120, 60, 45);
+        assert!(
+            px[1] > 200 && px[0] < 40 && px[2] < 40 && px[3] == 255,
+            "off-workspace toplevel capture must render full green window pixels, got {px:?}"
+        );
+        frame.destroy();
+
+        // Also switch back to workspace 1 and toggle Overview (shrunk visual scale) ->
+        // isolated toplevel capture must STILL keep full (120, 90) dimensions!
+        state.dispatch(Action::SwitchWorkspace(1));
+        state.dispatch(Action::ToggleOverview);
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+        let geom = resolve_target_geometry(&state, &CaptureSourceTarget::Toplevel(win_id))
+            .expect("resolved geometry in overview");
+        assert_eq!(
+            (geom.crop.width, geom.crop.height),
+            (120, 90),
+            "overview-scaled window must still resolve full unscaled desired_pose dimensions"
+        );
+    }
+
+    #[test]
+    fn parked_frame_completes_after_session_destroy_and_wakes_on_shell_panel_commit() {
+        let (mut display, mut state) = init_test_compositor(160, 120);
+
+        let mut cap = ConnectedTestClient::connect(
+            &mut display,
+            &mut state,
+            Arc::new(ClientState::default()),
+        );
+        let c_qh = cap.queue.handle();
+        let src = cap
+            .state
+            .output_source_mgr
+            .clone()
+            .expect("out_src_mgr")
+            .create_source(&cap.state.outputs[0], &c_qh, ());
+        let mgr = cap.state.copy_mgr.clone().expect("copy_mgr");
+        let shm = cap.state.shm.clone().expect("wl_shm");
+
+        let sess_slot = cap.state.alloc_session_slot();
+        let sess = mgr.create_session(
+            &src,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            &c_qh,
+            sess_slot,
+        );
+        cap.pump(&mut display, &mut state);
+
+        // Deliver frame 1 so the session becomes clean (`dirty == false`, `has_delivered_frame == true`).
+        let (_f1, _p1, buf1) =
+            create_shm_buffer(&shm, &c_qh, 160, 120, wl_shm::Format::Argb8888, [0; 4]);
+        let f1_slot = cap.state.alloc_frame_slot();
+        let f1 = sess.create_frame(&c_qh, f1_slot);
+        f1.attach_buffer(&buf1);
+        f1.capture();
+        cap.pump(&mut display, &mut state);
+        state.process_headless_captures();
+        cap.pump(&mut display, &mut state);
+        assert!(cap.state.frames[f1_slot].ready);
+        f1.destroy();
+
+        // Park frame 2 and immediately destroy the parent session object before damage arrives!
+        let f2_slot = cap.state.alloc_frame_slot();
+        let f2 = sess.create_frame(&c_qh, f2_slot);
+        f2.attach_buffer(&buf1);
+        f2.capture();
+        sess.destroy();
+        cap.pump(&mut display, &mut state);
+
+        assert!(!state.has_active_image_copy_captures());
+        assert!(state.image_capture.has_in_flight_frames());
+        assert!(state.image_capture.has_damage_tracking_sessions());
+        assert!(!state.has_due_image_copy_captures());
+
+        // Mount & commit a visible non-capture-UI `kylver-shell` panel -> must wake the parked
+        // frame even though the parent session resource was already destroyed!
+        let mut shell = ConnectedTestClient::connect(
+            &mut display,
+            &mut state,
+            Arc::new(ClientState::trusted_shell()),
+        );
+        let s_qh = shell.queue.handle();
+        let panel_surf = shell
+            .state
+            .compositor
+            .clone()
+            .expect("comp")
+            .create_surface(&s_qh, ());
+        let panel = shell
+            .state
+            .shell_mgr
+            .clone()
+            .expect("shell_mgr")
+            .create_panel(
+                &panel_surf,
+                None,
+                PanelRole::Bar,
+                PanelLayer::Top,
+                "status-bar".to_owned(),
+                &s_qh,
+                (),
+            );
+        panel.set_geometry(0, 0, 160, 24);
+        panel.set_visible(1);
+        panel.commit_frame(0, 1, 0, 0, 0, 2048, 1, 0, 255, 0);
+        shell.pump(&mut display, &mut state);
+
+        assert!(
+            state.has_due_image_copy_captures(),
+            "visible shell panel commit must wake parked frame even after session.destroy()"
+        );
+        state.process_headless_captures();
+        cap.pump(&mut display, &mut state);
+        assert!(
+            cap.state.frames[f2_slot].ready,
+            "parked frame must complete cleanly after session.destroy() once damage arrives"
+        );
+        f2.destroy();
+        cap.pump(&mut display, &mut state);
+        assert!(!state.image_capture.has_in_flight_frames());
+        assert!(state.image_capture.sessions.is_empty());
     }
 }
