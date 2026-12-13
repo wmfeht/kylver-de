@@ -9,7 +9,7 @@
 //!   extensions across all 5 bar zones (`left`, `center-begin`, `center`, `center-end`, `right`),
 //!   falling back gracefully to [`crate::bar::StatusBar`] when no bar extensions are active.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use kylver_kit::look::KylverLook;
@@ -40,6 +40,7 @@ pub const LUAU_BAR_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 pub struct LuauBarExtensions {
     extensions: Arc<Mutex<ExtensionManager>>,
     bar_anchors: Arc<BarAnchorRegistry>,
+    tooltip_anchors: Arc<Mutex<HashMap<String, LogicalRect>>>,
     image_pool: Arc<ScaledImagePool>,
     dispatcher: ShellDispatcher,
 }
@@ -64,6 +65,7 @@ impl LuauBarExtensions {
         Self {
             extensions,
             bar_anchors,
+            tooltip_anchors: Arc::new(Mutex::new(HashMap::new())),
             image_pool: default_image_cache(),
             dispatcher,
         }
@@ -325,7 +327,10 @@ impl LuauBarExtensions {
                 ext_id.clone(),
                 Arc::clone(&action_sink),
             )
-            .with_image_pool(Arc::clone(&self.image_pool));
+            .with_image_pool(Arc::clone(&self.image_pool))
+            .with_monitor(Some(monitor_name.clone()), monitor_gid)
+            .with_bar_geometry(bar_thickness, floating_margins, output_size, bleed_px)
+            .with_tooltip_anchors(Arc::clone(&self.tooltip_anchors));
 
             let rendered = render_view_node_for::<S>(&view_node, &render_ctx);
             let anchors = Arc::clone(&self.bar_anchors);

@@ -12,6 +12,7 @@ pub mod luau_panel;
 pub mod luau_renderer;
 pub mod notifications_overlay;
 pub mod start_menu;
+pub mod tooltip;
 
 /// Builds a [`kylver_kit::look::KylverLook`] from a reactive [`kylver_services::ShellSnapshot`],
 /// applying both active semantic theme tokens and `[scrollbars]` hover expansion settings.
@@ -34,8 +35,10 @@ pub use bar::{
     StatusBarActionSink, StatusBarState, WorkspacePillItem, ZoneIndicatorsHook, ZoneSpan,
     bar_icon_button, bar_icon_button_el, bar_panel_id, compose_five_zone_bar,
     compute_five_zone_geometry, compute_five_zone_geometry_with_notch, status_bar_driver,
-    status_bar_driver_with_indicators, status_bar_driver_with_zone_indicators, status_bar_factory,
-    status_bar_factory_with_indicators, status_bar_factory_with_zone_indicators, status_bar_view,
+    status_bar_driver_with_indicators, status_bar_driver_with_zone_indicators,
+    status_bar_driver_with_zone_indicators_and_anchors, status_bar_factory,
+    status_bar_factory_with_indicators, status_bar_factory_with_zone_indicators,
+    status_bar_factory_with_zone_indicators_and_anchors, status_bar_view,
 };
 pub use capture_hud::{CAPTURE_HUD_SLICES, CaptureHudSurface};
 pub use capture_overlay::{
@@ -66,4 +69,8 @@ pub use start_menu::{
     OMACAST_WIDTH, PIN_GRID_COLS, PinnedTile, QUERY_FIELD_KEY, RECENT_FOLDER_ID, START_MENU_HEIGHT,
     START_MENU_ID, START_MENU_SLICES, START_MENU_WIDTH, SearchRow, SearchSection, StartMenu,
     StartMenuState, TreeRow, TreeRowKind, ViewMode,
+};
+pub use tooltip::{
+    MIN_TOOLTIP_CONTRAST_RATIO, TOOLTIP_SLICES, TooltipPalette, TooltipSurface,
+    resolve_tooltip_palette,
 };

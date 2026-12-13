@@ -1,6 +1,7 @@
 //! Anchored Luau popup panel surface ([`LuauPanelSurface`]) and non-interactive HUD / OSD
 //! overlay surface ([`LuauHudSurface`]).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -29,6 +30,7 @@ pub struct LuauPanelSurface {
     extensions: Arc<Mutex<ExtensionManager>>,
     popups: Arc<Mutex<PopupCoordinator>>,
     bar_anchors: Arc<BarAnchorRegistry>,
+    tooltip_anchors: Arc<Mutex<HashMap<String, LogicalRect>>>,
     image_pool: Arc<ScaledImagePool>,
     dispatcher: ShellDispatcher,
 }
@@ -52,6 +54,7 @@ impl LuauPanelSurface {
             extensions,
             popups,
             bar_anchors,
+            tooltip_anchors: Arc::new(Mutex::new(HashMap::new())),
             image_pool: default_image_cache(),
             dispatcher,
         }
@@ -117,6 +120,10 @@ impl ShellComponent for LuauPanelSurface {
 
     fn on_hide(&mut self) {
         self.image_pool.clear();
+        self.tooltip_anchors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     fn on_key(
@@ -258,9 +265,14 @@ impl ShellComponent for LuauPanelSurface {
             Arc::clone(&self.extensions),
             self.dispatcher.clone(),
         ));
+        let monitor_name = ctx.output_name().map(str::to_owned);
+        let monitor_gid = ctx.output.as_ref().map(|o| o.global_name);
         let render_ctx = RenderViewCtx::panel(&look, owner_id.clone(), action_sink)
             .with_image_pool(Arc::clone(&self.image_pool))
-            .with_panel_style(panel_style);
+            .with_panel_style(panel_style)
+            .with_monitor(monitor_name, monitor_gid)
+            .with_panel_surface(true, (0.0, 0.0), output_size)
+            .with_tooltip_anchors(Arc::clone(&self.tooltip_anchors));
 
         let body = render_view_node(&view_node, &render_ctx);
         let card = panel_card_frame_with_effects(
