@@ -75,8 +75,8 @@ use smithay::{
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{
-            FilterResult, KeyboardHandle, Keysym, KeysymHandle, Layout, ModifiersState, XkbConfig,
-            xkb,
+            FilterResult, KeyboardHandle, KeyboardTarget, Keysym, KeysymHandle, Layout,
+            ModifiersState, XkbConfig, xkb,
         },
         pointer::{
             AxisFrame, ButtonEvent, CursorImageStatus, Focus,
@@ -762,6 +762,10 @@ pub struct KylverState {
     pub keyboard_locks: KeyboardLockState,
     /// Active compositor-side key-repeat timer for a held repeatable hardware/compositor shortcut.
     active_key_repeat: Option<ActiveKeyRepeat>,
+    /// Hardware keycodes whose `KeyState::Pressed` event was intercepted by the compositor
+    /// (keybind, overview, VT switch, DnD cancel, or locked-session allowlist) so their matching
+    /// `KeyState::Released` event is also suppressed instead of leaking to clients.
+    suppressed_keys: HashSet<Keycode>,
     /// Wayland display handle for flushing and globals.
     pub display_handle: DisplayHandle,
     /// Socket name (`WAYLAND_DISPLAY`) bound by this compositor instance.
@@ -1416,6 +1420,7 @@ impl KylverState {
             modifiers: ModifiersState::default(),
             keyboard_locks: KeyboardLockState::default(),
             active_key_repeat: None,
+            suppressed_keys: HashSet::new(),
             display_handle,
             socket_name,
             compositor_state,
@@ -5939,6 +5944,29 @@ impl KylverState {
         self.pending_vt_switch.take()
     }
 
+    /// Returns `true` if `keycode`'s press was intercepted by the compositor and its release
+    /// should likewise be suppressed from client delivery.
+    #[must_use]
+    pub(crate) fn is_key_suppressed(&self, keycode: Keycode) -> bool {
+        self.suppressed_keys.contains(&keycode)
+    }
+
+    /// Marks `keycode` as suppressed so its matching release is intercepted instead of leaked.
+    pub(crate) fn suppress_key(&mut self, keycode: Keycode) {
+        self.suppressed_keys.insert(keycode);
+    }
+
+    /// Removes `keycode` from the suppressed-key set, returning `true` if it was present.
+    pub(crate) fn take_suppressed_key(&mut self, keycode: Keycode) -> bool {
+        self.suppressed_keys.remove(&keycode)
+    }
+
+    /// Clears all tracked suppressed keycodes (e.g. across VT switch / session pause or nested
+    /// host focus loss where physical releases are no longer expected).
+    pub fn clear_suppressed_keys(&mut self) {
+        self.suppressed_keys.clear();
+    }
+
     /// Releases all currently tracked pressed keys through [`Self::xkb_runtime`] and clears
     /// depressed/latched modifier state while preserving locked CapsLock/NumLock and the active
     /// XKB layout group.
@@ -7404,6 +7432,8 @@ impl KylverState {
             self.sync_lock_keyboard_focus();
         }
         let serial = SERIAL_COUNTER.next_serial();
+        let prev_modifiers = self.modifiers;
+        let mut suppressed_release = false;
         let mut cancel_dnd = false;
         let mut overview_close_window: Option<WindowId> = None;
         let mut matched_chord: Option<KeyChord> = None;
@@ -7417,49 +7447,44 @@ impl KylverState {
             time,
             |state, modifiers, keysym_handle| {
                 state.modifiers = *modifiers;
-                if key_state == KeyState::Pressed {
-                    let raw_sym = keysym_handle
-                        .raw_syms()
-                        .first()
-                        .copied()
-                        .unwrap_or_else(|| keysym_handle.modified_sym());
-                    let mod_sym = keysym_handle.modified_sym();
-                    if Self::is_idle_wake_suppressed_key(
-                        keycode.raw(),
-                        raw_sym.raw(),
-                        mod_sym.raw(),
-                    ) {
-                        suppress_idle_wake = true;
+                if key_state == KeyState::Released {
+                    if state.suppressed_keys.remove(&keycode) {
+                        suppressed_release = true;
+                        return FilterResult::Intercept(Vec::new());
                     }
+                    return FilterResult::Forward;
                 }
-                if state.is_session_locked() {
-                    if key_state == KeyState::Pressed {
-                        if state.session_lock.policy.allow_vt_switch_while_locked
-                            && let Some(vt) = vt_switch_target(keysym_handle.modified_sym().raw())
-                        {
-                            state.pending_vt_switch = Some(vt);
-                            return FilterResult::Intercept(Vec::new());
-                        }
-                        if state.session_lock.policy.allow_media_keys {
-                            let raw_sym = keysym_handle
-                                .raw_syms()
-                                .first()
-                                .copied()
-                                .unwrap_or_else(|| keysym_handle.modified_sym());
-                            let mod_sym = keysym_handle.modified_sym();
-                            if let Some((chord, matched_sym, actions)) = state
-                                .dispatch_workflow_key_candidates(
-                                    modifiers,
-                                    &keysym_handle,
-                                    false,
-                                    true,
-                                    is_repeat,
-                                )
-                            {
-                                if !actions.is_empty() {
-                                    let media_key = crate::session_lock::classify_locked_media_key(
-                                        matched_sym.raw(),
-                                    )
+
+                // `key_state == KeyState::Pressed` from here down.
+                let raw_sym = keysym_handle
+                    .raw_syms()
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| keysym_handle.modified_sym());
+                let mod_sym = keysym_handle.modified_sym();
+                if Self::is_idle_wake_suppressed_key(keycode.raw(), raw_sym.raw(), mod_sym.raw()) {
+                    suppress_idle_wake = true;
+                }
+
+                let result = if state.is_session_locked() {
+                    if state.session_lock.policy.allow_vt_switch_while_locked
+                        && let Some(vt) = vt_switch_target(mod_sym.raw())
+                    {
+                        state.pending_vt_switch = Some(vt);
+                        FilterResult::Intercept(Vec::new())
+                    } else if state.session_lock.policy.allow_media_keys
+                        && let Some((chord, matched_sym, actions)) = state
+                            .dispatch_workflow_key_candidates(
+                                modifiers,
+                                &keysym_handle,
+                                false,
+                                true,
+                                is_repeat,
+                            )
+                    {
+                        if !actions.is_empty() {
+                            let media_key =
+                                crate::session_lock::classify_locked_media_key(matched_sym.raw())
                                     .or_else(|| {
                                         crate::session_lock::classify_locked_media_key(
                                             raw_sym.raw(),
@@ -7470,99 +7495,97 @@ impl KylverState {
                                             mod_sym.raw(),
                                         )
                                     });
-                                    if let Some(key) = media_key {
-                                        state.session_lock.record_media_key(key);
-                                    }
-                                }
-                                matched_chord = Some(chord);
-                                return FilterResult::Intercept(actions);
+                            if let Some(key) = media_key {
+                                state.session_lock.record_media_key(key);
                             }
                         }
+                        matched_chord = Some(chord);
+                        FilterResult::Intercept(actions)
+                    } else {
+                        FilterResult::Forward
                     }
-                    return FilterResult::Forward;
-                }
-                if key_state == KeyState::Pressed {
-                    if let Some(vt) = vt_switch_target(keysym_handle.modified_sym().raw()) {
-                        state.pending_vt_switch = Some(vt);
-                        return FilterResult::Intercept(Vec::new());
-                    }
-
-                    let sym = keysym_handle
-                        .raw_syms()
-                        .first()
-                        .copied()
-                        .unwrap_or_else(|| keysym_handle.modified_sym());
-                    let mod_sym = keysym_handle.modified_sym();
-
-                    if state.core.is_overview_active() {
-                        let key_mods = KeyModifiers {
-                            mod_key: modifiers.logo || modifiers.alt,
-                            shift: modifiers.shift,
-                            ctrl: modifiers.ctrl,
+                } else if let Some(vt) = vt_switch_target(mod_sym.raw()) {
+                    state.pending_vt_switch = Some(vt);
+                    FilterResult::Intercept(Vec::new())
+                } else if state.core.is_overview_active() {
+                    let key_mods = KeyModifiers {
+                        mod_key: modifiers.logo || modifiers.alt,
+                        shift: modifiers.shift,
+                        ctrl: modifiers.ctrl,
+                    };
+                    let typed_char = (!modifiers.ctrl && !modifiers.logo && !modifiers.alt)
+                        .then(|| mod_sym.key_char())
+                        .flatten()
+                        .filter(|ch| !ch.is_control());
+                    let outcome = if typed_char.is_some() {
+                        let key_name = if mod_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
+                            "ISO_Left_Tab".to_owned()
+                        } else {
+                            xkb::keysym_get_name(mod_sym)
                         };
-                        let typed_char = (!modifiers.ctrl && !modifiers.logo && !modifiers.alt)
-                            .then(|| mod_sym.key_char())
-                            .flatten()
-                            .filter(|ch| !ch.is_control());
-                        let outcome = if typed_char.is_some() {
-                            let key_name = if mod_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
+                        state.overview_key_outcome(&key_name, key_mods, typed_char)
+                    } else {
+                        let (candidate_syms, sym_count) =
+                            Self::keybind_candidate_syms(&keysym_handle);
+                        let mut matched = OverviewKeyOutcome::Swallow;
+                        for &cand_sym in &candidate_syms[..sym_count] {
+                            let key_name = if cand_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
                                 "ISO_Left_Tab".to_owned()
                             } else {
-                                xkb::keysym_get_name(mod_sym)
+                                xkb::keysym_get_name(cand_sym)
                             };
-                            state.overview_key_outcome(&key_name, key_mods, typed_char)
-                        } else {
-                            let (candidate_syms, sym_count) =
-                                Self::keybind_candidate_syms(&keysym_handle);
-                            let mut matched = OverviewKeyOutcome::Swallow;
-                            for &cand_sym in &candidate_syms[..sym_count] {
-                                let key_name = if cand_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
-                                    "ISO_Left_Tab".to_owned()
-                                } else {
-                                    xkb::keysym_get_name(cand_sym)
-                                };
-                                if key_name.is_empty() {
-                                    continue;
-                                }
-                                let next = state.overview_key_outcome(&key_name, key_mods, None);
-                                if !matches!(next, OverviewKeyOutcome::Swallow) {
-                                    matched = next;
-                                    break;
-                                }
+                            if key_name.is_empty() {
+                                continue;
                             }
-                            matched
-                        };
-                        return match outcome {
-                            OverviewKeyOutcome::Actions(actions) => {
-                                FilterResult::Intercept(actions)
+                            let next = state.overview_key_outcome(&key_name, key_mods, None);
+                            if !matches!(next, OverviewKeyOutcome::Swallow) {
+                                matched = next;
+                                break;
                             }
-                            OverviewKeyOutcome::CloseWindow(win_id) => {
-                                overview_close_window = Some(win_id);
-                                FilterResult::Intercept(Vec::new())
-                            }
-                            OverviewKeyOutcome::Swallow => FilterResult::Intercept(Vec::new()),
-                        };
+                        }
+                        matched
+                    };
+                    match outcome {
+                        OverviewKeyOutcome::Actions(actions) => FilterResult::Intercept(actions),
+                        OverviewKeyOutcome::CloseWindow(win_id) => {
+                            overview_close_window = Some(win_id);
+                            FilterResult::Intercept(Vec::new())
+                        }
+                        OverviewKeyOutcome::Swallow => FilterResult::Intercept(Vec::new()),
                     }
+                } else if state.dnd_active
+                    && (mod_sym.raw() == xkb::keysyms::KEY_Escape
+                        || raw_sym.raw() == xkb::keysyms::KEY_Escape)
+                {
+                    cancel_dnd = true;
+                    FilterResult::Intercept(Vec::new())
+                } else if let Some((chord, _, actions)) = state.dispatch_workflow_key_candidates(
+                    modifiers,
+                    &keysym_handle,
+                    state.core.has_active_fullscreen(),
+                    false,
+                    is_repeat,
+                ) {
+                    matched_chord = Some(chord);
+                    FilterResult::Intercept(actions)
+                } else {
+                    FilterResult::Forward
+                };
 
-                    if state.dnd_active
-                        && (mod_sym.raw() == xkb::keysyms::KEY_Escape
-                            || sym.raw() == xkb::keysyms::KEY_Escape)
-                    {
-                        cancel_dnd = true;
-                        return FilterResult::Intercept(Vec::new());
+                match result {
+                    FilterResult::Intercept(actions) => {
+                        state.suppressed_keys.insert(keycode);
+                        FilterResult::Intercept(actions)
                     }
-                    if let Some((chord, _, actions)) = state.dispatch_workflow_key_candidates(
-                        modifiers,
-                        &keysym_handle,
-                        state.core.has_active_fullscreen(),
-                        false,
-                        is_repeat,
-                    ) {
-                        matched_chord = Some(chord);
-                        return FilterResult::Intercept(actions);
+                    FilterResult::Forward => {
+                        if is_repeat && state.suppressed_keys.contains(&keycode) {
+                            FilterResult::Intercept(Vec::new())
+                        } else {
+                            state.suppressed_keys.remove(&keycode);
+                            FilterResult::Forward
+                        }
                     }
                 }
-                FilterResult::Forward
             },
         );
 
@@ -7597,6 +7620,23 @@ impl KylverState {
             self.push_shell_state_snapshot();
         }
 
+        // If a suppressed modifier key release changed XKB modifier state (for example, releasing
+        // `Super` that was originally pressed while Overview was open and held across exit),
+        // broadcast the updated modifier mask to the focused surface without leaking a stray key
+        // release event.
+        if suppressed_release
+            && prev_modifiers.serialized != mod_state.serialized
+            && (!self.core.is_locked()
+                || matches!(
+                    self.keyboard.current_focus(),
+                    Some(FocusTarget::LockSurface(_))
+                ))
+            && let Some(focus) = self.keyboard.current_focus()
+        {
+            let seat = self.seat.clone();
+            KeyboardTarget::modifiers(&focus, &seat, self, mod_state, serial);
+        }
+
         if key_state == KeyState::Pressed && !suppress_idle_wake {
             self.notify_user_activity(now);
         }
@@ -7624,6 +7664,7 @@ impl KylverState {
         } else if let Some(win_id) = overview_close_window {
             let _ = self.close_window(win_id);
         } else if let Some(actions) = intercepted_actions {
+            let had_actions = !actions.is_empty();
             if key_state == KeyState::Pressed
                 && !is_repeat
                 && let Some(chord) = matched_chord
@@ -7637,7 +7678,7 @@ impl KylverState {
             // If the user switched workspaces mid-drag (e.g. `Mod+2` while dragging a
             // file), immediately deliver `wl_data_device::enter` to the newly visible
             // window under the pointer.
-            if self.dnd_active {
+            if had_actions && self.dnd_active {
                 self.refresh_pointer_focus(time);
             }
         }
@@ -18903,6 +18944,115 @@ mod tests {
         assert!(
             state.core.is_overview_active(),
             "Super+O must still open overview while a fullscreen window is active"
+        );
+    }
+
+    #[test]
+    fn suppressed_keys_track_all_intercept_paths_and_clear_on_session_pause() {
+        const EV_LEFTCTRL: u32 = 29;
+        const EV_LEFTALT: u32 = 56;
+        const EV_LEFTMETA: u32 = 125;
+        const EV_RIGHT: u32 = 106;
+        const EV_F2: u32 = 60;
+        const EV_ESC: u32 = 1;
+        const EV_VOL_UP: u32 = 115;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-suppressed-keys-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+
+        // 1. Bound key press inserts into `suppressed_keys`, forwarded modifier does NOT.
+        let mod_code = Keycode::new(EV_LEFTMETA + 8);
+        let right_code = Keycode::new(EV_RIGHT + 8);
+        state.handle_key_event(mod_code, KeyState::Pressed, 10);
+        assert!(
+            !state.is_key_suppressed(mod_code),
+            "forwarded modifier must not be marked suppressed"
+        );
+        state.handle_key_event(right_code, KeyState::Pressed, 11);
+        assert!(
+            state.is_key_suppressed(right_code),
+            "intercepted Mod+Right must mark Right as suppressed"
+        );
+
+        // Releasing Mod while holding Right, followed by a repeat Press of Right, keeps Right suppressed.
+        state.handle_key_event(mod_code, KeyState::Released, 12);
+        state.handle_key_event(right_code, KeyState::Pressed, 13);
+        assert!(
+            state.is_key_suppressed(right_code),
+            "repeat press of an already-suppressed key must remain suppressed"
+        );
+        state.handle_key_event(right_code, KeyState::Released, 14);
+        assert!(
+            !state.is_key_suppressed(right_code),
+            "releasing Right must consume and clear its suppressed entry"
+        );
+
+        // 2. DnD Escape intercept marks Esc suppressed until released.
+        let esc_code = Keycode::new(EV_ESC + 8);
+        state.dnd_active = true;
+        state.handle_key_event(esc_code, KeyState::Pressed, 20);
+        assert!(
+            state.is_key_suppressed(esc_code),
+            "DnD Escape intercept must mark Esc suppressed"
+        );
+        state.handle_key_event(esc_code, KeyState::Released, 21);
+        assert!(!state.is_key_suppressed(esc_code));
+
+        // 3. Mod+Escape locks the session; releasing Escape AFTER entering lock state must
+        //    still consume `suppressed_keys` (so no stray Escape release leaks to lock surface).
+        state.handle_key_event(mod_code, KeyState::Pressed, 30);
+        state.handle_key_event(esc_code, KeyState::Pressed, 31);
+        assert!(state.core.is_locked(), "Mod+Escape must lock the session");
+        assert!(
+            state.is_key_suppressed(esc_code),
+            "Mod+Escape must remain suppressed across lock transition"
+        );
+        state.handle_key_event(esc_code, KeyState::Released, 32);
+        assert!(
+            !state.is_key_suppressed(esc_code),
+            "releasing Escape while locked must consume its pre-lock suppressed entry"
+        );
+        state.handle_key_event(mod_code, KeyState::Released, 33);
+
+        // 4. Locked-session allowlisted media key marks key suppressed until released.
+        let vol_up_code = Keycode::new(EV_VOL_UP + 8);
+        state.handle_key_event(vol_up_code, KeyState::Pressed, 40);
+        assert!(
+            state.is_key_suppressed(vol_up_code),
+            "locked-session media key must be marked suppressed"
+        );
+        state.handle_key_event(vol_up_code, KeyState::Released, 41);
+        assert!(!state.is_key_suppressed(vol_up_code));
+
+        // 5. VT switch (Ctrl+Alt+F2) marks F2 suppressed while Ctrl/Alt stay unsuppressed;
+        //    session pause clears `suppressed_keys`.
+        let ctrl_code = Keycode::new(EV_LEFTCTRL + 8);
+        let alt_code = Keycode::new(EV_LEFTALT + 8);
+        let f2_code = Keycode::new(EV_F2 + 8);
+        state.handle_key_event(ctrl_code, KeyState::Pressed, 50);
+        state.handle_key_event(alt_code, KeyState::Pressed, 51);
+        state.handle_key_event(f2_code, KeyState::Pressed, 52);
+        assert_eq!(state.take_pending_vt_switch(), Some(2));
+        assert!(!state.is_key_suppressed(ctrl_code));
+        assert!(!state.is_key_suppressed(alt_code));
+        assert!(state.is_key_suppressed(f2_code));
+
+        state.reset_input_state_for_session_pause();
+        assert!(
+            !state.is_key_suppressed(f2_code),
+            "reset_input_state_for_session_pause must clear suppressed_keys"
         );
     }
 }

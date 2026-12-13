@@ -614,19 +614,21 @@ where
             let dnd_active = state.dnd_active;
             let session_locked = state.core.is_locked();
 
-            let bypass = should_bypass_ime_grab(
-                modifiers,
-                mod_sym,
-                overview_active,
-                dnd_active,
-                session_locked,
-            ) || should_bypass_ime_grab(
-                modifiers,
-                raw_sym,
-                overview_active,
-                dnd_active,
-                session_locked,
-            );
+            let bypass = state.is_key_suppressed(keycode)
+                || should_bypass_ime_grab(
+                    modifiers,
+                    mod_sym,
+                    overview_active,
+                    dnd_active,
+                    session_locked,
+                )
+                || should_bypass_ime_grab(
+                    modifiers,
+                    raw_sym,
+                    overview_active,
+                    dnd_active,
+                    session_locked,
+                );
             if bypass {
                 InterceptDecision::Bypass {
                     result: compositor_filter(state, modifiers, keysym_handle),
@@ -656,6 +658,8 @@ where
                 keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
             } else if !suppress_ime_forward {
                 keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
+            } else if key_state == KeyState::Pressed {
+                state.suppress_key(keycode);
             }
             ImeKeyRouting::Fallthrough(None)
         }
