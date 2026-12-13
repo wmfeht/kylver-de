@@ -95,10 +95,12 @@ pub use io_host::{
     TcpSocketManager, UnixSocketManager,
 };
 pub use launcher::{
-    AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, DEFAULT_PROVIDER_PRIORITY, DesktopApp,
-    DisplayRow, LauncherActionKind, LauncherSnapshot, MenuItem, MenuKind, MenuTree,
-    OpenWindowEntry, PinEntry, PinStore, PinTarget, PinnedChild, PowerActionKind, ProviderRegistry,
-    RecentFile, ResolvedRoute, RowSection, SearchContext, SearchProvider,
+    AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, CALCULATOR_PROVIDER_ID,
+    CALCULATOR_PROVIDER_PRIORITY, CALCULATOR_RESULT_SCORE, CalcResult, CalculatorProvider,
+    DEFAULT_PROVIDER_PRIORITY, DesktopApp, DisplayRow, LauncherActionKind, LauncherSnapshot,
+    MAX_EXPRESSION_BYTES, MAX_RECURSION_DEPTH, MenuItem, MenuKind, MenuTree, OpenWindowEntry,
+    PinEntry, PinStore, PinTarget, PinnedChild, PowerActionKind, ProviderRegistry, RecentFile,
+    ResolvedRoute, RowSection, SearchContext, SearchProvider, evaluate_expression,
 };
 pub use media::{MediaService, MediaSnapshot, MprisPlayer, PlaybackStatus};
 pub use monitor::{
