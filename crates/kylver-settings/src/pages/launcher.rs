@@ -1,5 +1,6 @@
 //! Page 3: Launcher — StartMenu vs Omacast layout, PinnedLayout, open windows, max recent files,
-//! automatic/custom top inset, `pins.toml` management, and provider reload.
+//! automatic/custom top inset, enhanced providers & safety controls, `pins.toml` management, and
+//! provider reload.
 
 use std::rc::Rc;
 
@@ -15,7 +16,7 @@ use crate::controls::{
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the Launcher page.
-pub const SEARCH_KEYWORDS: &str = "launcher startmenu omacast dialog layout pinned tiles list open windows recent files max top inset auto custom pixels pins.toml unpin reload providers apps desktop";
+pub const SEARCH_KEYWORDS: &str = "launcher startmenu omacast dialog layout pinned tiles list open windows recent files max top inset auto custom pixels calculator math command runner prefix confirm power safety history clear pins.toml unpin reload providers apps desktop";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting or pinned item on this page.
 #[must_use]
@@ -45,6 +46,12 @@ pub fn build(state: &SettingsState) -> Vec<El> {
             "LAUNCHER LAYOUT & POSITIONING",
             first,
         ));
+        first = false;
+        out.push(card);
+    }
+
+    if let Some(card) = providers_safety_section(state, look, &matches) {
+        out.push(section_heading(look, "ENHANCED PROVIDERS & SAFETY", first));
         first = false;
         out.push(card);
     }
@@ -301,6 +308,83 @@ fn pinned_items_section(state: &SettingsState, look: &KylverLook, needle: &str) 
     group_card(look, rows)
 }
 
+fn providers_safety_section(
+    state: &SettingsState,
+    look: &KylverLook,
+    matches: &impl Fn(&str) -> bool,
+) -> Option<El> {
+    let cfg = &state.shell_config.launcher;
+    let mut rows = Vec::new();
+
+    if matches("launcher inline calculator math expression evaluate providers") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "launcher-enable-calculator",
+                "Inline Calculator",
+                "Evaluate arithmetic expressions directly inside launcher search results.",
+            ),
+            cfg.enable_calculator,
+            |s, on, _| {
+                s.update_shell_config(|shell| shell.launcher.enable_calculator = on);
+            },
+        )));
+    }
+
+    if matches("launcher command runner prefix shell execute providers") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "launcher-enable-command-runner",
+                "Command Runner (> prefix)",
+                "Enable executing shell commands and PATH completions by prefixing queries with `>`.",
+            ),
+            cfg.enable_command_runner,
+            |s, on, _| {
+                s.update_shell_config(|shell| shell.launcher.enable_command_runner = on);
+            },
+        )));
+    }
+
+    if matches("launcher confirm destructive power actions logout reboot shutdown safety") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "launcher-confirm-power-actions",
+                "Confirm Destructive Power Actions",
+                "Require confirmation before executing Logout, Reboot, or Shutdown from the launcher.",
+            ),
+            cfg.confirm_power_actions,
+            |s, on, _| {
+                s.update_shell_config(|shell| shell.launcher.confirm_power_actions = on);
+            },
+        )));
+    }
+
+    if matches("launcher clear command runner history reset") {
+        let btn = action_button(
+            look,
+            "launcher-clear-command-history-btn".to_owned(),
+            "Clear Command History",
+            Some(IconName::Trash),
+            false,
+            false,
+            |s, _| s.clear_command_history(),
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "launcher-clear-command-history",
+                "Command runner history",
+                "Remove all saved `>` command runner history entries immediately.",
+            ),
+            btn,
+        )));
+    }
+
+    group_card(look, rows)
+}
+
 fn sources_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Option<El> {
     if !matches("reload providers desktop apps pins recent xbel refresh") {
         return None;
@@ -326,4 +410,83 @@ fn sources_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Option
             btn,
         ))],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kylver_protocol::shm_ring::PanelGlassSpec;
+    use kylver_shell_core::CpuPanelRuntime;
+    use rune::FontSmoothing;
+
+    use super::*;
+    use crate::host::{InMemorySettingsHost, KylverSettingsHost};
+    use crate::state::{SettingsPage, SettingsState};
+    use crate::{APP_ID, SETTINGS_HEIGHT, SETTINGS_WIDTH, view};
+
+    #[test]
+    fn providers_safety_switches_and_clear_command_history_persist() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let trait_host: Arc<dyn KylverSettingsHost> =
+            Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
+        let mut state = SettingsState::new(trait_host, SettingsPage::Launcher);
+
+        assert!(state.shell_config.launcher.enable_calculator);
+        assert!(state.shell_config.launcher.enable_command_runner);
+        assert!(state.shell_config.launcher.confirm_power_actions);
+
+        state.update_shell_config(|cfg| {
+            cfg.launcher.enable_calculator = false;
+            cfg.launcher.enable_command_runner = false;
+            cfg.launcher.confirm_power_actions = false;
+        });
+
+        assert!(!state.shell_config.launcher.enable_calculator);
+        assert!(!state.shell_config.launcher.enable_command_runner);
+        assert!(!state.shell_config.launcher.confirm_power_actions);
+        let saved = host.shell_config();
+        assert!(!saved.launcher.enable_calculator);
+        assert!(!saved.launcher.enable_command_runner);
+        assert!(!saved.launcher.confirm_power_actions);
+
+        state.clear_command_history();
+        assert_eq!(host.command_history_clears(), 1);
+        assert!(
+            state
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("command history"))
+        );
+
+        // Search matching covers all enhanced provider & safety keywords.
+        for word in ["calculator", "command runner", "confirm", "history"] {
+            assert!(matches_search(&state, word), "must match `{word}`");
+            state.search_query.replace_text(word.to_owned());
+            assert!(!build(&state).is_empty(), "must render for `{word}`");
+        }
+        for word in SEARCH_KEYWORDS.split_whitespace() {
+            assert!(matches_search(&state, word), "must match `{word}`");
+            state.search_query.replace_text(word.to_owned());
+            assert!(!build(&state).is_empty(), "must render for `{word}`");
+        }
+    }
+
+    #[test]
+    fn headless_cpu_panel_runtime_renders_updated_launcher_page() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let state = SettingsState::new(host, SettingsPage::Launcher);
+
+        let mut rt =
+            CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+                .expect("create CpuPanelRuntime for Launcher");
+        assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
+
+        let commit = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("step Launcher page frame")
+            .expect("Launcher page frame commit");
+        assert!(commit.instance_count > 10);
+        rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    }
 }
