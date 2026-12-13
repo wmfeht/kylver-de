@@ -762,8 +762,20 @@ export type ShellConfigModule = {
 
 export type ThemePalette = {
 	background: string?,
+	dark_background: string?,
+	darker_background: string?,
+	lighter_background: string?,
 	foreground: string?,
 	accent: string?,
+	selection: string?,
+	muted: string?,
+	red: string?,
+	orange: string?,
+	yellow: string?,
+	green: string?,
+	cyan: string?,
+	blue: string?,
+	magenta: string?,
 	cursor: string?,
 	selection_background: string?,
 	selection_foreground: string?,
@@ -780,6 +792,7 @@ export type ThemeEntry = {
 	is_active: boolean,
 	is_light: boolean,
 	preview_path: string?,
+	preview_file_size: number?,
 	thumbnail_path: string?,
 	background_count: number,
 	palette: ThemePalette,
@@ -825,6 +838,8 @@ export type ShellThemeModule = {
 	next_background: () -> JsonValue,
 	remove: (slug: string) -> JsonValue,
 	prefetch_thumbnails: (paths: { string }, max_px: number?) -> JsonValue,
+	text_size: () -> number,
+	set_text_size: (pxOrOpts: number | { size: number }) -> JsonValue,
 }
 
 export type ShellUiModule = {
@@ -852,8 +867,13 @@ export type ClipboardEntry = {
 	path: string?,
 	mime: string?,
 	captured_at: string?,
+	capturedAt: string?,
 	inode: string?,
 	gen: number?,
+	pinned: boolean?,
+	width: number?,
+	height: number?,
+	size_bytes: number?,
 }
 
 export type ShellClipboardModule = {
@@ -862,8 +882,11 @@ export type ShellClipboardModule = {
 	copy: (textOrSpec: string | { id: string }) -> JsonValue,
 	copy_entry: (id: string) -> JsonValue,
 	read: () -> JsonValue,
+	pin: (id: string) -> JsonValue,
+	unpin: (id: string) -> JsonValue,
+	toggle_pin: (id: string) -> JsonValue,
 	delete: (id: string) -> boolean,
-	clear: () -> boolean,
+	clear: (include_pinned: (boolean | { include_pinned: boolean? })?) -> { ok: boolean, include_pinned: boolean },
 	on_change: (cb: TopicCallback?) -> (),
 }
 
@@ -1017,6 +1040,8 @@ export type NightLightSnapshot = {
 	next_transition_unix: number?,
 }
 
+export type NightLightStatus = NightLightSnapshot
+
 export type NightLightPatch = {
 	enabled: boolean?,
 	temperature_k: number?,
@@ -1053,10 +1078,19 @@ export type BrightnessBackend =
 
 export type DisplayBrightnessInfo = {
 	connector: string?,
+	output_name: string?,
 	available: boolean,
 	percent: number,
 	device: string?,
 	backend: BrightnessBackend?,
+}
+
+export type MonitorBrightnessEntry = {
+	output_name: string,
+	backend: BrightnessBackend,
+	available: boolean,
+	percent: number,
+	device: string?,
 }
 
 export type BacklightStatus = {
@@ -1106,6 +1140,8 @@ export type KeyboardLayoutSnapshot = {
 	repeat_delay: number,
 	repeat_rate: number,
 }
+
+export type XkbState = KeyboardLayoutSnapshot
 
 export type InputDeviceSummary = {
 	sysname: string,
@@ -1170,27 +1206,33 @@ export type ShellCompositorModule = {
 	cycle_layout: () -> JsonValue,
 	set_layout: (layout_id: string) -> JsonValue,
 	switch_keyboard_layout: (delta: number?) -> JsonValue,
+	cycle_xkb_layout: (delta: number?) -> JsonValue,
 	set_keyboard_layout: (index: number) -> JsonValue,
+	set_xkb_layout: (index: number) -> JsonValue,
 	focus_window: (window_id: number) -> JsonValue,
 	close_window: (window_id: number) -> JsonValue,
 	toggle_float: (window_id: number) -> JsonValue,
 	set_monitor: (patch: MonitorSetPatch) -> JsonValue,
+	brightness_list: () -> { MonitorBrightnessEntry },
 	brightness_get: (
-		connectorOrParams: (string | { connector: string?, monitor: string?, name: string? })?
+		connectorOrParams: (string | { connector: string?, monitor: string?, name: string?, output: string? })?
 	) -> DisplayBrightnessInfo,
 	brightness_set: (
-		percentOrParams: number | { percent: number, connector: string?, monitor: string? },
+		percentOrParams: number | { percent: number, connector: string?, monitor: string?, output: string? },
 		connector: string?
 	) -> DisplayBrightnessInfo,
 	brightness_adjust: (
-		deltaOrParams: number | { delta: number, connector: string?, monitor: string? },
+		deltaOrParams: number | { delta: number, connector: string?, monitor: string?, output: string? },
 		connector: string?
 	) -> DisplayBrightnessInfo,
 	kbd_brightness_get: () -> KbdBacklightStatus,
 	kbd_brightness_set: (percentOrParams: number | { percent: number }) -> KbdBacklightStatus,
 	kbd_brightness_adjust: (deltaOrParams: number | { delta: number?, step: number? }) -> KbdBacklightStatus,
 	night_light_get: () -> NightLightSnapshot,
+	night_light_status: () -> NightLightSnapshot,
 	night_light_set: (patchOrEnabled: NightLightPatch | boolean, kelvin: number?) -> JsonValue,
+	set_night_light: (patchOrEnabled: NightLightPatch | boolean, kelvin: number?) -> JsonValue,
+	toggle_night_light: () -> JsonValue,
 	keybinds: () -> { KeybindEntry },
 	on_event: (eventOrCb: string | TopicCallback?, cb: TopicCallback?) -> (),
 	on_change: (cb: TopicCallback?) -> (),
@@ -1199,22 +1241,26 @@ export type ShellCompositorModule = {
 export type ShellMonitorModule = {
 	call: (method: string, params: JsonValue?) -> JsonValue,
 	snapshot: () -> MonitorSnapshot,
+	brightness_list: () -> { MonitorBrightnessEntry },
 	brightness_get: (
-		connectorOrParams: (string | { connector: string?, monitor: string?, name: string? })?
+		connectorOrParams: (string | { connector: string?, monitor: string?, name: string?, output: string? })?
 	) -> DisplayBrightnessInfo,
 	brightness_set: (
-		percentOrParams: number | { percent: number, connector: string?, monitor: string? },
+		percentOrParams: number | { percent: number, connector: string?, monitor: string?, output: string? },
 		connector: string?
 	) -> DisplayBrightnessInfo,
 	brightness_adjust: (
-		deltaOrParams: number | { delta: number, connector: string?, monitor: string? },
+		deltaOrParams: number | { delta: number, connector: string?, monitor: string?, output: string? },
 		connector: string?
 	) -> DisplayBrightnessInfo,
 	kbd_brightness_get: () -> KbdBacklightStatus,
 	kbd_brightness_set: (percentOrParams: number | { percent: number }) -> KbdBacklightStatus,
 	kbd_brightness_adjust: (deltaOrParams: number | { delta: number?, step: number? }) -> KbdBacklightStatus,
 	night_light_get: () -> NightLightSnapshot,
+	night_light_status: () -> NightLightSnapshot,
 	night_light_set: (patchOrEnabled: NightLightPatch | boolean, kelvin: number?) -> JsonValue,
+	set_night_light: (patchOrEnabled: NightLightPatch | boolean, kelvin: number?) -> JsonValue,
+	toggle_night_light: () -> JsonValue,
 	on_change: (cb: TopicCallback?) -> (),
 }
 
@@ -1376,15 +1422,24 @@ export type MediaPlayer = {
 	key: string,
 	bus_name: string,
 	identity: string,
-	status: "playing" | "paused" | "stopped" | string,
+	playback_status: "playing" | "paused" | "stopped" | string,
+	status: ("playing" | "paused" | "stopped" | string)?,
 	title: string?,
 	artist: string?,
 	album: string?,
 	art_url: string?,
+	track_id: string?,
+	length_us: number?,
+	position_us: number?,
+	position_updated_at_ms: number?,
 	can_play: boolean?,
 	can_pause: boolean?,
 	can_go_next: boolean?,
 	can_go_previous: boolean?,
+	can_seek: boolean?,
+	can_control: boolean?,
+	is_proxy: boolean?,
+	has_active_audio_stream: boolean?,
 }
 
 export type ShellMediaModule = {
@@ -1397,6 +1452,9 @@ export type ShellMediaModule = {
 	pause: () -> JsonValue,
 	next: () -> JsonValue,
 	previous: () -> JsonValue,
+	seek: (offset_us: number) -> JsonValue,
+	set_position: (position_us: number) -> JsonValue,
+	refresh_position: () -> { ok: boolean, position_us: number? },
 	on_change: (cb: TopicCallback?) -> (),
 }
 
@@ -1426,6 +1484,16 @@ export type NetworkDeviceInfo = {
 	speed_mbps: number?,
 }
 
+export type VpnConnection = {
+	uuid: string,
+	name: string,
+	vpn_type: "vpn" | "wireguard" | string,
+	active: boolean,
+	state: number,
+	settings_path: string?,
+	active_path: string?,
+}
+
 export type NetworkStats = {
 	iface: string,
 	rx_bytes: number,
@@ -1447,6 +1515,8 @@ export type NetworkSnapshot = {
 	gateway: string?,
 	devices: { NetworkDeviceInfo },
 	access_points: { WifiAccessPoint },
+	vpns: { VpnConnection }?,
+	active_vpn: string?,
 	stats: NetworkStats?,
 }
 
@@ -1454,6 +1524,9 @@ export type ShellNetworkModule = {
 	call: (method: string, params: JsonValue?) -> JsonValue,
 	status: () -> NetworkSnapshot,
 	wifi_list: () -> { WifiAccessPoint },
+	vpn_list: () -> { VpnConnection },
+	vpn_connect: (uuid_or_name: string) -> JsonValue,
+	vpn_disconnect: (uuid_or_name: string) -> JsonValue,
 	scan: () -> JsonValue,
 	connect: (params: JsonValue) -> JsonValue,
 	disconnect: (iface: string?) -> JsonValue,
@@ -1501,14 +1574,28 @@ export type HourlyBatteryBucket = {
 	sample_count: number,
 }
 
+export type ChargeLimitSnapshot = {
+	supported: boolean,
+	writable: boolean,
+	enabled: boolean,
+	percent: number,
+	min_percent: number,
+	max_percent: number,
+	top_up_active: boolean,
+	device: string?,
+}
+
 export type PowerSnapshot = {
 	available: boolean,
 	on_battery: boolean,
 	battery: BatterySnapshot,
 	power_profiles: PowerProfileSnapshot,
 	usage_24h: { HourlyBatteryBucket },
+	charge_limit: ChargeLimitSnapshot?,
+	charge_limit_supported: boolean?,
 	charge_limit_enabled: boolean?,
 	charge_limit_percent: number?,
+	top_up_active: boolean?,
 }
 
 export type PowerCapabilities = {
@@ -1529,6 +1616,7 @@ export type ShellPowerModule = {
 	) -> JsonValue,
 	set_charge_limit: (enabled: boolean, percent: number?) -> JsonValue,
 	top_up_once: () -> JsonValue,
+	cancel_top_up: () -> JsonValue,
 	profiles: () -> { string },
 	active_profile: () -> string,
 	set_profile: (profile: string) -> JsonValue,
@@ -1656,6 +1744,7 @@ export type ShellFcitx5Module = {
 	cycle: () -> Fcitx5Snapshot,
 	toggle: () -> Fcitx5Snapshot,
 	set_current_im: (im_name: string) -> Fcitx5Snapshot,
+	set_im: (name: string) -> Fcitx5Snapshot,
 	on_change: (cb: TopicCallback?) -> (),
 }
 
@@ -1824,6 +1913,78 @@ export type ShellLockModule = {
 	on_change: (cb: TopicCallback?) -> (),
 }
 
+export type CaptureAudioMode = "none" | "system" | "mic" | "both" | string
+
+export type CaptureTarget =
+	{ kind: "full-screen" }
+	| { kind: "region", x: number, y: number, width: number, height: number }
+	| { kind: "window", id: number }
+	| JsonObject
+
+export type CaptureStatusSnapshot = {
+	recording: boolean,
+	target: CaptureTarget?,
+	region: { number }?,
+	audio: CaptureAudioMode,
+	fps: number,
+	include_cursor: boolean,
+	output_path: string?,
+	encoder: string?,
+	started_at_unix_ms: number?,
+	elapsed_ms: number,
+	frames_written: number,
+	last_screenshot_path: string?,
+	last_recording_path: string?,
+}
+
+export type CaptureRecentItem = {
+	kind: "screenshot" | "recording" | string,
+	path: string,
+	filename: string,
+	width: number,
+	height: number,
+	duration_ms: number?,
+	timestamp_unix_ms: number,
+}
+
+export type CaptureStatus = {
+	status: CaptureStatusSnapshot,
+	recent: { CaptureRecentItem },
+	last_event: JsonValue?,
+}
+
+export type ShellCaptureModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	status: () -> CaptureStatus,
+	recent: () -> { CaptureRecentItem },
+	open_overlay: (opts: (string | { mode: string? })?) -> JsonValue,
+	close_overlay: () -> JsonValue,
+	screenshot: (opts: {
+		target: CaptureTarget?,
+		include_cursor: boolean?,
+		copy_to_clipboard: boolean?,
+		save_path: string?,
+	}?) -> JsonValue,
+	record_start: (opts: {
+		target: CaptureTarget?,
+		include_cursor: boolean?,
+		audio: CaptureAudioMode?,
+		fps: number?,
+		save_path: string?,
+	}?) -> JsonValue,
+	record_stop: () -> JsonValue,
+	record_toggle: (opts: {
+		target: CaptureTarget?,
+		include_cursor: boolean?,
+		audio: CaptureAudioMode?,
+		fps: number?,
+	}?) -> JsonValue,
+	open_path: (pathOrOpts: string | { path: string }) -> JsonValue,
+	open_folder: (pathOrOpts: (string | { path: string? })?) -> JsonValue,
+	on_event: (cb: TopicCallback?) -> (),
+	on_change: (cb: TopicCallback?) -> (),
+}
+
 export type ShellModule = {
 	on: (topic: string, cb: TopicCallback?) -> (),
 	log: ShellLogModule,
@@ -1851,6 +2012,7 @@ export type ShellModule = {
 	idle: ShellIdleModule,
 	fcitx5: ShellFcitx5Module,
 	bluetooth: ShellBluetoothModule,
+	capture: ShellCaptureModule,
 	polkit: ShellPolkitModule,
 	portal: ShellPortalModule,
 	lock: ShellLockModule,
