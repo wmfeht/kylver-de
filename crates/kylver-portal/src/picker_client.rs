@@ -21,13 +21,17 @@ use std::{
     fs::{self, DirBuilder, OpenOptions},
     future::Future,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     time::Duration,
 };
 
 use futures_util::future::join_all;
+use rustix::{
+    fs::{Mode, OFlags, fchmod, open as rustix_open},
+    io::Errno,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::time::{Instant, timeout_at};
@@ -36,6 +40,7 @@ use zbus::{Connection, Proxy, proxy::CacheProperties};
 
 use crate::{
     request::RequestCancelToken,
+    restore_tokens::{PrivateDirError, ensure_private_dir_strict},
     wayland_capture::{
         CaptureCatalog, CaptureError, CaptureTarget, CapturedImage, OutputCatalogEntry,
         ToplevelCatalogEntry, WaylandCaptureClient,
@@ -57,6 +62,13 @@ pub const THUMBNAIL_BUDGET: Duration = Duration::from_millis(250);
 
 /// Subdirectory created under `$XDG_RUNTIME_DIR` for ephemeral picker thumbnail PNGs.
 pub const THUMBNAIL_ROOT_DIR_NAME: &str = "kylver-portal-thumbs";
+
+/// Maximum number of candidates sent to `org.kylver.Shell.PortalPicker` (matches
+/// `kylver-services::portal_picker`'s 256-candidate wire limit).
+pub const MAX_PICKER_CANDIDATES: usize = 256;
+
+/// Maximum byte length of `request_id` accepted by `org.kylver.Shell.PortalPicker`.
+pub const MAX_PICKER_REQUEST_ID_BYTES: usize = 256;
 
 /// Maximum sanitized directory component length derived from a request ID.
 const MAX_SANITIZED_REQUEST_ID_LEN: usize = 64;
@@ -196,6 +208,43 @@ pub fn sanitize_request_id_for_path(request_id: &str) -> String {
     }
 }
 
+/// Derives a valid `org.kylver.Shell.PortalPicker` `request_id` guaranteed to be non-empty, free
+/// of NUL/control characters, and strictly `<= MAX_PICKER_REQUEST_ID_BYTES` (`256` bytes).
+#[must_use]
+pub fn bound_picker_request_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&ch| ch != '\0' && !ch.is_control())
+        .collect();
+    if cleaned.is_empty() {
+        return "req".to_owned();
+    }
+    if cleaned.len() <= MAX_PICKER_REQUEST_ID_BYTES {
+        return cleaned;
+    }
+
+    // Deterministic FNV-1a 64-bit hash suffix so truncated long D-Bus paths remain unique.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in cleaned.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let suffix = format!("-{hash:016x}");
+    let max_prefix = MAX_PICKER_REQUEST_ID_BYTES.saturating_sub(suffix.len());
+    let mut end = 0;
+    for (idx, ch) in cleaned.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_prefix {
+            break;
+        }
+        end = next;
+    }
+    let mut out = String::with_capacity(end + suffix.len());
+    out.push_str(&cleaned[..end]);
+    out.push_str(&suffix);
+    out
+}
+
 /// Resolves the default root directory for ephemeral ScreenCast picker thumbnails:
 /// `$XDG_RUNTIME_DIR/kylver-portal-thumbs`.
 #[must_use]
@@ -237,7 +286,21 @@ impl ThumbnailDirGuard {
         let mut builder = DirBuilder::new();
         builder.mode(0o700);
         builder.create(&dir)?;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+
+        let dir_fd = rustix_open(
+            &dir,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|errno| {
+            if errno == Errno::LOOP {
+                PickerError::SymlinkRefused(dir.clone())
+            } else {
+                PickerError::Io(io::Error::from(errno))
+            }
+        })?;
+        fchmod(&dir_fd, Mode::RWXU).map_err(|errno| PickerError::Io(io::Error::from(errno)))?;
+
         Ok(Self { dir })
     }
 
@@ -271,15 +334,23 @@ impl ThumbnailDirGuard {
         index: usize,
         png_bytes: &[u8],
     ) -> Result<PathBuf, PickerError> {
-        let path = self.dir.join(format!("thumb-{index}.png"));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        file.write_all(png_bytes)?;
-        Ok(path)
+        write_thumbnail_png_in(&self.dir, index, png_bytes)
     }
+}
+
+fn write_thumbnail_png_in(
+    dir: &Path,
+    index: usize,
+    png_bytes: &[u8],
+) -> Result<PathBuf, PickerError> {
+    let path = dir.join(format!("thumb-{index}.png"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(png_bytes)?;
+    Ok(path)
 }
 
 impl Drop for ThumbnailDirGuard {
@@ -297,32 +368,15 @@ impl Drop for ThumbnailDirGuard {
 }
 
 fn ensure_private_dir_no_symlink(dir: &Path) -> Result<(), PickerError> {
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
-            return Err(PickerError::SymlinkRefused(dir.to_path_buf()));
-        }
-        if !meta.is_dir() {
-            return Err(PickerError::Io(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "thumbnail root exists and is not a directory",
-            )));
-        }
-        let mode = meta.permissions().mode() & 0o777;
-        if mode != 0o700 {
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        }
-        return Ok(());
-    }
-
-    let mut builder = DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder.create(dir)?;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    Ok(())
+    ensure_private_dir_strict(dir).map_err(|err| match err {
+        PrivateDirError::Symlink(path) => PickerError::SymlinkRefused(path),
+        PrivateDirError::Io(io_err) => PickerError::Io(io_err),
+    })
 }
 
 /// Builds deterministic monitor and window [`OfferedCandidate`] entries from a live
-/// [`CaptureCatalog`], filtered by `allow_monitors` and `allow_windows`.
+/// [`CaptureCatalog`], filtered by `allow_monitors` and `allow_windows` and bounded to
+/// [`MAX_PICKER_CANDIDATES`] (`256`) matching `org.kylver.Shell.PortalPicker`.
 #[must_use]
 pub fn build_candidates_from_catalog(
     catalog: &CaptureCatalog,
@@ -333,6 +387,9 @@ pub fn build_candidates_from_catalog(
 
     if allow_monitors {
         for output in catalog.outputs() {
+            if offered.len() >= MAX_PICKER_CANDIDATES {
+                return offered;
+            }
             if output.connector_name.is_empty() {
                 continue;
             }
@@ -377,6 +434,9 @@ pub fn build_candidates_from_catalog(
 
     if allow_windows {
         for toplevel in catalog.toplevels() {
+            if offered.len() >= MAX_PICKER_CANDIDATES {
+                break;
+            }
             if toplevel.identifier.is_empty() {
                 continue;
             }
@@ -413,7 +473,8 @@ pub fn build_candidates_from_catalog(
 }
 
 /// Captures fresh downscaled `320×180` PNG thumbnails for `offered` candidates into `thumb_dir`
-/// within a strict `budget` (normally [`THUMBNAIL_BUDGET`] = `250 ms`).
+/// within a strict `budget` (normally [`THUMBNAIL_BUDGET`] = `250 ms`), offloading CPU-bound
+/// downscaling, PNG encoding, and file writes onto Tokio's blocking pool.
 ///
 /// Any candidate whose snapshot times out, errors, or fails encoding gracefully keeps
 /// `thumbnail_path = None` so the picker opens immediately without blocking.
@@ -426,16 +487,37 @@ pub async fn populate_thumbnails_with_budget<F, Fut>(
     F: Fn(CaptureTarget, Duration) -> Fut,
     Fut: Future<Output = Result<CapturedImage, CaptureError>>,
 {
+    populate_thumbnails_with_budget_cancellable(offered, thumb_dir, budget, None, capture_fn).await;
+}
+
+/// Same as [`populate_thumbnails_with_budget`], additionally racing the entire thumbnail batch
+/// against an optional [`RequestCancelToken`] so `Request.Close()` aborts thumbnail capture
+/// immediately.
+pub async fn populate_thumbnails_with_budget_cancellable<F, Fut>(
+    offered: &mut [OfferedCandidate],
+    thumb_dir: &ThumbnailDirGuard,
+    budget: Duration,
+    cancel_token: Option<&RequestCancelToken>,
+    capture_fn: F,
+) where
+    F: Fn(CaptureTarget, Duration) -> Fut,
+    Fut: Future<Output = Result<CapturedImage, CaptureError>>,
+{
     if offered.is_empty() || budget.is_zero() {
+        return;
+    }
+    if cancel_token.is_some_and(RequestCancelToken::is_cancelled) {
         return;
     }
 
     let deadline = Instant::now() + budget;
+    let base_dir = thumb_dir.dir().to_path_buf();
     let futures: Vec<_> = offered
         .iter()
         .enumerate()
         .map(|(idx, item)| {
             let target = item.target.clone();
+            let dir_for_task = base_dir.clone();
             let remaining = deadline.saturating_duration_since(Instant::now());
             let fut = capture_fn(target, remaining);
             async move {
@@ -443,21 +525,23 @@ pub async fn populate_thumbnails_with_budget<F, Fut>(
                     let img = fut.await?;
                     let orig_w = img.width;
                     let orig_h = img.height;
-                    let thumb_png = img
-                        .to_picker_thumbnail()
-                        .and_then(|thumb| thumb.encode_png())?;
-                    Ok::<(u32, u32, Vec<u8>), CaptureError>((orig_w, orig_h, thumb_png))
+                    let encode_res = tokio::task::spawn_blocking(move || {
+                        let thumb_png = img
+                            .to_picker_thumbnail()
+                            .and_then(|thumb| thumb.encode_png())
+                            .map_err(|err| err.to_string())?;
+                        write_thumbnail_png_in(&dir_for_task, idx, &thumb_png)
+                            .map_err(|err| err.to_string())
+                    })
+                    .await;
+                    match encode_res {
+                        Ok(Ok(path)) => Ok::<(u32, u32, PathBuf), CaptureError>((orig_w, orig_h, path)),
+                        Ok(Err(msg)) => Err(CaptureError::ImageEncode(msg)),
+                        Err(join_err) => Err(CaptureError::ImageEncode(join_err.to_string())),
+                    }
                 };
                 match timeout_at(deadline, capture_and_write).await {
-                    Ok(Ok((orig_w, orig_h, thumb_png))) => {
-                        match thumb_dir.write_thumbnail_png(idx, &thumb_png) {
-                            Ok(path) => Some((idx, orig_w, orig_h, path)),
-                            Err(err) => {
-                                debug!(candidate_index = idx, error = %err, "failed to write picker thumbnail PNG");
-                                None
-                            }
-                        }
-                    }
+                    Ok(Ok((orig_w, orig_h, path))) => Some((idx, orig_w, orig_h, path)),
                     Ok(Err(err)) => {
                         debug!(candidate_index = idx, error = %err, "picker thumbnail snapshot failed; using placeholder");
                         None
@@ -471,7 +555,16 @@ pub async fn populate_thumbnails_with_budget<F, Fut>(
         })
         .collect();
 
-    let captured = join_all(futures).await;
+    let captured = if let Some(token) = cancel_token {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            results = join_all(futures) => results,
+        }
+    } else {
+        join_all(futures).await
+    };
+
     for maybe_item in captured {
         let Some((idx, orig_w, orig_h, path)) = maybe_item else {
             continue;
@@ -489,16 +582,18 @@ pub async fn populate_thumbnails_with_budget<F, Fut>(
 }
 
 /// Convenience wrapper capturing fresh `320×180` candidate thumbnails from a live
-/// [`WaylandCaptureClient`] within [`THUMBNAIL_BUDGET`] (`250 ms`).
+/// [`WaylandCaptureClient`] within [`THUMBNAIL_BUDGET`] (`250 ms`), raced against `cancel_token`.
 pub async fn populate_thumbnails_from_wayland(
     offered: &mut [OfferedCandidate],
     thumb_dir: &ThumbnailDirGuard,
     wayland: &WaylandCaptureClient,
+    cancel_token: &RequestCancelToken,
 ) {
-    populate_thumbnails_with_budget(
+    populate_thumbnails_with_budget_cancellable(
         offered,
         thumb_dir,
         THUMBNAIL_BUDGET,
+        Some(cancel_token),
         |target, remaining| async move {
             wayland
                 .capture_snapshot_with_timeout(target, false, remaining)
@@ -1044,5 +1139,35 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         assert_eq!(called, vec!["req-cancel-1".to_owned()]);
+    }
+
+    #[test]
+    fn bounds_request_id_and_caps_candidates_at_256() {
+        let long_a = format!(
+            "/org/freedesktop/portal/desktop/request/{}a",
+            "x".repeat(400)
+        );
+        let long_b = format!(
+            "/org/freedesktop/portal/desktop/request/{}b",
+            "x".repeat(400)
+        );
+        let bounded_a = bound_picker_request_id(&long_a);
+        let bounded_b = bound_picker_request_id(&long_b);
+        assert!(bounded_a.len() <= MAX_PICKER_REQUEST_ID_BYTES);
+        assert!(bounded_b.len() <= MAX_PICKER_REQUEST_ID_BYTES);
+        assert_ne!(bounded_a, bounded_b);
+        assert_eq!(bound_picker_request_id("\0\n"), "req");
+
+        let mut catalog = CaptureCatalog::new();
+        for i in 0..300 {
+            catalog.upsert_toplevel(ToplevelCatalogEntry {
+                identifier: format!("win-{i:04}"),
+                app_id: "org.example.Bulk".to_owned(),
+                title: format!("Window {i}"),
+                handle: None,
+            });
+        }
+        let offered = build_candidates_from_catalog(&catalog, true, true);
+        assert_eq!(offered.len(), MAX_PICKER_CANDIDATES);
     }
 }

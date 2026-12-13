@@ -21,11 +21,15 @@ use std::{
     collections::HashMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use rustix::{
+    fs::{Mode, OFlags, fchmod, open as rustix_open},
+    io::Errno,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -321,19 +325,52 @@ impl RestoreTokenStore {
             ttl_ms: RESTORE_TOKEN_TTL_MS,
         };
 
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return store,
+        if let Some(parent) = path.parent()
+            && has_symlink_component(parent).is_some()
+        {
+            warn!(
+                path = %path.display(),
+                "refusing restore token store inside symlinked directory; starting empty"
+            );
+            return store;
+        }
+
+        let fd = match rustix_open(
+            &path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return store,
+            Err(Errno::LOOP) => {
+                warn!(
+                    path = %path.display(),
+                    "refusing symlinked restore token store; starting empty"
+                );
+                return store;
+            }
             Err(err) => {
-                warn!(path = %path.display(), error = %err, "failed to stat restore token store");
+                warn!(
+                    path = %path.display(),
+                    error = %io::Error::from(err),
+                    "failed to open restore token store"
+                );
                 return store;
             }
         };
 
-        if meta.file_type().is_symlink() {
+        let file = File::from(fd);
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed to fstat restore token store");
+                return store;
+            }
+        };
+        if !meta.is_file() {
             warn!(
                 path = %path.display(),
-                "refusing symlinked restore token store; starting empty"
+                "refusing non-regular file (e.g. FIFO/directory) for restore token store; starting empty"
             );
             return store;
         }
@@ -346,13 +383,19 @@ impl RestoreTokenStore {
             return store;
         }
 
-        let raw = match fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(err) => {
-                warn!(path = %path.display(), error = %err, "failed to read restore token store");
-                return store;
-            }
-        };
+        let mut raw = String::new();
+        if let Err(err) = file.take(MAX_STORE_FILE_BYTES + 1).read_to_string(&mut raw) {
+            warn!(path = %path.display(), error = %err, "failed to read restore token store");
+            return store;
+        }
+        if raw.len() as u64 > MAX_STORE_FILE_BYTES {
+            warn!(
+                path = %path.display(),
+                size = raw.len(),
+                "restore token store exceeded maximum allowed read size; starting empty"
+            );
+            return store;
+        }
 
         let parsed: PersistedStoreFile = match serde_json::from_str(&raw) {
             Ok(parsed) => parsed,
@@ -383,7 +426,7 @@ impl RestoreTokenStore {
                 .entries
                 .insert((entry.app_id, entry.token), entry.record);
         }
-        store.evict_lru_if_needed();
+        let _ = store.evict_lru_if_needed();
         store
     }
 
@@ -409,7 +452,8 @@ impl RestoreTokenStore {
     /// Issues and stores a new restore token for `app_id` according to `record.persist_mode`.
     ///
     /// - `persist_mode == 0`: validates and returns `Ok(None)` without storing anything.
-    /// - `persist_mode == 1`: stores in memory only (never written to disk).
+    /// - `persist_mode == 1`: stores in memory only (never written to disk, unless LRU eviction
+    ///   dropped an older persistent entry that must be flushed from disk).
     /// - `persist_mode == 2`: stores in memory and atomically persists all `persist_mode == 2`
     ///   entries to disk with mode `0o600`.
     ///
@@ -419,24 +463,61 @@ impl RestoreTokenStore {
     pub fn issue(
         &mut self,
         app_id: &str,
-        mut record: RestoreTokenRecord,
+        record: RestoreTokenRecord,
         now_unix_ms: u64,
     ) -> Result<Option<String>, RestoreTokenError> {
-        let mode = PersistMode::from_portal_u32(record.persist_mode)
-            .ok_or(RestoreTokenError::InvalidPersistMode(record.persist_mode))?;
+        self.rotate(app_id, None, record, now_unix_ms)
+    }
+
+    /// Atomically rotates an optional previously redeemed `old_token` owned by `app_id` into a
+    /// fresh CSPRNG token carrying `new_record`.
+    ///
+    /// When `old_token` is `Some(tok)`, `(app_id, tok)` is revoked so redeemed tokens never
+    /// accumulate indefinitely across repeated restores and cannot be replayed after rotation.
+    ///
+    /// # Errors
+    /// Returns [`RestoreTokenError`] if `persist_mode` is invalid, `/dev/urandom` fails, or disk
+    /// persistence fails.
+    pub fn rotate(
+        &mut self,
+        app_id: &str,
+        old_token: Option<&str>,
+        mut new_record: RestoreTokenRecord,
+        now_unix_ms: u64,
+    ) -> Result<Option<String>, RestoreTokenError> {
+        let mode = PersistMode::from_portal_u32(new_record.persist_mode).ok_or(
+            RestoreTokenError::InvalidPersistMode(new_record.persist_mode),
+        )?;
+
+        let mut disk_dirty = false;
+        if let Some(prev) = old_token
+            && !prev.is_empty()
+            && let Some(old_rec) = self.entries.remove(&(app_id.to_owned(), prev.to_owned()))
+            && old_rec.persist_mode == PERSIST_MODE_PERSISTENT
+        {
+            disk_dirty = true;
+        }
+
         if mode == PersistMode::DoNotPersist {
+            if disk_dirty {
+                self.save_persistent_to_disk()?;
+            }
             return Ok(None);
         }
 
-        self.prune_expired(now_unix_ms);
-        record.updated_unix_ms = now_unix_ms;
+        if self.prune_expired_tracking_persistent(now_unix_ms) {
+            disk_dirty = true;
+        }
+        new_record.updated_unix_ms = now_unix_ms;
 
         let token = generate_restore_token()?;
         self.entries
-            .insert((app_id.to_owned(), token.clone()), record);
-        self.evict_lru_if_needed();
+            .insert((app_id.to_owned(), token.clone()), new_record);
+        if self.evict_lru_if_needed() {
+            disk_dirty = true;
+        }
 
-        if mode == PersistMode::Persistent {
+        if mode == PersistMode::Persistent || disk_dirty {
             self.save_persistent_to_disk()?;
         }
         Ok(Some(token))
@@ -478,11 +559,10 @@ impl RestoreTokenStore {
                 None
             }
             Some((false, was_persistent)) => {
-                let updated = if let Some(rec) = self.entries.get_mut(&key) {
+                let updated = {
+                    let rec = self.entries.get_mut(&key)?;
                     rec.updated_unix_ms = now_unix_ms;
                     rec.clone()
-                } else {
-                    return None;
                 };
                 if was_persistent && let Err(err) = self.save_persistent_to_disk() {
                     debug!(error = %err, "failed to flush restore token LRU timestamp update");
@@ -520,7 +600,23 @@ impl RestoreTokenStore {
         before.saturating_sub(self.entries.len())
     }
 
-    fn evict_lru_if_needed(&mut self) {
+    fn prune_expired_tracking_persistent(&mut self, now_unix_ms: u64) -> bool {
+        let ttl_ms = self.ttl_ms;
+        let mut removed_persistent = false;
+        self.entries.retain(|_, rec| {
+            let keep = !is_expired(rec.updated_unix_ms, now_unix_ms, ttl_ms);
+            if !keep && rec.persist_mode == PERSIST_MODE_PERSISTENT {
+                removed_persistent = true;
+            }
+            keep
+        });
+        removed_persistent
+    }
+
+    /// Evicts oldest entries until `len <= max_entries`, returning `true` if any evicted entry was
+    /// persistent (`persist_mode == 2`).
+    fn evict_lru_if_needed(&mut self) -> bool {
+        let mut evicted_persistent = false;
         while self.entries.len() > self.max_entries {
             let oldest_key = self
                 .entries
@@ -532,11 +628,16 @@ impl RestoreTokenStore {
                 })
                 .map(|(k, _)| k.clone());
             if let Some(key) = oldest_key {
-                let _ = self.entries.remove(&key);
+                if let Some(evicted) = self.entries.remove(&key)
+                    && evicted.persist_mode == PERSIST_MODE_PERSISTENT
+                {
+                    evicted_persistent = true;
+                }
             } else {
                 break;
             }
         }
+        evicted_persistent
     }
 
     fn save_persistent_to_disk(&self) -> Result<(), RestoreTokenError> {
@@ -550,7 +651,7 @@ impl RestoreTokenStore {
             ))
         })?;
 
-        ensure_private_dir(parent)?;
+        ensure_private_dir_strict(parent).map_err(RestoreTokenError::from)?;
 
         if let Ok(meta) = fs::symlink_metadata(target_path)
             && meta.file_type().is_symlink()
@@ -614,28 +715,96 @@ const fn is_expired(updated_unix_ms: u64, now_unix_ms: u64, ttl_ms: u64) -> bool
     now_unix_ms.saturating_sub(updated_unix_ms) > ttl_ms
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), RestoreTokenError> {
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
-            return Err(RestoreTokenError::SymlinkRefused(dir.to_path_buf()));
+/// Internal error returned by [`ensure_private_dir_strict`].
+#[derive(Debug)]
+pub(crate) enum PrivateDirError {
+    Symlink(PathBuf),
+    Io(io::Error),
+}
+
+impl From<PrivateDirError> for RestoreTokenError {
+    fn from(err: PrivateDirError) -> Self {
+        match err {
+            PrivateDirError::Symlink(path) => Self::SymlinkRefused(path),
+            PrivateDirError::Io(io_err) => Self::Io(io_err),
         }
-        if !meta.is_dir() {
-            return Err(RestoreTokenError::Io(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "restore token parent path exists and is not a directory",
-            )));
+    }
+}
+
+/// Checks whether any existing component of `path` is a symlink, returning the symlink path if so.
+pub(crate) fn has_symlink_component(path: &Path) -> Option<PathBuf> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            continue;
         }
-        let mode = meta.permissions().mode() & 0o777;
-        if mode != 0o700 {
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Some(cur);
         }
-        return Ok(());
+    }
+    None
+}
+
+/// Creates `dir` component-by-component without following any symlink, opens the target directory
+/// via `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, and enforces mode `0o700` via `fchmod` propagating
+/// all errors cleanly.
+pub(crate) fn ensure_private_dir_strict(dir: &Path) -> Result<(), PrivateDirError> {
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        cur.push(comp);
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PrivateDirError::Symlink(cur));
+                }
+                if !meta.is_dir() {
+                    return Err(PrivateDirError::Io(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "path component exists and is not a directory",
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut builder = DirBuilder::new();
+                builder.mode(0o700);
+                if let Err(create_err) = builder.create(&cur) {
+                    if create_err.kind() == io::ErrorKind::AlreadyExists {
+                        let meta = fs::symlink_metadata(&cur).map_err(PrivateDirError::Io)?;
+                        if meta.file_type().is_symlink() {
+                            return Err(PrivateDirError::Symlink(cur));
+                        }
+                        if !meta.is_dir() {
+                            return Err(PrivateDirError::Io(create_err));
+                        }
+                    } else {
+                        return Err(PrivateDirError::Io(create_err));
+                    }
+                }
+            }
+            Err(err) => return Err(PrivateDirError::Io(err)),
+        }
     }
 
-    let mut builder = DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder.create(dir)?;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let dir_fd = rustix_open(
+        dir,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| {
+        if errno == Errno::LOOP {
+            PrivateDirError::Symlink(dir.to_path_buf())
+        } else {
+            PrivateDirError::Io(io::Error::from(errno))
+        }
+    })?;
+
+    fchmod(&dir_fd, Mode::RWXU).map_err(|errno| PrivateDirError::Io(io::Error::from(errno)))?;
     Ok(())
 }
 
@@ -841,5 +1010,85 @@ mod tests {
         assert!(!clean.revoke("app.rev", &tok).expect("second revoke false"));
         let mut reloaded = RestoreTokenStore::load_from_path(clean_path, now + 10);
         assert!(reloaded.redeem("app.rev", &tok, now + 10).is_none());
+    }
+
+    #[test]
+    fn rotates_redeemed_tokens_without_leaking_entries_and_flushes_evicted_persistent_tokens() {
+        let tmp = TestTempDir::new("rotate-and-evict");
+        let store_path = tmp.path.join("state").join("portal-restore-tokens.json");
+        let base_ts = 1_700_000_000_000_u64;
+
+        let mut store = RestoreTokenStore::load_from_path(store_path.clone(), base_ts);
+        let mut current = store
+            .issue(
+                "com.obsproject.Studio",
+                monitor_record("DP-1", 2, base_ts),
+                base_ts,
+            )
+            .expect("initial issue")
+            .expect("token");
+        assert_eq!(store.len(), 1);
+
+        // Rotate 5 times: old token becomes unredeemable and store.len() stays strictly 1.
+        for step in 1_u64..=5 {
+            let ts = base_ts + step * 100;
+            let prev = current.clone();
+            assert!(store.redeem("com.obsproject.Studio", &prev, ts).is_some());
+            current = store
+                .rotate(
+                    "com.obsproject.Studio",
+                    Some(&prev),
+                    monitor_record("DP-1", 2, ts),
+                    ts,
+                )
+                .expect("rotate")
+                .expect("replacement token");
+            assert_ne!(current, prev);
+            assert_eq!(store.len(), 1);
+            assert!(
+                store
+                    .redeem("com.obsproject.Studio", &prev, ts + 1)
+                    .is_none()
+            );
+        }
+
+        // Reloading from disk confirms only the latest rotated token survived.
+        let mut reloaded = RestoreTokenStore::load_from_path(store_path.clone(), base_ts + 1_000);
+        assert_eq!(reloaded.len(), 1);
+        assert!(
+            reloaded
+                .redeem("com.obsproject.Studio", &current, base_ts + 1_000)
+                .is_some()
+        );
+
+        // Fill remaining slots with persist_mode = 1 entries so the oldest persistent entry gets
+        // evicted by LRU; disk must be updated to drop the evicted persistent entry!
+        for i in 0..MAX_RESTORE_TOKENS {
+            let ts = base_ts + 2_000 + u64::try_from(i).expect("idx") * 10;
+            let _ = reloaded
+                .issue(&format!("mem.app.{i}"), monitor_record("DP-1", 1, ts), ts)
+                .expect("issue mem");
+        }
+        assert_eq!(reloaded.len(), MAX_RESTORE_TOKENS);
+        let reloaded_after_evict = RestoreTokenStore::load_from_path(store_path, base_ts + 10_000);
+        assert_eq!(
+            reloaded_after_evict.len(),
+            0,
+            "evicted persistent token must be flushed from disk even when triggered by mode=1 insert"
+        );
+    }
+
+    #[test]
+    fn ignores_fifo_special_file_without_blocking() {
+        let tmp = TestTempDir::new("fifo-store");
+        let fifo_path = tmp.path.join("portal-restore-tokens.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo must succeed");
+
+        let store = RestoreTokenStore::load_from_path(fifo_path, 1_700_000_000_000);
+        assert!(store.is_empty());
     }
 }

@@ -160,18 +160,98 @@ impl RequestCancelToken {
     }
 }
 
+/// Caller metadata passed to portal backend methods (`Connection` when invoked over D-Bus and
+/// the D-Bus unique sender bus name for ownership authorization).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PortalCallContext<'a> {
+    /// Active session D-Bus connection when called over D-Bus (`None` in offline tests).
+    pub connection: Option<&'a Connection>,
+    /// D-Bus unique sender name of the caller (e.g. `":1.42"`), when available.
+    pub caller_bus_name: Option<&'a str>,
+}
+
+impl<'a> PortalCallContext<'a> {
+    /// Creates an offline/local call context with no D-Bus connection or sender identity.
+    #[must_use]
+    pub const fn local() -> Self {
+        Self {
+            connection: None,
+            caller_bus_name: None,
+        }
+    }
+
+    /// Creates an offline/local call context carrying an explicit simulated D-Bus sender name.
+    #[must_use]
+    pub const fn local_caller(caller_bus_name: &'a str) -> Self {
+        Self {
+            connection: None,
+            caller_bus_name: Some(caller_bus_name),
+        }
+    }
+
+    /// Creates a live D-Bus call context with `connection` and optional `caller_bus_name`.
+    #[must_use]
+    pub const fn dbus(connection: &'a Connection, caller_bus_name: Option<&'a str>) -> Self {
+        Self {
+            connection: Some(connection),
+            caller_bus_name,
+        }
+    }
+}
+
+/// Checks whether a D-Bus caller bus name matches the recorded owner bus name, failing closed
+/// when an owner was recorded (`Some(_)`) but the caller has no sender identity (`None`).
+#[must_use]
+pub fn caller_matches_owner(owner_bus_name: Option<&str>, caller_bus_name: Option<&str>) -> bool {
+    match (owner_bus_name, caller_bus_name) {
+        (Some(expected), Some(actual)) => expected == actual,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
+/// Evaluates whether a `org.freedesktop.DBus.NameOwnerChanged(name, old_owner, new_owner)` event
+/// represents a client unique-name disconnect (and NOT an unrelated well-known bus name release).
+///
+/// Returns `Some(unique_name)` only when `old_owner` is a unique bus name (`starts_with(':')`),
+/// `name == old_owner`, and `new_owner` is absent or empty.
+#[must_use]
+pub fn is_unique_name_disconnect<'a>(
+    name: &str,
+    old_owner: Option<&'a str>,
+    new_owner: Option<&str>,
+) -> Option<&'a str> {
+    let old = old_owner?;
+    let new_empty = new_owner.is_none_or(str::is_empty);
+    if new_empty && !old.is_empty() && old.starts_with(':') && name == old {
+        Some(old)
+    } else {
+        None
+    }
+}
+
 mod request_dbus {
-    use super::RequestCancelToken;
+    use zbus::message::Header;
+
+    use super::{RequestCancelToken, caller_matches_owner};
 
     pub(super) struct PortalRequestInterface {
         pub(super) cancel_token: RequestCancelToken,
+        pub(super) owner_bus_name: Option<String>,
     }
 
     #[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
     impl PortalRequestInterface {
         #[zbus(name = "Close")]
-        pub(super) fn close(&self) {
+        pub(super) fn close(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
+            let caller = header.sender().map(|s| s.as_str());
+            if !caller_matches_owner(self.owner_bus_name.as_deref(), caller) {
+                return Err(zbus::fdo::Error::AccessDenied(
+                    "caller does not own this portal Request".to_owned(),
+                ));
+            }
             self.cancel_token.cancel();
+            Ok(())
         }
     }
 }
@@ -222,9 +302,9 @@ impl RequestRegistry {
         })
     }
 
-    /// Exports `org.freedesktop.impl.portal.Request` at `handle` on `connection` and returns an
-    /// RAII [`ActiveRequestGuard`] that removes the object on [`ActiveRequestGuard::finish`] or
-    /// drop.
+    /// Exports `org.freedesktop.impl.portal.Request` at `handle` on `connection`, authorized
+    /// exclusively for `owner_bus_name`, and returns an RAII [`ActiveRequestGuard`] that removes
+    /// the object on [`ActiveRequestGuard::finish`] or drop.
     ///
     /// # Errors
     /// Returns [`PortalLifecycleError`] if `handle` is invalid, duplicate, the concurrent cap
@@ -233,11 +313,13 @@ impl RequestRegistry {
         &self,
         connection: Connection,
         handle: OwnedObjectPath,
+        owner_bus_name: Option<String>,
     ) -> Result<ActiveRequestGuard, PortalLifecycleError> {
         let validated = validate_owned_object_path(&handle)?;
         let token = self.insert_entry(validated.as_str())?;
         let iface = PortalRequestInterface {
             cancel_token: token.clone(),
+            owner_bus_name,
         };
         if let Err(err) = connection.object_server().at(&validated, iface).await {
             self.remove_entry(validated.as_str());
@@ -315,9 +397,9 @@ impl RequestRegistry {
 /// RAII guard for a transient `org.freedesktop.impl.portal.Request` export.
 ///
 /// Calling [`Self::finish`] deterministically removes the object from the D-Bus object server
-/// before returning the portal method reply. Dropping the guard early (e.g. on cancellation or
-/// error return) still removes the registry entry synchronously and schedules D-Bus object
-/// removal on the active Tokio runtime so objects never leak.
+/// before releasing the registry entry. Dropping the guard early (e.g. on cancellation or error
+/// return) removes the D-Bus object asynchronously first and only then frees the registry entry so
+/// a reused handle can never race a still-exported object.
 #[derive(Debug)]
 pub struct ActiveRequestGuard {
     handle: OwnedObjectPath,
@@ -351,17 +433,17 @@ impl ActiveRequestGuard {
         self.cancel_token.cancelled().await;
     }
 
-    /// Deterministically unregisters the request from [`RequestRegistry`] and removes the D-Bus
-    /// `org.freedesktop.impl.portal.Request` object (if exported).
+    /// Deterministically removes the D-Bus `org.freedesktop.impl.portal.Request` object (if
+    /// exported) and unregisters the request from [`RequestRegistry`].
     pub async fn finish(mut self) {
         self.finished = true;
-        self.registry.remove_entry(self.handle.as_str());
         if let Some(conn) = self.connection.take() {
             let _ = conn
                 .object_server()
                 .remove::<PortalRequestInterface, _>(&self.handle)
                 .await;
         }
+        self.registry.remove_entry(self.handle.as_str());
     }
 }
 
@@ -371,18 +453,21 @@ impl Drop for ActiveRequestGuard {
             return;
         }
         self.finished = true;
-        self.registry.remove_entry(self.handle.as_str());
-        if let Some(conn) = self.connection.take() {
+        if let Some(conn) = self.connection.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
             let handle = self.handle.clone();
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(async move {
-                    let _ = conn
-                        .object_server()
-                        .remove::<PortalRequestInterface, _>(&handle)
-                        .await;
-                });
-            }
+            let registry = self.registry.clone();
+            rt.spawn(async move {
+                let _ = conn
+                    .object_server()
+                    .remove::<PortalRequestInterface, _>(&handle)
+                    .await;
+                registry.remove_entry(handle.as_str());
+            });
+            return;
         }
+        self.registry.remove_entry(self.handle.as_str());
     }
 }
 
@@ -402,6 +487,7 @@ mod session_dbus {
     use std::collections::HashMap;
 
     use zbus::{
+        message::Header,
         object_server::SignalEmitter,
         zvariant::{OwnedObjectPath, OwnedValue},
     };
@@ -416,11 +502,14 @@ mod session_dbus {
     #[zbus::interface(name = "org.freedesktop.impl.portal.Session")]
     impl PortalSessionInterface {
         #[zbus(name = "Close")]
-        pub(super) async fn close(&self) {
-            let _ = self
-                .registry
-                .close_session(self.handle.as_str(), false, HashMap::new())
-                .await;
+        pub(super) async fn close(
+            &self,
+            #[zbus(header)] header: Header<'_>,
+        ) -> zbus::fdo::Result<()> {
+            let caller = header.sender().map(|s| s.as_str());
+            self.registry
+                .close_session_for_caller(self.handle.as_str(), caller)
+                .await
         }
 
         #[zbus(signal, name = "Closed")]
@@ -558,6 +647,40 @@ impl SessionRegistry {
         true
     }
 
+    /// Closes the session at `session_handle` on behalf of a D-Bus `Session.Close()` caller after
+    /// verifying that `caller_bus_name` matches the recorded session owner (failing closed when an
+    /// owner is recorded and `caller_bus_name` is missing or different).
+    ///
+    /// # Errors
+    /// Returns [`zbus::fdo::Error::AccessDenied`] when `caller_bus_name` does not own the session.
+    pub async fn close_session_for_caller(
+        &self,
+        session_handle: &str,
+        caller_bus_name: Option<&str>,
+    ) -> zbus::fdo::Result<()> {
+        let entry = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(existing) = guard.get(session_handle) else {
+                return Ok(());
+            };
+            if !caller_matches_owner(existing.owner_bus_name.as_deref(), caller_bus_name) {
+                return Err(zbus::fdo::Error::AccessDenied(
+                    "caller does not own this portal Session".to_owned(),
+                ));
+            }
+            guard.remove(session_handle)
+        };
+        if let Some(entry) = entry
+            && !entry.closed.swap(true, Ordering::AcqRel)
+        {
+            teardown_session_entry(entry, false, HashMap::new()).await;
+        }
+        Ok(())
+    }
+
     /// Closes every active session owned by the disconnected D-Bus unique name `owner_bus_name`.
     ///
     /// Returns the number of sessions closed.
@@ -570,9 +693,8 @@ impl SessionRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .filter_map(|(key, entry)| {
-                (entry.owner_bus_name.as_deref() == Some(owner_bus_name)).then(|| key.clone())
-            })
+            .filter(|(_, entry)| entry.owner_bus_name.as_deref() == Some(owner_bus_name))
+            .map(|(key, _)| key.clone())
             .collect();
 
         let mut closed_count = 0usize;
@@ -750,17 +872,15 @@ async fn run_owner_disconnect_watcher(
                     break;
                 };
                 if let Ok(args) = msg.args() {
-                    let new_owner_empty = args
-                        .new_owner()
-                        .as_ref()
-                        .is_none_or(|name| name.as_str().is_empty());
-                    if new_owner_empty
-                        && let Some(old_owner) = args.old_owner().as_ref()
+                    let old_owner = args.old_owner().as_ref().map(|n| n.as_str());
+                    let new_owner = args.new_owner().as_ref().map(|n| n.as_str());
+                    if let Some(disconnected_unique) =
+                        is_unique_name_disconnect(args.name().as_str(), old_owner, new_owner)
                     {
-                        let closed = registry.close_sessions_for_owner(old_owner.as_str()).await;
+                        let closed = registry.close_sessions_for_owner(disconnected_unique).await;
                         if closed > 0 {
                             debug!(
-                                bus_owner = %old_owner,
+                                bus_owner = disconnected_unique,
                                 closed_sessions = closed,
                                 "closed portal sessions after client disconnected from session D-Bus"
                             );
@@ -942,6 +1062,7 @@ mod tests {
 
         let req_iface = PortalRequestInterface {
             cancel_token: RequestCancelToken::new(),
+            owner_bus_name: Some(":1.42".to_owned()),
         };
         assert_eq!(PortalRequestInterface::name(), PORTAL_REQUEST_INTERFACE);
         let mut req_xml = String::new();
@@ -971,5 +1092,69 @@ mod tests {
             sess_xml.contains("name=\"version\" type=\"u\" access=\"read\""),
             "missing version property in Session XML: {sess_xml}"
         );
+    }
+
+    #[tokio::test]
+    async fn session_close_enforces_owner_and_watcher_ignores_well_known_name_release() {
+        assert!(caller_matches_owner(Some(":1.42"), Some(":1.42")));
+        assert!(!caller_matches_owner(Some(":1.42"), Some(":1.99")));
+        assert!(!caller_matches_owner(Some(":1.42"), None));
+        assert!(caller_matches_owner(None, None));
+        assert!(caller_matches_owner(None, Some(":1.42")));
+
+        let registry = SessionRegistry::new();
+        let closes = Arc::new(AtomicUsize::new(0));
+        let s1 =
+            validate_object_path("/org/freedesktop/portal/desktop/session/1/auth").expect("s1");
+        let c = Arc::clone(&closes);
+        registry
+            .register_local(
+                s1.clone(),
+                Some(":1.42".to_owned()),
+                Arc::new(move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .expect("register s1");
+
+        // Wrong caller and missing caller are rejected with AccessDenied; session stays active.
+        assert!(matches!(
+            registry
+                .close_session_for_caller(s1.as_str(), Some(":1.99"))
+                .await,
+            Err(zbus::fdo::Error::AccessDenied(_))
+        ));
+        assert!(matches!(
+            registry.close_session_for_caller(s1.as_str(), None).await,
+            Err(zbus::fdo::Error::AccessDenied(_))
+        ));
+        assert!(registry.contains(s1.as_str()));
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+
+        // Well-known name release (name != old_owner) MUST NOT close sessions!
+        assert_eq!(
+            is_unique_name_disconnect("org.example.App", Some(":1.42"), Some("")),
+            None
+        );
+        assert_eq!(
+            is_unique_name_disconnect("org.example.App", Some(":1.42"), None),
+            None
+        );
+        assert_eq!(
+            is_unique_name_disconnect(":1.42", Some(":1.42"), Some(":1.99")),
+            None
+        );
+        assert!(registry.contains(s1.as_str()));
+
+        // Unique-name disconnect (name == old_owner && old_owner starts with ':' && new_owner empty) DOES match!
+        let disconnected_owner = is_unique_name_disconnect(":1.42", Some(":1.42"), Some(""))
+            .expect("unique-name disconnect must match");
+        assert_eq!(disconnected_owner, ":1.42");
+        assert_eq!(
+            registry.close_sessions_for_owner(disconnected_owner).await,
+            1
+        );
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert!(!registry.contains(s1.as_str()));
     }
 }

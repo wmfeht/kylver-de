@@ -18,13 +18,10 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, DirBuilder, OpenOptions},
+    fs::{self, OpenOptions},
     future::Future,
     io::{self, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    },
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -49,7 +46,9 @@ use crate::{
         PORTAL_RESPONSE_CANCELLED, PORTAL_RESPONSE_OTHER, PORTAL_RESPONSE_SUCCESS,
         RequestCancelToken, RequestRegistry, validate_owned_object_path,
     },
-    restore_tokens::{current_unix_ms, generate_restore_token},
+    restore_tokens::{
+        PrivateDirError, current_unix_ms, ensure_private_dir_strict, generate_restore_token,
+    },
     screencast::LiveScreenCastMediaBackend,
     wayland_capture::{CaptureTarget, CapturedImage},
 };
@@ -217,28 +216,10 @@ pub fn write_png_atomic(dir: &Path, png_bytes: &[u8]) -> Result<PathBuf, Screens
 }
 
 fn ensure_private_dir_no_symlink(dir: &Path) -> Result<(), ScreenshotError> {
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
-            return Err(ScreenshotError::SymlinkRefused(dir.to_path_buf()));
-        }
-        if !meta.is_dir() {
-            return Err(ScreenshotError::Io(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "screenshot directory path exists and is not a directory",
-            )));
-        }
-        let mode = meta.permissions().mode() & 0o777;
-        if mode != 0o700 {
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        }
-        return Ok(());
-    }
-
-    let mut builder = DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder.create(dir)?;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    Ok(())
+    ensure_private_dir_strict(dir).map_err(|err| match err {
+        PrivateDirError::Symlink(path) => ScreenshotError::SymlinkRefused(path),
+        PrivateDirError::Io(io_err) => ScreenshotError::Io(io_err),
+    })
 }
 
 /// Boxed future alias returned by [`ScreenshotProvider`] implementations.
@@ -467,6 +448,33 @@ async fn query_compositor_pick_point(socket_path: &Path) -> Option<(u32, u32)> {
     Some((x, y))
 }
 
+/// Extracts the focused output connector name from a compositor `ControlRequest::Status` JSON
+/// payload, checking the canonical `CompositorSnapshot.outputs` array (`item["focused"] == true`
+/// → `item["name"]`) first and falling back to a flat `"focused_output"` string field.
+#[must_use]
+pub fn extract_focused_output_name(data: &serde_json::Value) -> Option<&str> {
+    if let Some(outputs) = data.get("outputs").and_then(serde_json::Value::as_array)
+        && let Some(name) = outputs.iter().find_map(|item| {
+            let focused = item
+                .get("focused")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if focused {
+                item.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        })
+    {
+        return Some(name);
+    }
+    data.get("focused_output")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
 async fn resolve_primary_or_focused_output(
     wl: &crate::wayland_capture::WaylandCaptureClient,
     socket_path: &Path,
@@ -481,9 +489,7 @@ async fn resolve_primary_or_focused_output(
     if let Ok(ControlResponse::Ok {
         data: Some(data), ..
     }) = send_ipc_async(socket_path.to_path_buf(), ControlRequest::Status).await
-        && let Some(focused) = data
-            .get("focused_output")
-            .and_then(serde_json::Value::as_str)
+        && let Some(focused) = extract_focused_output_name(&data)
         && outputs.iter().any(|o| o.connector_name == focused)
     {
         return Ok(focused.to_owned());
@@ -554,6 +560,7 @@ impl ScreenshotBackend {
     pub async fn screenshot(
         &self,
         connection: Option<&Connection>,
+        caller_bus_name: Option<&str>,
         handle: OwnedObjectPath,
         _app_id: String,
         _parent_window: String,
@@ -573,7 +580,11 @@ impl ScreenshotBackend {
         let req_guard = match connection {
             Some(conn) => {
                 self.requests
-                    .begin_dbus(conn.clone(), validated_handle)
+                    .begin_dbus(
+                        conn.clone(),
+                        validated_handle,
+                        caller_bus_name.map(str::to_owned),
+                    )
                     .await
             }
             None => self.requests.begin_local(&validated_handle),
@@ -615,6 +626,7 @@ impl ScreenshotBackend {
     pub async fn pick_color(
         &self,
         connection: Option<&Connection>,
+        caller_bus_name: Option<&str>,
         handle: OwnedObjectPath,
         _app_id: String,
         _parent_window: String,
@@ -627,7 +639,11 @@ impl ScreenshotBackend {
         let req_guard = match connection {
             Some(conn) => {
                 self.requests
-                    .begin_dbus(conn.clone(), validated_handle)
+                    .begin_dbus(
+                        conn.clone(),
+                        validated_handle,
+                        caller_bus_name.map(str::to_owned),
+                    )
                     .await
             }
             None => self.requests.begin_local(&validated_handle),
@@ -669,9 +685,6 @@ impl ScreenshotBackend {
         if cancel_token.is_cancelled() {
             return Err(ScreenshotError::Cancelled);
         }
-        let png_bytes = image
-            .encode_png()
-            .map_err(|err| ScreenshotError::Capture(err.to_string()))?;
         let dir = self
             .screenshots_dir_override
             .clone()
@@ -682,7 +695,14 @@ impl ScreenshotBackend {
                     "neither XDG_CACHE_HOME nor HOME is set",
                 ))
             })?;
-        write_png_atomic(&dir, &png_bytes)
+        tokio::task::spawn_blocking(move || {
+            let png_bytes = image
+                .encode_png()
+                .map_err(|err| ScreenshotError::Capture(err.to_string()))?;
+            write_png_atomic(&dir, &png_bytes)
+        })
+        .await
+        .map_err(|err| ScreenshotError::Capture(err.to_string()))?
     }
 }
 
@@ -691,6 +711,7 @@ mod dbus_interface {
 
     use zbus::{
         Connection,
+        message::Header,
         zvariant::{OwnedObjectPath, OwnedValue},
     };
 
@@ -706,13 +727,22 @@ mod dbus_interface {
         pub(super) async fn screenshot(
             &self,
             #[zbus(connection)] conn: &Connection,
+            #[zbus(header)] header: Header<'_>,
             handle: OwnedObjectPath,
             app_id: String,
             parent_window: String,
             options: HashMap<String, OwnedValue>,
         ) -> (u32, HashMap<String, OwnedValue>) {
+            let sender = header.sender().map(|s| s.to_string());
             self.backend
-                .screenshot(Some(conn), handle, app_id, parent_window, options)
+                .screenshot(
+                    Some(conn),
+                    sender.as_deref(),
+                    handle,
+                    app_id,
+                    parent_window,
+                    options,
+                )
                 .await
         }
 
@@ -720,13 +750,22 @@ mod dbus_interface {
         pub(super) async fn pick_color(
             &self,
             #[zbus(connection)] conn: &Connection,
+            #[zbus(header)] header: Header<'_>,
             handle: OwnedObjectPath,
             app_id: String,
             parent_window: String,
             options: HashMap<String, OwnedValue>,
         ) -> (u32, HashMap<String, OwnedValue>) {
+            let sender = header.sender().map(|s| s.to_string());
             self.backend
-                .pick_color(Some(conn), handle, app_id, parent_window, options)
+                .pick_color(
+                    Some(conn),
+                    sender.as_deref(),
+                    handle,
+                    app_id,
+                    parent_window,
+                    options,
+                )
                 .await
         }
 
@@ -885,6 +924,7 @@ mod tests {
         let (code, res) = backend
             .screenshot(
                 None,
+                None,
                 handle,
                 "org.example.App".to_owned(),
                 String::new(),
@@ -941,6 +981,7 @@ mod tests {
         let (code, res) = backend
             .screenshot(
                 None,
+                None,
                 h_cancel,
                 "org.example.App".to_owned(),
                 String::new(),
@@ -955,6 +996,7 @@ mod tests {
             validate_object_path("/org/freedesktop/portal/desktop/request/1/pc").expect("handle");
         let (c_code, c_res) = backend
             .pick_color(
+                None,
                 None,
                 h_color,
                 "org.example.App".to_owned(),
@@ -977,6 +1019,20 @@ mod tests {
     #[test]
     fn dbus_interface_exposes_screenshot_v2_contract_and_refuses_symlinks() {
         use zbus::object_server::Interface;
+
+        // Focused output extraction supports real CompositorSnapshot outputs array + flat fallback.
+        let snapshot_json = serde_json::json!({
+            "outputs": [
+                { "name": "DP-1", "focused": false },
+                { "name": "HDMI-A-1", "focused": true }
+            ]
+        });
+        assert_eq!(
+            extract_focused_output_name(&snapshot_json),
+            Some("HDMI-A-1")
+        );
+        let fallback_json = serde_json::json!({ "focused_output": "eDP-1" });
+        assert_eq!(extract_focused_output_name(&fallback_json), Some("eDP-1"));
 
         let temp = TestDir::new("symlink-shot");
         let real_dir = temp.path.join("real");

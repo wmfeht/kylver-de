@@ -24,8 +24,9 @@ use zbus::{
 use crate::{
     PORTAL_OBJECT_PATH,
     request::{
-        PORTAL_RESPONSE_CANCELLED, PORTAL_RESPONSE_OTHER, PORTAL_RESPONSE_SUCCESS, RequestRegistry,
-        SessionCloseCallback, SessionRegistry, validate_owned_object_path,
+        PORTAL_RESPONSE_CANCELLED, PORTAL_RESPONSE_OTHER, PORTAL_RESPONSE_SUCCESS,
+        PortalCallContext, RequestRegistry, SessionCloseCallback, SessionRegistry,
+        caller_matches_owner, validate_owned_object_path,
     },
 };
 
@@ -400,6 +401,7 @@ impl GlobalShortcutsBackend {
     pub async fn register(&self, connection: &Connection) -> zbus::Result<()> {
         let iface = GlobalShortcutsDbusInterface {
             backend: self.clone(),
+            connection: Some(connection.clone()),
         };
         let _ = connection
             .object_server()
@@ -502,10 +504,7 @@ impl GlobalShortcutsBackend {
             let Some(session) = guard.get(session_handle.as_str()) else {
                 return (PORTAL_RESPONSE_OTHER, HashMap::new());
             };
-            if let (Some(expected), Some(actual)) =
-                (session.owner_bus_name.as_deref(), caller_bus_name)
-                && expected != actual
-            {
+            if !caller_matches_owner(session.owner_bus_name.as_deref(), caller_bus_name) {
                 return (PORTAL_RESPONSE_OTHER, HashMap::new());
             }
             session.shortcuts.clone()
@@ -522,8 +521,7 @@ impl GlobalShortcutsBackend {
     /// Handles `org.freedesktop.impl.portal.GlobalShortcuts.BindShortcuts`.
     pub async fn bind_shortcuts(
         &self,
-        connection: Option<&Connection>,
-        caller_bus_name: Option<&str>,
+        ctx: PortalCallContext<'_>,
         handle: OwnedObjectPath,
         session_handle: OwnedObjectPath,
         shortcuts: Vec<(String, HashMap<String, OwnedValue>)>,
@@ -537,10 +535,14 @@ impl GlobalShortcutsBackend {
             return (PORTAL_RESPONSE_OTHER, HashMap::new());
         };
 
-        let req_guard = match connection {
+        let req_guard = match ctx.connection {
             Some(conn) => {
                 self.requests
-                    .begin_dbus(conn.clone(), validated_handle)
+                    .begin_dbus(
+                        conn.clone(),
+                        validated_handle,
+                        ctx.caller_bus_name.map(str::to_owned),
+                    )
                     .await
             }
             None => self.requests.begin_local(&validated_handle),
@@ -569,19 +571,16 @@ impl GlobalShortcutsBackend {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match guard.get_mut(validated_session.as_str()) {
-                Some(session) => {
-                    let owner_ok = match (session.owner_bus_name.as_deref(), caller_bus_name) {
-                        (Some(expected), Some(actual)) => expected == actual,
-                        _ => true,
-                    };
-                    if owner_ok {
-                        session.shortcuts = parsed.clone();
-                        Some(session.app_id.clone())
-                    } else {
-                        None
-                    }
+                Some(session)
+                    if caller_matches_owner(
+                        session.owner_bus_name.as_deref(),
+                        ctx.caller_bus_name,
+                    ) =>
+                {
+                    session.shortcuts = parsed.clone();
+                    Some(session.app_id.clone())
                 }
-                None => None,
+                _ => None,
             }
         };
 
@@ -593,7 +592,7 @@ impl GlobalShortcutsBackend {
         self.bridge
             .on_shortcuts_bound(validated_session.as_str(), &app_id, &parsed);
 
-        if let Some(conn) = connection {
+        if let Some(conn) = ctx.connection {
             let _ = self
                 .emit_shortcuts_changed(conn, validated_session.clone(), &parsed)
                 .await;
@@ -698,10 +697,11 @@ mod dbus_interface {
         zvariant::{OwnedObjectPath, OwnedValue},
     };
 
-    use super::{GLOBAL_SHORTCUTS_VERSION, GlobalShortcutsBackend};
+    use super::{GLOBAL_SHORTCUTS_VERSION, GlobalShortcutsBackend, PortalCallContext};
 
     pub(super) struct GlobalShortcutsDbusInterface {
         pub(super) backend: GlobalShortcutsBackend,
+        pub(super) connection: Option<Connection>,
     }
 
     #[zbus::interface(name = "org.freedesktop.impl.portal.GlobalShortcuts")]
@@ -709,7 +709,6 @@ mod dbus_interface {
         #[zbus(name = "CreateSession")]
         pub(super) async fn create_session(
             &self,
-            #[zbus(connection)] conn: &Connection,
             #[zbus(header)] header: Header<'_>,
             handle: OwnedObjectPath,
             session_handle: OwnedObjectPath,
@@ -718,7 +717,14 @@ mod dbus_interface {
         ) -> (u32, HashMap<String, OwnedValue>) {
             let sender = header.sender().map(|s| s.to_string());
             self.backend
-                .create_session(Some(conn), sender, handle, session_handle, app_id, options)
+                .create_session(
+                    self.connection.as_ref(),
+                    sender,
+                    handle,
+                    session_handle,
+                    app_id,
+                    options,
+                )
                 .await
         }
 
@@ -737,7 +743,6 @@ mod dbus_interface {
         #[zbus(name = "BindShortcuts")]
         pub(super) async fn bind_shortcuts(
             &self,
-            #[zbus(connection)] conn: &Connection,
             #[zbus(header)] header: Header<'_>,
             handle: OwnedObjectPath,
             session_handle: OwnedObjectPath,
@@ -746,10 +751,13 @@ mod dbus_interface {
             options: HashMap<String, OwnedValue>,
         ) -> (u32, HashMap<String, OwnedValue>) {
             let sender = header.sender().map(|s| s.to_string());
+            let ctx = PortalCallContext {
+                connection: self.connection.as_ref(),
+                caller_bus_name: sender.as_deref(),
+            };
             self.backend
                 .bind_shortcuts(
-                    Some(conn),
-                    sender.as_deref(),
+                    ctx,
                     handle,
                     session_handle,
                     shortcuts,
@@ -925,8 +933,7 @@ mod tests {
         let h2 = validate_object_path("/org/freedesktop/portal/desktop/request/1/gs2").expect("h2");
         let (bind_code, bind_res) = backend
             .bind_shortcuts(
-                None,
-                Some(":1.77"),
+                PortalCallContext::local_caller(":1.77"),
                 h2,
                 s1.clone(),
                 vec![
@@ -966,9 +973,24 @@ mod tests {
             .expect("decode a(sa{sv})");
         assert_eq!(listed_wire.len(), 2);
 
-        // Unauthorized caller bus name is rejected cleanly.
+        // Unauthorized or missing caller bus name fails closed cleanly.
         let (unauth_code, _) = backend.list_shortcuts(Some(":1.999"), &h1, &s1);
         assert_eq!(unauth_code, PORTAL_RESPONSE_OTHER);
+        let (missing_list_code, _) = backend.list_shortcuts(None, &h1, &s1);
+        assert_eq!(missing_list_code, PORTAL_RESPONSE_OTHER);
+        let h_missing = validate_object_path("/org/freedesktop/portal/desktop/request/1/gsm")
+            .expect("h_missing");
+        let (missing_bind_code, _) = backend
+            .bind_shortcuts(
+                PortalCallContext::local(),
+                h_missing,
+                s1.clone(),
+                vec![make_shortcut("other", "Other", None)],
+                String::new(),
+                HashMap::new(),
+            )
+            .await;
+        assert_eq!(missing_bind_code, PORTAL_RESPONSE_OTHER);
 
         // Closing the Session removes all shortcuts and notifies the compositor bridge.
         assert!(
@@ -1006,6 +1028,7 @@ mod tests {
                 SessionRegistry::new(),
                 Arc::new(RecordingBridge::new()),
             ),
+            connection: None,
         };
         assert_eq!(
             GlobalShortcutsDbusInterface::name(),

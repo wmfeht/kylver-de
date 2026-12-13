@@ -48,8 +48,8 @@ use crate::{
     dmabuf_pool::{NegotiatedFormat, PixelFormat, compute_frame_geometry},
     picker_client::{
         DbusPickerClient, OfferedCandidate, PickerDecision, PortalPickerOptions,
-        PortalPickerTransport, ThumbnailDirGuard, build_candidates_from_catalog,
-        populate_thumbnails_from_wayland, run_picker_dialog,
+        PortalPickerTransport, ThumbnailDirGuard, bound_picker_request_id,
+        build_candidates_from_catalog, populate_thumbnails_from_wayland, run_picker_dialog,
     },
     pw_stream::{
         CapturePacing, PwCommand, PwFramePayload, PwStreamEngine, PwStreamEvent, PwVideoFrame,
@@ -57,7 +57,8 @@ use crate::{
     },
     request::{
         PORTAL_RESPONSE_CANCELLED, PORTAL_RESPONSE_OTHER, PORTAL_RESPONSE_SUCCESS,
-        RequestCancelToken, RequestRegistry, SessionRegistry, validate_owned_object_path,
+        PortalCallContext, RequestCancelToken, RequestRegistry, SessionRegistry,
+        caller_matches_owner, validate_owned_object_path,
     },
     restore_tokens::{
         PersistMode, RestoreTargetKind, RestoreTargetSpec, RestoreTokenRecord, RestoreTokenStore,
@@ -65,7 +66,7 @@ use crate::{
     },
     wayland_capture::{
         CaptureCatalog, CaptureSessionCommand, CaptureSessionEvent, CaptureTarget, CursorMode,
-        OutputCatalogEntry, ToplevelCatalogEntry, WaylandCaptureClient,
+        OutputCatalogEntry, SessionConstraints, ToplevelCatalogEntry, WaylandCaptureClient,
     },
 };
 
@@ -96,6 +97,10 @@ pub const AVAILABLE_CURSOR_MODES: u32 =
 
 /// Upper bound on awaiting a PipeWire graph `node_id` assignment during `ScreenCast.Start`.
 pub const NODE_ID_ASSIGN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on awaiting initial Wayland `ConstraintsChanged` dimensions/formats before creating
+/// the PipeWire stream (`500 ms`).
+pub const INITIAL_CONSTRAINTS_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Maximum accepted byte length for a `restore_token` supplied in `SelectSources`.
 const MAX_RESTORE_TOKEN_LEN: usize = 256;
@@ -362,11 +367,12 @@ pub trait ScreenCastMediaBackend: Send + Sync {
     fn catalog(&self) -> Result<CaptureCatalog, ScreenCastError>;
 
     /// Optionally populates ephemeral `320×180` thumbnails for offered picker candidates within the
-    /// 250 ms budget.
+    /// 250 ms budget, raced against `cancel_token`.
     fn populate_thumbnails<'a>(
         &'a self,
         offered: &'a mut [OfferedCandidate],
         thumb_dir: &'a ThumbnailDirGuard,
+        cancel_token: &'a RequestCancelToken,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
     /// Starts a single PipeWire + Wayland capture stream for `source`, awaiting `node_id`
@@ -483,12 +489,13 @@ impl ScreenCastMediaBackend for LiveScreenCastMediaBackend {
         &'a self,
         offered: &'a mut [OfferedCandidate],
         thumb_dir: &'a ThumbnailDirGuard,
+        cancel_token: &'a RequestCancelToken,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             let Ok(wl) = self.ensure_wayland() else {
                 return;
             };
-            populate_thumbnails_from_wayland(offered, thumb_dir, &wl).await;
+            populate_thumbnails_from_wayland(offered, thumb_dir, &wl, cancel_token).await;
         })
     }
 
@@ -527,6 +534,25 @@ impl ScreenCastMediaBackend for LiveScreenCastMediaBackend {
                 ],
             };
 
+            // Await initial Wayland buffer constraints (bounded by INITIAL_CONSTRAINTS_TIMEOUT and
+            // raced against cancel_token) so real window dimensions, dmabuf_formats, and
+            // shm_formats populate StreamConfig and the reported portal stream size.
+            match wait_for_initial_constraints(&mut wl_rx, &cancel_token).await {
+                Ok(Some(constraints)) => {
+                    let _ = apply_session_constraints(&mut stream_cfg, &constraints);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = wl.send_session_command(CaptureSessionCommand::Stop {
+                        session_id: wl_session_id,
+                    });
+                    return Err(err);
+                }
+            }
+
+            let initial_width = stream_cfg.width;
+            let initial_height = stream_cfg.height;
+
             let (pw_tx, mut pw_rx) = mpsc::unbounded_channel();
             if let Err(err) = pw.send(PwCommand::CreateStream {
                 config: stream_cfg.clone(),
@@ -539,7 +565,7 @@ impl ScreenCastMediaBackend for LiveScreenCastMediaBackend {
             }
 
             let assign_result = wait_for_node_id(&mut pw_rx, &cancel_token).await;
-            let (node_id, initial_pacing) = match assign_result {
+            let (node_id, initial_pacing, initial_negotiated) = match assign_result {
                 Ok(assigned) => assigned,
                 Err(err) => {
                     let _ = wl.send_session_command(CaptureSessionCommand::Stop {
@@ -549,6 +575,13 @@ impl ScreenCastMediaBackend for LiveScreenCastMediaBackend {
                     return Err(err);
                 }
             };
+
+            if let Some(negotiated) = initial_negotiated {
+                let _ = wl.send_session_command(CaptureSessionCommand::UpdateFormat {
+                    session_id: wl_session_id,
+                    format: negotiated,
+                });
+            }
 
             if initial_pacing == CapturePacing::Active {
                 let _ = wl.send_session_command(CaptureSessionCommand::Resume {
@@ -636,13 +669,7 @@ impl ScreenCastMediaBackend for LiveScreenCastMediaBackend {
                             };
                             match ev {
                                 CaptureSessionEvent::ConstraintsChanged(constraints) => {
-                                    if constraints.width > 0
-                                        && constraints.height > 0
-                                        && (constraints.width != stream_cfg.width
-                                            || constraints.height != stream_cfg.height)
-                                    {
-                                        stream_cfg.width = constraints.width;
-                                        stream_cfg.height = constraints.height;
+                                    if apply_session_constraints(&mut stream_cfg, &constraints) {
                                         let _ = pw_bg.send(PwCommand::UpdateParams {
                                             stream_id,
                                             config: stream_cfg.clone(),
@@ -701,8 +728,8 @@ impl ScreenCastMediaBackend for LiveScreenCastMediaBackend {
                 id: source.id,
                 position: source.position,
                 size: (
-                    i32::try_from(source.width).unwrap_or(i32::MAX),
-                    i32::try_from(source.height).unwrap_or(i32::MAX),
+                    i32::try_from(initial_width).unwrap_or(i32::MAX),
+                    i32::try_from(initial_height).unwrap_or(i32::MAX),
                 ),
                 source_type: source.source_type,
                 mapping_id: source.mapping_id,
@@ -720,19 +747,100 @@ impl ScreenCastMediaBackend for LiveScreenCastMediaBackend {
     }
 }
 
+fn apply_session_constraints(
+    stream_cfg: &mut StreamConfig,
+    constraints: &SessionConstraints,
+) -> bool {
+    let mut changed = false;
+    if constraints.width > 0
+        && constraints.height > 0
+        && (constraints.width != stream_cfg.width || constraints.height != stream_cfg.height)
+    {
+        stream_cfg.width = constraints.width;
+        stream_cfg.height = constraints.height;
+        changed = true;
+    }
+
+    let mapped_shm: Vec<PixelFormat> = constraints
+        .shm_formats
+        .iter()
+        .filter_map(|&fmt| PixelFormat::from_wl_shm(fmt))
+        .collect();
+    if !mapped_shm.is_empty() && mapped_shm != stream_cfg.shm_formats {
+        stream_cfg.shm_formats = mapped_shm;
+        changed = true;
+    }
+
+    if constraints.dmabuf_formats != stream_cfg.dmabuf_formats {
+        stream_cfg.dmabuf_formats = constraints.dmabuf_formats.clone();
+        changed = true;
+    }
+
+    changed
+}
+
+async fn wait_for_initial_constraints(
+    wl_rx: &mut mpsc::UnboundedReceiver<CaptureSessionEvent>,
+    cancel_token: &RequestCancelToken,
+) -> Result<Option<SessionConstraints>, ScreenCastError> {
+    let wait_fut = async {
+        while let Some(ev) = wl_rx.recv().await {
+            match ev {
+                CaptureSessionEvent::ConstraintsChanged(constraints) => {
+                    return Ok(Some(constraints));
+                }
+                CaptureSessionEvent::Stopped { reason } => {
+                    return Err(ScreenCastError::Media(format!(
+                        "Wayland capture session stopped before initial constraints ({reason:?})"
+                    )));
+                }
+                CaptureSessionEvent::FrameReady(_) | CaptureSessionEvent::CursorUpdated(_) => {}
+            }
+        }
+        Err(ScreenCastError::Media(
+            "Wayland capture event channel closed before initial constraints".to_owned(),
+        ))
+    };
+
+    tokio::select! {
+        biased;
+        () = cancel_token.cancelled() => Err(ScreenCastError::Cancelled),
+        res = timeout(INITIAL_CONSTRAINTS_TIMEOUT, wait_fut) => {
+            match res {
+                Ok(inner) => inner,
+                Err(_) => Ok(None),
+            }
+        }
+    }
+}
+
 async fn wait_for_node_id(
     pw_rx: &mut mpsc::UnboundedReceiver<PwStreamEvent>,
     cancel_token: &RequestCancelToken,
-) -> Result<(u32, CapturePacing), ScreenCastError> {
+) -> Result<(u32, CapturePacing, Option<NegotiatedFormat>), ScreenCastError> {
     let mut pacing = CapturePacing::Paused;
+    let mut negotiated: Option<NegotiatedFormat> = None;
     let wait_fut = async {
         while let Some(ev) = pw_rx.recv().await {
             match ev {
                 PwStreamEvent::NodeIdAssigned { node_id, .. } => {
-                    return Ok((node_id, pacing));
+                    return Ok((node_id, pacing, negotiated));
                 }
                 PwStreamEvent::PacingChanged { pacing: p, .. } => {
                     pacing = p;
+                }
+                PwStreamEvent::FormatNegotiated {
+                    format, allocation, ..
+                } => {
+                    if let Ok(geometry) =
+                        compute_frame_geometry(format.width, format.height, format.format)
+                    {
+                        negotiated = Some(NegotiatedFormat {
+                            format: format.format,
+                            geometry,
+                            allocation,
+                        });
+                    }
                 }
                 PwStreamEvent::Error { message, .. } => {
                     return Err(ScreenCastError::Media(message));
@@ -742,7 +850,7 @@ async fn wait_for_node_id(
                         "PipeWire stream destroyed before node_id assignment".to_owned(),
                     ));
                 }
-                PwStreamEvent::FormatNegotiated { .. } | PwStreamEvent::FrameConsumed { .. } => {}
+                PwStreamEvent::FrameConsumed { .. } => {}
             }
         }
         Err(ScreenCastError::Media(
@@ -765,9 +873,8 @@ async fn wait_for_node_id(
 enum SessionState {
     Created,
     SourcesSelected(SelectSourcesParams),
-    Starting,
+    Starting { cancel: RequestCancelToken },
     Started { streams: Vec<StartedMediaStream> },
-    Closed,
 }
 
 impl SessionState {
@@ -775,9 +882,8 @@ impl SessionState {
         match self {
             Self::Created => ScreenCastPhase::Created,
             Self::SourcesSelected(_) => ScreenCastPhase::SourcesSelected,
-            Self::Starting => ScreenCastPhase::Starting,
+            Self::Starting { .. } => ScreenCastPhase::Starting,
             Self::Started { .. } => ScreenCastPhase::Started,
-            Self::Closed => ScreenCastPhase::Closed,
         }
     }
 }
@@ -998,6 +1104,7 @@ impl ScreenCastBackend {
     pub async fn register(&self, connection: &Connection) -> zbus::Result<()> {
         let iface = ScreenCastDbusInterface {
             backend: self.clone(),
+            connection: Some(connection.clone()),
         };
         let _ = connection
             .object_server()
@@ -1053,22 +1160,22 @@ impl ScreenCastBackend {
         let sessions_for_close = Arc::clone(&self.sessions);
         let key_for_close = session_key.clone();
         let on_close: crate::request::SessionCloseCallback = Arc::new(move || {
-            let stopped_streams = {
+            let removed_state = {
                 let mut guard = sessions_for_close
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(rec) = guard.get_mut(&key_for_close) {
-                    let prev = std::mem::replace(&mut rec.state, SessionState::Closed);
-                    match prev {
-                        SessionState::Started { streams, .. } => streams,
-                        _ => Vec::new(),
-                    }
-                } else {
-                    Vec::new()
-                }
+                guard.remove(&key_for_close).map(|rec| rec.state)
             };
-            for mut stream in stopped_streams {
-                stream.stop();
+            match removed_state {
+                Some(SessionState::Starting { cancel }) => {
+                    cancel.cancel();
+                }
+                Some(SessionState::Started { streams }) => {
+                    for mut stream in streams {
+                        stream.stop();
+                    }
+                }
+                Some(SessionState::Created | SessionState::SourcesSelected(_)) | None => {}
             }
         });
 
@@ -1144,8 +1251,7 @@ impl ScreenCastBackend {
     /// Handles `org.freedesktop.impl.portal.ScreenCast.Start`.
     pub async fn start(
         &self,
-        connection: Option<&Connection>,
-        caller_bus_name: Option<&str>,
+        ctx: PortalCallContext<'_>,
         handle: OwnedObjectPath,
         session_handle: OwnedObjectPath,
         app_id: String,
@@ -1161,10 +1267,14 @@ impl ScreenCastBackend {
         let session_key = validated_session.to_string();
 
         // Register transient Request object immediately so Request.Close() can cancel Start.
-        let req_guard = match connection {
+        let req_guard = match ctx.connection {
             Some(conn) => {
                 self.requests
-                    .begin_dbus(conn.clone(), validated_handle.clone())
+                    .begin_dbus(
+                        conn.clone(),
+                        validated_handle.clone(),
+                        ctx.caller_bus_name.map(str::to_owned),
+                    )
                     .await
             }
             None => self.requests.begin_local(&validated_handle),
@@ -1174,20 +1284,22 @@ impl ScreenCastBackend {
         };
         let cancel_token = req_guard.cancel_token();
 
-        // Atomically verify ownership and transition SourcesSelected -> Starting.
+        // Atomically verify ownership and transition SourcesSelected -> Starting { cancel }.
         let params = {
             let mut guard = self
                 .sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match guard.get_mut(&session_key) {
-                Some(record) if caller_matches_session(record, &app_id, caller_bus_name) => {
-                    let prev = std::mem::replace(&mut record.state, SessionState::Closed);
+                Some(record) if caller_matches_session(record, &app_id, ctx.caller_bus_name) => {
+                    let prev = std::mem::replace(
+                        &mut record.state,
+                        SessionState::Starting {
+                            cancel: cancel_token.clone(),
+                        },
+                    );
                     match prev {
-                        SessionState::SourcesSelected(p) => {
-                            record.state = SessionState::Starting;
-                            Some(p)
-                        }
+                        SessionState::SourcesSelected(p) => Some(p),
                         other => {
                             record.state = other;
                             None
@@ -1216,37 +1328,81 @@ impl ScreenCastBackend {
         req_guard.finish().await;
 
         match outcome {
-            Ok((streams, started_handles, maybe_token)) => {
-                // Commit Started state unless Session.Close() raced while starting.
-                let committed = {
+            Ok(exec) => {
+                // Encode wire streams payload BEFORE committing SessionState::Started so an
+                // encoding error never leaves orphan running streams behind.
+                let Ok(streams_val) = encode_streams_owned_value(&exec.streams) else {
+                    for mut h in exec.started_handles {
+                        h.stop();
+                    }
                     let mut guard = self
                         .sessions
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(rec) = guard.get_mut(&session_key)
-                        && matches!(rec.state, SessionState::Starting)
+                        && matches!(rec.state, SessionState::Starting { .. })
+                    {
+                        rec.state = SessionState::SourcesSelected(params);
+                    }
+                    return (PORTAL_RESPONSE_OTHER, HashMap::new());
+                };
+
+                // Commit Started state unless Session.Close() raced while starting; stop handles
+                // strictly OUTSIDE the sessions mutex if closed concurrently.
+                let aborted_handles = {
+                    let mut guard = self
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(rec) = guard.get_mut(&session_key)
+                        && matches!(rec.state, SessionState::Starting { .. })
                     {
                         rec.state = SessionState::Started {
-                            streams: started_handles,
+                            streams: exec.started_handles,
                         };
-                        true
+                        None
                     } else {
-                        for mut h in started_handles {
-                            h.stop();
-                        }
-                        false
+                        Some(exec.started_handles)
                     }
                 };
-                if !committed {
+                if let Some(handles) = aborted_handles {
+                    for mut h in handles {
+                        h.stop();
+                    }
                     return (PORTAL_RESPONSE_CANCELLED, HashMap::new());
                 }
 
-                let Ok(streams_val) = encode_streams_owned_value(&streams) else {
-                    return (PORTAL_RESPONSE_OTHER, HashMap::new());
+                // Only persist/rotate restore tokens AFTER SessionState::Started is committed.
+                let issued_token = if exec.should_issue_token {
+                    let now = current_unix_ms();
+                    if let Some(rec) = RestoreTokenRecord::from_targets(
+                        &exec.restore_specs,
+                        params.cursor_mode.to_portal_bits(),
+                        params.persist_mode,
+                        now,
+                    ) {
+                        match self
+                            .restore_store
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .rotate(&app_id, exec.redeemed_token.as_deref(), rec, now)
+                        {
+                            Ok(token) => token,
+                            Err(err) => {
+                                warn!(session = %session_key, error = %err, "failed to store ScreenCast restore token");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
+
                 let mut results = HashMap::with_capacity(2);
                 results.insert("streams".to_owned(), streams_val);
-                if let Some(token) = maybe_token {
+                if let Some(token) = issued_token {
                     results.insert(
                         "restore_token".to_owned(),
                         OwnedValue::from(Str::from(token)),
@@ -1261,7 +1417,7 @@ impl ScreenCastBackend {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(rec) = guard.get_mut(&session_key)
-                    && matches!(rec.state, SessionState::Starting)
+                    && matches!(rec.state, SessionState::Starting { .. })
                 {
                     rec.state = SessionState::SourcesSelected(params);
                 }
@@ -1277,14 +1433,7 @@ impl ScreenCastBackend {
         app_id: &str,
         params: &SelectSourcesParams,
         cancel_token: &RequestCancelToken,
-    ) -> Result<
-        (
-            Vec<ScreenCastStreamInfo>,
-            Vec<StartedMediaStream>,
-            Option<String>,
-        ),
-        u32,
-    > {
+    ) -> Result<StartExecutionOutcome, u32> {
         if cancel_token.is_cancelled() {
             return Err(PORTAL_RESPONSE_CANCELLED);
         }
@@ -1297,6 +1446,7 @@ impl ScreenCastBackend {
         // 1. Try restore-token auto-match if supplied.
         let mut selected_sources: Option<Vec<ResolvedCaptureSource>> = None;
         let mut should_issue_token = false;
+        let mut redeemed_token: Option<String> = None;
 
         if let Some(token) = params.restore_token.as_deref() {
             let now = current_unix_ms();
@@ -1315,6 +1465,7 @@ impl ScreenCastBackend {
                     "auto-matched ScreenCast sources from restore token"
                 );
                 selected_sources = Some(matched);
+                redeemed_token = Some(token.to_owned());
                 should_issue_token = params.persist_mode != PersistMode::DoNotPersist;
             }
         }
@@ -1336,7 +1487,7 @@ impl ScreenCastBackend {
                 return Err(PORTAL_RESPONSE_OTHER);
             }
 
-            let request_id = request_handle.as_str().to_owned();
+            let request_id = bound_picker_request_id(request_handle.as_str());
             let thumb_guard = match &self.thumb_root_override {
                 Some(root) => ThumbnailDirGuard::create_in(root, &request_id).ok(),
                 None => ThumbnailDirGuard::create_default(&request_id)
@@ -1344,7 +1495,13 @@ impl ScreenCastBackend {
                     .flatten(),
             };
             if let Some(guard) = thumb_guard.as_ref() {
-                self.media.populate_thumbnails(&mut offered, guard).await;
+                self.media
+                    .populate_thumbnails(&mut offered, guard, cancel_token)
+                    .await;
+            }
+            if cancel_token.is_cancelled() {
+                drop(thumb_guard);
+                return Err(PORTAL_RESPONSE_CANCELLED);
             }
 
             let wire_candidates: Vec<_> = offered.iter().map(|o| o.candidate.clone()).collect();
@@ -1463,36 +1620,22 @@ impl ScreenCastBackend {
             }
         }
 
-        // 4. Optionally issue/persist a new restore token per persist_mode.
-        let issued_token = if should_issue_token {
-            let now = current_unix_ms();
-            if let Some(rec) = RestoreTokenRecord::from_targets(
-                &restore_specs,
-                params.cursor_mode.to_portal_bits(),
-                params.persist_mode,
-                now,
-            ) {
-                match self
-                    .restore_store
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .issue(app_id, rec, now)
-                {
-                    Ok(token) => token,
-                    Err(err) => {
-                        warn!(session = session_key, error = %err, "failed to store ScreenCast restore token");
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        Ok((stream_infos, started_handles, issued_token))
+        Ok(StartExecutionOutcome {
+            streams: stream_infos,
+            started_handles,
+            restore_specs,
+            should_issue_token,
+            redeemed_token,
+        })
     }
+}
+
+struct StartExecutionOutcome {
+    streams: Vec<ScreenCastStreamInfo>,
+    started_handles: Vec<StartedMediaStream>,
+    restore_specs: Vec<RestoreTargetSpec>,
+    should_issue_token: bool,
+    redeemed_token: Option<String>,
 }
 
 fn caller_matches_session(
@@ -1503,10 +1646,7 @@ fn caller_matches_session(
     if record.owner_app_id != app_id {
         return false;
     }
-    match (record.owner_bus_name.as_deref(), caller_bus_name) {
-        (Some(expected), Some(actual)) => expected == actual,
-        _ => true,
-    }
+    caller_matches_owner(record.owner_bus_name.as_deref(), caller_bus_name)
 }
 
 fn sanitize_session_label(session_key: &str) -> String {
@@ -1533,11 +1673,13 @@ mod dbus_interface {
     };
 
     use super::{
-        AVAILABLE_CURSOR_MODES, AVAILABLE_SOURCE_TYPES, SCREENCAST_VERSION, ScreenCastBackend,
+        AVAILABLE_CURSOR_MODES, AVAILABLE_SOURCE_TYPES, PortalCallContext, SCREENCAST_VERSION,
+        ScreenCastBackend,
     };
 
     pub(super) struct ScreenCastDbusInterface {
         pub(super) backend: ScreenCastBackend,
+        pub(super) connection: Option<Connection>,
     }
 
     #[zbus::interface(name = "org.freedesktop.impl.portal.ScreenCast")]
@@ -1545,7 +1687,6 @@ mod dbus_interface {
         #[zbus(name = "CreateSession")]
         pub(super) async fn create_session(
             &self,
-            #[zbus(connection)] conn: &Connection,
             #[zbus(header)] header: Header<'_>,
             handle: OwnedObjectPath,
             session_handle: OwnedObjectPath,
@@ -1554,7 +1695,14 @@ mod dbus_interface {
         ) -> (u32, HashMap<String, OwnedValue>) {
             let sender = header.sender().map(|s| s.to_string());
             self.backend
-                .create_session(Some(conn), sender, handle, session_handle, app_id, options)
+                .create_session(
+                    self.connection.as_ref(),
+                    sender,
+                    handle,
+                    session_handle,
+                    app_id,
+                    options,
+                )
                 .await
         }
 
@@ -1580,7 +1728,6 @@ mod dbus_interface {
         #[zbus(name = "Start")]
         pub(super) async fn start(
             &self,
-            #[zbus(connection)] conn: &Connection,
             #[zbus(header)] header: Header<'_>,
             handle: OwnedObjectPath,
             session_handle: OwnedObjectPath,
@@ -1589,16 +1736,12 @@ mod dbus_interface {
             options: HashMap<String, OwnedValue>,
         ) -> (u32, HashMap<String, OwnedValue>) {
             let sender = header.sender().map(|s| s.to_string());
+            let ctx = PortalCallContext {
+                connection: self.connection.as_ref(),
+                caller_bus_name: sender.as_deref(),
+            };
             self.backend
-                .start(
-                    Some(conn),
-                    sender.as_deref(),
-                    handle,
-                    session_handle,
-                    app_id,
-                    parent_window,
-                    options,
-                )
+                .start(ctx, handle, session_handle, app_id, parent_window, options)
                 .await
         }
 
@@ -1658,6 +1801,7 @@ mod tests {
             &'a self,
             _offered: &'a mut [OfferedCandidate],
             _thumb_dir: &'a ThumbnailDirGuard,
+            _cancel_token: &'a RequestCancelToken,
         ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
             Box::pin(async {})
         }
@@ -1815,8 +1959,7 @@ mod tests {
         // Start before SelectSources must fail cleanly.
         let (early_start, _) = backend
             .start(
-                None,
-                Some(":1.5"),
+                PortalCallContext::local_caller(":1.5"),
                 h1.clone(),
                 s1.clone(),
                 "com.obsproject.Studio".to_owned(),
@@ -1854,8 +1997,7 @@ mod tests {
         let h2 = validate_object_path("/org/freedesktop/portal/desktop/request/1/st1").expect("h2");
         let (start_code, start_res) = backend
             .start(
-                None,
-                Some(":1.5"),
+                PortalCallContext::local_caller(":1.5"),
                 h2,
                 s1.clone(),
                 "com.obsproject.Studio".to_owned(),
@@ -1912,26 +2054,27 @@ mod tests {
             .map(str::to_owned)
             .expect("restore_token str");
 
-        // Close session s1 -> media stream stopped deterministically.
+        // Missing sender (None) when session has owner_bus_name = Some(":1.5") MUST fail closed!
+        let (missing_sender_sel, _) =
+            backend.select_sources(None, &h1, &s1, "com.obsproject.Studio", &HashMap::new());
+        assert_eq!(missing_sender_sel, PORTAL_RESPONSE_OTHER);
+
+        // Close session s1 -> media stream stopped deterministically and handle removed (reusable).
         assert!(
             sess_reg
                 .close_session(s1.as_str(), false, HashMap::new())
                 .await
         );
-        assert_eq!(
-            backend.session_phase(s1.as_str()),
-            Some(ScreenCastPhase::Closed)
-        );
+        assert_eq!(backend.session_phase(s1.as_str()), None);
         assert_eq!(media.stopped_count.load(Ordering::SeqCst), 1);
 
-        // Second session with the issued restore_token skips picker completely!
-        let s2 = validate_object_path("/org/freedesktop/portal/desktop/session/1/s2").expect("s2");
+        // Reusing closed handle s1 with the issued restore_token skips picker AND rotates token!
         let (c2, _) = backend
             .create_session(
                 None,
                 Some(":1.5".to_owned()),
                 h1.clone(),
-                s2.clone(),
+                s1.clone(),
                 "com.obsproject.Studio".to_owned(),
                 HashMap::new(),
             )
@@ -1942,18 +2085,17 @@ mod tests {
         sel_opts2.insert("persist_mode".to_owned(), OwnedValue::from(1_u32));
         sel_opts2.insert(
             "restore_token".to_owned(),
-            OwnedValue::from(Str::from(restore_token)),
+            OwnedValue::from(Str::from(restore_token.clone())),
         );
         let (sel2, _) =
-            backend.select_sources(Some(":1.5"), &h1, &s2, "com.obsproject.Studio", &sel_opts2);
+            backend.select_sources(Some(":1.5"), &h1, &s1, "com.obsproject.Studio", &sel_opts2);
         assert_eq!(sel2, PORTAL_RESPONSE_SUCCESS);
         let h3 = validate_object_path("/org/freedesktop/portal/desktop/request/1/st2").expect("h3");
-        let (st2, _) = backend
+        let (st2, res2) = backend
             .start(
-                None,
-                Some(":1.5"),
+                PortalCallContext::local_caller(":1.5"),
                 h3,
-                s2.clone(),
+                s1.clone(),
                 "com.obsproject.Studio".to_owned(),
                 String::new(),
                 HashMap::new(),
@@ -1965,17 +2107,58 @@ mod tests {
             1,
             "restore token auto-match must skip interactive picker"
         );
+        let rotated_token: String = res2
+            .get("restore_token")
+            .expect("rotated restore_token issued")
+            .try_into()
+            .map(str::to_owned)
+            .expect("rotated token str");
+        assert_ne!(rotated_token, restore_token);
+
+        // Old redeemed token was revoked on rotation; replaying it falls back to picker.
+        let s3 = validate_object_path("/org/freedesktop/portal/desktop/session/1/s3").expect("s3");
+        let (c3, _) = backend
+            .create_session(
+                None,
+                Some(":1.5".to_owned()),
+                h1.clone(),
+                s3.clone(),
+                "com.obsproject.Studio".to_owned(),
+                HashMap::new(),
+            )
+            .await;
+        assert_eq!(c3, PORTAL_RESPONSE_SUCCESS);
+        let (sel3, _) =
+            backend.select_sources(Some(":1.5"), &h1, &s3, "com.obsproject.Studio", &sel_opts2);
+        assert_eq!(sel3, PORTAL_RESPONSE_SUCCESS);
+        let h4 = validate_object_path("/org/freedesktop/portal/desktop/request/1/st3").expect("h4");
+        let (st3, _) = backend
+            .start(
+                PortalCallContext::local_caller(":1.5"),
+                h4,
+                s3,
+                "com.obsproject.Studio".to_owned(),
+                String::new(),
+                HashMap::new(),
+            )
+            .await;
+        assert_eq!(st3, PORTAL_RESPONSE_SUCCESS);
+        assert_eq!(
+            picker.calls.load(Ordering::SeqCst),
+            2,
+            "revoked old token must not auto-match after rotation"
+        );
     }
 
     #[tokio::test]
-    async fn request_close_cancels_in_flight_start_with_code_1() {
+    async fn request_close_and_session_close_cancel_in_flight_start_with_code_1() {
         let req_reg = RequestRegistry::new();
         let sess_reg = SessionRegistry::new();
         let media = Arc::new(MockMediaBackend::new(sample_catalog()));
         let picker = Arc::new(MockPicker::slow());
         let backend = ScreenCastBackend::with_components(
             req_reg.clone(),
-            sess_reg,
+            sess_reg.clone(),
             RestoreTokenStore::in_memory(),
             media,
             Arc::clone(&picker) as Arc<dyn PortalPickerTransport>,
@@ -1998,6 +2181,7 @@ mod tests {
         let (sel, _) = backend.select_sources(None, &h_create, &s1, "app.test", &HashMap::new());
         assert_eq!(sel, PORTAL_RESPONSE_SUCCESS);
 
+        // 1. Request.Close() cancels Start and rolls back to SourcesSelected.
         let h_start =
             validate_object_path("/org/freedesktop/portal/desktop/request/1/start_cancel")
                 .expect("st");
@@ -2010,8 +2194,7 @@ mod tests {
 
         let (code, res) = backend
             .start(
-                None,
-                None,
+                PortalCallContext::local(),
                 h_start,
                 s1.clone(),
                 "app.test".to_owned(),
@@ -2023,11 +2206,115 @@ mod tests {
         assert!(res.is_empty());
         assert_eq!(picker.cancels.load(Ordering::SeqCst), 1);
         assert_eq!(req_reg.active_count(), 0);
-        // Session rolls back cleanly to SourcesSelected.
         assert_eq!(
             backend.session_phase(s1.as_str()),
             Some(ScreenCastPhase::SourcesSelected)
         );
+
+        // 2. Session.Close() during in-flight Start cancels picker immediately and removes session.
+        let h_start2 =
+            validate_object_path("/org/freedesktop/portal/desktop/request/1/start_sess_close")
+                .expect("st2");
+        let sess_reg_bg = sess_reg.clone();
+        let s1_str = s1.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = sess_reg_bg
+                .close_session(&s1_str, false, HashMap::new())
+                .await;
+        });
+
+        let (code2, res2) = backend
+            .start(
+                PortalCallContext::local(),
+                h_start2,
+                s1.clone(),
+                "app.test".to_owned(),
+                String::new(),
+                HashMap::new(),
+            )
+            .await;
+        assert_eq!(code2, PORTAL_RESPONSE_CANCELLED);
+        assert!(res2.is_empty());
+        assert_eq!(picker.cancels.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.session_phase(s1.as_str()), None);
+    }
+
+    #[tokio::test]
+    async fn wait_for_node_id_retains_early_format_negotiated_and_constraints_update_formats() {
+        use crate::{
+            dmabuf_pool::{BufferAllocationKind, DRM_FORMAT_MOD_LINEAR, DmabufFormatOffer},
+            pw_stream::ParsedVideoFormat,
+        };
+        use wayland_client::protocol::wl_shm;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(PwStreamEvent::FormatNegotiated {
+            stream_id: 1,
+            format: ParsedVideoFormat {
+                format: PixelFormat::Argb8888,
+                width: 1280,
+                height: 720,
+                framerate_num: 60,
+                framerate_denom: 1,
+                modifier: None,
+                modifiers: Vec::new(),
+                modifier_fixation_required: false,
+            },
+            allocation: BufferAllocationKind::MemFd,
+        })
+        .expect("send format");
+        tx.send(PwStreamEvent::PacingChanged {
+            stream_id: 1,
+            pacing: CapturePacing::Active,
+        })
+        .expect("send pacing");
+        tx.send(PwStreamEvent::NodeIdAssigned {
+            stream_id: 1,
+            node_id: 77,
+        })
+        .expect("send node_id");
+
+        let cancel = RequestCancelToken::new();
+        let (node_id, pacing, negotiated) = wait_for_node_id(&mut rx, &cancel)
+            .await
+            .expect("node id assigned");
+        assert_eq!(node_id, 77);
+        assert_eq!(pacing, CapturePacing::Active);
+        let neg = negotiated.expect("early FormatNegotiated must be retained");
+        assert_eq!(neg.format, PixelFormat::Argb8888);
+        assert_eq!(neg.geometry.width, 1280);
+        assert_eq!(neg.geometry.height, 720);
+
+        // ConstraintsChanged updates dimensions, shm_formats, and dmabuf_formats.
+        let mut cfg = StreamConfig {
+            stream_id: 1,
+            session_label: "s".to_owned(),
+            stream_index: 0,
+            target_label: "win".to_owned(),
+            width: 1,
+            height: 1,
+            max_refresh_hz: 60,
+            cursor_mode: CursorMode::Hidden,
+            dmabuf_formats: Vec::new(),
+            shm_formats: vec![PixelFormat::Xrgb8888],
+        };
+        let constraints = SessionConstraints {
+            width: 800,
+            height: 600,
+            shm_formats: vec![wl_shm::Format::Argb8888],
+            dmabuf_device: None,
+            dmabuf_formats: vec![DmabufFormatOffer {
+                fourcc: PixelFormat::Argb8888.to_fourcc(),
+                modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+            }],
+        };
+        assert!(apply_session_constraints(&mut cfg, &constraints));
+        assert_eq!(cfg.width, 800);
+        assert_eq!(cfg.height, 600);
+        assert_eq!(cfg.shm_formats, vec![PixelFormat::Argb8888]);
+        assert_eq!(cfg.dmabuf_formats.len(), 1);
+        assert!(!apply_session_constraints(&mut cfg, &constraints));
     }
 
     #[test]
@@ -2041,7 +2328,10 @@ mod tests {
             Arc::new(MockMediaBackend::new(sample_catalog())),
             Arc::new(MockPicker::accepting("[]", false)),
         );
-        let iface = ScreenCastDbusInterface { backend };
+        let iface = ScreenCastDbusInterface {
+            backend,
+            connection: None,
+        };
         assert_eq!(
             ScreenCastDbusInterface::name(),
             crate::PORTAL_SCREENCAST_INTERFACE
