@@ -1,31 +1,15 @@
 --!strict
 -- kylver.clock
--- Native Kylver formatted bar clock driven by `shell.clock` snapshots.
+-- Native Kylver formatted bar clock with interactive calendar popup and optional world clocks.
 
-type ClockConfig = {
-	show_date: boolean,
-	show_seconds: boolean,
-	format: string,
-}
+local Panel = require("panel")
 
-type ClockData = {
-	time_short: string,
-	time_seconds: string,
-	date_short: string,
-	date_iso: string,
-	unix_seconds: number,
-}
-
-type ClockMode = "date_time" | "time_only" | "iso_date_time"
-
-type ClockState = {
-	config: ClockConfig,
-	mode: ClockMode,
-	snapshot: ClockData,
-	custom_formatted: string?,
-	timer_id: string?,
-	timer_step_ms: number,
-}
+type ClockMode = Panel.ClockMode
+type WeekStartDay = Panel.WeekStartDay
+type ClockConfig = Panel.ClockConfig
+type ClockData = Panel.ClockData
+type CivilDate = Panel.CivilDate
+type ClockState = Panel.ClockState
 
 local EXT_ID = "kylver.clock"
 local TICK_TOPIC = "clock.tick"
@@ -49,34 +33,89 @@ local function fallback_snapshot(): ClockData
 	}
 end
 
+local function parse_iso_date(date_iso: string, fallback_unix: number): CivilDate
+	local y_str, m_str, d_str = string.match(date_iso, "^(%d%d%d%d)-(%d%d)-(%d%d)$")
+	if y_str ~= nil and m_str ~= nil and d_str ~= nil then
+		local y = tonumber(y_str)
+		local m = tonumber(m_str)
+		local d = tonumber(d_str)
+		if y ~= nil and m ~= nil and d ~= nil and m >= 1 and m <= 12 then
+			local max_d = Panel.days_in_month(y, m)
+			if d >= 1 and d <= max_d then
+				return { year = y, month = m, day = d }
+			end
+		end
+	end
+	local cy, cm, cd = Panel.civil_from_days(math.floor(fallback_unix / 86400))
+	return { year = cy, month = cm, day = cd }
+end
+
+local function normalize_world_clocks(raw: any): { string }
+	local out: { string } = {}
+	if type(raw) ~= "table" then
+		return out
+	end
+	for _, entry in ipairs(raw) do
+		if type(entry) == "string" then
+			local trimmed = string.match(entry, "^%s*(.-)%s*$") or ""
+			if trimmed ~= "" then
+				table.insert(out, trimmed)
+			end
+		end
+	end
+	return out
+end
+
 local function normalize_config(raw: any): ClockConfig
-	local cfg = if type(raw) == "table" then raw else {}
+	local cfg: { [string]: any } = if type(raw) == "table" then raw :: any else {}
+	local raw_week = cfg.week_start_day
+	if type(raw_week) ~= "string" then
+		raw_week = cfg.weekStartDay
+	end
+	local week_start_day: WeekStartDay = if raw_week == "sunday" then "sunday" else "monday"
 	return {
 		show_date = cfg.show_date ~= false,
 		show_seconds = cfg.show_seconds == true,
 		format = if type(cfg.format) == "string" then cfg.format else "",
+		week_start_day = week_start_day,
+		show_iso_weeks = cfg.show_iso_weeks ~= false,
+		show_year_progress = cfg.show_year_progress ~= false,
+		world_clocks = normalize_world_clocks(cfg.world_clocks),
 	}
+end
+
+local function sync_today_from_snapshot(state: ClockState)
+	local prev_year = state.today.year
+	local prev_month = state.today.month
+	local next_today = parse_iso_date(state.snapshot.date_iso, state.snapshot.unix_seconds)
+	state.today = next_today
+	if state.view_year == prev_year and state.view_month == prev_month then
+		state.view_year = next_today.year
+		state.view_month = next_today.month
+	end
 end
 
 local function apply_clock_snapshot(state: ClockState, raw: any)
 	if type(raw) ~= "table" then
 		return
 	end
-	if type(raw.time_short) == "string" and raw.time_short ~= "" then
-		state.snapshot.time_short = raw.time_short
+	local tbl: { [string]: any } = raw :: any
+	if type(tbl.time_short) == "string" and tbl.time_short ~= "" then
+		state.snapshot.time_short = tbl.time_short
 	end
-	if type(raw.time_seconds) == "string" and raw.time_seconds ~= "" then
-		state.snapshot.time_seconds = raw.time_seconds
+	if type(tbl.time_seconds) == "string" and tbl.time_seconds ~= "" then
+		state.snapshot.time_seconds = tbl.time_seconds
 	end
-	if type(raw.date_short) == "string" and raw.date_short ~= "" then
-		state.snapshot.date_short = raw.date_short
+	if type(tbl.date_short) == "string" and tbl.date_short ~= "" then
+		state.snapshot.date_short = tbl.date_short
 	end
-	if type(raw.date_iso) == "string" and raw.date_iso ~= "" then
-		state.snapshot.date_iso = raw.date_iso
+	if type(tbl.date_iso) == "string" and tbl.date_iso ~= "" then
+		state.snapshot.date_iso = tbl.date_iso
 	end
-	if type(raw.unix_seconds) == "number" then
-		state.snapshot.unix_seconds = math.floor(raw.unix_seconds)
+	if type(tbl.unix_seconds) == "number" then
+		state.snapshot.unix_seconds = math.floor(tbl.unix_seconds)
 	end
+	sync_today_from_snapshot(state)
 end
 
 local function refresh_clock(state: ClockState)
@@ -165,37 +204,205 @@ local function cycle_mode(state: ClockState): ClockMode
 	return next_mode
 end
 
+local function jump_today(state: ClockState)
+	state.view_year = state.today.year
+	state.view_month = state.today.month
+end
+
+local function step_month(state: ClockState, delta: number)
+	local total = (state.view_year * 12 + (state.view_month - 1)) + delta
+	state.view_year = math.floor(total / 12)
+	state.view_month = (total % 12) + 1
+end
+
+local function toggle_week_start(state: ClockState): WeekStartDay
+	local next_day: WeekStartDay = if state.config.week_start_day == "monday" then "sunday" else "monday"
+	state.config.week_start_day = next_day
+	local patch: JsonObject = { week_start_day = next_day }
+	pcall(shell.config.update_self, patch)
+	return next_day
+end
+
+local function open_panel(state: ClockState, monitor: string?)
+	pcall(shell.ui.open_panel, EXT_ID, monitor)
+	state.panel_open = true
+	state.panel_open_by_monitor[monitor or "primary"] = true
+	refresh_clock(state)
+	jump_today(state)
+end
+
+local function close_panel(state: ClockState)
+	pcall(shell.ui.close_panel, EXT_ID)
+	state.panel_open = false
+	state.panel_open_by_monitor = {}
+end
+
+local function sync_toggle_panel(state: ClockState, monitor: string?)
+	local ok_t, res = pcall(shell.ui.toggle_panel, EXT_ID, monitor)
+	local next_open = not state.panel_open
+	if ok_t and type(res) == "table" then
+		local res_tbl: { [string]: any } = res :: any
+		if type(res_tbl.visible) == "boolean" then
+			next_open = res_tbl.visible
+		end
+	end
+	if next_open then
+		state.panel_open = true
+		state.panel_open_by_monitor[monitor or "primary"] = true
+		refresh_clock(state)
+		jump_today(state)
+	else
+		state.panel_open = false
+		state.panel_open_by_monitor = {}
+	end
+end
+
+local function extract_monitor(payload: any): string?
+	if type(payload) == "string" and payload ~= "" then
+		return payload
+	end
+	if type(payload) == "table" then
+		local tbl: { [string]: any } = payload :: any
+		if type(tbl.monitor) == "string" and tbl.monitor ~= "" then
+			return tbl.monitor
+		end
+		if type(tbl.monitor_name) == "string" and tbl.monitor_name ~= "" then
+			return tbl.monitor_name
+		end
+	end
+	return nil
+end
+
+local function extract_wheel_delta(payload: any): number
+	if type(payload) == "number" then
+		return payload
+	end
+	if type(payload) == "table" then
+		local tbl: { [string]: any } = payload :: any
+		if type(tbl.delta_y) == "number" then
+			return tbl.delta_y
+		end
+		if type(tbl.delta) == "number" then
+			return tbl.delta
+		end
+		if type(tbl.y) == "number" then
+			return tbl.y
+		end
+		if type(tbl.steps) == "number" then
+			return tbl.steps
+		end
+	end
+	return 0
+end
+
+local function extract_key(payload: any): string?
+	if type(payload) == "string" then
+		return payload
+	end
+	if type(payload) == "table" then
+		local tbl: { [string]: any } = payload :: any
+		if type(tbl.key) == "string" and tbl.key ~= "" then
+			return tbl.key
+		end
+		if type(tbl.text) == "string" and tbl.text ~= "" then
+			return tbl.text
+		end
+	end
+	return nil
+end
+
+local function handle_panel_key(state: ClockState, key: string): boolean
+	if key == "h" or key == "[" or key == "ArrowLeft" or key == "Left" then
+		step_month(state, -1)
+		return true
+	elseif key == "l" or key == "]" or key == "ArrowRight" or key == "Right" then
+		step_month(state, 1)
+		return true
+	elseif key == "k" or key == "{" or key == "ArrowUp" or key == "Up" then
+		step_month(state, -12)
+		return true
+	elseif key == "j" or key == "}" or key == "ArrowDown" or key == "Down" then
+		step_month(state, 12)
+		return true
+	elseif key == "t" or key == "Enter" or key == "Return" then
+		jump_today(state)
+		return true
+	elseif key == "w" then
+		toggle_week_start(state)
+		return true
+	elseif key == "Escape" or key == "Esc" then
+		close_panel(state)
+		return true
+	end
+	return false
+end
+
 function M.init(ctx: InitCtx): ClockState
 	local cfg = normalize_config(ctx.config)
+	local snap = fallback_snapshot()
+	local today = parse_iso_date(snap.date_iso, snap.unix_seconds)
 	local state: ClockState = {
 		config = cfg,
 		mode = if cfg.show_date then "date_time" else "time_only",
-		snapshot = fallback_snapshot(),
+		snapshot = snap,
+		today = today,
+		view_year = today.year,
+		view_month = today.month,
 		custom_formatted = nil,
 		timer_id = nil,
 		timer_step_ms = 0,
+		panel_open = false,
+		panel_open_by_monitor = {},
 	}
 
 	pcall(shell.clock.on_change)
 	pcall(shell.ipc.register, EXT_ID)
 	refresh_clock(state)
+	jump_today(state)
 	sync_timer(state, true)
 	return state
 end
 
 function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 	local vertical = monitor_ctx.vertical == true
+	local mon = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
+		then monitor_ctx.monitor_name
+		else "primary"
+
+	local was_open = state.panel_open
+	local mon_open = monitor_ctx.panel_open == true
+	state.panel_open_by_monitor[mon] = mon_open
+	local any_open = false
+	for _, is_open in pairs(state.panel_open_by_monitor) do
+		if is_open then
+			any_open = true
+			break
+		end
+	end
+	state.panel_open = any_open
+	if any_open and not was_open then
+		jump_today(state)
+	end
+
 	local label = format_display(state, vertical)
-	local tooltip = string.format("%s · %s (click to cycle format)", state.snapshot.date_iso, state.snapshot.time_seconds)
+	local tooltip = string.format(
+		"%s · %s (click for calendar · right-click to cycle format)",
+		state.snapshot.date_iso,
+		state.snapshot.time_seconds
+	)
+	local toggle_payload: JsonObject = { monitor = mon }
 
 	return ui.box({
 		key = EXT_ID .. ".bar",
 		padding = { v = 0, h = 8 },
+		radius = 6,
+		bg = if mon_open then "accent.bg" else nil,
 		align = "center",
 		justify = "center",
 		tooltip = tooltip,
-		on_press = "cycle_mode",
-		on_secondary_press = "toggle_seconds",
+		on_press = ui.action("toggle_panel", toggle_payload),
+		on_secondary_press = "cycle_mode",
+		on_middle_press = "toggle_seconds",
 	}, {
 		ui.text(label, {
 			key = EXT_ID .. ".text",
@@ -205,17 +412,57 @@ function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 	})
 end
 
-function M.on_action(state: ClockState, action_id: string, _payload: JsonValue)
-	if action_id == "cycle_mode" then
+function M.render_panel(state: ClockState, panel_ctx: PanelCtx): ViewNode
+	return Panel.render(state, panel_ctx)
+end
+
+function M.on_key(state: ClockState, key_event: ModalKeyEvent): boolean?
+	local key = extract_key(key_event)
+	if key ~= nil then
+		return handle_panel_key(state, key)
+	end
+	return false
+end
+
+function M.on_action(state: ClockState, action_id: string, payload: JsonValue)
+	if action_id == "toggle_panel" then
+		sync_toggle_panel(state, extract_monitor(payload))
+	elseif action_id == "cycle_mode" then
 		cycle_mode(state)
 	elseif action_id == "toggle_seconds" then
 		state.config.show_seconds = not state.config.show_seconds
-		pcall(shell.config.update_self, { show_seconds = state.config.show_seconds })
+		local patch: JsonObject = { show_seconds = state.config.show_seconds }
+		pcall(shell.config.update_self, patch)
 		sync_timer(state, false)
 	elseif action_id == "toggle_date" then
 		state.config.show_date = not state.config.show_date
 		state.mode = if state.config.show_date then "date_time" else "time_only"
-		pcall(shell.config.update_self, { show_date = state.config.show_date })
+		local patch: JsonObject = { show_date = state.config.show_date }
+		pcall(shell.config.update_self, patch)
+	elseif action_id == "jump_today" then
+		jump_today(state)
+	elseif action_id == "prev_month" then
+		step_month(state, -1)
+	elseif action_id == "next_month" then
+		step_month(state, 1)
+	elseif action_id == "prev_year" then
+		step_month(state, -12)
+	elseif action_id == "next_year" then
+		step_month(state, 12)
+	elseif action_id == "toggle_week_start" then
+		toggle_week_start(state)
+	elseif action_id == "panel_wheel" then
+		local delta = extract_wheel_delta(payload)
+		if delta > 0 then
+			step_month(state, 1)
+		elseif delta < 0 then
+			step_month(state, -1)
+		end
+	elseif action_id == "panel_key" or action_id == "key" then
+		local key = extract_key(payload)
+		if key ~= nil then
+			handle_panel_key(state, key)
+		end
 	end
 end
 
@@ -248,7 +495,7 @@ function M.on_config_changed(state: ClockState, new_config: JsonObject)
 	sync_timer(state, false)
 end
 
-function M.on_ipc(state: ClockState, action: string, _args: { JsonValue }): JsonValue
+function M.on_ipc(state: ClockState, action: string, args: { JsonValue }): JsonValue
 	if action == "refresh" then
 		refresh_clock(state)
 		return {
@@ -268,6 +515,61 @@ function M.on_ipc(state: ClockState, action: string, _args: { JsonValue }): Json
 			show_seconds = state.config.show_seconds,
 			text = format_display(state, false),
 			date_iso = state.snapshot.date_iso,
+			view_year = state.view_year,
+			view_month = state.view_month,
+			week_start_day = state.config.week_start_day,
+			panel_open = state.panel_open,
+		}
+	elseif action == "jump_today" then
+		jump_today(state)
+		return {
+			ok = true,
+			view_year = state.view_year,
+			view_month = state.view_month,
+		}
+	elseif action == "prev_month" then
+		step_month(state, -1)
+		return {
+			ok = true,
+			view_year = state.view_year,
+			view_month = state.view_month,
+		}
+	elseif action == "next_month" then
+		step_month(state, 1)
+		return {
+			ok = true,
+			view_year = state.view_year,
+			view_month = state.view_month,
+		}
+	elseif action == "open" then
+		local mon = if type(args) == "table" then extract_monitor(args[1]) else nil
+		open_panel(state, mon)
+		return {
+			ok = true,
+			visible = true,
+			view_year = state.view_year,
+			view_month = state.view_month,
+		}
+	elseif action == "close" then
+		close_panel(state)
+		return {
+			ok = true,
+			visible = false,
+		}
+	elseif action == "toggle" then
+		local mon = if type(args) == "table" then extract_monitor(args[1]) else nil
+		sync_toggle_panel(state, mon)
+		return {
+			ok = true,
+			visible = state.panel_open,
+			view_year = state.view_year,
+			view_month = state.view_month,
+		}
+	elseif action == "toggle_week_start" then
+		local next_day = toggle_week_start(state)
+		return {
+			ok = true,
+			week_start_day = next_day,
 		}
 	end
 	return { ok = false, error = "unknown action: " .. tostring(action) }
