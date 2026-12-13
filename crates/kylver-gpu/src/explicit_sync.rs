@@ -43,12 +43,21 @@ use crate::error::GpuError;
 /// Default upper bound on simultaneously allocated `VkSemaphore`s in an [`ExplicitSyncPool`].
 pub const DEFAULT_MAX_SYNC_POOL_SIZE: usize = 64;
 
-/// Pipeline wait stages applied to imported client acquire `SYNC_FD` semaphores on queue submit.
+/// Pipeline wait stages applied to imported client acquire `SYNC_FD` semaphores on raw queue
+/// submits.
 const ACQUIRE_WAIT_STAGE_MASK: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
     vk::PipelineStageFlags::FRAGMENT_SHADER.as_raw()
         | vk::PipelineStageFlags::COMPUTE_SHADER.as_raw()
         | vk::PipelineStageFlags::TRANSFER.as_raw(),
 );
+
+/// Pipeline wait stage applied when staging acquire `SYNC_FD` semaphores directly onto a
+/// `wgpu::Queue::submit` batch.
+///
+/// Waiting at `TOP_OF_PIPE` guarantees client acquire semaphores complete strictly before any
+/// pre-scene `vkCmdPipelineBarrier` (`srcStageMask = TOP_OF_PIPE`) executes layout transitions or
+/// foreign-queue ownership transfers on imported client DMA-BUF images.
+const WGPU_ACQUIRE_WAIT_STAGE_MASK: vk::PipelineStageFlags = vk::PipelineStageFlags::TOP_OF_PIPE;
 
 /// Timeout (in nanoseconds) used only during teardown (`Drop` / [`ExplicitSyncPool::destroy`])
 /// when draining any still-in-flight Vulkan fences before destroying Vulkan objects.
@@ -547,6 +556,18 @@ impl ReleaseSyncHandle {
     pub const fn raw_semaphore(&self) -> Option<vk::Semaphore> {
         self.semaphore
     }
+}
+
+/// Outcome returned by [`ExplicitSyncPool::submit_wgpu_with_sync`].
+#[derive(Debug)]
+pub struct WgpuSyncSubmitResult {
+    /// `wgpu` submission index tracking the submitted command buffers and any staged explicit-sync
+    /// semaphores.
+    pub submission: wgpu::SubmissionIndex,
+    /// Exported Linux `sync_file` FD when a non-noop [`ReleaseSyncHandle`] was signaled and Vulkan
+    /// returned a live descriptor, or `None` when no release handle was provided, operating in
+    /// [`SyncMode::ImplicitFallback`], or Vulkan reported sentinel `fd == -1` (already signaled).
+    pub release_sync_fd: Option<OwnedFd>,
 }
 
 /// Completion tracking mechanism for an in-flight synchronization batch.
@@ -1298,6 +1319,233 @@ impl ExplicitSyncPool {
         }
     }
 
+    /// Submits `command_buffers` through `ctx.queue().submit(...)` with `waits` staged as Vulkan
+    /// wait semaphores (`TOP_OF_PIPE`) and optional `signal` staged as a Vulkan signal semaphore
+    /// inside the **same** `vkQueueSubmit` call via `wgpu_hal::vulkan::Queue`.
+    ///
+    /// This eliminates the two extra raw `vkQueueSubmit`s (and extra completion `VkFence`s) per
+    /// composited frame while preserving strict Vulkan ordering:
+    /// 1. Client acquire `SYNC_FD` wait semaphores complete before `TOP_OF_PIPE` (strictly before
+    ///    pre-scene `vkCmdPipelineBarrier` acquire transitions).
+    /// 2. All submitted command buffers (`[pre_barrier?, scene_cmd, post_barrier?]`) execute.
+    /// 3. The release semaphore signals after all command buffers finish and is immediately
+    ///    exported via `vkGetSemaphoreFdKHR` as a `SYNC_FD` for client release timelines and KMS
+    ///    `IN_FENCE_FD`.
+    /// 4. Consumed semaphores are retired against the returned [`wgpu::SubmissionIndex`] and
+    ///    reclaimed non-blockingly by [`Self::reclaim_completed`].
+    ///
+    /// On any error before submission, every owned [`AcquireSyncHandle`] / [`ReleaseSyncHandle`]
+    /// passed in is cancelled cleanly so callers cannot leak pooled semaphores.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true` or Vulkan reports
+    /// `VK_ERROR_DEVICE_LOST`, or [`GpuError::SyncObj`] if any handle is stale/duplicated/from a
+    /// different pool, `wgpu::Queue::submit` did not consume staged semaphores, or
+    /// `vkGetSemaphoreFdKHR` fails.
+    pub fn submit_wgpu_with_sync<I>(
+        &mut self,
+        ctx: &VulkanHostContext,
+        command_buffers: I,
+        waits: Vec<AcquireSyncHandle>,
+        signal: Option<ReleaseSyncHandle>,
+    ) -> Result<WgpuSyncSubmitResult, GpuError>
+    where
+        I: IntoIterator<Item = wgpu::CommandBuffer>,
+    {
+        if ctx.gpu_lost() {
+            for handle in waits {
+                self.cancel_acquire(handle);
+            }
+            if let Some(handle) = signal {
+                self.cancel_release(handle);
+            }
+            return Err(GpuError::DeviceLost);
+        }
+
+        if self.mode != SyncMode::ExplicitSync {
+            let submission = ctx.queue().submit(command_buffers);
+            return Ok(WgpuSyncSubmitResult {
+                submission,
+                release_sync_fd: None,
+            });
+        }
+
+        // Validate all non-noop handles before staging anything onto `wgpu_hal::vulkan::Queue`.
+        let mut wait_entries: Vec<(SlotToken, vk::Semaphore)> = Vec::with_capacity(waits.len());
+        let mut seen_tokens: Vec<SlotToken> =
+            Vec::with_capacity(waits.len() + usize::from(signal.is_some()));
+
+        let mut validation_error: Option<String> = None;
+        for handle in &waits {
+            if let (Some(token), Some(sem)) = (handle.token, handle.semaphore) {
+                if !self.tracker.is_acquired(token) {
+                    validation_error = Some(
+                        "acquire sync handle is stale, cross-pool, or already submitted".to_owned(),
+                    );
+                    break;
+                }
+                if seen_tokens.contains(&token) {
+                    validation_error = Some("duplicate acquire sync handle in batch".to_owned());
+                    break;
+                }
+                seen_tokens.push(token);
+                wait_entries.push((token, sem));
+            }
+        }
+
+        let mut signal_entry: Option<(SlotToken, vk::Semaphore)> = None;
+        if validation_error.is_none()
+            && let Some(ref handle) = signal
+            && let (Some(token), Some(sem)) = (handle.token, handle.semaphore)
+        {
+            if !self.tracker.is_acquired(token) {
+                validation_error = Some(
+                    "release sync handle is stale, cross-pool, or already submitted".to_owned(),
+                );
+            } else if seen_tokens.contains(&token) {
+                validation_error =
+                    Some("release sync handle collides with wait handle in batch".to_owned());
+            } else {
+                seen_tokens.push(token);
+                signal_entry = Some((token, sem));
+            }
+        }
+
+        if let Some(msg) = validation_error {
+            for handle in waits {
+                self.cancel_acquire(handle);
+            }
+            if let Some(handle) = signal {
+                self.cancel_release(handle);
+            }
+            return Err(GpuError::SyncObj(msg));
+        }
+
+        if wait_entries.is_empty() && signal_entry.is_none() {
+            let submission = ctx.queue().submit(command_buffers);
+            return Ok(WgpuSyncSubmitResult {
+                submission,
+                release_sync_fd: None,
+            });
+        }
+
+        let wait_sems: Vec<vk::Semaphore> = wait_entries.iter().map(|&(_, sem)| sem).collect();
+        let signal_sem = signal_entry.map(|(_, sem)| sem);
+
+        if !stage_wgpu_queue_semaphores(ctx.queue(), &wait_sems, signal_sem) {
+            // Non-Vulkan-HAL queue fallback: preserve ordering with explicit raw submits.
+            if !wait_entries.is_empty()
+                && let Err(err) = self.submit_wait_and_signal_batch(ctx, &waits, None)
+            {
+                for handle in waits {
+                    self.cancel_acquire(handle);
+                }
+                if let Some(handle) = signal {
+                    self.cancel_release(handle);
+                }
+                return Err(err);
+            }
+            let submission = ctx.queue().submit(command_buffers);
+            let release_sync_fd = if let Some(ref sig_handle) = signal {
+                match self.submit_wait_and_signal_batch(ctx, &[], Some(sig_handle)) {
+                    Ok(fd) => fd,
+                    Err(err) => {
+                        if let Some(handle) = signal {
+                            self.cancel_release(handle);
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+            return Ok(WgpuSyncSubmitResult {
+                submission,
+                release_sync_fd,
+            });
+        }
+
+        // Execute the single `vkQueueSubmit` carrying staged wait semaphores, all command buffers,
+        // and the optional staged release signal semaphore.
+        let submission = ctx.queue().submit(command_buffers);
+
+        // Verify `wgpu-core` actually reached `wgpu_hal::vulkan::Queue::submit` and consumed all
+        // staged semaphores; remove and cancel any unconsumed handle so it never leaks onto a
+        // subsequent submission.
+        let (removed_waits, removed_signal) =
+            remove_unconsumed_wgpu_queue_semaphores(ctx.queue(), &wait_sems, signal_sem);
+
+        let mut consumed_tokens: Vec<SlotToken> = Vec::with_capacity(seen_tokens.len());
+        let mut any_unconsumed = false;
+
+        for (&(token, _), was_removed) in wait_entries.iter().zip(removed_waits) {
+            if was_removed {
+                any_unconsumed = true;
+                self.cancel_acquire_token(token);
+            } else {
+                consumed_tokens.push(token);
+            }
+        }
+
+        let consumed_signal = if let Some((sig_token, sig_sem)) = signal_entry {
+            if removed_signal {
+                any_unconsumed = true;
+                self.cancel_release_token(sig_token);
+                None
+            } else {
+                consumed_tokens.push(sig_token);
+                Some((sig_token, sig_sem))
+            }
+        } else {
+            None
+        };
+
+        if !consumed_tokens.is_empty() {
+            let _ = self.tracker.mark_in_flight(
+                &consumed_tokens,
+                BatchCompletion::WgpuSubmission(submission.clone()),
+            );
+        }
+
+        if any_unconsumed {
+            return Err(if ctx.gpu_lost() {
+                GpuError::DeviceLost
+            } else {
+                GpuError::SyncObj(
+                    "wgpu::Queue::submit did not consume staged explicit-sync semaphores"
+                        .to_owned(),
+                )
+            });
+        }
+
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+
+        let release_sync_fd = if let Some((sig_token, sig_sem)) = consumed_signal {
+            if let Some(backend) = self.backend.as_ref() {
+                match backend.export_semaphore_sync_fd(sig_sem) {
+                    Ok(exported_fd) => exported_fd,
+                    Err(err) => {
+                        // Export failed after `vkQueueSubmit` already signaled `sig_sem`; mark it
+                        // for destruction on submission completion rather than returning to idle.
+                        let _ = self.tracker.mark_in_flight_slot_for_destruction(sig_token);
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(WgpuSyncSubmitResult {
+            submission,
+            release_sync_fd,
+        })
+    }
+
     /// Submits a `SYNC_FD`-exportable `VkFence` on `ctx`'s Vulkan queue and exports its Linux
     /// `sync_file` FD via `vkGetFenceFdKHR`, suitable for DRM/KMS atomic commit `IN_FENCE_FD`
     /// handoff after a `wgpu::Queue::submit`.
@@ -1382,8 +1630,9 @@ impl ExplicitSyncPool {
     /// once the submission finishes.
     ///
     /// Handles that were already transitioned to in-flight by
-    /// [`Self::submit_wait_and_signal_batch`] (or no-op handles in [`SyncMode::ImplicitFallback`])
-    /// are safely ignored so callers cannot double-track a semaphore.
+    /// [`Self::submit_wait_and_signal_batch`] or [`Self::submit_wgpu_with_sync`] (or no-op handles
+    /// in [`SyncMode::ImplicitFallback`]) are safely ignored so callers cannot double-track a
+    /// semaphore.
     pub fn retire_in_flight(
         &mut self,
         waits: Vec<AcquireSyncHandle>,
@@ -1426,9 +1675,12 @@ impl ExplicitSyncPool {
     /// Has no effect in [`SyncMode::ImplicitFallback`] mode or if the handle was already
     /// submitted/retired.
     pub fn cancel_acquire(&mut self, handle: AcquireSyncHandle) {
-        let Some(token) = handle.token else {
-            return;
-        };
+        if let Some(token) = handle.token {
+            self.cancel_acquire_token(token);
+        }
+    }
+
+    fn cancel_acquire_token(&mut self, token: SlotToken) {
         if self.tracker.vacate_acquired(token)
             && let Some(backend) = self.backend.as_mut()
             && let Some(slot) = backend.semaphores.get_mut(token.index)
@@ -1445,8 +1697,12 @@ impl ExplicitSyncPool {
     /// submitted/retired.
     pub fn cancel_release(&mut self, handle: ReleaseSyncHandle) {
         if let Some(token) = handle.token {
-            let _ = self.tracker.return_to_idle(token);
+            self.cancel_release_token(token);
         }
+    }
+
+    fn cancel_release_token(&mut self, token: SlotToken) {
+        let _ = self.tracker.return_to_idle(token);
     }
 
     /// Non-blockingly polls GPU completion and moves completed in-flight semaphores (and fences)
@@ -1668,6 +1924,56 @@ impl Drop for ExplicitSyncPool {
     fn drop(&mut self) {
         self.destroy();
     }
+}
+
+/// Stages binary Vulkan wait and optional signal semaphores directly onto `wgpu_hal::vulkan::Queue`
+/// so the immediately following `wgpu::Queue::submit` executes them in the same `vkQueueSubmit`.
+#[expect(
+    unsafe_code,
+    reason = "staging explicit-sync wait/signal semaphores onto wgpu_hal::vulkan::Queue requires unsafe wgpu::Queue::as_hal"
+)]
+fn stage_wgpu_queue_semaphores(
+    queue: &wgpu::Queue,
+    wait_sems: &[vk::Semaphore],
+    signal_sem: Option<vk::Semaphore>,
+) -> bool {
+    // SAFETY: `queue` is a live `wgpu::Queue` owned by `VulkanHostContext`; we never destroy
+    // the underlying HAL queue and only call its mutex-protected semaphore staging methods.
+    let Some(hal_queue) = (unsafe { queue.as_hal::<wgpu_hal::api::Vulkan>() }) else {
+        return false;
+    };
+    for &sem in wait_sems {
+        hal_queue.add_wait_semaphore(sem, None, WGPU_ACQUIRE_WAIT_STAGE_MASK);
+    }
+    if let Some(sem) = signal_sem {
+        hal_queue.add_signal_semaphore(sem, None);
+    }
+    true
+}
+
+/// Removes any staged semaphores that were NOT consumed by the preceding `wgpu::Queue::submit`,
+/// returning `(removed_waits, removed_signal)` where `true` indicates a semaphore remained queued
+/// and was removed cleanly.
+#[expect(
+    unsafe_code,
+    reason = "checking and removing unconsumed explicit-sync semaphores from wgpu_hal::vulkan::Queue requires unsafe wgpu::Queue::as_hal"
+)]
+fn remove_unconsumed_wgpu_queue_semaphores(
+    queue: &wgpu::Queue,
+    wait_sems: &[vk::Semaphore],
+    signal_sem: Option<vk::Semaphore>,
+) -> (Vec<bool>, bool) {
+    // SAFETY: `queue` is a live `wgpu::Queue` owned by `VulkanHostContext`; we never destroy
+    // the underlying HAL queue and only call its mutex-protected semaphore removal methods.
+    let Some(hal_queue) = (unsafe { queue.as_hal::<wgpu_hal::api::Vulkan>() }) else {
+        return (vec![false; wait_sems.len()], false);
+    };
+    let removed_waits = wait_sems
+        .iter()
+        .map(|&sem| hal_queue.remove_wait_semaphore(sem))
+        .collect();
+    let removed_signal = signal_sem.is_some_and(|sem| hal_queue.remove_signal_semaphore(sem));
+    (removed_waits, removed_signal)
 }
 
 /// Checks whether a pooled Vulkan fence has signaled without blocking.
@@ -2381,5 +2687,116 @@ mod tests {
         lost_pool.reset_for_gpu_lost();
         assert_eq!(lost_pool.stats().total_allocated, 0);
         assert_eq!(lost_pool.mode(), SyncMode::ImplicitFallback);
+    }
+
+    #[test]
+    fn submit_wgpu_with_sync_handles_fallback_explicit_sync_validation_and_reclaim() {
+        // 1. Headless fallback path: submits command buffers cleanly with zero semaphore overhead
+        //    and surfaces GPU_LOST as DeviceLost.
+        let fallback_ctx =
+            VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut fallback_pool = ExplicitSyncPool::new(&fallback_ctx);
+        let fallback_enc =
+            fallback_ctx
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-test-fallback-sync-submit"),
+                });
+        let fallback_res = fallback_pool
+            .submit_wgpu_with_sync(&fallback_ctx, [fallback_enc.finish()], Vec::new(), None)
+            .expect("fallback submit_wgpu_with_sync must succeed");
+        assert!(fallback_res.release_sync_fd.is_none());
+        fallback_ctx.mark_lost();
+        assert!(matches!(
+            fallback_pool.submit_wgpu_with_sync(
+                &fallback_ctx,
+                std::iter::empty(),
+                Vec::new(),
+                None
+            ),
+            Err(GpuError::DeviceLost)
+        ));
+
+        // 2. Default Vulkan context path: exercise real staged semaphore submission when supported.
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut pool = ExplicitSyncPool::with_max_pool_size(&ctx, 4);
+        if !pool.is_explicit() {
+            let acq = pool
+                .import_acquire_sync_fd(dummy_fd("kylver-wgpu-sync-implicit-acq"))
+                .expect("implicit acquire");
+            let rel = pool.prepare_release_sync().expect("implicit release");
+            let res = pool
+                .submit_wgpu_with_sync(&ctx, std::iter::empty(), vec![acq], Some(rel))
+                .expect("implicit submit_wgpu_with_sync");
+            assert!(res.release_sync_fd.is_none());
+            assert_eq!(pool.stats().total_allocated, 0);
+            return;
+        }
+
+        // Cross-pool handle rejection must cancel valid handles in the same batch without leaking.
+        {
+            let mut other_pool = ExplicitSyncPool::with_max_pool_size(&ctx, 2);
+            let foreign_rel = other_pool
+                .prepare_release_sync()
+                .expect("prepare foreign release");
+            assert!(matches!(
+                pool.submit_wgpu_with_sync(&ctx, std::iter::empty(), Vec::new(), Some(foreign_rel)),
+                Err(GpuError::SyncObj(_))
+            ));
+            assert_eq!(pool.stats().in_flight_semaphores, 0);
+            other_pool.destroy();
+        }
+
+        // Real staged release signal on wgpu::Queue::submit + export SYNC_FD + round-trip wait +
+        // signal on a second single-submit wgpu::Queue::submit!
+        let rel_1 = pool.prepare_release_sync().expect("prepare release 1");
+        let enc_1 = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-staged-sync-1"),
+            });
+        let res_1 = pool
+            .submit_wgpu_with_sync(&ctx, [enc_1.finish()], Vec::new(), Some(rel_1))
+            .expect("staged release submit_wgpu_with_sync");
+        assert_eq!(pool.stats().in_flight_semaphores, 1);
+
+        let mut expected_reclaims = 1_usize;
+        if let Some(fd) = res_1.release_sync_fd {
+            let acq = pool
+                .import_acquire_sync_fd(fd)
+                .expect("import exported SYNC_FD from staged wgpu submit");
+            let rel_2 = pool.prepare_release_sync().expect("prepare release 2");
+            let enc_2 = ctx
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-test-staged-sync-2"),
+                });
+            let res_2 = pool
+                .submit_wgpu_with_sync(&ctx, [enc_2.finish()], vec![acq], Some(rel_2))
+                .expect("staged wait+signal submit_wgpu_with_sync");
+            drop(res_2.release_sync_fd);
+            expected_reclaims += 2;
+        }
+
+        let mut reclaimed = 0;
+        for _ in 0..200 {
+            reclaimed += pool.reclaim_completed(&ctx);
+            if reclaimed >= expected_reclaims {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(reclaimed, expected_reclaims);
+        assert_eq!(pool.stats().in_flight_semaphores, 0);
+
+        // GPU_LOST must cancel owned handles cleanly instead of leaving them acquired.
+        let lost_rel = pool.prepare_release_sync().expect("prepare lost_rel");
+        ctx.mark_lost();
+        assert!(matches!(
+            pool.submit_wgpu_with_sync(&ctx, std::iter::empty(), Vec::new(), Some(lost_rel)),
+            Err(GpuError::DeviceLost)
+        ));
+        assert_eq!(pool.stats().in_flight_semaphores, 0);
+        pool.reset_for_gpu_lost();
     }
 }

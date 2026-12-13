@@ -16,7 +16,11 @@ use ash::vk;
 use tracing::{debug, warn};
 
 use crate::capture_readback::{AsyncCaptureReadback, CaptureCropRect};
-use crate::client_import::{DmabufPlaneDesc, MAX_DMABUF_PLANES};
+use crate::client_import::{
+    DmabufPlaneDesc, ImportedClientTexture, MAX_DMABUF_PLANES,
+    build_external_queue_acquire_barrier, build_external_queue_release_barrier,
+    collect_unique_dmabuf_images,
+};
 use crate::device::{VulkanHostContext, VulkanInteropHandles};
 use crate::dmabuf_bridge::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
@@ -635,36 +639,121 @@ fn select_external_queue_family(ctx: &VulkanHostContext) -> u32 {
     }
 }
 
-/// Records an acquire barrier for `slot` into a dedicated raw `wgpu::CommandEncoder` transitioning
-/// its `VkImage` from `UNDEFINED` / foreign queue ownership to `COLOR_ATTACHMENT_OPTIMAL`.
+/// Pipeline stage masks and batched `VkImageMemoryBarrier`s recorded into a single pre-scene or
+/// post-scene composited barrier `CommandEncoder`.
+#[derive(Debug)]
+struct CompositedBarrierBatch {
+    src_stage_mask: vk::PipelineStageFlags,
+    dst_stage_mask: vk::PipelineStageFlags,
+    barriers: Vec<vk::ImageMemoryBarrier<'static>>,
+}
+
+/// Builds a merged pre-scene acquire barrier batch combining an optional scanout render-target
+/// acquire (`UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL`) and any unique client DMA-BUF texture
+/// acquires (`GENERAL -> SHADER_READ_ONLY_OPTIMAL`) into a single `vkCmdPipelineBarrier`.
 ///
-/// # `wgpu` Encoding Constraint
-/// `wgpu` forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
-/// render/compute passes on the **same** `CommandEncoder`. Use a dedicated `CommandEncoder` (or
-/// [`encode_scanout_acquire`]).
+/// Returns `None` when neither a non-null scanout image nor any non-null client DMA-BUF image is
+/// present, allowing callers to skip allocating a `CommandEncoder` entirely.
+fn build_composited_acquire_barriers(
+    scanout_image: Option<vk::Image>,
+    client_images: &[vk::Image],
+    external_qf: u32,
+    local_qf: u32,
+) -> Option<CompositedBarrierBatch> {
+    let scanout_img = scanout_image.filter(|&img| img != vk::Image::null());
+    let mut dst_stage_mask = vk::PipelineStageFlags::empty();
+    let mut barriers = Vec::with_capacity(usize::from(scanout_img.is_some()) + client_images.len());
+    let mut seen_client: Vec<vk::Image> = Vec::with_capacity(client_images.len());
+
+    if let Some(img) = scanout_img {
+        dst_stage_mask |= vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+        barriers.push(build_scanout_acquire_barrier(img, external_qf, local_qf));
+    }
+
+    for &img in client_images {
+        if img == vk::Image::null() || scanout_img == Some(img) || seen_client.contains(&img) {
+            continue;
+        }
+        seen_client.push(img);
+        dst_stage_mask |=
+            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER;
+        barriers.push(build_external_queue_acquire_barrier(
+            img,
+            external_qf,
+            local_qf,
+        ));
+    }
+
+    if barriers.is_empty() {
+        return None;
+    }
+
+    Some(CompositedBarrierBatch {
+        src_stage_mask: vk::PipelineStageFlags::TOP_OF_PIPE,
+        dst_stage_mask,
+        barriers,
+    })
+}
+
+/// Builds a merged post-scene release barrier batch combining any unique client DMA-BUF texture
+/// releases (`SHADER_READ_ONLY_OPTIMAL -> GENERAL`) and an optional scanout render-target release
+/// (`COLOR_ATTACHMENT_OPTIMAL -> GENERAL`) into a single `vkCmdPipelineBarrier`.
+///
+/// Returns `None` when neither a non-null scanout image nor any non-null client DMA-BUF image is
+/// present, allowing callers to skip allocating a `CommandEncoder` entirely.
+fn build_composited_release_barriers(
+    scanout_image: Option<vk::Image>,
+    client_images: &[vk::Image],
+    external_qf: u32,
+    local_qf: u32,
+) -> Option<CompositedBarrierBatch> {
+    let scanout_img = scanout_image.filter(|&img| img != vk::Image::null());
+    let mut src_stage_mask = vk::PipelineStageFlags::empty();
+    let mut barriers = Vec::with_capacity(usize::from(scanout_img.is_some()) + client_images.len());
+    let mut seen_client: Vec<vk::Image> = Vec::with_capacity(client_images.len());
+
+    for &img in client_images {
+        if img == vk::Image::null() || scanout_img == Some(img) || seen_client.contains(&img) {
+            continue;
+        }
+        seen_client.push(img);
+        src_stage_mask |=
+            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER;
+        barriers.push(build_external_queue_release_barrier(
+            img,
+            external_qf,
+            local_qf,
+        ));
+    }
+
+    if let Some(img) = scanout_img {
+        src_stage_mask |= vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+        barriers.push(build_scanout_release_barrier(img, external_qf, local_qf));
+    }
+
+    if barriers.is_empty() {
+        return None;
+    }
+
+    Some(CompositedBarrierBatch {
+        src_stage_mask,
+        dst_stage_mask: vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+        barriers,
+    })
+}
+
 #[expect(
     unsafe_code,
-    reason = "recording a scanout acquire barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
+    reason = "recording a batched Vulkan image memory barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
 )]
-pub fn record_scanout_acquire(
-    ctx: &VulkanHostContext,
+fn record_barrier_batch(
+    interop: &VulkanInteropHandles,
     encoder: &mut wgpu::CommandEncoder,
-    slot: &ScanoutSlot,
+    batch: &CompositedBarrierBatch,
 ) -> bool {
-    if ctx.gpu_lost() || slot.raw_image == vk::Image::null() {
+    if batch.barriers.is_empty() {
         return false;
     }
-    let Some(interop) = ctx.interop() else {
-        return false;
-    };
-
-    let external_qf = select_external_queue_family(ctx);
-    let local_qf = interop.queue_family_index();
-    let barrier = [build_scanout_acquire_barrier(
-        slot.raw_image,
-        external_qf,
-        local_qf,
-    )];
 
     let record = |hal_enc: Option<&mut wgpu_hal::vulkan::CommandEncoder>| -> bool {
         let Some(hal_enc) = hal_enc else {
@@ -676,18 +765,18 @@ pub fn record_scanout_acquire(
         if cmd_buf == vk::CommandBuffer::null() {
             return false;
         }
-        // SAFETY: `cmd_buf` is a live recording command buffer on `interop.device()`,
-        // `external_qf` was selected against `ctx.capabilities()`, and `slot.raw_image` is alive
-        // for the duration of this borrow.
+        // SAFETY: `cmd_buf` is a live recording command buffer on `interop.device()`, all stage
+        // masks match the access masks of `batch.barriers`, and every `VkImage` in `batch.barriers`
+        // is alive for the duration of this borrow.
         unsafe {
             interop.device().cmd_pipeline_barrier(
                 cmd_buf,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                batch.src_stage_mask,
+                batch.dst_stage_mask,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                &barrier,
+                &batch.barriers,
             );
         }
         true
@@ -696,6 +785,21 @@ pub fn record_scanout_acquire(
     // SAFETY: `encoder` was created on `ctx.device()` and is open for recording. `record` does not
     // destroy or reset the underlying Vulkan command encoder or command buffer.
     unsafe { encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(record) }
+}
+
+/// Records an acquire barrier for `slot` into a dedicated raw `wgpu::CommandEncoder` transitioning
+/// its `VkImage` from `UNDEFINED` / foreign queue ownership to `COLOR_ATTACHMENT_OPTIMAL`.
+///
+/// # `wgpu` Encoding Constraint
+/// `wgpu` forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
+/// render/compute passes on the **same** `CommandEncoder`. Use a dedicated `CommandEncoder` (or
+/// [`encode_scanout_acquire`] / [`encode_composited_acquire_barriers`]).
+pub fn record_scanout_acquire(
+    ctx: &VulkanHostContext,
+    encoder: &mut wgpu::CommandEncoder,
+    slot: &ScanoutSlot,
+) -> bool {
+    record_composited_acquire_barriers(ctx, encoder, Some(slot), &[])
 }
 
 /// Records a release barrier for `slot` into a dedicated raw `wgpu::CommandEncoder` transitioning
@@ -705,61 +809,157 @@ pub fn record_scanout_acquire(
 /// # `wgpu` Encoding Constraint
 /// `wgpu` forbids mixing raw HAL commands (`CommandEncoder::as_hal_mut`) with high-level `wgpu`
 /// render/compute passes on the **same** `CommandEncoder`. Use a dedicated `CommandEncoder` (or
-/// [`encode_scanout_release`]).
-#[expect(
-    unsafe_code,
-    reason = "recording a scanout release barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
-)]
+/// [`encode_scanout_release`] / [`encode_composited_release_barriers`]).
 pub fn record_scanout_release(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
     slot: &ScanoutSlot,
 ) -> bool {
-    if ctx.gpu_lost() || slot.raw_image == vk::Image::null() {
+    record_composited_release_barriers(ctx, encoder, Some(slot), &[])
+}
+
+/// Records merged pre-scene acquire barriers for an optional scanout render target (`slot`) and
+/// any unique client DMA-BUF `client_textures` into a single dedicated raw `wgpu::CommandEncoder`
+/// using one `vkCmdPipelineBarrier`.
+///
+/// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if `ctx.gpu_lost()`,
+/// Vulkan interop is unavailable, neither `slot` nor `client_textures` contains a valid image, or
+/// the encoder is not backed by Vulkan.
+pub fn record_composited_acquire_barriers(
+    ctx: &VulkanHostContext,
+    encoder: &mut wgpu::CommandEncoder,
+    slot: Option<&ScanoutSlot>,
+    client_textures: &[&ImportedClientTexture],
+) -> bool {
+    if ctx.gpu_lost() {
         return false;
     }
     let Some(interop) = ctx.interop() else {
         return false;
     };
-
+    let client_images = collect_unique_dmabuf_images(client_textures);
     let external_qf = select_external_queue_family(ctx);
     let local_qf = interop.queue_family_index();
-    let barrier = [build_scanout_release_barrier(
-        slot.raw_image,
+    let Some(batch) = build_composited_acquire_barriers(
+        slot.map(ScanoutSlot::raw_image),
+        &client_images,
         external_qf,
         local_qf,
-    )];
-
-    let record = |hal_enc: Option<&mut wgpu_hal::vulkan::CommandEncoder>| -> bool {
-        let Some(hal_enc) = hal_enc else {
-            return false;
-        };
-        // SAFETY: `hal_enc` is open in recording state via `wgpu-core`'s `as_hal_mut`; we never
-        // manually destroy the returned command buffer.
-        let cmd_buf = unsafe { hal_enc.raw_handle() };
-        if cmd_buf == vk::CommandBuffer::null() {
-            return false;
-        }
-        // SAFETY: `cmd_buf` is a live recording command buffer on `interop.device()`,
-        // `external_qf` was selected against `ctx.capabilities()`, and `slot.raw_image` is alive
-        // for the duration of this borrow.
-        unsafe {
-            interop.device().cmd_pipeline_barrier(
-                cmd_buf,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &barrier,
-            );
-        }
-        true
+    ) else {
+        return false;
     };
+    record_barrier_batch(interop, encoder, &batch)
+}
 
-    // SAFETY: `encoder` was created on `ctx.device()` and is open for recording. `record` does not
-    // destroy or reset the underlying Vulkan command encoder or command buffer.
-    unsafe { encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(record) }
+/// Records merged post-scene release barriers for any unique client DMA-BUF `client_textures` and
+/// an optional scanout render target (`slot`) into a single dedicated raw `wgpu::CommandEncoder`
+/// using one `vkCmdPipelineBarrier`.
+///
+/// Returns `true` if a Vulkan pipeline barrier was recorded, or `false` if `ctx.gpu_lost()`,
+/// Vulkan interop is unavailable, neither `slot` nor `client_textures` contains a valid image, or
+/// the encoder is not backed by Vulkan.
+pub fn record_composited_release_barriers(
+    ctx: &VulkanHostContext,
+    encoder: &mut wgpu::CommandEncoder,
+    slot: Option<&ScanoutSlot>,
+    client_textures: &[&ImportedClientTexture],
+) -> bool {
+    if ctx.gpu_lost() {
+        return false;
+    }
+    let Some(interop) = ctx.interop() else {
+        return false;
+    };
+    let client_images = collect_unique_dmabuf_images(client_textures);
+    let external_qf = select_external_queue_family(ctx);
+    let local_qf = interop.queue_family_index();
+    let Some(batch) = build_composited_release_barriers(
+        slot.map(ScanoutSlot::raw_image),
+        &client_images,
+        external_qf,
+        local_qf,
+    ) else {
+        return false;
+    };
+    record_barrier_batch(interop, encoder, &batch)
+}
+
+/// Allocates and finishes a single pre-scene `wgpu::CommandBuffer` containing merged acquire
+/// barriers for an optional scanout `slot` and all unique client DMA-BUF `client_textures`, ready
+/// to prepend to `[pre_barrier_cmd?, scene_cmd, post_barrier_cmd?]` (`3` encoders max instead of
+/// `5`).
+///
+/// Returns `None` without allocating an encoder if `ctx.gpu_lost()`, `ctx.interop().is_none()`, or
+/// neither `slot` nor `client_textures` contains a valid Vulkan image.
+#[must_use]
+pub fn encode_composited_acquire_barriers(
+    ctx: &VulkanHostContext,
+    slot: Option<&ScanoutSlot>,
+    client_textures: &[&ImportedClientTexture],
+) -> Option<wgpu::CommandBuffer> {
+    if ctx.gpu_lost() {
+        return None;
+    }
+    let interop = ctx.interop()?;
+    let client_images = collect_unique_dmabuf_images(client_textures);
+    let external_qf = select_external_queue_family(ctx);
+    let local_qf = interop.queue_family_index();
+    let batch = build_composited_acquire_barriers(
+        slot.map(ScanoutSlot::raw_image),
+        &client_images,
+        external_qf,
+        local_qf,
+    )?;
+
+    let mut encoder = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kylver-composited-acquire-barriers"),
+        });
+    if record_barrier_batch(interop, &mut encoder, &batch) {
+        Some(encoder.finish())
+    } else {
+        None
+    }
+}
+
+/// Allocates and finishes a single post-scene `wgpu::CommandBuffer` containing merged release
+/// barriers for all unique client DMA-BUF `client_textures` and an optional scanout `slot`, ready
+/// to append to `[pre_barrier_cmd?, scene_cmd, post_barrier_cmd?]` (`3` encoders max instead of
+/// `5`).
+///
+/// Returns `None` without allocating an encoder if `ctx.gpu_lost()`, `ctx.interop().is_none()`, or
+/// neither `slot` nor `client_textures` contains a valid Vulkan image.
+#[must_use]
+pub fn encode_composited_release_barriers(
+    ctx: &VulkanHostContext,
+    slot: Option<&ScanoutSlot>,
+    client_textures: &[&ImportedClientTexture],
+) -> Option<wgpu::CommandBuffer> {
+    if ctx.gpu_lost() {
+        return None;
+    }
+    let interop = ctx.interop()?;
+    let client_images = collect_unique_dmabuf_images(client_textures);
+    let external_qf = select_external_queue_family(ctx);
+    let local_qf = interop.queue_family_index();
+    let batch = build_composited_release_barriers(
+        slot.map(ScanoutSlot::raw_image),
+        &client_images,
+        external_qf,
+        local_qf,
+    )?;
+
+    let mut encoder = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kylver-composited-release-barriers"),
+        });
+    if record_barrier_batch(interop, &mut encoder, &batch) {
+        Some(encoder.finish())
+    } else {
+        None
+    }
 }
 
 /// Allocates and finishes a standalone `wgpu::CommandBuffer` containing the scanout acquire
@@ -769,19 +969,7 @@ pub fn encode_scanout_acquire(
     ctx: &VulkanHostContext,
     slot: &ScanoutSlot,
 ) -> Option<wgpu::CommandBuffer> {
-    if ctx.gpu_lost() || ctx.interop().is_none() || slot.raw_image == vk::Image::null() {
-        return None;
-    }
-    let mut encoder = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("kylver-scanout-acquire-barrier"),
-        });
-    if record_scanout_acquire(ctx, &mut encoder, slot) {
-        Some(encoder.finish())
-    } else {
-        None
-    }
+    encode_composited_acquire_barriers(ctx, Some(slot), &[])
 }
 
 /// Allocates and finishes a standalone `wgpu::CommandBuffer` containing the scanout release
@@ -791,19 +979,7 @@ pub fn encode_scanout_release(
     ctx: &VulkanHostContext,
     slot: &ScanoutSlot,
 ) -> Option<wgpu::CommandBuffer> {
-    if ctx.gpu_lost() || ctx.interop().is_none() || slot.raw_image == vk::Image::null() {
-        return None;
-    }
-    let mut encoder = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("kylver-scanout-release-barrier"),
-        });
-    if record_scanout_release(ctx, &mut encoder, slot) {
-        Some(encoder.finish())
-    } else {
-        None
-    }
+    encode_composited_release_barriers(ctx, Some(slot), &[])
 }
 
 /// Validates a requested `(modifier, plane_count, is_disjoint)` tuple against driver-reported
@@ -1668,20 +1844,25 @@ mod tests {
     use ash::vk;
 
     use super::{
-        ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSwapchain,
+        ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSlot, ScanoutSwapchain,
+        build_composited_acquire_barriers, build_composited_release_barriers,
         build_scanout_acquire_barrier, build_scanout_release_barrier,
-        copy_packed_pixels_to_strided, encode_scanout_acquire, encode_scanout_release,
+        copy_packed_pixels_to_strided, encode_composited_acquire_barriers,
+        encode_composited_release_barriers, encode_scanout_acquire, encode_scanout_release,
+        record_composited_acquire_barriers, record_composited_release_barriers,
         scanout_acquire_barrier, scanout_release_barrier, validate_scanout_desc,
         validate_scanout_modifier_props,
     };
-    use crate::client_import::DmabufPlaneDesc;
+    use crate::client_import::{DmabufPlaneDesc, tests::make_live_vulkan_test_dmabuf_tex};
     use crate::compositor::readback_texture_rgba;
     use crate::device::VulkanHostContext;
     use crate::dmabuf_bridge::{
         DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DmabufPanelTarget,
     };
     use crate::error::GpuError;
-    use crate::format_table::{DRM_FORMAT_ARGB2101010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888};
+    use crate::format_table::{
+        DRM_FORMAT_ARGB2101010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, fourcc_to_client_format,
+    };
 
     fn dummy_memfd(name: &str) -> std::os::fd::OwnedFd {
         rustix::fs::memfd_create(name, rustix::fs::MemfdFlags::CLOEXEC)
@@ -2200,5 +2381,273 @@ mod tests {
         swapchain.clear();
         assert_eq!(swapchain.len(), 0);
         assert!(swapchain.is_empty());
+    }
+
+    #[test]
+    fn composited_barrier_batches_merge_scanout_and_client_dmabufs_and_deduplicate() {
+        use ash::vk::Handle;
+
+        let scanout_img = vk::Image::from_raw(0x1001);
+        let client_a = vk::Image::from_raw(0x2001);
+        let client_b = vk::Image::from_raw(0x2002);
+        let qf = 1_u32;
+
+        // 1. Neither scanout nor client images -> None (skips allocating any CommandEncoder).
+        assert!(
+            build_composited_acquire_barriers(None, &[], vk::QUEUE_FAMILY_FOREIGN_EXT, qf)
+                .is_none()
+        );
+        assert!(
+            build_composited_release_barriers(None, &[], vk::QUEUE_FAMILY_FOREIGN_EXT, qf)
+                .is_none()
+        );
+        assert!(
+            build_composited_acquire_barriers(
+                Some(vk::Image::null()),
+                &[vk::Image::null()],
+                vk::QUEUE_FAMILY_FOREIGN_EXT,
+                qf,
+            )
+            .is_none()
+        );
+
+        // 2. Scanout-only batch uses COLOR_ATTACHMENT_OUTPUT only.
+        let scanout_only_acq = build_composited_acquire_barriers(
+            Some(scanout_img),
+            &[],
+            vk::QUEUE_FAMILY_FOREIGN_EXT,
+            qf,
+        )
+        .expect("scanout-only acquire batch");
+        assert_eq!(
+            scanout_only_acq.src_stage_mask,
+            vk::PipelineStageFlags::TOP_OF_PIPE
+        );
+        assert_eq!(
+            scanout_only_acq.dst_stage_mask,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+        );
+        assert_eq!(scanout_only_acq.barriers.len(), 1);
+        assert_eq!(scanout_only_acq.barriers[0].image, scanout_img);
+
+        let scanout_only_rel = build_composited_release_barriers(
+            Some(scanout_img),
+            &[],
+            vk::QUEUE_FAMILY_FOREIGN_EXT,
+            qf,
+        )
+        .expect("scanout-only release batch");
+        assert_eq!(
+            scanout_only_rel.src_stage_mask,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+        );
+        assert_eq!(
+            scanout_only_rel.dst_stage_mask,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE
+        );
+        assert_eq!(scanout_only_rel.barriers.len(), 1);
+        assert_eq!(scanout_only_rel.barriers[0].image, scanout_img);
+
+        // 3. Merged scanout + client DMA-BUF batch combines both into ONE vkCmdPipelineBarrier,
+        //    deduplicating repeated client images and any collision with the scanout image.
+        let merged_acq = build_composited_acquire_barriers(
+            Some(scanout_img),
+            &[client_a, scanout_img, client_a, client_b, vk::Image::null()],
+            vk::QUEUE_FAMILY_FOREIGN_EXT,
+            qf,
+        )
+        .expect("merged acquire batch");
+        assert_eq!(
+            merged_acq.src_stage_mask,
+            vk::PipelineStageFlags::TOP_OF_PIPE
+        );
+        assert_eq!(
+            merged_acq.dst_stage_mask,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags::FRAGMENT_SHADER
+                | vk::PipelineStageFlags::COMPUTE_SHADER
+        );
+        assert_eq!(merged_acq.barriers.len(), 3);
+        assert_eq!(merged_acq.barriers[0].image, scanout_img);
+        assert_eq!(
+            merged_acq.barriers[0].new_layout,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        );
+        assert_eq!(merged_acq.barriers[1].image, client_a);
+        assert_eq!(
+            merged_acq.barriers[1].new_layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
+        assert_eq!(merged_acq.barriers[2].image, client_b);
+
+        let merged_rel = build_composited_release_barriers(
+            Some(scanout_img),
+            &[client_a, scanout_img, client_a, client_b],
+            vk::QUEUE_FAMILY_IGNORED,
+            qf,
+        )
+        .expect("merged release batch");
+        assert_eq!(
+            merged_rel.src_stage_mask,
+            vk::PipelineStageFlags::FRAGMENT_SHADER
+                | vk::PipelineStageFlags::COMPUTE_SHADER
+                | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+        );
+        assert_eq!(
+            merged_rel.dst_stage_mask,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE
+        );
+        assert_eq!(merged_rel.barriers.len(), 3);
+        assert_eq!(merged_rel.barriers[0].image, client_a);
+        assert_eq!(merged_rel.barriers[1].image, client_b);
+        assert_eq!(merged_rel.barriers[2].image, scanout_img);
+        for barrier in &merged_rel.barriers {
+            assert_eq!(barrier.new_layout, vk::ImageLayout::GENERAL);
+            assert_eq!(barrier.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+            assert_eq!(barrier.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        }
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "extracting a real non-owning vk::Image handle from a wgpu::Texture for live merged scanout+DMA-BUF barrier testing requires unsafe as_hal and raw_handle"
+    )]
+    fn make_live_vulkan_test_scanout_slot(ctx: &VulkanHostContext) -> ScanoutSlot {
+        let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-test-merged-scanout-slot"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        // SAFETY: `texture` belongs to `ctx.device()` and lives inside the returned `ScanoutSlot`;
+        // we never destroy the underlying HAL texture.
+        let hal_tex_guard = unsafe { texture.as_hal::<wgpu_hal::api::Vulkan>() };
+        let raw_image = hal_tex_guard
+            .as_ref()
+            .map(|hal_tex| {
+                // SAFETY: `hal_tex` belongs to the live `texture`; we never destroy `vk::Image`.
+                unsafe { hal_tex.raw_handle() }
+            })
+            .unwrap_or(vk::Image::null());
+        drop(hal_tex_guard);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        ScanoutSlot {
+            view,
+            texture,
+            slot_key: 42,
+            width: 8,
+            height: 8,
+            format_info: fourcc_to_client_format(DRM_FORMAT_ABGR8888).expect("ABGR8888 format"),
+            modifier: DRM_FORMAT_MOD_LINEAR,
+            raw_image,
+            supports_sampling: false,
+            supports_copy_src: true,
+            generation: 1,
+        }
+    }
+
+    #[test]
+    fn encode_composited_barriers_live_vulkan_records_merged_pre_and_post_encoders() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        if ctx.interop().is_none() {
+            return;
+        }
+
+        // Zero scanout slot + zero DMA-BUF textures must return None without allocating encoders.
+        assert!(encode_composited_acquire_barriers(&ctx, None, &[]).is_none());
+        assert!(encode_composited_release_barriers(&ctx, None, &[]).is_none());
+
+        let slot = make_live_vulkan_test_scanout_slot(&ctx);
+        let client_a = make_live_vulkan_test_dmabuf_tex(&ctx, 1);
+        let client_b = make_live_vulkan_test_dmabuf_tex(&ctx, 2);
+
+        if !ctx.supports_dmabuf_export() {
+            // Software Vulkan (`llvmpipe`) executes QUEUE_FAMILY_IGNORED barriers live on regular
+            // Vulkan images: verify 3 merged command buffers ([pre, scene, post]) execute cleanly.
+            let pre_cmd = encode_composited_acquire_barriers(
+                &ctx,
+                Some(&slot),
+                &[&client_a, &client_a, &client_b],
+            );
+            assert!(
+                pre_cmd.is_some(),
+                "merged pre-scene acquire encoder must be produced"
+            );
+
+            let mut scene_enc =
+                ctx.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("kylver-test-merged-scene"),
+                    });
+            {
+                let _pass = scene_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("kylver-test-merged-clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: slot.view(),
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::GREEN),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            let scene_cmd = scene_enc.finish();
+
+            let post_cmd = encode_composited_release_barriers(
+                &ctx,
+                Some(&slot),
+                &[&client_a, &client_a, &client_b],
+            );
+            assert!(
+                post_cmd.is_some(),
+                "merged post-scene release encoder must be produced"
+            );
+
+            let cmds = [pre_cmd, Some(scene_cmd), post_cmd];
+            assert_eq!(cmds.iter().filter(|c| c.is_some()).count(), 3);
+            let sub = ctx.queue().submit(cmds.into_iter().flatten());
+            ctx.device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(sub),
+                    timeout: None,
+                })
+                .expect("merged 3-command-buffer submission must complete cleanly");
+        }
+
+        // GPU_LOST must short-circuit merged barrier recording/encoding without panicking.
+        ctx.mark_lost();
+        assert!(encode_composited_acquire_barriers(&ctx, Some(&slot), &[&client_a]).is_none());
+        assert!(encode_composited_release_barriers(&ctx, Some(&slot), &[&client_a]).is_none());
+        let mut lost_enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-lost-merged"),
+            });
+        assert!(!record_composited_acquire_barriers(
+            &ctx,
+            &mut lost_enc,
+            Some(&slot),
+            &[&client_a]
+        ));
+        assert!(!record_composited_release_barriers(
+            &ctx,
+            &mut lost_enc,
+            Some(&slot),
+            &[&client_a]
+        ));
     }
 }
