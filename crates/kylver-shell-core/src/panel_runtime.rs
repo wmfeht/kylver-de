@@ -1092,7 +1092,7 @@ impl ComponentPanelDriver {
     /// # Errors
     /// Returns [`PanelRuntimeError`] if creating the `memfd` ring fails.
     pub fn new(
-        component: Box<dyn ShellComponent>,
+        mut component: Box<dyn ShellComponent>,
         initial_ctx: SurfaceContext,
         dispatcher: ShellDispatcher,
     ) -> Result<Self, PanelRuntimeError> {
@@ -1101,6 +1101,7 @@ impl ComponentPanelDriver {
         let visible = spec.initially_visible;
         let logical_size = initial_ctx.logical_size;
         let scale = initial_ctx.scale;
+        component.on_context(&initial_ctx);
         let host = ComponentHost::new(component, initial_ctx, dispatcher);
         let mut runtime = CpuPanelRuntime::new(
             spec.panel_id.clone(),
@@ -1168,6 +1169,7 @@ impl PanelDriver for ComponentPanelDriver {
         let next = ctx.clone();
         let _ = self.runtime.update_state(|host, _tx| {
             host.ctx = next;
+            host.component.on_context(&host.ctx);
             true
         });
     }
