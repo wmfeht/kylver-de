@@ -1,0 +1,36 @@
+id = "kylver.media"
+name = "Media Player"
+version = "1.0.0"
+description = "MPRIS2 media player bar marquee, album-art popup panel with seek slider, and multi-player switcher"
+entry = "init.luau"
+kinds = ["bar", "panel"]
+capabilities = ["media", "ui", "timer", "ipc"]
+
+[panel]
+kind = "popup_card"
+width = 320
+max_height = 460
+
+[defaults]
+section = "center-begin"
+priority = 0
+marquee_enabled = true
+max_label_width = 180
+
+[[settings_schema]]
+key = "marquee_enabled"
+label = "Scroll long track titles"
+description = "Animate track title and artist in a horizontal marquee when wider than the maximum label width"
+section = "Display"
+type = "bool"
+
+[[settings_schema]]
+key = "max_label_width"
+label = "Maximum label width"
+description = "Maximum horizontal width of the track marquee in the bar"
+section = "Display"
+type = "int"
+min = 80
+max = 360
+step = 10
+unit = "px"

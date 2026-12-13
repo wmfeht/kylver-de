@@ -14,12 +14,13 @@ use kylver_luau::{
 };
 use serde_json::{Value, json};
 
-const BUNDLED_EXTENSION_IDS: [&str; 17] = [
+const BUNDLED_EXTENSION_IDS: [&str; 18] = [
     "kylver.audio",
     "kylver.bluetooth",
     "kylver.capture",
     "kylver.clock",
     "kylver.emojis",
+    "kylver.media",
     "kylver.menu-dialog",
     "kylver.monitor",
     "kylver.network",
