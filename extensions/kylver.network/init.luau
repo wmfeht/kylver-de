@@ -1,16 +1,96 @@
 --!strict
 -- kylver.network
--- Native NetworkManager connectivity bar indicator and Wi-Fi list panel.
+-- Native NetworkManager connectivity bar indicator and Wi-Fi / VPN panel.
 
 local Panel = require("panel")
 
 type NetworkState = Panel.NetworkState
 type AccessPoint = Panel.AccessPoint
+type VpnConnection = Panel.VpnConnection
 
 local EXT_ID = "kylver.network"
 local BAND_RING = { "auto", "2.4ghz", "5ghz", "6ghz" }
 
 local M = {}
+
+local function trim(s: string): string
+	return (string.match(s, "^%s*(.-)%s*$") or "")
+end
+
+local function compute_fingerprint(state: NetworkState): string
+	local parts: { string } = {
+		if state.available then "1" else "0",
+		if state.wireless_enabled then "1" else "0",
+		state.connectivity,
+		state.active_kind,
+		state.active_iface or "",
+		state.active_ssid or "",
+		tostring(math.floor(state.signal_strength)),
+		if state.ethernet_speed_mbps ~= nil then tostring(state.ethernet_speed_mbps) else "",
+		state.ipv4_address or "",
+		state.gateway or "",
+		state.active_vpn or "",
+	}
+
+	table.insert(parts, "V:" .. tostring(#state.vpns))
+	for _, vpn in ipairs(state.vpns) do
+		table.insert(
+			parts,
+			string.format(
+				"%s|%s|%s|%s|%d|%s",
+				vpn.uuid,
+				vpn.name,
+				vpn.vpn_type,
+				if vpn.active then "1" else "0",
+				vpn.state,
+				vpn.active_path or ""
+			)
+		)
+	end
+
+	table.insert(parts, "A:" .. tostring(#state.access_points))
+	for _, ap in ipairs(state.access_points) do
+		table.insert(
+			parts,
+			string.format(
+				"%s|%s|%d|%s|%s|%s|%s|%s",
+				ap.ssid,
+				ap.bssid,
+				math.floor(ap.strength),
+				ap.band,
+				if ap.secured then "1" else "0",
+				if ap.active then "1" else "0",
+				if ap.known then "1" else "0",
+				if ap.eap then "1" else "0"
+			)
+		)
+	end
+
+	if state.stats ~= nil then
+		table.insert(
+			parts,
+			string.format(
+				"S:%s|%d|%d|%.1f|%.1f",
+				state.stats.iface,
+				math.floor(state.stats.rx_bytes),
+				math.floor(state.stats.tx_bytes),
+				state.stats.rx_bytes_per_sec,
+				state.stats.tx_bytes_per_sec
+			)
+		)
+	else
+		table.insert(parts, "S:")
+	end
+
+	return table.concat(parts, ";")
+end
+
+local function update_fingerprint(state: NetworkState): boolean
+	local next_fp = compute_fingerprint(state)
+	local changed = next_fp ~= state.fingerprint
+	state.fingerprint = next_fp
+	return changed
+end
 
 local function apply_access_points(state: NetworkState, raw_list: any)
 	if type(raw_list) ~= "table" then
@@ -38,9 +118,69 @@ local function apply_access_points(state: NetworkState, raw_list: any)
 	state.access_points = list
 end
 
-local function apply_snapshot(state: NetworkState, snap: any)
-	if type(snap) ~= "table" then
+local function derive_active_vpn(vpns: { VpnConnection }): string?
+	for _, vpn in ipairs(vpns) do
+		if vpn.active or vpn.state == 2 then
+			return vpn.name
+		end
+	end
+	return nil
+end
+
+local function apply_vpns(state: NetworkState, raw_list: any)
+	if type(raw_list) ~= "table" then
 		return
+	end
+	local list: { VpnConnection } = {}
+	for _, raw in ipairs(raw_list) do
+		if type(raw) == "table" and type(raw.uuid) == "string" and raw.uuid ~= "" then
+			local name = if type(raw.name) == "string" and raw.name ~= "" then raw.name else raw.uuid
+			local vpn_type = if type(raw.vpn_type) == "string" and raw.vpn_type ~= ""
+				then string.lower(raw.vpn_type)
+				else "vpn"
+			local vpn_state = if type(raw.state) == "number"
+				then math.floor(raw.state)
+				elseif raw.active == true then 2
+				else 0
+			local active = (raw.active == true) or (vpn_state == 2)
+			local settings_path: string? = if type(raw.settings_path) == "string" and raw.settings_path ~= ""
+				then raw.settings_path
+				else nil
+			local active_path: string? = if type(raw.active_path) == "string" and raw.active_path ~= ""
+				then raw.active_path
+				else nil
+			table.insert(list, {
+				uuid = raw.uuid,
+				name = name,
+				vpn_type = vpn_type,
+				active = active,
+				state = vpn_state,
+				settings_path = settings_path,
+				active_path = active_path,
+			})
+		end
+	end
+	state.vpns = list
+end
+
+local function is_network_snapshot(snap: any): boolean
+	if type(snap) ~= "table" then
+		return false
+	end
+	return snap.available ~= nil
+		or snap.wireless_enabled ~= nil
+		or type(snap.connectivity) == "string"
+		or type(snap.active_kind) == "string"
+		or type(snap.devices) == "table"
+		or type(snap.access_points) == "table"
+		or type(snap.vpns) == "table"
+		or snap.active_vpn ~= nil
+		or type(snap.stats) == "table"
+end
+
+local function apply_network_snapshot(state: NetworkState, snap: any): boolean
+	if not is_network_snapshot(snap) then
+		return false
 	end
 	if snap.available ~= nil then
 		state.available = snap.available == true
@@ -103,12 +243,28 @@ local function apply_snapshot(state: NetworkState, snap: any)
 	if type(snap.access_points) == "table" then
 		apply_access_points(state, snap.access_points)
 	end
+	if type(snap.vpns) == "table" then
+		apply_vpns(state, snap.vpns)
+	end
+	if type(snap.active_vpn) == "string" then
+		state.active_vpn = if snap.active_vpn ~= "" then snap.active_vpn else nil
+	elseif type(snap.vpns) == "table" then
+		state.active_vpn = derive_active_vpn(state.vpns)
+	elseif snap.available ~= nil or type(snap.active_kind) == "string" then
+		state.active_vpn = nil
+	end
+	return update_fingerprint(state)
 end
 
-local function refresh_status(state: NetworkState)
-	local ok, snap = pcall(shell.network.status)
+local function refresh_status(state: NetworkState): boolean
+	local prev_fp = state.fingerprint
+	local had_vpns_in_snap = false
+	local had_active_vpn_in_snap = false
+	local ok, snap: any = pcall(shell.network.status)
 	if ok and type(snap) == "table" then
-		apply_snapshot(state, snap)
+		had_vpns_in_snap = type(snap.vpns) == "table"
+		had_active_vpn_in_snap = type(snap.active_vpn) == "string" and snap.active_vpn ~= ""
+		apply_network_snapshot(state, snap)
 	end
 	if #state.access_points == 0 then
 		local ok_wifi, aps = pcall(shell.network.wifi_list)
@@ -116,6 +272,18 @@ local function refresh_status(state: NetworkState)
 			apply_access_points(state, aps)
 		end
 	end
+	if not had_vpns_in_snap then
+		local ok_vpn, vpns: any = pcall(shell.network.vpn_list)
+		if ok_vpn and type(vpns) == "table" and (#vpns > 0 or vpns.ok == nil) then
+			apply_vpns(state, vpns)
+			if not had_active_vpn_in_snap then
+				state.active_vpn = derive_active_vpn(state.vpns)
+			end
+		end
+	end
+	local next_fp = compute_fingerprint(state)
+	state.fingerprint = next_fp
+	return next_fp ~= prev_fp
 end
 
 local function refresh_stats(state: NetworkState)
@@ -125,6 +293,7 @@ local function refresh_stats(state: NetworkState)
 	local ok, stats = pcall(shell.network.stats, state.active_iface)
 	if ok and type(stats) == "table" then
 		state.stats = stats
+		state.fingerprint = compute_fingerprint(state)
 	end
 end
 
@@ -155,6 +324,7 @@ end
 local function close_panel_state(state: NetworkState)
 	state.panel_open = false
 	state.panel_open_by_monitor = {}
+	state.status_message = nil
 	stop_stats_timer(state)
 end
 
@@ -172,6 +342,25 @@ local function trigger_scan(state: NetworkState)
 	state.scanning = false
 end
 
+local function toggle_panel_state(state: NetworkState, monitor: string?)
+	local ok, res: any = pcall(shell.ui.toggle_panel, EXT_ID, monitor)
+	local next_open: boolean
+	if ok and type(res) == "table" and type(res.visible) == "boolean" then
+		next_open = res.visible
+	else
+		next_open = not state.panel_open
+	end
+	if next_open then
+		state.panel_open = true
+		state.panel_open_by_monitor[monitor or "primary"] = true
+		trigger_scan(state)
+		refresh_stats(state)
+		start_stats_timer(state)
+	else
+		close_panel_state(state)
+	end
+end
+
 local function flat_aps(state: NetworkState): { AccessPoint }
 	local known, other = Panel.ordered_access_points(state)
 	local out: { AccessPoint } = {}
@@ -184,8 +373,112 @@ local function flat_aps(state: NetworkState): { AccessPoint }
 	return out
 end
 
+local function call_succeeded(ok: boolean, res: any): boolean
+	if not ok then
+		return false
+	end
+	if type(res) == "table" and res.ok == false then
+		return false
+	end
+	return true
+end
+
+local function extract_vpn_target(raw: any): string?
+	if type(raw) == "string" then
+		local trimmed = trim(raw)
+		return if trimmed ~= "" then trimmed else nil
+	end
+	if type(raw) == "table" then
+		local field = raw.uuid or raw.name or raw.id or raw.vpn
+		if type(field) == "string" then
+			local trimmed = trim(field)
+			return if trimmed ~= "" then trimmed else nil
+		end
+	end
+	return nil
+end
+
+local function find_vpn(state: NetworkState, target: string): VpnConnection?
+	for _, vpn in ipairs(state.vpns) do
+		if vpn.uuid == target then
+			return vpn
+		end
+	end
+
+	local exact: { VpnConnection } = {}
+	for _, vpn in ipairs(state.vpns) do
+		if vpn.name == target then
+			table.insert(exact, vpn)
+		end
+	end
+	if #exact == 1 then
+		return exact[1]
+	elseif #exact > 1 then
+		return nil
+	end
+
+	local lower = string.lower(target)
+	local ci: { VpnConnection } = {}
+	for _, vpn in ipairs(state.vpns) do
+		if string.lower(vpn.name) == lower then
+			table.insert(ci, vpn)
+		end
+	end
+	if #ci == 1 then
+		return ci[1]
+	end
+	return nil
+end
+
+local function vpn_connect(state: NetworkState, target: string): (boolean, any)
+	local matched = find_vpn(state, target)
+	local call_target = if matched ~= nil then matched.uuid else target
+	local display_name = if matched ~= nil then matched.name else target
+	local ok, res: any = pcall(shell.network.vpn_connect, call_target)
+	local succeeded = call_succeeded(ok, res)
+	if succeeded then
+		state.status_message = "Connecting to " .. display_name
+	else
+		state.status_message = "Failed to connect to " .. display_name
+	end
+	refresh_status(state)
+	return succeeded, res
+end
+
+local function vpn_disconnect(state: NetworkState, target: string): (boolean, any)
+	local matched = find_vpn(state, target)
+	local call_target = if matched ~= nil then matched.uuid else target
+	local display_name = if matched ~= nil then matched.name else target
+	local ok, res: any = pcall(shell.network.vpn_disconnect, call_target)
+	local succeeded = call_succeeded(ok, res)
+	if succeeded then
+		state.status_message = "Disconnecting " .. display_name
+	else
+		state.status_message = "Failed to disconnect " .. display_name
+	end
+	refresh_status(state)
+	return succeeded, res
+end
+
+local function serialize_vpns_for_ipc(vpns: { VpnConnection }): { JsonValue }
+	local out: { JsonValue } = {}
+	for _, vpn in ipairs(vpns) do
+		local entry: JsonObject = {
+			uuid = vpn.uuid,
+			name = vpn.name,
+			vpn_type = vpn.vpn_type,
+			active = vpn.active,
+			state = vpn.state,
+			settings_path = vpn.settings_path,
+			active_path = vpn.active_path,
+		}
+		table.insert(out, entry)
+	end
+	return out
+end
+
 local function connect_wifi(state: NetworkState, ssid: string, password: string?, bssid: string?)
-	local params: { [string]: any } = {
+	local params: JsonObject = {
 		ssid = ssid,
 	}
 	if password ~= nil and password ~= "" then
@@ -217,7 +510,8 @@ local function connect_wifi(state: NetworkState, ssid: string, password: string?
 end
 
 function M.init(ctx: InitCtx): NetworkState
-	local cfg = ctx.config or {}
+	local raw_cfg: any = ctx.config
+	local cfg: { [string]: any } = if type(raw_cfg) == "table" then raw_cfg else {}
 	local state: NetworkState = {
 		config = cfg,
 		show_ssid = cfg.show_ssid == true,
@@ -234,6 +528,8 @@ function M.init(ctx: InitCtx): NetworkState
 		devices = {},
 		access_points = {},
 		known_ssids = {},
+		vpns = {},
+		active_vpn = nil,
 		stats = nil,
 		selected_band = "auto",
 		meta_index = 0,
@@ -251,6 +547,7 @@ function M.init(ctx: InitCtx): NetworkState
 		status_message = nil,
 		stats_timer_id = nil,
 		copied_timer_id = nil,
+		fingerprint = "",
 	}
 
 	pcall(shell.network.on_change)
@@ -282,16 +579,106 @@ function M.render_bar(state: NetworkState, monitor_ctx: MonitorCtx): ViewNode
 		close_panel_state(state)
 	end
 
+	local vertical = monitor_ctx.vertical == true
 	local glyph, color, opacity = Panel.status_glyph(state)
+	local tooltip = Panel.bar_tooltip(state)
 	local label: string? = nil
 	if
-		monitor_ctx.vertical ~= true
+		not vertical
 		and state.show_ssid
 		and state.active_kind == "wifi"
 		and state.active_ssid ~= nil
 		and state.active_ssid ~= ""
 	then
 		label = state.active_ssid
+	end
+
+	if Panel.has_active_vpn(state) then
+		local bar_thickness = if type(monitor_ctx.bar_thickness) == "number" and monitor_ctx.bar_thickness > 0
+			then monitor_ctx.bar_thickness
+			else 32
+		local fg_color: string = color or (if mon_open then "accent" else "bar.fg")
+		local bg_color: string? = if mon_open then "accent.bg" else nil
+		local vpn_badge = ui.box({
+			key = "network_vpn_badge",
+			align = "center",
+			justify = "center",
+			padding = if vertical then { v = 1, h = 2 } else { v = 1, h = 3 },
+			radius = 999,
+			bg = "accent.bg",
+			border_color = "accent",
+			border_width = 1,
+		}, {
+			ui.icon({
+				key = "network_vpn_badge_icon",
+				glyph = "󰦝",
+				size = if vertical then 10 else 11,
+				color = "accent",
+			}),
+		})
+
+		if vertical then
+			return ui.col({
+				key = "network_bar_btn",
+				width = bar_thickness,
+				align = "center",
+				justify = "center",
+				gap = 2,
+				padding = { v = 4, h = 2 },
+				radius = 6,
+				bg = bg_color,
+				opacity = opacity,
+				hover_bg = "hover",
+				tooltip = tooltip,
+				on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
+				on_secondary_press = "scan_wifi",
+			}, {
+				ui.icon({
+					key = "network_bar_primary_icon",
+					glyph = glyph,
+					size = 13,
+					color = fg_color,
+				}),
+				vpn_badge,
+			})
+		end
+
+		local row_children: { ViewNode } = {
+			ui.icon({
+				key = "network_bar_primary_icon",
+				glyph = glyph,
+				size = 14,
+				color = fg_color,
+			}),
+		}
+		if label ~= nil then
+			table.insert(
+				row_children,
+				ui.text(label, {
+					key = "network_bar_ssid",
+					font_size = 11,
+					font_weight = "medium",
+					color = fg_color,
+				})
+			)
+		end
+		table.insert(row_children, vpn_badge)
+
+		return ui.row({
+			key = "network_bar_btn",
+			height = bar_thickness,
+			align = "center",
+			justify = "center",
+			gap = 4,
+			padding = { v = 2, h = 6 },
+			radius = 6,
+			bg = bg_color,
+			opacity = opacity,
+			hover_bg = "hover",
+			tooltip = tooltip,
+			on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
+			on_secondary_press = "scan_wifi",
+		}, row_children)
 	end
 
 	return ui.bar_icon_button({
@@ -302,7 +689,7 @@ function M.render_bar(state: NetworkState, monitor_ctx: MonitorCtx): ViewNode
 		active = mon_open,
 		color = color,
 		opacity = opacity,
-		tooltip = Panel.bar_tooltip(state),
+		tooltip = tooltip,
 		on_press = ui.action("toggle_panel", { monitor = monitor_ctx.monitor_name }),
 		on_secondary_press = "scan_wifi",
 	})
@@ -313,21 +700,12 @@ function M.render_panel(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 end
 
 function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
-	local p: { [string]: any } = if type(payload) == "table" then payload :: { [string]: any } else {}
+	local raw_payload: any = payload
+	local p: { [string]: any } = if type(raw_payload) == "table" then raw_payload else {}
 
 	if action_id == "toggle_panel" then
 		local monitor: string? = if type(p.monitor) == "string" and p.monitor ~= "" then p.monitor else nil
-		if state.panel_open then
-			close_panel_state(state)
-			pcall(shell.ui.toggle_panel, EXT_ID, monitor)
-		else
-			state.panel_open = true
-			state.panel_open_by_monitor[monitor or "primary"] = true
-			pcall(shell.ui.toggle_panel, EXT_ID, monitor)
-			trigger_scan(state)
-			refresh_stats(state)
-			start_stats_timer(state)
-		end
+		toggle_panel_state(state, monitor)
 	elseif action_id == "scan_wifi" then
 		trigger_scan(state)
 	elseif action_id == "cycle_meta" then
@@ -359,6 +737,16 @@ function M.on_action(state: NetworkState, action_id: string, payload: JsonValue)
 		local band = if type(payload) == "table" then p.band else payload
 		if type(band) == "string" and band ~= "" then
 			state.selected_band = band
+		end
+	elseif action_id == "vpn_connect" then
+		local target = extract_vpn_target(raw_payload)
+		if target ~= nil then
+			vpn_connect(state, target)
+		end
+	elseif action_id == "vpn_disconnect" then
+		local target = extract_vpn_target(raw_payload)
+		if target ~= nil then
+			vpn_disconnect(state, target)
 		end
 	elseif action_id == "disconnect" then
 		local iface: string? = if type(p.iface) == "string" then p.iface else state.active_iface
@@ -486,28 +874,40 @@ function M.on_event(state: NetworkState, topic: string, payload: JsonValue): boo
 		state.copied_field = nil
 		return true
 	elseif topic == "network.connectivity" then
+		local changed: boolean
 		if type(payload) == "string" then
 			state.connectivity = string.lower(payload)
+			changed = update_fingerprint(state)
 		elseif type(payload) == "table" and type((payload :: any).connectivity) == "string" then
 			state.connectivity = string.lower((payload :: any).connectivity)
+			changed = update_fingerprint(state)
 		else
-			refresh_status(state)
+			changed = refresh_status(state)
 		end
-		return true
+		if changed then
+			state.status_message = nil
+		end
+		return changed
 	elseif string.sub(topic, 1, 7) == "network" then
-		if type(payload) == "table" then
-			apply_snapshot(state, payload)
+		local changed: boolean
+		if is_network_snapshot(payload) then
+			changed = apply_network_snapshot(state, payload)
 		else
-			refresh_status(state)
+			changed = refresh_status(state)
 		end
-		return true
+		if changed then
+			state.status_message = nil
+		end
+		return changed
 	end
 	return false
 end
 
 function M.on_ipc(state: NetworkState, action: string, args: { JsonValue }): JsonValue
+	local arg1: any = if type(args) == "table" then args[1] else nil
+
 	if action == "status" then
-		return {
+		local out: JsonObject = {
 			active_kind = state.active_kind,
 			active_ssid = state.active_ssid,
 			active_iface = state.active_iface,
@@ -516,39 +916,82 @@ function M.on_ipc(state: NetworkState, action: string, args: { JsonValue }): Jso
 			wireless_enabled = state.wireless_enabled,
 			ipv4_address = state.ipv4_address,
 			gateway = state.gateway,
+			active_vpn = state.active_vpn,
+			vpns = serialize_vpns_for_ipc(state.vpns),
 		}
+		return out
 	elseif action == "toggle" then
-		if state.panel_open then
-			close_panel_state(state)
-		else
-			state.panel_open = true
-			trigger_scan(state)
-			refresh_stats(state)
-			start_stats_timer(state)
-		end
-		pcall(shell.ui.toggle_panel, EXT_ID)
-		return { open = state.panel_open }
+		toggle_panel_state(state, nil)
+		local out: JsonObject = { open = state.panel_open }
+		return out
 	elseif action == "scan" then
 		trigger_scan(state)
-		return { ok = true, count = #state.access_points }
+		local out: JsonObject = { ok = true, count = #state.access_points }
+		return out
 	elseif action == "radio" then
 		local desired = not state.wireless_enabled
-		if type(args[1]) == "boolean" then
-			desired = args[1]
-		elseif args[1] == "on" then
+		if type(arg1) == "boolean" then
+			desired = arg1
+		elseif arg1 == "on" then
 			desired = true
-		elseif args[1] == "off" then
+		elseif arg1 == "off" then
 			desired = false
 		end
 		state.wireless_enabled = desired
 		pcall(shell.network.set_radio, desired)
-		return { wireless_enabled = state.wireless_enabled }
+		local out: JsonObject = { wireless_enabled = state.wireless_enabled }
+		return out
+	elseif action == "vpn_connect" then
+		local target = extract_vpn_target(arg1)
+		if target == nil then
+			local err_out: JsonObject = { ok = false, error = "vpn_connect requires a VPN uuid or name" }
+			return err_out
+		end
+		local ok, res = vpn_connect(state, target)
+		if not ok then
+			local err_msg = if type(res) == "table" and type(res.error) == "string"
+				then res.error
+				elseif type(res) == "string" then res
+				else "vpn_connect failed"
+			local err_out: JsonObject = { ok = false, target = target, error = err_msg }
+			return err_out
+		end
+		local out: JsonObject = {
+			ok = true,
+			target = target,
+			active_vpn = state.active_vpn,
+		}
+		return out
+	elseif action == "vpn_disconnect" then
+		local target = extract_vpn_target(arg1)
+		if target == nil then
+			local err_out: JsonObject = { ok = false, error = "vpn_disconnect requires a VPN uuid or name" }
+			return err_out
+		end
+		local ok, res = vpn_disconnect(state, target)
+		if not ok then
+			local err_msg = if type(res) == "table" and type(res.error) == "string"
+				then res.error
+				elseif type(res) == "string" then res
+				else "vpn_disconnect failed"
+			local err_out: JsonObject = { ok = false, target = target, error = err_msg }
+			return err_out
+		end
+		local out: JsonObject = {
+			ok = true,
+			target = target,
+			active_vpn = state.active_vpn,
+		}
+		return out
 	end
-	return { ok = false, error = "unknown action: " .. tostring(action) }
+	local err_out: JsonObject = { ok = false, error = "unknown action: " .. tostring(action) }
+	return err_out
 end
 
 function M.on_config_changed(state: NetworkState, new_config: JsonObject)
-	state.config = new_config or {}
+	local raw_cfg: any = new_config
+	local cfg: { [string]: any } = if type(raw_cfg) == "table" then raw_cfg else {}
+	state.config = cfg
 	state.show_ssid = state.config.show_ssid == true
 end
 

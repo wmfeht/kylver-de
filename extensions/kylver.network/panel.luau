@@ -22,6 +22,16 @@ export type NetStats = {
 	tx_bytes_per_sec: number,
 }
 
+export type VpnConnection = {
+	uuid: string,
+	name: string,
+	vpn_type: string,
+	active: boolean,
+	state: number,
+	settings_path: string?,
+	active_path: string?,
+}
+
 export type NetworkState = {
 	config: { [string]: any },
 	show_ssid: boolean,
@@ -38,6 +48,8 @@ export type NetworkState = {
 	devices: { any },
 	access_points: { AccessPoint },
 	known_ssids: { [string]: boolean },
+	vpns: { VpnConnection },
+	active_vpn: string?,
 	stats: NetStats?,
 	selected_band: string,
 	meta_index: number,
@@ -55,6 +67,7 @@ export type NetworkState = {
 	status_message: string?,
 	stats_timer_id: string?,
 	copied_timer_id: string?,
+	fingerprint: string,
 }
 
 local Panel = {}
@@ -122,22 +135,50 @@ function Panel.status_glyph(state: NetworkState): (string, string?, number?)
 	return "󰤮", nil, 0.6
 end
 
-function Panel.bar_tooltip(state: NetworkState): string
-	if state.connectivity == "portal" then
-		return "Sign in to network"
-	elseif state.connectivity == "limited" then
-		return "Limited access"
+function Panel.has_active_vpn(state: NetworkState): boolean
+	return state.active_vpn ~= nil and state.active_vpn ~= ""
+end
+
+function Panel.vpn_protocol_label(vpn_type: string): string
+	if string.lower(vpn_type) == "wireguard" then
+		return "WireGuard"
 	end
-	if state.active_kind == "ethernet" then
-		if state.ethernet_speed_mbps and state.ethernet_speed_mbps > 0 then
-			return string.format("Ethernet · %d Mbps", state.ethernet_speed_mbps)
-		end
-		return "Ethernet"
-	elseif state.active_kind == "wifi" then
-		local ssid = state.active_ssid or "Wi-Fi"
-		return string.format("%s · %d%%", ssid, math.floor(state.signal_strength))
+	return "VPN"
+end
+
+function Panel.vpn_state_label(vpn: VpnConnection): string
+	if vpn.active or vpn.state == 2 then
+		return "Connected"
+	elseif vpn.state == 1 then
+		return "Connecting…"
+	elseif vpn.state == 3 then
+		return "Disconnecting…"
 	end
 	return "Disconnected"
+end
+
+function Panel.bar_tooltip(state: NetworkState): string
+	local base: string
+	if state.connectivity == "portal" then
+		base = "Sign in to network"
+	elseif state.connectivity == "limited" then
+		base = "Limited access"
+	elseif state.active_kind == "ethernet" then
+		if state.ethernet_speed_mbps and state.ethernet_speed_mbps > 0 then
+			base = string.format("Ethernet · %d Mbps", state.ethernet_speed_mbps)
+		else
+			base = "Ethernet"
+		end
+	elseif state.active_kind == "wifi" then
+		local ssid = state.active_ssid or "Wi-Fi"
+		base = string.format("%s · %d%%", ssid, math.floor(state.signal_strength))
+	else
+		base = "Disconnected"
+	end
+	if state.active_vpn ~= nil and state.active_vpn ~= "" then
+		return base .. " · VPN: " .. state.active_vpn
+	end
+	return base
 end
 
 function Panel.hero_title(state: NetworkState): string
@@ -442,6 +483,159 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): Vi
 	}, children)
 end
 
+local function build_vpn_row(vpn: VpnConnection, row_w: number): ViewNode
+	local is_connected = vpn.active or vpn.state == 2
+	local is_connecting = (not is_connected) and vpn.state == 1
+	local is_disconnecting = (not is_connected) and vpn.state == 3
+	local protocol = Panel.vpn_protocol_label(vpn.vpn_type)
+	local state_label = Panel.vpn_state_label(vpn)
+
+	local btn_key: string
+	local btn_label: string
+	local btn_action: string
+	local btn_tooltip: string?
+	if is_connected then
+		btn_key = "vpn_disconnect:" .. vpn.uuid
+		btn_label = "Disconnect"
+		btn_action = "vpn_disconnect"
+		btn_tooltip = "Disconnect " .. vpn.name
+	elseif is_connecting then
+		btn_key = "vpn_disconnect:" .. vpn.uuid
+		btn_label = "Cancel"
+		btn_action = "vpn_disconnect"
+		btn_tooltip = "Cancel connecting to " .. vpn.name
+	elseif is_disconnecting then
+		btn_key = "vpn_disconnect:" .. vpn.uuid
+		btn_label = "Disconnect"
+		btn_action = "vpn_disconnect"
+		btn_tooltip = "Disconnecting " .. vpn.name
+	else
+		btn_key = "vpn_connect:" .. vpn.uuid
+		btn_label = "Connect"
+		btn_action = "vpn_connect"
+		btn_tooltip = "Connect " .. vpn.name
+	end
+
+	return ui.row({
+		key = "vpn:" .. vpn.uuid,
+		width = row_w,
+		clip = true,
+		align = "center",
+		gap = 8,
+		padding = { v = 7, h = 10 },
+		bg = if is_connected then "accent.bg" else "surface.raised",
+		border_color = if is_connected then "accent" else "border.muted",
+		border_width = 1,
+		radius = 6,
+	}, {
+		ui.icon({
+			glyph = "󰦝",
+			size = 14,
+			color = if is_connected then "accent.fg" else "text.muted",
+		}),
+		ui.col({ flex = 1, min_width = 0, clip = true, gap = 2 }, {
+			ui.text(vpn.name, {
+				key = "vpn_name:" .. vpn.uuid,
+				font_size = 12,
+				font_weight = if is_connected then "semibold" else "normal",
+				color = if is_connected then "accent.fg" else nil,
+				ellipsize = true,
+			}),
+			ui.row({ align = "center", gap = 6 }, {
+				ui.box({
+					key = "vpn_proto:" .. vpn.uuid,
+					padding = { v = 1, h = 5 },
+					radius = 4,
+					bg = "surface",
+					border_color = if is_connected then "accent" else "border.muted",
+					border_width = 1,
+				}, {
+					ui.text(protocol, {
+						font_size = 9.5,
+						font_weight = "semibold",
+						color = if is_connected then "accent.fg" else "text.muted",
+					}),
+				}),
+				ui.text(state_label, {
+					key = "vpn_state:" .. vpn.uuid,
+					font_size = 10,
+					color = if is_connected then "accent.fg" else "text.muted",
+					ellipsize = true,
+				}),
+			}),
+		}),
+		ui.button({
+			key = btn_key,
+			label = btn_label,
+			variant = "ghost",
+			padding = { h = 8 },
+			disabled = is_disconnecting,
+			tooltip = btn_tooltip,
+			on_press = ui.action(btn_action, { uuid = vpn.uuid }),
+		}),
+	})
+end
+
+local function build_vpn_section(state: NetworkState, inner_w: number): (ViewNode, ViewNode)
+	local active_count = 0
+	local connecting_count = 0
+	for _, vpn in ipairs(state.vpns) do
+		if vpn.active or vpn.state == 2 then
+			active_count += 1
+		elseif vpn.state == 1 then
+			connecting_count += 1
+		end
+	end
+
+	local pill_text: string
+	local pill_active = false
+	if active_count == 1 then
+		pill_text = "Connected"
+		pill_active = true
+	elseif active_count > 1 then
+		pill_text = string.format("%d active", active_count)
+		pill_active = true
+	elseif connecting_count > 0 then
+		pill_text = "Connecting…"
+	else
+		pill_text = "Off"
+	end
+
+	local header = ui.section_header({
+		key = "vpn_section_header",
+		width = inner_w,
+		title = "VPN",
+		trailing = ui.box({
+			key = "vpn_status_pill",
+			padding = { v = 2, h = 8 },
+			radius = 999,
+			bg = if pill_active then "accent.bg" else "surface.raised",
+			border_color = if pill_active then "accent" else "border.muted",
+			border_width = 1,
+		}, {
+			ui.text(pill_text, {
+				key = "vpn_status_pill_text",
+				font_size = 10,
+				font_weight = "semibold",
+				color = if pill_active then "accent.fg" else "text.muted",
+			}),
+		}),
+	})
+
+	local rows: { ViewNode } = {}
+	for _, vpn in ipairs(state.vpns) do
+		table.insert(rows, build_vpn_row(vpn, inner_w))
+	end
+
+	local list = ui.col({
+		key = "vpn_list",
+		width = inner_w,
+		gap = 6,
+	}, rows)
+
+	return header, list
+end
+
 function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 356
 	local inner_width = math.max(220, raw_width)
@@ -601,6 +795,13 @@ function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 		table.insert(root_children, ui.row({ key = "network_addr_row", width = inner_width, gap = addr_gap }, addr_items))
 	end
 
+	-- VPN Connections section (rendered whenever at least one saved/active VPN profile exists)
+	if #state.vpns > 0 then
+		local vpn_header, vpn_list = build_vpn_section(state, inner_width)
+		table.insert(root_children, vpn_header)
+		table.insert(root_children, vpn_list)
+	end
+
 	-- Wi-Fi Band preference pills
 	local band_gap = 6
 	local band_w = (inner_width - band_gap * (#BAND_OPTIONS - 1)) / #BAND_OPTIONS
@@ -701,13 +902,16 @@ function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 	if #addr_entries > 0 then
 		chrome_h += 36
 	end
+	if #state.vpns > 0 then
+		chrome_h += 32 + math.min(#state.vpns, 3) * 54
+	end
 	if state.connectivity == "portal" then
 		chrome_h += 56
 	end
 	if state.prompt_ssid ~= nil then
 		chrome_h += if state.prompt_eap then 180 else 140
 	end
-	local scroll_max_h = math.min(360, math.max(140, raw_max_h - chrome_h))
+	local scroll_max_h = math.min(360, math.max(120, raw_max_h - chrome_h))
 
 	table.insert(
 		root_children,
