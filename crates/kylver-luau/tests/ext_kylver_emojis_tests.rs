@@ -2,7 +2,7 @@
 //! 480px framed-card Emoji Picker extension and its bundled Unicode CLDR dataset.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use kylver_luau::{
@@ -84,6 +84,18 @@ impl EmojiMockBridge {
     }
 }
 
+fn validate_no_parent_dir(path: &str) -> HostResult<()> {
+    if Path::new(path)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(HostError::InvalidArgument(format!(
+            "parent directory traversal '..' is forbidden in fs path: {path}"
+        )));
+    }
+    Ok(())
+}
+
 impl HostBridge for EmojiMockBridge {
     fn ui_command(&self, _ext_id: &str, command: UiCommand) -> HostResult<Value> {
         self.lock_state().ui_commands.push(command);
@@ -91,6 +103,7 @@ impl HostBridge for EmojiMockBridge {
     }
 
     fn fs_exists(&self, _ext_id: &str, path: &str) -> HostResult<bool> {
+        validate_no_parent_dir(path)?;
         let s = self.lock_state();
         if s.files.contains_key(path) {
             return Ok(true);
@@ -102,6 +115,7 @@ impl HostBridge for EmojiMockBridge {
     }
 
     fn fs_read(&self, _ext_id: &str, path: &str) -> HostResult<String> {
+        validate_no_parent_dir(path)?;
         let allow_disk = {
             let s = self.lock_state();
             if let Some(content) = s.files.get(path) {
@@ -117,6 +131,7 @@ impl HostBridge for EmojiMockBridge {
     }
 
     fn fs_write_atomic(&self, _ext_id: &str, path: &str, data: &[u8]) -> HostResult<()> {
+        validate_no_parent_dir(path)?;
         let text = String::from_utf8_lossy(data).into_owned();
         let mut s = self.lock_state();
         s.files.insert(path.to_owned(), text.clone());
@@ -416,6 +431,10 @@ fn loads_real_workspace_dataset_fallback_offline_and_surrogate_json() {
     assert!(
         loaded_path.ends_with("data/emojis/emojis.json"),
         "expected dev workspace dataset path, got '{loaded_path}'"
+    );
+    assert!(
+        !loaded_path.contains(".."),
+        "resolved dataset path must be lexically normalized with zero '..' segments: '{loaded_path}'"
     );
 
     // Windowed grid must stay O(1) <= columns * 7 (56 cells) even with 1,500+ emojis.
@@ -734,4 +753,170 @@ fn enter_copies_clipboard_persists_recents_atomically_and_reloads() {
     assert_eq!(st_reloaded["filtered"].as_u64(), Some(2));
     assert_eq!(st_reloaded["selected_glyph"].as_str(), Some("🦀"));
     assert_eq!(st_reloaded["recents"], json!(["🦀", "🚀"]));
+}
+
+#[test]
+fn malformed_and_truncated_recents_json_open_cleanly_as_empty() {
+    let ctx = default_modal_ctx();
+    let recents_path = "/mock/state/kylver/emojis/recents.json";
+
+    for corrupt in ["{corrupt", "[\"😀\"", "[123, null]"] {
+        let bridge = Arc::new(EmojiMockBridge::new(false));
+        bridge.insert_file(recents_path, corrupt);
+        let mut mgr = load_manager(Arc::clone(&bridge));
+        open_emojis_modal(&mut mgr, json!({ "category": "Recent" }), &ctx);
+
+        let st = ipc_state(&mut mgr);
+        let recents_len = match &st["recents"] {
+            Value::Array(arr) => arr.len(),
+            Value::Object(map) => map.len(),
+            other => panic!("unexpected recents JSON value for '{corrupt}': {other:?}"),
+        };
+        assert_eq!(
+            recents_len, 0,
+            "corrupt recents '{corrupt}' must degrade cleanly to empty recents"
+        );
+        assert_eq!(st["filtered"].as_u64(), Some(0));
+        assert!(
+            mgr.render_modal("kylver.emojis", &ctx).is_some(),
+            "modal must render cleanly even with corrupt recents '{corrupt}'"
+        );
+    }
+}
+
+#[test]
+fn json_codec_handles_lone_surrogates_escapes_and_rejects_trailing_garbage() {
+    let bridge = Arc::new(EmojiMockBridge::new(false));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+
+    // 1. Lone high surrogate (\uD83D), lone low surrogate (\uDC00), high surrogate + BMP (\uD83D\u0041),
+    //    plus escaped quote, backslash, newline, and tab.
+    bridge.insert_file(
+        "/custom/edge.json",
+        concat!(
+            "[",
+            r#"{"glyph":"\uD83D","name":"lone high","keywords":["bad"],"category":"Objects"},"#,
+            r#"{"glyph":"\uDC00","name":"lone low","keywords":["bad"],"category":"Objects"},"#,
+            r#"{"glyph":"\uD83D\u0041","name":"high plus A","keywords":["bad"],"category":"Objects"},"#,
+            r#"{"glyph":"✨","name":"quote \" and slash \\","keywords":["line\nbreak","tab\tkey"],"category":"Activities"}"#,
+            "]"
+        ),
+    );
+    open_emojis_modal(
+        &mut mgr,
+        json!({ "emojis_path": "/custom/edge.json" }),
+        &ctx,
+    );
+    let st_edge = ipc_state(&mut mgr);
+    assert_eq!(st_edge["loaded_path"].as_str(), Some("/custom/edge.json"));
+    // First two lone surrogates both decode to U+FFFD (deduplicated to 1 entry), third is "\u{FFFD}A", fourth is "✨".
+    assert_eq!(st_edge["count"].as_u64(), Some(3));
+    assert_eq!(st_edge["selected_glyph"].as_str(), Some("\u{FFFD}"));
+
+    // Move to index 2 -> "\u{FFFD}A"
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Right" })));
+    assert_eq!(
+        ipc_state(&mut mgr)["selected_glyph"].as_str(),
+        Some("\u{FFFD}A")
+    );
+
+    // Move to index 3 -> "✨" with unescaped quote & backslash in name, newline & tab in keywords
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Right" })));
+    let st_esc = ipc_state(&mut mgr);
+    assert_eq!(st_esc["selected_glyph"].as_str(), Some("✨"));
+    assert_eq!(
+        st_esc["selected_name"].as_str(),
+        Some("quote \" and slash \\")
+    );
+    let tree = match mgr.render_modal("kylver.emojis", &ctx) {
+        Some(node) => node,
+        None => panic!("render_modal failed on escaped JSON entry"),
+    };
+    assert_eq!(
+        text_at_key(&tree, "emoji-footer-keywords"),
+        Some("line\nbreak · tab\tkey")
+    );
+
+    // 2. Compact catalog with trailing garbage after ']' must be rejected by fast-path AND json_decode,
+    //    falling back safely to built-in catalog.
+    bridge.insert_file(
+        "/custom/trailing.json",
+        r#"[{"glyph":"🦊","name":"fox","keywords":["animal"],"category":"Animals & Nature"}] trailing_garbage"#,
+    );
+    open_emojis_modal(
+        &mut mgr,
+        json!({ "emojis_path": "/custom/trailing.json" }),
+        &ctx,
+    );
+    assert_eq!(
+        ipc_state(&mut mgr)["loaded_path"].as_str(),
+        Some("<fallback>"),
+        "trailing garbage after ']' must fail validation and fall back safely"
+    );
+}
+
+#[test]
+fn on_config_changed_updates_path_columns_trims_recents_and_search_ignores_json_punctuation() {
+    let bridge = Arc::new(EmojiMockBridge::new(true));
+    let recents_path = "/mock/state/kylver/emojis/recents.json";
+    let seed_recents: Vec<&str> = vec![
+        "😀", "😂", "😊", "😍", "🤔", "❤️", "👍", "👋", "🙏", "👏", "💪", "🚀",
+    ];
+    bridge.insert_file(recents_path, &json!(seed_recents).to_string());
+
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+
+    // Open full bundled workspace dataset; verify searching '"' and ',' yields 0 matches (no JSON pollution).
+    open_emojis_modal(&mut mgr, json!({}), &ctx);
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "\"", "text": "\"" })));
+    assert_eq!(
+        ipc_state(&mut mgr)["filtered"].as_u64(),
+        Some(0),
+        "searching '\"' must not match JSON keyword delimiters"
+    );
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Backspace" })));
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": ",", "text": "," })));
+    assert_eq!(
+        ipc_state(&mut mgr)["filtered"].as_u64(),
+        Some(0),
+        "searching ',' must not match JSON keyword separators"
+    );
+
+    // Switch to Recent tab (12 seeded recents), then shrink max_recents to 8 and columns to 6 via on_config_changed.
+    open_emojis_modal(&mut mgr, json!({ "category": "Recent" }), &ctx);
+    assert_eq!(ipc_state(&mut mgr)["filtered"].as_u64(), Some(12));
+
+    if let Err(err) =
+        mgr.on_config_changed("kylver.emojis", json!({ "columns": 6, "max_recents": 8 }))
+    {
+        panic!("on_config_changed failed: {err}");
+    }
+    let st_trimmed = ipc_state(&mut mgr);
+    assert_eq!(st_trimmed["columns"].as_u64(), Some(6));
+    assert_eq!(st_trimmed["max_recents"].as_u64(), Some(8));
+    assert_eq!(
+        st_trimmed["filtered"].as_u64(),
+        Some(8),
+        "live on_config_changed must trim Recent tab filtered entries to new max_recents"
+    );
+
+    // Changing emojis_path via on_config_changed switches dataset live.
+    bridge.insert_file(
+        "/custom/reconfigured.json",
+        r#"[{"glyph":"🦄","name":"unicorn","keywords":["magic","horse"],"category":"Animals & Nature"}]"#,
+    );
+    if let Err(err) = mgr.on_config_changed(
+        "kylver.emojis",
+        json!({ "emojis_path": "/custom/reconfigured.json", "columns": 6, "max_recents": 8 }),
+    ) {
+        panic!("on_config_changed emojis_path failed: {err}");
+    }
+    let st_reconf = ipc_state(&mut mgr);
+    assert_eq!(
+        st_reconf["loaded_path"].as_str(),
+        Some("/custom/reconfigured.json")
+    );
+    assert_eq!(st_reconf["count"].as_u64(), Some(1));
 }

@@ -240,20 +240,10 @@ function View.render_modal(state: EmojiState, modal_ctx: any): ViewNode
 		then state.filtered[state.selected]
 		else nil
 	local footer_name = if cur ~= nil then cur.name else "Select an emoji"
-	local footer_keywords = "Type to search across all categories"
-	if cur ~= nil then
-		if cur.keywords_display ~= "" then
-			footer_keywords = cur.keywords_display
-		elseif cur.keywords ~= "" then
-			local kw = cur.keywords
-			if string.byte(kw, 1) == 34 and #kw >= 2 then
-				kw = string.gsub(string.sub(kw, 2, -2), '","', " · ")
-			end
-			footer_keywords = kw
-		else
-			footer_keywords = cur.category
-		end
-	end
+	local footer_keywords = if cur ~= nil and cur.keywords_display ~= ""
+		then cur.keywords_display
+		elseif cur ~= nil then cur.category
+		else "Type to search across all categories"
 
 	local footer = ui.row({
 		key = "emoji-footer",

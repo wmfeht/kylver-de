@@ -523,13 +523,44 @@ end
 -- Dataset Resolution & Atomic Recents Persistence
 --------------------------------------------------------------------------------
 
+local function normalize_path(path: string): string
+	if path == "" then
+		return ""
+	end
+	local is_abs = string.byte(path, 1) == 47 -- '/'
+	local stack: { string } = {}
+	local depth = 0
+	for seg in string.gmatch(path, "[^/]+") do
+		if seg == "." then
+			-- skip current-dir segment
+		elseif seg == ".." then
+			if depth > 0 and stack[depth] ~= ".." then
+				stack[depth] = nil
+				depth -= 1
+			elseif not is_abs then
+				depth += 1
+				stack[depth] = ".."
+			end
+		else
+			depth += 1
+			stack[depth] = seg
+		end
+	end
+	local joined = table.concat(stack, "/")
+	if is_abs then
+		return "/" .. joined
+	end
+	return if joined ~= "" then joined else "."
+end
+
 local function candidate_dataset_paths(state: EmojiState, explicit_override: string): { string }
 	local candidates: { string } = {}
 	local seen: { [string]: boolean } = {}
 	local function add(p: string)
-		if p ~= "" and not seen[p] then
-			seen[p] = true
-			table.insert(candidates, p)
+		local norm = normalize_path(p)
+		if norm ~= "" and not seen[norm] then
+			seen[norm] = true
+			table.insert(candidates, norm)
 		end
 	end
 
@@ -563,6 +594,7 @@ local function try_parse_compact_catalog(raw: string): ({ EmojiEntry }?, { [stri
 	local byte = string.byte
 	local sub = string.sub
 	local find = string.find
+	local gsub = string.gsub
 	local lower = string.lower
 
 	if byte(raw, 1) ~= 91 or find(raw, "\\", 1, true) ~= nil then
@@ -585,6 +617,9 @@ local function try_parse_compact_catalog(raw: string): ({ EmojiEntry }?, { [stri
 			return nil, nil
 		end
 		local glyph = sub(raw, g_start, g_end - 1)
+		if find(glyph, '"', 1, true) ~= nil then
+			return nil, nil
+		end
 
 		local n_start = g_end + 10
 		local n_end = find(raw, '","keywords":[', n_start, true)
@@ -592,6 +627,9 @@ local function try_parse_compact_catalog(raw: string): ({ EmojiEntry }?, { [stri
 			return nil, nil
 		end
 		local name = sub(raw, n_start, n_end - 1)
+		if find(name, '"', 1, true) ~= nil then
+			return nil, nil
+		end
 
 		local k_start = n_end + 14
 		local k_end = find(raw, '],"category":"', k_start, true)
@@ -599,6 +637,16 @@ local function try_parse_compact_catalog(raw: string): ({ EmojiEntry }?, { [stri
 			return nil, nil
 		end
 		local kws_raw = sub(raw, k_start, k_end - 1)
+		local kw_display = ""
+		if kws_raw ~= "" then
+			if #kws_raw < 2 or byte(kws_raw, 1) ~= 34 or byte(kws_raw, #kws_raw) ~= 34 then
+				return nil, nil
+			end
+			kw_display = gsub(sub(kws_raw, 2, -2), '","', " · ")
+			if find(kw_display, '"', 1, true) ~= nil then
+				return nil, nil
+			end
+		end
 
 		local c_start = k_end + 14
 		local c_end = find(raw, '"}', c_start, true)
@@ -606,14 +654,17 @@ local function try_parse_compact_catalog(raw: string): ({ EmojiEntry }?, { [stri
 			return nil, nil
 		end
 		local cat = sub(raw, c_start, c_end - 1)
+		if find(cat, '"', 1, true) ~= nil then
+			return nil, nil
+		end
 
 		if glyph ~= "" and by_glyph[glyph] == nil then
 			local entry: EmojiEntry = {
 				glyph = glyph,
 				name = name,
-				keywords = kws_raw,
-				keywords_display = "",
-				search_blob = lower(name .. " " .. kws_raw .. " " .. cat .. " " .. glyph),
+				keywords = kw_display,
+				keywords_display = kw_display,
+				search_blob = lower(name .. " " .. kw_display .. " " .. cat .. " " .. glyph),
 				category = cat,
 			}
 			count += 1
@@ -625,6 +676,9 @@ local function try_parse_compact_catalog(raw: string): ({ EmojiEntry }?, { [stri
 		if sep == 44 then -- ','
 			pos = c_end + 3
 		elseif sep == 93 then -- ']'
+			if skip_ws(raw, c_end + 3) <= n then
+				return nil, nil
+			end
 			return out, by_glyph
 		else
 			return nil, nil
@@ -684,7 +738,7 @@ end
 
 local function resolve_recents_path(explicit_path: string): string
 	if explicit_path ~= "" then
-		return explicit_path
+		return normalize_path(explicit_path)
 	end
 	local ok, paths: any = pcall(shell.fs.xdg_paths)
 	if ok and type(paths) == "table" then
@@ -695,7 +749,7 @@ local function resolve_recents_path(explicit_path: string): string
 			state_home = strip_trailing_slash(paths.home) .. "/.local/state"
 		end
 		if state_home ~= "" then
-			return state_home .. "/kylver/emojis/recents.json"
+			return normalize_path(state_home .. "/kylver/emojis/recents.json")
 		end
 	end
 	return ""
@@ -997,15 +1051,27 @@ end
 function M.on_config_changed(state: EmojiState, new_config: any)
 	local prev_path = state.config.emojis_path
 	state.config = normalize_config(new_config, state.config)
-	if state.config.emojis_path ~= prev_path then
+	local path_changed = state.config.emojis_path ~= prev_path
+	if path_changed then
 		state.loaded_path = ""
 	end
+	local recents_trimmed = false
 	if #state.recents > state.config.max_recents then
 		local trimmed: { string } = {}
 		for i = 1, state.config.max_recents do
 			trimmed[i] = state.recents[i]
 		end
 		state.recents = trimmed
+		recents_trimmed = true
+	end
+	if state.opened then
+		if path_changed then
+			load_catalog(state, "", nil)
+			rebuild_categories(state)
+			rebuild_filtered(state)
+		elseif recents_trimmed then
+			rebuild_filtered(state)
+		end
 	end
 end
 
@@ -1196,6 +1262,8 @@ function M.on_ipc(state: EmojiState, action: string, args: any): any
 			selected_glyph = if cur ~= nil then cur.glyph else nil,
 			selected_name = if cur ~= nil then cur.name else nil,
 			loaded_path = state.loaded_path,
+			columns = state.config.columns,
+			max_recents = state.config.max_recents,
 			recents = state.recents,
 		}
 	elseif action == "open" then
