@@ -3,13 +3,18 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget, ControlRequest,
-    DecorationCommand, DpmsAction, LauncherAction, LockAction, MonitorCommand, NightLightCommand,
-    OverviewAction, ThemeCommand, WallpaperCommand, default_socket_path,
+    DecorationCommand, DpmsAction, InputCommand, LauncherAction, LockAction, MonitorCommand,
+    NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand, default_socket_path,
 };
-use kylver_tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
+use kylver_tokens::{
+    AccelProfile, ClickMethod, MAX_ACCEL_SPEED, MAX_CURSOR_SIZE, MAX_REPEAT_DELAY_MS,
+    MAX_REPEAT_RATE, MAX_ROUNDNESS, MAX_SCROLL_FACTOR, MIN_ACCEL_SPEED, MIN_CURSOR_SIZE,
+    MIN_REPEAT_DELAY_MS, MIN_REPEAT_RATE, MIN_ROUNDNESS, MIN_SCROLL_FACTOR, ScrollMethod,
+    SemanticTokens, TapButtonMap, clamp_roundness,
+};
 
 /// Minimum valid parametric roundness percentage (`0%`, square corners).
 pub const MIN_ROUNDNESS_PERCENT: u16 = 0;
@@ -198,6 +203,13 @@ pub enum Command {
         command: DpmsSubcommand,
     },
 
+    /// Inspect and configure input devices, keyboard layouts, touchpad, pointer, and cursor.
+    Input {
+        /// Input operation to run.
+        #[command(subcommand)]
+        command: InputSubcommand,
+    },
+
     /// Ask the compositor session to shut down cleanly.
     Quit,
 
@@ -237,6 +249,7 @@ impl Command {
                 LockSubcommand::to_request,
             ),
             Self::Dpms { output, command } => command.to_request(output.clone()),
+            Self::Input { command } => command.to_request(),
             Self::Quit => ControlRequest::Quit,
             Self::Doctor { .. } => return None,
         })
@@ -1379,6 +1392,589 @@ impl DpmsSubcommand {
         };
         ControlRequest::Dpms { action, output }
     }
+}
+
+/// Touchpad multi-finger tap button map CLI argument (`lrm` or `lmr`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TapButtonMapArg {
+    /// 1 finger = left, 2 fingers = right, 3 fingers = middle.
+    Lrm,
+    /// 1 finger = left, 2 fingers = middle, 3 fingers = right.
+    Lmr,
+}
+
+impl From<TapButtonMapArg> for TapButtonMap {
+    fn from(value: TapButtonMapArg) -> Self {
+        match value {
+            TapButtonMapArg::Lrm => Self::Lrm,
+            TapButtonMapArg::Lmr => Self::Lmr,
+        }
+    }
+}
+
+/// Touchpad clickpad click method CLI argument (`button-areas`, `clickfinger`, or `none`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ClickMethodArg {
+    /// Software button areas along the bottom edge.
+    #[value(name = "button-areas")]
+    ButtonAreas,
+    /// Multi-finger click detection (1 = left, 2 = right, 3 = middle).
+    Clickfinger,
+    /// Disable software click methods.
+    None,
+}
+
+impl From<ClickMethodArg> for ClickMethod {
+    fn from(value: ClickMethodArg) -> Self {
+        match value {
+            ClickMethodArg::ButtonAreas => Self::ButtonAreas,
+            ClickMethodArg::Clickfinger => Self::Clickfinger,
+            ClickMethodArg::None => Self::None,
+        }
+    }
+}
+
+/// Touchpad/pointer scroll method CLI argument (`two-finger`, `edge`, `on-button-down`, or `no-scroll`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ScrollMethodArg {
+    /// Two-finger touchpad scrolling.
+    #[value(name = "two-finger")]
+    TwoFinger,
+    /// Single-finger edge scrolling.
+    Edge,
+    /// Hold a designated button and move pointer to scroll.
+    #[value(name = "on-button-down")]
+    OnButtonDown,
+    /// Disable virtual scrolling.
+    #[value(name = "no-scroll")]
+    NoScroll,
+}
+
+impl From<ScrollMethodArg> for ScrollMethod {
+    fn from(value: ScrollMethodArg) -> Self {
+        match value {
+            ScrollMethodArg::TwoFinger => Self::TwoFinger,
+            ScrollMethodArg::Edge => Self::Edge,
+            ScrollMethodArg::OnButtonDown => Self::OnButtonDown,
+            ScrollMethodArg::NoScroll => Self::NoScroll,
+        }
+    }
+}
+
+/// Pointer/touchpad acceleration profile CLI argument (`adaptive` or `flat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AccelProfileArg {
+    /// Velocity-dependent pointer acceleration.
+    Adaptive,
+    /// Linear 1:1 unaccelerated pointer motion.
+    Flat,
+}
+
+impl From<AccelProfileArg> for AccelProfile {
+    fn from(value: AccelProfileArg) -> Self {
+        match value {
+            AccelProfileArg::Adaptive => Self::Adaptive,
+            AccelProfileArg::Flat => Self::Flat,
+        }
+    }
+}
+
+/// Subcommands under `kylverctl input`.
+#[derive(Debug, Clone, PartialEq, Subcommand)]
+pub enum InputSubcommand {
+    /// Show active keyboard layout, cursor theme/size, and connected input devices.
+    Status,
+
+    /// List connected `libinput` devices with kind, name, USB/PCI IDs, and mapped output.
+    Devices,
+
+    /// Reload `input.toml` layers from disk and re-apply settings live.
+    Reload,
+
+    /// Inspect or switch active XKB keyboard layouts.
+    Layout {
+        /// Keyboard layout action to run.
+        #[command(subcommand)]
+        command: InputLayoutSubcommand,
+    },
+
+    /// Configure keyboard XKB layout/model/options and repeat delay/rate.
+    Keyboard {
+        /// Keyboard configuration action to run.
+        #[command(subcommand)]
+        command: InputKeyboardSubcommand,
+    },
+
+    /// Configure touchpad tapping, natural scrolling, click/scroll methods, DWT, and acceleration.
+    Touchpad {
+        /// Touchpad configuration action to run.
+        #[command(subcommand)]
+        command: InputTouchpadSubcommand,
+    },
+
+    /// Configure external pointer/mouse acceleration, scrolling, and buttons.
+    Pointer {
+        /// Pointer configuration action to run.
+        #[command(subcommand)]
+        command: InputPointerSubcommand,
+    },
+
+    /// Configure cursor theme name and logical size.
+    Cursor {
+        /// Cursor configuration action to run.
+        #[command(subcommand)]
+        command: InputCursorSubcommand,
+    },
+}
+
+impl InputSubcommand {
+    /// Converts this input subcommand into a [`ControlRequest`].
+    #[must_use]
+    pub fn to_request(&self) -> ControlRequest {
+        let command = match self {
+            Self::Status => InputCommand::Status,
+            Self::Devices => InputCommand::Devices,
+            Self::Reload => InputCommand::Reload,
+            Self::Layout { command } => command.to_command(),
+            Self::Keyboard { command } => command.to_command(),
+            Self::Touchpad { command } => command.to_command(),
+            Self::Pointer { command } => command.to_command(),
+            Self::Cursor { command } => command.to_command(),
+        };
+        ControlRequest::Input { command }
+    }
+}
+
+/// Subcommands under `kylverctl input layout`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum InputLayoutSubcommand {
+    /// Show the active XKB keyboard layout, configured layout slots, and repeat settings.
+    Get,
+
+    /// Cycle forward to the next configured XKB keyboard layout.
+    Next,
+
+    /// Cycle backward to the previous configured XKB keyboard layout.
+    Prev,
+
+    /// Activate a specific XKB keyboard layout by 0-based index or layout code (e.g. `1`, `de`).
+    Set {
+        /// Zero-based layout index or XKB layout code / short code.
+        #[arg(value_name = "TARGET", value_parser = parse_non_empty)]
+        target: String,
+    },
+}
+
+impl InputLayoutSubcommand {
+    /// Converts this input layout subcommand into an [`InputCommand`].
+    #[must_use]
+    pub fn to_command(&self) -> InputCommand {
+        match self {
+            Self::Get => InputCommand::LayoutGet,
+            Self::Next => InputCommand::LayoutNext,
+            Self::Prev => InputCommand::LayoutPrev,
+            Self::Set { target } => InputCommand::LayoutSet {
+                target: target.clone(),
+            },
+        }
+    }
+}
+
+/// Subcommands under `kylverctl input keyboard`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum InputKeyboardSubcommand {
+    /// Update and persist `[keyboard]` settings in `~/.config/kylver/input.toml`.
+    #[command(arg_required_else_help = true)]
+    Set {
+        /// Comma-separated XKB layout codes (e.g. `us,de,jp`).
+        #[arg(long, value_name = "LAYOUTS", value_parser = parse_non_empty)]
+        layout: Option<String>,
+
+        /// Comma-separated XKB layout variants (pass `""` to clear).
+        #[arg(long, value_name = "VARIANTS")]
+        variant: Option<String>,
+
+        /// XKB keyboard model (e.g. `pc105`, or `""` for default).
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+
+        /// Comma-separated XKB options (e.g. `grp:win_space_toggle`, or `""` to clear).
+        #[arg(long, value_name = "OPTIONS")]
+        options: Option<String>,
+
+        /// Key repeat delay in milliseconds (`100..=2000`).
+        #[arg(
+            long = "repeat-delay",
+            value_name = "MS",
+            allow_hyphen_values = true,
+            value_parser = parse_repeat_delay
+        )]
+        repeat_delay: Option<i32>,
+
+        /// Key repeat rate in characters per second (`0..=200`; `0` disables repeat).
+        #[arg(
+            long = "repeat-rate",
+            value_name = "CPS",
+            allow_hyphen_values = true,
+            value_parser = parse_repeat_rate
+        )]
+        repeat_rate: Option<i32>,
+    },
+}
+
+impl InputKeyboardSubcommand {
+    /// Converts this keyboard subcommand into an [`InputCommand`].
+    #[must_use]
+    pub fn to_command(&self) -> InputCommand {
+        match self {
+            Self::Set {
+                layout,
+                variant,
+                model,
+                options,
+                repeat_delay,
+                repeat_rate,
+            } => InputCommand::KeyboardSet {
+                layout: layout.clone(),
+                variant: variant.clone(),
+                model: model.clone(),
+                options: options.clone(),
+                repeat_delay: *repeat_delay,
+                repeat_rate: *repeat_rate,
+            },
+        }
+    }
+}
+
+/// Subcommands under `kylverctl input touchpad`.
+#[derive(Debug, Clone, PartialEq, Subcommand)]
+pub enum InputTouchpadSubcommand {
+    /// Update and persist `[touchpad]` settings in `~/.config/kylver/input.toml`.
+    #[command(arg_required_else_help = true)]
+    Set {
+        /// Enable or disable tap-to-click (`true`/`false`, `on`/`off`).
+        #[arg(long, value_name = "BOOL", action = ArgAction::Set, value_parser = parse_cli_bool)]
+        tap: Option<bool>,
+
+        /// Multi-finger tap button map (`lrm` or `lmr`).
+        #[arg(long = "tap-button-map", value_enum)]
+        tap_button_map: Option<TapButtonMapArg>,
+
+        /// Enable or disable natural scrolling (`true`/`false`, `on`/`off`).
+        #[arg(
+            long = "natural-scroll",
+            value_name = "BOOL",
+            action = ArgAction::Set,
+            value_parser = parse_cli_bool
+        )]
+        natural_scroll: Option<bool>,
+
+        /// Clickpad physical click method (`button-areas`, `clickfinger`, or `none`).
+        #[arg(long = "click-method", value_enum)]
+        click_method: Option<ClickMethodArg>,
+
+        /// Touchpad scroll method (`two-finger`, `edge`, `on-button-down`, or `no-scroll`).
+        #[arg(long = "scroll-method", value_enum)]
+        scroll_method: Option<ScrollMethodArg>,
+
+        /// Enable or disable disable-while-typing (`true`/`false`, `on`/`off`).
+        #[arg(long, value_name = "BOOL", action = ArgAction::Set, value_parser = parse_cli_bool)]
+        dwt: Option<bool>,
+
+        /// Pointer acceleration speed (`-1.0..=1.0`).
+        #[arg(
+            long = "accel-speed",
+            value_name = "F64",
+            allow_hyphen_values = true,
+            value_parser = parse_accel_speed
+        )]
+        accel_speed: Option<f64>,
+
+        /// Pointer acceleration profile (`adaptive` or `flat`).
+        #[arg(long = "accel-profile", value_enum)]
+        accel_profile: Option<AccelProfileArg>,
+
+        /// Enable or disable middle-click emulation (`true`/`false`, `on`/`off`).
+        #[arg(
+            long = "middle-emulation",
+            value_name = "BOOL",
+            action = ArgAction::Set,
+            value_parser = parse_cli_bool
+        )]
+        middle_emulation: Option<bool>,
+
+        /// Enable or disable left-handed button swap (`true`/`false`, `on`/`off`).
+        #[arg(
+            long = "left-handed",
+            value_name = "BOOL",
+            action = ArgAction::Set,
+            value_parser = parse_cli_bool
+        )]
+        left_handed: Option<bool>,
+
+        /// Scroll speed multiplier (`0.1..=10.0`).
+        #[arg(
+            long = "scroll-factor",
+            value_name = "F64",
+            allow_hyphen_values = true,
+            value_parser = parse_scroll_factor
+        )]
+        scroll_factor: Option<f64>,
+    },
+}
+
+impl InputTouchpadSubcommand {
+    /// Converts this touchpad subcommand into an [`InputCommand`].
+    #[must_use]
+    pub fn to_command(&self) -> InputCommand {
+        match self {
+            Self::Set {
+                tap,
+                tap_button_map,
+                natural_scroll,
+                click_method,
+                scroll_method,
+                dwt,
+                accel_speed,
+                accel_profile,
+                middle_emulation,
+                left_handed,
+                scroll_factor,
+            } => InputCommand::TouchpadSet {
+                tap: *tap,
+                tap_button_map: tap_button_map.map(Into::into),
+                natural_scroll: *natural_scroll,
+                click_method: click_method.map(Into::into),
+                scroll_method: scroll_method.map(Into::into),
+                dwt: *dwt,
+                accel_speed: *accel_speed,
+                accel_profile: accel_profile.map(Into::into),
+                middle_emulation: *middle_emulation,
+                left_handed: *left_handed,
+                scroll_factor: *scroll_factor,
+            },
+        }
+    }
+}
+
+/// Subcommands under `kylverctl input pointer`.
+#[derive(Debug, Clone, PartialEq, Subcommand)]
+pub enum InputPointerSubcommand {
+    /// Update and persist `[pointer]` settings in `~/.config/kylver/input.toml`.
+    #[command(arg_required_else_help = true)]
+    Set {
+        /// Pointer acceleration speed (`-1.0..=1.0`).
+        #[arg(
+            long = "accel-speed",
+            value_name = "F64",
+            allow_hyphen_values = true,
+            value_parser = parse_accel_speed
+        )]
+        accel_speed: Option<f64>,
+
+        /// Pointer acceleration profile (`adaptive` or `flat`).
+        #[arg(long = "accel-profile", value_enum)]
+        accel_profile: Option<AccelProfileArg>,
+
+        /// Enable or disable natural scrolling (`true`/`false`, `on`/`off`).
+        #[arg(
+            long = "natural-scroll",
+            value_name = "BOOL",
+            action = ArgAction::Set,
+            value_parser = parse_cli_bool
+        )]
+        natural_scroll: Option<bool>,
+
+        /// Enable or disable left-handed button swap (`true`/`false`, `on`/`off`).
+        #[arg(
+            long = "left-handed",
+            value_name = "BOOL",
+            action = ArgAction::Set,
+            value_parser = parse_cli_bool
+        )]
+        left_handed: Option<bool>,
+
+        /// Enable or disable middle-click emulation (`true`/`false`, `on`/`off`).
+        #[arg(
+            long = "middle-emulation",
+            value_name = "BOOL",
+            action = ArgAction::Set,
+            value_parser = parse_cli_bool
+        )]
+        middle_emulation: Option<bool>,
+
+        /// Scroll speed multiplier (`0.1..=10.0`).
+        #[arg(
+            long = "scroll-factor",
+            value_name = "F64",
+            allow_hyphen_values = true,
+            value_parser = parse_scroll_factor
+        )]
+        scroll_factor: Option<f64>,
+    },
+}
+
+impl InputPointerSubcommand {
+    /// Converts this pointer subcommand into an [`InputCommand`].
+    #[must_use]
+    pub fn to_command(&self) -> InputCommand {
+        match self {
+            Self::Set {
+                accel_speed,
+                accel_profile,
+                natural_scroll,
+                left_handed,
+                middle_emulation,
+                scroll_factor,
+            } => InputCommand::PointerSet {
+                accel_speed: *accel_speed,
+                accel_profile: accel_profile.map(Into::into),
+                natural_scroll: *natural_scroll,
+                left_handed: *left_handed,
+                middle_emulation: *middle_emulation,
+                scroll_factor: *scroll_factor,
+            },
+        }
+    }
+}
+
+/// Subcommands under `kylverctl input cursor`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum InputCursorSubcommand {
+    /// Update and persist `[cursor]` theme name or logical size in `~/.config/kylver/input.toml`.
+    #[command(arg_required_else_help = true)]
+    Set {
+        /// XCursor theme name (e.g. `Adwaita`, `breeze`).
+        #[arg(long, value_name = "NAME", value_parser = parse_non_empty)]
+        theme: Option<String>,
+
+        /// Cursor logical size in pixels (`16..=64`).
+        #[arg(
+            long,
+            value_name = "PX",
+            allow_hyphen_values = true,
+            value_parser = parse_cursor_size
+        )]
+        size: Option<u32>,
+    },
+}
+
+impl InputCursorSubcommand {
+    /// Converts this cursor subcommand into an [`InputCommand`].
+    #[must_use]
+    pub fn to_command(&self) -> InputCommand {
+        match self {
+            Self::Set { theme, size } => InputCommand::CursorSet {
+                theme: theme.clone(),
+                size: *size,
+            },
+        }
+    }
+}
+
+/// Parses a CLI boolean flag value (`true`/`false`, `on`/`off`, `yes`/`no`, `1`/`0`).
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not a recognized boolean literal.
+pub fn parse_cli_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Ok(true),
+        "false" | "off" | "no" | "0" => Ok(false),
+        _ => Err(format!(
+            "invalid boolean `{raw}` (expected `true` or `false`)"
+        )),
+    }
+}
+
+/// Parses and validates a pointer/touchpad acceleration speed in `-1.0..=1.0` (rejecting non-finite
+/// values).
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not a finite float in `-1.0..=1.0`.
+pub fn parse_accel_speed(raw: &str) -> Result<f64, String> {
+    let value: f64 = raw.trim().parse().map_err(|_| {
+        format!(
+            "invalid accel-speed `{raw}` (expected number in {MIN_ACCEL_SPEED}..={MAX_ACCEL_SPEED})"
+        )
+    })?;
+    if !value.is_finite() || !(MIN_ACCEL_SPEED..=MAX_ACCEL_SPEED).contains(&value) {
+        return Err(format!(
+            "accel-speed must be a finite number between {MIN_ACCEL_SPEED} and {MAX_ACCEL_SPEED}, got `{raw}`"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parses and validates a scroll speed multiplier in `0.1..=10.0` (rejecting non-finite values).
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not a finite float in `0.1..=10.0`.
+pub fn parse_scroll_factor(raw: &str) -> Result<f64, String> {
+    let value: f64 = raw.trim().parse().map_err(|_| {
+        format!(
+            "invalid scroll-factor `{raw}` (expected number in {MIN_SCROLL_FACTOR}..={MAX_SCROLL_FACTOR})"
+        )
+    })?;
+    if !value.is_finite() || !(MIN_SCROLL_FACTOR..=MAX_SCROLL_FACTOR).contains(&value) {
+        return Err(format!(
+            "scroll-factor must be a finite number between {MIN_SCROLL_FACTOR} and {MAX_SCROLL_FACTOR}, got `{raw}`"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parses and validates a logical cursor pixel size in `16..=64`.
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not an integer in `16..=64`.
+pub fn parse_cursor_size(raw: &str) -> Result<u32, String> {
+    let value: u32 = raw.trim().parse().map_err(|_| {
+        format!(
+            "invalid cursor size `{raw}` (expected integer in {MIN_CURSOR_SIZE}..={MAX_CURSOR_SIZE})"
+        )
+    })?;
+    if !(MIN_CURSOR_SIZE..=MAX_CURSOR_SIZE).contains(&value) {
+        return Err(format!(
+            "cursor size must be between {MIN_CURSOR_SIZE} and {MAX_CURSOR_SIZE} px, got {value}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parses and validates a keyboard repeat delay in milliseconds (`100..=2000`).
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not an integer in `100..=2000`.
+pub fn parse_repeat_delay(raw: &str) -> Result<i32, String> {
+    let value: i32 = raw.trim().parse().map_err(|_| {
+        format!(
+            "invalid repeat-delay `{raw}` (expected integer in {MIN_REPEAT_DELAY_MS}..={MAX_REPEAT_DELAY_MS})"
+        )
+    })?;
+    if !(MIN_REPEAT_DELAY_MS..=MAX_REPEAT_DELAY_MS).contains(&value) {
+        return Err(format!(
+            "repeat-delay must be between {MIN_REPEAT_DELAY_MS} and {MAX_REPEAT_DELAY_MS} ms, got {value}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parses and validates a keyboard repeat rate in characters per second (`0..=200`).
+///
+/// # Errors
+/// Returns a human-readable validation error if `raw` is not an integer in `0..=200`.
+pub fn parse_repeat_rate(raw: &str) -> Result<i32, String> {
+    let value: i32 = raw.trim().parse().map_err(|_| {
+        format!(
+            "invalid repeat-rate `{raw}` (expected integer in {MIN_REPEAT_RATE}..={MAX_REPEAT_RATE})"
+        )
+    })?;
+    if !(MIN_REPEAT_RATE..=MAX_REPEAT_RATE).contains(&value) {
+        return Err(format!(
+            "repeat-rate must be between {MIN_REPEAT_RATE} and {MAX_REPEAT_RATE} cps, got {value}"
+        ));
+    }
+    Ok(value)
 }
 
 /// Subcommands under `kylverctl capture record`.
@@ -2568,6 +3164,470 @@ mod tests {
             assert!(
                 parse(invalid).is_err(),
                 "expected parse failure for invalid lock/dpms argv: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_all_input_subcommands_and_translates_requests() {
+        assert_eq!(
+            parse(&["input", "status"])
+                .expect("input status")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::Status,
+            }
+        );
+        assert_eq!(
+            parse(&["input", "devices"])
+                .expect("input devices")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::Devices,
+            }
+        );
+        assert_eq!(
+            parse(&["input", "reload"])
+                .expect("input reload")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::Reload,
+            }
+        );
+
+        // Layout subcommands
+        assert_eq!(
+            parse(&["input", "layout", "get"])
+                .expect("input layout get")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::LayoutGet,
+            }
+        );
+        assert_eq!(
+            parse(&["input", "layout", "next"])
+                .expect("input layout next")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::LayoutNext,
+            }
+        );
+        assert_eq!(
+            parse(&["input", "layout", "prev"])
+                .expect("input layout prev")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::LayoutPrev,
+            }
+        );
+        assert_eq!(
+            parse(&["input", "layout", "set", "de"])
+                .expect("input layout set de")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::LayoutSet {
+                    target: "de".to_owned(),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["input", "layout", "set", "1"])
+                .expect("input layout set 1")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::LayoutSet {
+                    target: "1".to_owned(),
+                },
+            }
+        );
+
+        // Keyboard set
+        assert_eq!(
+            parse(&[
+                "input",
+                "keyboard",
+                "set",
+                "--layout",
+                "us,de,jp",
+                "--variant",
+                ",nodeadkeys,",
+                "--model",
+                "pc105",
+                "--options",
+                "grp:win_space_toggle,caps:escape",
+                "--repeat-delay",
+                "200",
+                "--repeat-rate",
+                "50",
+            ])
+            .expect("input keyboard set all flags")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::KeyboardSet {
+                    layout: Some("us,de,jp".to_owned()),
+                    variant: Some(",nodeadkeys,".to_owned()),
+                    model: Some("pc105".to_owned()),
+                    options: Some("grp:win_space_toggle,caps:escape".to_owned()),
+                    repeat_delay: Some(200),
+                    repeat_rate: Some(50),
+                },
+            }
+        );
+        // Boundary repeat values & clearing options with empty string
+        assert_eq!(
+            parse(&[
+                "input",
+                "keyboard",
+                "set",
+                "--options",
+                "",
+                "--repeat-delay",
+                "100",
+                "--repeat-rate",
+                "0",
+            ])
+            .expect("input keyboard set min bounds")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::KeyboardSet {
+                    layout: None,
+                    variant: None,
+                    model: None,
+                    options: Some(String::new()),
+                    repeat_delay: Some(100),
+                    repeat_rate: Some(0),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "input",
+                "keyboard",
+                "set",
+                "--repeat-delay",
+                "2000",
+                "--repeat-rate",
+                "200",
+            ])
+            .expect("input keyboard set max bounds")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::KeyboardSet {
+                    layout: None,
+                    variant: None,
+                    model: None,
+                    options: None,
+                    repeat_delay: Some(2000),
+                    repeat_rate: Some(200),
+                },
+            }
+        );
+
+        // Touchpad set (all flags + negative accel_speed)
+        assert_eq!(
+            parse(&[
+                "input",
+                "touchpad",
+                "set",
+                "--tap",
+                "true",
+                "--tap-button-map",
+                "lmr",
+                "--natural-scroll",
+                "false",
+                "--click-method",
+                "button-areas",
+                "--scroll-method",
+                "two-finger",
+                "--dwt",
+                "on",
+                "--accel-speed",
+                "-0.35",
+                "--accel-profile",
+                "flat",
+                "--middle-emulation",
+                "yes",
+                "--left-handed",
+                "0",
+                "--scroll-factor",
+                "1.5",
+            ])
+            .expect("input touchpad set all flags")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::TouchpadSet {
+                    tap: Some(true),
+                    tap_button_map: Some(TapButtonMap::Lmr),
+                    natural_scroll: Some(false),
+                    click_method: Some(ClickMethod::ButtonAreas),
+                    scroll_method: Some(ScrollMethod::TwoFinger),
+                    dwt: Some(true),
+                    accel_speed: Some(-0.35),
+                    accel_profile: Some(AccelProfile::Flat),
+                    middle_emulation: Some(true),
+                    left_handed: Some(false),
+                    scroll_factor: Some(1.5),
+                },
+            }
+        );
+
+        // Touchpad alternative enum values
+        assert_eq!(
+            parse(&[
+                "input",
+                "touchpad",
+                "set",
+                "--tap-button-map",
+                "lrm",
+                "--click-method",
+                "clickfinger",
+                "--scroll-method",
+                "edge",
+                "--accel-profile",
+                "adaptive",
+            ])
+            .expect("touchpad enums 1")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::TouchpadSet {
+                    tap: None,
+                    tap_button_map: Some(TapButtonMap::Lrm),
+                    natural_scroll: None,
+                    click_method: Some(ClickMethod::Clickfinger),
+                    scroll_method: Some(ScrollMethod::Edge),
+                    dwt: None,
+                    accel_speed: None,
+                    accel_profile: Some(AccelProfile::Adaptive),
+                    middle_emulation: None,
+                    left_handed: None,
+                    scroll_factor: None,
+                },
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "input",
+                "touchpad",
+                "set",
+                "--click-method",
+                "none",
+                "--scroll-method",
+                "on-button-down",
+            ])
+            .expect("touchpad enums 2")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::TouchpadSet {
+                    tap: None,
+                    tap_button_map: None,
+                    natural_scroll: None,
+                    click_method: Some(ClickMethod::None),
+                    scroll_method: Some(ScrollMethod::OnButtonDown),
+                    dwt: None,
+                    accel_speed: None,
+                    accel_profile: None,
+                    middle_emulation: None,
+                    left_handed: None,
+                    scroll_factor: None,
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["input", "touchpad", "set", "--scroll-method", "no-scroll"])
+                .expect("touchpad no-scroll")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::TouchpadSet {
+                    tap: None,
+                    tap_button_map: None,
+                    natural_scroll: None,
+                    click_method: None,
+                    scroll_method: Some(ScrollMethod::NoScroll),
+                    dwt: None,
+                    accel_speed: None,
+                    accel_profile: None,
+                    middle_emulation: None,
+                    left_handed: None,
+                    scroll_factor: None,
+                },
+            }
+        );
+
+        // Pointer set (all flags + boundary values)
+        assert_eq!(
+            parse(&[
+                "input",
+                "pointer",
+                "set",
+                "--accel-speed",
+                "-1.0",
+                "--accel-profile",
+                "flat",
+                "--natural-scroll",
+                "true",
+                "--left-handed",
+                "true",
+                "--middle-emulation",
+                "false",
+                "--scroll-factor",
+                "0.1",
+            ])
+            .expect("input pointer set min bounds")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::PointerSet {
+                    accel_speed: Some(-1.0),
+                    accel_profile: Some(AccelProfile::Flat),
+                    natural_scroll: Some(true),
+                    left_handed: Some(true),
+                    middle_emulation: Some(false),
+                    scroll_factor: Some(0.1),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "input",
+                "pointer",
+                "set",
+                "--accel-speed",
+                "1.0",
+                "--scroll-factor",
+                "10.0",
+            ])
+            .expect("input pointer set max bounds")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::PointerSet {
+                    accel_speed: Some(1.0),
+                    accel_profile: None,
+                    natural_scroll: None,
+                    left_handed: None,
+                    middle_emulation: None,
+                    scroll_factor: Some(10.0),
+                },
+            }
+        );
+
+        // Cursor set
+        assert_eq!(
+            parse(&[
+                "input", "cursor", "set", "--theme", "Adwaita", "--size", "32"
+            ])
+            .expect("input cursor set")
+            .to_request()
+            .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::CursorSet {
+                    theme: Some("Adwaita".to_owned()),
+                    size: Some(32),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["input", "cursor", "set", "--size", "16"])
+                .expect("input cursor min size")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::CursorSet {
+                    theme: None,
+                    size: Some(16),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["input", "cursor", "set", "--size", "64"])
+                .expect("input cursor max size")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Input {
+                command: InputCommand::CursorSet {
+                    theme: None,
+                    size: Some(64),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_input_subcommand_arguments_and_ranges() {
+        let bad_cases: &[&[&str]] = &[
+            &["input"],
+            &["input", "layout"],
+            &["input", "layout", "set"],
+            &["input", "layout", "set", "   "],
+            &["input", "keyboard"],
+            &["input", "keyboard", "set"],
+            &["input", "keyboard", "set", "--layout", "  "],
+            &["input", "keyboard", "set", "--repeat-delay", "99"],
+            &["input", "keyboard", "set", "--repeat-delay", "2001"],
+            &["input", "keyboard", "set", "--repeat-delay", "-10"],
+            &["input", "keyboard", "set", "--repeat-rate", "-1"],
+            &["input", "keyboard", "set", "--repeat-rate", "201"],
+            &["input", "touchpad"],
+            &["input", "touchpad", "set"],
+            &["input", "touchpad", "set", "--tap", "maybe"],
+            &["input", "touchpad", "set", "--tap-button-map", "rlm"],
+            &["input", "touchpad", "set", "--click-method", "invalid"],
+            &[
+                "input",
+                "touchpad",
+                "set",
+                "--scroll-method",
+                "three-finger",
+            ],
+            &["input", "touchpad", "set", "--accel-profile", "linear"],
+            &["input", "touchpad", "set", "--accel-speed", "-1.01"],
+            &["input", "touchpad", "set", "--accel-speed", "1.01"],
+            &["input", "touchpad", "set", "--accel-speed", "NaN"],
+            &["input", "touchpad", "set", "--accel-speed", "inf"],
+            &["input", "touchpad", "set", "--accel-speed", "-inf"],
+            &["input", "touchpad", "set", "--scroll-factor", "0.09"],
+            &["input", "touchpad", "set", "--scroll-factor", "10.01"],
+            &["input", "touchpad", "set", "--scroll-factor", "-1.0"],
+            &["input", "touchpad", "set", "--scroll-factor", "NaN"],
+            &["input", "touchpad", "set", "--scroll-factor", "inf"],
+            &["input", "pointer"],
+            &["input", "pointer", "set"],
+            &["input", "pointer", "set", "--accel-speed", "1.5"],
+            &["input", "pointer", "set", "--accel-speed", "-2.0"],
+            &["input", "pointer", "set", "--accel-speed", "NaN"],
+            &["input", "pointer", "set", "--scroll-factor", "0.0"],
+            &["input", "pointer", "set", "--scroll-factor", "12.0"],
+            &["input", "pointer", "set", "--scroll-factor", "inf"],
+            &["input", "pointer", "set", "--natural-scroll", "nope"],
+            &["input", "cursor"],
+            &["input", "cursor", "set"],
+            &["input", "cursor", "set", "--theme", "   "],
+            &["input", "cursor", "set", "--size", "15"],
+            &["input", "cursor", "set", "--size", "65"],
+            &["input", "cursor", "set", "--size", "0"],
+            &["input", "cursor", "set", "--size", "-24"],
+            &["input", "cursor", "set", "--size", "large"],
+        ];
+
+        for case in bad_cases {
+            assert!(
+                parse(case).is_err(),
+                "expected parse failure for invalid input argv: {case:?}"
             );
         }
     }

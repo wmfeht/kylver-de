@@ -9750,6 +9750,11 @@ mod tests {
             height: 22,
             hotspot_x: 3,
             hotspot_y: 5,
+            logical_width: 16,
+            logical_height: 22,
+            logical_hotspot_x: 3,
+            logical_hotspot_y: 5,
+            scale_120: 120,
             rgba8_premul: vec![0; 16 * 22 * 4],
             argb8888_premul: vec![0; 16 * 22 * 4],
         };
