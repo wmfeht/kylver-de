@@ -160,13 +160,15 @@ pub use power::{
 };
 pub use theme::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_THEME_PATH,
-    SYSTEM_THEMES_DIR, SYSTEM_WALLPAPERS_DIR, SemanticTokens, ThemeOverride, ThemeService,
-    ThemeSnapshot, ThemeStore, ThemeWallpaperSelection, WallpaperCatalogEntry, WallpaperEntry,
-    WallpaperFit, WallpaperState, available_theme_names_in_dirs, bundled_preset_names,
+    SYSTEM_THEMES_DIR, SYSTEM_WALLPAPERS_DIR, SemanticTokens, ThemeCatalogEntry, ThemeCatalogInfo,
+    ThemeCurrentInfo, ThemeOverride, ThemePaletteSummary, ThemeService, ThemeSnapshot, ThemeStore,
+    ThemeWallpaperSelection, WallpaperCatalogEntry, WallpaperEntry, WallpaperFit, WallpaperState,
+    available_theme_catalog_in_dirs, available_theme_names_in_dirs, bundled_preset_names,
     bundled_presets, default_themes_dirs, default_wallpaper_dirs, discover_wallpapers_in_dirs,
-    is_supported_wallpaper_path, pictures_wallpapers_dir, preset_by_name, resolve_theme_default,
-    resolve_theme_in_dirs, user_theme_path, user_themes_dir, user_wallpaper_state_path,
-    user_wallpapers_dir,
+    format_theme_display_name, is_supported_wallpaper_path, normalize_theme_slug,
+    pictures_wallpapers_dir, preset_by_name, resolve_theme_default, resolve_theme_in_dirs,
+    user_theme_path, user_themes_dir, user_wallpaper_state_path, user_wallpapers_dir,
+    validate_theme_slug,
 };
 pub use thumbnails::{GenerationOutcome, ThumbnailManager, ThumbnailReady};
 pub use tray::{TrayItem, TrayMenuItem, TrayPixmapMeta, TrayService, TraySnapshot, TrayStatus};
@@ -917,6 +919,30 @@ impl ServiceHubInner {
             true
         });
         Ok(next)
+    }
+
+    fn preview_theme_preset(&self, slug: Option<&str>) -> Result<ThemeSnapshot, ServiceError> {
+        let next = self.theme.preview_theme_preset(slug)?;
+        self.mutate_slice(ServiceSlice::Theme, |snap| {
+            if snap.theme != next {
+                snap.theme = next.clone();
+                true
+            } else {
+                false
+            }
+        });
+        Ok(next)
+    }
+
+    fn remove_user_theme(&self, slug: &str) -> Result<(), ServiceError> {
+        self.theme.remove_user_theme(slug)?;
+        let next = self.theme.snapshot();
+        self.mutate_slice(ServiceSlice::Theme, |snap| {
+            snap.theme = next.clone();
+            true
+        });
+        self.refresh_launcher();
+        Ok(())
     }
 
     fn refresh_launcher(&self) {
@@ -1977,6 +2003,51 @@ impl ServiceHub {
     #[must_use]
     pub fn available_themes(&self) -> Vec<String> {
         self.inner.theme.available_themes()
+    }
+
+    /// Lists all available themes enriched with 15-color [`ThemePaletteSummary`] palettes,
+    /// ownership/deletable flags, active status, theme-matched wallpapers, and cached thumbnails.
+    #[must_use]
+    pub fn list_theme_entries(&self) -> Vec<ThemeCatalogEntry> {
+        self.inner
+            .theme
+            .list_theme_entries_with_thumbnails(Some(&self.inner.thumbnails))
+    }
+
+    /// Returns metadata describing the currently active persisted theme (independent of any
+    /// transient live preview).
+    #[must_use]
+    pub fn current_theme_info(&self) -> ThemeCurrentInfo {
+        self.inner.theme.current_theme_info()
+    }
+
+    /// Applies (`Some(slug)`) or clears (`None`) a live transient in-memory theme preview and
+    /// wakes [`ServiceSlice::Theme`] subscribers without writing `theme.toml` to disk.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::InvalidArgs`] if `slug` fails slug validation, or
+    /// [`ServiceError::Config`] if `slug` does not match any known theme.
+    pub fn preview_theme_preset(&self, slug: Option<&str>) -> Result<ThemeSnapshot, ServiceError> {
+        self.inner.preview_theme_preset(slug)
+    }
+
+    /// Returns the canonical slug of the theme currently under transient preview, or `None` when
+    /// no preview is active.
+    #[must_use]
+    pub fn preview_theme_slug(&self) -> Option<String> {
+        self.inner.theme.preview_slug()
+    }
+
+    /// Safely deletes an inactive user-created `.toml` theme file strictly inside the configured
+    /// user `themes/` directory, wakes [`ServiceSlice::Theme`] subscribers, and refreshes launcher
+    /// theme entries.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::InvalidArgs`] for invalid/traversal slugs or symlink/containment
+    /// violations, [`ServiceError::Config`] for stock, active, previewed, or missing themes, or
+    /// [`ServiceError::Io`] on removal failure.
+    pub fn remove_user_theme(&self, slug: &str) -> Result<(), ServiceError> {
+        self.inner.remove_user_theme(slug)
     }
 
     /// Lists discovered Kylver wallpapers for `theme_override` (or the active theme) plus global
