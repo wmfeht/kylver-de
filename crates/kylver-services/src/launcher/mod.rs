@@ -4,6 +4,7 @@
 
 pub mod actions;
 pub mod apps;
+pub mod calculator;
 pub mod model;
 pub mod pins;
 pub mod provider;
@@ -26,6 +27,10 @@ pub use actions::{
 pub use apps::{
     classify_app_badge, load_desktop_apps, load_desktop_apps_from, parse_desktop_file, slugify,
     strip_desktop_field_codes, xdg_application_dirs,
+};
+pub use calculator::{
+    CALCULATOR_PROVIDER_ID, CALCULATOR_PROVIDER_PRIORITY, CALCULATOR_RESULT_SCORE, CalcResult,
+    CalculatorProvider, MAX_EXPRESSION_BYTES, MAX_RECURSION_DEPTH, evaluate_expression,
 };
 pub use model::{
     AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, DesktopApp, DisplayRow,
