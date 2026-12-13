@@ -1427,7 +1427,11 @@ impl StartMenuState {
                     RowSection::Windows => SearchSection::Windows,
                     RowSection::Apps => SearchSection::Apps,
                     RowSection::Recent => SearchSection::Recent,
-                    RowSection::Main | RowSection::Drilldown => SearchSection::System,
+                    RowSection::Main
+                    | RowSection::Drilldown
+                    | RowSection::Calculator
+                    | RowSection::Command
+                    | RowSection::Extension => SearchSection::System,
                 }
             };
             let entry = SearchRow { section, row };
@@ -1917,6 +1921,21 @@ impl StartMenuState {
             }
             LauncherActionKind::BuiltInRoute { route } => {
                 self.open_route(route.as_str(), tx);
+            }
+            LauncherActionKind::CopyText { value, feedback } => {
+                self.status_hint = Some(feedback.clone());
+                self.queue_action(ShellAction::CopyToClipboard {
+                    text: value.clone(),
+                    feedback: feedback.clone(),
+                });
+                self.dismiss(tx);
+            }
+            LauncherActionKind::RunCommand { command, terminal } => {
+                self.queue_action(ShellAction::RunCommand {
+                    command: command.clone(),
+                    terminal: *terminal,
+                });
+                self.dismiss(tx);
             }
         }
     }

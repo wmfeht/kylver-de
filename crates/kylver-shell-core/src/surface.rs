@@ -819,6 +819,20 @@ pub enum ShellAction {
     RequestRedraw,
     /// Gracefully shut down only the `kylver-shell` daemon process.
     Quit,
+    /// Copy text (e.g. an inline calculator result) to the Wayland clipboard.
+    CopyToClipboard {
+        /// Exact text payload placed on the clipboard.
+        text: String,
+        /// Short toast/footer confirmation label (e.g. `"Copied 42"`).
+        feedback: String,
+    },
+    /// Execute an arbitrary desktop command from the `>` command runner and record history.
+    RunCommand {
+        /// Full command line string to tokenize & execute.
+        command: String,
+        /// When `true`, wrap inside the user's detected terminal emulator.
+        terminal: bool,
+    },
     /// Request the compositor to end the user desktop session cleanly (`kylver_shell_manager_v1`
     /// v2 `quit_session`), falling back to exiting `kylver-shell` when connected to a v1
     /// compositor.

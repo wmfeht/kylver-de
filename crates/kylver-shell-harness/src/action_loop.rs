@@ -449,6 +449,8 @@ impl HarnessActionLoop {
             | ShellAction::ExecuteSessionAction(_)
             | ShellAction::SimulateUserActivity
             | ShellAction::RequestRedraw
+            | ShellAction::CopyToClipboard { .. }
+            | ShellAction::RunCommand { .. }
             | ShellAction::Quit
             | ShellAction::QuitSession => {}
         }
@@ -589,6 +591,12 @@ fn action_to_json(action: &ShellAction) -> Value {
         }
         ShellAction::SimulateUserActivity => json!({ "kind": "SimulateUserActivity" }),
         ShellAction::RequestRedraw => json!({ "kind": "RequestRedraw" }),
+        ShellAction::CopyToClipboard { text, feedback } => {
+            json!({ "kind": "CopyToClipboard", "text": text, "feedback": feedback })
+        }
+        ShellAction::RunCommand { command, terminal } => {
+            json!({ "kind": "RunCommand", "command": command, "terminal": terminal })
+        }
         ShellAction::Quit => json!({ "kind": "Quit" }),
         ShellAction::QuitSession => json!({ "kind": "QuitSession" }),
     }

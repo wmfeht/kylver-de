@@ -6,6 +6,7 @@ pub mod actions;
 pub mod apps;
 pub mod model;
 pub mod pins;
+pub mod provider;
 pub mod recent;
 pub mod routes;
 pub mod search;
@@ -27,10 +28,12 @@ pub use apps::{
     strip_desktop_field_codes, xdg_application_dirs,
 };
 pub use model::{
-    AppBadge, BuiltInMenuRoute, DesktopApp, DisplayRow, LauncherActionKind, MenuItem, MenuKind,
-    MenuTree, OpenWindowEntry, PowerActionKind, RecentFile, RowSection,
+    AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, DesktopApp, DisplayRow,
+    LauncherActionKind, MenuItem, MenuKind, MenuTree, OpenWindowEntry, PowerActionKind, RecentFile,
+    RowSection,
 };
 pub use pins::{PinEntry, PinStore, PinTarget, PinnedChild, default_pins_path};
+pub use provider::{DEFAULT_PROVIDER_PRIORITY, ProviderRegistry, SearchContext, SearchProvider};
 pub use recent::{
     default_recent_xbel_path, format_relative_time, load_recent_files, parse_iso8601_unix,
     parse_recent_xbel,

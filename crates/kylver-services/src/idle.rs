@@ -1046,7 +1046,7 @@ pub struct IdleMonitorConfig {
     #[serde(default = "default_dim_percent")]
     pub dim_percent: u32,
     /// Timeout in seconds before display power-off (DPMS) activates (`0` disables).
-    #[serde(default = "default_dpms_secs", alias = "dpms")]
+    #[serde(default = "default_dpms_secs", alias = "dpms", alias = "dpms_off_secs")]
     pub dpms_secs: u64,
     /// Timeout in seconds before session lock activates (`0` disables).
     #[serde(default = "default_lock_secs", alias = "lock")]

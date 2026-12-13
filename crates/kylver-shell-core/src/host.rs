@@ -2353,7 +2353,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 return enabled;
             }
         }
-        true
+        self.latest_snapshot.config.launcher.confirm_power_actions
     }
 
     fn confirm_countdown_secs(&self) -> u64 {
@@ -2924,6 +2924,48 @@ impl<T: HostTransport> HostRuntime<T> {
             }
             ShellAction::RequestRedraw => {
                 self.refresh_visible_panels();
+            }
+            ShellAction::CopyToClipboard { text, feedback } => {
+                let comp = self.latest_snapshot.compositor.raw();
+                let wayland_display =
+                    (!comp.wayland_display.is_empty()).then(|| comp.wayland_display.clone());
+                drop(self.hub.spawn_blocking(move || {
+                    if let Err(err) = copy_text_to_clipboard(&text, wayland_display.as_deref()) {
+                        tracing::warn!(
+                            feedback = %feedback,
+                            error = %err,
+                            "failed to copy text to clipboard"
+                        );
+                    } else {
+                        tracing::debug!(feedback = %feedback, "copied text to clipboard");
+                    }
+                }));
+            }
+            ShellAction::RunCommand { command, terminal } => {
+                let argv = kylver_services::launcher::actions::parse_exec_argv(&command);
+                if let Some((program, args)) = argv.split_first() {
+                    let program = program.clone();
+                    let args = args.to_vec();
+                    let comp = self.latest_snapshot.compositor.raw();
+                    let wayland_display =
+                        (!comp.wayland_display.is_empty()).then(|| comp.wayland_display.clone());
+                    let xwayland_display = comp.xwayland_display.clone();
+                    drop(self.hub.spawn_blocking(move || {
+                        if let Err(err) = spawn_detached_app(
+                            &program,
+                            &args,
+                            terminal,
+                            wayland_display.as_deref(),
+                            xwayland_display.as_deref(),
+                        ) {
+                            tracing::warn!(
+                                command = %command,
+                                error = %err,
+                                "failed to run launcher command"
+                            );
+                        }
+                    }));
+                }
             }
             ShellAction::Quit => {
                 self.should_quit = true;
@@ -4224,6 +4266,40 @@ fn spawn_detached_app(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.retain_mut(|existing| matches!(existing.try_wait(), Ok(None)));
     guard.push(child);
+    Ok(())
+}
+
+fn copy_text_to_clipboard(text: &str, wayland_display: Option<&str>) -> Result<(), String> {
+    let mut cmd = Command::new("wl-copy");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("WAYLAND_SOCKET");
+    if let Some(wd) = wayland_display.filter(|s| !s.is_empty()) {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to spawn `wl-copy`: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let write_result = stdin
+            .write_all(text.as_bytes())
+            .and_then(|()| stdin.flush());
+        drop(stdin);
+        if let Err(err) = write_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "failed to write clipboard text to `wl-copy`: {err}"
+            ));
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|err| format!("failed waiting on `wl-copy`: {err}"))?;
+    if !status.success() {
+        return Err(format!("`wl-copy` exited with {status}"));
+    }
     Ok(())
 }
 
