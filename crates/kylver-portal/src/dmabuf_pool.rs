@@ -19,7 +19,7 @@ use std::{
     io,
     os::{
         fd::{AsFd, OwnedFd},
-        unix::fs::{FileExt, MetadataExt},
+        unix::fs::{FileExt, FileTypeExt, MetadataExt},
     },
     path::{Path, PathBuf},
 };
@@ -189,6 +189,13 @@ impl PixelFormat {
         height: u32,
         stride: u32,
     ) -> Result<Vec<u8>, PoolError> {
+        if height == 0 {
+            return Err(PoolError::InvalidGeometry {
+                width,
+                height,
+                reason: "height must be non-zero",
+            });
+        }
         let row_bytes = checked_row_bytes(width, self)?;
         if stride < row_bytes {
             return Err(PoolError::InvalidGeometry {
@@ -671,6 +678,9 @@ pub fn resolve_render_node_in_dir(dir: &Path, dev_t: u64) -> Option<PathBuf> {
         let Ok(meta) = entry.metadata() else {
             continue;
         };
+        if !meta.file_type().is_char_device() {
+            continue;
+        }
         if meta.rdev() == dev_t {
             if is_render {
                 return Some(entry.path());
@@ -714,7 +724,8 @@ pub struct DmabufDescriptor {
 }
 
 impl DmabufDescriptor {
-    /// Validates descriptor dimensions, plane count, and per-plane stride bounds.
+    /// Validates descriptor dimensions, plane count, unique plane indices, and per-plane stride
+    /// bounds.
     pub fn validate(&self) -> Result<FrameGeometry, PoolError> {
         if self.planes.is_empty() {
             return Err(PoolError::InvalidDmabufDescriptor(
@@ -727,11 +738,26 @@ impl DmabufDescriptor {
             ));
         }
         let geom = compute_frame_geometry(self.width, self.height, self.format)?;
+        let mut seen_planes = [false; MAX_DMABUF_PLANES];
         for plane in &self.planes {
-            if usize::try_from(plane.plane_idx).unwrap_or(usize::MAX) >= MAX_DMABUF_PLANES {
+            let idx = usize::try_from(plane.plane_idx).unwrap_or(usize::MAX);
+            if idx >= MAX_DMABUF_PLANES {
                 return Err(PoolError::InvalidDmabufDescriptor(
                     "DMA-BUF plane index exceeds maximum plane count",
                 ));
+            }
+            if seen_planes[idx] {
+                return Err(PoolError::InvalidDmabufDescriptor(
+                    "DMA-BUF descriptor contains duplicate plane index",
+                ));
+            }
+            seen_planes[idx] = true;
+            if i32::try_from(plane.stride).is_err() {
+                return Err(PoolError::ArithmeticOverflow {
+                    width: self.width,
+                    height: self.height,
+                    operation: "DMA-BUF plane stride exceeds i32::MAX",
+                });
             }
             if plane.stride < geom.stride {
                 return Err(PoolError::InvalidDmabufDescriptor(
@@ -1596,10 +1622,90 @@ mod tests {
             Err(PoolError::InvalidDmabufDescriptor(_))
         ));
 
+        // Duplicate plane_idx rejected.
+        let fd_a = pool
+            .slot(0)
+            .expect("slot 0")
+            .dup_cloexec_fd()
+            .expect("dup a");
+        let fd_b = pool
+            .slot(0)
+            .expect("slot 0")
+            .dup_cloexec_fd()
+            .expect("dup b");
+        let dup_plane = DmabufDescriptor {
+            width: 64,
+            height: 32,
+            format: PixelFormat::Xrgb8888,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+            planes: vec![
+                DmabufPlane {
+                    fd: fd_a,
+                    plane_idx: 0,
+                    offset: 0,
+                    stride: 256,
+                },
+                DmabufPlane {
+                    fd: fd_b,
+                    plane_idx: 0,
+                    offset: 0,
+                    stride: 256,
+                },
+            ],
+        };
+        assert!(matches!(
+            dup_plane.validate(),
+            Err(PoolError::InvalidDmabufDescriptor(_))
+        ));
+
+        // Stride exceeding i32::MAX rejected.
+        let fd_ovf = pool
+            .slot(0)
+            .expect("slot 0")
+            .dup_cloexec_fd()
+            .expect("dup ovf");
+        let huge_stride = DmabufDescriptor {
+            width: 64,
+            height: 32,
+            format: PixelFormat::Xrgb8888,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+            planes: vec![DmabufPlane {
+                fd: fd_ovf,
+                plane_idx: 0,
+                offset: 0,
+                stride: (i32::MAX as u32) + 1,
+            }],
+        };
+        assert!(matches!(
+            huge_stride.validate(),
+            Err(PoolError::ArithmeticOverflow { .. })
+        ));
+
         // Non-existent DRM directory returns None safely.
         assert_eq!(
             resolve_render_node_in_dir(Path::new("/nonexistent/kylver-dri-test"), 0x1234),
             None
         );
+
+        // Padded row stride (stride > width * 4) skips padding bytes cleanly, and height == 0 fails.
+        let padded_2x2_xrgb = [
+            // Row 0: 2 pixels + 4 bytes padding (stride = 12)
+            0x33, 0x22, 0x11, 0x00, 0x66, 0x55, 0x44, 0x00, 0xde, 0xad, 0xbe, 0xef,
+            // Row 1: 2 pixels + 4 bytes padding (stride = 12)
+            0x99, 0x88, 0x77, 0x00, 0xcc, 0xbb, 0xaa, 0x00, 0xfe, 0xed, 0xfa, 0xce,
+        ];
+        assert_eq!(
+            PixelFormat::Xrgb8888
+                .convert_to_rgba8(&padded_2x2_xrgb, 2, 2, 12)
+                .expect("convert padded XRGB8888"),
+            vec![
+                0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0xff, 0x77, 0x88, 0x99, 0xff, 0xaa, 0xbb,
+                0xcc, 0xff,
+            ]
+        );
+        assert!(matches!(
+            PixelFormat::Xrgb8888.convert_to_rgba8(&padded_2x2_xrgb, 2, 0, 8),
+            Err(PoolError::InvalidGeometry { .. })
+        ));
     }
 }

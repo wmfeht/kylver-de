@@ -24,6 +24,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use image::{ImageFormat, RgbaImage, imageops};
@@ -32,6 +33,7 @@ use tokio::{
     io::Interest,
     net::UnixStream as TokioUnixStream,
     sync::{mpsc, oneshot},
+    time::{Instant as TokioInstant, sleep_until, timeout as tokio_timeout},
 };
 use tracing::{debug, warn};
 use wayland_client::{
@@ -86,6 +88,14 @@ pub const THUMBNAIL_MAX_WIDTH: u32 = 320;
 
 /// Maximum height in pixels for downscaled ScreenCast source-picker thumbnails.
 pub const THUMBNAIL_MAX_HEIGHT: u32 = 180;
+
+/// Default timeout applied to [`WaylandCaptureClient::capture_snapshot`].
+pub const DEFAULT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Backoff delay before retrying continuous capture after `FailureReason::Unknown` (for example,
+/// while the desktop session is locked) so streaming resumes automatically on unlock without
+/// spinning.
+pub const UNKNOWN_FAILURE_RETRY_BACKOFF: Duration = Duration::from_millis(300);
 
 /// Maximum consecutive `BufferConstraints` retries allowed for a one-shot snapshot capture.
 const MAX_SNAPSHOT_RETRIES: u8 = 2;
@@ -205,14 +215,14 @@ pub struct OutputCatalogEntry {
 }
 
 impl OutputCatalogEntry {
-    /// Returns the active refresh rate rounded up to whole hertz, defaulting to `60` when
-    /// unreported.
+    /// Returns the active refresh rate rounded to the nearest whole hertz, defaulting to `60`
+    /// when unreported.
     #[must_use]
     pub fn refresh_hz(&self) -> u32 {
         if self.refresh_mhz <= 0 {
             60
         } else {
-            u32::try_from((self.refresh_mhz + 500) / 1000)
+            u32::try_from(self.refresh_mhz.saturating_add(500) / 1000)
                 .unwrap_or(60)
                 .max(1)
         }
@@ -616,6 +626,12 @@ pub enum CaptureError {
     /// Capture frame failed or session stopped before completion.
     #[error("Wayland image capture failed: {0}")]
     CaptureFailed(String),
+    /// One-shot snapshot capture timed out before the compositor delivered a frame.
+    #[error("Wayland snapshot capture timed out after {0:?}")]
+    Timeout(Duration),
+    /// One-shot snapshot capture was cancelled by the caller before completion.
+    #[error("Wayland snapshot capture was cancelled")]
+    Cancelled,
     /// Buffer pool or geometry calculation failed.
     #[error("buffer pool error: {0}")]
     Pool(#[from] PoolError),
@@ -646,7 +662,30 @@ pub struct WaylandCaptureClient {
     catalog: Arc<RwLock<CaptureCatalog>>,
     cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
     next_session_id: AtomicU64,
+    next_snapshot_id: AtomicU64,
     worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct SnapshotCancelGuard {
+    snapshot_id: u64,
+    cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
+    armed: bool,
+}
+
+impl SnapshotCancelGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SnapshotCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.cmd_tx.send(WorkerCommand::CancelSnapshot {
+                snapshot_id: self.snapshot_id,
+            });
+        }
+    }
 }
 
 impl WaylandCaptureClient {
@@ -677,6 +716,7 @@ impl WaylandCaptureClient {
                 catalog,
                 cmd_tx,
                 next_session_id: AtomicU64::new(1),
+                next_snapshot_id: AtomicU64::new(1),
                 worker: Mutex::new(Some(handle)),
             }),
             Ok(Err(err)) => {
@@ -724,21 +764,57 @@ impl WaylandCaptureClient {
     }
 
     /// Captures a single one-shot RGBA8 image of `target` (used for `Screenshot` and source-picker
-    /// thumbnails) and immediately tears down the temporary capture session and `memfd` buffer.
+    /// thumbnails) with [`DEFAULT_SNAPSHOT_TIMEOUT`], tearing down all Wayland and `memfd`
+    /// resources immediately on completion, timeout, or future cancellation.
     pub async fn capture_snapshot(
         &self,
         target: CaptureTarget,
         include_cursor: bool,
     ) -> Result<CapturedImage, CaptureError> {
+        self.capture_snapshot_with_timeout(target, include_cursor, DEFAULT_SNAPSHOT_TIMEOUT)
+            .await
+    }
+
+    /// Captures a single one-shot RGBA8 image of `target` bounded by `timeout`, guaranteeing
+    /// immediate worker-side session teardown if the future times out or is dropped.
+    pub async fn capture_snapshot_with_timeout(
+        &self,
+        target: CaptureTarget,
+        include_cursor: bool,
+        timeout: Duration,
+    ) -> Result<CapturedImage, CaptureError> {
+        let snapshot_id = self.next_snapshot_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(WorkerCommand::Snapshot {
+                snapshot_id,
                 target,
                 include_cursor,
                 reply_tx,
             })
             .map_err(|_| CaptureError::WorkerStopped)?;
-        reply_rx.await.map_err(|_| CaptureError::WorkerStopped)?
+
+        let mut cancel_guard = SnapshotCancelGuard {
+            snapshot_id,
+            cmd_tx: self.cmd_tx.clone(),
+            armed: true,
+        };
+
+        match tokio_timeout(timeout, reply_rx).await {
+            Ok(Ok(res)) => {
+                cancel_guard.disarm();
+                res
+            }
+            Ok(Err(_)) => {
+                cancel_guard.disarm();
+                Err(CaptureError::WorkerStopped)
+            }
+            Err(_) => {
+                // Dropping `cancel_guard` sends `WorkerCommand::CancelSnapshot` to tear down the
+                // compositor session and memfd pool cleanly.
+                Err(CaptureError::Timeout(timeout))
+            }
+        }
     }
 
     /// Convenience helper that starts a continuous capture session and returns its assigned
@@ -790,9 +866,13 @@ impl Drop for WaylandCaptureClient {
 
 enum WorkerCommand {
     Snapshot {
+        snapshot_id: u64,
         target: CaptureTarget,
         include_cursor: bool,
         reply_tx: oneshot::Sender<Result<CapturedImage, CaptureError>>,
+    },
+    CancelSnapshot {
+        snapshot_id: u64,
     },
     Session(CaptureSessionCommand),
     Shutdown,
@@ -918,25 +998,53 @@ struct ToplevelRecord {
 struct PendingConstraints {
     width: u32,
     height: u32,
-    shm_formats: Vec<wl_shm::Format>,
-    dmabuf_device: Option<u64>,
-    dmabuf_formats: Vec<DmabufFormatOffer>,
+    batch_shm_formats: Vec<wl_shm::Format>,
+    batch_dmabuf_device: Option<u64>,
+    batch_dmabuf_formats: Vec<DmabufFormatOffer>,
+    committed_shm_formats: Vec<wl_shm::Format>,
+    committed_dmabuf_device: Option<u64>,
+    committed_dmabuf_formats: Vec<DmabufFormatOffer>,
 }
 
 impl PendingConstraints {
-    fn reset_for_next_batch(&mut self) {
-        self.shm_formats.clear();
-        self.dmabuf_device = None;
-        self.dmabuf_formats.clear();
+    fn on_buffer_size(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
     }
 
-    fn snapshot(&self) -> SessionConstraints {
+    fn on_shm_format(&mut self, format: wl_shm::Format) {
+        if !self.batch_shm_formats.contains(&format) {
+            self.batch_shm_formats.push(format);
+        }
+    }
+
+    fn on_dmabuf_device(&mut self, device: Option<u64>) {
+        self.batch_dmabuf_device = device;
+    }
+
+    fn on_dmabuf_format(&mut self, offer: DmabufFormatOffer) {
+        self.batch_dmabuf_formats.push(offer);
+    }
+
+    /// Commits the accumulated constraint batch on `ext_image_copy_capture_session_v1::done`,
+    /// preserving dimensions and previously committed format lists across partial updates while
+    /// resetting per-batch buffers so full re-emissions never accumulate duplicate formats.
+    fn commit_done(&mut self) -> SessionConstraints {
+        if !self.batch_shm_formats.is_empty() {
+            self.committed_shm_formats = std::mem::take(&mut self.batch_shm_formats);
+        }
+        if self.batch_dmabuf_device.is_some() {
+            self.committed_dmabuf_device = self.batch_dmabuf_device.take();
+        }
+        if !self.batch_dmabuf_formats.is_empty() {
+            self.committed_dmabuf_formats = std::mem::take(&mut self.batch_dmabuf_formats);
+        }
         SessionConstraints {
             width: self.width,
             height: self.height,
-            shm_formats: self.shm_formats.clone(),
-            dmabuf_device: self.dmabuf_device,
-            dmabuf_formats: self.dmabuf_formats.clone(),
+            shm_formats: self.committed_shm_formats.clone(),
+            dmabuf_device: self.committed_dmabuf_device,
+            dmabuf_formats: self.committed_dmabuf_formats.clone(),
         }
     }
 }
@@ -959,6 +1067,7 @@ struct SnapshotCapture {
     source: ExtImageCaptureSourceV1,
     session: ExtImageCopyCaptureSessionV1,
     pending_constraints: PendingConstraints,
+    constraints: Option<SessionConstraints>,
     pool: Option<ShmBufferPool>,
     in_flight: Option<InFlightFrame>,
     retries: u8,
@@ -988,6 +1097,7 @@ struct CursorCaptureSubsession {
     constraints: Option<SessionConstraints>,
     pool: Option<ShmBufferPool>,
     in_flight: Option<InFlightFrame>,
+    retry_deadline: Option<TokioInstant>,
     state: CursorState,
     stopped: bool,
 }
@@ -1015,6 +1125,7 @@ struct ContinuousCaptureSession {
     preferred_format: Option<PixelFormat>,
     pool: Option<ShmBufferPool>,
     in_flight: Option<InFlightFrame>,
+    retry_deadline: Option<TokioInstant>,
     paused: bool,
     stopped: bool,
     event_tx: mpsc::UnboundedSender<CaptureSessionEvent>,
@@ -1023,6 +1134,7 @@ struct ContinuousCaptureSession {
 impl ContinuousCaptureSession {
     fn destroy(mut self, reason: Option<StopReason>) {
         self.stopped = true;
+        self.retry_deadline = None;
         if let Some(frame) = self.in_flight.take() {
             frame.destroy();
         }
@@ -1055,7 +1167,6 @@ struct CaptureClientState {
     capture_mgr: Option<ExtImageCopyCaptureManagerV1>,
     outputs: HashMap<u32, OutputRecord>,
     toplevels: Vec<ToplevelRecord>,
-    next_snapshot_id: u64,
     snapshots: HashMap<u64, SnapshotCapture>,
     sessions: HashMap<u64, ContinuousCaptureSession>,
 }
@@ -1075,7 +1186,6 @@ impl CaptureClientState {
             capture_mgr: None,
             outputs: HashMap::new(),
             toplevels: Vec::new(),
-            next_snapshot_id: 1,
             snapshots: HashMap::new(),
             sessions: HashMap::new(),
         }
@@ -1144,11 +1254,15 @@ impl CaptureClientState {
 
     fn start_snapshot(
         &mut self,
+        snapshot_id: u64,
         target: CaptureTarget,
         include_cursor: bool,
         reply_tx: oneshot::Sender<Result<CapturedImage, CaptureError>>,
         qh: &QueueHandle<Self>,
     ) {
+        if let Some(existing) = self.snapshots.remove(&snapshot_id) {
+            existing.finish(Err(CaptureError::Cancelled));
+        }
         let Some(ref capture_mgr) = self.capture_mgr else {
             let _ = reply_tx.send(Err(CaptureError::MissingGlobal(
                 "ext_image_copy_capture_manager_v1",
@@ -1167,8 +1281,6 @@ impl CaptureClientState {
             }
         };
 
-        let snapshot_id = self.next_snapshot_id;
-        self.next_snapshot_id = self.next_snapshot_id.saturating_add(1).max(1);
         let options = if include_cursor {
             CaptureOptions::PaintCursors
         } else {
@@ -1187,12 +1299,72 @@ impl CaptureClientState {
                 source,
                 session,
                 pending_constraints: PendingConstraints::default(),
+                constraints: None,
                 pool: None,
                 in_flight: None,
                 retries: 0,
                 reply_tx: Some(reply_tx),
             },
         );
+    }
+
+    fn cancel_snapshot(&mut self, snapshot_id: u64) {
+        if let Some(snap) = self.snapshots.remove(&snapshot_id) {
+            snap.finish(Err(CaptureError::Cancelled));
+        }
+    }
+
+    fn earliest_retry_deadline(&self) -> Option<TokioInstant> {
+        let mut earliest: Option<TokioInstant> = None;
+        for session in self.sessions.values() {
+            if session.paused || session.stopped {
+                continue;
+            }
+            if let Some(deadline) = session.retry_deadline {
+                earliest = Some(earliest.map_or(deadline, |cur| cur.min(deadline)));
+            }
+            if let Some(ref cursor) = session.cursor
+                && !cursor.stopped
+                && let Some(deadline) = cursor.retry_deadline
+            {
+                earliest = Some(earliest.map_or(deadline, |cur| cur.min(deadline)));
+            }
+        }
+        earliest
+    }
+
+    fn fire_due_retries(&mut self, now: TokioInstant, qh: &QueueHandle<Self>) {
+        let mut due_content = Vec::new();
+        let mut due_cursor = Vec::new();
+        for (&session_id, session) in &mut self.sessions {
+            if session.paused || session.stopped {
+                session.retry_deadline = None;
+                if let Some(ref mut cursor) = session.cursor {
+                    cursor.retry_deadline = None;
+                }
+                continue;
+            }
+            if let Some(deadline) = session.retry_deadline
+                && deadline <= now
+            {
+                session.retry_deadline = None;
+                due_content.push(session_id);
+            }
+            if let Some(ref mut cursor) = session.cursor
+                && !cursor.stopped
+                && let Some(deadline) = cursor.retry_deadline
+                && deadline <= now
+            {
+                cursor.retry_deadline = None;
+                due_cursor.push(session_id);
+            }
+        }
+        for session_id in due_content {
+            self.maybe_schedule_continuous_frame(session_id, qh);
+        }
+        for session_id in due_cursor {
+            self.maybe_schedule_cursor_frame(session_id, qh);
+        }
     }
 
     fn handle_session_command(&mut self, cmd: CaptureSessionCommand, qh: &QueueHandle<Self>) {
@@ -1246,6 +1418,7 @@ impl CaptureClientState {
                             constraints: None,
                             pool: None,
                             in_flight: None,
+                            retry_deadline: None,
                             state: CursorState::default(),
                             stopped: false,
                         }
@@ -1266,6 +1439,7 @@ impl CaptureClientState {
                         preferred_format: None,
                         pool: None,
                         in_flight: None,
+                        retry_deadline: None,
                         paused: start_paused,
                         stopped: false,
                         event_tx,
@@ -1275,11 +1449,19 @@ impl CaptureClientState {
             CaptureSessionCommand::Pause { session_id } => {
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.paused = true;
+                    session.retry_deadline = None;
+                    if let Some(ref mut cursor) = session.cursor {
+                        cursor.retry_deadline = None;
+                    }
                 }
             }
             CaptureSessionCommand::Resume { session_id } => {
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.paused = false;
+                    session.retry_deadline = None;
+                    if let Some(ref mut cursor) = session.cursor {
+                        cursor.retry_deadline = None;
+                    }
                 }
                 self.maybe_schedule_continuous_frame(session_id, qh);
                 self.maybe_schedule_cursor_frame(session_id, qh);
@@ -1348,10 +1530,12 @@ impl CaptureClientState {
         if snap.in_flight.is_some() {
             return;
         }
-        let width = snap.pending_constraints.width;
-        let height = snap.pending_constraints.height;
-        let Some(format) = Self::choose_shm_format(&snap.pending_constraints.shm_formats, None)
-        else {
+        let Some(ref constraints) = snap.constraints else {
+            return;
+        };
+        let width = constraints.width;
+        let height = constraints.height;
+        let Some(format) = Self::choose_shm_format(&constraints.shm_formats, None) else {
             if let Some(snap) = self.snapshots.remove(&snapshot_id) {
                 snap.finish(Err(CaptureError::Pool(PoolError::NoCompatibleFormat)));
             }
@@ -1376,12 +1560,27 @@ impl CaptureClientState {
         }
 
         let Some(ref mut pool) = snap.pool else {
+            if let Some(snap) = self.snapshots.remove(&snapshot_id) {
+                snap.finish(Err(CaptureError::CaptureFailed(
+                    "snapshot buffer pool missing after allocation".to_owned(),
+                )));
+            }
             return;
         };
         let Some(slot_index) = pool.acquire_for_capture() else {
+            if let Some(snap) = self.snapshots.remove(&snapshot_id) {
+                snap.finish(Err(CaptureError::CaptureFailed(
+                    "failed to acquire free snapshot buffer slot".to_owned(),
+                )));
+            }
             return;
         };
         let Some(slot) = pool.slot_mut(slot_index) else {
+            if let Some(snap) = self.snapshots.remove(&snapshot_id) {
+                snap.finish(Err(CaptureError::CaptureFailed(
+                    "acquired snapshot buffer slot was missing".to_owned(),
+                )));
+            }
             return;
         };
         let geom = slot.geometry();
@@ -1571,7 +1770,9 @@ impl CaptureClientState {
         if let Some(list) = self.foreign_list.take() {
             list.stop();
         }
-        if let Some(pointer) = self.pointer.take() {
+        if let Some(pointer) = self.pointer.take()
+            && pointer.version() >= 3
+        {
             pointer.release();
         }
         if let Some(seat) = self.seat.take()
@@ -1666,26 +1867,38 @@ fn run_wayland_worker(
                 state.teardown_all(StopReason::Disconnected);
                 break;
             }
-            if let Err(err) = conn.flush() {
-                let is_would_block =
-                    matches!(&err, WaylandError::Io(io_err) if io_err.kind() == io::ErrorKind::WouldBlock);
-                if !is_would_block {
+            let flush_pending = match conn.flush() {
+                Ok(()) => false,
+                Err(WaylandError::Io(io_err)) if io_err.kind() == io::ErrorKind::WouldBlock => true,
+                Err(err) => {
                     debug!(error = %err, "Wayland connection flush ended");
                     state.teardown_all(StopReason::Disconnected);
                     break;
                 }
-            }
+            };
 
             let Some(read_guard) = event_queue.prepare_read() else {
                 continue;
             };
 
+            let retry_deadline = state.earliest_retry_deadline();
+            let has_retry = retry_deadline.is_some();
+            let retry_target = retry_deadline.unwrap_or_else(TokioInstant::now);
+
             tokio::select! {
                 maybe_cmd = cmd_rx.recv() => {
                     drop(read_guard);
                     match maybe_cmd {
-                        Some(WorkerCommand::Snapshot { target, include_cursor, reply_tx }) => {
-                            state.start_snapshot(target, include_cursor, reply_tx, &qh);
+                        Some(WorkerCommand::Snapshot {
+                            snapshot_id,
+                            target,
+                            include_cursor,
+                            reply_tx,
+                        }) => {
+                            state.start_snapshot(snapshot_id, target, include_cursor, reply_tx, &qh);
+                        }
+                        Some(WorkerCommand::CancelSnapshot { snapshot_id }) => {
+                            state.cancel_snapshot(snapshot_id);
                         }
                         Some(WorkerCommand::Session(cmd)) => {
                             state.handle_session_command(cmd, &qh);
@@ -1693,6 +1906,40 @@ fn run_wayland_worker(
                         Some(WorkerCommand::Shutdown) | None => {
                             state.teardown_all(StopReason::Requested);
                             let _ = conn.flush();
+                            break;
+                        }
+                    }
+                }
+                () = sleep_until(retry_target), if has_retry => {
+                    drop(read_guard);
+                    state.fire_due_retries(TokioInstant::now(), &qh);
+                }
+                writable_res = async_stream.writable(), if flush_pending => {
+                    drop(read_guard);
+                    match writable_res {
+                        Ok(()) => {
+                            let flush_res = async_stream.try_io(Interest::WRITABLE, || {
+                                match conn.flush() {
+                                    Ok(()) => Ok(()),
+                                    Err(WaylandError::Io(io_err)) => Err(io_err),
+                                    Err(WaylandError::Protocol(proto_err)) => {
+                                        Err(io::Error::other(proto_err.to_string()))
+                                    }
+                                }
+                            });
+                            match flush_res {
+                                Ok(()) => {}
+                                Err(io_err) if io_err.kind() == io::ErrorKind::WouldBlock => {}
+                                Err(err) => {
+                                    debug!(error = %err, "Wayland socket flush ended");
+                                    state.teardown_all(StopReason::Disconnected);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Wayland UnixStream writable wait failed");
+                            state.teardown_all(StopReason::Disconnected);
                             break;
                         }
                     }
@@ -1979,7 +2226,9 @@ impl Dispatch<WlSeat, ()> for CaptureClientState {
                 if state.pointer.is_none() {
                     state.pointer = Some(seat.get_pointer(qh, ()));
                 }
-            } else if let Some(pointer) = state.pointer.take() {
+            } else if let Some(pointer) = state.pointer.take()
+                && pointer.version() >= 3
+            {
                 pointer.release();
             }
         }
@@ -2150,34 +2399,35 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, SessionDispatchKey> for CaptureClien
             SessionDispatchKey::Snapshot(snapshot_id) => match event {
                 ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
                     if let Some(snap) = state.snapshots.get_mut(&snapshot_id) {
-                        snap.pending_constraints.reset_for_next_batch();
-                        snap.pending_constraints.width = width;
-                        snap.pending_constraints.height = height;
+                        snap.pending_constraints.on_buffer_size(width, height);
                     }
                 }
                 ext_image_copy_capture_session_v1::Event::ShmFormat {
                     format: WEnum::Value(fmt),
                 } => {
                     if let Some(snap) = state.snapshots.get_mut(&snapshot_id) {
-                        snap.pending_constraints.shm_formats.push(fmt);
+                        snap.pending_constraints.on_shm_format(fmt);
                     }
                 }
                 ext_image_copy_capture_session_v1::Event::DmabufDevice { device } => {
                     if let Some(snap) = state.snapshots.get_mut(&snapshot_id) {
-                        snap.pending_constraints.dmabuf_device = decode_dmabuf_dev_t(&device);
+                        snap.pending_constraints
+                            .on_dmabuf_device(decode_dmabuf_dev_t(&device));
                     }
                 }
                 ext_image_copy_capture_session_v1::Event::DmabufFormat { format, modifiers } => {
                     if let Some(snap) = state.snapshots.get_mut(&snapshot_id) {
                         snap.pending_constraints
-                            .dmabuf_formats
-                            .push(DmabufFormatOffer {
+                            .on_dmabuf_format(DmabufFormatOffer {
                                 fourcc: format,
                                 modifiers: decode_dmabuf_modifiers(&modifiers),
                             });
                     }
                 }
                 ext_image_copy_capture_session_v1::Event::Done => {
+                    if let Some(snap) = state.snapshots.get_mut(&snapshot_id) {
+                        snap.constraints = Some(snap.pending_constraints.commit_done());
+                    }
                     state.schedule_snapshot_frame(snapshot_id, qh);
                 }
                 ext_image_copy_capture_session_v1::Event::Stopped => {
@@ -2192,29 +2442,28 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, SessionDispatchKey> for CaptureClien
             SessionDispatchKey::Continuous(session_id) => match event {
                 ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
                     if let Some(session) = state.sessions.get_mut(&session_id) {
-                        session.pending_constraints.reset_for_next_batch();
-                        session.pending_constraints.width = width;
-                        session.pending_constraints.height = height;
+                        session.pending_constraints.on_buffer_size(width, height);
                     }
                 }
                 ext_image_copy_capture_session_v1::Event::ShmFormat {
                     format: WEnum::Value(fmt),
                 } => {
                     if let Some(session) = state.sessions.get_mut(&session_id) {
-                        session.pending_constraints.shm_formats.push(fmt);
+                        session.pending_constraints.on_shm_format(fmt);
                     }
                 }
                 ext_image_copy_capture_session_v1::Event::DmabufDevice { device } => {
                     if let Some(session) = state.sessions.get_mut(&session_id) {
-                        session.pending_constraints.dmabuf_device = decode_dmabuf_dev_t(&device);
+                        session
+                            .pending_constraints
+                            .on_dmabuf_device(decode_dmabuf_dev_t(&device));
                     }
                 }
                 ext_image_copy_capture_session_v1::Event::DmabufFormat { format, modifiers } => {
                     if let Some(session) = state.sessions.get_mut(&session_id) {
                         session
                             .pending_constraints
-                            .dmabuf_formats
-                            .push(DmabufFormatOffer {
+                            .on_dmabuf_format(DmabufFormatOffer {
                                 fourcc: format,
                                 modifiers: decode_dmabuf_modifiers(&modifiers),
                             });
@@ -2222,7 +2471,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, SessionDispatchKey> for CaptureClien
                 }
                 ext_image_copy_capture_session_v1::Event::Done => {
                     if let Some(session) = state.sessions.get_mut(&session_id) {
-                        let constraints = session.pending_constraints.snapshot();
+                        let constraints = session.pending_constraints.commit_done();
                         session.constraints = Some(constraints.clone());
                         let _ = session
                             .event_tx
@@ -2242,9 +2491,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, SessionDispatchKey> for CaptureClien
                     if let Some(session) = state.sessions.get_mut(&session_id)
                         && let Some(ref mut cursor) = session.cursor
                     {
-                        cursor.pending_constraints.reset_for_next_batch();
-                        cursor.pending_constraints.width = width;
-                        cursor.pending_constraints.height = height;
+                        cursor.pending_constraints.on_buffer_size(width, height);
                     }
                 }
                 ext_image_copy_capture_session_v1::Event::ShmFormat {
@@ -2253,14 +2500,14 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, SessionDispatchKey> for CaptureClien
                     if let Some(session) = state.sessions.get_mut(&session_id)
                         && let Some(ref mut cursor) = session.cursor
                     {
-                        cursor.pending_constraints.shm_formats.push(fmt);
+                        cursor.pending_constraints.on_shm_format(fmt);
                     }
                 }
                 ext_image_copy_capture_session_v1::Event::Done => {
                     if let Some(session) = state.sessions.get_mut(&session_id)
                         && let Some(ref mut cursor) = session.cursor
                     {
-                        cursor.constraints = Some(cursor.pending_constraints.snapshot());
+                        cursor.constraints = Some(cursor.pending_constraints.commit_done());
                     }
                     state.maybe_schedule_cursor_frame(session_id, qh);
                 }
@@ -2269,6 +2516,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, SessionDispatchKey> for CaptureClien
                         && let Some(ref mut cursor) = session.cursor
                     {
                         cursor.stopped = true;
+                        cursor.retry_deadline = None;
                         cursor.state.visible = false;
                         cursor.state.bitmap_bytes = None;
                         let _ = session
@@ -2362,9 +2610,9 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameDispatchKey> for CaptureClientSta
                         snap.finish(result);
                     }
                 }
-                ext_image_copy_capture_frame_v1::Event::Failed {
-                    reason: WEnum::Value(reason),
-                } => {
+                ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
+                    let is_constraints =
+                        matches!(reason, WEnum::Value(FailureReason::BufferConstraints));
                     let should_retry = if let Some(snap) = state.snapshots.get_mut(&snapshot_id) {
                         if let Some(frame) = snap.in_flight.take() {
                             let slot_idx = frame.slot_index;
@@ -2373,9 +2621,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameDispatchKey> for CaptureClientSta
                                 let _ = pool.release_slot(slot_idx);
                             }
                         }
-                        if reason == FailureReason::BufferConstraints
-                            && snap.retries < MAX_SNAPSHOT_RETRIES
-                        {
+                        if is_constraints && snap.retries < MAX_SNAPSHOT_RETRIES {
                             snap.retries += 1;
                             true
                         } else {
@@ -2437,6 +2683,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameDispatchKey> for CaptureClientSta
                     if let Some(session) = state.sessions.get_mut(&session_id)
                         && let Some(frame) = session.in_flight.take()
                     {
+                        session.retry_deadline = None;
                         let slot_idx = frame.slot_index;
                         let transform = frame.transform;
                         let damage = frame.damage.clone();
@@ -2484,9 +2731,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameDispatchKey> for CaptureClientSta
                     }
                     state.maybe_schedule_continuous_frame(session_id, qh);
                 }
-                ext_image_copy_capture_frame_v1::Event::Failed {
-                    reason: WEnum::Value(reason),
-                } => {
+                ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
                     let mut should_stop = false;
                     let mut should_reschedule = false;
                     if let Some(session) = state.sessions.get_mut(&session_id)
@@ -2498,12 +2743,24 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameDispatchKey> for CaptureClientSta
                             let _ = pool.release_slot(slot_idx);
                         }
                         match reason {
-                            FailureReason::Stopped => should_stop = true,
-                            FailureReason::BufferConstraints => should_reschedule = true,
-                            _ => {
-                                // Unknown (e.g. session locked): wait for next Resume/constraints
-                                // update instead of tight-spinning.
-                                debug!(session_id, ?reason, "continuous capture frame failed");
+                            WEnum::Value(FailureReason::Stopped) => should_stop = true,
+                            WEnum::Value(FailureReason::BufferConstraints) => {
+                                session.retry_deadline = None;
+                                should_reschedule = true;
+                            }
+                            other => {
+                                // Unknown or future failure reason (e.g. session locked): schedule
+                                // a bounded backoff retry so capture resumes automatically on
+                                // unlock without tight-spinning.
+                                debug!(
+                                    session_id,
+                                    ?other,
+                                    "continuous capture frame failed; scheduling backoff retry"
+                                );
+                                if !session.paused && !session.stopped {
+                                    session.retry_deadline =
+                                        Some(TokioInstant::now() + UNKNOWN_FAILURE_RETRY_BACKOFF);
+                                }
                             }
                         }
                     }
@@ -2523,6 +2780,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameDispatchKey> for CaptureClientSta
                         && let Some(ref mut cursor) = session.cursor
                         && let Some(frame) = cursor.in_flight.take()
                     {
+                        cursor.retry_deadline = None;
                         let slot_idx = frame.slot_index;
                         frame.destroy();
                         if let Some(ref mut pool) = cursor.pool {
@@ -2547,9 +2805,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameDispatchKey> for CaptureClientSta
                     }
                     state.maybe_schedule_cursor_frame(session_id, qh);
                 }
-                ext_image_copy_capture_frame_v1::Event::Failed {
-                    reason: WEnum::Value(reason),
-                } => {
+                ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
                     let mut should_reschedule = false;
                     if let Some(session) = state.sessions.get_mut(&session_id)
                         && let Some(ref mut cursor) = session.cursor
@@ -2560,10 +2816,26 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameDispatchKey> for CaptureClientSta
                         if let Some(ref mut pool) = cursor.pool {
                             let _ = pool.release_slot(slot_idx);
                         }
-                        if reason == FailureReason::BufferConstraints {
-                            should_reschedule = true;
-                        } else if reason == FailureReason::Stopped {
-                            cursor.stopped = true;
+                        match reason {
+                            WEnum::Value(FailureReason::BufferConstraints) => {
+                                cursor.retry_deadline = None;
+                                should_reschedule = true;
+                            }
+                            WEnum::Value(FailureReason::Stopped) => {
+                                cursor.stopped = true;
+                                cursor.retry_deadline = None;
+                            }
+                            other => {
+                                debug!(
+                                    session_id,
+                                    ?other,
+                                    "cursor capture frame failed; scheduling backoff retry"
+                                );
+                                if !session.paused && !session.stopped && !cursor.stopped {
+                                    cursor.retry_deadline =
+                                        Some(TokioInstant::now() + UNKNOWN_FAILURE_RETRY_BACKOFF);
+                                }
+                            }
                         }
                     }
                     if should_reschedule {
@@ -2794,5 +3066,54 @@ mod tests {
             combine_presentation_time_ns(1, 0, 5),
             (1_u64 << 32) * 1_000_000_000 + 5
         );
+    }
+
+    #[test]
+    fn pending_constraints_handles_reordered_events_and_partial_updates() {
+        use wayland_client::protocol::wl_shm;
+
+        use super::PendingConstraints;
+        use crate::dmabuf_pool::{DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XRGB8888, DmabufFormatOffer};
+
+        let mut pending = PendingConstraints::default();
+
+        // 1. shm_format and dmabuf events arrive BEFORE buffer_size: all must be retained on done.
+        pending.on_shm_format(wl_shm::Format::Argb8888);
+        pending.on_shm_format(wl_shm::Format::Xrgb8888);
+        pending.on_dmabuf_device(Some(0xe280));
+        pending.on_dmabuf_format(DmabufFormatOffer {
+            fourcc: DRM_FORMAT_XRGB8888,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        });
+        pending.on_buffer_size(1920, 1080);
+
+        let first = pending.commit_done();
+        assert_eq!((first.width, first.height), (1920, 1080));
+        assert_eq!(
+            first.shm_formats,
+            vec![wl_shm::Format::Argb8888, wl_shm::Format::Xrgb8888]
+        );
+        assert_eq!(first.dmabuf_device, Some(0xe280));
+        assert_eq!(first.dmabuf_formats.len(), 1);
+
+        // 2. Partial update (only buffer_size + done) preserves previously committed formats
+        // without duplicating them.
+        pending.on_buffer_size(1280, 720);
+        let partial = pending.commit_done();
+        assert_eq!((partial.width, partial.height), (1280, 720));
+        assert_eq!(
+            partial.shm_formats,
+            vec![wl_shm::Format::Argb8888, wl_shm::Format::Xrgb8888]
+        );
+        assert_eq!(partial.dmabuf_device, Some(0xe280));
+        assert_eq!(partial.dmabuf_formats.len(), 1);
+
+        // 3. Full resize re-emission replaces format lists cleanly without duplicates.
+        pending.on_buffer_size(2560, 1440);
+        pending.on_shm_format(wl_shm::Format::Xrgb8888);
+        pending.on_shm_format(wl_shm::Format::Xrgb8888);
+        let full = pending.commit_done();
+        assert_eq!((full.width, full.height), (2560, 1440));
+        assert_eq!(full.shm_formats, vec![wl_shm::Format::Xrgb8888]);
     }
 }

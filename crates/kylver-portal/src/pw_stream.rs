@@ -11,9 +11,9 @@
 //!
 //! The only `unsafe` blocks in the entire `kylver-portal` crate are tightly quarantined inside
 //! small single-operation FFI helper functions in this module where `pipewire` 0.8 / `libspa` 0.8
-//! do not expose safe wrappers for `pw_stream_dequeue_buffer`/`pw_stream_queue_buffer`, mutable
-//! `spa_data.fd` fields, and `spa_buffer.metas` (`SPA_META_Header`, `SPA_META_VideoDamage`,
-//! `SPA_META_Cursor`).
+//! do not expose safe wrappers for `pw_stream_dequeue_buffer`/`pw_stream_queue_buffer`,
+//! `pw_stream_is_driving`/`pw_stream_trigger_process`, mapped `spa_data.data`, and
+//! `spa_buffer.metas` (`SPA_META_Header`, `SPA_META_VideoDamage`, `SPA_META_Cursor`).
 
 use std::{
     cell::RefCell,
@@ -22,10 +22,7 @@ use std::{
     fs::File,
     io::Cursor,
     mem::{align_of, size_of},
-    os::{
-        fd::{AsRawFd, OwnedFd},
-        unix::fs::FileExt,
-    },
+    os::{fd::OwnedFd, unix::fs::FileExt},
     ptr::{self, NonNull},
     rc::Rc,
     sync::Mutex,
@@ -39,7 +36,6 @@ use pipewire::{
     main_loop::MainLoop,
     properties::Properties,
     spa::{
-        self,
         buffer::DataType,
         param::{
             ParamType,
@@ -63,7 +59,7 @@ use tracing::{debug, warn};
 use crate::{
     dmabuf_pool::{
         BufferAllocationKind, DEFAULT_POOL_SLOTS, DRM_FORMAT_MOD_INVALID, DmabufFormatOffer,
-        PixelFormat, PoolError, compute_frame_geometry,
+        PixelFormat, PoolError, compute_frame_geometry, intersect_modifiers,
     },
     wayland_capture::{CursorMode, CursorState, DamageRect},
 };
@@ -347,9 +343,12 @@ pub struct ParsedVideoFormat {
     pub framerate_num: u32,
     /// Negotiated framerate denominator.
     pub framerate_denom: u32,
-    /// Negotiated 64-bit DRM format modifier when DMA-BUF was chosen (`None` for SHM).
+    /// Primary (or fixated) 64-bit DRM format modifier when DMA-BUF was chosen (`None` for SHM).
     pub modifier: Option<u64>,
-    /// Whether `SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED` was set by PipeWire.
+    /// All intersected 64-bit DRM format modifiers carried on `SPA_FORMAT_VIDEO_modifier`.
+    pub modifiers: Vec<u64>,
+    /// Whether `SPA_POD_PROP_FLAG_DONT_FIXATE` (or `SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED`)
+    /// requires a follow-up fixated `EnumFormat` update before announcing buffers.
     pub modifier_fixation_required: bool,
 }
 
@@ -461,6 +460,34 @@ pub fn clamp_damage_rects(
     clamped
 }
 
+/// Computes effective `SPA_META_VideoDamage` rectangles for a valid frame: clamps supplied damage
+/// rectangles via [`clamp_damage_rects`], and falls back to full-frame damage
+/// `(0, 0, frame_width, frame_height)` when `rects` is empty so consumers never misinterpret an
+/// empty damage list as a zero-change frame.
+#[must_use]
+pub fn effective_damage_rects(
+    rects: &[DamageRect],
+    frame_width: u32,
+    frame_height: u32,
+) -> Vec<DamageRect> {
+    if rects.is_empty() {
+        if frame_width > 0
+            && frame_height > 0
+            && let (Ok(width), Ok(height)) =
+                (i32::try_from(frame_width), i32::try_from(frame_height))
+        {
+            return vec![DamageRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }];
+        }
+        return Vec::new();
+    }
+    clamp_damage_rects(rects, frame_width, frame_height)
+}
+
 fn serialize_pod_object(object: &Object) -> Result<Vec<u8>, PwError> {
     let mut cursor = Cursor::new(Vec::new());
     PodSerializer::serialize(&mut cursor, &Value::Object(object.clone()))
@@ -494,92 +521,75 @@ fn framerate_properties(max_refresh_hz: u32) -> [Property; 2] {
     [framerate, max_framerate]
 }
 
-/// Builds serialized `SPA_TYPE_OBJECT_Format` (`ParamType::EnumFormat`) pods for a ScreenCast
-/// stream:
-///
-/// 1. Preferred DMA-BUF format pods (one per supported [`DmabufFormatOffer`]) carrying
-///    `SPA_FORMAT_VIDEO_modifier` with `SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE`.
-/// 2. An SHM (`SPA_DATA_MemFd`) fallback format pod advertising `BGRx`, `BGRA`, and `RGBA` without
-///    `SPA_FORMAT_VIDEO_modifier`.
-pub fn build_video_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwError> {
-    if cfg.width == 0 || cfg.height == 0 {
-        return Err(PwError::Pool(PoolError::InvalidGeometry {
-            width: cfg.width,
-            height: cfg.height,
-            reason: "video format pod dimensions must be non-zero",
-        }));
-    }
-
-    let size = Rectangle {
-        width: cfg.width,
-        height: cfg.height,
+fn build_dmabuf_format_pod(
+    size: Rectangle,
+    spa_fmt: VideoFormat,
+    modifiers: &[u64],
+    allow_dont_fixate: bool,
+    fr_props: &[Property; 2],
+) -> Result<Vec<u8>, PwError> {
+    let mod_values: Vec<i64> = if modifiers.is_empty() {
+        vec![DRM_FORMAT_MOD_INVALID as i64]
+    } else {
+        modifiers.iter().map(|&m| m as i64).collect()
     };
-    let max_hz = cfg.effective_max_refresh_hz();
-    let [fr_prop, max_fr_prop] = framerate_properties(max_hz);
-    let dont_fixate = PropertyFlags::MANDATORY
-        | PropertyFlags::from_bits_retain(spa_sys::SPA_POD_PROP_FLAG_DONT_FIXATE);
 
-    let mut pods = Vec::new();
-
-    // 1. Preferred DMA-BUF format pods with SPA_FORMAT_VIDEO_modifier + DONT_FIXATE.
-    for offer in &cfg.dmabuf_formats {
-        let Some(pixel_fmt) = PixelFormat::from_fourcc(offer.fourcc) else {
-            continue;
-        };
-        let spa_fmt = pixel_fmt.to_spa_video_format();
-        let modifiers: Vec<i64> = if offer.modifiers.is_empty() {
-            vec![DRM_FORMAT_MOD_INVALID as i64]
-        } else {
-            offer.modifiers.iter().map(|&m| m as i64).collect()
-        };
-
-        let modifier_value = if modifiers.len() == 1 {
-            Value::Long(modifiers[0])
-        } else {
-            Value::Choice(ChoiceValue::Long(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Enum {
-                    default: modifiers[0],
-                    alternatives: modifiers,
-                },
-            )))
-        };
-
-        let obj = Object {
-            type_: SpaTypes::ObjectParamFormat.as_raw(),
-            id: ParamType::EnumFormat.as_raw(),
-            properties: vec![
-                Property::new(
-                    FormatProperties::MediaType.as_raw(),
-                    Value::Id(Id(MediaType::Video.as_raw())),
-                ),
-                Property::new(
-                    FormatProperties::MediaSubtype.as_raw(),
-                    Value::Id(Id(MediaSubtype::Raw.as_raw())),
-                ),
-                Property::new(
-                    FormatProperties::VideoFormat.as_raw(),
-                    Value::Id(Id(spa_fmt.as_raw())),
-                ),
-                Property {
-                    key: FormatProperties::VideoModifier.as_raw(),
-                    flags: dont_fixate,
-                    value: modifier_value,
-                },
-                Property::new(FormatProperties::VideoSize.as_raw(), Value::Rectangle(size)),
-                fr_prop.clone(),
-                max_fr_prop.clone(),
-            ],
-        };
-        pods.push(serialize_pod_object(&obj)?);
+    let mut modifier_flags = PropertyFlags::MANDATORY;
+    if allow_dont_fixate && mod_values.len() > 1 {
+        modifier_flags |= PropertyFlags::from_bits_retain(spa_sys::SPA_POD_PROP_FLAG_DONT_FIXATE);
     }
 
-    // 2. SHM / MemFd fallback pod (BGRx, BGRA, RGBA).
-    let shm_formats: Vec<VideoFormat> = if cfg.shm_formats.is_empty() {
+    let modifier_value = if mod_values.len() == 1 {
+        Value::Long(mod_values[0])
+    } else {
+        Value::Choice(ChoiceValue::Long(Choice(
+            ChoiceFlags::empty(),
+            ChoiceEnum::Enum {
+                default: mod_values[0],
+                alternatives: mod_values,
+            },
+        )))
+    };
+
+    let obj = Object {
+        type_: SpaTypes::ObjectParamFormat.as_raw(),
+        id: ParamType::EnumFormat.as_raw(),
+        properties: vec![
+            Property::new(
+                FormatProperties::MediaType.as_raw(),
+                Value::Id(Id(MediaType::Video.as_raw())),
+            ),
+            Property::new(
+                FormatProperties::MediaSubtype.as_raw(),
+                Value::Id(Id(MediaSubtype::Raw.as_raw())),
+            ),
+            Property::new(
+                FormatProperties::VideoFormat.as_raw(),
+                Value::Id(Id(spa_fmt.as_raw())),
+            ),
+            Property {
+                key: FormatProperties::VideoModifier.as_raw(),
+                flags: modifier_flags,
+                value: modifier_value,
+            },
+            Property::new(FormatProperties::VideoSize.as_raw(), Value::Rectangle(size)),
+            fr_props[0].clone(),
+            fr_props[1].clone(),
+        ],
+    };
+    serialize_pod_object(&obj)
+}
+
+fn build_shm_format_pod(
+    size: Rectangle,
+    shm_formats_cfg: &[PixelFormat],
+    fr_props: &[Property; 2],
+) -> Result<Vec<u8>, PwError> {
+    let shm_formats: Vec<VideoFormat> = if shm_formats_cfg.is_empty() {
         vec![VideoFormat::BGRx, VideoFormat::BGRA, VideoFormat::RGBA]
     } else {
         let mut unique = Vec::new();
-        for &fmt in &cfg.shm_formats {
+        for &fmt in shm_formats_cfg {
             let spa_fmt = fmt.to_spa_video_format();
             if !unique.contains(&spa_fmt) {
                 unique.push(spa_fmt);
@@ -614,16 +624,109 @@ pub fn build_video_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwErr
             ),
             Property::new(FormatProperties::VideoFormat.as_raw(), format_value),
             Property::new(FormatProperties::VideoSize.as_raw(), Value::Rectangle(size)),
-            fr_prop,
-            max_fr_prop,
+            fr_props[0].clone(),
+            fr_props[1].clone(),
         ],
     };
-    pods.push(serialize_pod_object(&shm_obj)?);
+    serialize_pod_object(&shm_obj)
+}
 
+/// Builds serialized `SPA_TYPE_OBJECT_Format` (`ParamType::EnumFormat`) pods for a ScreenCast
+/// stream:
+///
+/// 1. Preferred DMA-BUF format pods (one per supported [`DmabufFormatOffer`]) carrying
+///    `SPA_FORMAT_VIDEO_modifier` with `SPA_POD_PROP_FLAG_MANDATORY` (and
+///    `SPA_POD_PROP_FLAG_DONT_FIXATE` only when advertising multiple candidate modifiers).
+///    Callers should populate [`StreamConfig::dmabuf_formats`] only when DMA-BUF capture buffers
+///    will actually be produced by the stream.
+/// 2. An SHM (`SPA_DATA_MemFd` / `SPA_DATA_MemPtr`) fallback format pod advertising `BGRx`,
+///    `BGRA`, and `RGBA` without `SPA_FORMAT_VIDEO_modifier`.
+pub fn build_video_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwError> {
+    if cfg.width == 0 || cfg.height == 0 {
+        return Err(PwError::Pool(PoolError::InvalidGeometry {
+            width: cfg.width,
+            height: cfg.height,
+            reason: "video format pod dimensions must be non-zero",
+        }));
+    }
+
+    let size = Rectangle {
+        width: cfg.width,
+        height: cfg.height,
+    };
+    let fr_props = framerate_properties(cfg.effective_max_refresh_hz());
+    let mut pods = Vec::new();
+
+    for offer in &cfg.dmabuf_formats {
+        let Some(pixel_fmt) = PixelFormat::from_fourcc(offer.fourcc) else {
+            continue;
+        };
+        let spa_fmt = pixel_fmt.to_spa_video_format();
+        pods.push(build_dmabuf_format_pod(
+            size,
+            spa_fmt,
+            &offer.modifiers,
+            true,
+            &fr_props,
+        )?);
+    }
+
+    pods.push(build_shm_format_pod(size, &cfg.shm_formats, &fr_props)?);
     Ok(pods)
 }
 
-/// Parses a `SPA_TYPE_OBJECT_Format` pod (either a fixated `ParamType::Format` from PipeWire
+/// Builds step-2 fixated `SPA_TYPE_OBJECT_Format` (`ParamType::EnumFormat`) pods after PipeWire
+/// delivers an unfixated (`SPA_POD_PROP_FLAG_DONT_FIXATE`) format in `param_changed`.
+///
+/// Intersects `negotiated.modifiers` against `cfg.dmabuf_formats` for `negotiated.format`; if a
+/// compatible modifier exists, returns `(Some(chosen_modifier), [fixated_dmabuf_pod, shm_pod])`
+/// with `DONT_FIXATE` omitted on the fixated pod. Otherwise returns `(None, [shm_pod])` so
+/// PipeWire cleanly falls back to SHM.
+pub fn build_fixated_format_pods(
+    cfg: &StreamConfig,
+    negotiated: &ParsedVideoFormat,
+) -> Result<(Option<u64>, Vec<Vec<u8>>), PwError> {
+    if negotiated.width == 0 || negotiated.height == 0 {
+        return Err(PwError::Pool(PoolError::InvalidGeometry {
+            width: negotiated.width,
+            height: negotiated.height,
+            reason: "fixated format dimensions must be non-zero",
+        }));
+    }
+
+    let size = Rectangle {
+        width: negotiated.width,
+        height: negotiated.height,
+    };
+    let fr_props = framerate_properties(cfg.effective_max_refresh_hz());
+    let fourcc = negotiated.format.to_fourcc();
+
+    let chosen_modifier = cfg
+        .dmabuf_formats
+        .iter()
+        .find(|offer| offer.fourcc == fourcc)
+        .and_then(|offer| {
+            intersect_modifiers(&offer.modifiers, &negotiated.modifiers)
+                .into_iter()
+                .next()
+        });
+
+    let mut pods = Vec::with_capacity(2);
+    if let Some(modifier) = chosen_modifier {
+        pods.push(build_dmabuf_format_pod(
+            size,
+            negotiated.format.to_spa_video_format(),
+            &[modifier],
+            false,
+            &fr_props,
+        )?);
+    }
+    pods.push(build_shm_format_pod(size, &cfg.shm_formats, &fr_props)?);
+
+    Ok((chosen_modifier, pods))
+}
+
+/// Parses a `SPA_TYPE_OBJECT_Format` pod (either a `ParamType::Format` from PipeWire
 /// `param_changed` or a serialized `ParamType::EnumFormat` pod) into [`ParsedVideoFormat`].
 pub fn parse_video_format_pod(pod: &Pod) -> Result<ParsedVideoFormat, PwError> {
     let mut info = VideoInfoRaw::new();
@@ -659,7 +762,9 @@ pub fn parse_video_format_pod(pod: &Pod) -> Result<ParsedVideoFormat, PwError> {
     } else {
         Fraction { num: 0, denom: 1 }
     };
-    let mut modifier: Option<u64> = None;
+    let mut modifiers: Vec<u64> = Vec::new();
+    let mut prop_dont_fixate = false;
+    let dont_fixate_flag = PropertyFlags::from_bits_retain(spa_sys::SPA_POD_PROP_FLAG_DONT_FIXATE);
 
     for prop in &obj.properties {
         let key = prop.key;
@@ -684,7 +789,11 @@ pub fn parse_video_format_pod(pod: &Pod) -> Result<ParsedVideoFormat, PwError> {
                 framerate = fr;
             }
         } else if key == FormatProperties::VideoModifier.as_raw() {
-            modifier = extract_long_value(&prop.value).map(|v| v as u64);
+            prop_dont_fixate = prop.flags.contains(dont_fixate_flag);
+            modifiers = extract_long_values(&prop.value)
+                .into_iter()
+                .map(|v| v as u64)
+                .collect();
         }
     }
 
@@ -709,11 +818,13 @@ pub fn parse_video_format_pod(pod: &Pod) -> Result<ParsedVideoFormat, PwError> {
     }
 
     let raw_flags = info.as_raw().flags;
-    let modifier_fixation_required =
-        (raw_flags & spa_sys::SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED) != 0;
-    if parsed_by_spa && (raw_flags & spa_sys::SPA_VIDEO_FLAG_MODIFIER) != 0 && modifier.is_none() {
-        modifier = Some(info.modifier());
+    if parsed_by_spa && (raw_flags & spa_sys::SPA_VIDEO_FLAG_MODIFIER) != 0 && modifiers.is_empty()
+    {
+        modifiers.push(info.modifier());
     }
+    let modifier = modifiers.first().copied();
+    let modifier_fixation_required =
+        prop_dont_fixate || (raw_flags & spa_sys::SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED) != 0;
 
     Ok(ParsedVideoFormat {
         format,
@@ -722,6 +833,7 @@ pub fn parse_video_format_pod(pod: &Pod) -> Result<ParsedVideoFormat, PwError> {
         framerate_num: framerate.num,
         framerate_denom: framerate.denom,
         modifier,
+        modifiers,
         modifier_fixation_required,
     })
 }
@@ -740,17 +852,38 @@ fn extract_id_value(value: &Value) -> Option<u32> {
     }
 }
 
-fn extract_long_value(value: &Value) -> Option<i64> {
+fn extract_long_values(value: &Value) -> Vec<i64> {
     match value {
-        Value::Long(v) => Some(*v),
+        Value::Long(v) => vec![*v],
         Value::Choice(ChoiceValue::Long(Choice(_, choice_enum))) => match choice_enum {
             ChoiceEnum::None(v)
-            | ChoiceEnum::Enum { default: v, .. }
-            | ChoiceEnum::Flags { default: v, .. }
             | ChoiceEnum::Range { default: v, .. }
-            | ChoiceEnum::Step { default: v, .. } => Some(*v),
+            | ChoiceEnum::Step { default: v, .. } => vec![*v],
+            ChoiceEnum::Enum {
+                default,
+                alternatives,
+            } => {
+                let mut out = Vec::with_capacity(alternatives.len().saturating_add(1));
+                out.push(*default);
+                for &alt in alternatives {
+                    if !out.contains(&alt) {
+                        out.push(alt);
+                    }
+                }
+                out
+            }
+            ChoiceEnum::Flags { default, flags } => {
+                let mut out = Vec::with_capacity(flags.len().saturating_add(1));
+                out.push(*default);
+                for &flag in flags {
+                    if !out.contains(&flag) {
+                        out.push(flag);
+                    }
+                }
+                out
+            }
         },
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
@@ -1108,42 +1241,13 @@ impl Drop for PwStreamEngine {
     }
 }
 
-struct InFlightBufferLease {
-    _fd: Option<OwnedFd>,
-    pool_generation: u64,
-    slot_index: usize,
-}
-
 struct SharedStreamState {
     stream_id: u64,
     config: StreamConfig,
     lifecycle: StreamStateMachine,
     negotiated: Option<ParsedVideoFormat>,
     seq: u64,
-    in_flight: HashMap<usize, InFlightBufferLease>,
     event_tx: mpsc::UnboundedSender<PwStreamEvent>,
-}
-
-impl SharedStreamState {
-    fn release_lease(&mut self, buf_key: usize) {
-        if let Some(lease) = self.in_flight.remove(&buf_key) {
-            let _ = self.event_tx.send(PwStreamEvent::FrameConsumed {
-                stream_id: self.stream_id,
-                pool_generation: lease.pool_generation,
-                slot_index: lease.slot_index,
-            });
-        }
-    }
-
-    fn release_all_leases(&mut self) {
-        for (_, lease) in self.in_flight.drain() {
-            let _ = self.event_tx.send(PwStreamEvent::FrameConsumed {
-                stream_id: self.stream_id,
-                pool_generation: lease.pool_generation,
-                slot_index: lease.slot_index,
-            });
-        }
-    }
 }
 
 struct ActivePwStream {
@@ -1156,7 +1260,7 @@ impl ActivePwStream {
     fn destroy(self) {
         let _ = self.stream.disconnect();
         let mut shared = self.shared.borrow_mut();
-        shared.release_all_leases();
+        shared.negotiated = None;
         let transition = shared.lifecycle.mark_destroyed();
         if let Some(pacing) = transition.pacing_change {
             let _ = shared.event_tx.send(PwStreamEvent::PacingChanged {
@@ -1272,7 +1376,6 @@ fn handle_create_stream(
         lifecycle: StreamStateMachine::new(),
         negotiated: None,
         seq: 0,
-        in_flight: HashMap::new(),
         event_tx: event_tx.clone(),
     }));
 
@@ -1306,6 +1409,7 @@ fn handle_create_stream(
                 return;
             }
             let Some(pod) = maybe_pod else {
+                user_data.borrow_mut().negotiated = None;
                 return;
             };
             let parsed = match parse_video_format_pod(pod) {
@@ -1316,11 +1420,44 @@ fn handle_create_stream(
                 }
             };
 
-            let (cursor_mode, stream_id, event_tx) = {
-                let mut st = user_data.borrow_mut();
-                st.negotiated = Some(parsed.clone());
-                (st.config.cursor_mode, st.stream_id, st.event_tx.clone())
+            let (cfg_snapshot, stream_id, event_tx) = {
+                let st = user_data.borrow();
+                (st.config.clone(), st.stream_id, st.event_tx.clone())
             };
+
+            // Step 1 of two-step DRM modifier negotiation: if PipeWire returned an unfixated
+            // modifier set (SPA_POD_PROP_FLAG_DONT_FIXATE), select a concrete modifier (or fall
+            // back to SHM) and update EnumFormat WITHOUT DONT_FIXATE before announcing buffers.
+            if parsed.modifier_fixation_required {
+                match build_fixated_format_pods(&cfg_snapshot, &parsed) {
+                    Ok((chosen_mod, fixated_pods)) => {
+                        let mut pod_refs: Vec<&Pod> = fixated_pods
+                            .iter()
+                            .filter_map(|bytes| Pod::from_bytes(bytes))
+                            .collect();
+                        if !pod_refs.is_empty()
+                            && let Err(err) = stream_ref.update_params(&mut pod_refs)
+                        {
+                            warn!(
+                                stream_id,
+                                ?chosen_mod,
+                                error = %err,
+                                "pw_stream_update_params failed during modifier fixation"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            stream_id,
+                            error = %err,
+                            "failed to build fixated format pods during modifier negotiation"
+                        );
+                    }
+                }
+                return;
+            }
+
+            user_data.borrow_mut().negotiated = Some(parsed.clone());
 
             let is_dmabuf = parsed.modifier.is_some();
             let allocation = match parsed.modifier {
@@ -1339,7 +1476,7 @@ fn handle_create_stream(
             ) {
                 param_bytes.push(buf_pod);
             }
-            if let Ok(meta_pods) = build_param_meta_pods(cursor_mode) {
+            if let Ok(meta_pods) = build_param_meta_pods(cfg_snapshot.cursor_mode) {
                 param_bytes.extend(meta_pods);
             }
 
@@ -1359,12 +1496,6 @@ fn handle_create_stream(
                 allocation,
             });
         })
-        .remove_buffer(|_stream_ref, user_data, raw_buf| {
-            if !raw_buf.is_null() {
-                let key = raw_buf as usize;
-                user_data.borrow_mut().release_lease(key);
-            }
-        })
         .register()
     {
         Ok(l) => l,
@@ -1381,7 +1512,15 @@ fn handle_create_stream(
         .iter()
         .filter_map(|bytes| Pod::from_bytes(bytes))
         .collect();
-    if let Err(err) = stream.connect(Direction::Output, None, StreamFlags::DRIVER, &mut pod_refs) {
+    // Connect with DRIVER | MAP_BUFFERS so PipeWire allocates SHM/MemFd/MemPtr buffers, shares
+    // each buffer's constant FD once with consumers during negotiation, and maps `spa_data.data`
+    // for zero-FD-churn population.
+    if let Err(err) = stream.connect(
+        Direction::Output,
+        None,
+        StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS,
+        &mut pod_refs,
+    ) {
         let _ = event_tx.send(PwStreamEvent::Error {
             stream_id,
             message: format!("pw_stream_connect failed: {err}"),
@@ -1424,6 +1563,24 @@ fn handle_update_params(
     }
 }
 
+fn extract_frame_bytes(payload: &PwFramePayload) -> Option<Vec<u8>> {
+    match payload {
+        PwFramePayload::MemFd { fd, byte_size } => {
+            let dup = fd.try_clone().ok()?;
+            let file = File::from(dup);
+            let mut bytes = vec![0_u8; *byte_size];
+            file.read_exact_at(&mut bytes, 0).ok()?;
+            Some(bytes)
+        }
+        PwFramePayload::Pixels(bytes) => Some(bytes.clone()),
+        PwFramePayload::DmaBuf { .. } => {
+            // DMA-BUF buffers cannot be populated via MAP_BUFFERS CPU copy; callers should only
+            // advertise DMA-BUF formats when a GPU allocator + ALLOC_BUFFERS buffer hook is wired.
+            None
+        }
+    }
+}
+
 fn handle_push_frame(
     streams: &mut HashMap<u64, ActivePwStream>,
     stream_id: u64,
@@ -1433,7 +1590,7 @@ fn handle_push_frame(
         return;
     };
 
-    let Some(raw_pw_buf) = ffi::dequeue_buffer(&active.stream) else {
+    let Some(mut pw_buf) = ffi::DequeuedBuffer::dequeue(&active.stream) else {
         // No buffer available from PipeWire; immediately release the capture slot so capture does
         // not stall.
         let shared = active.shared.borrow();
@@ -1445,68 +1602,28 @@ fn handle_push_frame(
         return;
     };
 
-    let buf_key = raw_pw_buf.as_ptr() as usize;
     let seq = {
         let mut shared = active.shared.borrow_mut();
-        // PipeWire recycled this pw_buffer: release any previous FD / capture slot bound to it.
-        shared.release_lease(buf_key);
         shared.seq = shared.seq.saturating_add(1);
         shared.seq
     };
 
-    let mut held_fd: Option<OwnedFd> = None;
-    let mut populated = false;
-
-    if let Some(spa_buf) = ffi::pw_buffer_spa_buffer(raw_pw_buf) {
-        if let Some(datas) = ffi::spa_buffer_datas_mut(spa_buf)
-            && let Some(plane) = datas.first_mut()
-        {
-            populated = populate_spa_data_plane(plane, &frame, &mut held_fd);
-        }
-
-        if let Some(metas) = ffi::spa_buffer_metas(spa_buf) {
-            let clamped_damage = clamp_damage_rects(&frame.damage, frame.width, frame.height);
-            for meta in metas {
-                if meta.type_ == spa_sys::SPA_META_Header {
-                    let header = spa_sys::spa_meta_header {
-                        flags: 0,
-                        offset: 0,
-                        pts: frame.pts_ns,
-                        dts_offset: 0,
-                        seq,
-                    };
-                    ffi::write_meta_header(meta.data, meta.size as usize, header);
-                } else if meta.type_ == spa_sys::SPA_META_VideoDamage {
-                    ffi::write_meta_damage_regions(meta.data, meta.size as usize, &clamped_damage);
-                } else if meta.type_ == spa_sys::SPA_META_Cursor
-                    && let Some(ref cursor) = frame.cursor
-                {
-                    ffi::write_meta_cursor(meta.data, meta.size as usize, cursor);
-                }
-            }
-        }
-    }
+    let stride_i32 = i32::try_from(frame.stride).unwrap_or(i32::MAX);
+    let populated = extract_frame_bytes(&frame.payload)
+        .is_some_and(|bytes| pw_buf.populate_primary_plane_from_bytes(&bytes, stride_i32));
 
     if populated {
-        if held_fd.is_some() {
-            active.shared.borrow_mut().in_flight.insert(
-                buf_key,
-                InFlightBufferLease {
-                    _fd: held_fd,
-                    pool_generation: frame.pool_generation,
-                    slot_index: frame.slot_index,
-                },
-            );
-        } else {
-            // Bytes were copied into a PipeWire-owned MemPtr buffer; the capture slot is free now.
-            let shared = active.shared.borrow();
-            let _ = shared.event_tx.send(PwStreamEvent::FrameConsumed {
-                stream_id,
-                pool_generation: frame.pool_generation,
-                slot_index: frame.slot_index,
-            });
-        }
+        let damage = effective_damage_rects(&frame.damage, frame.width, frame.height);
+        pw_buf.write_metas(frame.pts_ns, seq, &damage, frame.cursor.as_ref());
     } else {
+        pw_buf.mark_primary_plane_corrupted();
+    }
+
+    pw_buf.queue();
+
+    // Pixels were copied into PipeWire's mapped buffer (or dropped on error); release the capture
+    // slot immediately so Wayland capture can reuse it.
+    {
         let shared = active.shared.borrow();
         let _ = shared.event_tx.send(PwStreamEvent::FrameConsumed {
             stream_id,
@@ -1515,279 +1632,448 @@ fn handle_push_frame(
         });
     }
 
-    ffi::queue_buffer(&active.stream, raw_pw_buf);
-}
-
-fn populate_spa_data_plane(
-    plane: &mut spa_sys::spa_data,
-    frame: &PwVideoFrame,
-    held_fd: &mut Option<OwnedFd>,
-) -> bool {
-    let stride_i32 = i32::try_from(frame.stride).unwrap_or(i32::MAX);
-    match &frame.payload {
-        PwFramePayload::MemFd { fd, byte_size } => {
-            if plane.type_ == DataType::MemPtr.as_raw() && !plane.data.is_null() {
-                let copy_len = (*byte_size).min(plane.maxsize as usize);
-                if let Ok(dup) = fd.try_clone() {
-                    let file = File::from(dup);
-                    let mut tmp = vec![0_u8; copy_len];
-                    if file.read_exact_at(&mut tmp, 0).is_ok() {
-                        ffi::copy_to_mem_ptr(plane.data, plane.maxsize as usize, &tmp);
-                        if let Some(chunk) = ffi::spa_data_chunk_mut(plane.chunk) {
-                            chunk.offset = 0;
-                            chunk.size = u32::try_from(copy_len).unwrap_or(u32::MAX);
-                            chunk.stride = stride_i32;
-                            chunk.flags = 0;
-                        }
-                        return true;
-                    }
-                }
-                return false;
-            }
-            let Ok(dup_fd) = fd.try_clone() else {
-                return false;
-            };
-            plane.type_ = DataType::MemFd.as_raw();
-            plane.flags = spa::buffer::DataFlags::READABLE.bits();
-            plane.fd = i64::from(dup_fd.as_raw_fd());
-            plane.mapoffset = 0;
-            plane.maxsize = u32::try_from(*byte_size).unwrap_or(u32::MAX);
-            if let Some(chunk) = ffi::spa_data_chunk_mut(plane.chunk) {
-                chunk.offset = 0;
-                chunk.size = plane.maxsize;
-                chunk.stride = stride_i32;
-                chunk.flags = 0;
-            }
-            *held_fd = Some(dup_fd);
-            true
-        }
-        PwFramePayload::DmaBuf {
-            fd,
-            offset,
-            byte_size,
-        } => {
-            let Ok(dup_fd) = fd.try_clone() else {
-                return false;
-            };
-            plane.type_ = DataType::DmaBuf.as_raw();
-            plane.flags = spa::buffer::DataFlags::READABLE.bits();
-            plane.fd = i64::from(dup_fd.as_raw_fd());
-            plane.mapoffset = 0;
-            plane.maxsize = u32::try_from(*byte_size).unwrap_or(u32::MAX);
-            if let Some(chunk) = ffi::spa_data_chunk_mut(plane.chunk) {
-                chunk.offset = *offset;
-                chunk.size = plane.maxsize;
-                chunk.stride = stride_i32;
-                chunk.flags = 0;
-            }
-            *held_fd = Some(dup_fd);
-            true
-        }
-        PwFramePayload::Pixels(bytes) => {
-            if plane.data.is_null() {
-                return false;
-            }
-            let copy_len = bytes.len().min(plane.maxsize as usize);
-            ffi::copy_to_mem_ptr(plane.data, plane.maxsize as usize, &bytes[..copy_len]);
-            if let Some(chunk) = ffi::spa_data_chunk_mut(plane.chunk) {
-                chunk.offset = 0;
-                chunk.size = u32::try_from(copy_len).unwrap_or(u32::MAX);
-                chunk.stride = stride_i32;
-                chunk.flags = 0;
-            }
-            true
-        }
+    // Drive the PipeWire graph whenever this output stream is the active driver node.
+    if ffi::stream_is_driving(&active.stream) {
+        ffi::stream_trigger_process(&active.stream);
     }
 }
 
 /// Strictly quarantined single-operation FFI helpers for PipeWire/libspa raw buffers and metadata.
 ///
 /// Every `unsafe` block in this module is restricted to a single unsafe operation
-/// (`multiple_unsafe_ops_per_block = "deny"`) with an explicit `// SAFETY:` proof.
+/// (`multiple_unsafe_ops_per_block = "deny"`) with an explicit `// SAFETY:` proof, and all
+/// raw-pointer helpers are marked `unsafe fn` with explicit `# Safety` contracts.
 mod ffi {
     use super::*;
 
-    pub(super) fn dequeue_buffer(stream: &StreamRef) -> Option<NonNull<pw_sys::pw_buffer>> {
-        #[expect(
-            unsafe_code,
-            reason = "pipewire 0.8 requires dequeue_raw_buffer to access spa_buffer metadata and mutable spa_data.fd"
-        )]
-        // SAFETY: `stream` is a live PipeWire stream owned and accessed exclusively on the
-        // `pw-screencast` main-loop thread; `dequeue_raw_buffer` returns either NULL or a valid
-        // buffer pointer owned by `stream` until returned via `queue_raw_buffer`.
-        let raw = unsafe { stream.dequeue_raw_buffer() };
-        NonNull::new(raw)
+    /// Lifetime-tied RAII wrapper around a dequeued PipeWire `pw_buffer`.
+    ///
+    /// Borrows `&'a StreamRef` exclusively for the duration between `pw_stream_dequeue_buffer`
+    /// and `pw_stream_queue_buffer`, guaranteeing the buffer is returned to PipeWire on [`Self::queue`]
+    /// or [`Drop`] without exposing raw pointers or unbounded lifetimes to callers.
+    pub(super) struct DequeuedBuffer<'a> {
+        stream: &'a StreamRef,
+        raw: NonNull<pw_sys::pw_buffer>,
     }
 
-    pub(super) fn queue_buffer(stream: &StreamRef, buf: NonNull<pw_sys::pw_buffer>) {
-        #[expect(
-            unsafe_code,
-            reason = "pipewire 0.8 requires queue_raw_buffer to return a buffer obtained from dequeue_raw_buffer"
-        )]
-        // SAFETY: `buf` was obtained from `dequeue_raw_buffer` on this same `stream` instance on
-        // the `pw-screencast` main-loop thread and has not yet been re-queued.
-        unsafe {
-            stream.queue_raw_buffer(buf.as_ptr());
+    impl<'a> DequeuedBuffer<'a> {
+        /// Dequeues the next available PipeWire buffer from `stream`.
+        pub(super) fn dequeue(stream: &'a StreamRef) -> Option<Self> {
+            #[expect(
+                unsafe_code,
+                reason = "pipewire 0.8 requires dequeue_raw_buffer to access spa_buffer metadata and mapped plane pointers"
+            )]
+            // SAFETY: `stream` is a live PipeWire stream accessed exclusively on the
+            // `pw-screencast` main-loop thread; `dequeue_raw_buffer` returns either NULL or a
+            // valid `pw_buffer` owned by `stream` until queued back.
+            let raw = unsafe { stream.dequeue_raw_buffer() };
+            NonNull::new(raw).map(|raw| Self { stream, raw })
+        }
+
+        /// Copies packed frame bytes into PipeWire's mapped primary plane (`spa_data[0].data`)
+        /// without modifying `spa_data[0].fd` or `spa_data[0].type_`, and updates `spa_chunk`.
+        pub(super) fn populate_primary_plane_from_bytes(
+            &mut self,
+            bytes: &[u8],
+            stride: i32,
+        ) -> bool {
+            let Some(spa_buf) = self.spa_buffer() else {
+                return false;
+            };
+            // SAFETY: `spa_buf` belongs exclusively to `self` while this buffer is dequeued.
+            let Some(datas) = ({
+                #[expect(
+                    unsafe_code,
+                    reason = "borrowing PipeWire spa_data slice scoped strictly to &mut self"
+                )]
+                // SAFETY: `spa_buf` is valid, aligned, and uniquely owned by `self` until `Drop`.
+                unsafe {
+                    spa_buffer_datas_mut(spa_buf)
+                }
+            }) else {
+                return false;
+            };
+            let Some(plane) = datas.first_mut() else {
+                return false;
+            };
+            if plane.data.is_null() {
+                return false;
+            }
+            let maxsize = plane.maxsize as usize;
+            if bytes.len() > maxsize {
+                return false;
+            }
+            let Some(chunk) = ({
+                #[expect(
+                    unsafe_code,
+                    reason = "borrowing PipeWire spa_chunk scoped strictly to &mut self"
+                )]
+                // SAFETY: `plane.chunk` is owned by `self`'s dequeued `pw_buffer` and checked for
+                // non-null and alignment inside `spa_data_chunk_mut`.
+                unsafe {
+                    spa_data_chunk_mut(plane.chunk)
+                }
+            }) else {
+                return false;
+            };
+
+            #[expect(
+                unsafe_code,
+                reason = "copying frame bytes into PipeWire-mapped spa_data.data buffer"
+            )]
+            // SAFETY: `plane.data` is non-null and PipeWire guarantees at least `maxsize >= bytes.len()`
+            // writable bytes that do not overlap `bytes`.
+            unsafe {
+                copy_to_mem_ptr(plane.data, maxsize, bytes);
+            }
+
+            chunk.offset = 0;
+            chunk.size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            chunk.stride = stride;
+            chunk.flags = 0;
+            true
+        }
+
+        /// Marks the primary plane's `spa_chunk` as empty and corrupted (`SPA_CHUNK_FLAG_CORRUPTED`)
+        /// when frame population fails so consumers discard the recycled buffer cleanly.
+        pub(super) fn mark_primary_plane_corrupted(&mut self) {
+            let Some(spa_buf) = self.spa_buffer() else {
+                return;
+            };
+            let Some(datas) = ({
+                #[expect(
+                    unsafe_code,
+                    reason = "borrowing PipeWire spa_data slice to flag corrupted chunk"
+                )]
+                // SAFETY: `spa_buf` is valid, aligned, and uniquely owned by `self` until `Drop`.
+                unsafe {
+                    spa_buffer_datas_mut(spa_buf)
+                }
+            }) else {
+                return;
+            };
+            if let Some(plane) = datas.first_mut()
+                && let Some(chunk) = ({
+                    #[expect(
+                        unsafe_code,
+                        reason = "borrowing PipeWire spa_chunk to set SPA_CHUNK_FLAG_CORRUPTED"
+                    )]
+                    // SAFETY: `plane.chunk` is owned by `self`'s dequeued `pw_buffer`.
+                    unsafe {
+                        spa_data_chunk_mut(plane.chunk)
+                    }
+                })
+            {
+                chunk.offset = 0;
+                chunk.size = 0;
+                chunk.stride = 0;
+                chunk.flags = spa_sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
+            }
+        }
+
+        /// Populates `SPA_META_Header`, `SPA_META_VideoDamage`, and `SPA_META_Cursor` entries on
+        /// the dequeued buffer (explicitly invalidating stale `SPA_META_Cursor` metadata with
+        /// `id = 0` when `cursor` is `None`).
+        pub(super) fn write_metas(
+            &mut self,
+            pts_ns: i64,
+            seq: u64,
+            damage: &[DamageRect],
+            cursor: Option<&CursorState>,
+        ) {
+            let Some(spa_buf) = self.spa_buffer() else {
+                return;
+            };
+            let Some(metas) = ({
+                #[expect(
+                    unsafe_code,
+                    reason = "borrowing PipeWire spa_meta descriptor slice scoped strictly to &mut self"
+                )]
+                // SAFETY: `spa_buf` is valid, aligned, and uniquely owned by `self` until `Drop`.
+                unsafe {
+                    spa_buffer_metas(spa_buf)
+                }
+            }) else {
+                return;
+            };
+
+            for meta in metas {
+                if meta.type_ == spa_sys::SPA_META_Header {
+                    let header = spa_sys::spa_meta_header {
+                        flags: 0,
+                        offset: 0,
+                        pts: pts_ns,
+                        dts_offset: 0,
+                        seq,
+                    };
+                    #[expect(
+                        unsafe_code,
+                        reason = "writing SPA_META_Header into PipeWire-owned metadata memory"
+                    )]
+                    // SAFETY: `meta.data` and `meta.size` come from `self`'s dequeued `spa_buffer`
+                    // and `write_meta_header` verifies non-null, alignment, and size.
+                    unsafe {
+                        write_meta_header(meta.data, meta.size as usize, header);
+                    }
+                } else if meta.type_ == spa_sys::SPA_META_VideoDamage {
+                    #[expect(
+                        unsafe_code,
+                        reason = "writing SPA_META_VideoDamage regions into PipeWire-owned metadata memory"
+                    )]
+                    // SAFETY: `meta.data` and `meta.size` come from `self`'s dequeued `spa_buffer`
+                    // and `write_meta_damage_regions` verifies non-null, alignment, and capacity.
+                    unsafe {
+                        write_meta_damage_regions(meta.data, meta.size as usize, damage);
+                    }
+                } else if meta.type_ == spa_sys::SPA_META_Cursor {
+                    if let Some(cursor_state) = cursor {
+                        #[expect(
+                            unsafe_code,
+                            reason = "writing SPA_META_Cursor into PipeWire-owned metadata memory"
+                        )]
+                        // SAFETY: `meta.data` and `meta.size` come from `self`'s dequeued
+                        // `spa_buffer` and `write_meta_cursor` validates alignment and bounds.
+                        unsafe {
+                            write_meta_cursor(meta.data, meta.size as usize, cursor_state);
+                        }
+                    } else {
+                        #[expect(
+                            unsafe_code,
+                            reason = "invalidating stale SPA_META_Cursor entry on recycled buffer"
+                        )]
+                        // SAFETY: `meta.data` and `meta.size` come from `self`'s dequeued
+                        // `spa_buffer` and `write_meta_cursor_invalid` checks alignment and size.
+                        unsafe {
+                            write_meta_cursor_invalid(meta.data, meta.size as usize);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Returns this buffer to its owning PipeWire stream.
+        pub(super) fn queue(self) {
+            drop(self);
+        }
+
+        fn spa_buffer(&self) -> Option<NonNull<spa_sys::spa_buffer>> {
+            if !self.raw.as_ptr().is_aligned() {
+                return None;
+            }
+            #[expect(
+                unsafe_code,
+                reason = "reading pw_buffer.buffer pointer from a live dequeued PipeWire buffer"
+            )]
+            // SAFETY: `self.raw` is a non-null, aligned `pw_buffer` uniquely owned by `self`
+            // until `Drop` calls `queue_raw_buffer`.
+            let spa_ptr = unsafe { self.raw.as_ref() }.buffer;
+            NonNull::new(spa_ptr).filter(|ptr| ptr.as_ptr().is_aligned())
         }
     }
 
-    pub(super) fn pw_buffer_spa_buffer(
-        buf: NonNull<pw_sys::pw_buffer>,
-    ) -> Option<NonNull<spa_sys::spa_buffer>> {
-        #[expect(
-            unsafe_code,
-            reason = "reading pw_buffer.buffer pointer from a live PipeWire buffer"
-        )]
-        // SAFETY: `buf` is a non-null, aligned `pw_buffer` exclusively borrowed from PipeWire
-        // between `dequeue_raw_buffer` and `queue_raw_buffer`.
-        let spa_ptr = unsafe { buf.as_ref() }.buffer;
-        NonNull::new(spa_ptr)
+    impl Drop for DequeuedBuffer<'_> {
+        fn drop(&mut self) {
+            #[expect(
+                unsafe_code,
+                reason = "returning a dequeued pw_buffer to its owning PipeWire stream on queue/drop"
+            )]
+            // SAFETY: `self.raw` was obtained from `dequeue_raw_buffer` on `self.stream` on the
+            // `pw-screencast` main-loop thread and is queued back exactly once here.
+            unsafe {
+                self.stream.queue_raw_buffer(self.raw.as_ptr());
+            }
+        }
     }
 
-    pub(super) fn spa_buffer_datas_mut<'a>(
+    /// Returns `true` when `stream` is currently driving the PipeWire graph (`PW_STREAM_FLAG_DRIVER`).
+    pub(super) fn stream_is_driving(stream: &StreamRef) -> bool {
+        #[expect(
+            unsafe_code,
+            reason = "pipewire 0.8 gates StreamRef::is_driving behind feature v0_3_34; calling pw_stream_is_driving directly"
+        )]
+        // SAFETY: `stream.as_raw_ptr()` is a live `pw_stream` accessed on the `pw-screencast`
+        // main-loop thread.
+        unsafe {
+            pw_sys::pw_stream_is_driving(stream.as_raw_ptr())
+        }
+    }
+
+    /// Triggers a PipeWire graph processing cycle on a driving output stream after queueing a frame.
+    pub(super) fn stream_trigger_process(stream: &StreamRef) {
+        #[expect(
+            unsafe_code,
+            reason = "pipewire 0.8 gates StreamRef::trigger_process behind feature v0_3_34; calling pw_stream_trigger_process directly"
+        )]
+        // SAFETY: `stream.as_raw_ptr()` is a live `pw_stream` accessed on the `pw-screencast`
+        // main-loop thread.
+        let res = unsafe { pw_sys::pw_stream_trigger_process(stream.as_raw_ptr()) };
+        if res < 0 {
+            debug!(
+                errno = -res,
+                "pw_stream_trigger_process returned negative status"
+            );
+        }
+    }
+
+    /// Borrows `spa_buffer.datas` as a mutable slice tied to the lifetime of the caller's borrow.
+    ///
+    /// # Safety
+    /// `spa_buf` must point to a valid, aligned `spa_buffer` uniquely owned by the current thread
+    /// for the entire duration of lifetime `'a`, and `datas` must point to `n_datas` valid
+    /// contiguous `spa_data` entries.
+    #[expect(
+        unsafe_code,
+        reason = "borrowing PipeWire-allocated spa_buffer.datas array behind raw pointer"
+    )]
+    unsafe fn spa_buffer_datas_mut<'a>(
         spa_buf: NonNull<spa_sys::spa_buffer>,
     ) -> Option<&'a mut [spa_sys::spa_data]> {
-        #[expect(
-            unsafe_code,
-            reason = "reading spa_buffer.datas and spa_buffer.n_datas fields"
-        )]
-        // SAFETY: `spa_buf` is a valid, aligned `spa_buffer` pointer owned by the dequeued
-        // `pw_buffer` for the duration of buffer population.
+        // SAFETY: Caller guarantees `spa_buf` is valid, aligned, and exclusively owned for `'a`.
         let buf_ref = unsafe { spa_buf.as_ref() };
         let (datas_ptr, n_datas) = (buf_ref.datas, buf_ref.n_datas as usize);
-        if datas_ptr.is_null() || n_datas == 0 {
+        if datas_ptr.is_null() || n_datas == 0 || !datas_ptr.is_aligned() {
             return None;
         }
-        #[expect(
-            unsafe_code,
-            reason = "constructing mutable slice over PipeWire-allocated spa_data plane array"
-        )]
-        // SAFETY: PipeWire guarantees `datas_ptr` points to `n_datas` contiguous, properly aligned
-        // `spa_data` entries exclusively owned by this thread while the `pw_buffer` is dequeued.
+        // SAFETY: Caller guarantees `datas_ptr` points to `n_datas` contiguous, aligned, uniquely
+        // owned `spa_data` entries valid for `'a`.
         let slice = unsafe { std::slice::from_raw_parts_mut(datas_ptr, n_datas) };
         Some(slice)
     }
 
-    pub(super) fn spa_buffer_metas<'a>(
+    /// Borrows `spa_buffer.metas` as a shared slice tied to the lifetime of the caller's borrow.
+    ///
+    /// # Safety
+    /// `spa_buf` must point to a valid, aligned `spa_buffer` owned by the current thread for `'a`,
+    /// and `metas` must point to `n_metas` valid contiguous `spa_meta` entries.
+    #[expect(
+        unsafe_code,
+        reason = "borrowing PipeWire-allocated spa_buffer.metas array behind raw pointer"
+    )]
+    unsafe fn spa_buffer_metas<'a>(
         spa_buf: NonNull<spa_sys::spa_buffer>,
     ) -> Option<&'a [spa_sys::spa_meta]> {
-        #[expect(
-            unsafe_code,
-            reason = "reading spa_buffer.metas and spa_buffer.n_metas fields"
-        )]
-        // SAFETY: `spa_buf` is a valid, aligned `spa_buffer` pointer owned by the dequeued
-        // `pw_buffer` for the duration of buffer population.
+        // SAFETY: Caller guarantees `spa_buf` is valid and aligned for `'a`.
         let buf_ref = unsafe { spa_buf.as_ref() };
         let (metas_ptr, n_metas) = (buf_ref.metas, buf_ref.n_metas as usize);
-        if metas_ptr.is_null() || n_metas == 0 {
+        if metas_ptr.is_null() || n_metas == 0 || !metas_ptr.is_aligned() {
             return None;
         }
-        #[expect(
-            unsafe_code,
-            reason = "constructing slice over PipeWire-allocated spa_meta descriptor array"
-        )]
-        // SAFETY: PipeWire guarantees `metas_ptr` points to `n_metas` contiguous, properly aligned
-        // `spa_meta` descriptors valid while the `pw_buffer` is dequeued.
+        // SAFETY: Caller guarantees `metas_ptr` points to `n_metas` contiguous, aligned `spa_meta`
+        // descriptors valid for `'a`.
         let slice = unsafe { std::slice::from_raw_parts(metas_ptr, n_metas) };
         Some(slice)
     }
 
-    pub(super) fn spa_data_chunk_mut<'a>(
+    /// Borrows a `spa_chunk` pointer mutably after verifying non-null and alignment.
+    ///
+    /// # Safety
+    /// If non-null, `chunk_ptr` must point to a valid, uniquely owned `spa_chunk` for `'a`.
+    #[expect(
+        unsafe_code,
+        reason = "obtaining mutable reference to PipeWire spa_chunk metadata"
+    )]
+    unsafe fn spa_data_chunk_mut<'a>(
         chunk_ptr: *mut spa_sys::spa_chunk,
     ) -> Option<&'a mut spa_sys::spa_chunk> {
-        if chunk_ptr.is_null()
-            || !(chunk_ptr as usize).is_multiple_of(align_of::<spa_sys::spa_chunk>())
-        {
+        if chunk_ptr.is_null() || !chunk_ptr.is_aligned() {
             return None;
         }
-        #[expect(
-            unsafe_code,
-            reason = "obtaining mutable reference to PipeWire spa_chunk metadata"
-        )]
-        // SAFETY: `chunk_ptr` was checked non-null and aligned and is exclusively owned by this
-        // thread while the parent `pw_buffer` is dequeued.
-        unsafe {
-            chunk_ptr.as_mut()
-        }
+        // SAFETY: `chunk_ptr` was checked non-null and aligned, and caller guarantees exclusive
+        // ownership for `'a`.
+        unsafe { chunk_ptr.as_mut() }
     }
 
-    pub(super) fn copy_to_mem_ptr(dst: *mut c_void, maxsize: usize, src: &[u8]) {
+    /// Copies `src` (clamped to `maxsize`) into a writable non-overlapping destination pointer.
+    ///
+    /// # Safety
+    /// If `dst` is non-null and `src` is non-empty, `dst` must point to at least `maxsize`
+    /// writable bytes that do not overlap `src`.
+    #[expect(
+        unsafe_code,
+        reason = "copying frame pixels into a PipeWire-mapped buffer plane"
+    )]
+    unsafe fn copy_to_mem_ptr(dst: *mut c_void, maxsize: usize, src: &[u8]) {
         let len = src.len().min(maxsize);
         if dst.is_null() || len == 0 {
             return;
         }
-        #[expect(
-            unsafe_code,
-            reason = "copying frame pixels into a PipeWire-mapped SPA_DATA_MemPtr buffer"
-        )]
-        // SAFETY: `dst` is non-null and points to a PipeWire-owned writable buffer of at least
-        // `maxsize >= len` bytes that does not overlap `src`.
+        // SAFETY: Caller guarantees `dst` is valid for `maxsize >= len` writable bytes
+        // non-overlapping with `src`.
         unsafe {
             ptr::copy_nonoverlapping(src.as_ptr(), dst.cast::<u8>(), len);
         }
     }
 
-    pub(super) fn write_meta_header(
+    /// Writes `header` into a PipeWire `SPA_META_Header` slot.
+    ///
+    /// # Safety
+    /// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
+    /// owned by the current thread for the duration of this call.
+    #[expect(
+        unsafe_code,
+        reason = "writing SPA_META_Header struct into PipeWire-allocated metadata slot"
+    )]
+    pub(super) unsafe fn write_meta_header(
         meta_data: *mut c_void,
         meta_size: usize,
         header: spa_sys::spa_meta_header,
     ) -> bool {
-        if meta_data.is_null()
-            || meta_size < size_of::<spa_sys::spa_meta_header>()
-            || !(meta_data as usize).is_multiple_of(align_of::<spa_sys::spa_meta_header>())
-        {
+        let dst = meta_data.cast::<spa_sys::spa_meta_header>();
+        if dst.is_null() || meta_size < size_of::<spa_sys::spa_meta_header>() || !dst.is_aligned() {
             return false;
         }
-        let dst = meta_data.cast::<spa_sys::spa_meta_header>();
-        #[expect(
-            unsafe_code,
-            reason = "writing SPA_META_Header struct into PipeWire-allocated metadata slot"
-        )]
-        // SAFETY: `dst` is non-null, aligned for `spa_meta_header`, and `meta_size` was verified
-        // to be at least `size_of::<spa_meta_header>()` bytes.
+        // SAFETY: `dst` is non-null, aligned for `spa_meta_header`, and caller guarantees at least
+        // `meta_size >= size_of::<spa_meta_header>()` writable bytes.
         unsafe {
             ptr::write(dst, header);
         }
         true
     }
 
-    fn write_single_region(
+    /// Writes a single `spa_meta_region` at `base.add(index)`.
+    ///
+    /// # Safety
+    /// `base` must be non-null, aligned for `spa_meta_region`, and valid for writes at offset
+    /// `index`.
+    #[expect(
+        unsafe_code,
+        reason = "writing SPA_META_VideoDamage entry into bounds-checked metadata array"
+    )]
+    unsafe fn write_single_region(
         base: *mut spa_sys::spa_meta_region,
         index: usize,
         region: spa_sys::spa_meta_region,
     ) {
-        #[expect(
-            unsafe_code,
-            reason = "advancing pointer within bounds-checked SPA_META_VideoDamage array"
-        )]
-        // SAFETY: Caller verified `index < capacity` where `capacity * size_of::<spa_meta_region>() <= meta_size`.
+        // SAFETY: Caller verified `index < capacity` within the allocated `spa_meta_region` array.
         let slot_ptr = unsafe { base.add(index) };
 
-        #[expect(
-            unsafe_code,
-            reason = "writing SPA_META_VideoDamage entry into bounds-checked metadata array"
-        )]
         // SAFETY: `slot_ptr` is in-bounds, non-null, and properly aligned for `spa_meta_region`.
         unsafe {
             ptr::write(slot_ptr, region);
         }
     }
 
-    pub(super) fn write_meta_damage_regions(
+    /// Writes up to [`MAX_DAMAGE_RECTS`] clamped damage regions (plus a terminating `0×0` sentinel
+    /// when capacity permits) into a `SPA_META_VideoDamage` metadata slot.
+    ///
+    /// # Safety
+    /// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
+    /// owned by the current thread for the duration of this call.
+    #[expect(
+        unsafe_code,
+        reason = "populating SPA_META_VideoDamage regions in PipeWire-allocated metadata slot"
+    )]
+    pub(super) unsafe fn write_meta_damage_regions(
         meta_data: *mut c_void,
         meta_size: usize,
         clamped_rects: &[DamageRect],
     ) -> usize {
         let entry_size = size_of::<spa_sys::spa_meta_region>();
-        if meta_data.is_null()
-            || entry_size == 0
-            || meta_size < entry_size
-            || !(meta_data as usize).is_multiple_of(align_of::<spa_sys::spa_meta_region>())
-        {
+        let base = meta_data.cast::<spa_sys::spa_meta_region>();
+        if base.is_null() || entry_size == 0 || meta_size < entry_size || !base.is_aligned() {
             return 0;
         }
         let capacity = (meta_size / entry_size).min(MAX_DAMAGE_RECTS);
-        let base = meta_data.cast::<spa_sys::spa_meta_region>();
         let count = clamped_rects.len().min(capacity);
 
         for (idx, rect) in clamped_rects.iter().take(count).enumerate() {
@@ -1803,7 +2089,11 @@ mod ffi {
                     },
                 },
             };
-            write_single_region(base, idx, region);
+            // SAFETY: `idx < count <= capacity`, `base` is non-null/aligned, and `meta_size` covers
+            // `capacity` entries.
+            unsafe {
+                write_single_region(base, idx, region);
+            }
         }
 
         // Write an empty terminating sentinel region when slots remain, matching PipeWire's
@@ -1818,23 +2108,77 @@ mod ffi {
                     },
                 },
             };
-            write_single_region(base, count, sentinel);
+            // SAFETY: `count < capacity`, `base` is non-null/aligned, and `meta_size` covers
+            // `capacity` entries.
+            unsafe {
+                write_single_region(base, count, sentinel);
+            }
         }
 
         count
     }
 
-    pub(super) fn write_meta_cursor(
+    /// Writes an invalid (`id = 0`) `SPA_META_Cursor` header to clear stale cursor metadata on a
+    /// recycled PipeWire buffer when no cursor update is attached.
+    ///
+    /// # Safety
+    /// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
+    /// owned by the current thread for the duration of this call.
+    #[expect(
+        unsafe_code,
+        reason = "writing id = 0 SPA_META_Cursor invalidation header"
+    )]
+    pub(super) unsafe fn write_meta_cursor_invalid(
+        meta_data: *mut c_void,
+        meta_size: usize,
+    ) -> bool {
+        let dst = meta_data.cast::<spa_sys::spa_meta_cursor>();
+        if dst.is_null() || meta_size < size_of::<spa_sys::spa_meta_cursor>() || !dst.is_aligned() {
+            return false;
+        }
+        let invalid = spa_sys::spa_meta_cursor {
+            id: 0,
+            flags: 0,
+            position: spa_sys::spa_point { x: 0, y: 0 },
+            hotspot: spa_sys::spa_point { x: 0, y: 0 },
+            bitmap_offset: 0,
+        };
+        // SAFETY: `dst` is non-null, aligned for `spa_meta_cursor`, and `meta_size` fits it.
+        unsafe {
+            write_cursor_struct(dst, invalid);
+        }
+        true
+    }
+
+    /// Writes `SPA_META_Cursor` (position, hotspot, and optional embedded `spa_meta_bitmap` +
+    /// sprite pixels) into a PipeWire metadata slot with strict checked geometry validation.
+    ///
+    /// # Safety
+    /// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
+    /// owned by the current thread for the duration of this call.
+    #[expect(
+        unsafe_code,
+        reason = "writing SPA_META_Cursor header, embedded bitmap, and sprite pixels"
+    )]
+    pub(super) unsafe fn write_meta_cursor(
         meta_data: *mut c_void,
         meta_size: usize,
         cursor: &CursorState,
     ) -> bool {
+        const {
+            assert!(
+                size_of::<spa_sys::spa_meta_cursor>()
+                    .is_multiple_of(align_of::<spa_sys::spa_meta_bitmap>())
+            );
+            assert!(
+                align_of::<spa_sys::spa_meta_cursor>() >= align_of::<spa_sys::spa_meta_bitmap>()
+            );
+        }
+
         let cursor_hdr_size = size_of::<spa_sys::spa_meta_cursor>();
         let bitmap_hdr_size = size_of::<spa_sys::spa_meta_bitmap>();
-        if meta_data.is_null()
-            || meta_size < cursor_hdr_size
-            || !(meta_data as usize).is_multiple_of(align_of::<spa_sys::spa_meta_cursor>())
-        {
+        let cursor_ptr = meta_data.cast::<spa_sys::spa_meta_cursor>();
+        if cursor_ptr.is_null() || meta_size < cursor_hdr_size || !cursor_ptr.is_aligned() {
             return false;
         }
 
@@ -1842,7 +2186,9 @@ mod ffi {
         let cursor_id = u32::try_from(cursor.generation.max(1)).unwrap_or(1);
 
         if !cursor.visible {
-            let can_write_empty_bitmap = meta_size >= cursor_hdr_size + bitmap_hdr_size;
+            let can_write_empty_bitmap = cursor_hdr_size
+                .checked_add(bitmap_hdr_size)
+                .is_some_and(|needed| needed <= meta_size);
             let meta_cursor = spa_sys::spa_meta_cursor {
                 id: cursor_id,
                 flags: 0,
@@ -1860,10 +2206,15 @@ mod ffi {
                     0
                 },
             };
-            write_cursor_struct(base_u8.cast::<spa_sys::spa_meta_cursor>(), meta_cursor);
+            // SAFETY: `cursor_ptr` is non-null, aligned, and `meta_size >= cursor_hdr_size`.
+            unsafe {
+                write_cursor_struct(cursor_ptr, meta_cursor);
+            }
             if can_write_empty_bitmap {
+                // Non-zero valid SPA video format with 0x0 size signals an intentionally hidden
+                // cursor while keeping `spa_meta_bitmap_is_valid` true for OBS/WebRTC consumers.
                 let empty_bitmap = spa_sys::spa_meta_bitmap {
-                    format: 0,
+                    format: cursor.bitmap_format.to_spa_video_format().as_raw(),
                     size: spa_sys::spa_rectangle {
                         width: 0,
                         height: 0,
@@ -1871,22 +2222,39 @@ mod ffi {
                     stride: 0,
                     offset: 0,
                 };
-                write_bitmap_struct_at(base_u8, cursor_hdr_size, empty_bitmap);
+                // SAFETY: `cursor_hdr_size + bitmap_hdr_size <= meta_size` was checked above and
+                // alignment was proven by `const` assertion and verified at runtime.
+                unsafe {
+                    write_bitmap_struct_at(base_u8, cursor_hdr_size, empty_bitmap);
+                }
             }
             return true;
         }
 
-        let bitmap_slice = cursor.bitmap_bytes.as_deref().filter(|bytes| {
-            !bytes.is_empty()
-                && cursor.bitmap_width > 0
-                && cursor.bitmap_height > 0
-                && cursor_hdr_size
-                    .saturating_add(bitmap_hdr_size)
-                    .saturating_add(bytes.len())
-                    <= meta_size
+        let validated_bitmap: Option<&[u8]> = cursor.bitmap_bytes.as_deref().and_then(|bytes| {
+            if cursor.bitmap_width == 0 || cursor.bitmap_height == 0 {
+                return None;
+            }
+            let min_stride = cursor.bitmap_width.checked_mul(4)?;
+            if cursor.bitmap_stride < min_stride || i32::try_from(cursor.bitmap_stride).is_err() {
+                return None;
+            }
+            let stride_usize = usize::try_from(cursor.bitmap_stride).ok()?;
+            let height_usize = usize::try_from(cursor.bitmap_height).ok()?;
+            let required_bytes = stride_usize.checked_mul(height_usize)?;
+            if required_bytes == 0 || required_bytes > bytes.len() {
+                return None;
+            }
+            let total_needed = cursor_hdr_size
+                .checked_add(bitmap_hdr_size)?
+                .checked_add(required_bytes)?;
+            if total_needed > meta_size {
+                return None;
+            }
+            Some(&bytes[..required_bytes])
         });
 
-        let bitmap_offset = if bitmap_slice.is_some() {
+        let bitmap_offset = if validated_bitmap.is_some() {
             u32::try_from(cursor_hdr_size).unwrap_or(0)
         } else {
             0
@@ -1905,9 +2273,12 @@ mod ffi {
             },
             bitmap_offset,
         };
-        write_cursor_struct(base_u8.cast::<spa_sys::spa_meta_cursor>(), meta_cursor);
+        // SAFETY: `cursor_ptr` is non-null, aligned, and `meta_size >= cursor_hdr_size`.
+        unsafe {
+            write_cursor_struct(cursor_ptr, meta_cursor);
+        }
 
-        if let Some(pixels) = bitmap_slice {
+        if let Some(pixels) = validated_bitmap {
             let meta_bitmap = spa_sys::spa_meta_bitmap {
                 format: cursor.bitmap_format.to_spa_video_format().as_raw(),
                 size: spa_sys::spa_rectangle {
@@ -1917,56 +2288,76 @@ mod ffi {
                 stride: i32::try_from(cursor.bitmap_stride).unwrap_or(0),
                 offset: u32::try_from(bitmap_hdr_size).unwrap_or(0),
             };
-            write_bitmap_struct_at(base_u8, cursor_hdr_size, meta_bitmap);
-            copy_bitmap_pixels_at(base_u8, cursor_hdr_size + bitmap_hdr_size, pixels);
+            // SAFETY: Checked arithmetic verified `cursor_hdr_size + bitmap_hdr_size <= meta_size`.
+            unsafe {
+                write_bitmap_struct_at(base_u8, cursor_hdr_size, meta_bitmap);
+            }
+            // SAFETY: Checked arithmetic verified `cursor_hdr_size + bitmap_hdr_size + pixels.len() <= meta_size`.
+            unsafe {
+                copy_bitmap_pixels_at(base_u8, cursor_hdr_size + bitmap_hdr_size, pixels);
+            }
         }
 
         true
     }
 
-    fn write_cursor_struct(dst: *mut spa_sys::spa_meta_cursor, val: spa_sys::spa_meta_cursor) {
-        #[expect(
-            unsafe_code,
-            reason = "writing SPA_META_Cursor header into validated metadata buffer"
-        )]
-        // SAFETY: Caller verified `dst` is non-null, aligned for `spa_meta_cursor`, and fits
-        // within `meta_size`.
+    /// Writes `val` to `dst`.
+    ///
+    /// # Safety
+    /// `dst` must be non-null, aligned for `spa_meta_cursor`, and valid for writes.
+    #[expect(
+        unsafe_code,
+        reason = "writing SPA_META_Cursor header into validated metadata buffer"
+    )]
+    unsafe fn write_cursor_struct(
+        dst: *mut spa_sys::spa_meta_cursor,
+        val: spa_sys::spa_meta_cursor,
+    ) {
+        // SAFETY: Caller verified `dst` is non-null, aligned for `spa_meta_cursor`, and in-bounds.
         unsafe {
             ptr::write(dst, val);
         }
     }
 
-    fn write_bitmap_struct_at(base: *mut u8, byte_offset: usize, val: spa_sys::spa_meta_bitmap) {
-        #[expect(
-            unsafe_code,
-            reason = "computing in-bounds pointer to SPA_META_Cursor embedded spa_meta_bitmap"
-        )]
+    /// Writes `val` at `base.add(byte_offset)`.
+    ///
+    /// # Safety
+    /// `base.add(byte_offset)` must be in-bounds of the caller's writable metadata allocation and
+    /// aligned for `spa_meta_bitmap`.
+    #[expect(
+        unsafe_code,
+        reason = "writing embedded spa_meta_bitmap into SPA_META_Cursor payload"
+    )]
+    unsafe fn write_bitmap_struct_at(
+        base: *mut u8,
+        byte_offset: usize,
+        val: spa_sys::spa_meta_bitmap,
+    ) {
         // SAFETY: Caller verified `byte_offset + size_of::<spa_meta_bitmap>() <= meta_size`.
         let bitmap_ptr = unsafe { base.add(byte_offset) }.cast::<spa_sys::spa_meta_bitmap>();
+        if !bitmap_ptr.is_aligned() {
+            return;
+        }
 
-        #[expect(
-            unsafe_code,
-            reason = "writing embedded spa_meta_bitmap into SPA_META_Cursor payload"
-        )]
-        // SAFETY: `bitmap_ptr` is non-null, in-bounds, and `size_of::<spa_meta_cursor>()` is a
-        // multiple of `align_of::<spa_meta_bitmap>()` (4 bytes).
+        // SAFETY: `bitmap_ptr` is non-null, in-bounds, and verified aligned for `spa_meta_bitmap`.
         unsafe {
             ptr::write(bitmap_ptr, val);
         }
     }
 
-    fn copy_bitmap_pixels_at(base: *mut u8, byte_offset: usize, pixels: &[u8]) {
-        #[expect(
-            unsafe_code,
-            reason = "computing in-bounds pointer to SPA_META_Cursor pixel data"
-        )]
+    /// Copies `pixels` at `base.add(byte_offset)`.
+    ///
+    /// # Safety
+    /// `base.add(byte_offset)` must point to at least `pixels.len()` writable bytes non-overlapping
+    /// with `pixels`.
+    #[expect(
+        unsafe_code,
+        reason = "copying cursor sprite pixels into SPA_META_Cursor payload"
+    )]
+    unsafe fn copy_bitmap_pixels_at(base: *mut u8, byte_offset: usize, pixels: &[u8]) {
         // SAFETY: Caller verified `byte_offset + pixels.len() <= meta_size`.
         let dst = unsafe { base.add(byte_offset) };
 
-        #[expect(
-            unsafe_code,
-            reason = "copying cursor sprite pixels into SPA_META_Cursor payload"
-        )]
         // SAFETY: `dst` points to `pixels.len()` writable in-bounds bytes non-overlapping with `pixels`.
         unsafe {
             ptr::copy_nonoverlapping(pixels.as_ptr(), dst, pixels.len());
@@ -1980,7 +2371,7 @@ mod tests {
 
     use pipewire::{
         spa::{
-            param::{ParamType, format::FormatProperties},
+            param::{ParamType, format::FormatProperties, video::VideoFormat},
             pod::{Object, Pod, PropertyFlags, Value, deserialize::PodDeserializer},
             sys as spa_sys,
             utils::SpaTypes,
@@ -1990,9 +2381,9 @@ mod tests {
 
     use super::{
         BUFFER_ALIGN_BYTES, CapturePacing, MAX_DAMAGE_RECTS, PW_ID_INVALID, StreamConfig,
-        StreamLifecycle, StreamStateMachine, build_param_buffers_pod, build_param_meta_pods,
-        build_stream_properties, build_video_format_pods, clamp_damage_rects, ffi,
-        parse_video_format_pod,
+        StreamLifecycle, StreamStateMachine, build_fixated_format_pods, build_param_buffers_pod,
+        build_param_meta_pods, build_stream_properties, build_video_format_pods,
+        clamp_damage_rects, effective_damage_rects, ffi, parse_video_format_pod,
     };
     use crate::{
         dmabuf_pool::{
@@ -2039,17 +2430,22 @@ mod tests {
     }
 
     #[test]
-    fn video_format_pods_serialize_and_round_trip_parse() {
+    fn video_format_pods_serialize_round_trip_and_two_step_modifier_fixation() {
         let cfg = sample_stream_config();
         let pods = build_video_format_pods(&cfg).expect("build video format pods");
         assert_eq!(pods.len(), 2, "expected 1 DMA-BUF pod + 1 SHM fallback pod");
 
-        // Pod 0: DMA-BUF with modifier enum + DONT_FIXATE flag.
+        // Pod 0: multi-modifier DMA-BUF pod sets DONT_FIXATE and exposes all modifiers.
         let dmabuf_pod = Pod::from_bytes(&pods[0]).expect("valid DMA-BUF pod bytes");
         let parsed_dmabuf = parse_video_format_pod(dmabuf_pod).expect("parse DMA-BUF format pod");
         assert_eq!(parsed_dmabuf.format, PixelFormat::Xrgb8888);
         assert_eq!((parsed_dmabuf.width, parsed_dmabuf.height), (1920, 1080));
         assert_eq!(parsed_dmabuf.modifier, Some(DRM_FORMAT_MOD_LINEAR));
+        assert_eq!(
+            parsed_dmabuf.modifiers,
+            vec![DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID]
+        );
+        assert!(parsed_dmabuf.modifier_fixation_required);
 
         // Verify SPA_POD_PROP_FLAG_DONT_FIXATE and MANDATORY are set on VideoModifier property.
         let (_, Value::Object(obj)) = PodDeserializer::deserialize_any_from(dmabuf_pod.as_bytes())
@@ -2062,16 +2458,57 @@ mod tests {
             .iter()
             .find(|p| p.key == FormatProperties::VideoModifier.as_raw())
             .expect("VideoModifier property");
-        let expected_flags = PropertyFlags::MANDATORY
-            | PropertyFlags::from_bits_retain(spa_sys::SPA_POD_PROP_FLAG_DONT_FIXATE);
-        assert!(mod_prop.flags.contains(expected_flags));
+        let dont_fixate_flag =
+            PropertyFlags::from_bits_retain(spa_sys::SPA_POD_PROP_FLAG_DONT_FIXATE);
+        assert!(
+            mod_prop
+                .flags
+                .contains(PropertyFlags::MANDATORY | dont_fixate_flag)
+        );
 
-        // Pod 1: SHM fallback without modifier.
+        // Step 2 fixation: build_fixated_format_pods selects a concrete modifier and omits
+        // DONT_FIXATE so the next param_changed settles cleanly.
+        let (chosen_mod, fixated_pods) =
+            build_fixated_format_pods(&cfg, &parsed_dmabuf).expect("build fixated pods");
+        assert_eq!(chosen_mod, Some(DRM_FORMAT_MOD_LINEAR));
+        assert_eq!(fixated_pods.len(), 2);
+        let fixated_pod = Pod::from_bytes(&fixated_pods[0]).expect("fixated pod bytes");
+        let parsed_fixated = parse_video_format_pod(fixated_pod).expect("parse fixated pod");
+        assert_eq!(parsed_fixated.modifier, Some(DRM_FORMAT_MOD_LINEAR));
+        assert_eq!(parsed_fixated.modifiers, vec![DRM_FORMAT_MOD_LINEAR]);
+        assert!(!parsed_fixated.modifier_fixation_required);
+
+        // Single concrete modifier in initial config also omits DONT_FIXATE.
+        let mut single_mod_cfg = sample_stream_config();
+        single_mod_cfg.dmabuf_formats = vec![DmabufFormatOffer {
+            fourcc: DRM_FORMAT_XRGB8888,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        }];
+        let single_pods = build_video_format_pods(&single_mod_cfg).expect("single modifier pods");
+        let parsed_single = parse_video_format_pod(Pod::from_bytes(&single_pods[0]).expect("pod"))
+            .expect("parse single modifier pod");
+        assert!(!parsed_single.modifier_fixation_required);
+
+        // Incompatible modifier intersection during fixation falls back cleanly to SHM-only pod.
+        let mut disjoint_negotiated = parsed_dmabuf.clone();
+        disjoint_negotiated.modifiers = vec![0xdead_beef_u64];
+        let (fallback_mod, fallback_pods) =
+            build_fixated_format_pods(&single_mod_cfg, &disjoint_negotiated)
+                .expect("build SHM fallback pods");
+        assert_eq!(fallback_mod, None);
+        assert_eq!(fallback_pods.len(), 1);
+        let parsed_fb = parse_video_format_pod(Pod::from_bytes(&fallback_pods[0]).expect("pod"))
+            .expect("parse fallback SHM pod");
+        assert_eq!(parsed_fb.modifier, None);
+        assert!(!parsed_fb.modifier_fixation_required);
+
+        // Pod 1 of initial offer: SHM fallback without modifier.
         let shm_pod = Pod::from_bytes(&pods[1]).expect("valid SHM pod bytes");
         let parsed_shm = parse_video_format_pod(shm_pod).expect("parse SHM format pod");
         assert_eq!(parsed_shm.format, PixelFormat::Xrgb8888);
         assert_eq!((parsed_shm.width, parsed_shm.height), (1920, 1080));
         assert_eq!(parsed_shm.modifier, None);
+        assert!(!parsed_shm.modifier_fixation_required);
     }
 
     #[test]
@@ -2111,7 +2548,18 @@ mod tests {
     }
 
     #[test]
-    fn damage_rect_clamping_handles_negative_oob_empty_and_over_16_merge() {
+    fn damage_rect_clamping_and_empty_full_frame_fallback() {
+        // Empty damage list on a valid frame falls back to full-frame damage.
+        assert_eq!(
+            effective_damage_rects(&[], 1920, 1080),
+            vec![DamageRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }]
+        );
+
         // Negative, OOB, empty, and partially clipped rects.
         let raw = vec![
             DamageRect {
@@ -2239,17 +2687,24 @@ mod tests {
             dts_offset: 0,
             seq: 0,
         };
-        let wrote_hdr = ffi::write_meta_header(
-            (&mut header as *mut spa_sys::spa_meta_header).cast(),
-            size_of::<spa_sys::spa_meta_header>(),
-            spa_sys::spa_meta_header {
-                flags: 0,
-                offset: 0,
-                pts: 987_654_321,
-                dts_offset: 0,
-                seq: 12,
-            },
-        );
+        #[expect(
+            unsafe_code,
+            reason = "testing unsafe write_meta_header on stack-owned spa_meta_header"
+        )]
+        // SAFETY: `&mut header` is valid, aligned, and uniquely owned for `size_of::<spa_meta_header>()`.
+        let wrote_hdr = unsafe {
+            ffi::write_meta_header(
+                (&mut header as *mut spa_sys::spa_meta_header).cast(),
+                size_of::<spa_sys::spa_meta_header>(),
+                spa_sys::spa_meta_header {
+                    flags: 0,
+                    offset: 0,
+                    pts: 987_654_321,
+                    dts_offset: 0,
+                    seq: 12,
+                },
+            )
+        };
         assert!(wrote_hdr);
         assert_eq!(header.pts, 987_654_321);
         assert_eq!(header.seq, 12);
@@ -2264,16 +2719,23 @@ mod tests {
                 },
             },
         }; 4];
-        let written = ffi::write_meta_damage_regions(
-            regions.as_mut_ptr().cast(),
-            size_of::<spa_sys::spa_meta_region>() * 4,
-            &[DamageRect {
-                x: 5,
-                y: 10,
-                width: 100,
-                height: 50,
-            }],
-        );
+        #[expect(
+            unsafe_code,
+            reason = "testing unsafe write_meta_damage_regions on stack-owned region array"
+        )]
+        // SAFETY: `regions` is aligned and uniquely owned for `4 * size_of::<spa_meta_region>()`.
+        let written = unsafe {
+            ffi::write_meta_damage_regions(
+                regions.as_mut_ptr().cast(),
+                size_of::<spa_sys::spa_meta_region>() * 4,
+                &[DamageRect {
+                    x: 5,
+                    y: 10,
+                    width: 100,
+                    height: 50,
+                }],
+            )
+        };
         assert_eq!(written, 1);
         assert_eq!(regions[0].region.position.x, 5);
         assert_eq!(regions[0].region.size.width, 100);
@@ -2281,7 +2743,7 @@ mod tests {
         assert_eq!(regions[1].region.size.width, 0);
         assert_eq!(regions[1].region.size.height, 0);
 
-        // Cursor metadata write test (aligned backing storage)
+        // Visible cursor metadata write test (aligned backing storage)
         let mut cursor_buf = [0_u64; 32];
         let cursor_state = CursorState {
             visible: true,
@@ -2296,22 +2758,77 @@ mod tests {
             bitmap_bytes: Some(vec![0xaa; 16]),
             generation: 3,
         };
-        assert!(ffi::write_meta_cursor(
-            cursor_buf.as_mut_ptr().cast(),
-            size_of::<[u64; 32]>(),
-            &cursor_state,
-        ));
+        #[expect(
+            unsafe_code,
+            reason = "testing unsafe write_meta_cursor on stack-owned aligned buffer"
+        )]
+        // SAFETY: `cursor_buf` is 8-byte aligned and uniquely owned for `size_of::<[u64; 32]>()`.
+        let wrote_visible = unsafe {
+            ffi::write_meta_cursor(
+                cursor_buf.as_mut_ptr().cast(),
+                size_of::<[u64; 32]>(),
+                &cursor_state,
+            )
+        };
+        assert!(wrote_visible);
 
-        // Hidden cursor metadata write succeeds cleanly.
+        // Hidden cursor writes non-zero SPA format with 0x0 dimensions so consumers hide it.
         let hidden_cursor = CursorState {
             visible: false,
+            bitmap_format: PixelFormat::Argb8888,
             ..CursorState::default()
         };
-        assert!(ffi::write_meta_cursor(
-            cursor_buf.as_mut_ptr().cast(),
-            size_of::<[u64; 32]>(),
-            &hidden_cursor,
-        ));
+        #[expect(
+            unsafe_code,
+            reason = "testing unsafe write_meta_cursor for hidden cursor on stack-owned buffer"
+        )]
+        // SAFETY: `cursor_buf` is 8-byte aligned and uniquely owned for `size_of::<[u64; 32]>()`.
+        let wrote_hidden = unsafe {
+            ffi::write_meta_cursor(
+                cursor_buf.as_mut_ptr().cast(),
+                size_of::<[u64; 32]>(),
+                &hidden_cursor,
+            )
+        };
+        assert!(wrote_hidden);
+
+        #[expect(
+            unsafe_code,
+            reason = "reading written spa_meta_bitmap back from stack-owned test buffer"
+        )]
+        // SAFETY: `cursor_buf` was just populated by `write_meta_cursor` with `spa_meta_cursor`
+        // followed immediately by `spa_meta_bitmap` at `size_of::<spa_meta_cursor>()`.
+        let hidden_bitmap = unsafe {
+            std::ptr::read(
+                cursor_buf
+                    .as_ptr()
+                    .cast::<u8>()
+                    .wrapping_add(size_of::<spa_sys::spa_meta_cursor>())
+                    .cast::<spa_sys::spa_meta_bitmap>(),
+            )
+        };
+        assert_eq!(hidden_bitmap.format, VideoFormat::BGRA.as_raw());
+        assert_eq!(hidden_bitmap.size.width, 0);
+        assert_eq!(hidden_bitmap.size.height, 0);
+
+        // Invalid cursor (frame.cursor == None) writes id = 0 to clear stale cursor state.
+        #[expect(
+            unsafe_code,
+            reason = "testing unsafe write_meta_cursor_invalid on stack-owned buffer"
+        )]
+        // SAFETY: `cursor_buf` is 8-byte aligned and uniquely owned for `size_of::<[u64; 32]>()`.
+        let wrote_invalid = unsafe {
+            ffi::write_meta_cursor_invalid(cursor_buf.as_mut_ptr().cast(), size_of::<[u64; 32]>())
+        };
+        assert!(wrote_invalid);
+        #[expect(
+            unsafe_code,
+            reason = "reading written spa_meta_cursor id back from stack-owned test buffer"
+        )]
+        // SAFETY: `cursor_buf` was just written by `write_meta_cursor_invalid`.
+        let invalid_cursor =
+            unsafe { std::ptr::read(cursor_buf.as_ptr().cast::<spa_sys::spa_meta_cursor>()) };
+        assert_eq!(invalid_cursor.id, 0);
     }
 
     #[test]
@@ -2326,8 +2843,9 @@ mod tests {
             .expect("parse SHM-only pod");
         assert_eq!(parsed.format, PixelFormat::Xrgb8888);
         assert_eq!(parsed.modifier, None);
+        assert!(!parsed.modifier_fixation_required);
 
-        // Empty modifier list in DMA-BUF offer falls back to DRM_FORMAT_MOD_INVALID.
+        // Empty modifier list in DMA-BUF offer falls back to single DRM_FORMAT_MOD_INVALID (no DONT_FIXATE).
         let mut implicit_mod = sample_stream_config();
         implicit_mod.dmabuf_formats = vec![DmabufFormatOffer {
             fourcc: DRM_FORMAT_ARGB8888,
@@ -2338,6 +2856,7 @@ mod tests {
             .expect("parse implicit modifier pod");
         assert_eq!(parsed.format, PixelFormat::Argb8888);
         assert_eq!(parsed.modifier, Some(DRM_FORMAT_MOD_INVALID));
+        assert!(!parsed.modifier_fixation_required);
 
         // Error and Unconnected transitions force CapturePacing::Paused.
         let mut sm = StreamStateMachine::new();
