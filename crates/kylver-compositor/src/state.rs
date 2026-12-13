@@ -383,6 +383,9 @@ pub struct ClientState {
     /// Optional `wp_security_context_v1` sandbox identity attached to clients accepted over a
     /// security-context listener socket (e.g. Flatpak or container sandboxes).
     pub security_context: Option<SecurityContext>,
+    /// Per-client liveness flag set to `true` when [`ClientData::disconnected`] fires, allowing
+    /// O(1) lock-free and syscall-free ownership tracking for clipboard persistence.
+    disconnected: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ClientState {
@@ -394,6 +397,7 @@ impl ClientState {
             is_trusted_shell: true,
             trusted_shell_pid: None,
             security_context: None,
+            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -406,6 +410,7 @@ impl ClientState {
             is_trusted_shell: true,
             trusted_shell_pid: Some(pid),
             security_context: None,
+            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -418,6 +423,7 @@ impl ClientState {
             is_trusted_shell: false,
             trusted_shell_pid: None,
             security_context: Some(context),
+            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -426,6 +432,12 @@ impl ClientState {
     #[must_use]
     pub const fn is_sandboxed(&self) -> bool {
         self.security_context.is_some()
+    }
+
+    /// Returns a shared handle to this client's per-client disconnect flag.
+    #[must_use]
+    pub(crate) fn disconnect_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.disconnected)
     }
 }
 
@@ -445,7 +457,8 @@ impl ClientData for ClientState {
     }
 
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
-        crate::data_control::note_wayland_client_disconnected();
+        self.disconnected
+            .store(true, std::sync::atomic::Ordering::Release);
         if self.is_trusted_shell {
             warn!(
                 ?client_id,

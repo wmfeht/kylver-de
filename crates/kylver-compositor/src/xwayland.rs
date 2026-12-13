@@ -1075,9 +1075,7 @@ impl XwmHandler for KylverState {
         }
         match selection {
             SelectionTarget::Clipboard => {
-                if let Err(err) = request_data_device_client_selection(&self.seat, mime_type, fd) {
-                    debug!(?selection, error = %err, "failed to forward Wayland clipboard to X11");
-                }
+                self.forward_wayland_clipboard_to_x11(mime_type, fd);
             }
             SelectionTarget::Primary => {
                 if let Err(err) = request_primary_client_selection(&self.seat, mime_type, fd) {
@@ -1160,6 +1158,31 @@ impl XwmHandler for KylverState {
 }
 
 impl KylverState {
+    /// Forwards the active Wayland clipboard selection into an XWayland `send_selection` pipe,
+    /// serving [`SelectionOrigin::CompositorPersisted`] payloads directly from
+    /// [`Self::clipboard_persistence`] and falling back to [`request_data_device_client_selection`]
+    /// for live Wayland client selections. Blocked unconditionally while the session is locked.
+    pub(crate) fn forward_wayland_clipboard_to_x11(&self, mime_type: String, fd: OwnedFd) {
+        if self.core.is_locked() {
+            debug!(%mime_type, "blocked X11 clipboard read while session is locked");
+            return;
+        }
+        let persisted_gen =
+            current_data_device_selection_userdata(&self.seat).and_then(|ud| match *ud {
+                SelectionOrigin::CompositorPersisted(generation) => Some(generation),
+                SelectionOrigin::XWayland(_) => None,
+            });
+        if let Some(generation) = persisted_gen {
+            self.on_send_persisted_selection(generation, &mime_type, fd);
+        } else if let Err(err) = request_data_device_client_selection(&self.seat, mime_type, fd) {
+            debug!(
+                selection = ?SelectionTarget::Clipboard,
+                error = %err,
+                "failed to forward Wayland clipboard to X11"
+            );
+        }
+    }
+
     /// Synchronizes XWayland client scaling (`CompositorClientState::set_client_scale`), XRandR
     /// primary output, `XSETTINGS` (`Xft/DPI`, `Gdk/WindowScalingFactor`, `Gdk/UnscaledDPI`),
     /// scaled X11 root cursor, and (when non-headless) X11 `RESOURCE_MANAGER` `Xft.dpi` from the

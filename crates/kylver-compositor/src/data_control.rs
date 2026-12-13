@@ -6,27 +6,32 @@
 //! - Registers both Smithay `0.7.0` data-control globals (`ext_data_control_manager_v1` and
 //!   `zwlr_data_control_manager_v1`) with primary-selection support and the fail-closed sandbox
 //!   visibility filter `!client_is_sandboxed(client)`.
+//! - Wraps `ExtDataControlDeviceV1` and `ZwlrDataControlDeviceV1` `Dispatch` requests to:
+//!   1. Intercept and cancel `set_selection` / `set_primary_selection` while `core.is_locked()`
+//!      so zero `data_offer` or `selection` events are ever emitted to watchers during lock.
+//!   2. Record exact owning client liveness (`ClientState::disconnect_flag()` + source `IsAlive`)
+//!      for O(1), syscall-free disconnect detection with zero spurious `send()` probes.
 //! - Maintains a bounded in-memory [`ClipboardPersistenceStore`] (`<= 16 MiB` total, `<= 8 MiB`
 //!   per MIME, `<= 8` prioritized MIMEs, `250 ms` snapshot deadline) that eagerly snapshots
 //!   non-sensitive client selections on a single bounded background worker thread using
-//!   non-blocking `FD_CLOEXEC` pipes.
+//!   non-blocking `FD_CLOEXEC` pipes, strictly capping concurrent in-flight buffered memory at
+//!   [`MAX_PERSISTED_CLIPBOARD_BYTES`].
 //! - Whenever a selection advertises [`PASSWORD_MANAGER_HINT_MIME`] (`x-kde-passwordManagerHint`,
 //!   matched case-insensitively), the store immediately bumps its generation, cancels any
-//!   in-flight snapshot, zeroes and clears all cached bytes, never reads from the source, and
-//!   never persists or re-publishes the selection on client disconnect.
-//! - Distinguishes **client disconnect** (seamlessly promotes the cached snapshot via
-//!   `set_data_device_selection(..., SelectionOrigin::CompositorPersisted(gen))` and bridges to
-//!   `X11Wm` if active) from **explicit `set_selection(None)`** by a live client (never
-//!   resurrects an explicitly cleared clipboard).
-//! - Serves `SelectionHandler::send_selection` for [`SelectionOrigin::CompositorPersisted`] via a
-//!   bounded non-blocking writer pool with timeout so a stalled paste consumer can never block the
-//!   compositor render loop.
-//! - Enforces lock-screen isolation: while `core.is_locked()` is `true`, selections are suspended,
-//!   locked-time `set_selection` attempts are immediately cleared, `send_selection` transmits zero
-//!   bytes, and non-sensitive pre-lock snapshots are restored only after unlock.
+//!   in-flight snapshot, zeroes and clears all cached bytes, marks `active_source_sensitive = true`,
+//!   never reads from the source, and never persists or re-publishes on disconnect or unlock.
+//! - Distinguishes **owning-client disconnect** (seamlessly promotes the cached snapshot via
+//!   `set_data_device_selection(..., SelectionOrigin::CompositorPersisted(generation))` and
+//!   bridges to `X11Wm` if active) from **explicit `set_selection(None)`** by a live client
+//!   (never resurrects an explicitly cleared clipboard).
+//! - Serves `SelectionHandler::send_selection` (and XWayland `send_selection`) for
+//!   [`SelectionOrigin::CompositorPersisted`] via O(1) `Arc` handoff to a bounded non-blocking
+//!   writer pool with fail-closed `O_NONBLOCK` and strict write deadline so a stalled or trickle
+//!   paste consumer can never block the compositor render loop.
 
 use std::{
     collections::{HashMap, HashSet},
+    ops::Deref,
     os::fd::OwnedFd,
     sync::{
         Arc,
@@ -38,32 +43,56 @@ use std::{
 };
 
 use smithay::{
-    delegate_data_control, delegate_ext_data_control,
-    reexports::rustix::{
-        event::{PollFd, PollFlags, Timespec, poll as rustix_poll},
-        fs::{OFlags, fcntl_getfl, fcntl_setfl},
-        io::{Errno, read as rustix_read, write as rustix_write},
-        pipe::{PipeFlags, pipe_with},
+    reexports::{
+        rustix::{
+            event::{PollFd, PollFlags, Timespec, poll as rustix_poll},
+            fs::{OFlags, fcntl_getfl, fcntl_setfl},
+            io::{Errno, read as rustix_read, write as rustix_write},
+            pipe::{PipeFlags, pipe_with},
+        },
+        wayland_protocols::ext::data_control::v1::server::{
+            ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
+            ext_data_control_manager_v1::ExtDataControlManagerV1,
+            ext_data_control_source_v1::ExtDataControlSourceV1,
+        },
+        wayland_protocols_wlr::data_control::v1::server::{
+            zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
+            zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
+            zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
+        },
+        wayland_server::{
+            Client, DataInit, Dispatch, DisplayHandle, Resource, delegate_dispatch,
+            delegate_global_dispatch,
+        },
     },
-    wayland::selection::{
-        SelectionSource, SelectionTarget,
-        data_device::{
-            SelectionRequestError, clear_data_device_selection,
-            current_data_device_selection_userdata, request_data_device_client_selection,
-            set_data_device_selection,
-        },
-        ext_data_control::{
-            DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
-        },
-        primary_selection::clear_primary_selection,
-        wlr_data_control::{
-            DataControlHandler as WlrDataControlHandler, DataControlState as WlrDataControlState,
+    utils::IsAlive,
+    wayland::{
+        seat::WaylandFocus,
+        selection::{
+            SelectionSource, SelectionTarget,
+            data_device::{
+                SelectionRequestError, clear_data_device_selection,
+                current_data_device_selection_userdata, request_data_device_client_selection,
+                set_data_device_selection,
+            },
+            ext_data_control::{
+                DataControlHandler as ExtDataControlHandler,
+                DataControlState as ExtDataControlState, ExtDataControlDeviceUserData,
+                ExtDataControlManagerGlobalData, ExtDataControlManagerUserData,
+                ExtDataControlSourceUserData,
+            },
+            primary_selection::clear_primary_selection,
+            wlr_data_control::{
+                DataControlDeviceUserData, DataControlHandler as WlrDataControlHandler,
+                DataControlManagerGlobalData, DataControlManagerUserData,
+                DataControlSourceUserData, DataControlState as WlrDataControlState,
+            },
         },
     },
 };
 use tracing::{debug, warn};
 
-use crate::state::{KylverState, SelectionOrigin};
+use crate::state::{ClientState, KylverState, SelectionOrigin};
 
 /// Freedesktop / KDE password-manager hint MIME type that strictly suppresses compositor
 /// clipboard snapshotting, caching, and disconnect persistence.
@@ -73,7 +102,7 @@ pub const PASSWORD_MANAGER_HINT_MIME: &str = "x-kde-passwordManagerHint";
 /// (`16 MiB`).
 pub const MAX_PERSISTED_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum byte budget for any single snapshotted MIME variant (`8 MiB`).
+/// Maximum byte budget for any single snapshotted or published MIME variant (`8 MiB`).
 pub const MAX_PERSISTED_MIME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum number of MIME variants snapshotted or published per clipboard selection (`8`).
@@ -95,15 +124,9 @@ const MAX_CONCURRENT_PASTE_WRITERS: usize = 8;
 /// compositor shutdown wake promptly.
 const SNAPSHOT_POLL_SLICE: Duration = Duration::from_millis(10);
 
-/// Maximum bytes drained when disposing of a live-client liveness-probe pipe.
-const PROBE_DRAIN_MAX_BYTES: usize = 64 * 1024;
-
-/// Timeout for draining a live-client liveness-probe pipe.
-const PROBE_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
-
-/// Sentinel MIME type that can never match a real Wayland MIME offer; used to probe whether
-/// Smithay's `SeatData` clipboard selection is `None` with zero client wire traffic.
-const SENTINEL_PROBE_MIME: &str = "\0__kylver_selection_probe__";
+/// Maximum bytes read from a single pipe per poll slice so fast writers cannot starve peer pipes,
+/// deadline checks, or generation cancellation.
+const MAX_SNAPSHOT_READ_BYTES_PER_SLICE: usize = 64 * 1024;
 
 /// Prioritized text and image MIME types aligned with `kylver-services::clipboard_history` and
 /// RuneShell.
@@ -133,22 +156,6 @@ const IGNORED_META_MIMES: &[&str] = &[
     "INSERT_SELECTION",
     "INSERT_PROPERTY",
 ];
-
-/// Monotonic counter incremented whenever any Wayland client disconnects
-/// (`ClientState::disconnected`), waking clipboard persistence liveness checks without locks.
-static DISCONNECTED_CLIENT_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-/// Records that a Wayland client disconnected so [`KylverState::poll_clipboard_persistence`]
-/// checks whether the active client clipboard selection owner died.
-pub(crate) fn note_wayland_client_disconnected() {
-    DISCONNECTED_CLIENT_EPOCH.fetch_add(1, Ordering::Release);
-}
-
-/// Returns the current global Wayland client disconnect epoch.
-#[must_use]
-pub(crate) fn current_disconnect_epoch() -> u64 {
-    DISCONNECTED_CLIENT_EPOCH.load(Ordering::Acquire)
-}
 
 /// Returns `true` when any offered MIME type matches [`PASSWORD_MANAGER_HINT_MIME`]
 /// (`x-kde-passwordManagerHint`), matched case-insensitively after trimming whitespace and
@@ -206,6 +213,45 @@ pub(crate) fn zero_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Shared byte buffer that zeroes its underlying memory in place upon drop, enabling O(1)
+/// zero-copy `Arc` handoff to background paste writers without copying megabyte payloads on the
+/// compositor thread.
+#[derive(Debug)]
+pub struct ZeroingBytes {
+    bytes: Vec<u8>,
+    #[cfg(test)]
+    zeroed_counter: Option<Arc<AtomicUsize>>,
+}
+
+impl ZeroingBytes {
+    fn new(bytes: Vec<u8>, #[cfg(test)] zeroed_counter: Option<Arc<AtomicUsize>>) -> Self {
+        Self {
+            bytes,
+            #[cfg(test)]
+            zeroed_counter,
+        }
+    }
+}
+
+impl Deref for ZeroingBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.bytes
+    }
+}
+
+impl Drop for ZeroingBytes {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(ref counter) = self.zeroed_counter {
+            counter.fetch_add(self.bytes.len(), Ordering::AcqRel);
+        }
+        zero_bytes(&mut self.bytes);
+        self.bytes.clear();
+    }
+}
+
 fn duration_to_timespec(duration: Duration) -> Timespec {
     Timespec {
         tv_sec: i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
@@ -225,20 +271,23 @@ pub enum ClipboardWriteOutcome {
     BrokenPipe,
     /// Consumer failed to drain the pipe before the write deadline expired.
     TimedOut,
-    /// Another OS I/O error occurred while writing to the consumer pipe.
+    /// Another OS I/O error occurred (including failing to set `O_NONBLOCK` or `POLLNVAL`).
     IoError,
 }
 
-/// Writes `data` to `fd` using non-blocking I/O (`O_NONBLOCK`) and `poll(2)` up to `timeout`,
-/// guaranteeing a stalled or broken paste consumer never blocks indefinitely.
+/// Writes `data` to `fd` using fail-closed non-blocking I/O (`O_NONBLOCK`) and `poll(2)` up to
+/// `timeout`, guaranteeing a stalled, trickle, or broken paste consumer never blocks indefinitely.
 #[must_use]
 pub fn write_fd_nonblocking_bounded(
     data: &[u8],
     fd: OwnedFd,
     timeout: Duration,
 ) -> ClipboardWriteOutcome {
-    if let Ok(flags) = fcntl_getfl(&fd) {
-        let _ = fcntl_setfl(&fd, flags | OFlags::NONBLOCK);
+    let Ok(flags) = fcntl_getfl(&fd) else {
+        return ClipboardWriteOutcome::IoError;
+    };
+    if fcntl_setfl(&fd, flags | OFlags::NONBLOCK).is_err() {
+        return ClipboardWriteOutcome::IoError;
     }
 
     let deadline = Instant::now()
@@ -247,6 +296,9 @@ pub fn write_fd_nonblocking_bounded(
     let mut offset = 0usize;
 
     while offset < data.len() {
+        if Instant::now() >= deadline {
+            return ClipboardWriteOutcome::TimedOut;
+        }
         match rustix_write(&fd, &data[offset..]) {
             Ok(0) => return ClipboardWriteOutcome::BrokenPipe,
             Ok(written) => offset = offset.saturating_add(written),
@@ -263,7 +315,10 @@ pub fn write_fd_nonblocking_bounded(
                     Ok(0) => return ClipboardWriteOutcome::TimedOut,
                     Ok(_) => {
                         let revents = poll_fds[0].revents();
-                        if revents.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+                        if revents.contains(PollFlags::NVAL) {
+                            return ClipboardWriteOutcome::IoError;
+                        }
+                        if revents.intersects(PollFlags::ERR | PollFlags::HUP)
                             && !revents.contains(PollFlags::OUT)
                         {
                             return ClipboardWriteOutcome::BrokenPipe;
@@ -294,19 +349,12 @@ impl Drop for WriterSlotGuard {
 }
 
 /// Work item dispatched to the single background snapshot worker thread.
-enum SnapshotWorkerJob {
-    /// Stream up to [`MAX_PERSISTED_MIMES`] client clipboard pipes concurrently until EOF or
-    /// [`CLIPBOARD_SNAPSHOT_TIMEOUT`].
-    Capture {
-        generation: u64,
-        pipes: Vec<(String, OwnedFd)>,
-        timeout: Duration,
-        max_mime_bytes: usize,
-        max_total_bytes: usize,
-    },
-    /// Best-effort bounded drain of a live-client liveness-probe pipe so the owning client's
-    /// `write(2)` finishes cleanly without `EPIPE`.
-    DrainProbe(OwnedFd),
+struct SnapshotWorkerJob {
+    generation: u64,
+    pipes: Vec<(String, OwnedFd)>,
+    timeout: Duration,
+    max_mime_bytes: usize,
+    max_total_bytes: usize,
 }
 
 /// Completed eager snapshot delivered from the background worker back to [`ClipboardPersistenceStore`].
@@ -315,22 +363,58 @@ struct CompletedSnapshot {
     payloads: Vec<(String, Vec<u8>)>,
 }
 
+/// Lightweight handle to a data-control selection source so liveness can be checked in O(1) via
+/// Smithay's `IsAlive` atomic tracker without syscalls or probes.
+#[derive(Debug, Clone)]
+enum TrackedSelectionSource {
+    Ext(ExtDataControlSourceV1),
+    Wlr(ZwlrDataControlSourceV1),
+}
+
+impl TrackedSelectionSource {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Ext(src) => src.alive(),
+            Self::Wlr(src) => src.alive(),
+        }
+    }
+}
+
+/// Per-selection owner liveness handle recorded when a Wayland client sets the clipboard.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ClipboardOwnerLiveness {
+    disconnected: Option<Arc<AtomicBool>>,
+    tracked_source: Option<TrackedSelectionSource>,
+}
+
+impl ClipboardOwnerLiveness {
+    fn is_dead(&self) -> bool {
+        self.disconnected
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || self
+                .tracked_source
+                .as_ref()
+                .is_some_and(|src| !src.is_alive())
+    }
+}
+
 /// Active ownership state tracked by [`ClipboardPersistenceStore`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum ActiveClipboardOwner {
     /// Clipboard is empty or was explicitly cleared by a live client (`set_selection(None)`).
     None,
     /// Clipboard is currently owned by a live Wayland client (non-sensitive).
     ClientLive {
         generation: u64,
-        offered_mimes: Vec<String>,
+        owner: ClipboardOwnerLiveness,
         snapshot_in_flight: bool,
     },
     /// Clipboard is currently owned by a Wayland client advertising `x-kde-passwordManagerHint`.
-    ClientSensitive { generation: u64 },
+    ClientSensitive,
     /// Clipboard is currently served directly by [`ClipboardPersistenceStore`] via
     /// [`SelectionOrigin::CompositorPersisted`].
-    CompositorPersisted { generation: u64 },
+    CompositorPersisted,
     /// Clipboard was taken over by an external bridge (e.g. XWayland).
     External,
 }
@@ -358,21 +442,21 @@ pub struct ClipboardPersistenceStore {
     active_source_sensitive: bool,
     cached_generation: Option<u64>,
     cached_mimes: Vec<String>,
-    cached_payloads: HashMap<String, Vec<u8>>,
+    cached_payloads: HashMap<String, Arc<ZeroingBytes>>,
     cached_total_bytes: usize,
+    pending_selection_owner: Option<ClipboardOwnerLiveness>,
     pending_snapshot: Option<PendingSnapshotRequest>,
     pending_promotion_generation: Option<u64>,
     pending_locked_clipboard_clear: bool,
     pending_locked_primary_clear: bool,
     restore_on_unlock: bool,
-    last_disconnect_epoch: u64,
     worker_tx: Option<mpsc::Sender<SnapshotWorkerJob>>,
     completed_rx: mpsc::Receiver<CompletedSnapshot>,
     completed_tx_template: mpsc::Sender<CompletedSnapshot>,
     worker_thread: Option<JoinHandle<()>>,
     active_paste_writers: Arc<AtomicUsize>,
     #[cfg(test)]
-    zeroed_bytes_total: usize,
+    zeroed_bytes_total: Arc<AtomicUsize>,
 }
 
 impl Default for ClipboardPersistenceStore {
@@ -410,19 +494,19 @@ impl ClipboardPersistenceStore {
             cached_mimes: Vec::new(),
             cached_payloads: HashMap::new(),
             cached_total_bytes: 0,
+            pending_selection_owner: None,
             pending_snapshot: None,
             pending_promotion_generation: None,
             pending_locked_clipboard_clear: false,
             pending_locked_primary_clear: false,
             restore_on_unlock: false,
-            last_disconnect_epoch: current_disconnect_epoch(),
             worker_tx: None,
             completed_rx,
             completed_tx_template,
             worker_thread: None,
             active_paste_writers: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
-            zeroed_bytes_total: 0,
+            zeroed_bytes_total: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -456,15 +540,22 @@ impl ClipboardPersistenceStore {
         self.cached_generation
     }
 
-    /// Looks up cached payload bytes for `(generation, mime_type)`.
+    /// Looks up cached payload bytes for `(generation, mime_type)` with O(1) `Arc` clone (zero
+    /// payload copy on the compositor thread).
     #[must_use]
-    pub fn payload_for(&self, generation: u64, mime_type: &str) -> Option<Arc<[u8]>> {
+    pub fn payload_for(&self, generation: u64, mime_type: &str) -> Option<Arc<ZeroingBytes>> {
         if self.active_source_sensitive || self.cached_generation != Some(generation) {
             return None;
         }
-        self.cached_payloads
-            .get(mime_type)
-            .map(|buf| Arc::<[u8]>::from(buf.as_slice()))
+        self.cached_payloads.get(mime_type).map(Arc::clone)
+    }
+
+    fn wrap_bytes(&self, bytes: Vec<u8>) -> Arc<ZeroingBytes> {
+        Arc::new(ZeroingBytes::new(
+            bytes,
+            #[cfg(test)]
+            Some(Arc::clone(&self.zeroed_bytes_total)),
+        ))
     }
 
     /// Bumps the monotonic generation and synchronizes the shared worker cancellation atomic.
@@ -475,24 +566,38 @@ impl ClipboardPersistenceStore {
         self.generation
     }
 
-    /// Zeroes every cached byte buffer in place and clears all cached MIME entries.
+    /// Drops all cached [`ZeroingBytes`] handles (zeroing every unshared buffer immediately in
+    /// place via [`ZeroingBytes::drop`], and any in-flight writer handle as soon as its write
+    /// finishes) and clears all cached MIME entries.
     pub fn clear_and_zero(&mut self) {
-        for (_, mut buf) in self.cached_payloads.drain() {
-            #[cfg(test)]
-            {
-                self.zeroed_bytes_total = self.zeroed_bytes_total.saturating_add(buf.len());
-            }
-            zero_bytes(&mut buf);
-            buf.clear();
-        }
+        self.cached_payloads.clear();
         self.cached_mimes.clear();
         self.cached_generation = None;
         self.cached_total_bytes = 0;
     }
 
+    pub(crate) fn set_pending_selection_owner(&mut self, owner: Option<ClipboardOwnerLiveness>) {
+        self.pending_selection_owner = owner;
+    }
+
+    pub(crate) fn take_pending_selection_owner(&mut self) -> Option<ClipboardOwnerLiveness> {
+        self.pending_selection_owner.take()
+    }
+
     /// Handles a new client-owned Wayland clipboard selection (`Some(mimes)`) or an explicit
     /// client clear (`None`) while unlocked.
     pub fn on_client_clipboard_selection(&mut self, offered_mimes: Option<&[String]>) {
+        self.on_client_clipboard_selection_with_owner(
+            offered_mimes,
+            ClipboardOwnerLiveness::default(),
+        );
+    }
+
+    pub(crate) fn on_client_clipboard_selection_with_owner(
+        &mut self,
+        offered_mimes: Option<&[String]>,
+        owner: ClipboardOwnerLiveness,
+    ) {
         self.pending_snapshot = None;
         self.pending_promotion_generation = None;
         self.restore_on_unlock = false;
@@ -512,7 +617,7 @@ impl ClipboardPersistenceStore {
             let generation = self.bump_generation();
             self.clear_and_zero();
             self.active_source_sensitive = true;
-            self.active_owner = ActiveClipboardOwner::ClientSensitive { generation };
+            self.active_owner = ActiveClipboardOwner::ClientSensitive;
             debug!(
                 generation,
                 "clipboard selection carries x-kde-passwordManagerHint; wiped cache and disabled persistence"
@@ -533,7 +638,7 @@ impl ClipboardPersistenceStore {
         }
         self.active_owner = ActiveClipboardOwner::ClientLive {
             generation,
-            offered_mimes: prioritized,
+            owner,
             snapshot_in_flight: has_prioritized,
         };
     }
@@ -552,9 +657,11 @@ impl ClipboardPersistenceStore {
 
     /// Stores validated compositor-published payloads under a fresh generation.
     ///
-    /// Returns `Some((generation, mimes))` on success, or `None` if `payloads` is empty, contains
-    /// [`PASSWORD_MANAGER_HINT_MIME`], exceeds [`MAX_PERSISTED_MIMES`] or
-    /// [`MAX_PERSISTED_CLIPBOARD_BYTES`], or contains an empty MIME name / zero total bytes.
+    /// Returns `Some((generation, mimes))` on success, or `None` (zeroing rejected buffers) if
+    /// `payloads` is empty, contains [`PASSWORD_MANAGER_HINT_MIME`], exceeds
+    /// [`MAX_PERSISTED_MIMES`], contains any empty or duplicate MIME name, contains any empty
+    /// payload entry, contains any single MIME exceeding [`MAX_PERSISTED_MIME_BYTES`] (`8 MiB`),
+    /// or exceeds [`MAX_PERSISTED_CLIPBOARD_BYTES`] (`16 MiB`) total.
     pub fn store_compositor_payloads(
         &mut self,
         mut payloads: Vec<(String, Vec<u8>)>,
@@ -573,7 +680,11 @@ impl ClipboardPersistenceStore {
         let mut total_bytes = 0usize;
         let mut seen = HashSet::with_capacity(payloads.len());
         for (mime, bytes) in &payloads {
-            if mime.trim().is_empty() || !seen.insert(mime.as_str()) {
+            if mime.trim().is_empty()
+                || bytes.is_empty()
+                || bytes.len() > MAX_PERSISTED_MIME_BYTES
+                || !seen.insert(mime.as_str())
+            {
                 zero_payload_vec(&mut payloads);
                 return None;
             }
@@ -600,12 +711,13 @@ impl ClipboardPersistenceStore {
         let mut mimes = Vec::with_capacity(payloads.len());
         for (mime, bytes) in payloads {
             mimes.push(mime.clone());
-            self.cached_payloads.insert(mime, bytes);
+            let wrapped = self.wrap_bytes(bytes);
+            self.cached_payloads.insert(mime, wrapped);
         }
         self.cached_mimes.clone_from(&mimes);
         self.cached_generation = Some(generation);
         self.cached_total_bytes = total_bytes;
-        self.active_owner = ActiveClipboardOwner::CompositorPersisted { generation };
+        self.active_owner = ActiveClipboardOwner::CompositorPersisted;
         Some((generation, mimes))
     }
 
@@ -629,9 +741,7 @@ impl ClipboardPersistenceStore {
             let _ = self.bump_generation();
             self.clear_and_zero();
             self.active_source_sensitive = true;
-            self.active_owner = ActiveClipboardOwner::ClientSensitive {
-                generation: self.generation,
-            };
+            self.active_owner = ActiveClipboardOwner::ClientSensitive;
             return false;
         }
 
@@ -661,7 +771,8 @@ impl ClipboardPersistenceStore {
         for (mime, bytes) in bounded {
             total_bytes = total_bytes.saturating_add(bytes.len());
             self.cached_mimes.push(mime.clone());
-            self.cached_payloads.insert(mime, bytes);
+            let wrapped = self.wrap_bytes(bytes);
+            self.cached_payloads.insert(mime, wrapped);
         }
         self.cached_generation = Some(generation);
         self.cached_total_bytes = total_bytes;
@@ -669,7 +780,8 @@ impl ClipboardPersistenceStore {
     }
 
     /// Suspends clipboard persistence state on entering a locked session: cancels any in-flight
-    /// snapshot, wipes any sensitive state, and retains any non-sensitive cached snapshot solely
+    /// snapshot, preserves `active_source_sensitive = true` across lock/unlock when tainted
+    /// (wiping cache and disabling restore), and retains any non-sensitive cached snapshot solely
     /// in memory for post-unlock restoration.
     pub fn on_session_locked(&mut self) {
         self.pending_snapshot = None;
@@ -680,7 +792,8 @@ impl ClipboardPersistenceStore {
         if self.active_source_sensitive {
             let _ = self.bump_generation();
             self.clear_and_zero();
-            self.active_source_sensitive = false;
+            // Preserve `active_source_sensitive = true` across lock/unlock until a subsequent
+            // unlocked non-sensitive selection explicitly replaces it.
             self.active_owner = ActiveClipboardOwner::None;
             self.restore_on_unlock = false;
             return;
@@ -702,8 +815,9 @@ impl ClipboardPersistenceStore {
         }
     }
 
-    /// Marks that a selection was attempted while the session was locked and must be cleared from
-    /// Smithay's `SeatData` before flushing clients.
+    /// Marks that a selection was attempted via a non-data-control path (e.g. `wl_data_device`)
+    /// while the session was locked and must be cleared from Smithay's `SeatData` before flushing
+    /// clients.
     pub fn note_locked_selection_attempt(&mut self, target: SelectionTarget, sensitive: bool) {
         if sensitive {
             let _ = self.bump_generation();
@@ -714,6 +828,18 @@ impl ClipboardPersistenceStore {
         match target {
             SelectionTarget::Clipboard => self.pending_locked_clipboard_clear = true,
             SelectionTarget::Primary => self.pending_locked_primary_clear = true,
+        }
+    }
+
+    fn clear_snapshot_in_flight(&mut self, generation: u64) {
+        if let ActiveClipboardOwner::ClientLive {
+            generation: active_gen,
+            snapshot_in_flight,
+            ..
+        } = &mut self.active_owner
+            && *active_gen == generation
+        {
+            *snapshot_in_flight = false;
         }
     }
 
@@ -741,7 +867,8 @@ impl ClipboardPersistenceStore {
         self.worker_tx.as_ref()
     }
 
-    /// Dispatches a non-blocking bounded paste writer for `(generation, mime_type)` into `fd`.
+    /// Dispatches a non-blocking bounded paste writer for `(generation, mime_type)` into `fd`
+    /// using O(1) `Arc` sharing (zero payload copy on the compositor thread).
     ///
     /// Returns `true` if a matching cached payload was handed off to a background writer thread.
     pub fn spawn_paste_writer(&self, generation: u64, mime_type: &str, fd: OwnedFd) -> bool {
@@ -856,7 +983,7 @@ fn enforce_snapshot_bounds(
 }
 
 /// Background worker loop streaming clipboard snapshot pipes with bounded concurrency (1 thread),
-/// generation cancellation, and strict per-MIME / total byte caps.
+/// generation cancellation, and strict per-MIME / total live-buffer byte caps.
 fn snapshot_worker_main(
     job_rx: mpsc::Receiver<SnapshotWorkerJob>,
     completed_tx: mpsc::Sender<CompletedSnapshot>,
@@ -869,55 +996,39 @@ fn snapshot_worker_main(
         }
         // Coalesce rapid clipboard spam: keep the latest capture job, dropping superseded pipes.
         while let Ok(newer) = job_rx.try_recv() {
-            if matches!(newer, SnapshotWorkerJob::Capture { .. })
-                || matches!(job, SnapshotWorkerJob::DrainProbe(_))
-            {
-                job = newer;
-            }
+            job = newer;
         }
 
-        match job {
-            SnapshotWorkerJob::DrainProbe(read_fd) => {
-                drain_probe_pipe(read_fd, &shutdown);
-            }
-            SnapshotWorkerJob::Capture {
-                generation,
-                pipes,
-                timeout,
-                max_mime_bytes,
-                max_total_bytes,
-            } => {
-                if shutdown.load(Ordering::Acquire)
-                    || active_generation.load(Ordering::Acquire) != generation
-                {
-                    continue;
-                }
-                let payloads = read_snapshot_pipes_bounded(
-                    pipes,
-                    generation,
-                    &active_generation,
-                    &shutdown,
-                    timeout,
-                    max_mime_bytes,
-                    max_total_bytes,
-                );
-                if shutdown.load(Ordering::Acquire)
-                    || active_generation.load(Ordering::Acquire) != generation
-                {
-                    let mut discarded = payloads;
-                    zero_payload_vec(&mut discarded);
-                    continue;
-                }
-                if completed_tx
-                    .send(CompletedSnapshot {
-                        generation,
-                        payloads,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+        if shutdown.load(Ordering::Acquire)
+            || active_generation.load(Ordering::Acquire) != job.generation
+        {
+            continue;
+        }
+
+        let payloads = read_snapshot_pipes_bounded(
+            job.pipes,
+            job.generation,
+            &active_generation,
+            &shutdown,
+            job.timeout,
+            job.max_mime_bytes,
+            job.max_total_bytes,
+        );
+        if shutdown.load(Ordering::Acquire)
+            || active_generation.load(Ordering::Acquire) != job.generation
+        {
+            let mut discarded = payloads;
+            zero_payload_vec(&mut discarded);
+            continue;
+        }
+        if completed_tx
+            .send(CompletedSnapshot {
+                generation: job.generation,
+                payloads,
+            })
+            .is_err()
+        {
+            break;
         }
     }
 }
@@ -928,6 +1039,16 @@ struct ActiveSnapshotPipe {
     buf: Vec<u8>,
     done: bool,
     failed: bool,
+}
+
+impl ActiveSnapshotPipe {
+    fn fail_and_zero(&mut self, total_buffered_bytes: &mut usize) {
+        *total_buffered_bytes = total_buffered_bytes.saturating_sub(self.buf.len());
+        zero_bytes(&mut self.buf);
+        self.buf.clear();
+        self.failed = true;
+        self.fd = None;
+    }
 }
 
 fn read_snapshot_pipes_bounded(
@@ -954,16 +1075,16 @@ fn read_snapshot_pipes_bounded(
         .checked_add(timeout)
         .unwrap_or_else(Instant::now);
     let mut scratch = [0u8; 16 * 1024];
+    let mut total_buffered_bytes = 0usize;
 
     loop {
         if shutdown.load(Ordering::Acquire)
             || active_generation.load(Ordering::Acquire) != generation
         {
             for entry in &mut entries {
-                zero_bytes(&mut entry.buf);
-                entry.buf.clear();
-                entry.fd = None;
+                entry.fail_and_zero(&mut total_buffered_bytes);
             }
+            zero_bytes(&mut scratch);
             return Vec::new();
         }
 
@@ -1007,10 +1128,21 @@ fn read_snapshot_pipes_bounded(
                 continue;
             }
             let entry = &mut entries[idx];
-            let Some(ref fd) = entry.fd else {
+            if entry.fd.is_none() {
                 continue;
-            };
-            loop {
+            }
+
+            let mut slice_read = 0usize;
+            while slice_read < MAX_SNAPSHOT_READ_BYTES_PER_SLICE {
+                if shutdown.load(Ordering::Acquire)
+                    || active_generation.load(Ordering::Acquire) != generation
+                    || Instant::now() >= deadline
+                {
+                    break;
+                }
+                let Some(ref fd) = entry.fd else {
+                    break;
+                };
                 match rustix_read(fd, &mut scratch) {
                     Ok(0) => {
                         entry.done = true;
@@ -1018,30 +1150,26 @@ fn read_snapshot_pipes_bounded(
                         break;
                     }
                     Ok(n) => {
-                        if entry.buf.len().saturating_add(n) > max_mime_bytes {
-                            zero_bytes(&mut entry.buf);
-                            entry.buf.clear();
-                            entry.failed = true;
-                            entry.fd = None;
+                        let exceeds_mime = entry.buf.len().saturating_add(n) > max_mime_bytes;
+                        let exceeds_total =
+                            total_buffered_bytes.saturating_add(n) > max_total_bytes;
+                        if exceeds_mime || exceeds_total {
+                            entry.fail_and_zero(&mut total_buffered_bytes);
                             break;
                         }
                         entry.buf.extend_from_slice(&scratch[..n]);
+                        total_buffered_bytes = total_buffered_bytes.saturating_add(n);
+                        slice_read = slice_read.saturating_add(n);
                     }
                     Err(Errno::INTR) => continue,
                     Err(Errno::AGAIN) => {
                         if revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
-                            zero_bytes(&mut entry.buf);
-                            entry.buf.clear();
-                            entry.failed = true;
-                            entry.fd = None;
+                            entry.fail_and_zero(&mut total_buffered_bytes);
                         }
                         break;
                     }
                     Err(_) => {
-                        zero_bytes(&mut entry.buf);
-                        entry.buf.clear();
-                        entry.failed = true;
-                        entry.fd = None;
+                        entry.fail_and_zero(&mut total_buffered_bytes);
                         break;
                     }
                 }
@@ -1057,8 +1185,7 @@ fn read_snapshot_pipes_bounded(
         if entry.done && !entry.failed && !entry.buf.is_empty() {
             completed.push((entry.mime, entry.buf));
         } else {
-            zero_bytes(&mut entry.buf);
-            entry.buf.clear();
+            entry.fail_and_zero(&mut total_buffered_bytes);
         }
     }
 
@@ -1068,97 +1195,6 @@ fn read_snapshot_pipes_bounded(
         max_mime_bytes,
         max_total_bytes,
     )
-}
-
-fn drain_probe_pipe(read_fd: OwnedFd, shutdown: &AtomicBool) {
-    let deadline = Instant::now()
-        .checked_add(PROBE_DRAIN_TIMEOUT)
-        .unwrap_or_else(Instant::now);
-    let mut scratch = [0u8; 4096];
-    let mut drained = 0usize;
-
-    while !shutdown.load(Ordering::Acquire) && drained < PROBE_DRAIN_MAX_BYTES {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let ts = duration_to_timespec(remaining.min(SNAPSHOT_POLL_SLICE));
-        let mut poll_fds = [PollFd::new(&read_fd, PollFlags::IN)];
-        match rustix_poll(&mut poll_fds, Some(&ts)) {
-            Ok(0) => continue,
-            Ok(_) => match rustix_read(&read_fd, &mut scratch) {
-                Ok(0) => break,
-                Ok(n) => drained = drained.saturating_add(n),
-                Err(Errno::INTR | Errno::AGAIN) => continue,
-                Err(_) => break,
-            },
-            Err(Errno::INTR) => continue,
-            Err(_) => break,
-        }
-    }
-    zero_bytes(&mut scratch);
-}
-
-/// Checks via a zero-side-effect sentinel MIME probe whether Smithay's `SeatData` currently holds
-/// `None` for the clipboard selection.
-fn seat_clipboard_selection_is_none(state: &KylverState) -> bool {
-    let Ok((_read_fd, write_fd)) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK) else {
-        return false;
-    };
-    matches!(
-        request_data_device_client_selection(&state.seat, SENTINEL_PROBE_MIME.to_owned(), write_fd),
-        Err(SelectionRequestError::NoSelection)
-    )
-}
-
-/// Result of probing whether the current client-owned clipboard selection source is dead.
-enum SourceLivenessProbe {
-    /// Confirmed dead (either `SeatData` returned `NoSelection` or `wayland-backend` dropped the
-    /// write fd synchronously without duping it into a live client's outbound queue).
-    Dead,
-    /// Confirmed still alive; contains the read end of the probe pipe to drain cleanly in the
-    /// background worker.
-    Alive(OwnedFd),
-    /// Could not determine (e.g. compositor already owns the selection or pipe creation failed).
-    Indeterminate,
-}
-
-/// Probes whether the active client-owned clipboard selection source in Smithay's `SeatData` is
-/// dead (owning client disconnected or destroyed its data source).
-///
-/// MUST NEVER be called on a sensitive (`x-kde-passwordManagerHint`) selection.
-fn probe_client_selection_liveness(state: &KylverState, probe_mime: &str) -> SourceLivenessProbe {
-    if current_data_device_selection_userdata(&state.seat).is_some() {
-        return SourceLivenessProbe::Indeterminate;
-    }
-    let Ok((read_fd, write_fd)) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK) else {
-        return SourceLivenessProbe::Indeterminate;
-    };
-    match request_data_device_client_selection(&state.seat, probe_mime.to_owned(), write_fd) {
-        Err(SelectionRequestError::NoSelection) => SourceLivenessProbe::Dead,
-        Err(
-            SelectionRequestError::InvalidMimetype | SelectionRequestError::ServerSideSelection,
-        ) => SourceLivenessProbe::Indeterminate,
-        Ok(()) => {
-            // `wayland-backend` synchronously dups the fd into the client's outbound buffer when
-            // the client and source object are still alive, and skips duping (dropping `write_fd`
-            // immediately) when the client is killed or the source object was destroyed.
-            let zero_ts = Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            let mut poll_fds = [PollFd::new(&read_fd, PollFlags::IN)];
-            match rustix_poll(&mut poll_fds, Some(&zero_ts)) {
-                Ok(_)
-                    if poll_fds[0].revents().contains(PollFlags::HUP)
-                        && !poll_fds[0].revents().contains(PollFlags::IN) =>
-                {
-                    SourceLivenessProbe::Dead
-                }
-                _ => SourceLivenessProbe::Alive(read_fd),
-            }
-        }
-    }
 }
 
 impl ExtDataControlHandler for KylverState {
@@ -1173,10 +1209,210 @@ impl WlrDataControlHandler for KylverState {
     }
 }
 
-delegate_ext_data_control!(KylverState);
-delegate_data_control!(KylverState);
+// Delegate `ext-data-control-v1` manager and source directly to Smithay's `ExtDataControlState`,
+// while wrapping `ExtDataControlDeviceV1` below to enforce lock-screen isolation BEFORE Smithay
+// emits any `data_offer`/`selection` events and to capture exact owning client liveness.
+delegate_global_dispatch!(KylverState: [
+    ExtDataControlManagerV1: ExtDataControlManagerGlobalData
+] => ExtDataControlState);
+delegate_dispatch!(KylverState: [
+    ExtDataControlManagerV1: ExtDataControlManagerUserData
+] => ExtDataControlState);
+delegate_dispatch!(KylverState: [
+    ExtDataControlSourceV1: ExtDataControlSourceUserData
+] => ExtDataControlState);
+
+impl Dispatch<ExtDataControlDeviceV1, ExtDataControlDeviceUserData> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ExtDataControlDeviceV1,
+        request: ext_data_control_device_v1::Request,
+        data: &ExtDataControlDeviceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if state.core.is_locked() {
+            match request {
+                ext_data_control_device_v1::Request::SetSelection { source } => {
+                    if let Some(src) = source {
+                        src.cancelled();
+                    }
+                    debug!(
+                        client_id = ?client.id(),
+                        "blocked ext_data_control_device_v1.set_selection while session is locked"
+                    );
+                    return;
+                }
+                ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
+                    if let Some(src) = source {
+                        src.cancelled();
+                    }
+                    debug!(
+                        client_id = ?client.id(),
+                        "blocked ext_data_control_device_v1.set_primary_selection while session is locked"
+                    );
+                    return;
+                }
+                ext_data_control_device_v1::Request::Destroy => {}
+                _ => {}
+            }
+        }
+
+        let is_clipboard_set = match &request {
+            ext_data_control_device_v1::Request::SetSelection { source } => {
+                let owner = ClipboardOwnerLiveness {
+                    disconnected: client
+                        .get_data::<ClientState>()
+                        .map(ClientState::disconnect_flag),
+                    tracked_source: source.clone().map(TrackedSelectionSource::Ext),
+                };
+                state
+                    .clipboard_persistence
+                    .set_pending_selection_owner(Some(owner));
+                true
+            }
+            _ => false,
+        };
+
+        <ExtDataControlState as Dispatch<
+            ExtDataControlDeviceV1,
+            ExtDataControlDeviceUserData,
+            Self,
+        >>::request(state, client, resource, request, data, dh, data_init);
+
+        if is_clipboard_set {
+            state
+                .clipboard_persistence
+                .set_pending_selection_owner(None);
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ExtDataControlDeviceV1,
+        data: &ExtDataControlDeviceUserData,
+    ) {
+        <ExtDataControlState as Dispatch<
+            ExtDataControlDeviceV1,
+            ExtDataControlDeviceUserData,
+            Self,
+        >>::destroyed(state, client, resource, data);
+    }
+}
+
+// Delegate `zwlr_data_control_v1` manager and source directly to Smithay's `WlrDataControlState`,
+// while wrapping `ZwlrDataControlDeviceV1` below for lock-screen isolation and exact owner
+// liveness tracking.
+delegate_global_dispatch!(KylverState: [
+    ZwlrDataControlManagerV1: DataControlManagerGlobalData
+] => WlrDataControlState);
+delegate_dispatch!(KylverState: [
+    ZwlrDataControlManagerV1: DataControlManagerUserData
+] => WlrDataControlState);
+delegate_dispatch!(KylverState: [
+    ZwlrDataControlSourceV1: DataControlSourceUserData
+] => WlrDataControlState);
+
+impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwlrDataControlDeviceV1,
+        request: zwlr_data_control_device_v1::Request,
+        data: &DataControlDeviceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if state.core.is_locked() {
+            match request {
+                zwlr_data_control_device_v1::Request::SetSelection { source } => {
+                    if let Some(src) = source {
+                        src.cancelled();
+                    }
+                    debug!(
+                        client_id = ?client.id(),
+                        "blocked zwlr_data_control_device_v1.set_selection while session is locked"
+                    );
+                    return;
+                }
+                zwlr_data_control_device_v1::Request::SetPrimarySelection { source } => {
+                    if let Some(src) = source {
+                        src.cancelled();
+                    }
+                    debug!(
+                        client_id = ?client.id(),
+                        "blocked zwlr_data_control_device_v1.set_primary_selection while session is locked"
+                    );
+                    return;
+                }
+                zwlr_data_control_device_v1::Request::Destroy => {}
+                _ => {}
+            }
+        }
+
+        let is_clipboard_set = match &request {
+            zwlr_data_control_device_v1::Request::SetSelection { source } => {
+                let owner = ClipboardOwnerLiveness {
+                    disconnected: client
+                        .get_data::<ClientState>()
+                        .map(ClientState::disconnect_flag),
+                    tracked_source: source.clone().map(TrackedSelectionSource::Wlr),
+                };
+                state
+                    .clipboard_persistence
+                    .set_pending_selection_owner(Some(owner));
+                true
+            }
+            _ => false,
+        };
+
+        <WlrDataControlState as Dispatch<
+            ZwlrDataControlDeviceV1,
+            DataControlDeviceUserData,
+            Self,
+        >>::request(state, client, resource, request, data, dh, data_init);
+
+        if is_clipboard_set {
+            state
+                .clipboard_persistence
+                .set_pending_selection_owner(None);
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ZwlrDataControlDeviceV1,
+        data: &DataControlDeviceUserData,
+    ) {
+        <WlrDataControlState as Dispatch<
+            ZwlrDataControlDeviceV1,
+            DataControlDeviceUserData,
+            Self,
+        >>::destroyed(state, client, resource, data);
+    }
+}
 
 impl KylverState {
+    fn focused_keyboard_clipboard_owner(&self) -> ClipboardOwnerLiveness {
+        let disconnected = self
+            .keyboard
+            .current_focus()
+            .and_then(|focus| focus.wl_surface().map(std::borrow::Cow::into_owned))
+            .and_then(|surface| self.display_handle.get_client(surface.id()).ok())
+            .and_then(|client| {
+                client
+                    .get_data::<ClientState>()
+                    .map(ClientState::disconnect_flag)
+            });
+        ClipboardOwnerLiveness {
+            disconnected,
+            tracked_source: None,
+        }
+    }
+
     /// Handles a Wayland `SelectionHandler::new_selection` callback with lock-screen isolation,
     /// `x-kde-passwordManagerHint` protection, eager snapshot scheduling, and XWayland bridging.
     pub(crate) fn on_selection_changed(
@@ -1186,6 +1422,7 @@ impl KylverState {
     ) {
         let offered_mimes = source.as_ref().map(SelectionSource::mime_types);
         let is_sensitive = offered_mimes.as_deref().is_some_and(offers_sensitive_mime);
+        let pending_owner = self.clipboard_persistence.take_pending_selection_owner();
 
         if self.core.is_locked() {
             if source.is_some() {
@@ -1200,8 +1437,9 @@ impl KylverState {
         }
 
         if ty == SelectionTarget::Clipboard {
+            let owner = pending_owner.unwrap_or_else(|| self.focused_keyboard_clipboard_owner());
             self.clipboard_persistence
-                .on_client_clipboard_selection(offered_mimes.as_deref());
+                .on_client_clipboard_selection_with_owner(offered_mimes.as_deref(), owner);
         }
 
         if let Some(xwm) = self.xwm.as_mut() {
@@ -1254,8 +1492,10 @@ impl KylverState {
     /// Returns `true` when the payloads were validated, stored in [`ClipboardPersistenceStore`],
     /// advertised to `wl_data_device` / `ext-data-control-v1` / `zwlr_data_control_v1`, and
     /// bridged to `X11Wm` (when active). Returns `false` while the session is locked or if
-    /// `payloads` is empty, oversized (`> 16 MiB`), exceeds [`MAX_PERSISTED_MIMES`], or advertises
-    /// [`PASSWORD_MANAGER_HINT_MIME`].
+    /// `payloads` is empty, contains any empty MIME name or empty payload buffer, contains any
+    /// duplicate MIME, contains any single MIME exceeding [`MAX_PERSISTED_MIME_BYTES`] (`8 MiB`),
+    /// exceeds [`MAX_PERSISTED_CLIPBOARD_BYTES`] (`16 MiB`) total, exceeds [`MAX_PERSISTED_MIMES`],
+    /// or advertises [`PASSWORD_MANAGER_HINT_MIME`].
     pub fn publish_compositor_clipboard(&mut self, mut payloads: Vec<(String, Vec<u8>)>) -> bool {
         if self.core.is_locked() {
             zero_payload_vec(&mut payloads);
@@ -1275,15 +1515,16 @@ impl KylverState {
     }
 
     /// Drives eager clipboard snapshotting, snapshot completion ingestion, lock-screen selection
-    /// enforcement, post-unlock restoration, and client-disconnect clipboard promotion.
+    /// enforcement, post-unlock restoration, and owning-client-disconnect clipboard promotion.
     ///
-    /// Called on every compositor event-loop iteration (`drm`, `nested`, `headless`) right after
-    /// `display.dispatch_clients(&mut state)`.
+    /// Performs zero syscalls in the idle/steady state (owning-client liveness is a single
+    /// `AtomicBool` acquire load). Called on every compositor event-loop iteration (`drm`,
+    /// `nested`, `headless`) right after `display.dispatch_clients(&mut state)`.
     ///
     /// Returns `true` if the active clipboard selection changed (promoted, restored, or cleared).
     pub fn poll_clipboard_persistence(&mut self) -> bool {
         // 1. Enforce lock-screen isolation: never snapshot or promote while locked, and clear any
-        //    unauthorized selection set by a data-control client while locked.
+        //    unauthorized selection set via a non-data-control path while locked.
         if self.core.is_locked() {
             let mut cleared = false;
             if self.clipboard_persistence.pending_locked_clipboard_clear {
@@ -1309,8 +1550,7 @@ impl KylverState {
                 && !self.clipboard_persistence.cached_mimes.is_empty()
             {
                 let mimes = self.clipboard_persistence.cached_mimes.clone();
-                self.clipboard_persistence.active_owner =
-                    ActiveClipboardOwner::CompositorPersisted { generation };
+                self.clipboard_persistence.active_owner = ActiveClipboardOwner::CompositorPersisted;
                 self.promote_persisted_selection(generation, mimes);
                 changed = true;
             }
@@ -1331,7 +1571,7 @@ impl KylverState {
                 if stored && !self.clipboard_persistence.cached_mimes.is_empty() {
                     let mimes = self.clipboard_persistence.cached_mimes.clone();
                     self.clipboard_persistence.active_owner =
-                        ActiveClipboardOwner::CompositorPersisted { generation };
+                        ActiveClipboardOwner::CompositorPersisted;
                     self.promote_persisted_selection(generation, mimes);
                     changed = true;
                 } else {
@@ -1346,60 +1586,33 @@ impl KylverState {
             self.start_eager_snapshot(pending);
         }
 
-        // 5. Detect client disconnect / dead source for non-sensitive client selections and
-        //    seamlessly promote our cached snapshot.
-        let disconnect_epoch = current_disconnect_epoch();
-        let client_disconnected =
-            disconnect_epoch != self.clipboard_persistence.last_disconnect_epoch;
-        self.clipboard_persistence.last_disconnect_epoch = disconnect_epoch;
-
-        let active_client = match &self.clipboard_persistence.active_owner {
+        // 5. Check exact owning-client liveness via O(1) atomic loads (zero syscalls, zero
+        //    bystander probes) and promote our cached snapshot when the actual owner disconnects
+        //    or destroys its selection source.
+        let dead_owner_info = match &self.clipboard_persistence.active_owner {
             ActiveClipboardOwner::ClientLive {
                 generation,
-                offered_mimes,
+                owner,
                 snapshot_in_flight,
-            } if !self.clipboard_persistence.active_source_sensitive => Some((
-                *generation,
-                offered_mimes.first().cloned(),
-                *snapshot_in_flight,
-            )),
+            } if !self.clipboard_persistence.active_source_sensitive && owner.is_dead() => {
+                Some((*generation, *snapshot_in_flight))
+            }
             _ => None,
         };
 
-        if let Some((generation, probe_mime, snapshot_in_flight)) = active_client {
-            let mut owner_dead = seat_clipboard_selection_is_none(self);
-            if !owner_dead
-                && client_disconnected
-                && let Some(mime) = probe_mime.as_deref()
-            {
-                match probe_client_selection_liveness(self, mime) {
-                    SourceLivenessProbe::Dead => owner_dead = true,
-                    SourceLivenessProbe::Alive(read_fd) => {
-                        let _ = self.display_handle.flush_clients();
-                        if let Some(tx) = self.clipboard_persistence.ensure_worker() {
-                            let _ = tx.send(SnapshotWorkerJob::DrainProbe(read_fd));
-                        }
-                    }
-                    SourceLivenessProbe::Indeterminate => {}
-                }
-            }
-
-            if owner_dead {
-                let has_ready_cache = self.clipboard_persistence.cached_generation
-                    == Some(generation)
-                    && !self.clipboard_persistence.cached_mimes.is_empty();
-                if has_ready_cache {
-                    let mimes = self.clipboard_persistence.cached_mimes.clone();
-                    self.clipboard_persistence.pending_promotion_generation = None;
-                    self.clipboard_persistence.active_owner =
-                        ActiveClipboardOwner::CompositorPersisted { generation };
-                    self.promote_persisted_selection(generation, mimes);
-                    changed = true;
-                } else if snapshot_in_flight {
-                    self.clipboard_persistence.pending_promotion_generation = Some(generation);
-                } else {
-                    self.clipboard_persistence.active_owner = ActiveClipboardOwner::None;
-                }
+        if let Some((generation, snapshot_in_flight)) = dead_owner_info {
+            let has_ready_cache = self.clipboard_persistence.cached_generation == Some(generation)
+                && !self.clipboard_persistence.cached_mimes.is_empty();
+            if has_ready_cache {
+                let mimes = self.clipboard_persistence.cached_mimes.clone();
+                self.clipboard_persistence.pending_promotion_generation = None;
+                self.clipboard_persistence.active_owner = ActiveClipboardOwner::CompositorPersisted;
+                self.promote_persisted_selection(generation, mimes);
+                changed = true;
+            } else if snapshot_in_flight {
+                self.clipboard_persistence.pending_promotion_generation = Some(generation);
+            } else {
+                self.clipboard_persistence.active_owner = ActiveClipboardOwner::None;
             }
         }
 
@@ -1411,6 +1624,8 @@ impl KylverState {
             || pending.generation != self.clipboard_persistence.generation
             || current_data_device_selection_userdata(&self.seat).is_some()
         {
+            self.clipboard_persistence
+                .clear_snapshot_in_flight(pending.generation);
             return;
         }
 
@@ -1435,33 +1650,31 @@ impl KylverState {
         }
 
         if pipes.is_empty() {
-            if let ActiveClipboardOwner::ClientLive {
-                generation,
-                snapshot_in_flight,
-                ..
-            } = &mut self.clipboard_persistence.active_owner
-                && *generation == pending.generation
-            {
-                *snapshot_in_flight = false;
-            }
+            self.clipboard_persistence
+                .clear_snapshot_in_flight(pending.generation);
             return;
         }
 
         // Flush queued `send(mime, fd)` events immediately so the owning client begins writing.
         let _ = self.display_handle.flush_clients();
 
-        if let Some(tx) = self.clipboard_persistence.ensure_worker()
-            && tx
-                .send(SnapshotWorkerJob::Capture {
+        let dispatched = self
+            .clipboard_persistence
+            .ensure_worker()
+            .is_some_and(|tx| {
+                tx.send(SnapshotWorkerJob {
                     generation: pending.generation,
                     pipes,
                     timeout: CLIPBOARD_SNAPSHOT_TIMEOUT,
                     max_mime_bytes: MAX_PERSISTED_MIME_BYTES,
                     max_total_bytes: MAX_PERSISTED_CLIPBOARD_BYTES,
                 })
-                .is_err()
-        {
-            warn!("clipboard snapshot worker channel closed unexpectedly");
+                .is_ok()
+            });
+        if !dispatched {
+            warn!("clipboard snapshot worker unavailable; clearing in-flight flag");
+            self.clipboard_persistence
+                .clear_snapshot_in_flight(pending.generation);
         }
     }
 
@@ -1507,8 +1720,12 @@ mod tests {
             wayland_protocols_wlr::data_control::v1::server::{
                 zwlr_data_control_device_v1::ZwlrDataControlDeviceV1 as ServerWlrDevice,
                 zwlr_data_control_manager_v1::ZwlrDataControlManagerV1 as ServerWlrManager,
+                zwlr_data_control_source_v1::ZwlrDataControlSourceV1 as ServerWlrSource,
             },
-            wayland_server::{Display, Resource, backend::ClientId},
+            wayland_server::{
+                Display, Resource,
+                backend::{ClientData, ClientId},
+            },
         },
         wayland::security_context::SecurityContext,
     };
@@ -1630,7 +1847,10 @@ mod tests {
         assert!(store.payload_for(generation, "image/jpeg").is_some());
         assert!(store.payload_for(generation, "image/webp").is_none());
         assert_eq!(
-            store.payload_for(generation, "text/plain").as_deref(),
+            store
+                .payload_for(generation, "text/plain")
+                .as_deref()
+                .map(Deref::deref),
             Some([0x44u8; 100].as_slice())
         );
 
@@ -1644,6 +1864,49 @@ mod tests {
         assert!(store.ingest_bounded_snapshot(gen2, many_payloads));
         assert_eq!(store.cached_mimes().len(), MAX_PERSISTED_MIMES);
         assert_eq!(store.cached_bytes(), MAX_PERSISTED_MIMES * 16);
+    }
+
+    #[test]
+    fn snapshot_worker_bounds_concurrent_peak_memory_at_max_total_bytes() {
+        // Spawn 4 concurrent pipes each writing 60 KiB against a 100 KiB total cap (64 KiB per-MIME
+        // cap): concurrent reading must reject overflowing pipes on the fly so total returned bytes
+        // never exceed max_total_bytes.
+        let mut read_pipes = Vec::new();
+        let mut writers = Vec::new();
+        for idx in 0..4 {
+            let (read_fd, write_fd) =
+                pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).expect("pipe");
+            read_pipes.push((format!("text/x-pipe-{idx}"), read_fd));
+            writers.push(thread::spawn(move || {
+                let mut file = std::fs::File::from(write_fd);
+                let chunk = vec![u8::try_from(idx + 1).expect("u8"); 60 * 1024];
+                let _ = file.write_all(&chunk);
+            }));
+        }
+
+        let active_gen = AtomicU64::new(1);
+        let shutdown = AtomicBool::new(false);
+        let results = read_snapshot_pipes_bounded(
+            read_pipes,
+            1,
+            &active_gen,
+            &shutdown,
+            Duration::from_millis(500),
+            64 * 1024,
+            100 * 1024,
+        );
+        for w in writers {
+            let _ = w.join();
+        }
+        let total: usize = results.iter().map(|(_, b)| b.len()).sum();
+        assert!(
+            total <= 100 * 1024,
+            "snapshot worker must strictly cap concurrent buffered memory at max_total_bytes, got {total}"
+        );
+        assert!(
+            !results.is_empty(),
+            "at least one pipe must succeed within budget"
+        );
     }
 
     #[test]
@@ -1662,7 +1925,7 @@ mod tests {
 
         // Arrival of a password-manager selection MUST bump generation, zero every cached byte,
         // clear the cache, and mark active_source_sensitive = true.
-        let before_zeroed = store.zeroed_bytes_total;
+        let before_zeroed = store.zeroed_bytes_total.load(Ordering::Acquire);
         store.on_client_clipboard_selection(Some(&[
             "text/plain".to_owned(),
             "X-KDE-PasswordManagerHint".to_owned(),
@@ -1673,7 +1936,7 @@ mod tests {
         assert!(store.cached_mimes().is_empty());
         assert!(store.payload_for(gen1, "text/plain").is_none());
         assert_eq!(
-            store.zeroed_bytes_total - before_zeroed,
+            store.zeroed_bytes_total.load(Ordering::Acquire) - before_zeroed,
             b"cached-secret".len()
         );
 
@@ -1691,7 +1954,7 @@ mod tests {
     }
 
     #[test]
-    fn nonblocking_writer_handles_complete_broken_pipe_and_stalled_consumer() {
+    fn nonblocking_writer_handles_complete_broken_pipe_stalled_and_trickle_consumer() {
         // 1. Successful write across a non-blocking pipe.
         let (read_fd, write_fd) = pipe_with(PipeFlags::CLOEXEC).expect("pipe");
         let payload = vec![0x5Au8; 128 * 1024];
@@ -1728,6 +1991,31 @@ mod tests {
             start.elapsed() < Duration::from_millis(500),
             "bounded writer must not stall compositor or worker indefinitely"
         );
+
+        // 4. Trickle consumer (reads 1 byte every 5 ms from a 2 MiB payload): MUST still hit
+        //    TimedOut at the overall deadline rather than resetting the timeout on every write.
+        let (read_fd, write_fd) = pipe_with(PipeFlags::CLOEXEC).expect("pipe");
+        let stop_trickle = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_trickle);
+        let trickle_reader = thread::spawn(move || {
+            let mut file = std::fs::File::from(read_fd);
+            let mut byte = [0u8; 1];
+            while !stop_clone.load(Ordering::Acquire) {
+                if file.read(&mut byte).unwrap_or(0) == 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let start = Instant::now();
+        let outcome = write_fd_nonblocking_bounded(&big, write_fd, Duration::from_millis(70));
+        stop_trickle.store(true, Ordering::Release);
+        let _ = trickle_reader.join();
+        assert_eq!(outcome, ClipboardWriteOutcome::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "trickle consumer must not bypass overall write deadline"
+        );
     }
 
     fn new_test_compositor() -> (Display<KylverState>, KylverState) {
@@ -1750,18 +2038,30 @@ mod tests {
     fn publish_compositor_clipboard_validates_bounds_and_updates_state() {
         let (_display, mut state) = new_test_compositor();
 
-        // Empty payloads rejected.
+        // Empty payloads list rejected.
         assert!(!state.publish_compositor_clipboard(Vec::new()));
+        // Empty payload entry rejected (both alone and alongside a non-empty entry).
+        assert!(!state.publish_compositor_clipboard(vec![("text/plain".to_owned(), Vec::new())]));
+        assert!(!state.publish_compositor_clipboard(vec![
+            ("text/plain".to_owned(), b"ok".to_vec()),
+            ("text/html".to_owned(), Vec::new()),
+        ]));
         // Sensitive MIME rejected.
         assert!(!state.publish_compositor_clipboard(vec![
             ("text/plain".to_owned(), b"secret".to_vec()),
             (PASSWORD_MANAGER_HINT_MIME.to_owned(), b"secret".to_vec()),
         ]));
-        // Oversized (> 16 MiB) rejected.
+        // Single MIME exceeding MAX_PERSISTED_MIME_BYTES (8 MiB + 1) rejected.
         assert!(!state.publish_compositor_clipboard(vec![(
             "image/png".to_owned(),
-            vec![0u8; MAX_PERSISTED_CLIPBOARD_BYTES + 1]
+            vec![0xABu8; MAX_PERSISTED_MIME_BYTES + 1]
         )]));
+        // Total exceeding MAX_PERSISTED_CLIPBOARD_BYTES (> 16 MiB across 3 x 6 MiB MIMEs) rejected.
+        assert!(!state.publish_compositor_clipboard(vec![
+            ("image/png".to_owned(), vec![1u8; 6 * 1024 * 1024]),
+            ("image/jpeg".to_owned(), vec![2u8; 6 * 1024 * 1024]),
+            ("image/webp".to_owned(), vec![3u8; 6 * 1024 * 1024]),
+        ]));
 
         // Valid PNG publication succeeds.
         let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -1777,7 +2077,8 @@ mod tests {
             state
                 .clipboard_persistence
                 .payload_for(generation, "image/png")
-                .as_deref(),
+                .as_deref()
+                .map(Deref::deref),
             Some(png_bytes.as_slice())
         );
 
@@ -1787,6 +2088,41 @@ mod tests {
         assert!(
             !state
                 .publish_compositor_clipboard(vec![("text/plain".to_owned(), b"locked".to_vec())])
+        );
+    }
+
+    #[test]
+    fn xwayland_send_selection_serves_compositor_persisted_bytes_and_blocks_when_locked() {
+        let (_display, mut state) = new_test_compositor();
+        let payload = b"persisted-for-x11-app".to_vec();
+        assert!(state.publish_compositor_clipboard(vec![(
+            "text/plain;charset=utf-8".to_owned(),
+            payload.clone()
+        ),]));
+
+        // Unlocked: XWayland clipboard bridge MUST serve CompositorPersisted bytes directly.
+        let (read_fd, write_fd) = pipe_with(PipeFlags::CLOEXEC).expect("pipe");
+        state.forward_wayland_clipboard_to_x11("text/plain;charset=utf-8".to_owned(), write_fd);
+        let mut received = Vec::new();
+        std::fs::File::from(read_fd)
+            .read_to_end(&mut received)
+            .expect("read X11 persisted clipboard bytes");
+        assert_eq!(received, payload);
+
+        // Locked: XWayland clipboard bridge MUST return 0 bytes immediately.
+        state.dispatch(Action::LockSession);
+        let (locked_read_fd, locked_write_fd) = pipe_with(PipeFlags::CLOEXEC).expect("pipe");
+        state.forward_wayland_clipboard_to_x11(
+            "text/plain;charset=utf-8".to_owned(),
+            locked_write_fd,
+        );
+        let mut locked_received = Vec::new();
+        std::fs::File::from(locked_read_fd)
+            .read_to_end(&mut locked_received)
+            .expect("read locked X11 pipe");
+        assert!(
+            locked_received.is_empty(),
+            "XWayland clipboard read while locked must return 0 bytes"
         );
     }
 
@@ -1801,10 +2137,14 @@ mod tests {
         manager: Option<ExtDataControlManagerV1>,
         device: Option<ExtDataControlDeviceV1>,
         offers: Vec<(ExtDataControlOfferV1, Vec<String>)>,
+        data_offer_events: usize,
         current_selection: Option<ExtDataControlOfferV1>,
         selection_events: usize,
         cleared_events: usize,
         source_payloads: HashMap<String, Vec<u8>>,
+        send_requests: usize,
+        defer_send_fds: bool,
+        deferred_sends: Vec<(String, OwnedFd)>,
         cancelled_sources: usize,
     }
 
@@ -1857,6 +2197,7 @@ mod tests {
         ) {
             match event {
                 ext_data_control_device_v1::Event::DataOffer { id } => {
+                    state.data_offer_events += 1;
                     state.offers.push((id, Vec::new()));
                 }
                 ext_data_control_device_v1::Event::Selection { id } => {
@@ -1903,7 +2244,10 @@ mod tests {
         ) {
             match event {
                 ext_data_control_source_v1::Event::Send { mime_type, fd } => {
-                    if let Some(payload) = state.source_payloads.get(&mime_type) {
+                    state.send_requests += 1;
+                    if state.defer_send_fds {
+                        state.deferred_sends.push((mime_type, fd));
+                    } else if let Some(payload) = state.source_payloads.get(&mime_type) {
                         let mut file = std::fs::File::from(fd);
                         let _ = file.write_all(payload);
                     }
@@ -1926,10 +2270,17 @@ mod tests {
 
     impl ExtHarness {
         fn connect(display: &mut Display<KylverState>, client_state: ClientState) -> Self {
+            Self::connect_with_data(display, Arc::new(client_state))
+        }
+
+        fn connect_with_data(
+            display: &mut Display<KylverState>,
+            client_data: Arc<dyn ClientData>,
+        ) -> Self {
             let (server_sock, client_sock) = UnixStream::pair().expect("socketpair");
             let server_client = display
                 .handle()
-                .insert_client(server_sock, Arc::new(client_state))
+                .insert_client(server_sock, client_data)
                 .expect("insert client");
             let conn = Connection::from_socket(client_sock).expect("client connection");
             let queue = conn.new_event_queue::<ExtClientState>();
@@ -1976,17 +2327,13 @@ mod tests {
         }
     }
 
-    fn receive_ext_offer(
+    fn receive_ext_offer_obj(
         display: &mut Display<KylverState>,
         state: &mut KylverState,
         client: &mut ExtHarness,
+        offer: &ExtDataControlOfferV1,
         mime: &str,
     ) -> Vec<u8> {
-        let offer = client
-            .state
-            .current_selection
-            .clone()
-            .expect("client has active selection offer");
         let (read_fd, write_fd) = pipe_with(PipeFlags::CLOEXEC).expect("pipe");
         offer.receive(mime.to_owned(), write_fd.as_fd());
         drop(write_fd);
@@ -1999,8 +2346,25 @@ mod tests {
         out
     }
 
+    fn receive_ext_offer(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        client: &mut ExtHarness,
+        mime: &str,
+    ) -> Vec<u8> {
+        let offer = client
+            .state
+            .current_selection
+            .clone()
+            .expect("client has active selection offer");
+        receive_ext_offer_obj(display, state, client, &offer, mime)
+    }
+
     #[test]
-    fn sandboxed_clients_cannot_see_data_control_globals() {
+    fn sandboxed_and_non_client_state_clients_cannot_see_data_control_globals() {
+        struct NonClientStateData;
+        impl ClientData for NonClientStateData {}
+
         let (mut display, mut state) = new_test_compositor();
 
         let mut regular = ExtHarness::connect(&mut display, ClientState::default());
@@ -2013,11 +2377,13 @@ mod tests {
                 creator_client_id: regular.server_client_id.clone(),
             }),
         );
+        let mut without_client_state =
+            ExtHarness::connect_with_data(&mut display, Arc::new(NonClientStateData));
 
         pump_pair(
             &mut display,
             &mut state,
-            &mut [&mut regular, &mut sandboxed],
+            &mut [&mut regular, &mut sandboxed, &mut without_client_state],
             4,
         );
 
@@ -2037,22 +2403,27 @@ mod tests {
                 .any(|g| g == "zwlr_data_control_manager_v1"),
             "unsandboxed client must see zwlr_data_control_manager_v1"
         );
-        assert!(
-            !sandboxed
-                .state
-                .globals
-                .iter()
-                .any(|g| g == "ext_data_control_manager_v1"),
-            "sandboxed client must NOT see ext_data_control_manager_v1"
-        );
-        assert!(
-            !sandboxed
-                .state
-                .globals
-                .iter()
-                .any(|g| g == "zwlr_data_control_manager_v1"),
-            "sandboxed client must NOT see zwlr_data_control_manager_v1"
-        );
+        for (label, client) in [
+            ("sandboxed", &sandboxed),
+            ("without ClientState", &without_client_state),
+        ] {
+            assert!(
+                !client
+                    .state
+                    .globals
+                    .iter()
+                    .any(|g| g == "ext_data_control_manager_v1"),
+                "{label} client must NOT see ext_data_control_manager_v1"
+            );
+            assert!(
+                !client
+                    .state
+                    .globals
+                    .iter()
+                    .any(|g| g == "zwlr_data_control_manager_v1"),
+                "{label} client must NOT see zwlr_data_control_manager_v1"
+            );
+        }
     }
 
     #[test]
@@ -2248,6 +2619,10 @@ mod tests {
         }
         assert!(state.clipboard_persistence.is_active_source_sensitive());
         assert_eq!(state.clipboard_persistence.cached_bytes(), 0);
+        assert_eq!(
+            pw_mgr.state.send_requests, 0,
+            "compositor must NEVER call send() on a sensitive clipboard source"
+        );
 
         drop(pw_mgr);
         pump_pair(&mut display, &mut state, &mut [&mut watcher], 5);
@@ -2259,7 +2634,162 @@ mod tests {
     }
 
     #[test]
-    fn locked_session_suspends_data_control_and_blocks_locked_set_selection() {
+    fn owner_disconnect_while_snapshot_in_flight_promotes_unless_superseded() {
+        // Case A: Owner disconnects while snapshot pipe is still open, then writer finishes ->
+        // MUST promote on snapshot completion.
+        let (mut display, mut state) = new_test_compositor();
+        let mut owner = ExtHarness::connect(&mut display, ClientState::default());
+        let mut watcher = ExtHarness::connect(&mut display, ClientState::default());
+        owner.state.defer_send_fds = true;
+        pump_pair(&mut display, &mut state, &mut [&mut owner, &mut watcher], 4);
+
+        owner.state.device = Some(
+            owner
+                .state
+                .manager
+                .as_ref()
+                .expect("owner manager")
+                .get_data_device(
+                    owner.state.seat.as_ref().expect("owner seat"),
+                    &owner.qh,
+                    (),
+                ),
+        );
+        watcher.state.device = Some(
+            watcher
+                .state
+                .manager
+                .as_ref()
+                .expect("watcher manager")
+                .get_data_device(
+                    watcher.state.seat.as_ref().expect("watcher seat"),
+                    &watcher.qh,
+                    (),
+                ),
+        );
+        pump_pair(&mut display, &mut state, &mut [&mut owner, &mut watcher], 4);
+
+        let src = owner
+            .state
+            .manager
+            .as_ref()
+            .expect("owner manager")
+            .create_data_source(&owner.qh, ());
+        src.offer("text/plain".to_owned());
+        owner
+            .state
+            .device
+            .as_ref()
+            .expect("owner device")
+            .set_selection(Some(&src));
+        pump_pair(&mut display, &mut state, &mut [&mut owner, &mut watcher], 3);
+        assert_eq!(owner.state.deferred_sends.len(), 1);
+        let (_, deferred_fd) = owner.state.deferred_sends.remove(0);
+
+        // Disconnect owner BEFORE writing to deferred_fd.
+        drop(owner);
+        pump_pair(&mut display, &mut state, &mut [&mut watcher], 2);
+        assert!(current_data_device_selection_userdata(&state.seat).is_none());
+
+        // Now complete the in-flight snapshot pipe -> compositor MUST promote automatically!
+        {
+            let mut file = std::fs::File::from(deferred_fd);
+            file.write_all(b"in-flight-promoted").expect("write");
+        }
+        for _ in 0..20 {
+            pump_pair(&mut display, &mut state, &mut [&mut watcher], 1);
+            if current_data_device_selection_userdata(&state.seat).is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            current_data_device_selection_userdata(&state.seat).as_deref(),
+            Some(SelectionOrigin::CompositorPersisted(_))
+        ));
+        let pasted = receive_ext_offer(&mut display, &mut state, &mut watcher, "text/plain");
+        assert_eq!(pasted, b"in-flight-promoted");
+
+        // Case B: Owner disconnects while snapshot is in flight, AND a newer selection supersedes
+        // it before the old pipe completes -> old snapshot MUST NOT overwrite the newer selection.
+        let mut owner2 = ExtHarness::connect(&mut display, ClientState::default());
+        owner2.state.defer_send_fds = true;
+        pump_pair(
+            &mut display,
+            &mut state,
+            &mut [&mut owner2, &mut watcher],
+            4,
+        );
+        owner2.state.device = Some(
+            owner2
+                .state
+                .manager
+                .as_ref()
+                .expect("owner2 manager")
+                .get_data_device(
+                    owner2.state.seat.as_ref().expect("owner2 seat"),
+                    &owner2.qh,
+                    (),
+                ),
+        );
+        pump_pair(
+            &mut display,
+            &mut state,
+            &mut [&mut owner2, &mut watcher],
+            3,
+        );
+
+        let src2 = owner2
+            .state
+            .manager
+            .as_ref()
+            .expect("owner2 manager")
+            .create_data_source(&owner2.qh, ());
+        src2.offer("text/plain".to_owned());
+        owner2
+            .state
+            .device
+            .as_ref()
+            .expect("owner2 device")
+            .set_selection(Some(&src2));
+        pump_pair(
+            &mut display,
+            &mut state,
+            &mut [&mut owner2, &mut watcher],
+            3,
+        );
+        let (_, stale_fd) = owner2.state.deferred_sends.remove(0);
+
+        drop(owner2);
+        pump_pair(&mut display, &mut state, &mut [&mut watcher], 2);
+
+        // Supersede with a newer compositor-published selection before stale_fd finishes.
+        assert!(
+            state.publish_compositor_clipboard(vec![(
+                "text/plain".to_owned(),
+                b"newer-wins".to_vec()
+            )])
+        );
+        let newer_gen = state.clipboard_persistence.generation();
+
+        {
+            let mut file = std::fs::File::from(stale_fd);
+            let _ = file.write_all(b"stale-loser");
+        }
+        for _ in 0..10 {
+            pump_pair(&mut display, &mut state, &mut [&mut watcher], 1);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            current_data_device_selection_userdata(&state.seat).as_deref(),
+            Some(&SelectionOrigin::CompositorPersisted(newer_gen))
+        );
+        let pasted2 = receive_ext_offer(&mut display, &mut state, &mut watcher, "text/plain");
+        assert_eq!(pasted2, b"newer-wins");
+    }
+
+    #[test]
+    fn locked_session_blocks_wire_offers_and_persisted_receive_and_restores_non_sensitive() {
         let (mut display, mut state) = new_test_compositor();
         let mut watcher = ExtHarness::connect(&mut display, ClientState::default());
         pump_pair(&mut display, &mut state, &mut [&mut watcher], 4);
@@ -2277,11 +2807,15 @@ mod tests {
         );
         pump_pair(&mut display, &mut state, &mut [&mut watcher], 3);
 
-        // Publish non-sensitive PNG before locking.
+        // Publish non-sensitive PNG before locking and save a handle to the pre-lock offer.
         let png = b"\x89PNG\r\n\x1a\nclip".to_vec();
         assert!(state.publish_compositor_clipboard(vec![("image/png".to_owned(), png.clone())]));
         pump_pair(&mut display, &mut state, &mut [&mut watcher], 3);
-        assert!(watcher.state.current_selection.is_some());
+        let pre_lock_offer = watcher
+            .state
+            .current_selection
+            .clone()
+            .expect("watcher holds pre-lock offer");
 
         // Lock session: watcher MUST immediately receive `selection(None)`.
         state.dispatch(Action::LockSession);
@@ -2292,7 +2826,26 @@ mod tests {
             "locking session must clear active data-control selection offers"
         );
 
-        // Attempting `set_selection` via data-control while locked MUST be immediately cleared.
+        // Calling `receive()` on the previously-held CompositorPersisted offer while locked MUST
+        // return 0 bytes!
+        let locked_paste = receive_ext_offer_obj(
+            &mut display,
+            &mut state,
+            &mut watcher,
+            &pre_lock_offer,
+            "image/png",
+        );
+        assert!(
+            locked_paste.is_empty(),
+            "receive() on a held CompositorPersisted offer while locked must return 0 bytes"
+        );
+
+        // Attempting `set_selection` via ext-data-control-v1 while locked MUST emit ZERO new
+        // `data_offer` or `selection` events to watchers and MUST cancel the requester's source.
+        let offers_before = watcher.state.data_offer_events;
+        let selections_before = watcher.state.selection_events;
+        let cancels_before = watcher.state.cancelled_sources;
+
         let locked_src = watcher
             .state
             .manager
@@ -2307,10 +2860,21 @@ mod tests {
             .expect("watcher device")
             .set_selection(Some(&locked_src));
         pump_pair(&mut display, &mut state, &mut [&mut watcher], 4);
-        assert!(
-            watcher.state.current_selection.is_none(),
-            "data-control set_selection while locked must be cleared before flush"
+
+        assert_eq!(
+            watcher.state.data_offer_events, offers_before,
+            "locked ext_data_control.set_selection must emit ZERO data_offer events"
         );
+        assert_eq!(
+            watcher.state.selection_events, selections_before,
+            "locked ext_data_control.set_selection must emit ZERO selection events"
+        );
+        assert_eq!(
+            watcher.state.cancelled_sources,
+            cancels_before + 1,
+            "locked ext_data_control.set_selection must immediately cancel requester source"
+        );
+        assert!(watcher.state.current_selection.is_none());
 
         // Unlocking restores the pre-lock non-sensitive PNG selection.
         state.dispatch(Action::SessionUnlocked);
@@ -2326,6 +2890,9 @@ mod tests {
     #[derive(Default)]
     struct WlrOfferLog {
         offers: Vec<(ClientObjectId, Vec<String>)>,
+        data_offer_events: usize,
+        selection_events: usize,
+        cancelled_sources: usize,
         current_selection: Option<ClientObjectId>,
     }
 
@@ -2360,6 +2927,30 @@ mod tests {
         fn destroyed(&self, _object_id: ClientObjectId) {}
     }
 
+    struct RawWlrSourceData {
+        log: Arc<Mutex<WlrOfferLog>>,
+    }
+
+    impl ObjectData for RawWlrSourceData {
+        fn event(
+            self: Arc<Self>,
+            _backend: &Backend,
+            msg: Message<ClientObjectId, OwnedFd>,
+        ) -> Option<Arc<dyn ObjectData>> {
+            // zwlr_data_control_source_v1::cancelled is opcode 1.
+            if msg.opcode == 1 {
+                let mut guard = self
+                    .log
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.cancelled_sources += 1;
+            }
+            None
+        }
+
+        fn destroyed(&self, _object_id: ClientObjectId) {}
+    }
+
     struct RawWlrDeviceData {
         log: Arc<Mutex<WlrOfferLog>>,
     }
@@ -2378,6 +2969,7 @@ mod tests {
                             .log
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.data_offer_events += 1;
                         guard.offers.push((offer_id.clone(), Vec::new()));
                         return Some(Arc::new(RawWlrOfferData {
                             log: Arc::clone(&self.log),
@@ -2392,6 +2984,7 @@ mod tests {
                             .log
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.selection_events += 1;
                         guard.current_selection = (!obj_id.is_null()).then(|| obj_id.clone());
                     }
                     None
@@ -2455,7 +3048,7 @@ mod tests {
     wayland_client::delegate_noop!(WlrWireClient: ignore WlSeat);
 
     #[test]
-    fn zwlr_data_control_v1_receives_published_png_and_pastes_bytes() {
+    fn zwlr_data_control_v1_receives_published_png_and_blocks_locked_set_selection() {
         let (mut display, mut state) = new_test_compositor();
 
         let (server_sock, client_sock) = UnixStream::pair().expect("socketpair");
@@ -2507,11 +3100,11 @@ mod tests {
 
         // Call get_data_device(id, seat) (opcode 1).
         let wlr_log = Arc::new(Mutex::new(WlrOfferLog::default()));
-        let _wlr_dev_id = conn
+        let wlr_dev_id = conn
             .backend()
             .send_request(
                 Message {
-                    sender_id: wlr_mgr_id,
+                    sender_id: wlr_mgr_id.clone(),
                     opcode: 1,
                     args: vec![
                         Argument::NewId(ClientObjectId::null()),
@@ -2588,10 +3181,105 @@ mod tests {
         file.read_to_end(&mut received)
             .expect("read PNG from zwlr_data_control_offer_v1");
         assert_eq!(received, png);
+
+        // Lock session and verify zwlr_data_control_device_v1::set_selection emits ZERO
+        // data_offer/selection events and immediately cancels the requester's source.
+        state.dispatch(Action::LockSession);
+        for _ in 0..3 {
+            let _ = conn.flush();
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = queue.dispatch_pending(&mut cstate);
+            pump_server(&mut display, &mut state);
+        }
+
+        let (offers_before, selections_before, cancels_before) = {
+            let guard = wlr_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(guard.current_selection.is_none());
+            (
+                guard.data_offer_events,
+                guard.selection_events,
+                guard.cancelled_sources,
+            )
+        };
+
+        // create_data_source(new_id) = opcode 0 on zwlr_data_control_manager_v1
+        let wlr_src_id = conn
+            .backend()
+            .send_request(
+                Message {
+                    sender_id: wlr_mgr_id,
+                    opcode: 0,
+                    args: vec![Argument::NewId(ClientObjectId::null())].into(),
+                },
+                Some(Arc::new(RawWlrSourceData {
+                    log: Arc::clone(&wlr_log),
+                })),
+                Some((ServerWlrSource::interface(), wlr_ver)),
+            )
+            .expect("create wlr data source");
+        // offer("text/plain") = opcode 0 on zwlr_data_control_source_v1
+        let _ = conn
+            .backend()
+            .send_request(
+                Message {
+                    sender_id: wlr_src_id.clone(),
+                    opcode: 0,
+                    args: vec![Argument::Str(Some(Box::new(
+                        std::ffi::CString::new("text/plain").expect("cstr"),
+                    )))]
+                    .into(),
+                },
+                None,
+                None,
+            )
+            .expect("offer text/plain");
+        // set_selection(source) = opcode 0 on zwlr_data_control_device_v1
+        let _ = conn
+            .backend()
+            .send_request(
+                Message {
+                    sender_id: wlr_dev_id,
+                    opcode: 0,
+                    args: vec![Argument::Object(wlr_src_id)].into(),
+                },
+                None,
+                None,
+            )
+            .expect("set_selection while locked");
+
+        for _ in 0..4 {
+            let _ = conn.flush();
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = queue.dispatch_pending(&mut cstate);
+            pump_server(&mut display, &mut state);
+        }
+
+        let guard = wlr_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            guard.data_offer_events, offers_before,
+            "locked zwlr_data_control.set_selection must emit ZERO data_offer events"
+        );
+        assert_eq!(
+            guard.selection_events, selections_before,
+            "locked zwlr_data_control.set_selection must emit ZERO selection events"
+        );
+        assert_eq!(
+            guard.cancelled_sources,
+            cancels_before + 1,
+            "locked zwlr_data_control.set_selection must immediately cancel requester source"
+        );
     }
 
     #[test]
-    fn unrelated_client_disconnect_keeps_live_clipboard_owner_active() {
+    fn unrelated_client_disconnect_keeps_live_owner_active_with_zero_spurious_send_probes() {
         let (mut display, mut state) = new_test_compositor();
 
         let mut owner = ExtHarness::connect(&mut display, ClientState::default());
@@ -2669,9 +3357,10 @@ mod tests {
             state.clipboard_persistence.cached_bytes(),
             b"still-alive-owner".len()
         );
+        let sends_before_bystander_drop = owner.state.send_requests;
 
-        // Disconnect an UNRELATED bystander client: the live owner MUST remain active and MUST
-        // NOT be prematurely replaced by CompositorPersisted.
+        // Disconnect an UNRELATED bystander client: the live owner MUST remain active, MUST NOT
+        // be cancelled, and MUST receive ZERO spurious `send()` probe requests!
         drop(bystander);
         pump_pair(&mut display, &mut state, &mut [&mut owner, &mut watcher], 5);
 
@@ -2683,10 +3372,14 @@ mod tests {
             owner.state.cancelled_sources, 0,
             "live clipboard owner source must not be cancelled when another client disconnects"
         );
+        assert_eq!(
+            owner.state.send_requests, sends_before_bystander_drop,
+            "disconnecting a bystander client must emit ZERO spurious send() probes to the live owner"
+        );
     }
 
     #[test]
-    fn locked_session_wipes_sensitive_selection_without_post_unlock_restore() {
+    fn locked_session_wipes_sensitive_selection_and_preserves_sensitive_taint_across_unlock() {
         let (mut display, mut state) = new_test_compositor();
         let mut pw_mgr = ExtHarness::connect(&mut display, ClientState::default());
         let mut watcher = ExtHarness::connect(&mut display, ClientState::default());
@@ -2750,7 +3443,9 @@ mod tests {
         );
         assert!(state.clipboard_persistence.is_active_source_sensitive());
 
-        // Lock then unlock: sensitive selection MUST be cleared on lock and MUST NOT restore.
+        // Lock then unlock: sensitive selection MUST be cleared on lock, MUST NOT restore, and
+        // MUST preserve `is_active_source_sensitive() == true` across lock/unlock until replaced
+        // by a subsequent unlocked non-sensitive selection.
         state.dispatch(Action::LockSession);
         pump_pair(
             &mut display,
@@ -2759,6 +3454,10 @@ mod tests {
             3,
         );
         assert!(watcher.state.current_selection.is_none());
+        assert!(
+            state.clipboard_persistence.is_active_source_sensitive(),
+            "sensitive taint must be preserved when locking"
+        );
 
         state.dispatch(Action::SessionUnlocked);
         pump_pair(
@@ -2771,6 +3470,17 @@ mod tests {
             watcher.state.current_selection.is_none(),
             "sensitive pre-lock selection must never be restored after unlock"
         );
+        assert!(
+            state.clipboard_persistence.is_active_source_sensitive(),
+            "sensitive taint must persist after unlock until replaced by a non-sensitive selection"
+        );
         assert_eq!(state.clipboard_persistence.cached_bytes(), 0);
+
+        // Subsequent unlocked non-sensitive publication clears sensitive taint cleanly.
+        assert!(state.publish_compositor_clipboard(vec![(
+            "text/plain".to_owned(),
+            b"normal-after-unlock".to_vec()
+        )]));
+        assert!(!state.clipboard_persistence.is_active_source_sensitive());
     }
 }
