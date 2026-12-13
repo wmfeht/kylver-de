@@ -14,13 +14,14 @@ use kylver_services::ServiceSlice;
 use rune::render::Instance;
 use rune::text::ATLAS_SIZE;
 use rune::{
-    Cx, El, Env, FontSmoothing, KeyEvent, KeyModifierState, Mods, Picked, PointerButton, Runtime,
-    Tx,
+    Cx, El, Env, FontSmoothing, Ime, KeyEvent, KeyModifierState, Mods, Picked, PointerButton,
+    Runtime, TouchPhase, Tx,
 };
 use thiserror::Error;
 
 use crate::surface::{
-    ComponentHost, PanelDriver, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceSpec,
+    ComponentHost, PanelDriver, PanelImeState, ShellComponent, ShellDispatcher, SurfaceContext,
+    SurfaceSpec,
 };
 
 const _: () = assert!(std::mem::size_of::<Instance>() == INSTANCE_BYTE_SIZE);
@@ -356,6 +357,90 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.runtime.set_key_modifier_state(mod_state);
     }
 
+    /// Notifies Rune that Wayland `zwp_text_input_v3` IME focus entered (`true`) or left (`false`).
+    ///
+    /// Leaving IME focus cleanly commits/closes any active composition via
+    /// [`rune::Runtime::finish_composition`] before notifying [`Ime::Disabled`].
+    pub fn ime_focus(&mut self, entered: bool) {
+        if entered {
+            self.runtime.ime(Ime::Enabled);
+        } else {
+            self.runtime.finish_composition();
+            self.runtime.ime(Ime::Disabled);
+        }
+        self.dirty = true;
+    }
+
+    /// Forwards a committed `zwp_text_input_v3` preedit string and byte cursor range into Rune.
+    ///
+    /// Negative `cursor_begin` or `cursor_end` hides the preedit cursor (`None`); non-negative
+    /// offsets are clamped onto valid UTF-8 character boundaries before calling [`Runtime::ime`].
+    pub fn ime_preedit(&mut self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
+        let preedit = text.unwrap_or_default();
+        let cursor = if cursor_begin < 0 || cursor_end < 0 {
+            None
+        } else {
+            let a = clamp_utf8_boundary(&preedit, cursor_begin as usize);
+            let b = clamp_utf8_boundary(&preedit, cursor_end as usize);
+            Some((a.min(b), a.max(b)))
+        };
+        self.runtime.ime(Ime::Preedit(preedit, cursor, Vec::new()));
+        self.dirty = true;
+    }
+
+    /// Forwards committed `zwp_text_input_v3` text into Rune's focused text input.
+    pub fn ime_commit(&mut self, text: String) {
+        self.runtime.ime(Ime::Commit(text));
+        self.dirty = true;
+    }
+
+    /// Handles a `zwp_text_input_v3` `delete_surrounding_text` request.
+    ///
+    /// Because `kylver-shell` and `kylver-settings` do not advertise `set_surrounding_text`,
+    /// byte-based surrounding-text deletion is unsupported; this method safely clears any active
+    /// preedit per `text-input-unstable-v3` `done` step 1 when an editable non-secure input holds
+    /// focus, and is a strict no-op when `before_length == 0 && after_length == 0`, when a secure
+    /// password field holds focus, or when no editable text input is focused.
+    pub fn ime_delete_surrounding(&mut self, before_length: u32, after_length: u32) {
+        if (before_length == 0 && after_length == 0)
+            || self.runtime.has_secure_focus()
+            || self.runtime.ime_area.is_none()
+        {
+            return;
+        }
+        tracing::debug!(
+            panel_id = %self.panel_id,
+            before_length,
+            after_length,
+            "ignoring delete_surrounding_text because set_surrounding_text is not advertised"
+        );
+        self.runtime
+            .ime(Ime::Preedit(String::new(), None, Vec::new()));
+        self.dirty = true;
+    }
+
+    /// Computes this panel's active [`PanelImeState`] from Rune's live focus, secure-input flag,
+    /// and painted caret rectangle (`runtime.ime_area`).
+    #[must_use]
+    pub fn ime_state(&self) -> PanelImeState {
+        let secure = self.runtime.has_secure_focus();
+        let cursor_rect = self.runtime.ime_area.map(ime_area_to_i32_rect);
+        let enabled = cursor_rect.is_some() || secure;
+        PanelImeState {
+            enabled,
+            secure,
+            cursor_rect,
+        }
+    }
+
+    /// Forwards a panel-local `wl_touch` event into Rune (`time_ms` converted to seconds).
+    pub fn touch(&mut self, id: i32, phase: TouchPhase, x: f32, y: f32, time_ms: u32) {
+        let touch_id = u64::from(id.cast_unsigned());
+        let time_secs = f64::from(time_ms) / 1000.0;
+        self.runtime.touch(touch_id, phase, x, y, time_secs);
+        self.dirty = true;
+    }
+
     /// Acknowledges compositor completion of `(slot_idx, frame_seq)`.
     pub fn on_frame_done(&mut self, _slot_idx: u32, frame_seq: u32) {
         if self.in_flight_seq == Some(frame_seq) {
@@ -546,6 +631,30 @@ fn sanitize_memfd_name(panel_id: &str) -> String {
         }
     }
     name
+}
+
+fn clamp_utf8_boundary(text: &str, idx: usize) -> usize {
+    let mut pos = idx.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn ime_area_to_i32_rect([x, y, w, h]: [f32; 4]) -> [i32; 4] {
+    let rx = if x.is_finite() { x.round() as i32 } else { 0 };
+    let ry = if y.is_finite() { y.round() as i32 } else { 0 };
+    let rw = if w.is_finite() && w > 0.0 {
+        w.ceil() as i32
+    } else {
+        0
+    };
+    let rh = if h.is_finite() && h > 0.0 {
+        h.ceil() as i32
+    } else {
+        0
+    };
+    [rx, ry, rw, rh]
 }
 
 type SnapshotHook<S> = Box<dyn FnMut(&mut S, &SurfaceContext) -> bool>;
@@ -840,6 +949,31 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
         self.runtime.set_modifiers(mods, mod_state);
     }
 
+    fn on_ime_focus(&mut self, entered: bool) {
+        self.runtime.ime_focus(entered);
+    }
+
+    fn on_ime_preedit(&mut self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
+        self.runtime.ime_preedit(text, cursor_begin, cursor_end);
+    }
+
+    fn on_ime_commit(&mut self, text: String) {
+        self.runtime.ime_commit(text);
+    }
+
+    fn on_ime_delete_surrounding(&mut self, before_length: u32, after_length: u32) {
+        self.runtime
+            .ime_delete_surrounding(before_length, after_length);
+    }
+
+    fn ime_state(&self) -> PanelImeState {
+        self.runtime.ime_state()
+    }
+
+    fn on_touch(&mut self, id: i32, phase: TouchPhase, x: f32, y: f32, time_ms: u32) {
+        self.runtime.touch(id, phase, x, y, time_ms);
+    }
+
     fn on_command(
         &mut self,
         action: &str,
@@ -1074,6 +1208,31 @@ impl PanelDriver for ComponentPanelDriver {
 
     fn on_modifiers(&mut self, mods: Mods, mod_state: KeyModifierState) {
         self.runtime.set_modifiers(mods, mod_state);
+    }
+
+    fn on_ime_focus(&mut self, entered: bool) {
+        self.runtime.ime_focus(entered);
+    }
+
+    fn on_ime_preedit(&mut self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
+        self.runtime.ime_preedit(text, cursor_begin, cursor_end);
+    }
+
+    fn on_ime_commit(&mut self, text: String) {
+        self.runtime.ime_commit(text);
+    }
+
+    fn on_ime_delete_surrounding(&mut self, before_length: u32, after_length: u32) {
+        self.runtime
+            .ime_delete_surrounding(before_length, after_length);
+    }
+
+    fn ime_state(&self) -> PanelImeState {
+        self.runtime.ime_state()
+    }
+
+    fn on_touch(&mut self, id: i32, phase: TouchPhase, x: f32, y: f32, time_ms: u32) {
+        self.runtime.touch(id, phase, x, y, time_ms);
     }
 
     fn on_command(
@@ -1458,5 +1617,270 @@ mod tests {
             .expect("initial commit");
         assert!(meta.instance_count > 0);
         assert!(meta.atlas_dirty_y_end > meta.atlas_dirty_y_start);
+    }
+
+    #[test]
+    fn cpu_panel_runtime_handles_ime_preedit_commit_delete_finish_and_secure_password_state() {
+        use rune::{TextEdit, TextStyle, text_input};
+
+        struct ImeTestState {
+            query: TextEdit,
+            password: TextEdit,
+        }
+
+        fn ime_view(state: &ImeTestState, _cx: &mut Cx<ImeTestState>) -> El {
+            let style = TextStyle::new(14.0, 400.0);
+            col()
+                .w_full()
+                .h_full()
+                .px(8.0)
+                .py(8.0)
+                .gap(8.0)
+                .child(
+                    text_input(&state.query, style)
+                        .single_line()
+                        .key("search-query")
+                        .w(240.0)
+                        .h(32.0)
+                        .on_edit(|s: &mut ImeTestState| &mut s.query),
+                )
+                .child(
+                    text_input(&state.password, style)
+                        .single_line()
+                        .secure()
+                        .key("wifi-password")
+                        .w(240.0)
+                        .h(32.0)
+                        .on_edit(|s: &mut ImeTestState| &mut s.password),
+                )
+        }
+
+        let mut query = TextEdit::new("");
+        query.focused = true;
+        let state = ImeTestState {
+            query,
+            password: TextEdit::new("").secure(),
+        };
+        let mut rt = CpuPanelRuntime::new("ime-test", state, ime_view, (320.0, 120.0), 1.0)
+            .expect("create ime runtime");
+        rt.set_keyboard_focus(true);
+        let _ = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("initial layout");
+
+        // Focused normal text_input publishes enabled=true, secure=false, and a caret rect.
+        let initial_ime = rt.ime_state();
+        assert!(initial_ime.enabled, "focused text_input must enable IME");
+        assert!(
+            !initial_ime.secure,
+            "normal search input must not be secure"
+        );
+        assert!(
+            initial_ime.cursor_rect.is_some(),
+            "focused text_input must report a caret rectangle"
+        );
+
+        // Preedit (including mid-UTF-8-codepoint offsets safely clamped without panicking).
+        rt.ime_focus(true);
+        rt.ime_preedit(Some("にほん".to_owned()), 1, 5);
+        let _ = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("preedit frame");
+        assert!(
+            rt.inspect_state(|s| s.query.is_composing()),
+            "text_input must show active composition during preedit"
+        );
+
+        // Commit replaces preedit with finalized CJK text.
+        rt.ime_commit("日本".to_owned());
+        let _ = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("commit frame");
+        assert_eq!(rt.inspect_state(|s| s.query.text.clone()), "日本");
+        assert!(!rt.inspect_state(|s| s.query.is_composing()));
+
+        // Focus leave finishes an open composition cleanly.
+        rt.ime_preedit(Some("ご".to_owned()), 0, 3);
+        let _ = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("second preedit");
+        assert!(rt.inspect_state(|s| s.query.is_composing()));
+        rt.ime_focus(false);
+        let _ = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("leave finishes composition");
+        assert!(!rt.inspect_state(|s| s.query.is_composing()));
+        assert_eq!(rt.inspect_state(|s| s.query.text.clone()), "日本ご");
+
+        // delete_surrounding_text clears active preedit safely without panicking or corrupting
+        // multi-byte CJK text even for large byte lengths (`u32::MAX`).
+        rt.ime_focus(true);
+        rt.ime_preedit(Some("かな".to_owned()), 0, 6);
+        let _ = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("preedit before delete_surrounding");
+        assert!(rt.inspect_state(|s| s.query.is_composing()));
+        rt.ime_delete_surrounding(u32::MAX, u32::MAX);
+        let _ = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("delete surrounding clears preedit");
+        assert!(!rt.inspect_state(|s| s.query.is_composing()));
+        assert_eq!(
+            rt.inspect_state(|s| s.query.text.clone()),
+            "日本ご",
+            "multi-byte CJK text must remain intact when set_surrounding_text is not advertised"
+        );
+
+        // Focusing the secure password field reports secure=true so zwp_text_input_v3 emits
+        // ContentPurpose::Password + ContentHint::SensitiveData, and delete_surrounding_text is a
+        // strict no-op (never deletes password characters or marks dirty).
+        let _ = rt.update_state(|s, _tx| {
+            s.query.focused = false;
+            s.password = TextEdit::new("s3cr3t").secure();
+            s.password.focused = true;
+            true
+        });
+        let _ = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("password focus frame");
+        while rt.needs_frame() {
+            let _ = rt
+                .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+                .expect("settle password frame");
+        }
+        let pw_ime = rt.ime_state();
+        assert!(pw_ime.enabled, "secure password field must sync text-input");
+        assert!(
+            pw_ime.secure,
+            "secure password field must advertise ContentPurpose::Password"
+        );
+        rt.ime_delete_surrounding(6, 0);
+        assert!(
+            !rt.needs_frame(),
+            "delete_surrounding_text must be a strict no-op on secure password fields"
+        );
+        assert_eq!(rt.inspect_state(|s| s.password.text.clone()), "s3cr3t");
+
+        // When no editable input is focused, delete_surrounding_text must also be a strict no-op
+        // without leaking synthetic keys.
+        let _ = rt.update_state(|s, _tx| {
+            s.query.focused = false;
+            s.password.focused = false;
+            true
+        });
+        let _ = rt
+            .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+            .expect("blur frame");
+        while rt.needs_frame() {
+            let _ = rt
+                .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+                .expect("settle blur frame");
+        }
+        assert!(!rt.ime_state().enabled);
+        rt.ime_delete_surrounding(3, 3);
+        assert!(
+            !rt.needs_frame(),
+            "delete_surrounding_text must be a strict no-op when no editable input is focused"
+        );
+        assert_eq!(rt.inspect_state(|s| s.query.text.clone()), "日本ご");
+        assert_eq!(rt.inspect_state(|s| s.password.text.clone()), "s3cr3t");
+    }
+
+    #[test]
+    fn cpu_panel_runtime_forwards_wl_touch_tap_and_scroll_into_rune() {
+        use rune::ScrollSpec;
+
+        #[derive(Default)]
+        struct TouchState {
+            taps: usize,
+        }
+
+        fn touch_view(_state: &TouchState, _cx: &mut Cx<TouchState>) -> El {
+            let mut list = col().w_full().gap(4.0);
+            for idx in 0..20 {
+                list = list.child(el().key(format!("row-{idx}")).w_full().h(28.0).fill(Color {
+                    r: 0.2,
+                    g: 0.22,
+                    b: 0.28,
+                    a: 1.0,
+                }));
+            }
+            col()
+                .w_full()
+                .h_full()
+                .gap(8.0)
+                .child(
+                    el().key("touch-btn")
+                        .w(140.0)
+                        .h(36.0)
+                        .fill(Color {
+                            r: 0.25,
+                            g: 0.45,
+                            b: 0.85,
+                            a: 1.0,
+                        })
+                        .on_press(|s: &mut TouchState| {
+                            s.taps += 1;
+                        }),
+                )
+                .child(
+                    col()
+                        .key("touch-scroll")
+                        .w_full()
+                        .h(120.0)
+                        .scroll(ScrollSpec::default())
+                        .child(list),
+                )
+        }
+
+        let mut rt = CpuPanelRuntime::new(
+            "touch-test",
+            TouchState::default(),
+            touch_view,
+            (240.0, 200.0),
+            1.0,
+        )
+        .expect("create touch runtime");
+        let _ = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("initial layout");
+
+        // 1. Tap the button via wl_touch Started -> Ended.
+        rt.touch(0, TouchPhase::Started, 50.0, 18.0, 100);
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("touch down");
+        rt.touch(0, TouchPhase::Ended, 50.0, 18.0, 140);
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("touch up");
+        assert_eq!(
+            rt.inspect_state(|s| s.taps),
+            1,
+            "touch tap must trigger on_press"
+        );
+
+        // 2. Vertical drag inside the scroll viewport must pan list items upward.
+        let (_, before_row0_y) = rt.runtime().find("row-0").expect("row-0 before scroll");
+        rt.touch(1, TouchPhase::Started, 100.0, 140.0, 300);
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("drag start");
+        for step in 1..=6 {
+            let y = 140.0 - (step as f32) * 14.0;
+            rt.touch(1, TouchPhase::Moved, 100.0, y, 300 + step * 16);
+            let _ = rt
+                .step_frame(0.016, PanelGlassSpec::default())
+                .expect("drag move");
+        }
+        rt.touch(1, TouchPhase::Ended, 100.0, 56.0, 420);
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("drag end");
+        let (_, after_row0_y) = rt.runtime().find("row-0").expect("row-0 after scroll");
+        assert!(
+            after_row0_y < before_row0_y,
+            "vertical touch pan must scroll list content upward (before={before_row0_y}, after={after_row0_y})"
+        );
     }
 }

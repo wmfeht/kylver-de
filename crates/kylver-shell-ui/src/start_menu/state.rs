@@ -636,6 +636,7 @@ impl StartMenuState {
     /// Lifecycle hook invoked when the panel transitions from hidden to visible.
     pub fn on_show(&mut self) {
         self.visible = true;
+        self.query.focused = true;
         self.context_menu = None;
         self.last_pointer_pos = None;
         self.rebuild_all();
@@ -644,6 +645,7 @@ impl StartMenuState {
     /// Lifecycle hook invoked when the panel transitions from visible to hidden.
     pub fn on_hide(&mut self) {
         self.visible = false;
+        self.query.focused = false;
         self.context_menu = None;
         self.last_pointer_pos = None;
         self.query.clear();

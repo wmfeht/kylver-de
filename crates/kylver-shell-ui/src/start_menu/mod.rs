@@ -1377,4 +1377,56 @@ mod tests {
             "SwitchTheme must preserve configured scrollbar_hover_width"
         );
     }
+
+    #[test]
+    fn start_menu_rune_panel_handles_ime_preedit_commit_and_touch() {
+        use rune::TouchPhase;
+
+        let hub = ServiceHub::offline();
+        let mut snap = hub.snapshot();
+        snap.launcher = fixture_launcher();
+        let mut panel = StartMenu::from_snapshot(&snap)
+            .into_rune_panel()
+            .expect("build start menu rune panel");
+        let dispatcher = ShellDispatcher::noop();
+
+        panel.set_viewport((1440.0, 900.0), 1.0);
+        panel.set_visible(true);
+        panel.on_keyboard_enter();
+        let _ = panel.step_frame(0.0, &dispatcher).expect("initial layout");
+
+        let ime_state = panel.ime_state();
+        assert!(
+            ime_state.enabled && !ime_state.secure && ime_state.cursor_rect.is_some(),
+            "visible StartMenu search text_input must publish enabled non-secure PanelImeState with caret rect; got {ime_state:?}"
+        );
+
+        panel.on_ime_focus(true);
+        panel.on_ime_preedit(Some("ふ".to_owned()), 0, 3);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("preedit frame");
+        assert!(
+            panel.cpu_runtime().runtime().state.query.is_composing(),
+            "StartMenu search field must show active IME composition during preedit"
+        );
+
+        panel.on_ime_commit("Foot".to_owned());
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("commit frame");
+        assert_eq!(panel.cpu_runtime().runtime().state.query.text, "Foot");
+        assert!(!panel.cpu_runtime().runtime().state.query.is_composing());
+        assert!(panel.cpu_runtime().runtime().state.is_searching());
+
+        // Forward a touch tap on the backdrop scrim (top-left corner) to dismiss cleanly.
+        panel.on_touch(0, TouchPhase::Started, 8.0, 8.0, 100);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("touch start");
+        panel.on_touch(0, TouchPhase::Ended, 8.0, 8.0, 130);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("touch end");
+    }
 }
