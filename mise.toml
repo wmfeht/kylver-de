@@ -8,7 +8,7 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-analyzer"
 
 [env]
 CARGO_TERM_COLOR = "always"
-RUST_LOG = "kylver=info,kylver_compositor=info,kylver_gpu=info,kylver_shell=info,kylver_shell_core=info,kylver_services=info"
+RUST_LOG = "kylver=info,kylver_compositor=info,kylver_gpu=info,kylver_portal=info,kylver_shell=info,kylver_shell_core=info,kylver_services=info"
 
 [tasks.fmt]
 description = "Check Rust formatting across the workspace"
@@ -111,16 +111,16 @@ description = "Run all local pre-push quality checks"
 depends = ["fmt", "compile", "clippy", "doc", "test", "deny", "typos", "luau-check"]
 
 [tasks.build]
-description = "Build release binaries for kylver, kylver-shell, kylver-settings, and kylverctl"
-run = "cargo build --release -p kylver -p kylver-shell -p kylver-settings -p kylverctl"
+description = "Build release binaries for kylver, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
+run = "cargo build --release -p kylver -p kylver-portal -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."build:debug"]
-description = "Build debug binaries for kylver, kylver-shell, kylver-settings, and kylverctl"
-run = "cargo build -p kylver -p kylver-shell -p kylver-settings -p kylverctl"
+description = "Build debug binaries for kylver, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
+run = "cargo build -p kylver -p kylver-portal -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."build:release"]
-description = "Build release binaries for kylver, kylver-shell, kylver-settings, and kylverctl"
-run = "cargo build --release -p kylver -p kylver-shell -p kylver-settings -p kylverctl"
+description = "Build release binaries for kylver, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
+run = "cargo build --release -p kylver -p kylver-portal -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."run:debug"]
 description = "Build and run debug kylver + kylver-shell + kylver-settings (auto-detects DRM on VT or nested in a desktop session)"
