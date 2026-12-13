@@ -132,6 +132,13 @@ local function apply_power_snapshot(state: PowerState, snap: any)
 	end
 end
 
+local function refresh_capabilities(state: PowerState)
+	local ok_caps, caps = pcall(shell.power.capabilities)
+	if ok_caps and type(caps) == "table" then
+		apply_capabilities(state, caps)
+	end
+end
+
 local function refresh_power(state: PowerState)
 	local ok_state, snap = pcall(shell.power.state)
 	if ok_state and type(snap) == "table" then
@@ -150,9 +157,25 @@ local function refresh_power(state: PowerState)
 		state.profiles_available = true
 	end
 
-	local ok_caps, caps = pcall(shell.power.capabilities)
-	if ok_caps and type(caps) == "table" then
-		apply_capabilities(state, caps)
+	refresh_capabilities(state)
+end
+
+local function sync_toggle_panel(state: PowerState, monitor: string?)
+	local ok_t, res = pcall(shell.ui.toggle_panel, EXT_ID, monitor)
+	local next_open = not state.panel_open
+	if ok_t and type(res) == "table" then
+		local res_tbl: { [string]: any } = res :: any
+		if type(res_tbl.visible) == "boolean" then
+			next_open = res_tbl.visible
+		end
+	end
+	if next_open then
+		state.panel_open = true
+		state.panel_open_by_monitor[monitor or "primary"] = true
+		refresh_power(state)
+	else
+		state.panel_open = false
+		state.panel_open_by_monitor = {}
 	end
 end
 
@@ -214,6 +237,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 	local mon = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
 		then monitor_ctx.monitor_name
 		else "primary"
+	local was_open = state.panel_open
 	local mon_open = monitor_ctx.panel_open == true
 	state.panel_open_by_monitor[mon] = mon_open
 	local any_open = false
@@ -224,6 +248,9 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 		end
 	end
 	state.panel_open = any_open
+	if any_open and not was_open then
+		refresh_capabilities(state)
+	end
 
 	if not state.battery.is_present then
 		return ui.bar_icon_button({
@@ -293,6 +320,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 end
 
 function M.render_panel(state: PowerState, panel_ctx: PanelCtx): ViewNode
+	refresh_capabilities(state)
 	return Panel.render(state, panel_ctx)
 end
 
@@ -301,17 +329,7 @@ function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
 
 	if action_id == "toggle_panel" then
 		local monitor: string? = if type(p.monitor) == "string" and p.monitor ~= "" then p.monitor else nil
-		if state.panel_open then
-			state.panel_open = false
-			state.panel_open_by_monitor = {}
-		else
-			state.panel_open = true
-			state.panel_open_by_monitor[monitor or "primary"] = true
-		end
-		pcall(shell.ui.toggle_panel, EXT_ID, monitor)
-		if state.panel_open then
-			refresh_power(state)
-		end
+		sync_toggle_panel(state, monitor)
 	elseif action_id == "toggle_show_percentage" then
 		state.show_percentage = not state.show_percentage
 		local ok, updated = pcall(shell.config.update_self, { show_percentage = state.show_percentage })
@@ -426,17 +444,7 @@ function M.on_ipc(state: PowerState, action: string, args: { JsonValue }): JsonV
 			show_percentage = state.show_percentage,
 		}
 	elseif action == "toggle" then
-		if state.panel_open then
-			state.panel_open = false
-			state.panel_open_by_monitor = {}
-		else
-			state.panel_open = true
-			state.panel_open_by_monitor["primary"] = true
-		end
-		pcall(shell.ui.toggle_panel, EXT_ID)
-		if state.panel_open then
-			refresh_power(state)
-		end
+		sync_toggle_panel(state, nil)
 		return { open = state.panel_open }
 	elseif action == "profile" and type(args[1]) == "string" then
 		set_profile(state, args[1])

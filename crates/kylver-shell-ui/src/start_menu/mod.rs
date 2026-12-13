@@ -209,7 +209,7 @@ mod tests {
         ComponentPanelDriver, CpuPanelRuntime, KeyboardMode, PanelDriver, PanelRole, ShellAction,
         ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer,
     };
-    use rune::{FontSmoothing, Key, KeyEvent, Mods, PointerButton, PointerPress};
+    use rune::{FontSmoothing, Key, KeyEvent, KeyModifierState, Mods, PointerButton, PointerPress};
 
     use super::*;
 
@@ -836,10 +836,11 @@ mod tests {
             ]
         );
 
-        // Footer power button click emits RequestSessionAction with default confirmation semantics.
+        // Shift-click on footer power button (Shut Down) bypasses confirmation end-to-end via
+        // PanelDriver::on_modifiers -> Rune PhysicalInput::Modifiers -> tx.mods().shift.
         panel.set_visible(true);
         let _ = panel.step_frame(0.0, &dispatcher).expect("frame");
-        // FOOTER_POWER_ACTIONS[4] is Shut Down.
+        panel.on_modifiers(shift, KeyModifierState::default());
         let (sx, sy) = panel
             .cpu_runtime()
             .runtime()
@@ -850,7 +851,28 @@ mod tests {
         panel.on_pointer_button(sx, sy, PointerButton::Primary, false);
         let _ = panel
             .step_frame(1.0 / 60.0, &dispatcher)
-            .expect("after shutdown click");
+            .expect("after shift shutdown click");
+        assert_eq!(
+            drain_rx(&rx),
+            vec![
+                ShellAction::HideLauncher,
+                ShellAction::RequestSessionAction {
+                    action: SessionPowerAction::Shutdown,
+                    skip_confirm: true,
+                },
+            ]
+        );
+
+        // Clearing Shift modifier restores default confirmation (skip_confirm: false).
+        panel.set_visible(true);
+        let _ = panel.step_frame(0.0, &dispatcher).expect("frame");
+        panel.on_modifiers(Mods::default(), KeyModifierState::default());
+        panel.on_pointer_move(sx, sy);
+        panel.on_pointer_button(sx, sy, PointerButton::Primary, true);
+        panel.on_pointer_button(sx, sy, PointerButton::Primary, false);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("after plain shutdown click");
         assert_eq!(
             drain_rx(&rx),
             vec![
@@ -858,6 +880,36 @@ mod tests {
                 ShellAction::RequestSessionAction {
                     action: SessionPowerAction::Shutdown,
                     skip_confirm: false,
+                },
+            ]
+        );
+
+        // Shift-click on a Browse power row (Reboot) also bypasses confirmation.
+        let _ = panel
+            .on_command("show", &["power".to_owned()], &dispatcher)
+            .expect("re-show power for browse shift-click");
+        let _ = drain_rx(&rx);
+        let _ = panel.step_frame(0.0, &dispatcher).expect("frame");
+        let reboot_key = row_element_key(reboot_idx);
+        let (rx_pos, ry_pos) = panel
+            .cpu_runtime()
+            .runtime()
+            .find(&reboot_key)
+            .expect("reboot browse row laid out");
+        panel.on_modifiers(shift, KeyModifierState::default());
+        panel.on_pointer_move(rx_pos, ry_pos);
+        panel.on_pointer_button(rx_pos, ry_pos, PointerButton::Primary, true);
+        panel.on_pointer_button(rx_pos, ry_pos, PointerButton::Primary, false);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("after shift-click on reboot row");
+        assert_eq!(
+            drain_rx(&rx),
+            vec![
+                ShellAction::HideLauncher,
+                ShellAction::RequestSessionAction {
+                    action: SessionPowerAction::Reboot,
+                    skip_confirm: true,
                 },
             ]
         );

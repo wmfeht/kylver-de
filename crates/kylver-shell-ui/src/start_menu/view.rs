@@ -762,8 +762,9 @@ fn attach_context_menu(
                         .key("ctx-launch")
                         .icon(icons::icon(IconName::ChevronRight))
                         .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+                            let skip_confirm = tx.mods().shift;
                             s.close_context_menu();
-                            s.activate_item_by_id(&launch_id, Some(tx));
+                            s.activate_item_by_id_with_confirm(&launch_id, skip_confirm, Some(tx));
                         }),
                 );
             }
@@ -775,8 +776,13 @@ fn attach_context_menu(
                             .key("ctx-launch")
                             .icon(icons::icon(IconName::ChevronRight))
                             .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+                                let skip_confirm = tx.mods().shift;
                                 s.close_context_menu();
-                                s.activate_item_by_id(&launch_id, Some(tx));
+                                s.activate_item_by_id_with_confirm(
+                                    &launch_id,
+                                    skip_confirm,
+                                    Some(tx),
+                                );
                             }),
                     )
                     .separator()

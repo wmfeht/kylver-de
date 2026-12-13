@@ -31,6 +31,7 @@ struct PowerMockState {
     battery_present: bool,
     capabilities: MockCapabilities,
     fail_capabilities_query: bool,
+    toggle_panel_visible: Option<bool>,
     service_calls: Vec<(ServiceDomain, String, Value)>,
     ui_commands: Vec<UiCommand>,
     process_calls: Vec<String>,
@@ -42,6 +43,7 @@ impl Default for PowerMockState {
             battery_present: true,
             capabilities: MockCapabilities::default(),
             fail_capabilities_query: false,
+            toggle_panel_visible: None,
             service_calls: Vec::new(),
             ui_commands: Vec::new(),
             process_calls: Vec::new(),
@@ -87,8 +89,18 @@ impl PowerMockBridge {
 
 impl HostBridge for PowerMockBridge {
     fn ui_command(&self, _ext_id: &str, command: UiCommand) -> HostResult<Value> {
-        self.lock_state().ui_commands.push(command);
-        Ok(json!({ "ok": true }))
+        let mut s = self.lock_state();
+        let visible = if matches!(command, UiCommand::TogglePanel { .. }) {
+            s.toggle_panel_visible
+        } else {
+            None
+        };
+        s.ui_commands.push(command);
+        if let Some(v) = visible {
+            Ok(json!({ "ok": true, "visible": v }))
+        } else {
+            Ok(json!({ "ok": true }))
+        }
     }
 
     fn process_run(
@@ -529,4 +541,105 @@ fn kylver_power_defaults_gracefully_when_capabilities_query_fails() {
             "fallback capabilities should keep {key} enabled when host capabilities() is unavailable"
         );
     }
+}
+
+#[test]
+fn kylver_power_direct_render_panel_and_toggle_visible_sync_refresh_capabilities() {
+    let bridge = Arc::new(PowerMockBridge::with_capabilities(MockCapabilities {
+        can_suspend: false,
+        can_reboot: false,
+        can_poweroff: false,
+    }));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+
+    // Mutate capabilities on the host and call render_panel directly (without toggle_panel,
+    // simulating Tab-cycling or external open_panel).
+    bridge.clear_records();
+    bridge.lock_state().capabilities = MockCapabilities {
+        can_suspend: true,
+        can_reboot: true,
+        can_poweroff: false,
+    };
+    let panel = mgr
+        .render_panel("kylver.power", &default_panel_ctx())
+        .expect("direct render_panel must succeed");
+
+    assert!(
+        bridge
+            .lock_state()
+            .service_calls
+            .iter()
+            .any(|(d, m, _)| *d == ServiceDomain::Power && m == "capabilities"),
+        "direct render_panel must refresh shell.power.capabilities()"
+    );
+    let suspend_btn =
+        find_node_by_key(&panel, "power_session_suspend").expect("suspend button present");
+    assert!(
+        matches!(
+            suspend_btn,
+            ViewNode::Button { props, disabled: false, .. }
+                if props.events.tooltip.as_deref() == Some("Suspend")
+                    && props.events.on_press.is_some()
+        ),
+        "direct render_panel must reflect refreshed can_suspend=true: {suspend_btn:?}"
+    );
+    let reboot_btn =
+        find_node_by_key(&panel, "power_session_reboot").expect("reboot button present");
+    assert!(
+        matches!(
+            reboot_btn,
+            ViewNode::Button { props, disabled: false, .. }
+                if props.events.tooltip.as_deref() == Some("Reboot")
+                    && props.events.on_press.is_some()
+        ),
+        "direct render_panel must reflect refreshed can_reboot=true: {reboot_btn:?}"
+    );
+    let shutdown_btn =
+        find_node_by_key(&panel, "power_session_shutdown").expect("shutdown button present");
+    assert!(
+        matches!(
+            shutdown_btn,
+            ViewNode::Button { props, disabled: true, .. }
+                if props.events.tooltip.as_deref() == Some("Shut Down unavailable")
+                    && props.events.on_press.is_none()
+        ),
+        "direct render_panel must keep can_poweroff=false disabled: {shutdown_btn:?}"
+    );
+
+    // Verify toggle_panel syncs panel_open from host's `visible` response even if local
+    // `panel_open` was stale (e.g. after backdrop dismiss).
+    bridge.lock_state().toggle_panel_visible = Some(true);
+    mgr.dispatch_action("kylver.power", "toggle_panel", json!({ "monitor": "DP-1" }))
+        .expect("first toggle_panel open");
+
+    // Simulate backdrop dismiss without notifying Luau, then toggle again: host returns
+    // `visible: true`, so Luau must treat the panel as open and refresh power + capabilities.
+    bridge.clear_records();
+    bridge.lock_state().capabilities.can_poweroff = true;
+    let ipc_res = mgr
+        .on_ipc("kylver.power", "toggle", Vec::new())
+        .expect("ipc toggle synced with host visible=true");
+    assert_eq!(ipc_res["open"], Value::Bool(true));
+    assert!(
+        bridge
+            .lock_state()
+            .service_calls
+            .iter()
+            .any(|(d, m, _)| *d == ServiceDomain::Power && m == "capabilities"),
+        "synced toggle open must refresh capabilities"
+    );
+    let synced_panel = mgr
+        .render_panel("kylver.power", &default_panel_ctx())
+        .expect("render synced panel");
+    let synced_shutdown =
+        find_node_by_key(&synced_panel, "power_session_shutdown").expect("shutdown button");
+    assert!(
+        matches!(
+            synced_shutdown,
+            ViewNode::Button { props, disabled: false, .. }
+                if props.events.tooltip.as_deref() == Some("Shut Down")
+                    && props.events.on_press.is_some()
+        ),
+        "synced toggle open must expose updated can_poweroff=true: {synced_shutdown:?}"
+    );
 }
