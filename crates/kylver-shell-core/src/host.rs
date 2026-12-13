@@ -6,10 +6,12 @@
 //! signals readiness/shutdown via `sd_notify`.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -24,15 +26,19 @@ use kylver_luau::{
 };
 use kylver_protocol::ipc::{PanelSummary, sd_notify_ready, sd_notify_stopping};
 use kylver_protocol::shm_ring::FrameCommitMeta;
+use kylver_services::bluetooth::validate_bluetooth_address;
 use kylver_services::idle::default_stay_awake_path;
+use kylver_services::io_host::{ProcessRunSpec, process_run};
 use kylver_services::launcher::actions::{
     detect_terminal_command, open_recent_file_with_env, reap_exited_children,
+    spawn_command_line_with_env,
 };
+use kylver_services::pipewire::{VOLUME_MAX, VOLUME_MIN, volume_to_percent};
 use kylver_services::polkit::PolkitPromptKind;
 use kylver_services::{
     BarLayoutConfig, BarZone, IdleAction, IdleNotificationKind, IncomingNotification,
-    NotificationUrgency, ServiceHub, ServiceSlice, SessionPowerAction, ShellSnapshot,
-    SliceRevisions,
+    MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT, NotificationUrgency, ServiceHub,
+    ServiceSlice, SessionPowerAction, ShellSnapshot, SliceRevisions,
 };
 use rune::{KeyEvent, PointerButton};
 use thiserror::Error;
@@ -91,6 +97,10 @@ const SETTINGS_SOCKET_NAME: &str = "kylver-settings.sock";
 
 /// Bounded timeout when pinging a running `kylver-settings` single-instance socket.
 const SETTINGS_SOCKET_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Bounded timeout for synchronous `"settings"` IPC calls bridged onto [`ServiceHub`]'s Tokio
+/// runtime so the `calloop` event loop never stalls indefinitely.
+const SETTINGS_IPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Factory producing a per-output status bar [`PanelDriver`] whenever a `wl_output` connects.
 pub type BarDriverFactory =
@@ -2948,30 +2958,41 @@ impl<T: HostTransport> HostRuntime<T> {
                 }));
             }
             ShellAction::RunCommand { command, terminal } => {
-                let argv = kylver_services::launcher::actions::parse_exec_argv(&command);
-                if let Some((program, args)) = argv.split_first() {
-                    let program = program.clone();
-                    let args = args.to_vec();
-                    let comp = self.latest_snapshot.compositor.raw();
-                    let wayland_display =
-                        (!comp.wayland_display.is_empty()).then(|| comp.wayland_display.clone());
-                    let xwayland_display = comp.xwayland_display.clone();
-                    drop(self.hub.spawn_blocking(move || {
-                        if let Err(err) = spawn_detached_app(
-                            &program,
-                            &args,
-                            terminal,
-                            wayland_display.as_deref(),
-                            xwayland_display.as_deref(),
-                        ) {
+                let trimmed = command.trim().to_owned();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let hub = self.hub.clone();
+                let comp = self.latest_snapshot.compositor.raw();
+                let wayland_display =
+                    (!comp.wayland_display.is_empty()).then(|| comp.wayland_display.clone());
+                let xwayland_display = comp.xwayland_display.clone();
+                drop(self.hub.spawn_blocking(move || {
+                    match spawn_command_line_with_env(
+                        &trimmed,
+                        terminal,
+                        None,
+                        wayland_display.as_deref(),
+                        xwayland_display.as_deref(),
+                    ) {
+                        Ok(()) => {
+                            if let Err(err) = hub.record_command_history(&trimmed, terminal) {
+                                tracing::warn!(
+                                    command = %trimmed,
+                                    error = %err,
+                                    "failed to persist command runner history"
+                                );
+                            }
+                        }
+                        Err(err) => {
                             tracing::warn!(
-                                command = %command,
+                                command = %trimmed,
                                 error = %err,
                                 "failed to run launcher command"
                             );
                         }
-                    }));
-                }
+                    }
+                }));
             }
             ShellAction::Quit => {
                 self.should_quit = true;
@@ -3856,11 +3877,10 @@ impl<T: HostTransport> HostRuntime<T> {
                     "active_inhibitors": snap.active_inhibitors,
                 }))
             }
-            "set-stay-awake" => {
+            "set-stay-awake" | "power-set-stay-awake" => {
                 let enabled =
                     parse_bool_arg(args.first().map(String::as_str)).ok_or_else(|| {
-                        "set-stay-awake requires boolean argument (\"true\" or \"false\")"
-                            .to_owned()
+                        format!("{action} requires boolean argument (\"true\" or \"false\")")
                     })?;
                 let next = self
                     .hub
@@ -3869,6 +3889,539 @@ impl<T: HostTransport> HostRuntime<T> {
                 Ok(serde_json::json!({ "ok": true, "stay_awake": next.stay_awake }))
             }
             "bar-state" => Ok(serde_json::json!({ "hidden": self.bar_hidden })),
+            "clear-command-history" => {
+                let cleared = self
+                    .hub
+                    .clear_command_history()
+                    .map_err(|err| format!("failed to clear command history: {err}"))?;
+                Ok(serde_json::json!({ "ok": true, "cleared": cleared }))
+            }
+            "monitors-brightness" => {
+                let map = self.hub.snapshot().brightness_by_connector;
+                serde_json::to_value(&map)
+                    .map_err(|err| format!("failed to serialize monitor brightness: {err}"))
+            }
+            "monitor-set-brightness" => {
+                let connector =
+                    parse_non_empty_arg(args.first(), "monitor-set-brightness", "connector")?;
+                let percent = parse_u32_range_arg(
+                    args.get(1),
+                    0,
+                    100,
+                    "monitor-set-brightness requires [connector, percent (0..=100)]",
+                )?;
+                let updated = self.hub.set_connector_brightness(connector, percent)?;
+                serde_json::to_value(&updated)
+                    .map_err(|err| format!("failed to serialize brightness update: {err}"))
+            }
+            a if a.starts_with("network-") => self.handle_settings_network_command(a, args),
+            a if a.starts_with("bluetooth-") => self.handle_settings_bluetooth_command(a, args),
+            a if a.starts_with("audio-") => self.handle_settings_audio_command(a, args),
+            a if a.starts_with("power-") => self.handle_settings_power_command(a, args),
+            other => Err(format!("unknown settings command `{other}`")),
+        }
+    }
+
+    fn block_on_settings_future<F, R>(&self, op_name: &str, fut: F) -> Result<R, String>
+    where
+        F: Future<Output = R> + Send,
+        R: Send,
+    {
+        let handle = self.hub.runtime_handle();
+        let timeout = SETTINGS_IPC_TIMEOUT;
+        let outcome = if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        catch_unwind(AssertUnwindSafe(|| {
+                            handle.block_on(async move { tokio::time::timeout(timeout, fut).await })
+                        }))
+                    })
+                    .join()
+                    .unwrap_or_else(Err)
+            })
+        } else {
+            catch_unwind(AssertUnwindSafe(|| {
+                handle.block_on(async move { tokio::time::timeout(timeout, fut).await })
+            }))
+        };
+        match outcome {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(_elapsed)) => Err(format!(
+                "{op_name} timed out after {}ms",
+                timeout.as_millis()
+            )),
+            Err(_) => Err(format!("{op_name} panicked while executing")),
+        }
+    }
+
+    fn handle_settings_network_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+    ) -> Result<serde_json::Value, String> {
+        match action {
+            "network-status" => {
+                let snapshot = self.hub.network().snapshot();
+                let (saved_profiles, dns_servers, mac_address) =
+                    if self.hub.is_session_services_running() && snapshot.available {
+                        let profiles = self
+                            .block_on_settings_future(
+                                "network-status.saved-profiles",
+                                query_nmcli_saved_profiles(),
+                            )
+                            .unwrap_or_default();
+                        let dns = read_resolv_conf_dns(Path::new("/etc/resolv.conf"));
+                        let mac = snapshot.active_iface.as_deref().and_then(|iface| {
+                            read_iface_mac_address(Path::new("/sys/class/net"), iface)
+                        });
+                        (profiles, dns, mac)
+                    } else {
+                        (Vec::new(), Vec::new(), None)
+                    };
+                Ok(serde_json::json!({
+                    "snapshot": snapshot,
+                    "saved_profiles": saved_profiles,
+                    "dns_servers": dns_servers,
+                    "mac_address": mac_address,
+                }))
+            }
+            "network-set-wifi" => {
+                let enabled =
+                    parse_bool_arg(args.first().map(String::as_str)).ok_or_else(|| {
+                        "network-set-wifi requires boolean argument (\"true\" or \"false\")"
+                            .to_owned()
+                    })?;
+                self.block_on_settings_future(
+                    "network-set-wifi",
+                    self.hub.network().set_wireless_enabled(enabled),
+                )?
+                .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "enabled": enabled }))
+            }
+            "network-scan" => {
+                self.block_on_settings_future("network-scan", self.hub.network().request_scan())?
+                    .map_err(|err| err.to_string())?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            "network-connect" => {
+                let ssid = parse_non_empty_arg(args.first(), "network-connect", "ssid")?;
+                let passphrase = args.get(1).map(String::as_str).filter(|s| !s.is_empty());
+                self.block_on_settings_future(
+                    "network-connect",
+                    self.hub.network().wifi_connect(ssid, passphrase),
+                )?
+                .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "ssid": ssid }))
+            }
+            "network-disconnect" => {
+                let iface = args.first().map(|s| s.trim()).filter(|s| !s.is_empty());
+                self.block_on_settings_future(
+                    "network-disconnect",
+                    self.hub.network().disconnect(iface),
+                )?
+                .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            "network-forget" => {
+                let ssid = parse_non_empty_arg(args.first(), "network-forget", "ssid")?;
+                if ssid.starts_with('-') || ssid.chars().any(char::is_control) {
+                    return Err("network-forget invalid ssid".to_owned());
+                }
+                if !self.hub.is_session_services_running() {
+                    return Err("NetworkManager system D-Bus not connected".to_owned());
+                }
+                let out = self
+                    .block_on_settings_future(
+                        "network-forget",
+                        self.hub.network().wifi_forget(ssid),
+                    )?
+                    .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "ssid": ssid, "output": out }))
+            }
+            "network-set-autoconnect" => {
+                let uuid = validate_nm_uuid_arg(
+                    args.first().map(String::as_str),
+                    "network-set-autoconnect",
+                )?;
+                let autoconnect =
+                    parse_bool_arg(args.get(1).map(String::as_str)).ok_or_else(|| {
+                        "network-set-autoconnect requires [uuid, \"true\"|\"false\"]".to_owned()
+                    })?;
+                if !self.hub.is_session_services_running() {
+                    return Err("NetworkManager system D-Bus not connected".to_owned());
+                }
+                let uuid_owned = uuid.to_owned();
+                let flag = if autoconnect { "yes" } else { "no" };
+                let res = self
+                    .block_on_settings_future(
+                        "network-set-autoconnect",
+                        process_run(ProcessRunSpec {
+                            program: "nmcli".to_owned(),
+                            args: vec![
+                                "connection".to_owned(),
+                                "modify".to_owned(),
+                                "uuid".to_owned(),
+                                uuid_owned,
+                                "connection.autoconnect".to_owned(),
+                                flag.to_owned(),
+                            ],
+                            stdin: None,
+                            timeout_ms: Some(4_500),
+                            cwd: None,
+                            env: BTreeMap::new(),
+                        }),
+                    )?
+                    .map_err(|err| err.to_string())?;
+                if res.timed_out || res.exit_code != 0 {
+                    let msg = if !res.stderr.trim().is_empty() {
+                        res.stderr.trim()
+                    } else {
+                        res.stdout.trim()
+                    };
+                    return Err(format!(
+                        "nmcli connection modify failed (code {}): {msg}",
+                        res.exit_code
+                    ));
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "uuid": uuid,
+                    "autoconnect": autoconnect,
+                }))
+            }
+            "network-vpn-toggle" => {
+                let uuid = parse_non_empty_arg(args.first(), "network-vpn-toggle", "uuid")?;
+                let active = parse_bool_arg(args.get(1).map(String::as_str)).ok_or_else(|| {
+                    "network-vpn-toggle requires [uuid, \"true\"|\"false\"]".to_owned()
+                })?;
+                if active {
+                    self.block_on_settings_future(
+                        "network-vpn-toggle",
+                        self.hub.network().vpn_connect(uuid),
+                    )?
+                    .map_err(|err| err.to_string())?;
+                } else {
+                    self.block_on_settings_future(
+                        "network-vpn-toggle",
+                        self.hub.network().vpn_disconnect(uuid),
+                    )?
+                    .map_err(|err| err.to_string())?;
+                }
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "uuid": uuid, "active": active }))
+            }
+            other => Err(format!("unknown settings command `{other}`")),
+        }
+    }
+
+    fn handle_settings_bluetooth_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+    ) -> Result<serde_json::Value, String> {
+        match action {
+            "bluetooth-status" => serde_json::to_value(self.hub.bluetooth().snapshot())
+                .map_err(|err| format!("failed to serialize bluetooth snapshot: {err}")),
+            "bluetooth-set-powered" => {
+                let powered =
+                    parse_bool_arg(args.first().map(String::as_str)).ok_or_else(|| {
+                        "bluetooth-set-powered requires boolean argument (\"true\" or \"false\")"
+                            .to_owned()
+                    })?;
+                self.block_on_settings_future(
+                    "bluetooth-set-powered",
+                    self.hub.bluetooth().set_powered(powered),
+                )?
+                .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "powered": powered }))
+            }
+            "bluetooth-set-discoverable" => {
+                let discoverable =
+                    parse_bool_arg(args.first().map(String::as_str)).ok_or_else(|| {
+                        "bluetooth-set-discoverable requires boolean argument (\"true\" or \"false\")"
+                            .to_owned()
+                    })?;
+                self.block_on_settings_future(
+                    "bluetooth-set-discoverable",
+                    self.hub.bluetooth().set_discoverable(discoverable),
+                )?
+                .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "discoverable": discoverable }))
+            }
+            "bluetooth-set-discovery" => {
+                let discovering =
+                    parse_bool_arg(args.first().map(String::as_str)).ok_or_else(|| {
+                        "bluetooth-set-discovery requires boolean argument (\"true\" or \"false\")"
+                            .to_owned()
+                    })?;
+                self.block_on_settings_future(
+                    "bluetooth-set-discovery",
+                    self.hub.bluetooth().set_discovery(discovering),
+                )?
+                .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "discovering": discovering }))
+            }
+            "bluetooth-connect" => {
+                let addr = parse_bluetooth_addr_arg(args.first(), "bluetooth-connect")?;
+                self.block_on_settings_future(
+                    "bluetooth-connect",
+                    self.hub.bluetooth().connect(&addr),
+                )?
+                .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "address": addr }))
+            }
+            "bluetooth-disconnect" => {
+                let addr = parse_bluetooth_addr_arg(args.first(), "bluetooth-disconnect")?;
+                self.block_on_settings_future(
+                    "bluetooth-disconnect",
+                    self.hub.bluetooth().disconnect(&addr),
+                )?
+                .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "address": addr }))
+            }
+            "bluetooth-pair" => {
+                let addr = parse_bluetooth_addr_arg(args.first(), "bluetooth-pair")?;
+                self.block_on_settings_future("bluetooth-pair", self.hub.bluetooth().pair(&addr))?
+                    .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "address": addr }))
+            }
+            "bluetooth-trust" => {
+                let addr = parse_bluetooth_addr_arg(args.first(), "bluetooth-trust")?;
+                let trusted = parse_bool_arg(args.get(1).map(String::as_str)).ok_or_else(|| {
+                    "bluetooth-trust requires [address, \"true\"|\"false\"]".to_owned()
+                })?;
+                self.block_on_settings_future(
+                    "bluetooth-trust",
+                    self.hub.bluetooth().set_trusted(&addr, trusted),
+                )?
+                .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "address": addr, "trusted": trusted }))
+            }
+            "bluetooth-remove" => {
+                let addr = parse_bluetooth_addr_arg(args.first(), "bluetooth-remove")?;
+                self.block_on_settings_future(
+                    "bluetooth-remove",
+                    self.hub.bluetooth().remove(&addr),
+                )?
+                .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "address": addr }))
+            }
+            other => Err(format!("unknown settings command `{other}`")),
+        }
+    }
+
+    fn handle_settings_audio_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+    ) -> Result<serde_json::Value, String> {
+        let live = self.hub.pipewire().is_live();
+        match action {
+            "audio-status" => serde_json::to_value(self.hub.pipewire().snapshot())
+                .map_err(|err| format!("failed to serialize audio snapshot: {err}")),
+            "audio-set-default-sink" => {
+                let id = parse_u32_arg(args.first(), "audio-set-default-sink requires [id]")?;
+                if live {
+                    self.block_on_settings_future(
+                        "audio-set-default-sink",
+                        self.hub.pipewire().set_default_sink(id),
+                    )?
+                    .map_err(|err| err.to_string())?;
+                } else {
+                    let mut snap = self.hub.pipewire().snapshot();
+                    snap.default_sink_id = Some(id);
+                    for sink in &mut snap.sinks {
+                        sink.is_default = sink.id == id;
+                    }
+                    self.hub.pipewire().set_snapshot(snap);
+                }
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "id": id }))
+            }
+            "audio-set-default-source" => {
+                let id = parse_u32_arg(args.first(), "audio-set-default-source requires [id]")?;
+                if live {
+                    self.block_on_settings_future(
+                        "audio-set-default-source",
+                        self.hub.pipewire().set_default_source(id),
+                    )?
+                    .map_err(|err| err.to_string())?;
+                } else {
+                    let mut snap = self.hub.pipewire().snapshot();
+                    snap.default_source_id = Some(id);
+                    for src in &mut snap.sources {
+                        src.is_default = src.id == id;
+                    }
+                    self.hub.pipewire().set_snapshot(snap);
+                }
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "id": id }))
+            }
+            "audio-set-volume" => {
+                let id = parse_u32_arg(args.first(), "audio-set-volume requires [id, volume]")?;
+                let volume = parse_volume_arg(args.get(1), "audio-set-volume")?;
+                if live {
+                    self.block_on_settings_future(
+                        "audio-set-volume",
+                        self.hub.pipewire().set_volume(id, volume),
+                    )?
+                    .map_err(|err| err.to_string())?;
+                } else {
+                    apply_offline_pipewire_volume(&self.hub, id, volume);
+                }
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "id": id, "volume": volume }))
+            }
+            "audio-set-muted" => {
+                let id = parse_u32_arg(args.first(), "audio-set-muted requires [id, bool]")?;
+                let muted = parse_bool_arg(args.get(1).map(String::as_str)).ok_or_else(|| {
+                    "audio-set-muted requires [id, \"true\"|\"false\"]".to_owned()
+                })?;
+                if live {
+                    self.block_on_settings_future(
+                        "audio-set-muted",
+                        self.hub.pipewire().set_muted(id, muted),
+                    )?
+                    .map_err(|err| err.to_string())?;
+                } else {
+                    apply_offline_pipewire_mute(&self.hub, id, muted);
+                }
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "id": id, "muted": muted }))
+            }
+            "audio-set-stream-volume" => {
+                let id = parse_u32_arg(
+                    args.first(),
+                    "audio-set-stream-volume requires [id, volume]",
+                )?;
+                let volume = parse_volume_arg(args.get(1), "audio-set-stream-volume")?;
+                if live {
+                    self.block_on_settings_future(
+                        "audio-set-stream-volume",
+                        self.hub.pipewire().set_stream_volume(id, volume),
+                    )?
+                    .map_err(|err| err.to_string())?;
+                } else {
+                    apply_offline_pipewire_volume(&self.hub, id, volume);
+                }
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "id": id, "volume": volume }))
+            }
+            "audio-set-stream-muted" => {
+                let id = parse_u32_arg(args.first(), "audio-set-stream-muted requires [id, bool]")?;
+                let muted = parse_bool_arg(args.get(1).map(String::as_str)).ok_or_else(|| {
+                    "audio-set-stream-muted requires [id, \"true\"|\"false\"]".to_owned()
+                })?;
+                if live {
+                    self.block_on_settings_future(
+                        "audio-set-stream-muted",
+                        self.hub.pipewire().set_stream_muted(id, muted),
+                    )?
+                    .map_err(|err| err.to_string())?;
+                } else {
+                    apply_offline_pipewire_mute(&self.hub, id, muted);
+                }
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "id": id, "muted": muted }))
+            }
+            "audio-test-sound" => {
+                if !live {
+                    return Ok(serde_json::json!({ "ok": true, "played": false }));
+                }
+                let played = play_audio_test_sound_detached(&self.hub);
+                Ok(serde_json::json!({ "ok": true, "played": played }))
+            }
+            other => Err(format!("unknown settings command `{other}`")),
+        }
+    }
+
+    fn handle_settings_power_command(
+        &mut self,
+        action: &str,
+        args: &[String],
+    ) -> Result<serde_json::Value, String> {
+        match action {
+            "power-status" => {
+                let power = self.hub.power().snapshot();
+                let idle_snap = self.hub.idle().snapshot();
+                let idle_monitor = self.hub.idle().monitor_status();
+                Ok(serde_json::json!({
+                    "power": power,
+                    "charge_limit_supported": power.charge_limit.supported,
+                    "charge_limit_enabled": power.charge_limit.enabled,
+                    "charge_limit_pct": power.charge_limit.percent,
+                    "stay_awake": idle_snap.stay_awake,
+                    "active_inhibitors": idle_snap.app_inhibitors,
+                    "idle_monitor": idle_monitor,
+                }))
+            }
+            "power-set-profile" => {
+                let profile = parse_non_empty_arg(args.first(), "power-set-profile", "profile")?;
+                if profile.len() > 64
+                    || profile.starts_with('-')
+                    || profile.chars().any(char::is_control)
+                {
+                    return Err(format!("invalid power profile `{profile}`"));
+                }
+                if self.hub.is_session_services_running() {
+                    self.block_on_settings_future(
+                        "power-set-profile",
+                        self.hub.power().set_power_profile(profile),
+                    )?
+                    .map_err(|err| err.to_string())?;
+                } else {
+                    let mut snap = self.hub.power().snapshot();
+                    if !snap.power_profiles.available {
+                        return Err("power-profiles-daemon is offline".to_owned());
+                    }
+                    if !snap.power_profiles.profiles.is_empty()
+                        && !snap.power_profiles.profiles.iter().any(|p| p == profile)
+                    {
+                        return Err(format!("unknown power profile `{profile}`"));
+                    }
+                    snap.power_profiles.active_profile = profile.to_owned();
+                    self.hub.power().set_snapshot(snap);
+                }
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "profile": profile }))
+            }
+            "power-set-charge-limit" => {
+                let enabled =
+                    parse_bool_arg(args.first().map(String::as_str)).ok_or_else(|| {
+                        "power-set-charge-limit requires [\"true\"|\"false\", percent (50..=95)]"
+                            .to_owned()
+                    })?;
+                let pct = parse_u8_range_arg(
+                    args.get(1),
+                    MIN_CHARGE_LIMIT_PERCENT,
+                    MAX_CHARGE_LIMIT_PERCENT,
+                    "power-set-charge-limit requires percent in 50..=95",
+                )?;
+                let power = self.hub.power().clone();
+                let updated = self
+                    .block_on_settings_future(
+                        "power-set-charge-limit",
+                        self.hub
+                            .spawn_blocking(move || power.set_charge_limit(enabled, Some(pct))),
+                    )?
+                    .map_err(|err| format!("power charge limit task failed: {err}"))?
+                    .map_err(|err| err.to_string())?;
+                self.hub.sync_service_snapshots();
+                Ok(serde_json::json!({ "ok": true, "charge_limit": updated }))
+            }
             other => Err(format!("unknown settings command `{other}`")),
         }
     }
@@ -4078,6 +4631,281 @@ fn parse_bool_arg(raw: Option<&str>) -> Option<bool> {
         "true" | "1" | "yes" | "on" => Some(true),
         "false" | "0" | "no" | "off" => Some(false),
         _ => None,
+    }
+}
+
+fn parse_non_empty_arg<'a>(
+    raw: Option<&'a String>,
+    action: &str,
+    field: &str,
+) -> Result<&'a str, String> {
+    raw.map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{action} requires non-empty `{field}` argument"))
+}
+
+fn parse_u32_arg(raw: Option<&String>, err_msg: &str) -> Result<u32, String> {
+    raw.map(|s| s.trim())
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| err_msg.to_owned())
+}
+
+fn parse_u32_range_arg(
+    raw: Option<&String>,
+    min: u32,
+    max: u32,
+    err_msg: &str,
+) -> Result<u32, String> {
+    let val = parse_u32_arg(raw, err_msg)?;
+    if val < min || val > max {
+        return Err(err_msg.to_owned());
+    }
+    Ok(val)
+}
+
+fn parse_u8_range_arg(raw: Option<&String>, min: u8, max: u8, err_msg: &str) -> Result<u8, String> {
+    let val = raw
+        .map(|s| s.trim())
+        .and_then(|s| s.parse::<u8>().ok())
+        .ok_or_else(|| err_msg.to_owned())?;
+    if val < min || val > max {
+        return Err(err_msg.to_owned());
+    }
+    Ok(val)
+}
+
+fn parse_volume_arg(raw: Option<&String>, action: &str) -> Result<f64, String> {
+    let parsed = raw
+        .map(|s| s.trim())
+        .and_then(|s| s.parse::<f64>().ok())
+        .ok_or_else(|| format!("{action} requires finite volume in {VOLUME_MIN}..={VOLUME_MAX}"))?;
+    if !parsed.is_finite() || !(VOLUME_MIN..=VOLUME_MAX).contains(&parsed) {
+        return Err(format!(
+            "{action} volume must be finite and within {VOLUME_MIN}..={VOLUME_MAX}"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn parse_bluetooth_addr_arg(raw: Option<&String>, action: &str) -> Result<String, String> {
+    let raw_str = parse_non_empty_arg(raw, action, "address")?;
+    validate_bluetooth_address(raw_str).map_err(|err| err.to_string())
+}
+
+fn validate_nm_uuid_arg<'a>(raw: Option<&'a str>, action: &str) -> Result<&'a str, String> {
+    let trimmed = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{action} requires non-empty `uuid` argument"))?;
+    if trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("{action} invalid connection UUID `{trimmed}`"));
+    }
+    Ok(trimmed)
+}
+
+fn apply_offline_pipewire_volume(hub: &ServiceHub, id: u32, volume: f64) {
+    let pct = volume_to_percent(volume);
+    let mut snap = hub.pipewire().snapshot();
+    for sink in &mut snap.sinks {
+        if sink.id == id {
+            sink.volume = volume;
+            sink.volume_pct = pct;
+        }
+    }
+    for src in &mut snap.sources {
+        if src.id == id {
+            src.volume = volume;
+            src.volume_pct = pct;
+        }
+    }
+    for stream in &mut snap.streams {
+        if stream.id == id {
+            stream.volume = volume;
+            stream.volume_pct = pct;
+        }
+    }
+    hub.pipewire().set_snapshot(snap);
+}
+
+fn apply_offline_pipewire_mute(hub: &ServiceHub, id: u32, muted: bool) {
+    let mut snap = hub.pipewire().snapshot();
+    for sink in &mut snap.sinks {
+        if sink.id == id {
+            sink.muted = muted;
+        }
+    }
+    for src in &mut snap.sources {
+        if src.id == id {
+            src.muted = muted;
+        }
+    }
+    for stream in &mut snap.streams {
+        if stream.id == id {
+            stream.muted = muted;
+        }
+    }
+    hub.pipewire().set_snapshot(snap);
+}
+
+fn play_audio_test_sound_detached(hub: &ServiceHub) -> bool {
+    const CANDIDATE_SOUNDS: &[&str] = &[
+        "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga",
+        "/usr/share/sounds/freedesktop/stereo/bell.oga",
+        "/usr/share/sounds/freedesktop/stereo/complete.oga",
+        "/usr/share/sounds/freedesktop/stereo/message.oga",
+    ];
+    let Some(sound_path) = CANDIDATE_SOUNDS
+        .iter()
+        .map(Path::new)
+        .find(|path| path.is_file())
+        .map(Path::to_path_buf)
+    else {
+        return false;
+    };
+    drop(hub.spawn_blocking(move || {
+        let mut played = false;
+        for program in ["pw-play", "paplay"] {
+            let mut cmd = Command::new(program);
+            cmd.arg(&sound_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .env_remove("WAYLAND_SOCKET")
+                .process_group(0);
+            if let Ok(mut child) = cmd.spawn() {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
+                }
+                played = true;
+                break;
+            }
+        }
+        if !played {
+            tracing::debug!("audio-test-sound: neither pw-play nor paplay available");
+        }
+    }));
+    true
+}
+
+async fn query_nmcli_saved_profiles() -> Vec<serde_json::Value> {
+    let Ok(res) = process_run(ProcessRunSpec {
+        program: "nmcli".to_owned(),
+        args: vec![
+            "-t".to_owned(),
+            "-f".to_owned(),
+            "UUID,NAME,TYPE,AUTOCONNECT".to_owned(),
+            "connection".to_owned(),
+            "show".to_owned(),
+        ],
+        stdin: None,
+        timeout_ms: Some(1_500),
+        cwd: None,
+        env: BTreeMap::new(),
+    })
+    .await
+    else {
+        return Vec::new();
+    };
+    if res.timed_out || res.exit_code != 0 {
+        return Vec::new();
+    }
+    parse_nmcli_saved_profiles(&res.stdout)
+}
+
+fn split_nmcli_terse_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                current.push(next);
+            }
+        } else if ch == ':' {
+            fields.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+fn parse_nmcli_saved_profiles(stdout: &str) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields = split_nmcli_terse_fields(trimmed);
+        if fields.len() < 4 {
+            continue;
+        }
+        let uuid = fields[0].trim();
+        let name = fields[1].trim();
+        let kind = fields[2].trim();
+        if uuid.is_empty() || kind == "loopback" {
+            continue;
+        }
+        let autoconnect = matches!(
+            fields[3].trim().to_ascii_lowercase().as_str(),
+            "yes" | "true" | "1"
+        );
+        out.push(serde_json::json!({
+            "uuid": uuid,
+            "name": if name.is_empty() { uuid } else { name },
+            "kind": kind,
+            "autoconnect": autoconnect,
+        }));
+    }
+    out
+}
+
+fn read_resolv_conf_dns(path: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut dns = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        if matches!(parts.next(), Some("nameserver"))
+            && let Some(addr) = parts.next()
+            && !dns.iter().any(|existing| existing == addr)
+        {
+            dns.push(addr.to_owned());
+        }
+    }
+    dns
+}
+
+fn read_iface_mac_address(sys_net_root: &Path, iface: &str) -> Option<String> {
+    let trimmed = iface.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains("..") {
+        return None;
+    }
+    let raw = std::fs::read_to_string(sys_net_root.join(trimmed).join("address")).ok()?;
+    let mac = raw.trim().to_ascii_uppercase();
+    if mac.is_empty() || mac == "00:00:00:00:00:00" {
+        None
+    } else {
+        Some(mac)
     }
 }
 
@@ -4596,10 +5424,21 @@ mod tests {
     fn new_test_host(
         cutouts: DisplayCutouts,
     ) -> (HostRuntime<MockHostTransport>, Arc<Mutex<MockRecords>>) {
-        let hub = ServiceHub::offline();
+        new_test_host_with_hub(
+            ServiceHub::offline(),
+            cutouts,
+            PathBuf::from("/tmp/stay-awake"),
+        )
+    }
+
+    fn new_test_host_with_hub(
+        hub: ServiceHub,
+        cutouts: DisplayCutouts,
+        stay_awake_path: PathBuf,
+    ) -> (HostRuntime<MockHostTransport>, Arc<Mutex<MockRecords>>) {
         let snap = Arc::new(hub.snapshot());
         let slices = snap.slices;
-        let idle_daemon = IdleDaemon::new(&snap.config.idle, PathBuf::from("/tmp/stay-awake"));
+        let idle_daemon = IdleDaemon::new(&snap.config.idle, stay_awake_path);
         let (transport, records) = MockHostTransport::new();
         let runtime = HostRuntime {
             hub,
@@ -7505,6 +8344,462 @@ return M
         assert_eq!(
             runtime.hub.power().take_recorded_session_actions(),
             vec![SessionPowerAction::Reboot]
+        );
+    }
+
+    #[test]
+    fn run_command_records_history_and_clear_command_history_clears_it() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = kylver_services::ServicePaths::in_dir(tmp.path());
+        let hist_path = paths
+            .command_history
+            .clone()
+            .expect("in_dir command_history path");
+        let hub = ServiceHub::with_paths(paths);
+        let (mut host, _records) = new_test_host_with_hub(
+            hub.clone(),
+            DisplayCutouts::empty(),
+            tmp.path().join("stay-awake"),
+        );
+
+        host.handle_action(ShellAction::RunCommand {
+            command: "true --wp09-4-test".to_owned(),
+            terminal: false,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hub.snapshot().launcher.command_history.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let snap = hub.snapshot();
+        assert_eq!(snap.launcher.command_history.entries.len(), 1);
+        assert_eq!(
+            snap.launcher.command_history.entries[0].command,
+            "true --wp09-4-test"
+        );
+        assert!(!snap.launcher.command_history.entries[0].terminal);
+        assert!(hist_path.is_file());
+
+        let cleared = host
+            .handle_settings_command("clear-command-history", &[])
+            .expect("clear-command-history");
+        assert_eq!(cleared, serde_json::json!({ "ok": true, "cleared": 1 }));
+        assert!(hub.snapshot().launcher.command_history.is_empty());
+        assert!(
+            kylver_services::CommandHistoryStore::load_from_path(&hist_path).is_empty(),
+            "clear-command-history must persist cleared store"
+        );
+    }
+
+    #[test]
+    fn handle_settings_command_dispatches_network_bluetooth_audio_power_and_validates_args() {
+        use kylver_services::bluetooth::{BluetoothAdapter, BluetoothDevice, BluetoothSnapshot};
+        use kylver_services::network::{ConnectivityState, NetworkKind, NetworkSnapshot};
+        use kylver_services::pipewire::{
+            AudioDevice, AudioStream, AudioStreamDirection, MicPeakSnapshot, PipeWireSnapshot,
+        };
+        use kylver_services::power::{PowerProfileSnapshot, PowerSnapshot};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let hub = ServiceHub::offline();
+
+        // Seed realistic offline snapshots for Network, Bluetooth, Audio, and Power.
+        hub.network().set_snapshot(NetworkSnapshot {
+            available: false,
+            wireless_enabled: true,
+            connectivity: ConnectivityState::Full,
+            active_kind: NetworkKind::Wifi,
+            active_iface: Some("wlan0".to_owned()),
+            active_ssid: Some("Kylver-5G".to_owned()),
+            signal_strength: 85,
+            ..NetworkSnapshot::default()
+        });
+        hub.bluetooth().set_snapshot(BluetoothSnapshot {
+            available: true,
+            adapters: vec![BluetoothAdapter {
+                path: "/org/bluez/hci0".to_owned(),
+                alias: "kylver-bt".to_owned(),
+                powered: true,
+                discovering: false,
+                discoverable: false,
+            }],
+            devices: vec![BluetoothDevice {
+                path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_owned(),
+                address: "AA:BB:CC:DD:EE:FF".to_owned(),
+                name: "Headphones".to_owned(),
+                alias: "Headphones".to_owned(),
+                paired: true,
+                trusted: false,
+                connected: false,
+                ..BluetoothDevice::default()
+            }],
+        });
+        hub.pipewire().set_snapshot(PipeWireSnapshot {
+            available: true,
+            sinks: vec![
+                AudioDevice {
+                    id: 42,
+                    name: "sink.speakers".to_owned(),
+                    description: "Speakers".to_owned(),
+                    volume: 0.7,
+                    volume_pct: 70,
+                    muted: false,
+                    is_default: true,
+                    active_port: None,
+                    profile: None,
+                    state: "running".to_owned(),
+                },
+                AudioDevice {
+                    id: 43,
+                    name: "sink.headphones".to_owned(),
+                    description: "Headphones".to_owned(),
+                    volume: 0.5,
+                    volume_pct: 50,
+                    muted: false,
+                    is_default: false,
+                    active_port: None,
+                    profile: None,
+                    state: "idle".to_owned(),
+                },
+            ],
+            sources: vec![AudioDevice {
+                id: 52,
+                name: "source.mic".to_owned(),
+                description: "Mic".to_owned(),
+                volume: 0.8,
+                volume_pct: 80,
+                muted: false,
+                is_default: true,
+                active_port: None,
+                profile: None,
+                state: "running".to_owned(),
+            }],
+            streams: vec![AudioStream {
+                id: 61,
+                name: "firefox".to_owned(),
+                description: "Firefox".to_owned(),
+                app_name: Some("Firefox".to_owned()),
+                direction: AudioStreamDirection::Playback,
+                volume: 1.0,
+                volume_pct: 100,
+                muted: false,
+                state: "running".to_owned(),
+            }],
+            default_sink_id: Some(42),
+            default_source_id: Some(52),
+            mic_peak: MicPeakSnapshot {
+                active: true,
+                dbfs: -25.0,
+                normalized: 0.66,
+                node_id: Some(70),
+                recorder_app: Some("OBS".to_owned()),
+            },
+            ..PipeWireSnapshot::default()
+        });
+
+        let bat_dir = tmp.path().join("power_supply/BAT0");
+        std::fs::create_dir_all(&bat_dir).expect("mkdir BAT0");
+        std::fs::write(bat_dir.join("charge_control_end_threshold"), "80\n")
+            .expect("write threshold");
+        hub.power().set_snapshot(PowerSnapshot {
+            available: true,
+            power_profiles: PowerProfileSnapshot {
+                available: true,
+                active_profile: "balanced".to_owned(),
+                profiles: vec![
+                    "power-saver".to_owned(),
+                    "balanced".to_owned(),
+                    "performance".to_owned(),
+                ],
+            },
+            ..PowerSnapshot::default()
+        });
+        hub.power().set_charge_limit_paths(
+            tmp.path().join("power_supply"),
+            Some(tmp.path().join("charge-limit.json")),
+        );
+        hub.sync_service_snapshots();
+
+        let (mut host, _records) = new_test_host_with_hub(
+            hub.clone(),
+            DisplayCutouts::empty(),
+            tmp.path().join("stay-awake"),
+        );
+        let args = |xs: &[&str]| -> Vec<String> { xs.iter().map(|s| (*s).to_owned()).collect() };
+
+        // 1. Network status + offline write commands + arg validation.
+        let net_status = host
+            .handle_settings_command("network-status", &[])
+            .expect("network-status");
+        assert_eq!(net_status["snapshot"]["active_ssid"], "Kylver-5G");
+        assert!(net_status["saved_profiles"].is_array());
+        assert!(net_status["dns_servers"].is_array());
+
+        assert!(
+            host.handle_settings_command("network-set-wifi", &args(&["not-a-bool"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("network-set-wifi", &args(&["true"]))
+                .is_err()
+        );
+        assert!(host.handle_settings_command("network-scan", &[]).is_err());
+        assert!(
+            host.handle_settings_command("network-connect", &[])
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("network-connect", &args(&["MyWifi", "secret"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("network-disconnect", &args(&["wlan0"]))
+                .is_err()
+        );
+        assert!(host.handle_settings_command("network-forget", &[]).is_err());
+        assert!(
+            host.handle_settings_command("network-forget", &args(&["-bad"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("network-forget", &args(&["MyWifi"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("network-set-autoconnect", &args(&["-bad", "true"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("network-set-autoconnect", &args(&["uuid-1", "maybe"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("network-set-autoconnect", &args(&["uuid-1", "true"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("network-vpn-toggle", &args(&["wg-1", "nope"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("network-vpn-toggle", &args(&["wg-1", "true"]))
+                .is_err()
+        );
+
+        // 2. Bluetooth status + discoverable optimistic mutation + validation.
+        let bt_status = host
+            .handle_settings_command("bluetooth-status", &[])
+            .expect("bluetooth-status");
+        assert_eq!(bt_status["adapters"][0]["discoverable"], false);
+
+        let bt_disc = host
+            .handle_settings_command("bluetooth-set-discoverable", &args(&["true"]))
+            .expect("bluetooth-set-discoverable offline optimistic");
+        assert_eq!(
+            bt_disc,
+            serde_json::json!({ "ok": true, "discoverable": true })
+        );
+        assert!(
+            hub.bluetooth()
+                .snapshot()
+                .default_adapter()
+                .expect("adapter")
+                .discoverable
+        );
+
+        assert!(
+            host.handle_settings_command("bluetooth-set-powered", &args(&["bad"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("bluetooth-set-powered", &args(&["false"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("bluetooth-set-discovery", &args(&["true"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("bluetooth-connect", &args(&["invalid-mac"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("bluetooth-connect", &args(&["AA:BB:CC:DD:EE:FF"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("bluetooth-disconnect", &args(&["AA:BB:CC:DD:EE:FF"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("bluetooth-pair", &args(&["AA:BB:CC:DD:EE:FF"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command(
+                "bluetooth-trust",
+                &args(&["AA:BB:CC:DD:EE:FF", "notbool"])
+            )
+            .is_err()
+        );
+        assert!(
+            host.handle_settings_command("bluetooth-trust", &args(&["AA:BB:CC:DD:EE:FF", "true"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("bluetooth-remove", &args(&["AA:BB:CC:DD:EE:FF"]))
+                .is_err()
+        );
+
+        // 3. Audio status + offline optimistic mutations + arg validation.
+        let audio_status = host
+            .handle_settings_command("audio-status", &[])
+            .expect("audio-status");
+        assert_eq!(audio_status["default_sink_id"], 42);
+        assert_eq!(audio_status["mic_peak"]["active"], true);
+
+        host.handle_settings_command("audio-set-default-sink", &args(&["43"]))
+            .expect("set default sink");
+        assert_eq!(hub.pipewire().snapshot().default_sink_id, Some(43));
+
+        host.handle_settings_command("audio-set-default-source", &args(&["52"]))
+            .expect("set default source");
+        assert_eq!(hub.pipewire().snapshot().default_source_id, Some(52));
+
+        host.handle_settings_command("audio-set-volume", &args(&["43", "0.85"]))
+            .expect("set volume");
+        assert_eq!(
+            hub.pipewire()
+                .snapshot()
+                .sinks
+                .iter()
+                .find(|s| s.id == 43)
+                .expect("sink 43")
+                .volume_pct,
+            85
+        );
+
+        host.handle_settings_command("audio-set-muted", &args(&["43", "true"]))
+            .expect("set muted");
+        assert!(
+            hub.pipewire()
+                .snapshot()
+                .sinks
+                .iter()
+                .find(|s| s.id == 43)
+                .expect("sink 43")
+                .muted
+        );
+
+        host.handle_settings_command("audio-set-stream-volume", &args(&["61", "0.4"]))
+            .expect("set stream volume");
+        host.handle_settings_command("audio-set-stream-muted", &args(&["61", "true"]))
+            .expect("set stream muted");
+        let stream61 = hub
+            .pipewire()
+            .snapshot()
+            .streams
+            .into_iter()
+            .find(|s| s.id == 61)
+            .expect("stream 61");
+        assert_eq!(stream61.volume_pct, 40);
+        assert!(stream61.muted);
+
+        let test_snd = host
+            .handle_settings_command("audio-test-sound", &[])
+            .expect("audio-test-sound offline");
+        assert_eq!(test_snd, serde_json::json!({ "ok": true, "played": false }));
+
+        // Reject NaN / Inf / negative / >1.5 audio volumes and non-numeric IDs.
+        for bad in ["NaN", "inf", "-0.1", "1.6", "abc"] {
+            assert!(
+                host.handle_settings_command("audio-set-volume", &args(&["42", bad]))
+                    .is_err(),
+                "volume `{bad}` must be rejected"
+            );
+        }
+        assert!(
+            host.handle_settings_command("audio-set-default-sink", &args(&["not-u32"]))
+                .is_err()
+        );
+
+        // 4. Power & Idle status, profile, charge limit, stay-awake + validation.
+        let pstat = host
+            .handle_settings_command("power-status", &[])
+            .expect("power-status");
+        assert_eq!(pstat["charge_limit_supported"], true);
+        assert_eq!(pstat["charge_limit_pct"], 80);
+        assert_eq!(pstat["stay_awake"], false);
+        assert!(pstat["idle_monitor"].is_object());
+
+        host.handle_settings_command("power-set-profile", &args(&["performance"]))
+            .expect("power-set-profile");
+        assert_eq!(
+            hub.power().snapshot().power_profiles.active_profile,
+            "performance"
+        );
+        assert!(
+            host.handle_settings_command("power-set-profile", &args(&["unknown-profile"]))
+                .is_err()
+        );
+
+        let cl_resp = host
+            .handle_settings_command("power-set-charge-limit", &args(&["true", "85"]))
+            .expect("power-set-charge-limit");
+        assert_eq!(cl_resp["charge_limit"]["percent"], 85);
+        assert_eq!(
+            std::fs::read_to_string(bat_dir.join("charge_control_end_threshold"))
+                .expect("read threshold")
+                .trim(),
+            "85"
+        );
+        assert!(
+            host.handle_settings_command("power-set-charge-limit", &args(&["true", "30"]))
+                .is_err()
+        );
+        assert!(
+            host.handle_settings_command("power-set-charge-limit", &args(&["true", "99"]))
+                .is_err()
+        );
+
+        let stay = host
+            .handle_settings_command("power-set-stay-awake", &args(&["true"]))
+            .expect("power-set-stay-awake");
+        assert_eq!(stay, serde_json::json!({ "ok": true, "stay_awake": true }));
+        assert!(hub.idle().snapshot().stay_awake);
+
+        // 5. Helper parsers for nmcli saved profiles, resolv.conf DNS, and sysfs MAC.
+        let parsed = parse_nmcli_saved_profiles(
+            "uuid-1:Home\\:5G:802-11-wireless:yes\nuuid-2:lo:loopback:yes\nuuid-3:Work VPN:wireguard:no\n",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0]["name"], "Home:5G");
+        assert_eq!(parsed[0]["autoconnect"], true);
+        assert_eq!(parsed[1]["kind"], "wireguard");
+        assert_eq!(parsed[1]["autoconnect"], false);
+
+        let resolv = tmp.path().join("resolv.conf");
+        std::fs::write(
+            &resolv,
+            "# comment\nnameserver 1.1.1.1\nnameserver 9.9.9.9\nnameserver 1.1.1.1\n",
+        )
+        .expect("write resolv.conf");
+        assert_eq!(
+            read_resolv_conf_dns(&resolv),
+            vec!["1.1.1.1".to_owned(), "9.9.9.9".to_owned()]
+        );
+
+        let net_iface = tmp.path().join("sys_net/wlan0");
+        std::fs::create_dir_all(&net_iface).expect("mkdir sys_net");
+        std::fs::write(net_iface.join("address"), "dc:a6:32:10:22:33\n").expect("write mac");
+        assert_eq!(
+            read_iface_mac_address(&tmp.path().join("sys_net"), "wlan0").as_deref(),
+            Some("DC:A6:32:10:22:33")
+        );
+        assert_eq!(
+            read_iface_mac_address(&tmp.path().join("sys_net"), "../etc"),
+            None
         );
     }
 }
