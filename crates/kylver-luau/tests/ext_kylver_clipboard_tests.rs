@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use kylver_luau::{
-    ExtensionCapability, ExtensionKind, ExtensionManager, HostBridge, HostResult, ModalChrome,
-    ModalCtx, ModalKeyPolicy, MonitorCtx, ServiceDomain, SettingFieldKind, TimerSpec, UiCommand,
-    ViewNode,
+    ExtensionCapability, ExtensionKind, ExtensionManager, HostBridge, HostError, HostResult,
+    ModalChrome, ModalCtx, ModalKeyPolicy, MonitorCtx, ServiceDomain, SettingFieldKind, TimerSpec,
+    UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
 
@@ -20,6 +20,8 @@ struct ClipboardMockState {
     scheduled_timers: Vec<(String, TimerSpec)>,
     cancelled_timers: Vec<String>,
     next_timer_seq: u64,
+    fail_delete: bool,
+    fail_clear: bool,
 }
 
 struct ClipboardMockBridge {
@@ -135,6 +137,9 @@ impl HostBridge for ClipboardMockBridge {
                 Ok(json!({ "ok": exists, "id": id }))
             }
             "delete" => {
+                if s.fail_delete {
+                    return Err(HostError::OperationFailed("mock delete error".to_owned()));
+                }
                 let id = extract_id(&params).unwrap_or_default();
                 let before = s.entries.len();
                 s.entries
@@ -185,6 +190,9 @@ impl HostBridge for ClipboardMockBridge {
                 Ok(json!({ "ok": true, "id": id, "pinned": now_pinned }))
             }
             "clear" => {
+                if s.fail_clear {
+                    return Err(HostError::OperationFailed("mock clear error".to_owned()));
+                }
                 let include_pinned = params
                     .get("include_pinned")
                     .and_then(Value::as_bool)
@@ -1131,4 +1139,290 @@ fn on_close_releases_entries_cancels_timer_and_ipc_targets_work() {
         bridge.cancelled_timers().contains(&destroy_timer_id),
         "destroy must cancel any active disarm timer"
     );
+}
+
+#[test]
+fn tampered_image_paths_are_rejected_and_never_emit_view_node_image() {
+    let tampered = vec![
+        image_entry(
+            "trav1",
+            "/tmp/../etc/passwd",
+            "image/png",
+            100,
+            100,
+            1024,
+            false,
+        ),
+        image_entry("trav2", "/..", "image/png", 100, 100, 1024, false),
+        image_entry("trav3", "/tmp/dir/..", "image/png", 100, 100, 1024, false),
+        image_entry(
+            "rel",
+            "relative/shot.png",
+            "image/png",
+            100,
+            100,
+            1024,
+            false,
+        ),
+        image_entry("icon", "image-missing", "image/png", 100, 100, 1024, false),
+        image_entry(
+            "http",
+            "http://evil.example/a.png",
+            "image/png",
+            100,
+            100,
+            1024,
+            false,
+        ),
+        image_entry(
+            "https",
+            "https://evil.example/a.png",
+            "image/png",
+            100,
+            100,
+            1024,
+            false,
+        ),
+        image_entry(
+            "file",
+            "file:///tmp/a.png",
+            "image/png",
+            100,
+            100,
+            1024,
+            false,
+        ),
+        image_entry(
+            "data",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "image/png",
+            100,
+            100,
+            1024,
+            false,
+        ),
+        image_entry(
+            "nul",
+            "/tmp/bad\0shot.png",
+            "image/png",
+            100,
+            100,
+            1024,
+            false,
+        ),
+        image_entry(
+            "ctrl",
+            "/tmp/bad\nshot.png",
+            "image/png",
+            100,
+            100,
+            1024,
+            false,
+        ),
+        image_entry(
+            "bslash",
+            "/tmp/bad\\shot.png",
+            "image/png",
+            100,
+            100,
+            1024,
+            false,
+        ),
+        image_entry("blank", "   ", "image/png", 100, 100, 1024, false),
+        // Valid absolute POSIX path with double-dot in filename and surrounding whitespace.
+        image_entry(
+            "valid",
+            "  /tmp/shot..1.png  ",
+            "image/png",
+            800,
+            600,
+            2048,
+            false,
+        ),
+    ];
+    let bridge = Arc::new(ClipboardMockBridge::new(tampered));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = open_modal(&mut mgr);
+
+    let tree = render_modal(&mut mgr, &ctx);
+    assert_eq!(
+        rendered_row_ids(&tree),
+        vec!["valid"],
+        "only the valid sanitized local image path may survive normalization"
+    );
+
+    let mut images = Vec::new();
+    collect_images(&tree, &mut images);
+    assert_eq!(
+        images.len(),
+        2,
+        "expected exactly 1 list thumbnail and 1 right-pane preview for the single valid image"
+    );
+    for img in images {
+        match img {
+            ViewNode::Image { source, .. } => {
+                assert_eq!(
+                    source, "/tmp/shot..1.png",
+                    "every emitted ViewNode::Image must use the sanitized trimmed absolute path"
+                );
+            }
+            _ => panic!("expected ViewNode::Image"),
+        }
+    }
+
+    // Live clipboard.changed event containing ONLY tampered paths must emit zero ViewNode::Image.
+    let _ = mgr.deliver_event(
+        "clipboard.changed",
+        json!({
+            "entries": [
+                image_entry("ev1", "/tmp/../secret.png", "image/png", 10, 10, 64, false),
+                image_entry("ev2", "https://attacker.invalid/x.png", "image/png", 10, 10, 64, false),
+                image_entry("ev3", "file:///etc/hosts", "image/png", 10, 10, 64, false)
+            ]
+        }),
+    );
+    let empty_tree = render_modal(&mut mgr, &ctx);
+    let mut post_images = Vec::new();
+    collect_images(&empty_tree, &mut post_images);
+    assert!(
+        post_images.is_empty(),
+        "tampered image paths must never emit ViewNode::Image, got {post_images:?}"
+    );
+}
+
+#[test]
+fn stale_clear_disarm_timer_does_not_disarm_rearmed_confirmation_and_wheel_disarms() {
+    let bridge = Arc::new(ClipboardMockBridge::new(vec![
+        text_entry("w1", "alpha", false),
+        text_entry("w2", "beta", false),
+    ]));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let _ctx = open_modal(&mut mgr);
+
+    // 1. Arm clear -> capture timer_1.
+    if let Err(err) = mgr.dispatch_action("kylver.clipboard", "clear", Value::Null) {
+        panic!("clear arm 1 failed: {err}");
+    }
+    let Some((timer_1, _)) = bridge.scheduled_timers().last().cloned() else {
+        panic!("expected timer_1");
+    };
+    assert_eq!(
+        ipc_status(&mut mgr, "kylver.clipboard")["clear_confirm"],
+        json!(true)
+    );
+
+    // 2. Scroll wheel disarms clear_confirm and cancels timer_1.
+    if let Err(err) = mgr.dispatch_action(
+        "kylver.clipboard",
+        "list_wheel",
+        json!({ "step_y": -1, "direction": "down" }),
+    ) {
+        panic!("list_wheel failed: {err}");
+    }
+    assert_eq!(
+        ipc_status(&mut mgr, "kylver.clipboard")["clear_confirm"],
+        json!(false),
+        "list_wheel must disarm clear_confirm"
+    );
+    assert!(
+        bridge.cancelled_timers().contains(&timer_1),
+        "list_wheel disarm must cancel timer_1"
+    );
+    assert_eq!(
+        ipc_status(&mut mgr, "kylver.clipboard")["selected"],
+        json!(2)
+    );
+
+    // 3. Re-arm clear -> capture timer_2.
+    if let Err(err) = mgr.dispatch_action("kylver.clipboard", "clear", Value::Null) {
+        panic!("clear arm 2 failed: {err}");
+    }
+    let Some((timer_2, _)) = bridge.scheduled_timers().last().cloned() else {
+        panic!("expected timer_2");
+    };
+    assert_ne!(timer_1, timer_2);
+    assert_eq!(
+        ipc_status(&mut mgr, "kylver.clipboard")["clear_confirm"],
+        json!(true)
+    );
+
+    // 4. Stale timer_1 delivery must be ignored and must NOT disarm active confirmation!
+    let stale_notified =
+        mgr.deliver_event("clipboard.clear_disarm", json!({ "timer_id": timer_1 }));
+    assert!(
+        !stale_notified.iter().any(|id| id == "kylver.clipboard"),
+        "stale timer_1 must be ignored"
+    );
+    assert_eq!(
+        ipc_status(&mut mgr, "kylver.clipboard")["clear_confirm"],
+        json!(true),
+        "stale timer_1 must NOT disarm active clear_confirm"
+    );
+
+    // 5. Active timer_2 disarms cleanly; duplicate delivery of timer_2 is ignored.
+    let active_notified = mgr.deliver_event(
+        "clipboard.clear_disarm",
+        json!({ "timer_id": timer_2.clone() }),
+    );
+    assert!(active_notified.iter().any(|id| id == "kylver.clipboard"));
+    assert_eq!(
+        ipc_status(&mut mgr, "kylver.clipboard")["clear_confirm"],
+        json!(false)
+    );
+    let dup_notified = mgr.deliver_event("clipboard.clear_disarm", json!({ "timer_id": timer_2 }));
+    assert!(
+        !dup_notified.iter().any(|id| id == "kylver.clipboard"),
+        "duplicate timer_2 delivery must be ignored"
+    );
+}
+
+#[test]
+fn host_error_on_delete_and_clear_preserves_local_state_and_reports_ipc_failure() {
+    let bridge = Arc::new(ClipboardMockBridge::new(vec![
+        text_entry("h1", "keep one", false),
+        text_entry("h2", "keep two", false),
+    ]));
+    {
+        let mut s = bridge.lock_state();
+        s.fail_delete = true;
+        s.fail_clear = true;
+    }
+
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = open_modal(&mut mgr);
+
+    // Delete via keyboard fails on host -> local entries must remain untouched.
+    assert!(mgr.on_modal_key("kylver.clipboard", json!({ "key": "Delete" })));
+    assert_eq!(
+        rendered_row_ids(&render_modal(&mut mgr, &ctx)),
+        vec!["h1", "h2"]
+    );
+
+    // IPC delete reports { ok = false } and preserves local entries.
+    let del_res = match mgr.on_ipc("kylver.clipboard", "delete", vec![json!("h1")]) {
+        Ok(v) => v,
+        Err(err) => panic!("ipc delete call failed: {err}"),
+    };
+    assert_eq!(del_res["ok"], json!(false));
+    assert_eq!(ipc_status(&mut mgr, "kylver.clipboard")["count"], json!(2));
+
+    // 2-click clear fails on host -> local entries must remain untouched.
+    if let Err(err) = mgr.dispatch_action("kylver.clipboard", "clear", Value::Null) {
+        panic!("clear arm failed: {err}");
+    }
+    if let Err(err) = mgr.dispatch_action("kylver.clipboard", "clear", Value::Null) {
+        panic!("clear confirm failed: {err}");
+    }
+    assert_eq!(
+        rendered_row_ids(&render_modal(&mut mgr, &ctx)),
+        vec!["h1", "h2"]
+    );
+
+    // IPC clear reports { ok = false } and preserves local entries.
+    let clear_res = match mgr.on_ipc("kylver.clipboard", "clear", vec![json!("all")]) {
+        Ok(v) => v,
+        Err(err) => panic!("ipc clear call failed: {err}"),
+    };
+    assert_eq!(clear_res["ok"], json!(false));
+    assert_eq!(ipc_status(&mut mgr, "kylver.clipboard")["count"], json!(2));
 }

@@ -34,6 +34,8 @@ export type ClipboardState = {
 	clear_confirm: boolean,
 	clear_include_pinned: boolean,
 	clear_timer_id: string?,
+	clear_timer_gen: number,
+	clear_timer_active_gen: number,
 	opened: boolean,
 }
 
@@ -49,8 +51,34 @@ local PIN_GLYPH = "󰐃"
 local IMAGE_FALLBACK_GLYPH = "󰋩"
 
 --------------------------------------------------------------------------------
--- Shared Pure UTF-8 & Formatting Helpers
+-- Shared Pure UTF-8, Path Sanitization & Formatting Helpers
 --------------------------------------------------------------------------------
+
+function View.sanitize_image_path(raw: string): string?
+	local leading = string.gsub(raw, "^%s+", "")
+	local s = (string.gsub(leading, "%s+$", ""))
+	if s == "" then
+		return nil
+	end
+	-- Reject NUL / C0 / DEL control bytes and backslashes.
+	if string.find(s, "[%z\1-\31\127]") ~= nil then
+		return nil
+	end
+	if string.find(s, "\\", 1, true) ~= nil then
+		return nil
+	end
+	-- Require an absolute local POSIX path (blocks http://, https://, file://, data:, relative, named icons).
+	if string.sub(s, 1, 1) ~= "/" then
+		return nil
+	end
+	-- Reject any '/'-delimited '..' parent traversal segment without false-positiving on filenames like 'shot..1.png'.
+	for seg in string.gmatch(s, "[^/]+") do
+		if seg == ".." then
+			return nil
+		end
+	end
+	return s
+end
 
 function View.utf8_truncate(s: string, max_chars: number): string
 	if max_chars <= 0 then
@@ -367,12 +395,13 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 			local row_children: { ViewNode } = {}
 
 			if entry.entry_type == "image" then
-				if math.abs(idx - sel) <= View.MAX_THUMB_WINDOW_RADIUS then
+				local safe_thumb_path = View.sanitize_image_path(entry.path)
+				if safe_thumb_path ~= nil and math.abs(idx - sel) <= View.MAX_THUMB_WINDOW_RADIUS then
 					table.insert(
 						row_children,
 						ui.image({
 							key = "clipboard-thumb:" .. entry.id,
-							source = entry.path,
+							source = safe_thumb_path,
 							width = 44,
 							height = 44,
 							fit = "cover",
@@ -517,20 +546,42 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		local detail_meta = build_detail_meta(active)
 
 		if active.entry_type == "image" then
-			table.insert(
-				preview_children,
-				ui.image({
-					key = "clipboard-preview-image:" .. active.id,
-					source = active.path,
-					width = 240,
-					height = 190,
-					fit = "contain",
-					decode_width = decode_px,
-					decode_height = decode_px,
-					placeholder_bg = "surface.opaque",
-					radius = item_radius,
-				})
-			)
+			local safe_preview_path = View.sanitize_image_path(active.path)
+			if safe_preview_path ~= nil then
+				table.insert(
+					preview_children,
+					ui.image({
+						key = "clipboard-preview-image:" .. active.id,
+						source = safe_preview_path,
+						width = 240,
+						height = 190,
+						fit = "contain",
+						decode_width = decode_px,
+						decode_height = decode_px,
+						placeholder_bg = "surface.opaque",
+						radius = item_radius,
+					})
+				)
+			else
+				table.insert(
+					preview_children,
+					ui.box({
+						key = "clipboard-preview-image-placeholder:" .. active.id,
+						width = 240,
+						height = 190,
+						align = "center",
+						justify = "center",
+						bg = "surface.opaque",
+						radius = item_radius,
+					}, {
+						ui.icon({
+							glyph = IMAGE_FALLBACK_GLYPH,
+							size = 32,
+							color = "text.muted",
+						}),
+					})
+				)
+			end
 			table.insert(
 				preview_children,
 				ui.text(active.preview, {

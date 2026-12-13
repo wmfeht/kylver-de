@@ -236,7 +236,8 @@ local function normalize_entry(item: any, fallback_idx: number): ClipboardItem?
 	local pinned = item.pinned == true
 
 	if kind == "image" then
-		if trim(raw_path) == "" then
+		local safe_path = View.sanitize_image_path(raw_path)
+		if safe_path == nil then
 			return nil
 		end
 		local mime = if type(item.mime) == "string" and trim(item.mime) ~= ""
@@ -252,7 +253,7 @@ local function normalize_entry(item: any, fallback_idx: number): ClipboardItem?
 		local size_bytes = if type(size_raw) == "number" and size_raw > 0 then size_raw else nil
 
 		local fmt = mime_short_label(mime)
-		local fname = basename(raw_path)
+		local fname = basename(safe_path)
 		local meta_parts: { string } = {}
 		if width ~= nil and height ~= nil then
 			table.insert(meta_parts, string.format("%d×%d", width, height))
@@ -277,7 +278,7 @@ local function normalize_entry(item: any, fallback_idx: number): ClipboardItem?
 			id = id,
 			entry_type = "image",
 			text = "",
-			path = raw_path,
+			path = safe_path,
 			mime = mime,
 			captured_at = captured_at,
 			pinned = pinned,
@@ -498,7 +499,21 @@ end
 -- Disarm Timer & Clipboard Mutations
 --------------------------------------------------------------------------------
 
+local function host_call_succeeded(ok: boolean, res: any): boolean
+	if not ok then
+		return false
+	end
+	if res == false then
+		return false
+	end
+	if type(res) == "table" and (res :: any).ok == false then
+		return false
+	end
+	return true
+end
+
 local function cancel_clear_timer(state: ClipboardState)
+	state.clear_timer_gen += 1
 	if state.clear_timer_id ~= nil then
 		pcall(shell.timer.cancel, state.clear_timer_id)
 		state.clear_timer_id = nil
@@ -518,6 +533,7 @@ local function arm_clear(state: ClipboardState, include_pinned: boolean)
 	local ok_timer, tid = pcall(shell.timer.after_ms, CLEAR_DISARM_DELAY_MS, TOPIC_CLEAR_DISARM)
 	if ok_timer and type(tid) == "string" and tid ~= "" then
 		state.clear_timer_id = tid
+		state.clear_timer_active_gen = state.clear_timer_gen
 	end
 end
 
@@ -567,6 +583,9 @@ local function toggle_pin_by_id(state: ClipboardState, id: string): boolean?
 	if not ok then
 		return nil
 	end
+	if type(res) == "table" and (res :: any).ok == false then
+		return nil
+	end
 
 	local next_pinned: boolean? = nil
 	if type(res) == "boolean" then
@@ -587,12 +606,15 @@ local function toggle_pin_by_id(state: ClipboardState, id: string): boolean?
 	return next_pinned
 end
 
-local function delete_entry_by_id(state: ClipboardState, id: string)
+local function delete_entry_by_id(state: ClipboardState, id: string): boolean
 	if id == "" then
-		return
+		return false
 	end
 	disarm_clear(state)
-	pcall(shell.clipboard.delete, id)
+	local ok, res = pcall(shell.clipboard.delete, id)
+	if not host_call_succeeded(ok, res) then
+		return false
+	end
 
 	local next_entries: { ClipboardItem } = {}
 	for _, entry in ipairs(state.entries) do
@@ -602,11 +624,15 @@ local function delete_entry_by_id(state: ClipboardState, id: string)
 	end
 	state.entries = next_entries
 	rebuild_filtered(state, nil)
+	return true
 end
 
-local function confirm_clear(state: ClipboardState, include_pinned: boolean)
+local function confirm_clear(state: ClipboardState, include_pinned: boolean): boolean
 	disarm_clear(state)
-	pcall(shell.clipboard.clear, include_pinned)
+	local ok, res = pcall(shell.clipboard.clear, include_pinned)
+	if not host_call_succeeded(ok, res) then
+		return false
+	end
 
 	if include_pinned then
 		state.entries = {}
@@ -622,6 +648,7 @@ local function confirm_clear(state: ClipboardState, include_pinned: boolean)
 		state.entries = retained
 		rebuild_filtered(state, nil)
 	end
+	return true
 end
 
 local function trigger_clear(state: ClipboardState, include_pinned: boolean)
@@ -675,6 +702,8 @@ function M.init(ctx: any): ClipboardState
 		clear_confirm = false,
 		clear_include_pinned = false,
 		clear_timer_id = nil,
+		clear_timer_gen = 0,
+		clear_timer_active_gen = 0,
 		opened = false,
 	}
 end
@@ -704,21 +733,24 @@ end
 
 function M.on_event(state: ClipboardState, topic: string, payload: any): boolean
 	if topic == TOPIC_CLEAR_DISARM then
+		if not state.opened or not state.clear_confirm or state.clear_timer_id == nil then
+			return false
+		end
+		if state.clear_timer_gen ~= state.clear_timer_active_gen then
+			return false
+		end
 		if
 			type(payload) == "table"
 			and type(payload.timer_id) == "string"
-			and state.clear_timer_id ~= nil
 			and payload.timer_id ~= state.clear_timer_id
 		then
 			return false
 		end
 		state.clear_timer_id = nil
-		if state.clear_confirm then
-			state.clear_confirm = false
-			state.clear_include_pinned = false
-			return true
-		end
-		return false
+		state.clear_timer_gen += 1
+		state.clear_confirm = false
+		state.clear_include_pinned = false
+		return true
 	end
 
 	if topic ~= "clipboard.changed" then
@@ -947,6 +979,7 @@ function M.on_action(state: ClipboardState, action_id: string, payload: any)
 	elseif action_id == "toggle_modal" then
 		pcall(shell.ui.toggle_modal, MODAL_ID)
 	elseif action_id == "list_wheel" then
+		disarm_clear(state)
 		if #state.filtered > 0 and type(payload) == "table" then
 			local delta = 0
 			if type(payload.step_y) == "number" and payload.step_y ~= 0 then
@@ -1019,23 +1052,25 @@ function M.on_ipc(state: ClipboardState, action: string, args: any): any
 		if type(id) ~= "string" or trim(id) == "" then
 			return { ok = false, error = "pin requires entry id" }
 		end
-		local ok = pcall(shell.clipboard.pin, id)
-		if ok and state.opened then
+		local ok, res = pcall(shell.clipboard.pin, id)
+		local succeeded = host_call_succeeded(ok, res)
+		if succeeded and state.opened then
 			set_local_pin_state(state, id, true)
 			rebuild_filtered(state, selected_entry_id(state))
 		end
-		return { ok = ok, id = id, pinned = true }
+		return { ok = succeeded, id = id, pinned = true }
 	elseif action == "unpin" then
 		local id = arg_list[1]
 		if type(id) ~= "string" or trim(id) == "" then
 			return { ok = false, error = "unpin requires entry id" }
 		end
-		local ok = pcall(shell.clipboard.unpin, id)
-		if ok and state.opened then
+		local ok, res = pcall(shell.clipboard.unpin, id)
+		local succeeded = host_call_succeeded(ok, res)
+		if succeeded and state.opened then
 			set_local_pin_state(state, id, false)
 			rebuild_filtered(state, selected_entry_id(state))
 		end
-		return { ok = ok, id = id, pinned = false }
+		return { ok = succeeded, id = id, pinned = false }
 	elseif action == "toggle_pin" then
 		local id = arg_list[1]
 		if type(id) ~= "string" or trim(id) == "" then
@@ -1048,16 +1083,16 @@ function M.on_ipc(state: ClipboardState, action: string, args: any): any
 		if type(id) ~= "string" or trim(id) == "" then
 			return { ok = false, error = "delete requires entry id" }
 		end
-		delete_entry_by_id(state, id)
-		return { ok = true, id = id }
+		local ok = delete_entry_by_id(state, id)
+		return { ok = ok, id = id }
 	elseif action == "clear" then
 		local first = arg_list[1]
 		local include_pinned = first == true
 			or first == "all"
 			or first == "--all"
 			or (type(first) == "table" and (first :: any).include_pinned == true)
-		confirm_clear(state, include_pinned)
-		return { ok = true, include_pinned = include_pinned }
+		local ok = confirm_clear(state, include_pinned)
+		return { ok = ok, include_pinned = include_pinned }
 	end
 
 	return { ok = false, error = "unknown action '" .. action .. "'" }
