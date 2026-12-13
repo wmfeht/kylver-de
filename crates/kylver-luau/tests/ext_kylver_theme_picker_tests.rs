@@ -5,11 +5,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use kylver_luau::{
-    ExtensionCapability, ExtensionKind, ExtensionManager, HostBridge, HostResult, ModalChrome,
-    ModalCtx, ModalKeyPolicy, ModalPlacement, MonitorCtx, ServiceDomain, SettingFieldKind,
-    TimerSpec, UiCommand, ViewNode,
+    ExtensionCapability, ExtensionKind, ExtensionManager, HostBridge, HostError, HostResult,
+    ModalChrome, ModalCtx, ModalKeyPolicy, ModalPlacement, MonitorCtx, ServiceDomain,
+    SettingFieldKind, TimerSpec, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Default)]
+enum MockOutcome {
+    #[default]
+    Default,
+    Error(String),
+    FailTable,
+}
 
 #[derive(Debug, Default)]
 struct ThemeMockState {
@@ -19,6 +27,12 @@ struct ThemeMockState {
     scheduled_timers: Vec<(String, String, TimerSpec)>,
     cancelled_timers: Vec<(String, String)>,
     next_timer_id: u64,
+    preview_slug: Option<String>,
+    real_preview_semantics: bool,
+    apply_outcome: MockOutcome,
+    remove_outcome: MockOutcome,
+    preview_outcome: MockOutcome,
+    list_fail: bool,
 }
 
 struct ThemeMockBridge {
@@ -51,6 +65,39 @@ impl ThemeMockBridge {
             })
             .map(|(_, _, _, params)| params.clone())
             .collect()
+    }
+
+    fn all_theme_calls(&self) -> Vec<(String, Value)> {
+        self.lock_state()
+            .service_calls
+            .iter()
+            .filter(|(ext, dom, _, _)| ext == "kylver.theme-picker" && *dom == ServiceDomain::Theme)
+            .map(|(_, _, method, params)| (method.clone(), params.clone()))
+            .collect()
+    }
+
+    fn set_real_preview_semantics(&self, enabled: bool) {
+        self.lock_state().real_preview_semantics = enabled;
+    }
+
+    fn set_apply_outcome(&self, outcome: MockOutcome) {
+        self.lock_state().apply_outcome = outcome;
+    }
+
+    fn set_remove_outcome(&self, outcome: MockOutcome) {
+        self.lock_state().remove_outcome = outcome;
+    }
+
+    fn set_preview_outcome(&self, outcome: MockOutcome) {
+        self.lock_state().preview_outcome = outcome;
+    }
+
+    fn set_list_fail(&self, fail: bool) {
+        self.lock_state().list_fail = fail;
+    }
+
+    fn set_themes(&self, themes: Vec<Value>) {
+        self.lock_state().themes = themes;
     }
 
     fn scheduled_timers(&self) -> Vec<(String, TimerSpec)> {
@@ -122,7 +169,26 @@ impl HostBridge for ThemeMockBridge {
         }
 
         match method {
-            "list" => Ok(Value::Array(s.themes.clone())),
+            "list" => {
+                if s.list_fail {
+                    return Err(HostError::OperationFailed(
+                        "simulated list failure".to_owned(),
+                    ));
+                }
+                let mut listed = s.themes.clone();
+                if s.real_preview_semantics
+                    && let Some(previewed) = s.preview_slug.as_deref()
+                {
+                    for item in &mut listed {
+                        if let Some(obj) = item.as_object_mut()
+                            && obj.get("slug").and_then(Value::as_str) == Some(previewed)
+                        {
+                            obj.insert("deletable".to_owned(), Value::Bool(false));
+                        }
+                    }
+                }
+                Ok(Value::Array(listed))
+            }
             "current" => {
                 let active = s
                     .themes
@@ -137,33 +203,57 @@ impl HostBridge for ThemeMockBridge {
                     "background": active.get("preview_path").cloned().unwrap_or(Value::Null),
                 }))
             }
-            "apply" => {
-                if let Some(slug) = params.as_str() {
-                    for item in &mut s.themes {
-                        if let Some(obj) = item.as_object_mut() {
-                            let is_match = obj.get("slug").and_then(Value::as_str) == Some(slug);
-                            obj.insert("is_active".to_owned(), Value::Bool(is_match));
+            "apply" => match &s.apply_outcome {
+                MockOutcome::Error(msg) => Err(HostError::OperationFailed(msg.clone())),
+                MockOutcome::FailTable => Ok(json!({ "ok": false, "error": "apply refused" })),
+                MockOutcome::Default => {
+                    if let Some(slug) = params.as_str() {
+                        s.preview_slug = None;
+                        for item in &mut s.themes {
+                            if let Some(obj) = item.as_object_mut() {
+                                let is_match =
+                                    obj.get("slug").and_then(Value::as_str) == Some(slug);
+                                obj.insert("is_active".to_owned(), Value::Bool(is_match));
+                            }
                         }
                     }
+                    Ok(json!({ "ok": true }))
                 }
-                Ok(json!({ "ok": true }))
-            }
-            "preview_colors" => Ok(json!({
-                "ok": true,
-                "previewing": !params.is_null(),
-            })),
-            "remove" => {
-                let slug = params
-                    .as_str()
-                    .or_else(|| params.get("slug").and_then(Value::as_str))
-                    .map(str::to_owned);
-                if let Some(target_slug) = slug {
-                    s.themes.retain(|item| {
-                        item.get("slug").and_then(Value::as_str) != Some(target_slug.as_str())
-                    });
+            },
+            "preview_colors" => match &s.preview_outcome {
+                MockOutcome::Error(msg) => Err(HostError::OperationFailed(msg.clone())),
+                MockOutcome::FailTable => Ok(json!({ "ok": false, "error": "preview refused" })),
+                MockOutcome::Default => {
+                    s.preview_slug = params.as_str().map(str::to_owned);
+                    Ok(json!({
+                        "ok": true,
+                        "previewing": !params.is_null(),
+                    }))
                 }
-                Ok(json!({ "ok": true }))
-            }
+            },
+            "remove" => match &s.remove_outcome {
+                MockOutcome::Error(msg) => Err(HostError::OperationFailed(msg.clone())),
+                MockOutcome::FailTable => Ok(json!({ "ok": false, "error": "remove refused" })),
+                MockOutcome::Default => {
+                    let slug = params
+                        .as_str()
+                        .or_else(|| params.get("slug").and_then(Value::as_str))
+                        .map(str::to_owned);
+                    if let Some(target_slug) = slug {
+                        if s.real_preview_semantics
+                            && s.preview_slug.as_deref() == Some(target_slug.as_str())
+                        {
+                            return Err(HostError::OperationFailed(format!(
+                                "cannot delete live-previewed theme '{target_slug}'"
+                            )));
+                        }
+                        s.themes.retain(|item| {
+                            item.get("slug").and_then(Value::as_str) != Some(target_slug.as_str())
+                        });
+                    }
+                    Ok(json!({ "ok": true }))
+                }
+            },
             "prefetch_thumbnails" => Ok(json!({ "ok": true })),
             _ => Ok(json!({ "ok": true })),
         }
@@ -644,7 +734,8 @@ fn type_to_filter_utf8_backspace_and_floating_pill_visibility() {
     collect_texts(&empty_tree, &mut empty_texts);
     assert!(empty_texts.contains(&"No matching themes"));
 
-    // First Escape clears the filter without closing the modal
+    // First Escape clears the filter without closing the modal and syncs live preview
+    // because clearing the 0-match filter restores focus to active theme `tokyo-night`
     bridge.clear_records();
     assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Escape" })));
     assert_eq!(
@@ -654,6 +745,15 @@ fn type_to_filter_utf8_backspace_and_floating_pill_visibility() {
     assert_eq!(
         ipc_status(&mut mgr, "kylver.theme-picker")["filtered"],
         json!(5)
+    );
+    assert_eq!(
+        ipc_status(&mut mgr, "kylver.theme-picker")["selected_slug"],
+        json!("tokyo-night")
+    );
+    assert_eq!(
+        bridge.theme_calls("preview_colors"),
+        vec![json!("tokyo-night")],
+        "clearing a filter that changes the focused entry must sync live preview"
     );
     assert!(
         bridge.ui_commands().is_empty(),
@@ -671,21 +771,6 @@ fn type_to_filter_utf8_backspace_and_floating_pill_visibility() {
 fn card_wallpaper_preview_palette_poster_badges_swatches_and_path_traversal_rejection() {
     let themes = vec![
         json!({
-            "slug": "tokyo-night",
-            "name": "Tokyo Night",
-            "dir": "",
-            "is_user": false,
-            "is_stock": true,
-            "deletable": false,
-            "is_active": true,
-            "is_light": false,
-            "preview_path": "/usr/share/kylver/themes/tokyo-night/bg.png",
-            "preview_file_size": 450_000,
-            "thumbnail_path": "/cache/thumbs/tokyo-night.jpg",
-            "background_count": 1,
-            "palette": sample_palette("#1a1b26", "#24283b", "#7aa2f7")
-        }),
-        json!({
             "slug": "solar-light",
             "name": "Solar Light",
             "dir": "/home/tester/.config/kylver/themes/solar-light",
@@ -701,6 +786,21 @@ fn card_wallpaper_preview_palette_poster_badges_swatches_and_path_traversal_reje
             "palette": sample_palette("#fdf6e3", "#eee8d5", "#268bd2")
         }),
         json!({
+            "slug": "valid-dotdot-name",
+            "name": "Valid DotDot Name",
+            "dir": "/home/tester/.config/kylver/themes/valid-dotdot-name",
+            "is_user": true,
+            "is_stock": false,
+            "deletable": true,
+            "is_active": false,
+            "is_light": false,
+            "preview_path": "/home/user/.cache/kylver/thumbs/foo..bar.png",
+            "preview_file_size": 250_000,
+            "thumbnail_path": "/home/user/.cache/kylver/thumbs/foo..bar.png",
+            "background_count": 1,
+            "palette": sample_palette("#1a1b26", "#24283b", "#7aa2f7")
+        }),
+        json!({
             "slug": "evil-traversal",
             "name": "Evil Traversal",
             "dir": "",
@@ -714,6 +814,21 @@ fn card_wallpaper_preview_palette_poster_badges_swatches_and_path_traversal_reje
             "thumbnail_path": "../secret.png",
             "background_count": 1,
             "palette": sample_palette("#111111", "#222222", "#ff0000")
+        }),
+        json!({
+            "slug": "tokyo-night",
+            "name": "Tokyo Night",
+            "dir": "",
+            "is_user": false,
+            "is_stock": true,
+            "deletable": false,
+            "is_active": true,
+            "is_light": false,
+            "preview_path": "/usr/share/kylver/themes/tokyo-night/bg.png",
+            "preview_file_size": 450_000,
+            "thumbnail_path": "/cache/thumbs/tokyo-night.jpg",
+            "background_count": 1,
+            "palette": sample_palette("#1a1b26", "#24283b", "#7aa2f7")
         }),
         json!({
             "slug": "evil-remote",
@@ -745,6 +860,21 @@ fn card_wallpaper_preview_palette_poster_badges_swatches_and_path_traversal_reje
             "background_count": 1,
             "palette": sample_palette("#111111", "#222222", "#0000ff")
         }),
+        json!({
+            "slug": "evil-backslash",
+            "name": "Evil Backslash",
+            "dir": "",
+            "is_user": true,
+            "is_stock": false,
+            "deletable": true,
+            "is_active": false,
+            "is_light": false,
+            "preview_path": "/tmp/bad\\path.png",
+            "preview_file_size": 1000,
+            "thumbnail_path": "/tmp/bad\\path.png",
+            "background_count": 1,
+            "palette": sample_palette("#111111", "#222222", "#ff00ff")
+        }),
     ];
 
     let bridge = Arc::new(ThemeMockBridge::new(themes));
@@ -770,6 +900,14 @@ fn card_wallpaper_preview_palette_poster_badges_swatches_and_path_traversal_reje
         );
     }
 
+    // 1b. Valid filename containing `..` inside a path segment MUST be accepted
+    match find_node_by_key(&tree, "theme-img:valid-dotdot-name") {
+        Some(ViewNode::Image { source, .. }) => {
+            assert_eq!(source, "/home/user/.cache/kylver/thumbs/foo..bar.png");
+        }
+        other => panic!("expected sanitized Image for valid-dotdot-name, got {other:?}"),
+    }
+
     // 2. Theme without wallpaper renders procedural mini-desktop palette poster + Light & Custom tags
     assert!(find_node_by_key(&tree, "theme-img:solar-light").is_none());
     assert!(find_node_by_key(&tree, "theme-poster:solar-light").is_some());
@@ -780,8 +918,14 @@ fn card_wallpaper_preview_palette_poster_badges_swatches_and_path_traversal_reje
     assert!(find_node_by_key(&tree, "theme-tag-light:solar-light").is_some());
     assert!(find_node_by_key(&tree, "theme-tag-custom:solar-light").is_some());
 
-    // 3. Malicious paths (traversal, remote scheme, file://, control bytes, UNC //) NEVER reach ui.image
-    for evil_slug in ["evil-traversal", "evil-remote", "evil-control"] {
+    // 3. Malicious paths (traversal, remote scheme, file://, control bytes, UNC //, backslashes)
+    //    NEVER reach ui.image
+    for evil_slug in [
+        "evil-traversal",
+        "evil-remote",
+        "evil-control",
+        "evil-backslash",
+    ] {
         let img_key = format!("theme-img:{evil_slug}");
         let poster_key = format!("theme-poster:{evil_slug}");
         assert!(
@@ -796,16 +940,25 @@ fn card_wallpaper_preview_palette_poster_badges_swatches_and_path_traversal_reje
 
     let mut all_images = Vec::new();
     collect_image_sources(&tree, &mut all_images);
-    assert_eq!(all_images, vec!["/cache/thumbs/tokyo-night.jpg"]);
+    assert_eq!(
+        all_images,
+        vec![
+            "/home/user/.cache/kylver/thumbs/foo..bar.png",
+            "/cache/thumbs/tokyo-night.jpg",
+        ]
+    );
 
-    // Verify prefetch_thumbnails also received ONLY the safe local path
+    // Verify prefetch_thumbnails also received ONLY safe local paths (accepting foo..bar.png,
+    // rejecting traversal, remote schemes, control bytes, and backslashes)
     let prefetch_calls = bridge.theme_calls("prefetch_thumbnails");
     assert!(!prefetch_calls.is_empty());
     let serialized_prefetch = serde_json::to_string(&prefetch_calls).unwrap_or_default();
     assert!(serialized_prefetch.contains("/usr/share/kylver/themes/tokyo-night/bg.png"));
+    assert!(serialized_prefetch.contains("/home/user/.cache/kylver/thumbs/foo..bar.png"));
     assert!(!serialized_prefetch.contains("etc/passwd"));
     assert!(!serialized_prefetch.contains("evil.example"));
     assert!(!serialized_prefetch.contains("bad\\npath"));
+    assert!(!serialized_prefetch.contains("bad\\\\path"));
 }
 
 #[test]
@@ -1212,4 +1365,332 @@ fn bar_widget_horizontal_vertical_and_ipc_targets() {
             )
         }));
     }
+}
+
+#[test]
+fn delete_live_previewed_user_theme_under_real_theme_service_semantics_and_confirm_reconciliation()
+{
+    let mut themes = default_themes();
+    // Add a non-deletable custom user theme (e.g., symlinked user theme) that must NEVER be deletable
+    // even when live-previewed.
+    themes.push(json!({
+        "slug": "symlink-custom",
+        "name": "Symlink Custom",
+        "dir": "/home/tester/.config/kylver/themes/symlink-custom",
+        "is_user": true,
+        "is_stock": false,
+        "deletable": false,
+        "is_active": false,
+        "is_light": false,
+        "preview_path": null,
+        "preview_file_size": null,
+        "thumbnail_path": null,
+        "background_count": 0,
+        "palette": sample_palette("#181825", "#262638", "#f38ba8")
+    }));
+
+    let bridge = Arc::new(ThemeMockBridge::new(themes.clone()));
+    bridge.set_real_preview_semantics(true);
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+
+    open_theme_picker(&mut mgr, &ctx);
+
+    // 1. Navigate to non-deletable user theme `symlink-custom` (index 6 via End)
+    //    `preview_colors("symlink-custom")` runs + `"theme.changed"` reloads catalog.
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "End" })));
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["selected_slug"],
+        json!("symlink-custom")
+    );
+    let _ = mgr.deliver_event("theme.changed", json!({ "slug": "symlink-custom" }));
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Delete" })));
+    assert!(
+        ipc_status(&mut mgr, "theme-picker")["confirm_delete_slug"].is_null(),
+        "non-deletable user theme must never open delete confirm even while previewed"
+    );
+
+    // 2. Navigate to deletable user theme `cafe-nord` (step left twice from index 6 -> 4)
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "ArrowLeft" })));
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "ArrowLeft" })));
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["selected_slug"],
+        json!("cafe-nord")
+    );
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["preview_active"],
+        json!(true)
+    );
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["preview_slug"],
+        json!("cafe-nord")
+    );
+
+    // Real ThemeService emits "theme.changed" when preview_colors("cafe-nord") runs,
+    // causing theme.list() to return deletable=false for "cafe-nord" while previewed.
+    let _ = mgr.deliver_event("theme.changed", json!({ "slug": "cafe-nord" }));
+
+    // Pressing Delete MUST still open confirm for live-previewed deletable user theme!
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Delete" })));
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["confirm_delete_slug"],
+        json!("cafe-nord")
+    );
+
+    // A subsequent "theme.changed" while still previewed & inactive keeps confirm open
+    let _ = mgr.deliver_event("theme.changed", json!({ "slug": "cafe-nord" }));
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["confirm_delete_slug"],
+        json!("cafe-nord")
+    );
+
+    // Confirming delete MUST revert preview BEFORE calling remove("cafe-nord") so real ThemeService accepts it!
+    bridge.clear_records();
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Tab" })));
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Enter" })));
+
+    let calls = bridge.all_theme_calls();
+    let revert_pos = calls
+        .iter()
+        .position(|(m, p)| m == "preview_colors" && p.is_null());
+    let remove_pos = calls
+        .iter()
+        .position(|(m, p)| m == "remove" && *p == json!("cafe-nord"));
+    assert!(
+        matches!((revert_pos, remove_pos), (Some(rev), Some(rem)) if rev < rem),
+        "preview_colors(null) must run strictly before remove('cafe-nord'); got {calls:?}"
+    );
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["preview_active"],
+        json!(false)
+    );
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["count"],
+        json!(5),
+        "cafe-nord must be removed cleanly from catalog"
+    );
+
+    // 3. Reconcile confirm_delete on external theme.changed / theme.catalog_changed:
+    //    Open confirm on `custom-sunset`, then make `custom-sunset` active externally -> confirm MUST dismiss!
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["selected_slug"],
+        json!("custom-sunset")
+    );
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Delete" })));
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["confirm_delete_slug"],
+        json!("custom-sunset")
+    );
+
+    let mut mutated_active = themes.clone();
+    mutated_active.retain(|t| t.get("slug").and_then(Value::as_str) != Some("cafe-nord"));
+    for item in &mut mutated_active {
+        if let Some(obj) = item.as_object_mut() {
+            let is_sunset = obj.get("slug").and_then(Value::as_str) == Some("custom-sunset");
+            obj.insert("is_active".to_owned(), Value::Bool(is_sunset));
+            if is_sunset {
+                obj.insert("deletable".to_owned(), Value::Bool(false));
+            }
+        }
+    }
+    bridge.set_themes(mutated_active);
+    let _ = mgr.deliver_event("theme.changed", json!({ "slug": "custom-sunset" }));
+    assert!(
+        ipc_status(&mut mgr, "theme-picker")["confirm_delete_slug"].is_null(),
+        "confirm overlay must dismiss when target becomes active"
+    );
+
+    // Restore `custom-sunset` inactive, re-open confirm, then remove it externally -> confirm MUST dismiss!
+    let mut restored = themes;
+    restored.retain(|t| t.get("slug").and_then(Value::as_str) != Some("cafe-nord"));
+    bridge.set_themes(restored.clone());
+    let _ = mgr.deliver_event("theme.catalog_changed", json!({}));
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Delete" })));
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["confirm_delete_slug"],
+        json!("custom-sunset")
+    );
+
+    restored.retain(|t| t.get("slug").and_then(Value::as_str) != Some("custom-sunset"));
+    bridge.set_themes(restored);
+    let _ = mgr.deliver_event("theme.catalog_changed", json!({}));
+    assert!(
+        ipc_status(&mut mgr, "theme-picker")["confirm_delete_slug"].is_null(),
+        "confirm overlay must dismiss when target disappears from catalog"
+    );
+}
+
+#[test]
+fn failed_remove_preserves_catalog_and_closes_confirm_cleanly() {
+    let bridge = Arc::new(ThemeMockBridge::new(default_themes()));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+
+    open_theme_picker(&mut mgr, &ctx);
+    // Navigate to deletable user theme `cafe-nord` (index 4)
+    for _ in 0..3 {
+        assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "ArrowRight" })));
+    }
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["selected_slug"],
+        json!("cafe-nord")
+    );
+
+    // Case 1: shell.theme.remove returns Err AND subsequent list() also fails -> keep prior state.themes!
+    bridge.set_remove_outcome(MockOutcome::Error("permission denied".to_owned()));
+    bridge.set_list_fail(true);
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Delete" })));
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Tab" })));
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Enter" })));
+
+    let st_err = ipc_status(&mut mgr, "theme-picker");
+    assert!(
+        st_err["confirm_delete_slug"].is_null(),
+        "confirm overlay must close cleanly after remove Err"
+    );
+    assert_eq!(st_err["confirm_choice"], json!("cancel"));
+    assert_eq!(
+        st_err["count"],
+        json!(5),
+        "failed remove + failed list must keep prior catalog intact"
+    );
+    assert_eq!(st_err["filtered"], json!(5));
+    assert_eq!(st_err["selected_slug"], json!("cafe-nord"));
+
+    // Case 2: shell.theme.remove returns { ok = false } with working list() -> theme stays intact!
+    bridge.set_list_fail(false);
+    bridge.set_remove_outcome(MockOutcome::FailTable);
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Delete" })));
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Tab" })));
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Enter" })));
+
+    let st_fail = ipc_status(&mut mgr, "theme-picker");
+    assert!(
+        st_fail["confirm_delete_slug"].is_null(),
+        "confirm overlay must close cleanly after remove returning ok=false"
+    );
+    assert_eq!(st_fail["confirm_choice"], json!("cancel"));
+    assert_eq!(
+        st_fail["count"],
+        json!(5),
+        "remove returning ok=false must not strip target from state.themes"
+    );
+    assert_eq!(st_fail["filtered"], json!(5));
+    assert_eq!(st_fail["selected_slug"], json!("cafe-nord"));
+}
+
+#[test]
+fn failed_apply_preserves_preview_and_active_badge_for_clean_revert() {
+    let bridge = Arc::new(ThemeMockBridge::new(default_themes()));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+
+    // Case 1: apply returns Err -> keeps modal open, keeps preview_active=true, keeps active badge on tokyo-night
+    open_theme_picker(&mut mgr, &ctx);
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "ArrowRight" })));
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["selected_slug"],
+        json!("everforest-light")
+    );
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["preview_active"],
+        json!(true)
+    );
+
+    bridge.set_apply_outcome(MockOutcome::Error("theme write failed".to_owned()));
+    bridge.clear_records();
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Enter" })));
+
+    let st_err = ipc_status(&mut mgr, "theme-picker");
+    assert_eq!(st_err["opened"], json!(true));
+    assert_eq!(st_err["preview_active"], json!(true));
+    assert_eq!(st_err["preview_slug"], json!("everforest-light"));
+    assert!(
+        bridge.ui_commands().is_empty(),
+        "failed apply must not close modal"
+    );
+    let tree_err = render_theme_modal(&mut mgr, &ctx);
+    assert!(find_node_by_key(&tree_err, "theme-active-badge:tokyo-night").is_some());
+    assert!(find_node_by_key(&tree_err, "theme-active-badge:everforest-light").is_none());
+
+    // Subsequent Escape MUST revert preview cleanly!
+    bridge.clear_records();
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "Escape" })));
+    assert_eq!(
+        bridge.theme_calls("preview_colors"),
+        vec![Value::Null],
+        "Escape after failed apply must revert live preview"
+    );
+
+    // Case 2: apply returns { ok = false } -> keeps preview_active=true so on_close reverts cleanly
+    open_theme_picker(&mut mgr, &ctx);
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "ArrowRight" })));
+    bridge.set_apply_outcome(MockOutcome::FailTable);
+    bridge.clear_records();
+    assert!(mgr.on_modal_key(
+        "kylver.theme-picker",
+        json!({ "key": "Enter", "shift": true })
+    ));
+
+    let st_fail = ipc_status(&mut mgr, "theme-picker");
+    assert_eq!(st_fail["opened"], json!(true));
+    assert_eq!(st_fail["preview_active"], json!(true));
+    assert_eq!(st_fail["preview_slug"], json!("everforest-light"));
+    assert!(bridge.ui_commands().is_empty());
+    let tree_fail = render_theme_modal(&mut mgr, &ctx);
+    assert!(find_node_by_key(&tree_fail, "theme-active-badge:tokyo-night").is_some());
+    assert!(find_node_by_key(&tree_fail, "theme-active-badge:everforest-light").is_none());
+
+    bridge.clear_records();
+    mgr.on_modal_close("kylver.theme-picker", "outside_click");
+    assert_eq!(
+        bridge.theme_calls("preview_colors"),
+        vec![Value::Null],
+        "on_close after failed apply must revert live preview"
+    );
+}
+
+#[test]
+fn failed_preview_does_not_mark_preview_active_and_reopen_reverts_lingering_preview() {
+    let bridge = Arc::new(ThemeMockBridge::new(default_themes()));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+
+    // 1. Failed preview_colors (Err and { ok = false }) must NOT set preview_active = true
+    open_theme_picker(&mut mgr, &ctx);
+    bridge.set_preview_outcome(MockOutcome::Error("preview unavailable".to_owned()));
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "ArrowRight" })));
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["preview_active"],
+        json!(false)
+    );
+    assert!(ipc_status(&mut mgr, "theme-picker")["preview_slug"].is_null());
+
+    bridge.set_preview_outcome(MockOutcome::FailTable);
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "ArrowRight" })));
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["preview_active"],
+        json!(false)
+    );
+    assert!(ipc_status(&mut mgr, "theme-picker")["preview_slug"].is_null());
+
+    // 2. Defensively revert lingering preview on on_open re-entry without prior on_close
+    bridge.set_preview_outcome(MockOutcome::Default);
+    assert!(mgr.on_modal_key("kylver.theme-picker", json!({ "key": "ArrowRight" })));
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["preview_active"],
+        json!(true)
+    );
+
+    bridge.clear_records();
+    open_theme_picker(&mut mgr, &ctx);
+    assert_eq!(
+        bridge.theme_calls("preview_colors"),
+        vec![Value::Null],
+        "on_open re-entry must defensively revert any lingering preview"
+    );
+    assert_eq!(
+        ipc_status(&mut mgr, "theme-picker")["preview_active"],
+        json!(false)
+    );
 }

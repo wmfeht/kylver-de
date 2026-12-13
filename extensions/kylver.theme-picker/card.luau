@@ -46,6 +46,7 @@ export type ThemePickerState = {
 	filter: string,
 	preview_active: boolean,
 	preview_slug: string?,
+	deletable_slugs: { [string]: boolean },
 	confirm_delete: ThemeEntry?,
 	confirm_choice: string,
 	drag_start_index: number?,

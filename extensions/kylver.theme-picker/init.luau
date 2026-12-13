@@ -30,14 +30,34 @@ local function resolve_bool_setting(cfg: any, key: string, default_val: boolean)
 	return default_val
 end
 
-local function is_deletable_user_theme(entry: ThemeEntry?): boolean
+local function is_deletable_user_theme(state: ThemePickerState, entry: ThemeEntry?): boolean
 	if entry == nil then
 		return false
 	end
-	return entry.deletable == true
-		and entry.is_user == true
-		and entry.is_stock ~= true
-		and entry.is_active ~= true
+	if entry.is_user ~= true or entry.is_stock == true or entry.is_active == true then
+		return false
+	end
+	if entry.deletable == true then
+		return true
+	end
+	return state.preview_active
+		and state.preview_slug == entry.slug
+		and state.deletable_slugs[entry.slug] == true
+end
+
+local function update_deletable_slugs(state: ThemePickerState, reset: boolean)
+	local prev = state.deletable_slugs
+	local next_map: { [string]: boolean } = {}
+	for _, entry in ipairs(state.themes) do
+		if reset or entry.slug ~= state.preview_slug or entry.deletable == true then
+			if entry.deletable == true then
+				next_map[entry.slug] = true
+			end
+		elseif state.preview_active and prev[entry.slug] == true then
+			next_map[entry.slug] = true
+		end
+	end
+	state.deletable_slugs = next_map
 end
 
 local function cancel_fallback_timer(state: ThemePickerState)
@@ -117,12 +137,12 @@ local function normalize_theme_list(raw: any): { ThemeEntry }
 	return out
 end
 
-local function fetch_themes(): { ThemeEntry }
+local function fetch_themes_checked(): (boolean, { ThemeEntry })
 	local ok, result = pcall(shell.theme.list)
-	if ok then
-		return normalize_theme_list(result)
+	if ok and type(result) == "table" then
+		return true, normalize_theme_list(result)
 	end
-	return {}
+	return false, {}
 end
 
 local function find_index_by_slug(list: { ThemeEntry }, slug: string?): number?
@@ -135,6 +155,26 @@ local function find_index_by_slug(list: { ThemeEntry }, slug: string?): number?
 		end
 	end
 	return nil
+end
+
+local function reconcile_confirm_delete(state: ThemePickerState)
+	local target = state.confirm_delete
+	if target == nil then
+		return
+	end
+	local idx = find_index_by_slug(state.themes, target.slug)
+	if idx == nil then
+		state.confirm_delete = nil
+		state.confirm_choice = "cancel"
+		return
+	end
+	local refreshed = state.themes[idx]
+	if is_deletable_user_theme(state, refreshed) then
+		state.confirm_delete = refreshed
+	else
+		state.confirm_delete = nil
+		state.confirm_choice = "cancel"
+	end
 end
 
 local function find_active_index(list: { ThemeEntry }): number
@@ -236,9 +276,11 @@ local function prefetch_window(state: ThemePickerState)
 end
 
 local function apply_preview(state: ThemePickerState, slug: string)
-	pcall(shell.theme.preview_colors, slug)
-	state.preview_active = true
-	state.preview_slug = slug
+	local ok, res = pcall(shell.theme.preview_colors, slug)
+	if ok and not (type(res) == "table" and res.ok == false) then
+		state.preview_active = true
+		state.preview_slug = slug
+	end
 end
 
 local function revert_preview(state: ThemePickerState)
@@ -286,10 +328,13 @@ local function apply_selected(state: ThemePickerState, keep_open: boolean)
 	if entry == nil then
 		return
 	end
+	local ok, res = pcall(shell.theme.apply, entry.slug)
+	if not ok or (type(res) == "table" and res.ok == false) then
+		return
+	end
 	-- Committing the theme supersedes any transient preview
 	state.preview_active = false
 	state.preview_slug = nil
-	pcall(shell.theme.apply, entry.slug)
 	-- Reflect active checkmark immediately for keep-open workflows
 	for _, item in ipairs(state.themes) do
 		item.is_active = item.slug == entry.slug
@@ -305,18 +350,32 @@ local function confirm_delete_now(state: ThemePickerState)
 	local target = state.confirm_delete
 	state.confirm_delete = nil
 	state.confirm_choice = "cancel"
-	if not is_deletable_user_theme(target) or target == nil then
+	if target == nil or not is_deletable_user_theme(state, target) then
 		return
 	end
 	local slug = target.slug
 	if state.preview_active and state.preview_slug == slug then
 		revert_preview(state)
 	end
-	pcall(shell.theme.remove, slug)
+	local ok, res = pcall(shell.theme.remove, slug)
+	local removed = ok and not (type(res) == "table" and res.ok == false)
+	if not removed then
+		local list_ok, refreshed = fetch_themes_checked()
+		if list_ok then
+			state.themes = refreshed
+			update_deletable_slugs(state, false)
+		end
+		rebuild_filtered(state, slug, false)
+		prefetch_window(state)
+		return
+	end
 
 	-- Refresh catalog immediately so the removed theme disappears even before fs watch fires
 	local prev_idx = state.selected
-	state.themes = fetch_themes()
+	local list_ok, refreshed = fetch_themes_checked()
+	if list_ok then
+		state.themes = refreshed
+	end
 	local remaining: { ThemeEntry } = {}
 	for _, entry in ipairs(state.themes) do
 		if entry.slug ~= slug then
@@ -324,6 +383,7 @@ local function confirm_delete_now(state: ThemePickerState)
 		end
 	end
 	state.themes = remaining
+	update_deletable_slugs(state, false)
 	rebuild_filtered(state, nil, false)
 	if #state.filtered > 0 then
 		state.selected = math.clamp(prev_idx, 1, #state.filtered)
@@ -369,7 +429,7 @@ function M.init(ctx: any): ThemePickerState
 	pcall(shell.ipc.register, "theme-picker")
 
 	local cfg: any = if type(ctx) == "table" then ctx.config else nil
-	local themes = fetch_themes()
+	local _, themes = fetch_themes_checked()
 	local state: ThemePickerState = {
 		themes = themes,
 		filtered = {},
@@ -377,6 +437,7 @@ function M.init(ctx: any): ThemePickerState
 		filter = "",
 		preview_active = false,
 		preview_slug = nil,
+		deletable_slugs = {},
 		confirm_delete = nil,
 		confirm_choice = "cancel",
 		drag_start_index = nil,
@@ -388,6 +449,7 @@ function M.init(ctx: any): ThemePickerState
 		fallback_timer_gen = 0,
 		opened = false,
 	}
+	update_deletable_slugs(state, true)
 	rebuild_filtered(state, nil, true)
 	return state
 end
@@ -399,15 +461,20 @@ end
 
 function M.on_open(state: ThemePickerState, args: any, _modal_ctx: any): ModalOpenOutcome
 	cancel_fallback_timer(state)
+	revert_preview(state)
 	state.opened = true
 	state.allow_direct_fallback = {}
-	state.themes = fetch_themes()
+	local list_ok, refreshed = fetch_themes_checked()
+	if list_ok then
+		state.themes = refreshed
+	end
 	state.filter = if type(args) == "table" and type(args.filter) == "string" then args.filter else ""
 	state.confirm_delete = nil
 	state.confirm_choice = "cancel"
 	state.preview_active = false
 	state.preview_slug = nil
 	state.drag_start_index = nil
+	update_deletable_slugs(state, true)
 
 	rebuild_filtered(state, nil, true)
 	prefetch_window(state)
@@ -482,10 +549,15 @@ function M.on_key(state: ThemePickerState, ev: any): boolean
 
 	if key == "Escape" or key == "Esc" then
 		if state.filter ~= "" then
-			local cur = current_entry(state)
+			local prev = current_entry(state)
+			local prev_slug = if prev ~= nil then prev.slug else nil
 			state.filter = ""
-			rebuild_filtered(state, if cur then cur.slug else nil, cur == nil)
+			rebuild_filtered(state, prev_slug, prev == nil)
 			prefetch_window(state)
+			local next_cur = current_entry(state)
+			if next_cur ~= nil and next_cur.slug ~= prev_slug then
+				sync_live_preview_on_navigate(state)
+			end
 			return true
 		end
 		revert_preview(state)
@@ -532,7 +604,7 @@ function M.on_key(state: ThemePickerState, ev: any): boolean
 		return true
 	elseif key == "Delete" then
 		local cur = current_entry(state)
-		if is_deletable_user_theme(cur) then
+		if is_deletable_user_theme(state, cur) then
 			state.confirm_delete = cur
 			state.confirm_choice = "cancel"
 		end
@@ -673,7 +745,12 @@ end
 function M.on_event(state: ThemePickerState, topic: string, payload: any)
 	if topic == "theme.changed" or topic == "theme.catalog_changed" then
 		local cur = current_entry(state)
-		state.themes = fetch_themes()
+		local list_ok, refreshed = fetch_themes_checked()
+		if list_ok then
+			state.themes = refreshed
+			update_deletable_slugs(state, false)
+		end
+		reconcile_confirm_delete(state)
 		rebuild_filtered(state, if cur then cur.slug else nil, cur == nil)
 		prefetch_window(state)
 	elseif topic == "theme.thumbnail_ready" then
@@ -690,8 +767,13 @@ function M.on_event(state: ThemePickerState, topic: string, payload: any)
 			end
 		end
 		local cur = current_entry(state)
-		state.themes = fetch_themes()
-		rebuild_filtered(state, if cur then cur.slug else nil, cur == nil)
+		local list_ok, refreshed = fetch_themes_checked()
+		if list_ok then
+			state.themes = refreshed
+			update_deletable_slugs(state, false)
+			reconcile_confirm_delete(state)
+			rebuild_filtered(state, if cur then cur.slug else nil, cur == nil)
+		end
 	elseif topic == THUMB_FALLBACK_TOPIC then
 		if not state.opened or state.fallback_timer_id == nil then
 			return
