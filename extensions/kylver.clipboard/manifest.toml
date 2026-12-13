@@ -1,0 +1,45 @@
+id = "kylver.clipboard"
+name = "Clipboard History"
+version = "1.0.0"
+description = "Searchable clipboard history modal with text & image previews, pinning, per-item delete, and copy-and-close"
+entry = "init.luau"
+kinds = ["bar", "modal"]
+capabilities = ["clipboard", "timer", "ui", "ipc"]
+
+[modal]
+placement = "center"
+width = 680.0
+max_width_fraction = 0.90
+max_height_fraction = 0.85
+keys = "exclusive"
+backdrop_dim = true
+dismiss_on_outside_click = true
+dismiss_on_escape = false
+chrome = "card"
+preload_on_start = false
+commands = ["clipboard", "clipboard-history", "picker.clipboard"]
+
+[defaults]
+max_visible = 50
+decode_max_px = 320
+
+[[settings_schema]]
+key = "max_visible"
+label = "Maximum visible entries"
+description = "Maximum number of history entries rendered in the modal window."
+section = "Layout"
+type = "int"
+min = 10
+max = 200
+step = 10
+
+[[settings_schema]]
+key = "decode_max_px"
+label = "Preview decode size"
+description = "Maximum pixel dimension used when decoding image previews in the detail pane."
+section = "Layout"
+type = "int"
+min = 128
+max = 512
+step = 32
+unit = "px"
