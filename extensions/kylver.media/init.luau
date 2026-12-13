@@ -241,7 +241,7 @@ end
 
 local function apply_active_position(state: MediaState, pos_us: number)
 	local now_ms = os.time() * 1000
-	local active = resolve_active(state)
+	local active = state.active
 	if active == nil then
 		return
 	end
@@ -259,6 +259,46 @@ local function apply_active_position(state: MediaState, pos_us: number)
 			break
 		end
 	end
+end
+
+local function apply_select_result(state: MediaState, res: any, fallback: MediaPlayer?)
+	if type(res) == "table" then
+		local tbl: { [string]: any } = res
+		if type(tbl.players) == "table" then
+			state.players = normalize_players(tbl.players)
+		end
+		if type(tbl.active) == "table" then
+			local norm_active = normalize_player(tbl.active)
+			if norm_active ~= nil then
+				state.active = norm_active
+				return
+			end
+		end
+		local direct = normalize_player(res)
+		if direct ~= nil then
+			state.active = direct
+			return
+		end
+	end
+	if fallback ~= nil then
+		state.active = fallback
+	end
+end
+
+local function ensure_displayed_player_selected(state: MediaState): boolean
+	local displayed = resolve_active(state)
+	if displayed == nil then
+		return true
+	end
+	if state.active ~= nil and state.active.key == displayed.key then
+		return true
+	end
+	local ok, selected: any = pcall(shell.media.select, displayed.key)
+	if not call_succeeded(ok, selected) then
+		return false
+	end
+	apply_select_result(state, selected, displayed)
+	return true
 end
 
 local function refresh_media(state: MediaState)
@@ -285,7 +325,13 @@ end
 
 local function refresh_position(state: MediaState)
 	local ok, res: any = pcall(shell.media.refresh_position)
-	if ok and type(res) == "table" and is_finite_number(res.position_us) and res.position_us >= 0 then
+	if
+		ok
+		and type(res) == "table"
+		and res.ok ~= false
+		and is_finite_number(res.position_us)
+		and res.position_us >= 0
+	then
 		apply_active_position(state, res.position_us)
 	end
 end
@@ -298,6 +344,7 @@ local function handle_panel_opened(state: MediaState, monitor: string?)
 	end
 	if not was_open then
 		refresh_media(state)
+		ensure_displayed_player_selected(state)
 		refresh_position(state)
 	end
 	sync_timer(state)
@@ -313,8 +360,11 @@ end
 
 local function toggle_panel_state(state: MediaState, monitor: string?): boolean
 	local ok, res: any = pcall(shell.ui.toggle_panel, EXT_ID, monitor)
+	if not ok then
+		return false
+	end
 	local next_open: boolean
-	if ok and type(res) == "table" and type(res.visible) == "boolean" then
+	if type(res) == "table" and type(res.visible) == "boolean" then
 		next_open = res.visible
 	else
 		next_open = not state.panel_open
@@ -325,7 +375,7 @@ local function toggle_panel_state(state: MediaState, monitor: string?): boolean
 	else
 		handle_panel_closed(state)
 	end
-	return ok
+	return true
 end
 
 local function apply_config(state: MediaState, new_config: JsonObject?)
@@ -348,7 +398,11 @@ local function cycle_source(state: MediaState, step: number): MediaPlayer?
 	end
 
 	local current_idx = 1
-	local current_key = if state.active ~= nil then state.active.key else nil
+	local displayed = resolve_active(state)
+	local current_key = if displayed ~= nil
+		then displayed.key
+		elseif state.active ~= nil then state.active.key
+		else nil
 	if current_key ~= nil then
 		for i, player in ipairs(state.players) do
 			if player.key == current_key then
@@ -363,11 +417,8 @@ local function cycle_source(state: MediaState, step: number): MediaPlayer?
 	local ok, selected: any = pcall(shell.media.select, target.key)
 	state.scrub_seconds = nil
 	state.scrub_track_key = nil
-	local normalized = if ok then normalize_player(selected) else nil
-	if normalized ~= nil then
-		state.active = normalized
-	else
-		state.active = target
+	if call_succeeded(ok, selected) then
+		apply_select_result(state, selected, target)
 	end
 	refresh_media(state)
 	return state.active
@@ -726,21 +777,31 @@ function M.on_action(state: MediaState, action_id: string, payload: JsonValue)
 	local p: { [string]: any } = if type(raw) == "table" then raw else {}
 
 	if action_id == "play_pause" then
-		pcall(shell.media.play_pause)
+		if ensure_displayed_player_selected(state) then
+			pcall(shell.media.play_pause)
+		end
 		refresh_media(state)
 	elseif action_id == "play" then
-		pcall(shell.media.play)
+		if ensure_displayed_player_selected(state) then
+			pcall(shell.media.play)
+		end
 		refresh_media(state)
 	elseif action_id == "pause" then
-		pcall(shell.media.pause)
+		if ensure_displayed_player_selected(state) then
+			pcall(shell.media.pause)
+		end
 		refresh_media(state)
 	elseif action_id == "next" then
-		pcall(shell.media.next)
+		if ensure_displayed_player_selected(state) then
+			pcall(shell.media.next)
+		end
 		state.scrub_seconds = nil
 		state.scrub_track_key = nil
 		refresh_media(state)
 	elseif action_id == "previous" then
-		pcall(shell.media.previous)
+		if ensure_displayed_player_selected(state) then
+			pcall(shell.media.previous)
+		end
 		state.scrub_seconds = nil
 		state.scrub_track_key = nil
 		refresh_media(state)
@@ -761,9 +822,12 @@ function M.on_action(state: MediaState, action_id: string, payload: JsonValue)
 			elseif type(p.key) == "string" and p.key ~= "" then p.key
 			else nil
 		if key ~= nil then
-			pcall(shell.media.select, key)
+			local ok, selected: any = pcall(shell.media.select, key)
 			state.scrub_seconds = nil
 			state.scrub_track_key = nil
+			if call_succeeded(ok, selected) then
+				apply_select_result(state, selected, nil)
+			end
 			refresh_media(state)
 		end
 	elseif action_id == "seek_preview" then
@@ -797,6 +861,9 @@ function M.on_action(state: MediaState, action_id: string, payload: JsonValue)
 		if secs == nil then
 			return
 		end
+		if not ensure_displayed_player_selected(state) then
+			return
+		end
 		local length_s = math.max(1, math.floor(length_us / 1000000))
 		local clamped_s = math.clamp(math.floor(secs + 0.5), 0, length_s)
 		local position_us = clamped_s * 1000000
@@ -820,9 +887,10 @@ function M.on_action(state: MediaState, action_id: string, payload: JsonValue)
 				elseif is_finite_number(p.steps) then (p.steps :: number)
 				elseif is_finite_number(p.delta) then (p.delta :: number)
 				else 0
-			if delta < 0 then
+			-- Align with luau_renderer.rs WheelAccumulator: positive step_y is scroll up (-1), negative is down (+1).
+			if delta > 0 then
 				step = -1
-			elseif delta > 0 then
+			elseif delta < 0 then
 				step = 1
 			end
 		end
@@ -853,7 +921,10 @@ function M.on_ipc(state: MediaState, action: string, args: { JsonValue }): JsonV
 	elseif action == "open" or action == "show" then
 		local mon = extract_monitor(arg1)
 		local ok, res: any = pcall(shell.ui.open_panel, EXT_ID, mon)
-		local visible = if ok and type(res) == "table" and type(res.visible) == "boolean"
+		if not ok then
+			return { ok = false, open = state.panel_open }
+		end
+		local visible = if type(res) == "table" and type(res.visible) == "boolean"
 			then res.visible
 			else true
 		if visible then
@@ -862,7 +933,7 @@ function M.on_ipc(state: MediaState, action: string, args: { JsonValue }): JsonV
 		else
 			handle_panel_closed(state)
 		end
-		return { ok = ok, open = state.panel_open }
+		return { ok = true, open = state.panel_open }
 	elseif action == "close" or action == "hide" then
 		handle_panel_closed(state)
 		pcall(shell.ui.close_panel, EXT_ID)
@@ -871,24 +942,39 @@ function M.on_ipc(state: MediaState, action: string, args: { JsonValue }): JsonV
 		local ok = toggle_panel_state(state, extract_monitor(arg1))
 		return { ok = ok, open = state.panel_open }
 	elseif action == "play-pause" or action == "play_pause" or action == "playPause" then
+		if not ensure_displayed_player_selected(state) then
+			return { ok = false, error = "failed to select active media player" }
+		end
 		local ok, res: any = pcall(shell.media.play_pause)
 		refresh_media(state)
 		return { ok = call_succeeded(ok, res), status = build_status_payload(state) }
 	elseif action == "play" then
+		if not ensure_displayed_player_selected(state) then
+			return { ok = false, error = "failed to select active media player" }
+		end
 		local ok, res: any = pcall(shell.media.play)
 		refresh_media(state)
 		return { ok = call_succeeded(ok, res), status = build_status_payload(state) }
 	elseif action == "pause" then
+		if not ensure_displayed_player_selected(state) then
+			return { ok = false, error = "failed to select active media player" }
+		end
 		local ok, res: any = pcall(shell.media.pause)
 		refresh_media(state)
 		return { ok = call_succeeded(ok, res), status = build_status_payload(state) }
 	elseif action == "next" then
+		if not ensure_displayed_player_selected(state) then
+			return { ok = false, error = "failed to select active media player" }
+		end
 		local ok, res: any = pcall(shell.media.next)
 		state.scrub_seconds = nil
 		state.scrub_track_key = nil
 		refresh_media(state)
 		return { ok = call_succeeded(ok, res), status = build_status_payload(state) }
 	elseif action == "previous" or action == "prev" then
+		if not ensure_displayed_player_selected(state) then
+			return { ok = false, error = "failed to select active media player" }
+		end
 		local ok, res: any = pcall(shell.media.previous)
 		state.scrub_seconds = nil
 		state.scrub_track_key = nil
@@ -917,6 +1003,9 @@ function M.on_ipc(state: MediaState, action: string, args: { JsonValue }): JsonV
 		local ok, res: any = pcall(shell.media.select, key)
 		state.scrub_seconds = nil
 		state.scrub_track_key = nil
+		if call_succeeded(ok, res) then
+			apply_select_result(state, res, nil)
+		end
 		refresh_media(state)
 		return { ok = call_succeeded(ok, res), key = key, status = build_status_payload(state) }
 	elseif action == "seek" or action == "set_position" or action == "set-position" then
@@ -930,6 +1019,9 @@ function M.on_ipc(state: MediaState, action: string, args: { JsonValue }): JsonV
 		end
 		if active.can_seek ~= true or active.can_control == false then
 			return { ok = false, error = "active media player does not support seeking" }
+		end
+		if not ensure_displayed_player_selected(state) then
+			return { ok = false, error = "failed to select active media player" }
 		end
 		local force_absolute = (action == "set_position" or action == "set-position")
 		if is_relative and not force_absolute then

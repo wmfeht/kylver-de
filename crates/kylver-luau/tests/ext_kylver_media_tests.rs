@@ -131,6 +131,8 @@ struct MediaMockState {
     active_key: Option<String>,
     config: Value,
     panel_visible: bool,
+    fail_ui_panel: bool,
+    refresh_position_ok: bool,
     calls: Vec<(ServiceDomain, String, Value)>,
     ui_commands: Vec<UiCommand>,
     ipc_targets: Vec<String>,
@@ -143,6 +145,8 @@ impl Default for MediaMockState {
             active_key: None,
             config: json!({}),
             panel_visible: false,
+            fail_ui_panel: false,
+            refresh_position_ok: true,
             calls: Vec::new(),
             ui_commands: Vec::new(),
             ipc_targets: Vec::new(),
@@ -241,6 +245,11 @@ impl HostBridge for MediaMockBridge {
             | UiCommand::TogglePopup {
                 popup_id: panel_id, ..
             } => {
+                if s.fail_ui_panel {
+                    return Err(HostError::OperationFailed(
+                        "mock toggle_panel failed".to_owned(),
+                    ));
+                }
                 let owner = panel_id
                     .filter(|id| !id.trim().is_empty())
                     .unwrap_or_else(|| ext_id.to_owned());
@@ -254,6 +263,11 @@ impl HostBridge for MediaMockBridge {
             | UiCommand::OpenPopup {
                 popup_id: panel_id, ..
             } => {
+                if s.fail_ui_panel {
+                    return Err(HostError::OperationFailed(
+                        "mock open_panel failed".to_owned(),
+                    ));
+                }
                 let owner = panel_id
                     .filter(|id| !id.trim().is_empty())
                     .unwrap_or_else(|| ext_id.to_owned());
@@ -312,7 +326,7 @@ impl HostBridge for MediaMockBridge {
                     .cloned()
                 {
                     s.active_key = Some(found.key.clone());
-                    Ok(found.to_json())
+                    Ok(s.snapshot())
                 } else {
                     Err(HostError::OperationFailed(format!(
                         "unknown player '{key}'"
@@ -390,6 +404,9 @@ impl HostBridge for MediaMockBridge {
                 Ok(json!({ "ok": true, "offset_us": offset, "position_us": next_pos }))
             }
             "refresh_position" => {
+                if !s.refresh_position_ok {
+                    return Ok(json!({ "ok": false, "position_us": 199_000_000_u64 }));
+                }
                 let pos = s.active_player().and_then(|p| p.position_us);
                 Ok(json!({ "ok": true, "position_us": pos }))
             }
@@ -1368,6 +1385,229 @@ fn ipc_commands_cover_status_transport_select_seek_validation_and_panel_toggle()
     let tog2 = ipc_ok(&mut mgr, "media", "toggle", vec![]);
     assert_eq!(tog2["ok"], json!(true));
     assert_eq!(tog2["open"], json!(false));
+
+    assert_clean(&mgr);
+}
+
+#[test]
+fn art_url_sanitization_blocks_traversal_non_local_schemes_and_control_bytes() {
+    let bridge = Arc::new(MediaMockBridge::default());
+    {
+        let mut s = bridge.lock_state();
+        s.players = vec![MockPlayer::spotify_playing(now_epoch_ms())];
+        s.active_key = Some("spotify".to_owned());
+    }
+    let mut mgr = load_media_extension(bridge.clone());
+
+    // Valid local sources: file:/// with query/fragment, file://localhost/, bare absolute path.
+    let valid_cases = [
+        ("file:///tmp/my%20album.jpg?v=2#cover", "/tmp/my album.jpg"),
+        ("file://localhost/tmp/cover.png?size=128", "/tmp/cover.png"),
+        ("/tmp/direct_cover.webp", "/tmp/direct_cover.webp"),
+    ];
+    for (raw_url, expected_path) in valid_cases {
+        {
+            let mut s = bridge.lock_state();
+            s.players[0].art_url = Some(raw_url.to_owned());
+        }
+        let _ = mgr.deliver_event("media.changed", bridge.snapshot());
+        let Some(panel) = mgr.render_panel(EXT_ID, &dp1_panel()) else {
+            panic!("expected panel for valid art_url {raw_url}");
+        };
+        let Some(ViewNode::Image { source, .. }) = find_by_key(&panel, "media-album-art") else {
+            panic!("expected ViewNode::Image for valid art_url {raw_url}");
+        };
+        assert_eq!(source, expected_path, "art_url={raw_url}");
+    }
+
+    // Rejected traversal, non-localhost file URI, non-file schemes, relative paths, NUL/control/backslash.
+    let rejected_cases = [
+        "file:///tmp/%2e%2e/etc/passwd",
+        "file:///tmp/%2E%2E/etc/passwd",
+        "/tmp/../secret.png",
+        "file:///tmp/..",
+        "file://evil.example/art.jpg",
+        "data:image/png;base64,iVBORw0KGgo=",
+        "ftp://host/art.jpg",
+        "smb://server/share/art.jpg",
+        "http://example.com/art.jpg",
+        "https://cdn.example.com/art.jpg",
+        "cover.png",
+        "./cover.png",
+        "file:///tmp/art%00.png",
+        "file:///tmp/art%0a.png",
+        "file:///tmp/art%5csecret.png",
+        "file:///",
+        "/",
+    ];
+    for bad_url in rejected_cases {
+        {
+            let mut s = bridge.lock_state();
+            s.players[0].art_url = Some(bad_url.to_owned());
+        }
+        let _ = mgr.deliver_event("media.changed", bridge.snapshot());
+        let Some(panel) = mgr.render_panel(EXT_ID, &dp1_panel()) else {
+            panic!("expected panel for rejected art_url {bad_url}");
+        };
+        assert!(
+            find_by_key(&panel, "media-album-art").is_none(),
+            "unsafe art_url `{bad_url}` must NOT render ViewNode::Image"
+        );
+        assert!(
+            find_by_key(&panel, "media-album-art-fallback").is_some(),
+            "unsafe art_url `{bad_url}` must render media-album-art-fallback"
+        );
+    }
+
+    assert_clean(&mgr);
+}
+
+#[test]
+fn fallback_active_player_syncs_before_transport_seek_and_wheel_cycling() {
+    let bridge = Arc::new(MediaMockBridge::default());
+    let mut empty_active = MockPlayer::spotify_playing(now_epoch_ms());
+    empty_active.key = "idle".to_owned();
+    empty_active.bus_name = "org.mpris.MediaPlayer2.idle".to_owned();
+    empty_active.identity = "IdlePlayer".to_owned();
+    empty_active.title = String::new();
+    empty_active.artist = String::new();
+    empty_active.playback_status = "stopped".to_owned();
+    empty_active.position_us = Some(0);
+
+    let spotify = MockPlayer::spotify_playing(now_epoch_ms());
+    let mpv = MockPlayer::mpv_paused();
+
+    {
+        let mut s = bridge.lock_state();
+        s.players = vec![empty_active, spotify, mpv];
+        // Service active player has blank metadata, so UI displays fallback player "spotify".
+        s.active_key = Some("idle".to_owned());
+    }
+
+    let mut mgr = load_media_extension(bridge.clone());
+    bridge.clear_calls();
+
+    // 1. Triggering play_pause while displayed player ("spotify") != service active ("idle")
+    //    must select "spotify" FIRST before invoking play_pause.
+    dispatch_ok(&mut mgr, "play_pause", Value::Null);
+    let calls = bridge.media_calls();
+    let select_pos = calls
+        .iter()
+        .position(|(m, p)| m == "select" && *p == json!("spotify"));
+    let pp_pos = calls.iter().position(|(m, _)| m == "play_pause");
+    assert!(
+        matches!((select_pos, pp_pos), (Some(s), Some(p)) if s < p),
+        "expected select(\"spotify\") before play_pause, got {calls:?}"
+    );
+    assert_eq!(bridge.lock_state().active_key.as_deref(), Some("spotify"));
+
+    // 2. Reset service active back to "idle" and verify seek_commit selects "spotify" before set_position.
+    {
+        let mut s = bridge.lock_state();
+        s.active_key = Some("idle".to_owned());
+    }
+    let _ = mgr.deliver_event("media.changed", bridge.snapshot());
+    bridge.clear_calls();
+
+    dispatch_ok(&mut mgr, "seek_commit", json!({ "value": 95 }));
+    let seek_calls = bridge.media_calls();
+    let sel_before_seek = seek_calls
+        .iter()
+        .position(|(m, p)| m == "select" && *p == json!("spotify"));
+    let set_pos_idx = seek_calls
+        .iter()
+        .position(|(m, p)| m == "set_position" && *p == json!({ "position_us": 95_000_000 }));
+    assert!(
+        matches!((sel_before_seek, set_pos_idx), (Some(s), Some(p)) if s < p),
+        "expected select(\"spotify\") before set_position, got {seek_calls:?}"
+    );
+    assert_eq!(bridge.lock_state().players[1].position_us, Some(95_000_000));
+    assert_eq!(
+        bridge.lock_state().players[0].position_us,
+        Some(0),
+        "idle player position must remain untouched"
+    );
+
+    // 3. Wheel fallback without `direction` uses luau_renderer sign: step_y < 0 = down (+1), step_y > 0 = up (-1).
+    //    Also verify indexing starts from displayed player ("spotify" at index 2) even when active is "idle".
+    {
+        let mut s = bridge.lock_state();
+        s.active_key = Some("idle".to_owned());
+    }
+    let _ = mgr.deliver_event("media.changed", bridge.snapshot());
+    bridge.clear_calls();
+
+    // step_y = -1 (scroll down -> next player after displayed "spotify" => "mpv")
+    dispatch_ok(&mut mgr, "wheel", json!({ "step_y": -1 }));
+    assert_eq!(bridge.lock_state().active_key.as_deref(), Some("mpv"));
+
+    // step_y = 1 (scroll up -> previous player before "mpv" => "spotify")
+    dispatch_ok(&mut mgr, "wheel", json!({ "step_y": 1 }));
+    assert_eq!(bridge.lock_state().active_key.as_deref(), Some("spotify"));
+
+    assert_clean(&mgr);
+}
+
+#[test]
+fn failed_ui_panel_calls_and_failed_refresh_position_do_not_corrupt_state_or_start_timers() {
+    let bridge = Arc::new(MediaMockBridge::default());
+    {
+        let mut s = bridge.lock_state();
+        s.players = vec![MockPlayer::spotify_playing(now_epoch_ms())];
+        s.active_key = Some("spotify".to_owned());
+        s.fail_ui_panel = true;
+    }
+
+    let mut mgr = load_media_extension(bridge.clone());
+    bridge.clear_calls();
+
+    // 1. Failed toggle_panel action MUST NOT set panel_open or start the 1s timer.
+    dispatch_ok(&mut mgr, "toggle_panel", json!({ "monitor": "DP-1" }));
+    assert_eq!(
+        ipc_ok(&mut mgr, "media", "status", vec![])["panel_open"],
+        json!(false)
+    );
+    assert!(
+        mgr.tick_timers(Instant::now() + Duration::from_secs(10))
+            .is_empty(),
+        "failed toggle_panel must NOT start interpolation timer"
+    );
+
+    // 2. Failed IPC open and toggle MUST return ok: false, open: false, and zero timers.
+    let open_res = ipc_ok(&mut mgr, "media", "open", vec![]);
+    assert_eq!(open_res["ok"], json!(false));
+    assert_eq!(open_res["open"], json!(false));
+
+    let toggle_res = ipc_ok(&mut mgr, "media", "toggle", vec![]);
+    assert_eq!(toggle_res["ok"], json!(false));
+    assert_eq!(toggle_res["open"], json!(false));
+    assert!(
+        mgr.tick_timers(Instant::now() + Duration::from_secs(20))
+            .is_empty(),
+        "failed IPC open/toggle must NOT start interpolation timer"
+    );
+
+    // 3. When refresh_position returns `{ ok: false, position_us: 199_000_000 }`, active position is NOT overwritten.
+    {
+        let mut s = bridge.lock_state();
+        s.fail_ui_panel = false;
+        s.refresh_position_ok = false;
+        s.players[0].playback_status = "paused".to_owned();
+        s.players[0].position_us = Some(65_000_000);
+    }
+    let _ = mgr.deliver_event("media.changed", bridge.snapshot());
+
+    let Some(panel) = mgr.render_panel(EXT_ID, &dp1_panel()) else {
+        panic!("expected panel");
+    };
+    let Some(ViewNode::Text { text: elapsed, .. }) = find_by_key(&panel, "media-seek-elapsed")
+    else {
+        panic!("expected media-seek-elapsed");
+    };
+    assert_eq!(
+        elapsed, "01:05",
+        "refresh_position with ok=false must not overwrite active position"
+    );
 
     assert_clean(&mgr);
 }

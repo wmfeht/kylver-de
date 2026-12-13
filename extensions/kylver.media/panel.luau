@@ -118,28 +118,58 @@ local function decode_percent_uri(path: string): string
 	end))
 end
 
---- Sanitizes an MPRIS `art_url` into a local filesystem path suitable for `ui.image`.
---- Returns `nil` for empty or uncached remote (`http://` / `https://`) URLs so the
---- panel renders the music-note fallback box cleanly.
+local function is_safe_local_art_path(path: string): boolean
+	if #path <= 1 or string.sub(path, 1, 1) ~= "/" then
+		return false
+	end
+	for i = 1, #path do
+		local b = string.byte(path, i)
+		if b <= 31 or b == 92 then
+			return false
+		end
+	end
+	local pos = 1
+	local len = #path
+	while pos <= len do
+		local slash = string.find(path, "/", pos, true)
+		local seg_end = if slash ~= nil then slash - 1 else len
+		if string.sub(path, pos, seg_end) == ".." then
+			return false
+		end
+		if slash == nil then
+			break
+		end
+		pos = slash + 1
+	end
+	return true
+end
+
+--- Sanitizes an MPRIS `art_url` into a safe local filesystem path suitable for `ui.image`.
+--- Accepts ONLY `file://localhost/...`, `file:///...`, or bare absolute paths starting with `/`,
+--- rejecting all remote/non-file schemes, non-localhost file hosts, relative paths, control
+--- characters, backslashes, and any `..` traversal segments (literal or percent-encoded).
 function Panel.sanitize_art_source(art_url: string?): string?
 	local cleaned = Panel.trim(art_url)
 	if cleaned == "" then
 		return nil
 	end
 	local lower = string.lower(cleaned)
-	if string.sub(lower, 1, 7) == "http://" or string.sub(lower, 1, 8) == "https://" then
-		return nil
-	end
+	local candidate: string
 	if string.sub(lower, 1, 17) == "file://localhost/" then
-		cleaned = decode_percent_uri("/" .. string.sub(cleaned, 18))
-	elseif string.sub(lower, 1, 7) == "file://" then
-		cleaned = decode_percent_uri(string.sub(cleaned, 8))
-	end
-	cleaned = Panel.trim(cleaned)
-	if cleaned == "" then
+		local raw_path = string.match(string.sub(cleaned, 17), "^([^?#]*)") or ""
+		candidate = decode_percent_uri(raw_path)
+	elseif string.sub(lower, 1, 8) == "file:///" then
+		local raw_path = string.match(string.sub(cleaned, 8), "^([^?#]*)") or ""
+		candidate = decode_percent_uri(raw_path)
+	elseif string.sub(cleaned, 1, 1) == "/" then
+		candidate = cleaned
+	else
 		return nil
 	end
-	return cleaned
+	if not is_safe_local_art_path(candidate) then
+		return nil
+	end
+	return candidate
 end
 
 local function status_label(status: string?): string?
