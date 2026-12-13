@@ -2163,3 +2163,387 @@ fn proportional_thirds_and_full_width_never_overflow_across_viewport_widths() {
         }
     }
 }
+
+#[test]
+fn keyboard_column_resize_clamps_to_viewport_width_without_accumulation() {
+    // Output 1920x1080, outer = 12, inner = 10 => viewport_w = 1896.
+    // Issue #23 repro: 30 presses of +100px previously left the column at 3943px.
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    assert_eq!(pose(&state, 1).rect.width, 943.0);
+
+    for _ in 0..30 {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ResizeFocused { dx: 100.0, dy: 0.0 },
+            Some(&mut reg),
+        );
+    }
+    let at_max = pose(&state, 1);
+    assert_eq!(
+        at_max.rect.width, 1896.0,
+        "repeated +100px keyboard resize must clamp at working area width (vp.w)"
+    );
+    assert_eq!(at_max.rect.x, 12.0);
+    assert!(at_max.hover_focusable);
+
+    // One -100px press must shrink immediately from vp.w (no hidden accumulation past vp.w).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(
+        pose(&state, 1).rect.width,
+        1796.0,
+        "single -100px after upper clamp must shrink immediately from vp.w"
+    );
+
+    // Repeated -100px presses clamp at MIN_COL_WIDTH_PX (160) with no hidden underflow.
+    for _ in 0..30 {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ResizeFocused {
+                dx: -100.0,
+                dy: 0.0,
+            },
+            Some(&mut reg),
+        );
+    }
+    assert_eq!(pose(&state, 1).rect.width, 160.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused { dx: 100.0, dy: 0.0 },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 260.0);
+
+    // Multi-column workspace: growing col 1 clamps at vp.w without disturbing col 2.
+    add_win(&mut state, &mut reg, 2);
+    assert_eq!(pose(&state, 2).rect.width, 943.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    for _ in 0..30 {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ResizeFocused { dx: 100.0, dy: 0.0 },
+            Some(&mut reg),
+        );
+    }
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    assert_eq!(pose(&state, 2).rect.width, 943.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1796.0);
+
+    // Respects configured struts: working area width = 1920 - 40 - 60 - 24 = 1796.
+    let tmp = tempfile::tempdir().expect("create temp plugin root");
+    let plugin_dir = tmp.path().join("scroll");
+    std::fs::create_dir_all(&plugin_dir).expect("create scroll override dir");
+    std::fs::copy(
+        layouts_dir().join("scroll/layout.luau"),
+        plugin_dir.join("layout.luau"),
+    )
+    .expect("copy layout.luau");
+    std::fs::write(
+        plugin_dir.join("manifest.toml"),
+        r#"
+id = "kylver.scroll"
+name = "Scroll"
+version = "0.2.0"
+kind = "layout"
+entry = "layout.luau"
+
+[defaults]
+default_column_width = "0.5"
+strut_left = 40
+strut_right = 60
+"#,
+    )
+    .expect("write manifest with struts");
+    let mut strut_reg = LayoutPluginRegistry::discover(
+        vec![tmp.path().to_path_buf()],
+        Some(DEFAULT_SCROLL_LAYOUT_ID),
+    );
+    assert!(strut_reg.is_plugin_loaded());
+    let mut strut_state = CompositorState::new(Size::new(1920, 1080));
+    let _ = reduce_with_layout(
+        &mut strut_state,
+        Action::SetAvailableLayouts {
+            layouts: vec![DEFAULT_SCROLL_LAYOUT_ID.to_owned()],
+            default_layout: DEFAULT_SCROLL_LAYOUT_ID.to_owned(),
+        },
+        Some(&mut strut_reg),
+    );
+    add_win(&mut strut_state, &mut strut_reg, 1);
+    for _ in 0..30 {
+        let _ = reduce_with_layout(
+            &mut strut_state,
+            Action::ResizeFocused { dx: 100.0, dy: 0.0 },
+            Some(&mut strut_reg),
+        );
+    }
+    assert_eq!(pose(&strut_state, 1).rect.width, 1796.0);
+    let _ = reduce_with_layout(
+        &mut strut_state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut strut_reg),
+    );
+    assert_eq!(pose(&strut_state, 1).rect.width, 1696.0);
+}
+
+#[test]
+fn set_column_width_interactive_resize_and_fixed_widths_clamp_to_viewport() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    // viewport_w = 1896.
+    add_win(&mut state, &mut reg, 1);
+
+    // 1. Relative pixel `set_column_width` (+100px / -100px and bare +100 / -100).
+    for _ in 0..30 {
+        let mut args = BTreeMap::new();
+        args.insert("spec".to_owned(), LayoutValue::String("+100px".to_owned()));
+        cmd(&mut state, &mut reg, "set_column_width", args);
+    }
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    let mut shrink_px = BTreeMap::new();
+    shrink_px.insert("spec".to_owned(), LayoutValue::String("-100px".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", shrink_px);
+    assert_eq!(pose(&state, 1).rect.width, 1796.0);
+
+    for _ in 0..10 {
+        let mut args = BTreeMap::new();
+        args.insert("spec".to_owned(), LayoutValue::String("+100".to_owned()));
+        cmd(&mut state, &mut reg, "set_column_width", args);
+    }
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+
+    // 2. Relative percentage `set_column_width` (+10% / -10%).
+    for _ in 0..20 {
+        let mut args = BTreeMap::new();
+        args.insert("spec".to_owned(), LayoutValue::String("+10%".to_owned()));
+        cmd(&mut state, &mut reg, "set_column_width", args);
+    }
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    let mut shrink_pct = BTreeMap::new();
+    shrink_pct.insert("spec".to_owned(), LayoutValue::String("-10%".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", shrink_pct);
+    assert!(pose(&state, 1).rect.width < 1896.0);
+
+    // 3. Oversized absolute pixel `set_column_width` clamps stored fixed px to vp.w.
+    let mut huge_px = BTreeMap::new();
+    huge_px.insert("spec".to_owned(), LayoutValue::String("5000px".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", huge_px);
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    // Growing the output afterwards must stay at 1896 (not jump to 2536 from an unclamped 5000px).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(2560, 1080)),
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(1920, 1080)),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1796.0);
+
+    // 4. Interactive resize drag far past right edge clamps at vp.w with no accumulation.
+    let start_w = pose(&state, 1).rect.width;
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::BeginResize {
+            window: WindowId(1),
+            pointer: (start_w, 500.0),
+            edges: Some(ResizeEdges::RIGHT),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (start_w + 3000.0, 500.0),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    let _ = reduce_with_layout(&mut state, Action::EndGrab, Some(&mut reg));
+    assert_eq!(pose(&state, 1).rect.width, 1896.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1796.0);
+
+    // 5. Existing fixed width clamps dynamically when output shrinks, restores on re-expand,
+    //    and shrinks immediately from the clamped width if resized while small.
+    let mut fixed_1400 = BTreeMap::new();
+    fixed_1400.insert("spec".to_owned(), LayoutValue::String("1400px".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", fixed_1400);
+    assert_eq!(pose(&state, 1).rect.width, 1400.0);
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(1200, 800)),
+        Some(&mut reg),
+    );
+    // vp.w = 1200 - 24 = 1176.
+    assert_eq!(pose(&state, 1).rect.width, 1176.0);
+
+    // Restoring the output restores the saved 1400px fixed width.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(1920, 1080)),
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1400.0);
+
+    // Shrinking while output is 1200x800 starts from the visible 1176px (zero dead zone).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(1200, 800)),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 1076.0);
+
+    // 6. Very narrow output (vp.w < MIN_COL_WIDTH_PX) must clamp cleanly without inverting bounds.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::OutputResized(Size::new(120, 800)),
+        Some(&mut reg),
+    );
+    // vp.w = 120 - 24 = 96.
+    assert_eq!(pose(&state, 1).rect.width, 96.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused { dx: 100.0, dy: 0.0 },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 96.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: -100.0,
+            dy: 0.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.width, 96.0);
+}
+
+#[test]
+fn stacked_window_height_resize_clamps_without_accumulation() {
+    // Output 1920x1080, outer = 12, inner = 10 => vp.h = 1056.
+    // With 2 stacked windows: avail_h = 1046, min_h = 100, max_h = 946.
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+    cmd0(&mut state, &mut reg, "consume_or_expel_left");
+
+    // Focus top window 1 and grow height repeatedly via keyboard.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    for _ in 0..20 {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ResizeFocused { dx: 0.0, dy: 100.0 },
+            Some(&mut reg),
+        );
+    }
+    assert_eq!(pose(&state, 1).rect.height, 946.0);
+    assert_eq!(pose(&state, 2).rect.height, 100.0);
+
+    // One -100px step shrinks immediately from 946 to 846.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: 0.0,
+            dy: -100.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.height, 846.0);
+    assert_eq!(pose(&state, 2).rect.height, 200.0);
+
+    // `set_window_height` oversized pixel spec clamps to max_h (946) with immediate -100px shrink.
+    let mut huge_h = BTreeMap::new();
+    huge_h.insert("spec".to_owned(), LayoutValue::String("5000px".to_owned()));
+    cmd(&mut state, &mut reg, "set_window_height", huge_h);
+    assert_eq!(pose(&state, 1).rect.height, 946.0);
+    assert_eq!(pose(&state, 2).rect.height, 100.0);
+
+    let mut shrink_h = BTreeMap::new();
+    shrink_h.insert("spec".to_owned(), LayoutValue::String("-100px".to_owned()));
+    cmd(&mut state, &mut reg, "set_window_height", shrink_h);
+    assert_eq!(pose(&state, 1).rect.height, 846.0);
+    assert_eq!(pose(&state, 2).rect.height, 200.0);
+
+    // Interactive vertical resize drag also clamps cleanly at max_h without accumulation.
+    let start_h = pose(&state, 1).rect.height;
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::BeginResize {
+            window: WindowId(1),
+            pointer: (500.0, start_h),
+            edges: Some(ResizeEdges::BOTTOM),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (500.0, start_h + 2000.0),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.height, 946.0);
+    assert_eq!(pose(&state, 2).rect.height, 100.0);
+    let _ = reduce_with_layout(&mut state, Action::EndGrab, Some(&mut reg));
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused {
+            dx: 0.0,
+            dy: -100.0,
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 1).rect.height, 846.0);
+}
