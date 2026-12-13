@@ -15,7 +15,7 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -138,6 +138,17 @@ impl ShellChildGuard {
         Self { child: Some(child) }
     }
 
+    fn assert_running(&mut self, context: &str) {
+        if let Some(child) = self.child.as_mut()
+            && let Some(status) = child
+                .try_wait()
+                .expect("poll kylver-shell child status via try_wait")
+        {
+            self.child = None;
+            panic!("kylver-shell exited unexpectedly ({status}) while waiting for: {context}");
+        }
+    }
+
     fn kill_and_wait(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -152,12 +163,101 @@ impl Drop for ShellChildGuard {
     }
 }
 
+struct IsolatedEnvDirs {
+    runtime: PathBuf,
+    config: PathBuf,
+    state: PathBuf,
+    cache: PathBuf,
+    data: PathBuf,
+    home: PathBuf,
+}
+
+impl IsolatedEnvDirs {
+    fn create_in(root: &Path) -> Self {
+        let dirs = Self {
+            runtime: root.join("runtime"),
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+            data: root.join("data"),
+            home: root.join("home"),
+        };
+        for dir in [
+            &dirs.runtime,
+            &dirs.config,
+            &dirs.config.join("kylver"),
+            &dirs.state,
+            &dirs.cache,
+            &dirs.data,
+            &dirs.home,
+        ] {
+            std::fs::create_dir_all(dir).expect("create isolated XDG test directory");
+        }
+        dirs
+    }
+}
+
+fn spawn_isolated_trusted_shell(
+    handle: &HeadlessHandle,
+    shell_bin: &Path,
+    args: &[String],
+    dirs: &IsolatedEnvDirs,
+    control_sock: &Path,
+) -> ShellChildGuard {
+    let stream = handle
+        .connect_trusted_shell()
+        .expect("connect trusted shell socketpair");
+    rustix::io::fcntl_setfd(&stream, rustix::io::FdFlags::empty())
+        .expect("clear FD_CLOEXEC on trusted WAYLAND_SOCKET");
+    let raw_fd = stream.as_fd().as_raw_fd();
+
+    let child = Command::new(shell_bin)
+        .args(args)
+        .env("WAYLAND_SOCKET", raw_fd.to_string())
+        .env("WAYLAND_DISPLAY", handle.socket_name())
+        .env("KYLVER_SOCKET", control_sock)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("XDG_RUNTIME_DIR", &dirs.runtime)
+        .env("XDG_CONFIG_HOME", &dirs.config)
+        .env("XDG_STATE_HOME", &dirs.state)
+        .env("XDG_CACHE_HOME", &dirs.cache)
+        .env("XDG_DATA_HOME", &dirs.data)
+        .env("HOME", &dirs.home)
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("DISPLAY")
+        .spawn()
+        .expect("spawn isolated kylver-shell");
+    // Drop the parent's copy of the client end so compositor EOF detection works cleanly.
+    drop(stream);
+    ShellChildGuard::new(child)
+}
+
 fn poll_until<T>(label: &str, mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + POLL_TIMEOUT;
     loop {
         if let Some(val) = check() {
             return val;
         }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {}s waiting for: {label}",
+            POLL_TIMEOUT.as_secs()
+        );
+        thread::sleep(POLL_STEP);
+    }
+}
+
+fn poll_until_alive<T>(
+    label: &str,
+    guard: &mut ShellChildGuard,
+    mut check: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    loop {
+        if let Some(val) = check() {
+            return val;
+        }
+        guard.assert_running(label);
         assert!(
             Instant::now() < deadline,
             "timed out after {}s waiting for: {label}",
@@ -991,8 +1091,9 @@ fn two_process_kylver_shell_mounts_bar_tooltip_and_dispatches_modals_workspaces_
     );
 
     let tmp = TempDir::new().expect("create isolated TempDir");
-    let wayland_sock = tmp.path().join("kylver-wp078-wayland.sock");
-    let control_sock = tmp.path().join("kylver-wp078-control.sock");
+    let dirs = IsolatedEnvDirs::create_in(tmp.path());
+    let wayland_sock = dirs.runtime.join("kylver-wp078-wayland.sock");
+    let control_sock = dirs.runtime.join("kylver-wp078-control.sock");
     let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
     let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
 
@@ -1002,7 +1103,10 @@ fn two_process_kylver_shell_mounts_bar_tooltip_and_dispatches_modals_workspaces_
         initial_size: Size::new(1280, 720),
         layouts_dir: Some(layouts_dir),
         workflows_dir: Some(workflows_dir),
-        control_socket: Some(control_sock),
+        control_socket: Some(control_sock.clone()),
+        user_theme_path: Some(dirs.config.join("kylver/theme.toml")),
+        keybinds_path: Some(dirs.config.join("kylver/keybinds.toml")),
+        settings_socket_path: Some(dirs.runtime.join("kylver-settings.sock")),
         shell_ownership: ShellOwnershipMode::Disabled,
         ..CompositorConfig::default()
     };
@@ -1030,20 +1134,21 @@ fn two_process_kylver_shell_mounts_bar_tooltip_and_dispatches_modals_workspaces_
     };
 
     // --- Part A: Default mode with bundled extensions ---
-    let child_default = handle
-        .spawn_trusted_shell(
-            Some(shell_bin.clone()),
-            vec![
-                "--no-watchers".to_owned(),
-                "--extensions-dir".to_owned(),
-                extensions_dir.to_string_lossy().into_owned(),
-            ],
-        )
-        .expect("spawn kylver-shell with bundled extensions");
-    let mut guard_default = ShellChildGuard::new(child_default);
+    let mut guard_default = spawn_isolated_trusted_shell(
+        &handle,
+        &shell_bin,
+        &[
+            "--no-watchers".to_owned(),
+            "--extensions-dir".to_owned(),
+            extensions_dir.to_string_lossy().into_owned(),
+        ],
+        &dirs,
+        &control_sock,
+    );
 
-    let panels: Vec<HeadlessPanelInfo> = poll_until(
+    let panels: Vec<HeadlessPanelInfo> = poll_until_alive(
         "kylver-shell mounts bar:*, bar-tooltip, luau-modal, and hidden luau-hud",
+        &mut guard_default,
         || {
             let panels = handle.shell_panels().ok()?;
             let bar_ok = panels.iter().any(|p| {
@@ -1071,14 +1176,18 @@ fn two_process_kylver_shell_mounts_bar_tooltip_and_dispatches_modals_workspaces_
 
     // `Mod+6` -> switches active workspace to 6.
     send_mod_combo(&handle, false, EVDEV_KEY_6);
-    poll_until("Mod+6 switches active workspace to 6", || {
-        let snap = handle.compositor_snapshot().ok()?;
-        (snap.active_workspace == 6).then_some(())
-    });
+    poll_until_alive(
+        "Mod+6 switches active workspace to 6",
+        &mut guard_default,
+        || {
+            let snap = handle.compositor_snapshot().ok()?;
+            (snap.active_workspace == 6).then_some(())
+        },
+    );
 
     // `Mod+Shift+B` -> hides status bar, second `Mod+Shift+B` restores it.
     send_mod_combo(&handle, true, EVDEV_KEY_B);
-    poll_until("Mod+Shift+B hides bar:*", || {
+    poll_until_alive("Mod+Shift+B hides bar:*", &mut guard_default, || {
         let panels = handle.shell_panels().ok()?;
         panels
             .iter()
@@ -1086,26 +1195,29 @@ fn two_process_kylver_shell_mounts_bar_tooltip_and_dispatches_modals_workspaces_
             .and_then(|p| (!p.visible).then_some(()))
     });
     send_mod_combo(&handle, true, EVDEV_KEY_B);
-    poll_until("second Mod+Shift+B restores bar:*", || {
-        let panels = handle.shell_panels().ok()?;
-        panels
-            .iter()
-            .find(|p| p.panel_id.starts_with("bar:"))
-            .and_then(|p| p.visible.then_some(()))
-    });
+    poll_until_alive(
+        "second Mod+Shift+B restores bar:*",
+        &mut guard_default,
+        || {
+            let panels = handle.shell_panels().ok()?;
+            panels
+                .iter()
+                .find(|p| p.panel_id.starts_with("bar:"))
+                .and_then(|p| p.visible.then_some(()))
+        },
+    );
 
     // `Mod+Shift+P` -> opens `kylver.menu-dialog` in `power` mode with committed Rune frame.
     send_mod_combo(&handle, true, EVDEV_KEY_P);
-    poll_until(
+    let power_frame_seq = poll_until_alive(
         "Mod+Shift+P opens luau-modal (kylver.menu-dialog power mode)",
+        &mut guard_default,
         || {
             let panels = handle.shell_panels().ok()?;
             panels
                 .iter()
                 .find(|p| p.panel_id == "luau-modal")
-                .and_then(|p| {
-                    (p.visible && p.last_frame_seq.is_some_and(|seq| seq >= 1)).then_some(())
-                })
+                .and_then(|p| p.last_frame_seq.filter(|&seq| p.visible && seq >= 1))
         },
     );
 
@@ -1114,7 +1226,7 @@ fn two_process_kylver_shell_mounts_bar_tooltip_and_dispatches_modals_workspaces_
     handle
         .send_key(EVDEV_KEY_ESC, false)
         .expect("release Escape");
-    poll_until("Escape dismisses power modal", || {
+    poll_until_alive("Escape dismisses power modal", &mut guard_default, || {
         let panels = handle.shell_panels().ok()?;
         panels
             .iter()
@@ -1122,32 +1234,42 @@ fn two_process_kylver_shell_mounts_bar_tooltip_and_dispatches_modals_workspaces_
             .and_then(|p| (!p.visible).then_some(()))
     });
 
-    // `Mod+Slash` -> opens `kylver.menu-dialog` in `keybindings` mode with committed Rune frame.
+    // `Mod+Slash` -> opens `kylver.menu-dialog` in `keybindings` mode with a fresh Rune frame.
     send_mod_combo(&handle, false, EVDEV_KEY_SLASH);
-    poll_until(
+    let keybindings_frame_seq = poll_until_alive(
         "Mod+Slash opens luau-modal (kylver.menu-dialog keybindings mode)",
+        &mut guard_default,
         || {
             let panels = handle.shell_panels().ok()?;
             panels
                 .iter()
                 .find(|p| p.panel_id == "luau-modal")
                 .and_then(|p| {
-                    (p.visible && p.last_frame_seq.is_some_and(|seq| seq >= 1)).then_some(())
+                    p.last_frame_seq
+                        .filter(|&seq| p.visible && seq > power_frame_seq)
                 })
         },
+    );
+    assert!(
+        keybindings_frame_seq > power_frame_seq,
+        "keybindings modal must commit a fresh frame seq > power_frame_seq ({power_frame_seq})"
     );
 
     handle.send_key(EVDEV_KEY_ESC, true).expect("press Escape");
     handle
         .send_key(EVDEV_KEY_ESC, false)
         .expect("release Escape");
-    poll_until("Escape dismisses keybindings modal", || {
-        let panels = handle.shell_panels().ok()?;
-        panels
-            .iter()
-            .find(|p| p.panel_id == "luau-modal")
-            .and_then(|p| (!p.visible).then_some(()))
-    });
+    poll_until_alive(
+        "Escape dismisses keybindings modal",
+        &mut guard_default,
+        || {
+            let panels = handle.shell_panels().ok()?;
+            panels
+                .iter()
+                .find(|p| p.panel_id == "luau-modal")
+                .and_then(|p| (!p.visible).then_some(()))
+        },
+    );
 
     guard_default.kill_and_wait();
     poll_until("first kylver-shell disconnects cleanly", || {
@@ -1156,16 +1278,17 @@ fn two_process_kylver_shell_mounts_bar_tooltip_and_dispatches_modals_workspaces_
     });
 
     // --- Part B: `--no-extensions` mode STILL mounts `bar-tooltip` alongside `bar:*` ---
-    let child_no_ext = handle
-        .spawn_trusted_shell(
-            Some(shell_bin),
-            vec!["--no-watchers".to_owned(), "--no-extensions".to_owned()],
-        )
-        .expect("spawn kylver-shell --no-extensions");
-    let mut guard_no_ext = ShellChildGuard::new(child_no_ext);
+    let mut guard_no_ext = spawn_isolated_trusted_shell(
+        &handle,
+        &shell_bin,
+        &["--no-watchers".to_owned(), "--no-extensions".to_owned()],
+        &dirs,
+        &control_sock,
+    );
 
-    let no_ext_panels = poll_until(
+    let no_ext_panels = poll_until_alive(
         "kylver-shell --no-extensions mounts bar:* and bar-tooltip",
+        &mut guard_no_ext,
         || {
             let panels = handle.shell_panels().ok()?;
             let bar_ok = panels.iter().any(|p| {
