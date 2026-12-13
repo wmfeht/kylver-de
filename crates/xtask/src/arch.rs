@@ -635,10 +635,16 @@ check() {
   if command -v rustup >/dev/null 2>&1; then
     export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   fi
+  if [[ -z "${CARGO_HOME:-}" && -n "${HOME:-}" ]]; then
+    export CARGO_HOME="$HOME/.cargo"
+  fi
+  if [[ -z "${RUSTUP_HOME:-}" && -n "${HOME:-}" ]]; then
+    export RUSTUP_HOME="$HOME/.rustup"
+  fi
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
   local tmp_xdg rc=0
   tmp_xdg="$(mktemp -d)"
-  mkdir -p "$tmp_xdg/runtime"
+  mkdir -p "$tmp_xdg/home" "$tmp_xdg/runtime"
   chmod 700 "$tmp_xdg/runtime"
   env \
     -u DISPLAY \
@@ -647,8 +653,12 @@ check() {
     -u HYPRLAND_INSTANCE_SIGNATURE \
     -u SWAYSOCK \
     -u KYLVER_SOCKET \
+    -u XDG_PICTURES_DIR \
+    -u XDG_VIDEOS_DIR \
+    -u BIN_DIR \
     DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/kylver-check-no-bus \
     NO_AT_BRIDGE=1 \
+    HOME="$tmp_xdg/home" \
     XDG_RUNTIME_DIR="$tmp_xdg/runtime" \
     XDG_CONFIG_HOME="$tmp_xdg/config" \
     XDG_DATA_HOME="$tmp_xdg/data" \
@@ -1007,6 +1017,7 @@ impl ArchToolRunner for ProcessArchToolRunner {
     fn run_makepkg(&mut self, work_dir: &Path, args: &[&str]) -> Result<()> {
         let status = match Command::new("makepkg")
             .current_dir(work_dir)
+            .env("PKGDEST", work_dir)
             .args(args)
             .status()
         {
@@ -1092,12 +1103,9 @@ pub fn run_pkg_arch_with_runner(
         validate_arch_repo_name(repo_name)?;
     }
 
-    let repo_root = resolve_repo_root(args.repo_root.as_deref())?;
-    let out_dir = resolve_out_dir(args, &repo_root, env_paths);
-
-    let normalized_repo = resolve_logical_path(&repo_root);
-    let normalized_out = resolve_logical_path(&out_dir);
-    if normalized_out == normalized_repo {
+    let repo_root = resolve_absolute_path(&resolve_repo_root(args.repo_root.as_deref())?)?;
+    let out_dir = resolve_absolute_path(&resolve_out_dir(args, &repo_root, env_paths))?;
+    if out_dir == repo_root {
         bail!(
             "`--out-dir` must not be the repository root itself ({})",
             repo_root.display()
@@ -1174,13 +1182,14 @@ pub fn run_pkg_arch_with_runner(
         if args.makepkg {
             writeln!(
                 out,
-                "[dry-run] Would run: makepkg {} (in {})",
+                "[dry-run] Would run: PKGDEST={} makepkg {} (in {})",
+                out_dir.display(),
                 makepkg_args.join(" "),
                 out_dir.display()
             )?;
             writeln!(
                 out,
-                "[dry-run] Would verify emitted archive matching {ARCH_PKGNAME}-{pkgver}-{}-*.pkg.tar.* via `xtask verify-arch-pkg`",
+                "[dry-run] Would verify emitted archive matching {ARCH_PKGNAME}-{pkgver}-{}-<arch>.pkg.tar.* via `xtask verify-arch-pkg`",
                 args.pkgrel
             )?;
         }
@@ -1188,7 +1197,7 @@ pub fn run_pkg_arch_with_runner(
             let db_path = out_dir.join(format!("{repo_name}.db.tar.gz"));
             writeln!(
                 out,
-                "[dry-run] Would run: repo-add {} <built-or-existing .pkg.tar.*>",
+                "[dry-run] Would verify packages and run: repo-add {} <built-or-existing .pkg.tar.*>",
                 db_path.display()
             )?;
         }
@@ -1234,6 +1243,16 @@ pub fn run_pkg_arch_with_runner(
     writeln!(out, "  install : {}", install_dst_path.display())?;
 
     if args.makepkg {
+        // Remove any stale matching archives (for example from a prior build with a different
+        // `PKGEXT`) so post-build discovery uniquely identifies the freshly built package.
+        let stale_pkgs = find_built_packages(&out_dir, Some((&pkgver, args.pkgrel)))?;
+        for stale in &stale_pkgs {
+            writeln!(out, "Removing stale package archive {}", stale.display())?;
+            fs::remove_file(stale).with_context(|| {
+                format!("remove stale Arch package archive {}", stale.display())
+            })?;
+        }
+
         writeln!(
             out,
             "Running `makepkg {}` in {}...",
@@ -1245,9 +1264,22 @@ pub fn run_pkg_arch_with_runner(
         let built_pkgs = find_built_packages(&out_dir, Some((&pkgver, args.pkgrel)))?;
         if built_pkgs.is_empty() {
             bail!(
-                "`makepkg` succeeded but no built package matching `{ARCH_PKGNAME}-{pkgver}-{}-*.pkg.tar.*` was found in {}",
+                "`makepkg` succeeded but no built package matching `{ARCH_PKGNAME}-{pkgver}-{}-<arch>.pkg.tar.*` was found in {}",
                 args.pkgrel,
                 out_dir.display()
+            );
+        }
+        if built_pkgs.len() != 1 {
+            let found: Vec<String> = built_pkgs
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            bail!(
+                "`makepkg` produced {} matching packages for `{ARCH_PKGNAME}-{pkgver}-{}` in {} (expected exactly 1): {}",
+                built_pkgs.len(),
+                args.pkgrel,
+                out_dir.display(),
+                found.join(", ")
             );
         }
 
@@ -1275,14 +1307,23 @@ pub fn run_pkg_arch_with_runner(
         let existing_pkgs = find_built_packages(&out_dir, None)?;
         if existing_pkgs.is_empty() {
             bail!(
-                "`--repo-name {repo_name}` requested without `--makepkg`, but no built `{ARCH_PKGNAME}-*.pkg.tar.*` archive exists in {} (run with `--makepkg` or build the package first)",
+                "`--repo-name {repo_name}` requested without `--makepkg`, but no built `{ARCH_PKGNAME}-<pkgver>-<pkgrel>-<arch>.pkg.tar.*` archive exists in {} (run with `--makepkg` or build the package first)",
                 out_dir.display()
             );
+        }
+        for pkg in &existing_pkgs {
+            run_verify_arch_pkg(
+                &VerifyArchPkgArgs {
+                    package: pkg.clone(),
+                    repo_root: Some(repo_root.clone()),
+                },
+                out,
+            )?;
         }
         let db_path = out_dir.join(format!("{repo_name}.db.tar.gz"));
         writeln!(
             out,
-            "Updating local pacman repository {} with {} existing package(s)...",
+            "Updating local pacman repository {} with {} verified existing package(s)...",
             db_path.display(),
             existing_pkgs.len()
         )?;
@@ -1317,17 +1358,17 @@ fn build_makepkg_args(args: &PkgArchArgs) -> Vec<&'static str> {
     cmd_args
 }
 
-fn resolve_logical_path(path: &Path) -> PathBuf {
+fn resolve_absolute_path(path: &Path) -> Result<PathBuf> {
     if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
+        return Ok(canon);
     }
 
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
+            .context("resolve current working directory")?
+            .join(path)
     };
 
     // Walk up until we find an existing ancestor to canonicalize (handles symlinks like
@@ -1350,7 +1391,7 @@ fn resolve_logical_path(path: &Path) -> PathBuf {
     for segment in tail.into_iter().rev() {
         base.push(segment);
     }
-    normalize_components(&base)
+    Ok(normalize_components(&base))
 }
 
 fn normalize_components(path: &Path) -> PathBuf {
@@ -1428,8 +1469,8 @@ fn collect_worktree_files(repo_root: &Path, out_dir: &Path) -> Result<Vec<String
         );
     }
 
-    let resolved_repo = resolve_logical_path(repo_root);
-    let resolved_out = resolve_logical_path(out_dir);
+    let resolved_repo = resolve_absolute_path(repo_root)?;
+    let resolved_out = resolve_absolute_path(out_dir)?;
     let excluded_out_rel = resolved_out
         .strip_prefix(&resolved_repo)
         .ok()
@@ -1621,14 +1662,19 @@ fn create_git_archive_tarball(
 // Built Package Discovery
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedPacmanPkgName<'a> {
+    pkgname: &'a str,
+    pkgver: &'a str,
+    pkgrel: &'a str,
+    arch: &'a str,
+}
+
 fn find_built_packages(out_dir: &Path, exact_ver: Option<(&str, u32)>) -> Result<Vec<PathBuf>> {
     let entries = fs::read_dir(out_dir)
         .with_context(|| format!("read Arch output directory {}", out_dir.display()))?;
 
-    let exact_prefix = exact_ver.map(|(ver, rel)| format!("{ARCH_PKGNAME}-{ver}-{rel}-"));
-    let generic_prefix = format!("{ARCH_PKGNAME}-");
-    let debug_prefix = format!("{ARCH_PKGNAME}-debug-");
-
+    let expected_rel = exact_ver.map(|(_, rel)| rel.to_string());
     let mut matches = Vec::new();
     for entry in entries {
         let entry = entry
@@ -1641,35 +1687,83 @@ fn find_built_packages(out_dir: &Path, exact_ver: Option<(&str, u32)>) -> Result
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_pacman_pkg_filename(&name) {
+        let Some(parsed) = parse_pacman_pkg_filename(&name) else {
+            continue;
+        };
+        if parsed.pkgname != ARCH_PKGNAME {
             continue;
         }
-        let prefix_matches = match &exact_prefix {
-            Some(prefix) => name.starts_with(prefix),
-            None => name.starts_with(&generic_prefix) && !name.starts_with(&debug_prefix),
-        };
-        if prefix_matches {
-            matches.push(path);
+        if let (Some((expected_ver, _)), Some(rel_str)) = (exact_ver, expected_rel.as_deref())
+            && (parsed.pkgver != expected_ver || parsed.pkgrel != rel_str)
+        {
+            continue;
         }
+        matches.push(path);
     }
 
     matches.sort();
     Ok(matches)
 }
 
-fn is_pacman_pkg_filename(name: &str) -> bool {
+fn strip_pacman_pkg_ext(name: &str) -> Option<&str> {
     if name.ends_with(".sig") {
+        return None;
+    }
+    let (stem, ext) = name.rsplit_once(".pkg.tar")?;
+    if stem.is_empty()
+        || !matches!(
+            ext,
+            "" | ".zst" | ".xz" | ".gz" | ".bz2" | ".lz4" | ".lzo" | ".lz" | ".Z"
+        )
+    {
+        return None;
+    }
+    Some(stem)
+}
+
+fn is_valid_pacman_pkgrel(pkgrel: &str) -> bool {
+    let mut parts = pkgrel.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    matches!(
-        name.rsplit_once(".pkg.tar"),
-        Some((prefix, ext))
-            if !prefix.is_empty()
-                && matches!(
-                    ext,
-                    "" | ".zst" | ".xz" | ".gz" | ".bz2" | ".lz4" | ".lzo" | ".lz" | ".Z"
-                )
-    )
+    parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_valid_pacman_arch(arch: &str) -> bool {
+    let Some(first) = arch.bytes().next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Strictly parses `<pkgname>-<pkgver>-<pkgrel>-<arch>.pkg.tar*` from the right via
+/// `rsplitn(4, '-')`, rejecting `.sig` files, malformed arch tails containing `-`, and
+/// non-numeric `pkgrel` components.
+fn parse_pacman_pkg_filename(name: &str) -> Option<ParsedPacmanPkgName<'_>> {
+    let stem = strip_pacman_pkg_ext(name)?;
+    let mut parts = stem.rsplitn(4, '-');
+    let arch = parts.next()?;
+    let pkgrel = parts.next()?;
+    let pkgver = parts.next()?;
+    let pkgname = parts.next()?;
+
+    if pkgname.is_empty()
+        || !is_valid_pacman_arch(arch)
+        || !is_valid_pacman_pkgrel(pkgrel)
+        || validate_arch_pkgver(pkgver).is_err()
+    {
+        return None;
+    }
+
+    Some(ParsedPacmanPkgName {
+        pkgname,
+        pkgver,
+        pkgrel,
+        arch,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1837,22 +1931,65 @@ anyhow = { version = "1.0" }
     }
 
     #[test]
-    fn pacman_pkg_filename_matcher_filters_sigs_and_tarballs() {
-        assert!(is_pacman_pkg_filename(
-            "kylver-de-0.1.0-1-x86_64.pkg.tar.zst"
-        ));
-        assert!(is_pacman_pkg_filename(
-            "kylver-de-0.1.0-1-aarch64.pkg.tar.xz"
-        ));
-        assert!(is_pacman_pkg_filename(
-            "kylver-de-0.1.0-1-x86_64.pkg.tar.gz"
-        ));
-        assert!(is_pacman_pkg_filename("kylver-de-0.1.0-1-x86_64.pkg.tar"));
-        assert!(!is_pacman_pkg_filename(
-            "kylver-de-0.1.0-1-x86_64.pkg.tar.zst.sig"
-        ));
-        assert!(!is_pacman_pkg_filename("kylver-de-0.1.0.tar.gz"));
-        assert!(!is_pacman_pkg_filename("kylver-local.db.tar.gz"));
+    fn pacman_pkg_filename_parser_strictly_validates_components() {
+        assert_eq!(
+            parse_pacman_pkg_filename("kylver-de-0.1.0-1-x86_64.pkg.tar.zst"),
+            Some(ParsedPacmanPkgName {
+                pkgname: "kylver-de",
+                pkgver: "0.1.0",
+                pkgrel: "1",
+                arch: "x86_64",
+            })
+        );
+        assert_eq!(
+            parse_pacman_pkg_filename("kylver-de-0.1.0.r42.g1234abc-1.1-aarch64.pkg.tar.xz"),
+            Some(ParsedPacmanPkgName {
+                pkgname: "kylver-de",
+                pkgver: "0.1.0.r42.g1234abc",
+                pkgrel: "1.1",
+                arch: "aarch64",
+            })
+        );
+        assert_eq!(
+            parse_pacman_pkg_filename("kylver-de-0.1.0-1-x86_64.pkg.tar.gz")
+                .map(|parsed| parsed.pkgname),
+            Some("kylver-de")
+        );
+        assert_eq!(
+            parse_pacman_pkg_filename("kylver-de-0.1.0-1-x86_64.pkg.tar")
+                .map(|parsed| parsed.pkgname),
+            Some("kylver-de")
+        );
+
+        // Distinct package names (such as -git or -debug) parse to their real pkgname and therefore
+        // never match `ARCH_PKGNAME` (`kylver-de`).
+        assert_eq!(
+            parse_pacman_pkg_filename("kylver-de-git-0.1.0-1-x86_64.pkg.tar.zst")
+                .map(|parsed| parsed.pkgname),
+            Some("kylver-de-git")
+        );
+        assert_eq!(
+            parse_pacman_pkg_filename("kylver-de-debug-0.1.0-1-x86_64.pkg.tar.zst")
+                .map(|parsed| parsed.pkgname),
+            Some("kylver-de-debug")
+        );
+
+        // Signatures, source tarballs, repo DBs, and malformed arch/pkgrel tails are rejected.
+        for rejected in [
+            "kylver-de-0.1.0-1-x86_64.pkg.tar.zst.sig",
+            "kylver-de-0.1.0.tar.gz",
+            "kylver-local.db.tar.gz",
+            "kylver-de-0.1.0-1-x86_64-extra.pkg.tar.zst",
+            "kylver-de-0.1.0-1-x86-64.pkg.tar.zst",
+            "kylver-de-0.1.0-abc-x86_64.pkg.tar.zst",
+            "kylver-de-0.1.0-1-1234.pkg.tar.zst",
+            "-0.1.0-1-x86_64.pkg.tar.zst",
+        ] {
+            assert!(
+                parse_pacman_pkg_filename(rejected).is_none(),
+                "expected `{rejected}` to be rejected"
+            );
+        }
     }
 
     #[test]

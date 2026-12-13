@@ -889,8 +889,11 @@ fn pkg_arch_worktree_excludes_nested_out_dir_even_when_unignored_and_rerun() {
 
     let run_git = |args: &[&str]| {
         let out = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .arg("-C")
             .arg(&fake_repo)
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .output()
             .expect("run git");
@@ -968,6 +971,183 @@ fn pkg_arch_worktree_excludes_nested_out_dir_even_when_unignored_and_rerun() {
         !members
             .iter()
             .any(|m| m == &format!("{prefix}.git") || m.starts_with(&format!("{prefix}.git/")))
+    );
+}
+
+#[test]
+fn pkg_arch_repo_name_without_makepkg_rejects_broken_existing_pkg_and_ignores_unrelated_files() {
+    let root = repo_root();
+    if !has_git_checkout(&root) || !git_available() {
+        return;
+    }
+
+    let temp = TempDir::new().expect("tempdir");
+    let out_dir = temp.path().join("repo-only-verify");
+    fs::create_dir_all(&out_dir).expect("create out_dir");
+
+    let pkgver = "0.1.0.r88.g1234567".to_owned();
+    let pkgrel = 1;
+
+    // Place a broken `kylver-de` archive (missing `.INSTALL`) into `out_dir`; `--repo-name`
+    // without `--makepkg` MUST reject it via `verify_arch_pkg` before `repo-add` is invoked.
+    let broken_pkg = out_dir.join(format!(
+        "{ARCH_PKGNAME}-{pkgver}-{pkgrel}-x86_64.pkg.tar.gz"
+    ));
+    build_synthetic_arch_pkg(&broken_pkg, &pkgver, pkgrel, false);
+
+    let mut runner = RecordingArchRunner::default();
+    let mut out = Vec::new();
+    let err = run_pkg_arch_with_runner(
+        &PkgArchArgs {
+            out_dir: Some(out_dir.clone()),
+            source_mode: ArchSourceMode::Worktree,
+            pkgver: Some(pkgver.clone()),
+            pkgrel,
+            stage_only: true,
+            makepkg: false,
+            nocheck: false,
+            cleanbuild: false,
+            syncdeps: false,
+            repo_name: Some("kylver-local".to_owned()),
+            dry_run: false,
+            repo_root: Some(root.clone()),
+        },
+        &EnvPaths::default(),
+        &mut runner,
+        &mut out,
+    )
+    .expect_err("broken existing package must fail verify_arch_pkg before repo-add");
+    assert!(err.to_string().contains(".INSTALL"), "err: {err}");
+    assert!(
+        runner.repo_add_calls.is_empty(),
+        "repo-add must not be called for an unverified/broken existing package"
+    );
+
+    // Replace with a valid package alongside unrelated/decoy files (`kylver-de-git-*`,
+    // `kylver-de-debug-*`, `.sig`, malformed `-x86_64-extra.pkg.tar.gz`) AND a stale different
+    // PKGEXT archive (`*.pkg.tar.zst`) for the same version-release.
+    fs::remove_file(&broken_pkg).expect("remove broken pkg");
+    let stale_zst = out_dir.join(format!(
+        "{ARCH_PKGNAME}-{pkgver}-{pkgrel}-x86_64.pkg.tar.zst"
+    ));
+    fs::write(&stale_zst, b"stale-corrupt-zst").expect("write stale zst");
+
+    let decoys = [
+        out_dir.join(format!(
+            "{ARCH_PKGNAME}-git-{pkgver}-{pkgrel}-x86_64.pkg.tar.gz"
+        )),
+        out_dir.join(format!(
+            "{ARCH_PKGNAME}-debug-{pkgver}-{pkgrel}-x86_64.pkg.tar.gz"
+        )),
+        out_dir.join(format!(
+            "{ARCH_PKGNAME}-{pkgver}-{pkgrel}-x86_64.pkg.tar.gz.sig"
+        )),
+        out_dir.join(format!(
+            "{ARCH_PKGNAME}-{pkgver}-{pkgrel}-x86_64-extra.pkg.tar.gz"
+        )),
+    ];
+    for decoy in &decoys {
+        fs::write(decoy, b"not-a-valid-kylver-de-pkg").expect("write decoy file");
+    }
+
+    // Running `--makepkg --repo-name kylver-local` must clean up `stale_zst` before invoking
+    // `makepkg`, ignore all 4 decoy files, verify the single freshly built `.pkg.tar.gz`, and
+    // pass ONLY that archive to `repo-add`.
+    let mut build_runner = RecordingArchRunner {
+        emit_pkg_spec: Some((pkgver.clone(), pkgrel, true)),
+        ..RecordingArchRunner::default()
+    };
+    let mut build_out = Vec::new();
+    run_pkg_arch_with_runner(
+        &PkgArchArgs {
+            out_dir: Some(out_dir.clone()),
+            source_mode: ArchSourceMode::Worktree,
+            pkgver: Some(pkgver.clone()),
+            pkgrel,
+            stage_only: false,
+            makepkg: true,
+            nocheck: false,
+            cleanbuild: false,
+            syncdeps: false,
+            repo_name: Some("kylver-local".to_owned()),
+            dry_run: false,
+            repo_root: Some(root),
+        },
+        &EnvPaths::default(),
+        &mut build_runner,
+        &mut build_out,
+    )
+    .expect("makepkg must clean stale PKGEXT archive and ignore decoy filenames");
+
+    assert!(
+        !stale_zst.exists(),
+        "stale different-PKGEXT archive must be removed before makepkg"
+    );
+    let expected_pkg = out_dir.join(format!(
+        "{ARCH_PKGNAME}-{pkgver}-{pkgrel}-x86_64.pkg.tar.gz"
+    ));
+    assert_eq!(build_runner.repo_add_calls.len(), 1);
+    assert_eq!(build_runner.repo_add_calls[0].1, vec![expected_pkg]);
+    for decoy in &decoys {
+        assert!(decoy.exists(), "unrelated decoy files must not be deleted");
+    }
+}
+
+#[test]
+fn xtask_cli_git_archive_with_relative_out_dir_from_different_cwd_writes_to_caller_cwd() {
+    let root = repo_root();
+    if !has_git_checkout(&root) || !git_available() {
+        return;
+    }
+
+    let caller_temp = TempDir::new().expect("caller cwd tempdir");
+    let rel_out = Path::new("rel-arch-stage");
+    let expected_out = caller_temp.path().join(rel_out);
+    let pkgver = "0.1.0.r12.gabcdef1";
+
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(caller_temp.path())
+        .args([
+            "pkg-arch",
+            "--stage-only",
+            "--source-mode",
+            "git-archive",
+            "--pkgver",
+            pkgver,
+            "--out-dir",
+        ])
+        .arg(rel_out)
+        .arg("--repo-root")
+        .arg(&root)
+        .output()
+        .expect("run xtask pkg-arch --source-mode git-archive with relative --out-dir");
+
+    assert!(
+        output.status.success(),
+        "CLI git-archive with relative --out-dir failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let tarball = expected_out.join(format!("{ARCH_PKGNAME}-{pkgver}.tar.gz"));
+    assert!(
+        tarball.is_file(),
+        "expected tarball under caller cwd at {}",
+        tarball.display()
+    );
+    assert!(expected_out.join("PKGBUILD").is_file());
+    assert!(expected_out.join(".SRCINFO").is_file());
+    assert!(expected_out.join(ARCH_INSTALL_SCRIPTLET).is_file());
+    assert!(
+        !root.join(rel_out).exists(),
+        "relative --out-dir must not be resolved inside repo_root"
+    );
+
+    let members = list_tar_members(&tarball);
+    assert!(
+        members
+            .iter()
+            .any(|m| m == &format!("{ARCH_PKGNAME}-{pkgver}/Cargo.toml"))
     );
 }
 

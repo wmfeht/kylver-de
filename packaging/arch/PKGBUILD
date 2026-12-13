@@ -95,10 +95,16 @@ check() {
   if command -v rustup >/dev/null 2>&1; then
     export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   fi
+  if [[ -z "${CARGO_HOME:-}" && -n "${HOME:-}" ]]; then
+    export CARGO_HOME="$HOME/.cargo"
+  fi
+  if [[ -z "${RUSTUP_HOME:-}" && -n "${HOME:-}" ]]; then
+    export RUSTUP_HOME="$HOME/.rustup"
+  fi
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
   local tmp_xdg rc=0
   tmp_xdg="$(mktemp -d)"
-  mkdir -p "$tmp_xdg/runtime"
+  mkdir -p "$tmp_xdg/home" "$tmp_xdg/runtime"
   chmod 700 "$tmp_xdg/runtime"
   env \
     -u DISPLAY \
@@ -107,8 +113,12 @@ check() {
     -u HYPRLAND_INSTANCE_SIGNATURE \
     -u SWAYSOCK \
     -u KYLVER_SOCKET \
+    -u XDG_PICTURES_DIR \
+    -u XDG_VIDEOS_DIR \
+    -u BIN_DIR \
     DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/kylver-check-no-bus \
     NO_AT_BRIDGE=1 \
+    HOME="$tmp_xdg/home" \
     XDG_RUNTIME_DIR="$tmp_xdg/runtime" \
     XDG_CONFIG_HOME="$tmp_xdg/config" \
     XDG_DATA_HOME="$tmp_xdg/data" \
