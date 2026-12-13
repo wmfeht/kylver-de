@@ -1,0 +1,737 @@
+//! Headless integration tests for the bundled `kylver.emojis` `--!strict` Luau
+//! 480px framed-card Emoji Picker extension and its bundled Unicode CLDR dataset.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use kylver_luau::{
+    ExtensionCapability, ExtensionKind, ExtensionManager, HostBridge, HostError, HostResult,
+    ModalChrome, ModalCtx, ModalKeyPolicy, MonitorCtx, SettingFieldKind, UiCommand, ViewNode,
+    XdgPaths,
+};
+use serde_json::{Value, json};
+
+const CANONICAL_CATEGORIES: [&str; 8] = [
+    "Smileys & Emotion",
+    "People & Body",
+    "Animals & Nature",
+    "Food & Drink",
+    "Travel & Places",
+    "Activities",
+    "Objects",
+    "Symbols & Flags",
+];
+
+#[derive(Debug)]
+struct EmojiMockState {
+    files: BTreeMap<String, String>,
+    allow_real_disk_reads: bool,
+    ui_commands: Vec<UiCommand>,
+    xdg_state_home: String,
+    write_calls: Vec<(String, String)>,
+}
+
+impl Default for EmojiMockState {
+    fn default() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            allow_real_disk_reads: false,
+            ui_commands: Vec::new(),
+            xdg_state_home: "/mock/state".to_owned(),
+            write_calls: Vec::new(),
+        }
+    }
+}
+
+struct EmojiMockBridge {
+    state: Mutex<EmojiMockState>,
+}
+
+impl EmojiMockBridge {
+    fn new(allow_real_disk_reads: bool) -> Self {
+        Self {
+            state: Mutex::new(EmojiMockState {
+                allow_real_disk_reads,
+                ..EmojiMockState::default()
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, EmojiMockState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn insert_file(&self, path: &str, content: &str) {
+        self.lock_state()
+            .files
+            .insert(path.to_owned(), content.to_owned());
+    }
+
+    fn file_text(&self, path: &str) -> Option<String> {
+        self.lock_state().files.get(path).cloned()
+    }
+
+    fn ui_commands(&self) -> Vec<UiCommand> {
+        self.lock_state().ui_commands.clone()
+    }
+
+    fn clear_commands(&self) {
+        self.lock_state().ui_commands.clear();
+    }
+}
+
+impl HostBridge for EmojiMockBridge {
+    fn ui_command(&self, _ext_id: &str, command: UiCommand) -> HostResult<Value> {
+        self.lock_state().ui_commands.push(command);
+        Ok(json!({ "ok": true }))
+    }
+
+    fn fs_exists(&self, _ext_id: &str, path: &str) -> HostResult<bool> {
+        let s = self.lock_state();
+        if s.files.contains_key(path) {
+            return Ok(true);
+        }
+        if s.allow_real_disk_reads {
+            return Ok(Path::new(path).exists());
+        }
+        Ok(false)
+    }
+
+    fn fs_read(&self, _ext_id: &str, path: &str) -> HostResult<String> {
+        let allow_disk = {
+            let s = self.lock_state();
+            if let Some(content) = s.files.get(path) {
+                return Ok(content.clone());
+            }
+            s.allow_real_disk_reads
+        };
+        if allow_disk {
+            std::fs::read_to_string(path).map_err(|e| HostError::OperationFailed(e.to_string()))
+        } else {
+            Err(HostError::NotFound(path.to_owned()))
+        }
+    }
+
+    fn fs_write_atomic(&self, _ext_id: &str, path: &str, data: &[u8]) -> HostResult<()> {
+        let text = String::from_utf8_lossy(data).into_owned();
+        let mut s = self.lock_state();
+        s.files.insert(path.to_owned(), text.clone());
+        s.write_calls.push((path.to_owned(), text));
+        Ok(())
+    }
+
+    fn xdg_paths(&self) -> HostResult<XdgPaths> {
+        let state_home = self.lock_state().xdg_state_home.clone();
+        Ok(XdgPaths {
+            home: "/mock/home".to_owned(),
+            config_home: "/mock/config".to_owned(),
+            state_home,
+            cache_home: "/mock/cache".to_owned(),
+            data_home: "/mock/data".to_owned(),
+            runtime_dir: Some("/mock/run".to_owned()),
+        })
+    }
+}
+
+fn bundled_extensions_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions")
+}
+
+fn bundled_dataset_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/emojis/emojis.json")
+}
+
+fn load_manager(bridge: Arc<EmojiMockBridge>) -> ExtensionManager {
+    let mut mgr = ExtensionManager::with_dirs(
+        bridge as Arc<dyn HostBridge>,
+        Some(bundled_extensions_dir()),
+        None,
+    );
+    let errs = mgr.discover_and_load();
+    assert!(
+        errs.is_empty(),
+        "bundled extensions must load cleanly: {errs:?}"
+    );
+    mgr
+}
+
+fn default_modal_ctx() -> ModalCtx {
+    ModalCtx {
+        monitor_name: "DP-1".to_owned(),
+        monitor_width: 1920,
+        monitor_height: 1080,
+        scale: 1.0,
+        font_scale: 1.0,
+        corner_radius: 10.0,
+        reduce_motion: false,
+        is_light: false,
+        args: json!({}),
+        open_generation: 1,
+    }
+}
+
+fn ipc_state(mgr: &mut ExtensionManager) -> Value {
+    match mgr.on_ipc("emojis", "state", Vec::new()) {
+        Ok(val) => val,
+        Err(err) => panic!("ipc state failed: {err}"),
+    }
+}
+
+fn find_node_by_key<'a>(node: &'a ViewNode, target_key: &str) -> Option<&'a ViewNode> {
+    let key = match node {
+        ViewNode::Row { props, .. }
+        | ViewNode::Col { props, .. }
+        | ViewNode::Stack { props, .. }
+        | ViewNode::Scroll { props, .. }
+        | ViewNode::Grid { props, .. }
+        | ViewNode::Box { props, .. }
+        | ViewNode::Text { props, .. }
+        | ViewNode::Button { props, .. }
+        | ViewNode::BarIconButton { props, .. } => props.events.key.as_deref(),
+        _ => None,
+    };
+    if key == Some(target_key) {
+        return Some(node);
+    }
+    match node {
+        ViewNode::Row { children, .. }
+        | ViewNode::Col { children, .. }
+        | ViewNode::Stack { children, .. }
+        | ViewNode::Scroll { children, .. }
+        | ViewNode::Grid { children, .. }
+        | ViewNode::Box { children, .. } => {
+            for c in children {
+                if let Some(found) = find_node_by_key(c, target_key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn text_at_key<'a>(node: &'a ViewNode, key: &str) -> Option<&'a str> {
+    match find_node_by_key(node, key) {
+        Some(ViewNode::Text { text, .. }) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+#[test]
+fn bundled_emojis_dataset_json_is_valid_complete_and_clean() {
+    let path = bundled_dataset_path();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) => panic!("failed to read {}: {err}", path.display()),
+    };
+
+    assert!(
+        raw.len() >= 100_000 && raw.len() <= 350_000,
+        "dataset byte size should stay compact (~150-300 KB), got {} bytes",
+        raw.len()
+    );
+
+    let parsed: Value = match serde_json::from_str(&raw) {
+        Ok(val) => val,
+        Err(err) => panic!("invalid JSON in {}: {err}", path.display()),
+    };
+    let Some(items) = parsed.as_array() else {
+        panic!("emojis.json root must be a JSON array");
+    };
+    assert!(
+        items.len() >= 800 && items.len() <= 1600,
+        "expected ~800-1500 standard emojis, got {}",
+        items.len()
+    );
+
+    let mut seen_glyphs = BTreeSet::new();
+    let mut category_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            panic!("entry {idx} must be a JSON object");
+        };
+        let glyph = obj.get("glyph").and_then(Value::as_str).unwrap_or("");
+        let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+        let category = obj.get("category").and_then(Value::as_str).unwrap_or("");
+        let Some(keywords) = obj.get("keywords").and_then(Value::as_array) else {
+            panic!("entry {idx} ({name}) missing keywords array");
+        };
+
+        assert!(!glyph.is_empty(), "entry {idx} has empty glyph");
+        assert!(
+            !glyph.contains('\u{FFFD}'),
+            "entry {idx} ({name}) contains replacement char"
+        );
+        assert!(
+            seen_glyphs.insert(glyph.to_owned()),
+            "duplicate glyph found at entry {idx}: {glyph} ({name})"
+        );
+        assert!(!name.is_empty(), "entry {idx} ({glyph}) has empty name");
+        assert!(
+            CANONICAL_CATEGORIES.contains(&category),
+            "entry {idx} ({name}) has non-canonical category '{category}'"
+        );
+        assert!(
+            !keywords.is_empty(),
+            "entry {idx} ({name}) has empty keywords array"
+        );
+        for kw in keywords {
+            let kw_s = kw.as_str().unwrap_or("");
+            assert!(!kw_s.is_empty(), "entry {idx} ({name}) has empty keyword");
+        }
+
+        *category_counts.entry(category.to_owned()).or_insert(0) += 1;
+    }
+
+    for cat in CANONICAL_CATEGORIES {
+        let count = category_counts.get(cat).copied().unwrap_or(0);
+        assert!(
+            count >= 40,
+            "canonical category '{cat}' must be richly populated, got {count}"
+        );
+    }
+}
+
+#[test]
+fn manifest_metadata_capabilities_aliases_and_bar_button() {
+    let bridge = Arc::new(EmojiMockBridge::new(false));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+
+    let Some(manifest) = mgr.extension_manifest("kylver.emojis") else {
+        panic!("kylver.emojis manifest must be loaded");
+    };
+    assert!(manifest.has_kind(ExtensionKind::Bar));
+    assert!(manifest.has_kind(ExtensionKind::Modal));
+    assert!(manifest.has_capability(ExtensionCapability::Fs));
+    assert!(manifest.has_capability(ExtensionCapability::Clipboard));
+    assert!(manifest.has_capability(ExtensionCapability::Ui));
+    assert!(manifest.has_capability(ExtensionCapability::Ipc));
+    assert!(
+        !manifest.has_capability(ExtensionCapability::Process),
+        "kylver.emojis must declare ZERO process capability"
+    );
+
+    let Some(modal) = &manifest.modal else {
+        panic!("kylver.emojis must define [modal] spec");
+    };
+    assert_eq!(modal.width, Some(480.0));
+    assert_eq!(modal.keys, ModalKeyPolicy::Exclusive);
+    assert!(modal.backdrop_dim);
+    assert!(modal.dismiss_on_outside_click);
+    assert!(!modal.dismiss_on_escape);
+    assert_eq!(modal.chrome, ModalChrome::Card);
+    assert!(!modal.preload_on_start);
+
+    for alias in ["emojis", "emoji-picker", "picker.emoji"] {
+        assert_eq!(
+            mgr.resolve_modal_id(alias).as_deref(),
+            Some("kylver.emojis"),
+            "command alias '{alias}' must resolve to kylver.emojis"
+        );
+    }
+
+    let cols_schema = manifest.settings_schema.iter().find(|f| f.key == "columns");
+    assert!(
+        matches!(
+            cols_schema.map(|f| &f.kind),
+            Some(SettingFieldKind::Int {
+                min: Some(4),
+                max: Some(12),
+                step: Some(1),
+                ..
+            })
+        ),
+        "columns setting schema must be int 4..=12 step 1: {cols_schema:?}"
+    );
+    let recents_schema = manifest
+        .settings_schema
+        .iter()
+        .find(|f| f.key == "max_recents");
+    assert!(
+        matches!(
+            recents_schema.map(|f| &f.kind),
+            Some(SettingFieldKind::Int {
+                min: Some(8),
+                max: Some(64),
+                step: Some(4),
+                ..
+            })
+        ),
+        "max_recents setting schema must be int 8..=64 step 4: {recents_schema:?}"
+    );
+
+    // Optional bar icon button renders cleanly and dispatches toggle_modal.
+    let bar_node = match mgr.render_bar("kylver.emojis", &MonitorCtx::default()) {
+        Some(node) => node,
+        None => panic!("kylver.emojis must render bar ViewNode"),
+    };
+    assert!(
+        matches!(bar_node, ViewNode::BarIconButton { .. }),
+        "expected BarIconButton for kylver.emojis bar widget, got {bar_node:?}"
+    );
+    if let Err(err) = mgr.dispatch_action("kylver.emojis", "toggle_modal", Value::Null) {
+        panic!("toggle_modal action failed: {err}");
+    }
+    assert!(bridge.ui_commands().iter().any(|cmd| {
+        matches!(cmd, UiCommand::ToggleModal { modal_id, .. } if modal_id == "kylver.emojis")
+    }));
+}
+
+fn open_emojis_modal(mgr: &mut ExtensionManager, args: Value, ctx: &ModalCtx) {
+    let Some(outcome) = mgr.on_modal_open("kylver.emojis", args, ctx) else {
+        let diag = mgr
+            .list_extensions()
+            .into_iter()
+            .find(|s| s.id == "kylver.emojis");
+        panic!("on_modal_open returned None for kylver.emojis; summary={diag:?}");
+    };
+    assert!(
+        !outcome.cancel,
+        "kylver.emojis must not cancel modal open: {outcome:?}"
+    );
+}
+
+#[test]
+fn loads_real_workspace_dataset_fallback_offline_and_surrogate_json() {
+    let ctx = default_modal_ctx();
+
+    // 1. Real dev workspace dataset (<ctx.dir>/../../data/emojis/emojis.json)
+    let disk_bridge = Arc::new(EmojiMockBridge::new(true));
+    let mut disk_mgr = load_manager(Arc::clone(&disk_bridge));
+    open_emojis_modal(&mut disk_mgr, json!({}), &ctx);
+
+    let st_disk = ipc_state(&mut disk_mgr);
+    let count_disk = st_disk["count"].as_u64().unwrap_or(0);
+    assert!(
+        count_disk >= 800,
+        "expected full workspace dataset (>= 800 emojis), got {st_disk}"
+    );
+    let loaded_path = st_disk["loaded_path"].as_str().unwrap_or("");
+    assert!(
+        loaded_path.ends_with("data/emojis/emojis.json"),
+        "expected dev workspace dataset path, got '{loaded_path}'"
+    );
+
+    // Windowed grid must stay O(1) <= columns * 7 (56 cells) even with 1,500+ emojis.
+    let tree = match disk_mgr.render_modal("kylver.emojis", &ctx) {
+        Some(node) => node,
+        None => panic!("render_modal returned None"),
+    };
+    let Some(ViewNode::Grid { children, .. }) = find_node_by_key(&tree, "emoji-grid") else {
+        panic!("expected emoji-grid node in rendered modal");
+    };
+    assert_eq!(
+        children.len(),
+        56,
+        "windowed 8x7 grid should render exactly 56 cells for large catalogs"
+    );
+
+    // Footer shows focused emoji's glyph, full CLDR name, and cleanly formatted keywords.
+    assert_eq!(text_at_key(&tree, "emoji-footer-glyph"), Some("😀"));
+    assert_eq!(
+        text_at_key(&tree, "emoji-footer-name"),
+        Some("grinning face")
+    );
+    let footer_kw = text_at_key(&tree, "emoji-footer-keywords").unwrap_or("");
+    assert!(
+        !footer_kw.is_empty(),
+        "footer must display keywords for focused emoji"
+    );
+    assert!(
+        !footer_kw.contains('"'),
+        "footer keywords must be cleanly formatted without JSON quotes: {footer_kw}"
+    );
+
+    // 2. Offline fallback when no dataset file exists anywhere
+    let offline_bridge = Arc::new(EmojiMockBridge::new(false));
+    let mut offline_mgr = load_manager(Arc::clone(&offline_bridge));
+    open_emojis_modal(&mut offline_mgr, json!({}), &ctx);
+
+    let st_fallback = ipc_state(&mut offline_mgr);
+    assert_eq!(st_fallback["loaded_path"].as_str(), Some("<fallback>"));
+    let fallback_count = st_fallback["count"].as_u64().unwrap_or(0);
+    assert!(
+        fallback_count >= 32,
+        "built-in fallback must include at least 32 emojis, got {fallback_count}"
+    );
+    let cats: Vec<&str> = st_fallback["categories"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(cats.first().copied(), Some("Recent"));
+    assert_eq!(cats.get(1).copied(), Some("All"));
+    for canon in CANONICAL_CATEGORIES {
+        assert!(
+            cats.contains(&canon),
+            "fallback catalog must cover canonical category '{canon}', got {cats:?}"
+        );
+    }
+
+    // 3. Installed distro data paths (/usr/local/share and /usr/share precedence)
+    offline_bridge.insert_file(
+        "/usr/local/share/kylver/emojis/emojis.json",
+        r#"[{"glyph":"🦊","name":"fox","keywords":["animal","clever"],"category":"Animals & Nature"}]"#,
+    );
+    open_emojis_modal(&mut offline_mgr, json!({}), &ctx);
+    assert_eq!(
+        ipc_state(&mut offline_mgr)["loaded_path"].as_str(),
+        Some("/usr/local/share/kylver/emojis/emojis.json")
+    );
+    assert_eq!(
+        ipc_state(&mut offline_mgr)["selected_glyph"].as_str(),
+        Some("🦊")
+    );
+
+    offline_bridge.insert_file(
+        "/usr/share/kylver/emojis/emojis.json",
+        r#"[{"glyph":"🦉","name":"owl","keywords":["bird","night"],"category":"Animals & Nature"}]"#,
+    );
+    open_emojis_modal(&mut offline_mgr, json!({}), &ctx);
+    assert_eq!(
+        ipc_state(&mut offline_mgr)["loaded_path"].as_str(),
+        Some("/usr/share/kylver/emojis/emojis.json")
+    );
+    assert_eq!(
+        ipc_state(&mut offline_mgr)["selected_glyph"].as_str(),
+        Some("🦉")
+    );
+
+    // 4. Explicit emojis_path with RFC 8259 UTF-16 surrogate pair escapes (\uD83D\uDE80 = 🚀)
+    offline_bridge.insert_file(
+        "/custom/emojis.json",
+        r#"[{"glyph":"\uD83D\uDE80","name":"rocket ship","keywords":["space","launch"],"category":"Travel & Places"}]"#,
+    );
+    open_emojis_modal(
+        &mut offline_mgr,
+        json!({ "emojis_path": "/custom/emojis.json" }),
+        &ctx,
+    );
+    let st_custom = ipc_state(&mut offline_mgr);
+    assert_eq!(
+        st_custom["loaded_path"].as_str(),
+        Some("/custom/emojis.json")
+    );
+    assert_eq!(st_custom["count"].as_u64(), Some(1));
+    assert_eq!(st_custom["selected_glyph"].as_str(), Some("🚀"));
+    assert_eq!(st_custom["selected_name"].as_str(), Some("rocket ship"));
+}
+
+#[test]
+fn cross_category_search_utf8_backspace_and_escape_state_machine() {
+    let bridge = Arc::new(EmojiMockBridge::new(true));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+
+    open_emojis_modal(&mut mgr, json!({ "category": "Animals & Nature" }), &ctx);
+    assert_eq!(
+        ipc_state(&mut mgr)["category"].as_str(),
+        Some("Animals & Nature")
+    );
+
+    // Typing "rocket" while on Animals & Nature filters immediately across ALL categories.
+    for ch in ["r", "o", "c", "k", "e", "t"] {
+        assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": ch, "text": ch })));
+    }
+    let st_search = ipc_state(&mut mgr);
+    assert_eq!(st_search["query"].as_str(), Some("rocket"));
+    assert_eq!(st_search["selected_glyph"].as_str(), Some("🚀"));
+
+    // UTF-8 Backspace pops multi-byte characters cleanly without corrupting strings.
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "e", "text": "é" })));
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "f", "text": "🔥" })));
+    assert_eq!(ipc_state(&mut mgr)["query"].as_str(), Some("rocketé🔥"));
+
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Backspace" })));
+    assert_eq!(ipc_state(&mut mgr)["query"].as_str(), Some("rocketé"));
+
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Backspace" })));
+    assert_eq!(ipc_state(&mut mgr)["query"].as_str(), Some("rocket"));
+    assert_eq!(ipc_state(&mut mgr)["selected_glyph"].as_str(), Some("🚀"));
+
+    // First Escape clears the query and keeps modal open.
+    bridge.clear_commands();
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Escape" })));
+    let st_cleared = ipc_state(&mut mgr);
+    assert_eq!(st_cleared["query"].as_str(), Some(""));
+    assert_eq!(st_cleared["opened"].as_bool(), Some(true));
+    assert!(
+        bridge.ui_commands().is_empty(),
+        "first Escape must clear query without closing modal"
+    );
+
+    // Second Escape closes the modal with reason "escape".
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Escape" })));
+    let st_closed = ipc_state(&mut mgr);
+    assert_eq!(st_closed["opened"].as_bool(), Some(false));
+    assert!(bridge.ui_commands().iter().any(|cmd| {
+        matches!(
+            cmd,
+            UiCommand::CloseModal {
+                modal_id: Some(id),
+                reason: Some(reason)
+            } if id == "kylver.emojis" && reason == "escape"
+        )
+    }));
+}
+
+#[test]
+fn grid_2d_navigation_clamping_and_category_tab_switching() {
+    let bridge = Arc::new(EmojiMockBridge::new(false));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+
+    // Open offline fallback (36 emojis, default 8 columns => 5 rows: 8, 8, 8, 8, 4).
+    open_emojis_modal(&mut mgr, json!({}), &ctx);
+    let st0 = ipc_state(&mut mgr);
+    let total = st0["filtered"].as_u64().unwrap_or(0);
+    assert_eq!(total, 36);
+    assert_eq!(st0["selected"].as_u64(), Some(1));
+
+    // Left at index 1 clamps to 1 (no wrap to end).
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Left" })));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(1));
+
+    // Right twice -> 3; Up on top row clamps at 3 without jumping sideways.
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Right" })));
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Right" })));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(3));
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Up" })));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(3));
+
+    // Down moves by +columns (3 -> 11); Ctrl+J moves down (11 -> 19); Ctrl+K moves up (19 -> 11).
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Down" })));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(11));
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "j", "ctrl": true })));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(19));
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "k", "ctrl": true })));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(11));
+
+    // Ctrl+L moves right (11 -> 12); Ctrl+H moves left (12 -> 11).
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "l", "ctrl": true })));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(12));
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "h", "ctrl": true })));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(11));
+
+    // End jumps to 36; Right at 36 clamps at 36; Down on last row clamps without sliding.
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "End" })));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(36));
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Right" })));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(36));
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Down" })));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(36));
+
+    // Down from ragged second-to-last row col 6 (index 31) clamps to last item (36).
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Home" })));
+    for _ in 0..3 {
+        assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Down" })));
+    }
+    for _ in 0..6 {
+        assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Right" })));
+    }
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(31));
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Down" })));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(36));
+
+    // Tab / Shift+Tab switch categories cleanly.
+    assert_eq!(ipc_state(&mut mgr)["category"].as_str(), Some("All"));
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Tab" })));
+    assert_eq!(
+        ipc_state(&mut mgr)["category"].as_str(),
+        Some("Smileys & Emotion")
+    );
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Tab" })));
+    assert_eq!(
+        ipc_state(&mut mgr)["category"].as_str(),
+        Some("People & Body")
+    );
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Tab", "shift": true })));
+    assert_eq!(
+        ipc_state(&mut mgr)["category"].as_str(),
+        Some("Smileys & Emotion")
+    );
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Tab", "shift": true })));
+    assert_eq!(ipc_state(&mut mgr)["category"].as_str(), Some("All"));
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Tab", "shift": true })));
+    assert_eq!(ipc_state(&mut mgr)["category"].as_str(), Some("Recent"));
+}
+
+#[test]
+fn enter_copies_clipboard_persists_recents_atomically_and_reloads() {
+    let bridge = Arc::new(EmojiMockBridge::new(true));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let recents_path = "/mock/state/kylver/emojis/recents.json";
+
+    // 1. Open, search "crab", press Enter -> copies 🦀, saves recents, closes with "apply".
+    open_emojis_modal(&mut mgr, json!({}), &ctx);
+    for ch in ["c", "r", "a", "b"] {
+        assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": ch, "text": ch })));
+    }
+    assert_eq!(ipc_state(&mut mgr)["selected_glyph"].as_str(), Some("🦀"));
+
+    bridge.clear_commands();
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Enter" })));
+
+    let cmds = bridge.ui_commands();
+    assert!(
+        cmds.iter()
+            .any(|cmd| matches!(cmd, UiCommand::ClipboardCopy { text } if text == "🦀")),
+        "Enter must copy selected glyph via shell.clipboard.copy: {cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|cmd| {
+            matches!(
+                cmd,
+                UiCommand::CloseModal {
+                    modal_id: Some(id),
+                    reason: Some(reason)
+                } if id == "kylver.emojis" && reason == "apply"
+            )
+        }),
+        "Enter must close modal with reason 'apply': {cmds:?}"
+    );
+    assert_eq!(
+        bridge.file_text(recents_path).as_deref(),
+        Some("[\"🦀\"]"),
+        "recents must be atomically persisted to <state_home>/kylver/emojis/recents.json"
+    );
+
+    // 2. Select 🚀 via click action, then re-select 🦀 -> MRU deduplicated order ["🦀", "🚀"].
+    open_emojis_modal(&mut mgr, json!({ "query": "rocket" }), &ctx);
+    bridge.clear_commands();
+    if let Err(err) = mgr.dispatch_action("kylver.emojis", "select_emoji", json!({ "index": 1 })) {
+        panic!("select_emoji action failed: {err}");
+    }
+    assert!(
+        bridge
+            .ui_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, UiCommand::ClipboardCopy { text } if text == "🚀"))
+    );
+    assert_eq!(
+        bridge.file_text(recents_path).as_deref(),
+        Some("[\"🚀\",\"🦀\"]")
+    );
+
+    open_emojis_modal(&mut mgr, json!({ "query": "crab" }), &ctx);
+    assert!(mgr.on_modal_key("kylver.emojis", json!({ "key": "Enter" })));
+    assert_eq!(
+        bridge.file_text(recents_path).as_deref(),
+        Some("[\"🦀\",\"🚀\"]")
+    );
+
+    // 3. Reload into a brand-new ExtensionManager sharing the same mock FS -> recents persist!
+    let mut fresh_mgr = load_manager(Arc::clone(&bridge));
+    open_emojis_modal(&mut fresh_mgr, json!({ "category": "Recent" }), &ctx);
+    let st_reloaded = ipc_state(&mut fresh_mgr);
+    assert_eq!(st_reloaded["category"].as_str(), Some("Recent"));
+    assert_eq!(st_reloaded["filtered"].as_u64(), Some(2));
+    assert_eq!(st_reloaded["selected_glyph"].as_str(), Some("🦀"));
+    assert_eq!(st_reloaded["recents"], json!(["🦀", "🚀"]));
+}
