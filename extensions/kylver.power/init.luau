@@ -11,6 +11,51 @@ local PROFILE_ORDER = { "power-saver", "balanced", "performance" }
 
 local M = {}
 
+local function apply_capabilities(state: PowerState, caps: any)
+	if type(caps) ~= "table" then
+		return
+	end
+	if type(caps.can_suspend) == "boolean" then
+		state.capabilities.can_suspend = caps.can_suspend
+	end
+	if type(caps.can_reboot) == "boolean" then
+		state.capabilities.can_reboot = caps.can_reboot
+	end
+	if type(caps.can_poweroff) == "boolean" then
+		state.capabilities.can_poweroff = caps.can_poweroff
+	end
+end
+
+local function normalize_session_action(raw: any): SessionPowerAction?
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local lower = string.lower(raw)
+	if lower == "lock" then
+		return "lock"
+	elseif lower == "suspend" then
+		return "suspend"
+	elseif lower == "logout" then
+		return "logout"
+	elseif lower == "reboot" then
+		return "reboot"
+	elseif lower == "shutdown" then
+		return "shutdown"
+	end
+	return nil
+end
+
+local function is_session_action_allowed(state: PowerState, action: SessionPowerAction): boolean
+	if action == "suspend" then
+		return state.capabilities.can_suspend == true
+	elseif action == "reboot" then
+		return state.capabilities.can_reboot == true
+	elseif action == "shutdown" then
+		return state.capabilities.can_poweroff == true
+	end
+	return true
+end
+
 local function apply_power_snapshot(state: PowerState, snap: any)
 	if type(snap) ~= "table" then
 		return
@@ -82,6 +127,16 @@ local function apply_power_snapshot(state: PowerState, snap: any)
 			state.profiles = snap.power_profiles.profiles
 		end
 	end
+	if type(snap.capabilities) == "table" then
+		apply_capabilities(state, snap.capabilities)
+	end
+end
+
+local function refresh_capabilities(state: PowerState)
+	local ok_caps, caps = pcall(shell.power.capabilities)
+	if ok_caps and type(caps) == "table" then
+		apply_capabilities(state, caps)
+	end
 end
 
 local function refresh_power(state: PowerState)
@@ -100,6 +155,27 @@ local function refresh_power(state: PowerState)
 	if ok_list and type(list) == "table" and #list > 0 then
 		state.profiles = list
 		state.profiles_available = true
+	end
+
+	refresh_capabilities(state)
+end
+
+local function sync_toggle_panel(state: PowerState, monitor: string?)
+	local ok_t, res = pcall(shell.ui.toggle_panel, EXT_ID, monitor)
+	local next_open = not state.panel_open
+	if ok_t and type(res) == "table" then
+		local res_tbl: { [string]: any } = res :: any
+		if type(res_tbl.visible) == "boolean" then
+			next_open = res_tbl.visible
+		end
+	end
+	if next_open then
+		state.panel_open = true
+		state.panel_open_by_monitor[monitor or "primary"] = true
+		refresh_power(state)
+	else
+		state.panel_open = false
+		state.panel_open_by_monitor = {}
 	end
 end
 
@@ -138,6 +214,11 @@ function M.init(ctx: InitCtx): PowerState
 		top_up_once = false,
 		usage_24h = {},
 		hovered_bucket_idx = nil,
+		capabilities = {
+			can_suspend = true,
+			can_reboot = true,
+			can_poweroff = true,
+		},
 		panel_open = false,
 		panel_open_by_monitor = {},
 	}
@@ -156,6 +237,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 	local mon = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
 		then monitor_ctx.monitor_name
 		else "primary"
+	local was_open = state.panel_open
 	local mon_open = monitor_ctx.panel_open == true
 	state.panel_open_by_monitor[mon] = mon_open
 	local any_open = false
@@ -166,6 +248,9 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 		end
 	end
 	state.panel_open = any_open
+	if any_open and not was_open then
+		refresh_capabilities(state)
+	end
 
 	if not state.battery.is_present then
 		return ui.bar_icon_button({
@@ -235,6 +320,7 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 end
 
 function M.render_panel(state: PowerState, panel_ctx: PanelCtx): ViewNode
+	refresh_capabilities(state)
 	return Panel.render(state, panel_ctx)
 end
 
@@ -243,17 +329,7 @@ function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
 
 	if action_id == "toggle_panel" then
 		local monitor: string? = if type(p.monitor) == "string" and p.monitor ~= "" then p.monitor else nil
-		if state.panel_open then
-			state.panel_open = false
-			state.panel_open_by_monitor = {}
-		else
-			state.panel_open = true
-			state.panel_open_by_monitor[monitor or "primary"] = true
-		end
-		pcall(shell.ui.toggle_panel, EXT_ID, monitor)
-		if state.panel_open then
-			refresh_power(state)
-		end
+		sync_toggle_panel(state, monitor)
 	elseif action_id == "toggle_show_percentage" then
 		state.show_percentage = not state.show_percentage
 		local ok, updated = pcall(shell.config.update_self, { show_percentage = state.show_percentage })
@@ -292,6 +368,15 @@ function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
 		local prof = if type(payload) == "table" then (p.value or p.selected or p.profile) else payload
 		if type(prof) == "string" and prof ~= "" then
 			set_profile(state, prof)
+		end
+	elseif action_id == "session_action" then
+		local raw_action: any = if type(payload) == "table" then (p.action or p.value) else payload
+		local action = normalize_session_action(raw_action)
+		if action ~= nil and is_session_action_allowed(state, action) then
+			state.panel_open = false
+			state.panel_open_by_monitor = {}
+			pcall(shell.ui.close_panel, EXT_ID)
+			pcall(shell.power.session_action, action, false)
 		end
 	elseif action_id == "chart_hover" then
 		if type(p.index) == "number" then
@@ -359,17 +444,7 @@ function M.on_ipc(state: PowerState, action: string, args: { JsonValue }): JsonV
 			show_percentage = state.show_percentage,
 		}
 	elseif action == "toggle" then
-		if state.panel_open then
-			state.panel_open = false
-			state.panel_open_by_monitor = {}
-		else
-			state.panel_open = true
-			state.panel_open_by_monitor["primary"] = true
-		end
-		pcall(shell.ui.toggle_panel, EXT_ID)
-		if state.panel_open then
-			refresh_power(state)
-		end
+		sync_toggle_panel(state, nil)
 		return { open = state.panel_open }
 	elseif action == "profile" and type(args[1]) == "string" then
 		set_profile(state, args[1])

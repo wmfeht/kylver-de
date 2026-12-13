@@ -30,7 +30,7 @@ pub use state::{
     RELOAD_THEME_ITEM_ID, START_MENU_HEIGHT, START_MENU_ID, START_MENU_SLICES, START_MENU_WIDTH,
     SearchRow, SearchSection, StartMenuState, TreeRow, TreeRowKind, ViewMode,
     alt_digit_to_pin_index, monogram_for, panel_size, physical_digit_to_pin_index, pinned_tile_key,
-    row_element_key, tree_row_key,
+    row_element_key, session_power_action_for, tree_row_key,
 };
 pub use view::{component_view, view};
 
@@ -199,15 +199,17 @@ mod tests {
     use kylver_kit::look::KylverLook;
     use kylver_protocol::shm_ring::ShmRingReader;
     use kylver_services::launcher::{
-        AppBadge, DesktopApp, LauncherSnapshot, OpenWindowEntry, PinStore, RecentFile,
-        build_kylver_menu_tree,
+        AppBadge, DesktopApp, LauncherSnapshot, OpenWindowEntry, PinStore, PowerActionKind,
+        RecentFile, build_kylver_menu_tree,
     };
-    use kylver_services::{LauncherConfig, LauncherLayout, ServiceHub, ServiceSlice};
+    use kylver_services::{
+        LauncherConfig, LauncherLayout, ServiceHub, ServiceSlice, SessionPowerAction,
+    };
     use kylver_shell_core::{
         ComponentPanelDriver, CpuPanelRuntime, KeyboardMode, PanelDriver, PanelRole, ShellAction,
         ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer,
     };
-    use rune::{FontSmoothing, Key, KeyEvent, Mods, PointerButton, PointerPress};
+    use rune::{FontSmoothing, Key, KeyEvent, KeyModifierState, Mods, PointerButton, PointerPress};
 
     use super::*;
 
@@ -652,7 +654,7 @@ mod tests {
             vec![ShellAction::HidePanel(START_MENU_ID.to_owned())]
         );
 
-        // Power route & Logout action dispatches QuitSession.
+        // Power route & Logout action dispatches RequestSessionAction (confirm required).
         let _ = panel
             .on_command("show", &["power".to_owned()], &dispatcher)
             .expect("show power");
@@ -675,26 +677,241 @@ mod tests {
             .inspect_state(|s| s.drain_actions(&dispatcher));
         assert_eq!(
             drain_rx(&rx),
-            vec![ShellAction::HideLauncher, ShellAction::QuitSession]
+            vec![
+                ShellAction::HideLauncher,
+                ShellAction::RequestSessionAction {
+                    action: SessionPowerAction::Logout,
+                    skip_confirm: false,
+                },
+            ]
         );
     }
 
     #[test]
-    fn footer_logout_power_action_dismisses_and_emits_quit_session() {
-        let mut state = StartMenuState::new(
-            KylverLook::default(),
-            fixture_launcher(),
-            LauncherConfig::default(),
+    fn power_actions_emit_request_session_action_for_all_five_variants_without_subprocesses() {
+        let expected = [
+            (PowerActionKind::Lock, SessionPowerAction::Lock, true),
+            (PowerActionKind::Logout, SessionPowerAction::Logout, false),
+            (PowerActionKind::Suspend, SessionPowerAction::Suspend, false),
+            (PowerActionKind::Reboot, SessionPowerAction::Reboot, false),
+            (
+                PowerActionKind::Shutdown,
+                SessionPowerAction::Shutdown,
+                false,
+            ),
+        ];
+
+        for (kind, session_action, expected_skip_confirm) in expected {
+            let mut state = StartMenuState::new(
+                KylverLook::default(),
+                fixture_launcher(),
+                LauncherConfig::default(),
+            );
+            state.on_show();
+            assert!(state.visible);
+
+            state.trigger_power_action(kind, None);
+
+            assert!(!state.visible);
+            let actions = state.take_actions();
+            assert!(
+                !actions.iter().any(|a| matches!(
+                    a,
+                    ShellAction::LaunchApp { program, .. }
+                        if program == "systemctl" || program == "loginctl"
+                )),
+                "StartMenu must never spawn systemctl/loginctl for {kind:?}: {actions:?}"
+            );
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, ShellAction::Quit | ShellAction::QuitSession)),
+                "StartMenu must never emit bare Quit/QuitSession for {kind:?}: {actions:?}"
+            );
+            assert_eq!(
+                actions,
+                vec![
+                    ShellAction::HideLauncher,
+                    ShellAction::RequestSessionAction {
+                        action: session_action,
+                        skip_confirm: expected_skip_confirm,
+                    },
+                ],
+                "unexpected actions for {kind:?}"
+            );
+        }
+
+        // Explicit skip_confirm = true bypasses confirmation for destructive actions.
+        for (kind, session_action) in [
+            (PowerActionKind::Logout, SessionPowerAction::Logout),
+            (PowerActionKind::Suspend, SessionPowerAction::Suspend),
+            (PowerActionKind::Reboot, SessionPowerAction::Reboot),
+            (PowerActionKind::Shutdown, SessionPowerAction::Shutdown),
+        ] {
+            let mut state = StartMenuState::new(
+                KylverLook::default(),
+                fixture_launcher(),
+                LauncherConfig::default(),
+            );
+            state.on_show();
+            state.trigger_power_action_with_confirm(kind, true, None);
+            assert_eq!(
+                state.take_actions(),
+                vec![
+                    ShellAction::HideLauncher,
+                    ShellAction::RequestSessionAction {
+                        action: session_action,
+                        skip_confirm: true,
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn power_route_shift_enter_bypasses_confirmation_and_plain_enter_confirms() {
+        let (mut panel, dispatcher, rx) = fixture_panel(LauncherLayout::StartMenu);
+        panel.on_keyboard_enter();
+
+        // Open power route and select Reboot.
+        let _ = panel
+            .on_command("show", &["power".to_owned()], &dispatcher)
+            .expect("show power");
+        let _ = drain_rx(&rx);
+        let _ = panel.step_frame(0.0, &dispatcher).expect("frame");
+
+        let reboot_idx = panel
+            .cpu_runtime()
+            .runtime()
+            .state
+            .browse_rows
+            .iter()
+            .position(|r| r.item_id == "session.reboot")
+            .expect("reboot item");
+
+        // Plain Enter -> RequestSessionAction { action: Reboot, skip_confirm: false }.
+        panel.cpu_runtime_mut().update_state(|s, _tx| {
+            s.browse_selected = reboot_idx;
+            true
+        });
+        send_key(
+            &mut panel,
+            key_code(Key::Enter, Mods::default()),
+            &dispatcher,
         );
-        state.on_show();
-        assert!(state.visible);
-
-        state.trigger_power_action(kylver_services::launcher::PowerActionKind::Logout, None);
-
-        assert!(!state.visible);
         assert_eq!(
-            state.take_actions(),
-            vec![ShellAction::HideLauncher, ShellAction::QuitSession]
+            drain_rx(&rx),
+            vec![
+                ShellAction::HideLauncher,
+                ShellAction::RequestSessionAction {
+                    action: SessionPowerAction::Reboot,
+                    skip_confirm: false,
+                },
+            ]
+        );
+
+        // Re-open power route and press Shift+Enter -> skip_confirm: true.
+        let _ = panel
+            .on_command("show", &["power".to_owned()], &dispatcher)
+            .expect("re-show power");
+        let _ = drain_rx(&rx);
+        let _ = panel.step_frame(0.0, &dispatcher).expect("frame");
+        panel.cpu_runtime_mut().update_state(|s, _tx| {
+            s.browse_selected = reboot_idx;
+            true
+        });
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        send_key(&mut panel, key_code(Key::Enter, shift), &dispatcher);
+        assert_eq!(
+            drain_rx(&rx),
+            vec![
+                ShellAction::HideLauncher,
+                ShellAction::RequestSessionAction {
+                    action: SessionPowerAction::Reboot,
+                    skip_confirm: true,
+                },
+            ]
+        );
+
+        // Shift-click on footer power button (Shut Down) bypasses confirmation end-to-end via
+        // PanelDriver::on_modifiers -> Rune PhysicalInput::Modifiers -> tx.mods().shift.
+        panel.set_visible(true);
+        let _ = panel.step_frame(0.0, &dispatcher).expect("frame");
+        panel.on_modifiers(shift, KeyModifierState::default());
+        let (sx, sy) = panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-power-4")
+            .expect("shutdown footer button laid out");
+        panel.on_pointer_move(sx, sy);
+        panel.on_pointer_button(sx, sy, PointerButton::Primary, true);
+        panel.on_pointer_button(sx, sy, PointerButton::Primary, false);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("after shift shutdown click");
+        assert_eq!(
+            drain_rx(&rx),
+            vec![
+                ShellAction::HideLauncher,
+                ShellAction::RequestSessionAction {
+                    action: SessionPowerAction::Shutdown,
+                    skip_confirm: true,
+                },
+            ]
+        );
+
+        // Clearing Shift modifier restores default confirmation (skip_confirm: false).
+        panel.set_visible(true);
+        let _ = panel.step_frame(0.0, &dispatcher).expect("frame");
+        panel.on_modifiers(Mods::default(), KeyModifierState::default());
+        panel.on_pointer_move(sx, sy);
+        panel.on_pointer_button(sx, sy, PointerButton::Primary, true);
+        panel.on_pointer_button(sx, sy, PointerButton::Primary, false);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("after plain shutdown click");
+        assert_eq!(
+            drain_rx(&rx),
+            vec![
+                ShellAction::HideLauncher,
+                ShellAction::RequestSessionAction {
+                    action: SessionPowerAction::Shutdown,
+                    skip_confirm: false,
+                },
+            ]
+        );
+
+        // Shift-click on a Browse power row (Reboot) also bypasses confirmation.
+        let _ = panel
+            .on_command("show", &["power".to_owned()], &dispatcher)
+            .expect("re-show power for browse shift-click");
+        let _ = drain_rx(&rx);
+        let _ = panel.step_frame(0.0, &dispatcher).expect("frame");
+        let reboot_key = row_element_key(reboot_idx);
+        let (rx_pos, ry_pos) = panel
+            .cpu_runtime()
+            .runtime()
+            .find(&reboot_key)
+            .expect("reboot browse row laid out");
+        panel.on_modifiers(shift, KeyModifierState::default());
+        panel.on_pointer_move(rx_pos, ry_pos);
+        panel.on_pointer_button(rx_pos, ry_pos, PointerButton::Primary, true);
+        panel.on_pointer_button(rx_pos, ry_pos, PointerButton::Primary, false);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("after shift-click on reboot row");
+        assert_eq!(
+            drain_rx(&rx),
+            vec![
+                ShellAction::HideLauncher,
+                ShellAction::RequestSessionAction {
+                    action: SessionPowerAction::Reboot,
+                    skip_confirm: true,
+                },
+            ]
         );
     }
 

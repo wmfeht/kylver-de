@@ -352,8 +352,10 @@ impl<S: 'static> CpuPanelRuntime<S> {
         handled
     }
 
-    /// Updates Rune's extended keyboard modifier and lock state.
-    pub fn set_modifiers(&mut self, _mods: Mods, mod_state: KeyModifierState) {
+    /// Updates Rune's held keyboard modifiers and extended lock state.
+    pub fn set_modifiers(&mut self, mods: Mods, mod_state: KeyModifierState) {
+        self.runtime
+            .physical_input(rune::PhysicalInput::Modifiers(mods));
         self.runtime.set_key_modifier_state(mod_state);
     }
 

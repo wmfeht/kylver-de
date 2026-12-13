@@ -13,8 +13,8 @@ use kylver_services::launcher::{
     RowSection,
 };
 use kylver_services::{
-    BarPosition, LauncherConfig, LauncherLayout, PinnedLayout, ServiceSlice, ShellSnapshot,
-    SliceRevisions,
+    BarPosition, LauncherConfig, LauncherLayout, PinnedLayout, ServiceSlice, SessionPowerAction,
+    ShellSnapshot, SliceRevisions,
 };
 use kylver_shell_core::{
     DEFAULT_LAUNCHER_PANEL_ID, KeyboardMode, ShellAction, ShellDispatcher, SurfaceContext,
@@ -273,6 +273,18 @@ pub const FOOTER_POWER_ACTIONS: &[FooterPowerAction] = &[
         danger: true,
     },
 ];
+
+/// Converts a launcher [`PowerActionKind`] into the canonical [`SessionPowerAction`].
+#[must_use]
+pub const fn session_power_action_for(action: PowerActionKind) -> SessionPowerAction {
+    match action {
+        PowerActionKind::Lock => SessionPowerAction::Lock,
+        PowerActionKind::Logout => SessionPowerAction::Logout,
+        PowerActionKind::Suspend => SessionPowerAction::Suspend,
+        PowerActionKind::Reboot => SessionPowerAction::Reboot,
+        PowerActionKind::Shutdown => SessionPowerAction::Shutdown,
+    }
+}
 
 /// Complete reactive state owned by Kylver's Rune Start Menu runtime.
 pub struct StartMenuState {
@@ -1619,21 +1631,44 @@ impl StartMenuState {
 
     /// Activates the currently selected item in Search, Home, or Browse mode.
     pub fn activate_selected(&mut self, tx: Option<&mut Tx>) {
+        self.activate_selected_with_confirm(false, tx);
+    }
+
+    /// Activates the currently selected item in Search, Home, or Browse mode, forwarding
+    /// `skip_confirm` (`true` for `Shift+Enter`) to any triggered session/power action.
+    pub fn activate_selected_with_confirm(&mut self, skip_confirm: bool, tx: Option<&mut Tx>) {
         if self.is_searching() {
-            self.activate_search_index(self.search_selected, tx);
+            self.activate_search_index_with_confirm(self.search_selected, skip_confirm, tx);
             return;
         }
         match &self.mode {
             ViewMode::Home => match self.home_focus {
-                HomeFocus::Menu => self.activate_tree_row(self.tree_selected, tx),
-                HomeFocus::Pinned => self.activate_pinned_tile(self.pinned_selected, tx),
+                HomeFocus::Menu => {
+                    self.activate_tree_row_with_confirm(self.tree_selected, skip_confirm, tx);
+                }
+                HomeFocus::Pinned => {
+                    self.activate_pinned_tile_with_confirm(self.pinned_selected, skip_confirm, tx);
+                }
             },
-            ViewMode::Browse { .. } => self.activate_browse_index(self.browse_selected, tx),
+            ViewMode::Browse { .. } => {
+                self.activate_browse_index_with_confirm(self.browse_selected, skip_confirm, tx);
+            }
         }
     }
 
     /// Activates a row in the Home left-column menu tree.
     pub fn activate_tree_row(&mut self, idx: usize, tx: Option<&mut Tx>) {
+        self.activate_tree_row_with_confirm(idx, false, tx);
+    }
+
+    /// Activates a row in the Home left-column menu tree, forwarding `skip_confirm` to any
+    /// triggered session/power action.
+    pub fn activate_tree_row_with_confirm(
+        &mut self,
+        idx: usize,
+        skip_confirm: bool,
+        tx: Option<&mut Tx>,
+    ) {
         let Some(row) = self.tree_rows.get(idx).cloned() else {
             return;
         };
@@ -1666,21 +1701,43 @@ impl StartMenuState {
                     }
                     return;
                 }
-                self.execute_launcher_action(&row.item_id, &row.action_kind, tx);
+                self.execute_launcher_action(&row.item_id, &row.action_kind, skip_confirm, tx);
             }
         }
     }
 
     /// Activates the pinned quick-launch tile at `idx` (`0..=8` correspond to `Alt+1..9`).
     pub fn activate_pinned_tile(&mut self, idx: usize, tx: Option<&mut Tx>) {
+        self.activate_pinned_tile_with_confirm(idx, false, tx);
+    }
+
+    /// Activates the pinned quick-launch tile at `idx`, forwarding `skip_confirm` to any
+    /// triggered session/power action.
+    pub fn activate_pinned_tile_with_confirm(
+        &mut self,
+        idx: usize,
+        skip_confirm: bool,
+        tx: Option<&mut Tx>,
+    ) {
         let Some(tile) = self.pinned_tiles.get(idx).cloned() else {
             return;
         };
-        self.activate_item_by_id(&tile.item_id, tx);
+        self.activate_item_by_id_with_confirm(&tile.item_id, skip_confirm, tx);
     }
 
     /// Activates any item in [`MenuTree`] by its `item_id`.
     pub fn activate_item_by_id(&mut self, item_id: &str, tx: Option<&mut Tx>) {
+        self.activate_item_by_id_with_confirm(item_id, false, tx);
+    }
+
+    /// Activates any item in [`MenuTree`] by its `item_id`, forwarding `skip_confirm` to any
+    /// triggered session/power action.
+    pub fn activate_item_by_id_with_confirm(
+        &mut self,
+        item_id: &str,
+        skip_confirm: bool,
+        tx: Option<&mut Tx>,
+    ) {
         if item_id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
             return;
@@ -1694,26 +1751,48 @@ impl StartMenuState {
             self.open_route(&target, tx);
             return;
         }
-        self.execute_launcher_action(&entry.id, &entry.action_kind, tx);
+        self.execute_launcher_action(&entry.id, &entry.action_kind, skip_confirm, tx);
     }
 
     /// Activates a row in the [`ViewMode::Browse`] list.
     pub fn activate_browse_index(&mut self, idx: usize, tx: Option<&mut Tx>) {
+        self.activate_browse_index_with_confirm(idx, false, tx);
+    }
+
+    /// Activates a row in the [`ViewMode::Browse`] list, forwarding `skip_confirm` to any
+    /// triggered session/power action.
+    pub fn activate_browse_index_with_confirm(
+        &mut self,
+        idx: usize,
+        skip_confirm: bool,
+        tx: Option<&mut Tx>,
+    ) {
         let Some(row) = self.browse_rows.get(idx).cloned() else {
             return;
         };
-        self.activate_display_row(&row, tx);
+        self.activate_display_row(&row, skip_confirm, tx);
     }
 
     /// Activates a row in the full-width ranked search list.
     pub fn activate_search_index(&mut self, idx: usize, tx: Option<&mut Tx>) {
+        self.activate_search_index_with_confirm(idx, false, tx);
+    }
+
+    /// Activates a row in the full-width ranked search list, forwarding `skip_confirm` to any
+    /// triggered session/power action.
+    pub fn activate_search_index_with_confirm(
+        &mut self,
+        idx: usize,
+        skip_confirm: bool,
+        tx: Option<&mut Tx>,
+    ) {
         let Some(entry) = self.search_rows.get(idx).cloned() else {
             return;
         };
-        self.activate_display_row(&entry.row, tx);
+        self.activate_display_row(&entry.row, skip_confirm, tx);
     }
 
-    fn activate_display_row(&mut self, row: &DisplayRow, tx: Option<&mut Tx>) {
+    fn activate_display_row(&mut self, row: &DisplayRow, skip_confirm: bool, tx: Option<&mut Tx>) {
         self.context_menu = None;
         if row.item_id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
@@ -1740,49 +1819,34 @@ impl StartMenuState {
             }
             return;
         }
-        self.execute_launcher_action(&row.item_id, &row.action_kind, tx);
+        self.execute_launcher_action(&row.item_id, &row.action_kind, skip_confirm, tx);
     }
 
-    /// Triggers a session/power action by [`PowerActionKind`].
+    /// Triggers a session/power action by [`PowerActionKind`], routing destructive actions
+    /// (`Logout`, `Suspend`, `Reboot`, `Shutdown`) through the unified confirmation prompt and
+    /// executing `Lock` immediately.
     pub fn trigger_power_action(&mut self, action: PowerActionKind, tx: Option<&mut Tx>) {
-        match action {
-            PowerActionKind::Logout => {
-                self.dismiss(tx);
-                self.queue_action(ShellAction::QuitSession);
-            }
-            PowerActionKind::Lock => {
-                self.queue_action(ShellAction::LaunchApp {
-                    program: "loginctl".to_owned(),
-                    args: vec!["lock-session".to_owned()],
-                    terminal: false,
-                });
-                self.dismiss(tx);
-            }
-            PowerActionKind::Suspend => {
-                self.queue_action(ShellAction::LaunchApp {
-                    program: "systemctl".to_owned(),
-                    args: vec!["suspend".to_owned()],
-                    terminal: false,
-                });
-                self.dismiss(tx);
-            }
-            PowerActionKind::Reboot => {
-                self.queue_action(ShellAction::LaunchApp {
-                    program: "systemctl".to_owned(),
-                    args: vec!["reboot".to_owned()],
-                    terminal: false,
-                });
-                self.dismiss(tx);
-            }
-            PowerActionKind::Shutdown => {
-                self.queue_action(ShellAction::LaunchApp {
-                    program: "systemctl".to_owned(),
-                    args: vec!["poweroff".to_owned()],
-                    terminal: false,
-                });
-                self.dismiss(tx);
-            }
-        }
+        let skip_confirm = matches!(action, PowerActionKind::Lock);
+        self.trigger_power_action_with_confirm(action, skip_confirm, tx);
+    }
+
+    /// Triggers a session/power action by [`PowerActionKind`] with explicit confirmation bypass
+    /// control (`skip_confirm = true` for `Lock`, `Shift+Enter`, or `Shift`-click).
+    ///
+    /// Dismisses the launcher first and emits [`ShellAction::RequestSessionAction`].
+    pub fn trigger_power_action_with_confirm(
+        &mut self,
+        action: PowerActionKind,
+        skip_confirm: bool,
+        tx: Option<&mut Tx>,
+    ) {
+        let session_action = session_power_action_for(action);
+        let effective_skip_confirm = skip_confirm || matches!(action, PowerActionKind::Lock);
+        self.dismiss(tx);
+        self.queue_action(ShellAction::RequestSessionAction {
+            action: session_action,
+            skip_confirm: effective_skip_confirm,
+        });
     }
 
     /// Emits [`ShellAction::ReloadTheme`] and updates the footer feedback hint.
@@ -1800,6 +1864,7 @@ impl StartMenuState {
         &mut self,
         item_id: &str,
         action: &LauncherActionKind,
+        skip_confirm: bool,
         tx: Option<&mut Tx>,
     ) {
         if item_id == RELOAD_THEME_ITEM_ID {
@@ -1845,7 +1910,7 @@ impl StartMenuState {
                 self.dismiss(tx);
             }
             LauncherActionKind::PowerAction { action } => {
-                self.trigger_power_action(*action, tx);
+                self.trigger_power_action_with_confirm(*action, skip_confirm, tx);
             }
             LauncherActionKind::Submenu { target } => {
                 self.open_route(target, tx);
@@ -1975,7 +2040,7 @@ impl StartMenuState {
             }
             Key::Enter if plain_or_shift => {
                 if !tx.key_repeat() {
-                    self.activate_selected(Some(tx));
+                    self.activate_selected_with_confirm(mods.shift, Some(tx));
                 }
                 true
             }
