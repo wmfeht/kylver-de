@@ -2181,7 +2181,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let explicit_sync = ExplicitSyncPool::new(panel_host.context());
     let exporter = GbmFramebufferExporter::new(gbm.clone(), Some(render_node));
 
-    let mut display: Display<KylverState> = Display::new().context("failed to create Display")?;
+    let mut display: Display<KylverState> = crate::backend::create_wayland_display()?;
     let listener = match config.socket_name.as_deref() {
         Some(name) => ListeningSocket::bind(name)
             .with_context(|| format!("failed to bind Wayland socket `{name}`"))?,

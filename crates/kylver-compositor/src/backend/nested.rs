@@ -2025,8 +2025,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let signal_watcher =
         ShutdownSignalWatcher::new().context("failed to register POSIX shutdown signal watcher")?;
 
-    let mut display: Display<KylverState> =
-        Display::new().context("failed to create Wayland display")?;
+    let mut display: Display<KylverState> = crate::backend::create_wayland_display()?;
     let display_handle = display.handle();
 
     let (listener, socket_name, _) =

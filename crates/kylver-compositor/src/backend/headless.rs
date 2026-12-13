@@ -551,8 +551,7 @@ fn run_loop(
     let setup = || -> anyhow::Result<HeadlessSetup> {
         let event_loop: EventLoop<'static, LoopData> =
             EventLoop::try_new().context("failed to create calloop event loop")?;
-        let mut display: Display<KylverState> =
-            Display::new().context("failed to create Wayland display")?;
+        let mut display: Display<KylverState> = crate::backend::create_wayland_display()?;
         let display_handle = display.handle();
 
         let signal_watcher = if is_foreground_cli {
