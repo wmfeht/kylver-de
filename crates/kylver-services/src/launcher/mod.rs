@@ -4,6 +4,7 @@
 
 pub mod actions;
 pub mod apps;
+pub mod command_runner;
 pub mod model;
 pub mod pins;
 pub mod provider;
@@ -19,13 +20,19 @@ use crate::icon_lookup::XdgIconCache;
 use crate::theme::bundled_preset_names;
 
 pub use actions::{
-    build_desktop_app_command, build_exec_command, build_open_file_command,
-    detect_terminal_command, open_recent_file, parse_exec_argv, reap_exited_children,
-    spawn_desktop_app, spawn_exec,
+    build_command_line_with_env, build_desktop_app_command, build_exec_command,
+    build_open_file_command, detect_terminal_command, open_recent_file, parse_exec_argv,
+    reap_exited_children, spawn_command_line_with_env, spawn_desktop_app, spawn_exec,
 };
 pub use apps::{
     classify_app_badge, load_desktop_apps, load_desktop_apps_from, parse_desktop_file, slugify,
     strip_desktop_field_codes, xdg_application_dirs,
+};
+pub use command_runner::{
+    COMMAND_RUNNER_PROVIDER_ID, COMMAND_RUNNER_PROVIDER_PRIORITY, CommandHistoryEntry,
+    CommandHistoryStore, CommandRunnerProvider, MAX_COMMAND_HISTORY, PathExecutableIndex,
+    build_command_runner_rows, default_command_history_path, parse_command_runner_query,
+    scan_path_executables, scan_path_executables_from,
 };
 pub use model::{
     AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, DesktopApp, DisplayRow,
