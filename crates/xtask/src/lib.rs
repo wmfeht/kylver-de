@@ -4,6 +4,8 @@
 //! - Per-user local installation (`xtask install --local`) into `~/.local` and `~/.config/systemd/user`
 //! - Distribution/FHS staged packaging (`xtask install --destdir <DIR> --prefix <PATH>`)
 //! - Safe reversible uninstallation (`xtask uninstall --local [--purge-config]`)
+//! - Staged FHS verification (`xtask verify-staging`) and Arch Linux package verification
+//!   (`xtask verify-arch-pkg`)
 //! - Strict `--dry-run` simulation with zero filesystem mutations or `systemctl` calls
 //! - Atomic directory swaps (with backup/rollback) for bundled assets and `# managed-by: kylver`
 //!   protection against overwriting or deleting unmanaged user unit and D-Bus files.
@@ -11,6 +13,12 @@
 pub mod fs_ops;
 pub mod render;
 pub mod runner;
+pub mod verify;
+
+pub use crate::verify::{
+    ARCH_PAM_BACKUP_PATH, ARCH_PKGNAME, REQUIRED_ARCH_DEPENDS, VerifyArchPkgArgs,
+    VerifyStagingArgs, run_verify_arch_pkg, run_verify_staging,
+};
 
 use std::env;
 use std::fs;
@@ -108,6 +116,10 @@ pub enum Command {
     Install(InstallArgs),
     /// Remove a local Kylver installation while preserving user configuration unless purged.
     Uninstall(UninstallArgs),
+    /// Verify a staged FHS installation tree produced by `xtask install --destdir`.
+    VerifyStaging(VerifyStagingArgs),
+    /// Verify a built Arch Linux `.pkg.tar.*` archive's metadata and FHS payload.
+    VerifyArchPkg(VerifyArchPkgArgs),
 }
 
 /// CLI arguments for `xtask install`.
@@ -367,6 +379,8 @@ pub fn run_cli() -> Result<()> {
     match cli.command {
         Command::Install(args) => run_install(&args, &mut ctx),
         Command::Uninstall(args) => run_uninstall(&args, &mut ctx),
+        Command::VerifyStaging(args) => run_verify_staging(&args, ctx.stdout),
+        Command::VerifyArchPkg(args) => run_verify_arch_pkg(&args, ctx.stdout),
     }
 }
 

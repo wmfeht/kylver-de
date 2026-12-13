@@ -1,0 +1,1862 @@
+//! Staged FHS tree and Arch Linux `.pkg.tar.*` archive manifest verification.
+//!
+//! Implements:
+//! - [`run_verify_staging`] (`xtask verify-staging`): validates a staged `--destdir` tree
+//!   produced by `xtask install --destdir` before packaging.
+//! - [`run_verify_arch_pkg`] (`xtask verify-arch-pkg`): validates a built Arch Linux
+//!   `.pkg.tar.zst` / `.pkg.tar.xz` / `.pkg.tar.gz` / `.pkg.tar` archive's `.PKGINFO`,
+//!   `.INSTALL`, permissions, and FHS payload using the system `tar` binary with zero extra
+//!   crate dependencies.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use clap::Args;
+
+use crate::fs_ops::{MODE_DATA_FILE, MODE_EXECUTABLE, join_destdir};
+use crate::{BINARIES, BUNDLED_ASSET_DIRS, DBUS_TEMPLATES, SYSTEMD_UNITS, resolve_repo_root};
+
+/// Required Arch Linux `depend` package names verified inside `.PKGINFO`.
+pub const REQUIRED_ARCH_DEPENDS: &[&str] = &[
+    "libinput",
+    "mesa",
+    "pam",
+    "pipewire",
+    "seatd",
+    "xdg-desktop-portal",
+    "libxkbcommon",
+    "vulkan-icd-loader",
+    "wayland",
+    "polkit",
+    "dbus",
+];
+
+/// Expected Arch package name in `.PKGINFO`.
+pub const ARCH_PKGNAME: &str = "kylver-de";
+
+/// Expected PAM backup entry in `.PKGINFO` (relative to package root, without leading `/`).
+pub const ARCH_PAM_BACKUP_PATH: &str = "etc/pam.d/kylver-lock";
+
+const FORBIDDEN_BUILD_PATH_FRAGMENTS: &[&str] = &["/pkg/", "pkgdir", "srcdir", "/home/", "/tmp/"];
+
+const UNEXPANDED_PLACEHOLDERS: &[&str] = &[
+    "@KYLVER_BIN@",
+    "@SHELL_BIN@",
+    "@PORTAL_BIN@",
+    "@BIN_DIR@",
+    "@DATA_DIR@",
+];
+
+const JSON_MAX_DEPTH: usize = 64;
+
+/// CLI arguments for `xtask verify-staging`.
+#[derive(Debug, Clone, Args)]
+pub struct VerifyStagingArgs {
+    /// Staging root directory populated by `xtask install --destdir <DIR>`.
+    #[arg(long, value_name = "DIR")]
+    pub destdir: PathBuf,
+
+    /// FHS install prefix inside `--destdir` (defaults to `/usr`).
+    #[arg(long, value_name = "PATH", default_value = "/usr")]
+    pub prefix: PathBuf,
+
+    /// Optional workspace root used to cross-check every bundled `extensions/kylver.*` directory.
+    ///
+    /// When omitted, `xtask` attempts to auto-detect the workspace root and falls back to
+    /// validating the staged `extensions/` tree directly when run outside a checkout.
+    #[arg(long, value_name = "DIR")]
+    pub repo_root: Option<PathBuf>,
+}
+
+/// CLI arguments for `xtask verify-arch-pkg`.
+#[derive(Debug, Clone, Args)]
+pub struct VerifyArchPkgArgs {
+    /// Path to the Arch Linux package archive (`.pkg.tar.zst`, `.pkg.tar.xz`, `.pkg.tar.gz`,
+    /// or `.pkg.tar`).
+    #[arg(value_name = "PACKAGE")]
+    pub package: PathBuf,
+
+    /// Optional workspace root used to cross-check every bundled `extensions/kylver.*` directory.
+    ///
+    /// When omitted, `xtask` attempts to auto-detect the workspace root and falls back to
+    /// validating the packaged `usr/share/kylver/extensions/` entries directly.
+    #[arg(long, value_name = "DIR")]
+    pub repo_root: Option<PathBuf>,
+}
+
+/// Executes `xtask verify-staging`, accumulating every staging defect found and returning an
+/// error listing all failures if any check fails.
+pub fn run_verify_staging(args: &VerifyStagingArgs, out: &mut dyn Write) -> Result<()> {
+    if !args.destdir.is_dir() {
+        bail!(
+            "staging destdir does not exist or is not a directory: {}",
+            args.destdir.display()
+        );
+    }
+
+    let mut errors = Vec::new();
+    let runtime_prefix = normalize_runtime_prefix(&args.prefix);
+    let staged_prefix = join_destdir(&args.destdir, &args.prefix);
+    let leaked_destdir_needles = collect_destdir_leak_needles(&args.destdir, &runtime_prefix);
+
+    // 1. All 5 binaries under `<destdir>/<prefix>/bin/<bin>` (regular file, non-empty, 0755).
+    let bin_dir = staged_prefix.join("bin");
+    for bin in BINARIES {
+        let path = bin_dir.join(bin);
+        check_staged_file(&path, MODE_EXECUTABLE, true, &mut errors);
+    }
+
+    // 2. All 7 bundled asset directories under `<destdir>/<prefix>/share/kylver/<dest>`,
+    //    bundled `extensions/kylver.*/manifest.toml`, `emojis/emojis.json`, and `input.toml`.
+    let kylver_share = staged_prefix.join("share/kylver");
+    for (_, dest_subdir) in BUNDLED_ASSET_DIRS {
+        let dir = kylver_share.join(dest_subdir);
+        check_staged_non_empty_dir(&dir, &mut errors);
+    }
+
+    let expected_extensions = resolve_expected_extensions(args.repo_root.as_deref(), &mut errors);
+    let staged_extensions_dir = kylver_share.join("extensions");
+    let verified_ext_count = check_staged_extensions(
+        &staged_extensions_dir,
+        expected_extensions.as_deref(),
+        &mut errors,
+    );
+
+    let emojis_path = kylver_share.join("emojis/emojis.json");
+    if let Some(content) = read_staged_text_file(&emojis_path, MODE_DATA_FILE, &mut errors) {
+        validate_emojis_json(&emojis_path.display().to_string(), &content, &mut errors);
+    }
+
+    let input_toml_path = kylver_share.join("input.toml");
+    check_staged_file(&input_toml_path, MODE_DATA_FILE, true, &mut errors);
+
+    // 3. All 4 systemd user units under `<destdir>/<prefix>/lib/systemd/user/`.
+    let systemd_dir = staged_prefix.join("lib/systemd/user");
+    for (_, unit_name, _) in SYSTEMD_UNITS {
+        let path = systemd_dir.join(unit_name);
+        if let Some(content) = read_staged_text_file(&path, MODE_DATA_FILE, &mut errors) {
+            validate_systemd_unit(
+                unit_name,
+                &path.display().to_string(),
+                &content,
+                &leaked_destdir_needles,
+                &mut errors,
+            );
+        }
+    }
+
+    // 4. All 3 D-Bus service files under `<destdir>/<prefix>/share/dbus-1/services/`.
+    let dbus_dir = staged_prefix.join("share/dbus-1/services");
+    for (_, dbus_name) in DBUS_TEMPLATES {
+        let path = dbus_dir.join(dbus_name);
+        if let Some(content) = read_staged_text_file(&path, MODE_DATA_FILE, &mut errors) {
+            validate_dbus_service(
+                &path.display().to_string(),
+                &content,
+                &leaked_destdir_needles,
+                &mut errors,
+            );
+        }
+    }
+
+    // 5. Portal descriptors and desktop entries.
+    let portal_desc = staged_prefix.join("share/xdg-desktop-portal/portals/kylver.portal");
+    if let Some(content) = read_staged_text_file(&portal_desc, MODE_DATA_FILE, &mut errors) {
+        validate_portal_descriptor(&portal_desc.display().to_string(), &content, &mut errors);
+    }
+
+    let portal_conf = staged_prefix.join("share/xdg-desktop-portal/kylver-portals.conf");
+    if let Some(content) = read_staged_text_file(&portal_conf, MODE_DATA_FILE, &mut errors) {
+        validate_portal_config(&portal_conf.display().to_string(), &content, &mut errors);
+    }
+
+    let wayland_desktop = staged_prefix.join("share/wayland-sessions/kylver.desktop");
+    if let Some(content) = read_staged_text_file(&wayland_desktop, MODE_DATA_FILE, &mut errors) {
+        validate_wayland_session_desktop(
+            &wayland_desktop.display().to_string(),
+            &content,
+            &leaked_destdir_needles,
+            &mut errors,
+        );
+    }
+
+    let settings_desktop = staged_prefix.join("share/applications/kylver-settings.desktop");
+    if let Some(content) = read_staged_text_file(&settings_desktop, MODE_DATA_FILE, &mut errors) {
+        validate_settings_desktop(
+            &settings_desktop.display().to_string(),
+            &content,
+            &leaked_destdir_needles,
+            &mut errors,
+        );
+    }
+
+    // 6. PAM lock-screen policy at `<destdir>/etc/pam.d/kylver-lock`.
+    let pam_path = join_destdir(&args.destdir, Path::new("/etc/pam.d/kylver-lock"));
+    if let Some(content) = read_staged_text_file(&pam_path, MODE_DATA_FILE, &mut errors) {
+        validate_pam_policy(&pam_path.display().to_string(), &content, &mut errors);
+    }
+
+    if !errors.is_empty() {
+        bail!("{}", format_error_report("staging verification", &errors));
+    }
+
+    writeln!(
+        out,
+        "Staging verification passed for {} (prefix {}): {} binaries, {} asset dirs, {} extensions, {} systemd units, {} D-Bus services, portal/desktop entries, and PAM policy verified.",
+        args.destdir.display(),
+        runtime_prefix.display(),
+        BINARIES.len(),
+        BUNDLED_ASSET_DIRS.len(),
+        verified_ext_count,
+        SYSTEMD_UNITS.len(),
+        DBUS_TEMPLATES.len()
+    )?;
+    Ok(())
+}
+
+/// Executes `xtask verify-arch-pkg`, inspecting a built Arch Linux `.pkg.tar.*` archive via `tar`
+/// and returning an error listing all accumulated defects if any check fails.
+pub fn run_verify_arch_pkg(args: &VerifyArchPkgArgs, out: &mut dyn Write) -> Result<()> {
+    let meta = fs::metadata(&args.package).with_context(|| {
+        format!(
+            "cannot read Arch package archive {}",
+            args.package.display()
+        )
+    })?;
+    if !meta.is_file() {
+        bail!(
+            "Arch package path is not a regular file: {}",
+            args.package.display()
+        );
+    }
+
+    let entries = list_tar_archive(&args.package)?;
+    let mut errors = Vec::new();
+    let expected_extensions = resolve_expected_extensions(args.repo_root.as_deref(), &mut errors);
+
+    // 1. `.PKGINFO` metadata verification.
+    if let Some(pkginfo) =
+        extract_archive_text_file(&args.package, &entries, ".PKGINFO", None, &mut errors)
+    {
+        validate_pkginfo(&pkginfo, &mut errors);
+    }
+
+    // 2. `.INSTALL` scriptlet presence.
+    check_archive_regular_file(&entries, ".INSTALL", None, &mut errors);
+
+    // 3. All 5 binaries under `usr/bin/*` with `-rwxr-xr-x`.
+    for bin in BINARIES {
+        let member = format!("usr/bin/{bin}");
+        check_archive_regular_file(&entries, &member, Some("-rwxr-xr-x"), &mut errors);
+    }
+
+    // 4. All 4 systemd user units under `usr/lib/systemd/user/`.
+    for (_, unit_name, _) in SYSTEMD_UNITS {
+        let member = format!("usr/lib/systemd/user/{unit_name}");
+        if let Some(content) = extract_archive_text_file(
+            &args.package,
+            &entries,
+            &member,
+            Some("-rw-r--r--"),
+            &mut errors,
+        ) {
+            validate_systemd_unit(unit_name, &member, &content, &[], &mut errors);
+        }
+    }
+
+    // 5. All 3 D-Bus services under `usr/share/dbus-1/services/`.
+    for (_, dbus_name) in DBUS_TEMPLATES {
+        let member = format!("usr/share/dbus-1/services/{dbus_name}");
+        if let Some(content) = extract_archive_text_file(
+            &args.package,
+            &entries,
+            &member,
+            Some("-rw-r--r--"),
+            &mut errors,
+        ) {
+            validate_dbus_service(&member, &content, &[], &mut errors);
+        }
+    }
+
+    // 6. Portal descriptors & desktop entries.
+    let portal_desc = "usr/share/xdg-desktop-portal/portals/kylver.portal";
+    if let Some(content) = extract_archive_text_file(
+        &args.package,
+        &entries,
+        portal_desc,
+        Some("-rw-r--r--"),
+        &mut errors,
+    ) {
+        validate_portal_descriptor(portal_desc, &content, &mut errors);
+    }
+
+    let portal_conf = "usr/share/xdg-desktop-portal/kylver-portals.conf";
+    if let Some(content) = extract_archive_text_file(
+        &args.package,
+        &entries,
+        portal_conf,
+        Some("-rw-r--r--"),
+        &mut errors,
+    ) {
+        validate_portal_config(portal_conf, &content, &mut errors);
+    }
+
+    let wayland_desktop = "usr/share/wayland-sessions/kylver.desktop";
+    if let Some(content) = extract_archive_text_file(
+        &args.package,
+        &entries,
+        wayland_desktop,
+        Some("-rw-r--r--"),
+        &mut errors,
+    ) {
+        validate_wayland_session_desktop(wayland_desktop, &content, &[], &mut errors);
+    }
+
+    let settings_desktop = "usr/share/applications/kylver-settings.desktop";
+    if let Some(content) = extract_archive_text_file(
+        &args.package,
+        &entries,
+        settings_desktop,
+        Some("-rw-r--r--"),
+        &mut errors,
+    ) {
+        validate_settings_desktop(settings_desktop, &content, &[], &mut errors);
+    }
+
+    // 7. PAM lock-screen policy (`etc/pam.d/kylver-lock`, `#%PAM-1.0` on line 1).
+    if let Some(content) = extract_archive_text_file(
+        &args.package,
+        &entries,
+        ARCH_PAM_BACKUP_PATH,
+        Some("-rw-r--r--"),
+        &mut errors,
+    ) {
+        validate_pam_policy(ARCH_PAM_BACKUP_PATH, &content, &mut errors);
+    }
+
+    // 8. Bundled data assets (`input.toml`, `emojis/emojis.json`, asset dirs, and extensions).
+    check_archive_regular_file(
+        &entries,
+        "usr/share/kylver/input.toml",
+        Some("-rw-r--r--"),
+        &mut errors,
+    );
+
+    let emojis_member = "usr/share/kylver/emojis/emojis.json";
+    if let Some(content) = extract_archive_text_file(
+        &args.package,
+        &entries,
+        emojis_member,
+        Some("-rw-r--r--"),
+        &mut errors,
+    ) {
+        validate_emojis_json(emojis_member, &content, &mut errors);
+    }
+
+    for (_, dest_subdir) in BUNDLED_ASSET_DIRS {
+        let prefix = format!("usr/share/kylver/{dest_subdir}/");
+        let has_payload = entries
+            .iter()
+            .any(|(path, entry)| path.starts_with(&prefix) && entry.is_regular_file());
+        if !has_payload {
+            errors.push(format!(
+                "archive missing bundled asset files under `{prefix}`"
+            ));
+        }
+    }
+
+    let verified_ext_count =
+        check_archive_extensions(&entries, expected_extensions.as_deref(), &mut errors);
+
+    if !errors.is_empty() {
+        bail!(
+            "{}",
+            format_error_report("Arch package verification", &errors)
+        );
+    }
+
+    writeln!(
+        out,
+        "Arch package verification passed for {}: .PKGINFO, .INSTALL, {} binaries, {} asset dirs, {} extensions, {} systemd units, {} D-Bus services, portal/desktop entries, and PAM policy verified.",
+        args.package.display(),
+        BINARIES.len(),
+        BUNDLED_ASSET_DIRS.len(),
+        verified_ext_count,
+        SYSTEMD_UNITS.len(),
+        DBUS_TEMPLATES.len()
+    )?;
+    Ok(())
+}
+
+fn format_error_report(label: &str, errors: &[String]) -> String {
+    let mut out = format!("{label} failed with {} error(s):", errors.len());
+    for (idx, err) in errors.iter().enumerate() {
+        out.push_str(&format!("\n  {}. {err}", idx + 1));
+    }
+    out
+}
+
+fn normalize_runtime_prefix(raw_prefix: &Path) -> PathBuf {
+    if raw_prefix.is_absolute() {
+        raw_prefix.to_path_buf()
+    } else {
+        Path::new("/").join(raw_prefix)
+    }
+}
+
+fn collect_destdir_leak_needles(destdir: &Path, runtime_prefix: &Path) -> Vec<String> {
+    let mut needles = Vec::new();
+    let runtime_str = runtime_prefix.to_string_lossy();
+    let runtime_trimmed = runtime_str.trim_end_matches('/');
+
+    let mut push_candidate = |path: &Path| {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.len() > 1
+            && trimmed != runtime_trimmed
+            && !needles.iter().any(|existing| existing == trimmed)
+        {
+            needles.push(trimmed.to_owned());
+        }
+    };
+
+    push_candidate(destdir);
+    if let Ok(canonical) = fs::canonicalize(destdir) {
+        push_candidate(&canonical);
+    }
+    needles
+}
+
+fn resolve_expected_extensions(
+    explicit_repo_root: Option<&Path>,
+    errors: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let repo_root = match explicit_repo_root {
+        Some(path) => {
+            if !path.is_dir() {
+                errors.push(format!(
+                    "explicit --repo-root does not exist or is not a directory: {}",
+                    path.display()
+                ));
+                return None;
+            }
+            path.to_path_buf()
+        }
+        None => match resolve_repo_root(None) {
+            Ok(root) => root,
+            Err(_) => return None,
+        },
+    };
+
+    let ext_root = repo_root.join("extensions");
+    if !ext_root.is_dir() {
+        if explicit_repo_root.is_some() {
+            errors.push(format!(
+                "explicit --repo-root is missing extensions directory: {}",
+                ext_root.display()
+            ));
+        }
+        return None;
+    }
+
+    let entries = match fs::read_dir(&ext_root) {
+        Ok(entries) => entries,
+        Err(err) => {
+            errors.push(format!(
+                "failed to read repository extensions directory {}: {err}",
+                ext_root.display()
+            ));
+            return None;
+        }
+    };
+
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                errors.push(format!(
+                    "failed to iterate repository extensions directory {}: {err}",
+                    ext_root.display()
+                ));
+                continue;
+            }
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("kylver.") {
+            names.push(name);
+        }
+    }
+    names.sort();
+
+    if names.is_empty() {
+        errors.push(format!(
+            "no `kylver.*` bundled extensions discovered under {}",
+            ext_root.display()
+        ));
+        return None;
+    }
+    Some(names)
+}
+
+fn check_staged_file(
+    path: &Path,
+    expected_mode: u32,
+    require_non_empty: bool,
+    errors: &mut Vec<String>,
+) -> bool {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            errors.push(format!("missing required staged file: {}", path.display()));
+            return false;
+        }
+        Err(err) => {
+            errors.push(format!(
+                "failed to stat staged file {}: {err}",
+                path.display()
+            ));
+            return false;
+        }
+    };
+
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        errors.push(format!(
+            "staged path must be a regular file (not symlink or directory): {}",
+            path.display()
+        ));
+        return false;
+    }
+
+    let mut ok = true;
+    if require_non_empty && meta.len() == 0 {
+        errors.push(format!(
+            "staged file is empty (0 bytes): {}",
+            path.display()
+        ));
+        ok = false;
+    }
+
+    let actual_mode = meta.permissions().mode() & 0o7777;
+    if actual_mode != expected_mode {
+        errors.push(format!(
+            "staged file {} has mode {:04o}, expected {:04o}",
+            path.display(),
+            actual_mode,
+            expected_mode
+        ));
+        ok = false;
+    }
+    ok
+}
+
+fn read_staged_text_file(
+    path: &Path,
+    expected_mode: u32,
+    errors: &mut Vec<String>,
+) -> Option<String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            errors.push(format!("missing required staged file: {}", path.display()));
+            return None;
+        }
+        Err(err) => {
+            errors.push(format!(
+                "failed to stat staged file {}: {err}",
+                path.display()
+            ));
+            return None;
+        }
+    };
+
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        errors.push(format!(
+            "staged path must be a regular file (not symlink or directory): {}",
+            path.display()
+        ));
+        return None;
+    }
+
+    if meta.len() == 0 {
+        errors.push(format!(
+            "staged file is empty (0 bytes): {}",
+            path.display()
+        ));
+    }
+
+    let actual_mode = meta.permissions().mode() & 0o7777;
+    if actual_mode != expected_mode {
+        errors.push(format!(
+            "staged file {} has mode {:04o}, expected {:04o}",
+            path.display(),
+            actual_mode,
+            expected_mode
+        ));
+    }
+
+    match fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(err) => {
+            errors.push(format!(
+                "failed to read staged UTF-8 file {}: {err}",
+                path.display()
+            ));
+            None
+        }
+    }
+}
+
+fn check_staged_non_empty_dir(dir: &Path, errors: &mut Vec<String>) {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            errors.push(format!(
+                "missing required bundled asset directory: {}",
+                dir.display()
+            ));
+            return;
+        }
+        Err(err) => {
+            errors.push(format!(
+                "failed to stat bundled asset directory {}: {err}",
+                dir.display()
+            ));
+            return;
+        }
+    };
+
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        errors.push(format!(
+            "bundled asset path must be a directory: {}",
+            dir.display()
+        ));
+        return;
+    }
+
+    let mode = meta.permissions().mode() & 0o7777;
+    if (mode & 0o002) != 0 {
+        errors.push(format!(
+            "bundled asset directory {} is world-writable (mode {:04o})",
+            dir.display(),
+            mode
+        ));
+    }
+
+    match fs::read_dir(dir) {
+        Ok(mut entries) => {
+            if entries.next().is_none() {
+                errors.push(format!(
+                    "bundled asset directory is empty: {}",
+                    dir.display()
+                ));
+            }
+        }
+        Err(err) => {
+            errors.push(format!(
+                "failed to read bundled asset directory {}: {err}",
+                dir.display()
+            ));
+        }
+    }
+}
+
+fn check_staged_extensions(
+    staged_extensions_dir: &Path,
+    expected_extensions: Option<&[String]>,
+    errors: &mut Vec<String>,
+) -> usize {
+    if !staged_extensions_dir.is_dir() {
+        return 0;
+    }
+
+    let mut discovered = BTreeSet::new();
+    if let Ok(entries) = fs::read_dir(staged_extensions_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.is_dir()
+                && !meta.file_type().is_symlink()
+            {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("kylver.") {
+                    discovered.insert(name);
+                }
+            }
+        }
+    }
+
+    let to_verify: BTreeSet<String> = match expected_extensions {
+        Some(expected) => {
+            let mut merged: BTreeSet<String> = expected.iter().cloned().collect();
+            merged.extend(discovered.iter().cloned());
+            merged
+        }
+        None => {
+            if discovered.is_empty() {
+                errors.push(format!(
+                    "no `kylver.*` extension directories found under {}",
+                    staged_extensions_dir.display()
+                ));
+            }
+            discovered
+        }
+    };
+
+    for ext_name in &to_verify {
+        let ext_dir = staged_extensions_dir.join(ext_name);
+        if !ext_dir.is_dir() {
+            errors.push(format!(
+                "missing bundled extension directory: {}",
+                ext_dir.display()
+            ));
+            continue;
+        }
+        let manifest = ext_dir.join("manifest.toml");
+        check_staged_manifest_file(&manifest, errors);
+    }
+
+    to_verify.len()
+}
+
+fn check_staged_manifest_file(path: &Path, errors: &mut Vec<String>) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            errors.push(format!("missing extension manifest: {}", path.display()));
+            return;
+        }
+        Err(err) => {
+            errors.push(format!(
+                "failed to stat extension manifest {}: {err}",
+                path.display()
+            ));
+            return;
+        }
+    };
+
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        errors.push(format!(
+            "extension manifest must be a regular file: {}",
+            path.display()
+        ));
+        return;
+    }
+
+    if meta.len() == 0 {
+        errors.push(format!("extension manifest is empty: {}", path.display()));
+    }
+
+    let mode = meta.permissions().mode() & 0o7777;
+    if (mode & 0o002) != 0 {
+        errors.push(format!(
+            "extension manifest {} is world-writable (mode {:04o})",
+            path.display(),
+            mode
+        ));
+    }
+    if (mode & 0o7000) != 0 {
+        errors.push(format!(
+            "extension manifest {} has special permission bits set (mode {:04o})",
+            path.display(),
+            mode
+        ));
+    }
+    if (mode & 0o444) != 0o444 {
+        errors.push(format!(
+            "extension manifest {} is not world-readable (mode {:04o})",
+            path.display(),
+            mode
+        ));
+    }
+}
+
+fn check_path_leaks(
+    label: &str,
+    key: &str,
+    value: &str,
+    leaked_destdir_needles: &[String],
+    errors: &mut Vec<String>,
+) {
+    let mut reported_destdir = false;
+    for needle in leaked_destdir_needles {
+        if value.contains(needle.as_str()) {
+            errors.push(format!(
+                "{label}: `{key}` leaks staging destdir `{needle}` in `{value}`"
+            ));
+            reported_destdir = true;
+            break;
+        }
+    }
+
+    for fragment in FORBIDDEN_BUILD_PATH_FRAGMENTS {
+        if value.contains(fragment)
+            && !(reported_destdir && leaked_destdir_needles.iter().any(|n| n.contains(fragment)))
+        {
+            errors.push(format!(
+                "{label}: `{key}` leaks forbidden build/staging path fragment `{fragment}` in `{value}`"
+            ));
+        }
+    }
+
+    for placeholder in UNEXPANDED_PLACEHOLDERS {
+        if value.contains(placeholder) {
+            errors.push(format!(
+                "{label}: `{key}` contains unexpanded template placeholder `{placeholder}` in `{value}`"
+            ));
+        }
+    }
+}
+
+fn validate_systemd_unit(
+    unit_name: &str,
+    label: &str,
+    content: &str,
+    leaked_destdir_needles: &[String],
+    errors: &mut Vec<String>,
+) {
+    let mut has_unit = false;
+    let mut has_service = false;
+    let mut has_exec_start = false;
+    let mut in_service = false;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if trimmed == "[Unit]" {
+                has_unit = true;
+            } else if trimmed == "[Service]" {
+                has_service = true;
+            }
+            in_service = trimmed == "[Service]";
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            if key == "ExecStart" {
+                if value.is_empty() {
+                    errors.push(format!("{label}: `ExecStart=` directive is empty"));
+                } else {
+                    if in_service {
+                        has_exec_start = true;
+                    }
+                    check_path_leaks(label, "ExecStart=", value, leaked_destdir_needles, errors);
+                }
+            } else if key.starts_with("Exec") && !value.is_empty() {
+                check_path_leaks(
+                    label,
+                    &format!("{key}="),
+                    value,
+                    leaked_destdir_needles,
+                    errors,
+                );
+            }
+        }
+    }
+
+    if !has_unit {
+        errors.push(format!("{label}: missing required `[Unit]` section header"));
+    }
+    if unit_name.ends_with(".service") {
+        if !has_service {
+            errors.push(format!(
+                "{label}: missing required `[Service]` section header"
+            ));
+        }
+        if !has_exec_start {
+            errors.push(format!(
+                "{label}: missing required `ExecStart=` directive inside `[Service]`"
+            ));
+        }
+    }
+}
+
+fn validate_dbus_service(
+    label: &str,
+    content: &str,
+    leaked_destdir_needles: &[String],
+    errors: &mut Vec<String>,
+) {
+    let mut has_exact_header = false;
+    let mut wrong_case_header: Option<String> = None;
+    let mut has_name = false;
+    let mut has_exec = false;
+    let mut has_systemd_service = false;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "[D-BUS Service]" {
+            has_exact_header = true;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("[D-BUS Service]") {
+            wrong_case_header = Some(trimmed.to_owned());
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            match key {
+                "Name" if !value.is_empty() => has_name = true,
+                "SystemdService" if !value.is_empty() => has_systemd_service = true,
+                "Exec" => {
+                    if value.is_empty() {
+                        errors.push(format!("{label}: `Exec=` directive is empty"));
+                    } else {
+                        has_exec = true;
+                        let is_abs = value.starts_with('/')
+                            || value.starts_with("'/")
+                            || value.starts_with("\"/");
+                        if !is_abs {
+                            errors.push(format!(
+                                "{label}: `Exec=` must invoke an absolute runtime path, found `{value}`"
+                            ));
+                        }
+                        check_path_leaks(label, "Exec=", value, leaked_destdir_needles, errors);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(wrong) = wrong_case_header {
+        errors.push(format!(
+            "{label}: invalid D-Bus section header `{wrong}`; must be exact `[D-BUS Service]`"
+        ));
+    } else if !has_exact_header {
+        errors.push(format!(
+            "{label}: missing required exact `[D-BUS Service]` header"
+        ));
+    }
+    if !has_name {
+        errors.push(format!("{label}: missing required `Name=` key"));
+    }
+    if !has_exec {
+        errors.push(format!("{label}: missing required `Exec=` key"));
+    }
+    if !has_systemd_service {
+        errors.push(format!("{label}: missing required `SystemdService=` key"));
+    }
+}
+
+fn validate_portal_descriptor(label: &str, content: &str, errors: &mut Vec<String>) {
+    let mut has_portal_section = false;
+    let mut has_dbus_name = false;
+    let mut has_use_in = false;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "[portal]" {
+            has_portal_section = true;
+        } else if trimmed == "DBusName=org.freedesktop.impl.portal.desktop.kylver" {
+            has_dbus_name = true;
+        } else if let Some(val) = trimmed.strip_prefix("UseIn=")
+            && val.split(';').any(|item| item.trim() == "kylver")
+            && val.contains("kylver;")
+        {
+            has_use_in = true;
+        }
+    }
+
+    if !has_portal_section {
+        errors.push(format!("{label}: missing required `[portal]` section"));
+    }
+    if !has_dbus_name {
+        errors.push(format!(
+            "{label}: missing required `DBusName=org.freedesktop.impl.portal.desktop.kylver`"
+        ));
+    }
+    if !has_use_in {
+        errors.push(format!("{label}: missing required `UseIn=kylver;`"));
+    }
+}
+
+fn validate_portal_config(label: &str, content: &str, errors: &mut Vec<String>) {
+    let has_preferred = content.lines().any(|line| line.trim() == "[preferred]");
+    if !has_preferred {
+        errors.push(format!("{label}: missing required `[preferred]` section"));
+    }
+}
+
+fn validate_wayland_session_desktop(
+    label: &str,
+    content: &str,
+    leaked_destdir_needles: &[String],
+    errors: &mut Vec<String>,
+) {
+    let mut has_desktop_entry = false;
+    let mut has_exec = false;
+    let mut has_desktop_names = false;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "[Desktop Entry]" {
+            has_desktop_entry = true;
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            match key {
+                "Exec" => {
+                    if value.is_empty() {
+                        errors.push(format!("{label}: `Exec=` key is empty"));
+                    } else {
+                        has_exec = true;
+                        check_path_leaks(label, "Exec=", value, leaked_destdir_needles, errors);
+                    }
+                }
+                "TryExec" if !value.is_empty() => {
+                    check_path_leaks(label, "TryExec=", value, leaked_destdir_needles, errors);
+                }
+                "DesktopNames" if value.split(';').any(|name| name.trim() == "kylver") => {
+                    has_desktop_names = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !has_desktop_entry {
+        errors.push(format!(
+            "{label}: missing required `[Desktop Entry]` section"
+        ));
+    }
+    if !has_exec {
+        errors.push(format!("{label}: missing required `Exec=` key"));
+    }
+    if !has_desktop_names {
+        errors.push(format!("{label}: missing required `DesktopNames=kylver`"));
+    }
+}
+
+fn validate_settings_desktop(
+    label: &str,
+    content: &str,
+    leaked_destdir_needles: &[String],
+    errors: &mut Vec<String>,
+) {
+    let mut has_desktop_entry = false;
+    let mut has_exec = false;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "[Desktop Entry]" {
+            has_desktop_entry = true;
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            if key == "Exec" {
+                if value.is_empty() {
+                    errors.push(format!("{label}: `Exec=` key is empty"));
+                } else {
+                    has_exec = true;
+                    check_path_leaks(label, "Exec=", value, leaked_destdir_needles, errors);
+                }
+            }
+        }
+    }
+
+    if !has_desktop_entry {
+        errors.push(format!(
+            "{label}: missing required `[Desktop Entry]` section"
+        ));
+    }
+    if !has_exec {
+        errors.push(format!("{label}: missing required `Exec=` key"));
+    }
+}
+
+fn validate_pam_policy(label: &str, content: &str, errors: &mut Vec<String>) {
+    match content.lines().next() {
+        Some(first_line) if first_line.starts_with("#%PAM-1.0") => {}
+        Some(first_line) => {
+            errors.push(format!(
+                "{label}: first line must start with `#%PAM-1.0`, found `{first_line}`"
+            ));
+        }
+        None => {
+            errors.push(format!(
+                "{label}: PAM policy file is empty (first line must start with `#%PAM-1.0`)"
+            ));
+        }
+    }
+}
+
+fn validate_emojis_json(label: &str, content: &str, errors: &mut Vec<String>) {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        errors.push(format!("{label}: emojis JSON file is empty"));
+        return;
+    }
+
+    if let Err(err) = validate_non_empty_json_container(trimmed) {
+        errors.push(format!("{label}: invalid emojis JSON ({err})"));
+    }
+}
+
+/// Validates RFC 8259 JSON syntax with zero external dependencies and ensures the root value is a
+/// non-empty JSON array or object.
+fn validate_non_empty_json_container(input: &str) -> std::result::Result<(), String> {
+    let mut parser = JsonValidator {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    parser.skip_ws();
+    match parser.peek() {
+        Some(b'[') => {
+            let count = parser.parse_array(0)?;
+            if count == 0 {
+                return Err("top-level JSON array must not be empty".to_owned());
+            }
+        }
+        Some(b'{') => {
+            let count = parser.parse_object(0)?;
+            if count == 0 {
+                return Err("top-level JSON object must not be empty".to_owned());
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "expected top-level JSON array `[` or object `{{`, found byte 0x{other:02x} at offset {}",
+                parser.pos
+            ));
+        }
+        None => return Err("unexpected empty input".to_owned()),
+    }
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(format!("trailing characters at byte offset {}", parser.pos));
+    }
+    Ok(())
+}
+
+struct JsonValidator<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl JsonValidator<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let byte = self.bytes.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> std::result::Result<(), String> {
+        if depth > JSON_MAX_DEPTH {
+            return Err(format!("JSON nesting exceeds limit ({JSON_MAX_DEPTH})"));
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => {
+                self.parse_object(depth + 1)?;
+                Ok(())
+            }
+            Some(b'[') => {
+                self.parse_array(depth + 1)?;
+                Ok(())
+            }
+            Some(b'"') => self.parse_string(),
+            Some(b't') => self.expect_literal(b"true"),
+            Some(b'f') => self.expect_literal(b"false"),
+            Some(b'n') => self.expect_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(other) => Err(format!(
+                "unexpected byte 0x{other:02x} at offset {}",
+                self.pos
+            )),
+            None => Err(format!("unexpected EOF at offset {}", self.pos)),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8]) -> std::result::Result<(), String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("invalid JSON literal at offset {}", self.pos))
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> std::result::Result<usize, String> {
+        if self.next_byte() != Some(b'{') {
+            return Err(format!("expected `{{` at offset {}", self.pos));
+        }
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(0);
+        }
+        let mut count = 0usize;
+        loop {
+            self.skip_ws();
+            self.parse_string()?;
+            self.skip_ws();
+            if self.next_byte() != Some(b':') {
+                return Err(format!("expected `:` at offset {}", self.pos));
+            }
+            self.parse_value(depth)?;
+            count += 1;
+            self.skip_ws();
+            match self.next_byte() {
+                Some(b',') => continue,
+                Some(b'}') => return Ok(count),
+                _ => return Err(format!("expected `,` or `}}` at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> std::result::Result<usize, String> {
+        if self.next_byte() != Some(b'[') {
+            return Err(format!("expected `[` at offset {}", self.pos));
+        }
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(0);
+        }
+        let mut count = 0usize;
+        loop {
+            self.parse_value(depth)?;
+            count += 1;
+            self.skip_ws();
+            match self.next_byte() {
+                Some(b',') => continue,
+                Some(b']') => return Ok(count),
+                _ => return Err(format!("expected `,` or `]` at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> std::result::Result<(), String> {
+        if self.next_byte() != Some(b'"') {
+            return Err(format!("expected `\"` at offset {}", self.pos));
+        }
+        while let Some(b) = self.next_byte() {
+            match b {
+                b'"' => return Ok(()),
+                b'\\' => match self.next_byte() {
+                    Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {}
+                    Some(b'u') => {
+                        for _ in 0..4 {
+                            match self.next_byte() {
+                                Some(h) if h.is_ascii_hexdigit() => {}
+                                _ => {
+                                    return Err(format!(
+                                        "invalid \\uXXXX escape at offset {}",
+                                        self.pos
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    _ => return Err(format!("invalid string escape at offset {}", self.pos)),
+                },
+                0x00..=0x1f => {
+                    return Err(format!(
+                        "unescaped control character in JSON string at offset {}",
+                        self.pos
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Err("unterminated JSON string".to_owned())
+    }
+
+    fn parse_number(&mut self) -> std::result::Result<(), String> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.next_byte() {
+            Some(b'0') => {}
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("invalid JSON number at offset {}", self.pos)),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.next_byte(), Some(b'0'..=b'9')) {
+                return Err(format!(
+                    "expected fractional digit in JSON number at offset {}",
+                    self.pos
+                ));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.next_byte(), Some(b'0'..=b'9')) {
+                return Err(format!(
+                    "expected exponent digit in JSON number at offset {}",
+                    self.pos
+                ));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ArchiveEntry {
+    mode: String,
+    size: u64,
+    raw_path: String,
+}
+
+impl ArchiveEntry {
+    fn is_regular_file(&self) -> bool {
+        self.mode.starts_with('-')
+    }
+
+    fn is_world_writable(&self) -> bool {
+        self.mode.as_bytes().get(8) == Some(&b'w')
+    }
+
+    fn is_world_readable(&self) -> bool {
+        self.mode.as_bytes().get(7) == Some(&b'r')
+    }
+}
+
+fn is_zstd_archive(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zst"))
+}
+
+fn build_tar_base_command(archive: &Path) -> Command {
+    let mut cmd = Command::new("tar");
+    cmd.env("LC_ALL", "C").env("TZ", "UTC");
+    cmd.arg("--force-local");
+    if is_zstd_archive(archive) {
+        cmd.arg("--zstd");
+    }
+    let mut file_arg = OsString::from("--file=");
+    file_arg.push(archive.as_os_str());
+    cmd.arg(file_arg);
+    cmd
+}
+
+fn format_tar_failure(action: &str, archive: &Path, stderr: &[u8]) -> String {
+    let stderr_text = String::from_utf8_lossy(stderr).trim().to_owned();
+    let zstd_hint = if is_zstd_archive(archive) && stderr_text.to_ascii_lowercase().contains("zstd")
+    {
+        " (ensure `zstd` is installed on PATH to inspect `.zst` archives)"
+    } else {
+        ""
+    };
+    format!(
+        "failed to {action} Arch package archive {}: {stderr_text}{zstd_hint}",
+        archive.display()
+    )
+}
+
+fn list_tar_archive(archive: &Path) -> Result<BTreeMap<String, ArchiveEntry>> {
+    let mut cmd = build_tar_base_command(archive);
+    cmd.arg("-tv");
+    let output = cmd
+        .output()
+        .with_context(|| format!("invoke `tar` to list {}", archive.display()))?;
+    if !output.status.success() {
+        bail!("{}", format_tar_failure("list", archive, &output.stderr));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut entries = BTreeMap::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((normalized_path, entry)) = parse_tar_tv_line(trimmed) else {
+            bail!(
+                "unable to parse `tar -tv` entry line from {}: `{trimmed}`",
+                archive.display()
+            );
+        };
+        entries.insert(normalized_path, entry);
+    }
+    Ok(entries)
+}
+
+fn parse_tar_tv_line(line: &str) -> Option<(String, ArchiveEntry)> {
+    let tokens = split_whitespace_with_spans(line);
+    if tokens.len() < 6 {
+        return None;
+    }
+
+    let raw_mode = tokens.first()?.0;
+    if raw_mode.len() < 10 {
+        return None;
+    }
+    let mode = raw_mode.get(..10)?.to_owned();
+
+    // GNU `tar -tv`: `<mode> <user/group> <size> <YYYY-MM-DD> <HH:MM[:SS]> <path>`
+    // BSD `tar -tv`: `<mode> <nlink> <user> <group> <size> <Mon> <DD> <HH:MM|YYYY> <path>`
+    let (size_token, path_start) =
+        if tokens.get(1)?.0.contains('/') && looks_like_iso_date(tokens.get(3)?.0) {
+            let time_end = tokens.get(4)?.2;
+            (tokens.get(2)?.0, time_end)
+        } else if tokens.len() >= 9 {
+            let time_end = tokens.get(7)?.2;
+            (tokens.get(4)?.0, time_end)
+        } else {
+            return None;
+        };
+
+    let size = size_token.parse::<u64>().unwrap_or(0);
+    let remainder = line.get(path_start..)?;
+    let raw_member = remainder
+        .strip_prefix(' ')
+        .unwrap_or_else(|| remainder.trim_start());
+    if raw_member.is_empty() {
+        return None;
+    }
+
+    let raw_path = if mode.starts_with('l') {
+        raw_member
+            .split_once(" -> ")
+            .map_or(raw_member, |(lhs, _)| lhs)
+            .to_owned()
+    } else if mode.starts_with('h') {
+        raw_member
+            .split_once(" link to ")
+            .map_or(raw_member, |(lhs, _)| lhs)
+            .to_owned()
+    } else {
+        raw_member.to_owned()
+    };
+
+    let normalized_path = normalize_archive_member_path(&raw_path);
+    Some((
+        normalized_path,
+        ArchiveEntry {
+            mode,
+            size,
+            raw_path,
+        },
+    ))
+}
+
+fn split_whitespace_with_spans(line: &str) -> Vec<(&str, usize, usize)> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        let start = idx;
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if let Some(slice) = line.get(start..idx) {
+            out.push((slice, start, idx));
+        }
+    }
+    out
+}
+
+fn looks_like_iso_date(token: &str) -> bool {
+    let b = token.as_bytes();
+    b.len() == 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn normalize_archive_member_path(raw: &str) -> String {
+    let mut path = raw;
+    while let Some(stripped) = path.strip_prefix("./") {
+        path = stripped;
+    }
+    while let Some(stripped) = path.strip_prefix('/') {
+        path = stripped;
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        ".".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn extract_tar_member(archive: &Path, raw_member: &str) -> Result<String> {
+    let mut cmd = build_tar_base_command(archive);
+    cmd.args(["--no-wildcards", "-xO", "--", raw_member]);
+    let output = cmd.output().with_context(|| {
+        format!(
+            "invoke `tar` to extract `{raw_member}` from {}",
+            archive.display()
+        )
+    })?;
+    if !output.status.success() {
+        bail!(
+            "{}",
+            format_tar_failure(
+                &format!("extract `{raw_member}` from"),
+                archive,
+                &output.stderr
+            )
+        );
+    }
+    String::from_utf8(output.stdout).with_context(|| {
+        format!(
+            "archive member `{raw_member}` in {} is not valid UTF-8",
+            archive.display()
+        )
+    })
+}
+
+fn check_archive_regular_file<'a>(
+    entries: &'a BTreeMap<String, ArchiveEntry>,
+    member: &str,
+    expected_mode: Option<&str>,
+    errors: &mut Vec<String>,
+) -> Option<&'a ArchiveEntry> {
+    let Some(entry) = entries.get(member) else {
+        errors.push(format!("archive missing required file `{member}`"));
+        return None;
+    };
+    if !entry.is_regular_file() {
+        errors.push(format!(
+            "archive member `{member}` must be a regular file, found mode `{}`",
+            entry.mode
+        ));
+        return None;
+    }
+    if entry.size == 0 {
+        errors.push(format!("archive member `{member}` is empty (0 bytes)"));
+    }
+    if let Some(expected) = expected_mode
+        && entry.mode != expected
+    {
+        errors.push(format!(
+            "archive member `{member}` has mode `{}`, expected `{expected}`",
+            entry.mode
+        ));
+    }
+    Some(entry)
+}
+
+fn extract_archive_text_file(
+    archive: &Path,
+    entries: &BTreeMap<String, ArchiveEntry>,
+    member: &str,
+    expected_mode: Option<&str>,
+    errors: &mut Vec<String>,
+) -> Option<String> {
+    let entry = check_archive_regular_file(entries, member, expected_mode, errors)?;
+    match extract_tar_member(archive, &entry.raw_path) {
+        Ok(content) => Some(content),
+        Err(err) => {
+            errors.push(err.to_string());
+            None
+        }
+    }
+}
+
+fn check_archive_extensions(
+    entries: &BTreeMap<String, ArchiveEntry>,
+    expected_extensions: Option<&[String]>,
+    errors: &mut Vec<String>,
+) -> usize {
+    let mut discovered = BTreeSet::new();
+    for (path, entry) in entries {
+        if let Some(rest) = path.strip_prefix("usr/share/kylver/extensions/")
+            && let Some((ext_name, file_part)) = rest.split_once('/')
+            && ext_name.starts_with("kylver.")
+            && file_part == "manifest.toml"
+            && entry.is_regular_file()
+        {
+            discovered.insert(ext_name.to_owned());
+        }
+    }
+
+    let to_verify: BTreeSet<String> = match expected_extensions {
+        Some(expected) => {
+            let mut merged: BTreeSet<String> = expected.iter().cloned().collect();
+            merged.extend(discovered.iter().cloned());
+            merged
+        }
+        None => {
+            if discovered.is_empty() {
+                errors.push(
+                    "archive missing bundled `usr/share/kylver/extensions/kylver.*/manifest.toml` entries"
+                        .to_owned(),
+                );
+            }
+            discovered
+        }
+    };
+
+    for ext_name in &to_verify {
+        let member = format!("usr/share/kylver/extensions/{ext_name}/manifest.toml");
+        if let Some(entry) = check_archive_regular_file(entries, &member, None, errors) {
+            if entry.is_world_writable() {
+                errors.push(format!(
+                    "archive member `{member}` is world-writable (`{}`)",
+                    entry.mode
+                ));
+            }
+            if !entry.is_world_readable() {
+                errors.push(format!(
+                    "archive member `{member}` is not world-readable (`{}`)",
+                    entry.mode
+                ));
+            }
+        }
+    }
+
+    to_verify.len()
+}
+
+fn validate_pkginfo(content: &str, errors: &mut Vec<String>) {
+    let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            values
+                .entry(key.trim().to_owned())
+                .or_default()
+                .push(value.trim().to_owned());
+        }
+    }
+
+    match values.get("pkgname").and_then(|v| v.first()) {
+        Some(name) if name == ARCH_PKGNAME => {}
+        Some(other) => errors.push(format!(
+            ".PKGINFO: `pkgname` is `{other}`, expected `{ARCH_PKGNAME}`"
+        )),
+        None => errors.push(format!(
+            ".PKGINFO: missing required `pkgname = {ARCH_PKGNAME}`"
+        )),
+    }
+
+    match values.get("pkgver").and_then(|v| v.first()) {
+        Some(ver) if is_valid_arch_pkginfo_pkgver(ver) => {}
+        Some(invalid) => errors.push(format!(".PKGINFO: invalid Arch `pkgver` value `{invalid}`")),
+        None => errors.push(".PKGINFO: missing required `pkgver`".to_owned()),
+    }
+
+    match values.get("arch").and_then(|v| v.first()) {
+        Some(arch)
+            if !arch.is_empty() && arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+        }
+        Some(invalid) => errors.push(format!(".PKGINFO: invalid `arch` value `{invalid}`")),
+        None => errors.push(".PKGINFO: missing required `arch`".to_owned()),
+    }
+
+    let backups = values.get("backup").map(Vec::as_slice).unwrap_or(&[]);
+    if !backups.iter().any(|b| b == ARCH_PAM_BACKUP_PATH) {
+        errors.push(format!(
+            ".PKGINFO: missing required `backup = {ARCH_PAM_BACKUP_PATH}`"
+        ));
+    }
+
+    let depends: BTreeSet<&str> = values
+        .get("depend")
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .map(|dep| {
+            dep.split(['>', '<', '='])
+                .next()
+                .map_or(dep.as_str(), str::trim)
+        })
+        .collect();
+
+    for req in REQUIRED_ARCH_DEPENDS {
+        if !depends.contains(req) {
+            errors.push(format!(".PKGINFO: missing required `depend = {req}`"));
+        }
+    }
+}
+
+/// Validates an Arch Linux `.PKGINFO` `pkgver` string (`[epoch:]<ver>[-<pkgrel>]`).
+fn is_valid_arch_pkginfo_pkgver(raw: &str) -> bool {
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+
+    let rest = match raw.split_once(':') {
+        Some((epoch, after)) => {
+            if epoch.is_empty() || !epoch.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            after
+        }
+        None => raw,
+    };
+
+    let (ver, rel) = match rest.split_once('-') {
+        Some((ver, rel)) => (ver, Some(rel)),
+        None => (rest, None),
+    };
+
+    let ver_valid = !ver.is_empty()
+        && !ver.starts_with('.')
+        && ver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+'));
+    if !ver_valid {
+        return false;
+    }
+
+    if let Some(rel) = rel {
+        if rel.is_empty() || rel.starts_with('.') || rel.ends_with('.') || rel.contains("..") {
+            return false;
+        }
+        if !rel.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return false;
+        }
+    }
+
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arch_pkgver_validation_accepts_valid_and_rejects_malformed_versions() {
+        for valid in [
+            "0.1.0-1",
+            "0.1.0.r42.g1a2b3c4-1",
+            "1:0.1.0-1.2",
+            "0.1.0+git1-1",
+            "0.1.0",
+        ] {
+            assert!(
+                is_valid_arch_pkginfo_pkgver(valid),
+                "expected valid Arch pkgver: {valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "0.1.0-rc1-1",
+            "0.1.0-",
+            "-1",
+            "0.1.0 1",
+            "abc:0.1.0-1",
+            ".0.1.0-1",
+            "0.1.0-1..2",
+        ] {
+            assert!(
+                !is_valid_arch_pkginfo_pkgver(invalid),
+                "expected invalid Arch pkgver: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_validator_accepts_containers_and_rejects_invalid_or_empty() {
+        assert!(validate_non_empty_json_container(r#"[{"glyph":"😀","name":"grin"}]"#).is_ok());
+        assert!(validate_non_empty_json_container(r#"{"emojis":[{"code":"1F600"}]}"#).is_ok());
+
+        for bad in [
+            "",
+            "[]",
+            "{}",
+            "123",
+            "\"hello\"",
+            r#"[{"glyph":"😀"}"#,
+            r#"[{"glyph":"😀",}]"#,
+            r#"[{"glyph":"😀"}] trailing"#,
+            r#"[{"glyph":"\x20"}]"#,
+        ] {
+            assert!(
+                validate_non_empty_json_container(bad).is_err(),
+                "expected JSON validation failure for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn tar_tv_line_parser_handles_gnu_and_bsd_formats() {
+        let gnu = "-rwxr-xr-x root/root 12345 2026-12-13 16:12 usr/bin/kylver";
+        let (path, entry) = parse_tar_tv_line(gnu).expect("parse GNU tar line");
+        assert_eq!(path, "usr/bin/kylver");
+        assert_eq!(entry.mode, "-rwxr-xr-x");
+        assert_eq!(entry.size, 12345);
+
+        let gnu_dot = "-rw-r--r-- root/root 64 2026-12-13 16:12 ./etc/pam.d/kylver-lock";
+        let (path, entry) = parse_tar_tv_line(gnu_dot).expect("parse ./ prefixed GNU tar line");
+        assert_eq!(path, "etc/pam.d/kylver-lock");
+        assert_eq!(entry.raw_path, "./etc/pam.d/kylver-lock");
+
+        let bsd = "-rwxr-xr-x  0 root   root    4096 Dec 13 16:12 usr/bin/kylver-portal";
+        let (path, entry) = parse_tar_tv_line(bsd).expect("parse BSD tar line");
+        assert_eq!(path, "usr/bin/kylver-portal");
+        assert_eq!(entry.mode, "-rwxr-xr-x");
+        assert_eq!(entry.size, 4096);
+    }
+}
