@@ -1,0 +1,24 @@
+# Local pacman repository snippet for testing `kylver-de` packages built with
+# `mise run pkg:arch` or `mise run pkg:arch:container`.
+#
+# Usage:
+#   1. Replace `@REPO_DIR@` with the absolute path containing
+#      `kylver-local.db.tar.gz` and `kylver-de-*.pkg.tar.zst`
+#      (for example `/mnt/kylver-repo` inside a QEMU guest via 9p, or a host
+#      path when running `pacstrap` / `mkarchiso`):
+#
+#        sed 's|@REPO_DIR@|/mnt/kylver-repo|g' pacman-local.conf.in \
+#          > /etc/pacman.d/kylver-local.conf
+#
+#   2. Reference it from `/etc/pacman.conf` (or a temporary config passed to
+#      `pacman --config` / `pacstrap -C`):
+#
+#        Include = /etc/pacman.d/kylver-local.conf
+#
+#   3. Sync and install:
+#
+#        pacman -Sy kylver-de
+
+[kylver-local]
+SigLevel = Optional TrustAll
+Server = file://@REPO_DIR@
