@@ -312,6 +312,7 @@ mod tests {
             recent_files,
             pins,
             menu_tree,
+            ..LauncherSnapshot::default()
         }
     }
 

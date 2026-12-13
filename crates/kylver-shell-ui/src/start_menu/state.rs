@@ -890,6 +890,15 @@ impl StartMenuState {
                     preselect_browse_item = Some(item_id);
                 }
             }
+            ResolvedRoute::ModalRedirect { modal_id, args } => {
+                self.active_menu = "root".to_owned();
+                self.mode = ViewMode::Home;
+                self.active_route_key = Some(canonical_key);
+                self.rebuild_all();
+                self.queue_action(ShellAction::open_modal_with_args(modal_id, args));
+                self.dismiss(tx);
+                return;
+            }
         }
 
         self.active_route_key = Some(canonical_key);
@@ -2261,6 +2270,7 @@ fn canonical_key_for_resolved(resolved: &ResolvedRoute) -> String {
             |id| canonical_key_for_route(id),
         ),
         ResolvedRoute::Action { item_id, .. } => format!("action:{item_id}"),
+        ResolvedRoute::ModalRedirect { modal_id, .. } => format!("modal:{modal_id}"),
     }
 }
 

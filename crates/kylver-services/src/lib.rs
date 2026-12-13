@@ -10,6 +10,7 @@
 //! clipboard history, idle inhibition, IANA timezone/solar/lunar helpers, bounded HTTP/process
 //! I/O, and bounded image thumbnails) without linking GPU, Smithay, Rune, or Luau crates.
 
+pub mod autostart;
 pub mod bluetooth;
 pub mod clipboard_history;
 pub mod clock;
@@ -47,6 +48,13 @@ use kylver_protocol::ipc::{CaptureEventPayload, CaptureStatusSnapshot, Composito
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use autostart::{
+    AutostartEntry, AutostartSource, NewAutostartSpec, create_autostart_entry,
+    create_autostart_entry_in, default_system_autostart_dirs, default_user_autostart_dir,
+    is_applicable_to_kylver, list_autostart_entries, list_autostart_entries_in,
+    remove_autostart_entry, remove_autostart_entry_in, set_autostart_enabled,
+    set_autostart_enabled_in, validate_autostart_id,
+};
 pub use bluetooth::{BluetoothAdapter, BluetoothDevice, BluetoothService, BluetoothSnapshot};
 pub use clipboard_history::{
     ClipboardEntry, ClipboardEntryType, ClipboardHistoryPaths, ClipboardHistoryService,
@@ -100,10 +108,13 @@ pub use launcher::{
     COMMAND_RUNNER_PROVIDER_PRIORITY, CalcResult, CalculatorProvider, CommandHistoryEntry,
     CommandHistoryStore, CommandRunnerProvider, DEFAULT_PROVIDER_PRIORITY, DesktopApp, DisplayRow,
     LauncherActionKind, LauncherSnapshot, MAX_COMMAND_HISTORY, MAX_EXPRESSION_BYTES,
-    MAX_RECURSION_DEPTH, MenuItem, MenuKind, MenuTree, OpenWindowEntry, PathExecutableIndex,
-    PinEntry, PinStore, PinTarget, PinnedChild, PowerActionKind, ProviderRegistry, RecentFile,
-    ResolvedRoute, RowSection, SearchContext, SearchProvider, build_command_line_with_env,
-    build_command_runner_rows, default_command_history_path, evaluate_expression,
+    MAX_RECURSION_DEPTH, MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuItem, MenuKind,
+    MenuTree, MenuTreeProvider, OPEN_WINDOW_PROVIDER_ID, OPEN_WINDOW_PROVIDER_PRIORITY,
+    OpenWindowEntry, OpenWindowProvider, PathExecutableIndex, PinEntry, PinStore, PinTarget,
+    PinnedChild, PowerActionKind, ProviderRegistry, RECENT_FILE_PROVIDER_ID,
+    RECENT_FILE_PROVIDER_PRIORITY, RecentFile, RecentFileProvider, ResolvedRoute, RowSection,
+    SearchContext, SearchProvider, build_command_line_with_env, build_command_runner_rows,
+    built_in_registry, default_command_history_path, evaluate_expression,
     parse_command_runner_query, scan_path_executables, scan_path_executables_from,
     spawn_command_line_with_env,
 };
@@ -585,6 +596,11 @@ pub struct ServicePaths {
     pub wallpaper_dirs: Vec<PathBuf>,
     /// Optional Fcitx5 profile path (`~/.config/fcitx5/profile` in live mode).
     pub fcitx5_profile: Option<PathBuf>,
+    /// Optional command-runner history file (`~/.local/state/kylver/command-history.json` in live
+    /// mode).
+    pub command_history: Option<PathBuf>,
+    /// Directories scanned for `$PATH` executable completions in the `>` command runner.
+    pub path_dirs: Vec<PathBuf>,
 }
 
 impl ServicePaths {
@@ -598,6 +614,13 @@ impl ServicePaths {
         let system_shell_configs = kylver_tokens::kylver_data_file_candidates(&env, "shell.toml");
         let system_themes = kylver_tokens::kylver_data_file_candidates(&env, "theme.toml");
         let themes_dirs = kylver_tokens::loader::default_themes_dirs_with_env(&env);
+        let path_dirs = std::env::var_os("PATH")
+            .map(|raw| {
+                std::env::split_paths(&raw)
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             system_shell_configs,
             shell_config: default_shell_config_path(),
@@ -614,6 +637,8 @@ impl ServicePaths {
             cache_dir: kylver_cache_dir(),
             wallpaper_dirs: default_wallpaper_dirs(),
             fcitx5_profile: Some(fcitx5::default_profile_path()),
+            command_history: launcher::default_command_history_path(),
+            path_dirs,
         }
     }
 
@@ -636,6 +661,8 @@ impl ServicePaths {
             cache_dir: Some(root.join("cache")),
             wallpaper_dirs: vec![root.join("config/wallpapers")],
             fcitx5_profile: Some(root.join("config/fcitx5/profile")),
+            command_history: Some(root.join("state/command-history.json")),
+            path_dirs: vec![root.join("bin")],
         }
     }
 
@@ -658,6 +685,8 @@ impl ServicePaths {
             cache_dir: None,
             wallpaper_dirs: Vec::new(),
             fcitx5_profile: None,
+            command_history: None,
+            path_dirs: Vec::new(),
         }
     }
 
@@ -965,6 +994,13 @@ impl ServiceHubInner {
     fn refresh_launcher(&self) {
         let max_recent = self.snapshot().config.launcher.max_recent;
         let theme_names = self.theme.available_themes();
+        let command_history = self
+            .paths
+            .command_history
+            .as_deref()
+            .map(CommandHistoryStore::load_from_path)
+            .unwrap_or_default();
+        let path_executables = scan_path_executables_from(&self.paths.path_dirs);
         let mut next = LauncherSnapshot::load_from_with_themes(
             &self.paths.app_dirs,
             self.paths.pins.as_deref(),
@@ -973,7 +1009,8 @@ impl ServiceHubInner {
             &[],
             Some(&self.icon_cache),
             &theme_names,
-        );
+        )
+        .with_command_runner_data(command_history, path_executables);
         self.mutate_slice(ServiceSlice::Launcher, |snap| {
             // Sync open_windows from the live compositor snapshot under the write lock so
             // concurrent compositor updates during disk scanning are never clobbered.
@@ -1107,6 +1144,12 @@ impl ServiceHub {
 
         let compositor = KylverCompositorSnapshot::disconnected();
         let theme_names = theme.available_themes();
+        let command_history = paths
+            .command_history
+            .as_deref()
+            .map(CommandHistoryStore::load_from_path)
+            .unwrap_or_default();
+        let path_executables = scan_path_executables_from(&paths.path_dirs);
         let launcher = LauncherSnapshot::load_from_with_themes(
             &paths.app_dirs,
             paths.pins.as_deref(),
@@ -1115,7 +1158,8 @@ impl ServiceHub {
             compositor.open_windows(),
             Some(&icon_cache),
             &theme_names,
-        );
+        )
+        .with_command_runner_data(command_history, path_executables);
 
         let tray = TrayService::with_icon_paths(
             paths.icon_dirs.clone(),

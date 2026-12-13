@@ -1,14 +1,183 @@
 //! Multi-tier fuzzy, prefix, word, and keyword ranked search across desktop applications, open
-//! compositor windows, recent files, and Kylver system menu items.
+//! compositor windows, recent files, and Kylver system menu items, exposed both via legacy
+//! helpers and pluggable [`SearchProvider`] implementations registered in [`ProviderRegistry`].
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use crate::launcher::LauncherSnapshot;
+use crate::launcher::calculator::CalculatorProvider;
+use crate::launcher::command_runner::CommandRunnerProvider;
 use crate::launcher::model::{
     AppBadge, DisplayRow, LauncherActionKind, MenuItem, MenuKind, MenuTree, OpenWindowEntry,
     RecentFile, RowSection,
 };
 use crate::launcher::pins::PinStore;
+use crate::launcher::provider::{ProviderRegistry, SearchContext, SearchProvider};
+
+/// Stable [`SearchProvider::id`] for [`MenuTreeProvider`].
+pub const MENU_TREE_PROVIDER_ID: &str = "kylver.menu-tree";
+/// Built-in [`SearchProvider::priority`] for [`MenuTreeProvider`].
+pub const MENU_TREE_PROVIDER_PRIORITY: u16 = 50;
+
+/// Stable [`SearchProvider::id`] for [`OpenWindowProvider`].
+pub const OPEN_WINDOW_PROVIDER_ID: &str = "kylver.open-windows";
+/// Built-in [`SearchProvider::priority`] for [`OpenWindowProvider`].
+pub const OPEN_WINDOW_PROVIDER_PRIORITY: u16 = 60;
+
+/// Stable [`SearchProvider::id`] for [`RecentFileProvider`].
+pub const RECENT_FILE_PROVIDER_ID: &str = "kylver.recent-files";
+/// Built-in [`SearchProvider::priority`] for [`RecentFileProvider`].
+pub const RECENT_FILE_PROVIDER_PRIORITY: u16 = 70;
+
+/// Built-in [`SearchProvider`] searching installed desktop applications and system menu items
+/// inside [`LauncherSnapshot::menu_tree`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MenuTreeProvider;
+
+impl MenuTreeProvider {
+    /// Creates a new [`MenuTreeProvider`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl SearchProvider for MenuTreeProvider {
+    fn id(&self) -> &str {
+        MENU_TREE_PROVIDER_ID
+    }
+
+    fn priority(&self) -> u16 {
+        MENU_TREE_PROVIDER_PRIORITY
+    }
+
+    fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
+        if ctx.trimmed_query.is_empty() {
+            return false;
+        }
+        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
+        active != "windows" && active != "recent"
+    }
+
+    fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
+        if ctx.trimmed_query.is_empty() {
+            return Vec::new();
+        }
+        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
+        search_menu_tree_rows(
+            &ctx.snapshot.menu_tree,
+            &ctx.snapshot.pins,
+            active,
+            ctx.trimmed_query,
+        )
+    }
+}
+
+/// Built-in [`SearchProvider`] searching open compositor windows inside
+/// [`LauncherSnapshot::open_windows`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenWindowProvider;
+
+impl OpenWindowProvider {
+    /// Creates a new [`OpenWindowProvider`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl SearchProvider for OpenWindowProvider {
+    fn id(&self) -> &str {
+        OPEN_WINDOW_PROVIDER_ID
+    }
+
+    fn priority(&self) -> u16 {
+        OPEN_WINDOW_PROVIDER_PRIORITY
+    }
+
+    fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
+        if ctx.trimmed_query.is_empty() || !ctx.show_open_windows {
+            return false;
+        }
+        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
+        active == "root" || active == "windows"
+    }
+
+    fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
+        if ctx.trimmed_query.is_empty() || !ctx.show_open_windows {
+            return Vec::new();
+        }
+        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
+        search_open_window_rows(
+            &ctx.snapshot.open_windows,
+            active,
+            ctx.trimmed_query,
+            ctx.show_open_windows,
+        )
+    }
+}
+
+/// Built-in [`SearchProvider`] searching recently opened local files inside
+/// [`LauncherSnapshot::recent_files`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecentFileProvider;
+
+impl RecentFileProvider {
+    /// Creates a new [`RecentFileProvider`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl SearchProvider for RecentFileProvider {
+    fn id(&self) -> &str {
+        RECENT_FILE_PROVIDER_ID
+    }
+
+    fn priority(&self) -> u16 {
+        RECENT_FILE_PROVIDER_PRIORITY
+    }
+
+    fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
+        if ctx.trimmed_query.is_empty() {
+            return false;
+        }
+        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
+        active == "root" || active == "recent"
+    }
+
+    fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
+        if ctx.trimmed_query.is_empty() {
+            return Vec::new();
+        }
+        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
+        search_recent_file_rows(&ctx.snapshot.recent_files, active, ctx.trimmed_query)
+    }
+}
+
+impl ProviderRegistry {
+    /// Builds a [`ProviderRegistry`] pre-registered with Kylver's five built-in launcher search
+    /// providers: [`CalculatorProvider`], snapshot-backed [`CommandRunnerProvider`],
+    /// [`MenuTreeProvider`], [`OpenWindowProvider`], and [`RecentFileProvider`].
+    #[must_use]
+    pub fn default_built_in() -> Self {
+        let mut registry = Self::new();
+        registry.register(Arc::new(CalculatorProvider::new()));
+        registry.register(Arc::new(CommandRunnerProvider::from_snapshot()));
+        registry.register(Arc::new(MenuTreeProvider::new()));
+        registry.register(Arc::new(OpenWindowProvider::new()));
+        registry.register(Arc::new(RecentFileProvider::new()));
+        registry
+    }
+}
+
+/// Convenience constructor returning [`ProviderRegistry::default_built_in`].
+#[must_use]
+pub fn built_in_registry() -> ProviderRegistry {
+    ProviderRegistry::default_built_in()
+}
 
 /// Normalizes a dotted/slugged identifier into space-separated search tokens.
 #[must_use]
@@ -213,6 +382,16 @@ fn score_text_candidate(
     Some((tier + base_bias).saturating_mul(1_000))
 }
 
+fn resolve_active_menu<'a>(tree: &MenuTree, active_menu: &'a str) -> &'a str {
+    match active_menu {
+        "windows" | "recent" => active_menu,
+        "themes" if tree.get("appearance.themes").is_some() => "appearance.themes",
+        "power" if tree.get("session").is_some() => "session",
+        other if tree.get(other).is_some() => other,
+        _ => "root",
+    }
+}
+
 /// Builds ordered [`DisplayRow`] items for `active_menu` and `query` across Apps, Open Windows,
 /// Recent Files, and System Menu items.
 #[must_use]
@@ -225,13 +404,7 @@ pub fn build_display_rows(
     query: &str,
     show_open_windows: bool,
 ) -> Vec<DisplayRow> {
-    let active = match active_menu {
-        "windows" | "recent" => active_menu,
-        "themes" if tree.get("appearance.themes").is_some() => "appearance.themes",
-        "power" if tree.get("session").is_some() => "session",
-        other if tree.get(other).is_some() => other,
-        _ => "root",
-    };
+    let active = resolve_active_menu(tree, active_menu);
     let trimmed = query.trim();
 
     if !trimmed.is_empty() {
@@ -345,6 +518,95 @@ pub fn search_launcher(
     )
 }
 
+fn search_menu_tree_rows(
+    tree: &MenuTree,
+    pins: &PinStore,
+    active: &str,
+    trimmed_query: &str,
+) -> Vec<DisplayRow> {
+    if active == "windows" || active == "recent" {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for id in &tree.order {
+        let Some(entry) = tree.get(id) else {
+            continue;
+        };
+        if entry.id == "root" || !tree.is_descendant_of(&entry.id, active) {
+            continue;
+        }
+        if !matches_query(entry, trimmed_query) {
+            continue;
+        }
+        let pinned = pins.is_pinned(&entry.id);
+        let detail = if entry.kind == MenuKind::App && !entry.description.is_empty() {
+            entry.description.clone()
+        } else {
+            tree.parent_path_for(&entry.id)
+        };
+        let score = search_score(tree, entry, trimmed_query, pinned);
+        let section = if entry.kind == MenuKind::App {
+            RowSection::Apps
+        } else if entry.parent == active {
+            RowSection::Main
+        } else {
+            RowSection::Drilldown
+        };
+        results.push(make_display_row(
+            tree, entry, detail, score, section, pinned,
+        ));
+    }
+    results
+}
+
+fn search_open_window_rows(
+    open_windows: &[OpenWindowEntry],
+    active: &str,
+    trimmed_query: &str,
+    show_open_windows: bool,
+) -> Vec<DisplayRow> {
+    if !show_open_windows || (active != "root" && active != "windows") {
+        return Vec::new();
+    }
+    let needle = trimmed_query.to_lowercase();
+    let mut results = Vec::new();
+    for (idx, win) in open_windows.iter().enumerate() {
+        let label = win.display_label();
+        let extra = format!(
+            "{} {} workspace {}",
+            searchable_token(&win.app_id),
+            win.app_id,
+            win.workspace_id
+        );
+        let bias = if win.focused { -2 } else { -3 };
+        if let Some(base_score) = score_text_candidate(&needle, &label, &extra, bias) {
+            let score = base_score.saturating_add(i64::try_from(idx).unwrap_or(0));
+            results.push(window_to_row(win, score));
+        }
+    }
+    results
+}
+
+fn search_recent_file_rows(
+    recent_files: &[RecentFile],
+    active: &str,
+    trimmed_query: &str,
+) -> Vec<DisplayRow> {
+    if active != "root" && active != "recent" {
+        return Vec::new();
+    }
+    let needle = trimmed_query.to_lowercase();
+    let mut results = Vec::new();
+    for (idx, file) in recent_files.iter().enumerate() {
+        let extra = searchable_token(&file.parent_display);
+        if let Some(base_score) = score_text_candidate(&needle, &file.name, &extra, 4) {
+            let score = base_score.saturating_add(i64::try_from(idx).unwrap_or(0));
+            results.push(recent_to_row(file, score));
+        }
+    }
+    results
+}
+
 fn build_search_rows(
     tree: &MenuTree,
     pins: &PinStore,
@@ -354,69 +616,14 @@ fn build_search_rows(
     trimmed_query: &str,
     show_open_windows: bool,
 ) -> Vec<DisplayRow> {
-    let needle = trimmed_query.to_lowercase();
-    let mut results = Vec::new();
-
-    // 1. Menu tree items (apps + system menu items)
-    if active != "windows" && active != "recent" {
-        for id in &tree.order {
-            let Some(entry) = tree.get(id) else {
-                continue;
-            };
-            if entry.id == "root" || !tree.is_descendant_of(&entry.id, active) {
-                continue;
-            }
-            if !matches_query(entry, trimmed_query) {
-                continue;
-            }
-            let pinned = pins.is_pinned(&entry.id);
-            let detail = if entry.kind == MenuKind::App && !entry.description.is_empty() {
-                entry.description.clone()
-            } else {
-                tree.parent_path_for(&entry.id)
-            };
-            let score = search_score(tree, entry, trimmed_query, pinned);
-            let section = if entry.kind == MenuKind::App {
-                RowSection::Apps
-            } else if entry.parent == active {
-                RowSection::Main
-            } else {
-                RowSection::Drilldown
-            };
-            results.push(make_display_row(
-                tree, entry, detail, score, section, pinned,
-            ));
-        }
-    }
-
-    // 2. Open compositor windows (included on root and windows view)
-    if show_open_windows && (active == "root" || active == "windows") {
-        for (idx, win) in open_windows.iter().enumerate() {
-            let label = win.display_label();
-            let extra = format!(
-                "{} {} workspace {}",
-                searchable_token(&win.app_id),
-                win.app_id,
-                win.workspace_id
-            );
-            let bias = if win.focused { -2 } else { -3 };
-            if let Some(base_score) = score_text_candidate(&needle, &label, &extra, bias) {
-                let score = base_score.saturating_add(i64::try_from(idx).unwrap_or(0));
-                results.push(window_to_row(win, score));
-            }
-        }
-    }
-
-    // 3. Recent files (included on root and recent view)
-    if active == "root" || active == "recent" {
-        for (idx, file) in recent_files.iter().enumerate() {
-            let extra = searchable_token(&file.parent_display);
-            if let Some(base_score) = score_text_candidate(&needle, &file.name, &extra, 4) {
-                let score = base_score.saturating_add(i64::try_from(idx).unwrap_or(0));
-                results.push(recent_to_row(file, score));
-            }
-        }
-    }
+    let mut results = search_menu_tree_rows(tree, pins, active, trimmed_query);
+    results.extend(search_open_window_rows(
+        open_windows,
+        active,
+        trimmed_query,
+        show_open_windows,
+    ));
+    results.extend(search_recent_file_rows(recent_files, active, trimmed_query));
 
     results.sort_by(|a, b| {
         a.score
@@ -633,5 +840,141 @@ mod tests {
             filtered_power.first().map(|r| r.item_id.as_str()),
             Some("session.reboot")
         );
+    }
+
+    struct CustomMockProvider;
+
+    impl SearchProvider for CustomMockProvider {
+        fn id(&self) -> &str {
+            "ext.mock-notes"
+        }
+
+        fn priority(&self) -> u16 {
+            200
+        }
+
+        fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
+            ctx.trimmed_query.to_ascii_lowercase().contains("firefox")
+        }
+
+        fn query(&self, _ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
+            vec![DisplayRow {
+                item_id: "ext.notes.firefox-bookmarks".to_owned(),
+                kind: MenuKind::Action,
+                badge: AppBadge::None,
+                icon: "file".to_owned(),
+                app_icon: String::new(),
+                icon_path: None,
+                app_id: String::new(),
+                label: "Firefox Bookmarks Note".to_owned(),
+                target: String::new(),
+                detail: "Extension provider".to_owned(),
+                path: "Notes".to_owned(),
+                child_count: 0,
+                action_kind: LauncherActionKind::OpenModal {
+                    modal_id: "ext.notes".to_owned(),
+                },
+                pinned: false,
+                score: 15_000,
+                section: RowSection::Extension,
+            }]
+        }
+    }
+
+    #[test]
+    fn provider_registry_merges_builtins_snapshot_command_runner_and_custom_provider() {
+        use crate::config::LauncherConfig;
+        use crate::launcher::CommandHistoryStore;
+
+        let apps = vec![
+            sample_app("firefox", "Firefox", &["browser"]),
+            sample_app("foot", "Foot Terminal", &["shell"]),
+        ];
+        let tree = build_kylver_menu_tree(&apps, &["kylver-dark", "nord"]);
+        let pins = PinStore::from_ids(["apps.foot".to_owned()]);
+        let windows = vec![OpenWindowEntry {
+            window_id: 42,
+            app_id: "firefox".to_owned(),
+            title: "Firefox Docs".to_owned(),
+            workspace_id: 1,
+            focused: false,
+            floating: false,
+            fullscreen: false,
+        }];
+        let recent = vec![RecentFile {
+            path: PathBuf::from("/home/alice/firefox-notes.md"),
+            name: "firefox-notes.md".to_owned(),
+            parent_display: "~".to_owned(),
+            is_dir: false,
+            modified_unix: 200,
+            relative_time: "2 min ago".to_owned(),
+        }];
+        let mut command_history = CommandHistoryStore::default();
+        command_history.record("htop", true, 1_000);
+
+        let snapshot = LauncherSnapshot {
+            apps,
+            open_windows: windows,
+            recent_files: recent,
+            pins,
+            menu_tree: tree,
+            command_history,
+            path_executables: vec!["htop-custom".to_owned(), "foot".to_owned()],
+        };
+
+        let mut registry = built_in_registry();
+        assert_eq!(registry.len(), 5);
+        registry.register(Arc::new(CustomMockProvider));
+        assert_eq!(registry.len(), 6);
+
+        let cfg = LauncherConfig::default();
+
+        // 1. Empty query returns clean browse rows with pins first on root.
+        let browse_rows = snapshot.search_with_registry(&registry, "root", "", &cfg);
+        assert_eq!(browse_rows[0].section, RowSection::Pinned);
+        assert_eq!(browse_rows[0].item_id, "apps.foot");
+        assert!(browse_rows.iter().any(|r| r.item_id == "utilities"));
+
+        // 2. Standard query merges MenuTree, OpenWindow, RecentFile, and CustomMockProvider.
+        let merged = snapshot.search_with_registry(&registry, "root", "firefox", &cfg);
+        assert_eq!(merged[0].item_id, "apps.firefox");
+        assert!(merged.iter().any(|r| r.section == RowSection::Windows));
+        assert!(merged.iter().any(|r| r.section == RowSection::Recent));
+        assert!(
+            merged
+                .iter()
+                .any(|r| r.item_id == "ext.notes.firefox-bookmarks"
+                    && r.section == RowSection::Extension)
+        );
+
+        // 3. Inline calculator ranks at top when enabled and disappears when disabled.
+        let calc_rows = snapshot.search_with_registry(&registry, "root", "6 * 7", &cfg);
+        assert_eq!(calc_rows[0].section, RowSection::Calculator);
+        assert_eq!(calc_rows[0].label, "42");
+
+        let mut no_calc_cfg = cfg.clone();
+        no_calc_cfg.enable_calculator = false;
+        let no_calc_rows = snapshot.search_with_registry(&registry, "root", "6 * 7", &no_calc_cfg);
+        assert!(
+            !no_calc_rows
+                .iter()
+                .any(|r| r.section == RowSection::Calculator)
+        );
+
+        // 4. Exclusive `>` command runner reads directly from snapshot.command_history &
+        //    snapshot.path_executables and suppresses non-command providers.
+        let cmd_rows = snapshot.search_with_registry(&registry, "root", "> ht", &cfg);
+        assert!(cmd_rows.iter().all(|r| r.section == RowSection::Command));
+        assert_eq!(cmd_rows[0].item_id, "cmd.run");
+        assert!(cmd_rows.iter().any(|r| r.label == "htop"));
+        assert!(cmd_rows.iter().any(|r| r.item_id == "cmd.path.htop-custom"));
+
+        // 5. Modal menu tree items are discoverable via search.
+        let clip_rows = snapshot.search_with_registry(&registry, "root", "clipboard", &cfg);
+        assert!(clip_rows.iter().any(|r| r.item_id == "utilities.clipboard"
+            && r.action_kind
+                == LauncherActionKind::OpenModal {
+                    modal_id: "kylver.clipboard".to_owned(),
+                }));
     }
 }
