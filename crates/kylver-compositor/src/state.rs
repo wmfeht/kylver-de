@@ -75,7 +75,10 @@ use smithay::{
     },
     input::{
         Seat, SeatHandler, SeatState,
-        keyboard::{FilterResult, KeyboardHandle, Layout, ModifiersState, XkbConfig, xkb},
+        keyboard::{
+            FilterResult, KeyboardHandle, Keysym, KeysymHandle, Layout, ModifiersState, XkbConfig,
+            xkb,
+        },
         pointer::{
             AxisFrame, ButtonEvent, CursorImageStatus, Focus,
             GestureHoldBeginEvent as PointerGestureHoldBeginEvent,
@@ -7180,6 +7183,86 @@ impl KylverState {
         )
     }
 
+    /// Collects deduplicated candidate keysyms for keybind resolution in precedence order:
+    ///
+    /// 1. `modified_sym()` — honors layout layers (e.g. Neo layer 4 producing `Left` from `S`).
+    /// 2. `raw_syms().first()` — honors level-1 symbols when Shift/modifiers alter the modified
+    ///    keysym (e.g. `Mod+Shift+1` produces `exclam` modified and `1` raw).
+    /// 3. `raw_latin_sym_or_raw_current_sym()` — falls back to a Latin/ASCII layout symbol when a
+    ///    non-Latin layout (e.g. Cyrillic `ru,us`) is active so Latin-key binds still fire.
+    #[must_use]
+    fn keybind_candidate_syms(keysym_handle: &KeysymHandle<'_>) -> ([Keysym; 3], usize) {
+        let mut syms = [Keysym::new(xkb::keysyms::KEY_NoSymbol); 3];
+        let mut len = 0_usize;
+
+        let mut push_unique = |sym: Keysym| {
+            if sym.raw() == xkb::keysyms::KEY_NoSymbol || syms[..len].contains(&sym) {
+                return;
+            }
+            syms[len] = sym;
+            len += 1;
+        };
+
+        push_unique(keysym_handle.modified_sym());
+        if let Some(raw_sym) = keysym_handle.raw_syms().first().copied() {
+            push_unique(raw_sym);
+        }
+        if let Some(latin_sym) = keysym_handle.raw_latin_sym_or_raw_current_sym() {
+            push_unique(latin_sym);
+        }
+
+        (syms, len)
+    }
+
+    /// Evaluates deduplicated candidate keybinds (`modified_sym`, `raw_sym`,
+    /// `raw_latin_sym_or_raw_current_sym`) in precedence order, stopping at the first registered
+    /// bind matching `workflow_registry.dispatch_key_with_policy`.
+    ///
+    /// Deduplicates both raw [`Keysym`]s and canonicalized [`KeyChord`]s (for example `KEY_W` and
+    /// `KEY_w` both canonicalize to `"w"`) so the workflow registry is never queried twice for the
+    /// same chord.
+    fn dispatch_workflow_key_candidates(
+        &self,
+        modifiers: &ModifiersState,
+        keysym_handle: &KeysymHandle<'_>,
+        has_active_fullscreen: bool,
+        locked: bool,
+        is_repeat: bool,
+    ) -> Option<(KeyChord, Keysym, Vec<Action>)> {
+        let (candidate_syms, sym_count) = Self::keybind_candidate_syms(keysym_handle);
+        if sym_count == 0 {
+            return None;
+        }
+
+        let ctx = self.workflow_context();
+        let mut tried_chords: [Option<KeyChord>; 3] = [None, None, None];
+        let mut tried_len = 0_usize;
+
+        for &sym in &candidate_syms[..sym_count] {
+            let key_name = xkb::keysym_get_name(sym);
+            if key_name.is_empty() {
+                continue;
+            }
+            let chord = Self::build_key_chord_from_xkb(modifiers, &key_name, has_active_fullscreen);
+            if tried_chords[..tried_len]
+                .iter()
+                .flatten()
+                .any(|prev| prev == &chord)
+            {
+                continue;
+            }
+            if let Some(actions) = self
+                .workflow_registry
+                .dispatch_key_with_policy(&chord, &ctx, locked, is_repeat)
+            {
+                return Some((chord, sym, actions));
+            }
+            tried_chords[tried_len] = Some(chord);
+            tried_len += 1;
+        }
+        None
+    }
+
     /// Arms the compositor-side auto-repeat timer for a held repeatable shortcut or hardware key
     /// using the live XKB `repeat_delay` / `repeat_rate` configuration (no-op when
     /// `repeat_rate <= 0`).
@@ -7365,41 +7448,35 @@ impl KylverState {
                                 .copied()
                                 .unwrap_or_else(|| keysym_handle.modified_sym());
                             let mod_sym = keysym_handle.modified_sym();
-                            let key_name = {
-                                let raw_name = xkb::keysym_get_name(raw_sym);
-                                if raw_name.is_empty() {
-                                    xkb::keysym_get_name(mod_sym)
-                                } else {
-                                    raw_name
-                                }
-                            };
-                            if !key_name.is_empty() {
-                                let chord =
-                                    Self::build_key_chord_from_xkb(modifiers, &key_name, false);
-                                let ctx = state.workflow_context();
-                                if let Some(actions) = state
-                                    .workflow_registry
-                                    .dispatch_key_with_policy(&chord, &ctx, true, is_repeat)
-                                {
-                                    if !actions.is_empty() {
-                                        let media_key =
-                                            crate::session_lock::classify_locked_media_key(
-                                                raw_sym.raw(),
-                                            )
-                                            .or_else(
-                                                || {
-                                                    crate::session_lock::classify_locked_media_key(
-                                                        mod_sym.raw(),
-                                                    )
-                                                },
-                                            );
-                                        if let Some(key) = media_key {
-                                            state.session_lock.record_media_key(key);
-                                        }
+                            if let Some((chord, matched_sym, actions)) = state
+                                .dispatch_workflow_key_candidates(
+                                    modifiers,
+                                    &keysym_handle,
+                                    false,
+                                    true,
+                                    is_repeat,
+                                )
+                            {
+                                if !actions.is_empty() {
+                                    let media_key = crate::session_lock::classify_locked_media_key(
+                                        matched_sym.raw(),
+                                    )
+                                    .or_else(|| {
+                                        crate::session_lock::classify_locked_media_key(
+                                            raw_sym.raw(),
+                                        )
+                                    })
+                                    .or_else(|| {
+                                        crate::session_lock::classify_locked_media_key(
+                                            mod_sym.raw(),
+                                        )
+                                    });
+                                    if let Some(key) = media_key {
+                                        state.session_lock.record_media_key(key);
                                     }
-                                    matched_chord = Some(chord);
-                                    return FilterResult::Intercept(actions);
                                 }
+                                matched_chord = Some(chord);
+                                return FilterResult::Intercept(actions);
                             }
                         }
                     }
@@ -7428,14 +7505,35 @@ impl KylverState {
                             .then(|| mod_sym.key_char())
                             .flatten()
                             .filter(|ch| !ch.is_control());
-                        let key_name = if mod_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
-                            "ISO_Left_Tab".to_owned()
-                        } else if typed_char.is_some() && sym != mod_sym {
-                            xkb::keysym_get_name(mod_sym)
+                        let outcome = if typed_char.is_some() {
+                            let key_name = if mod_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
+                                "ISO_Left_Tab".to_owned()
+                            } else {
+                                xkb::keysym_get_name(mod_sym)
+                            };
+                            state.overview_key_outcome(&key_name, key_mods, typed_char)
                         } else {
-                            xkb::keysym_get_name(sym)
+                            let (candidate_syms, sym_count) =
+                                Self::keybind_candidate_syms(&keysym_handle);
+                            let mut matched = OverviewKeyOutcome::Swallow;
+                            for &cand_sym in &candidate_syms[..sym_count] {
+                                let key_name = if cand_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
+                                    "ISO_Left_Tab".to_owned()
+                                } else {
+                                    xkb::keysym_get_name(cand_sym)
+                                };
+                                if key_name.is_empty() {
+                                    continue;
+                                }
+                                let next = state.overview_key_outcome(&key_name, key_mods, None);
+                                if !matches!(next, OverviewKeyOutcome::Swallow) {
+                                    matched = next;
+                                    break;
+                                }
+                            }
+                            matched
                         };
-                        return match state.overview_key_outcome(&key_name, key_mods, typed_char) {
+                        return match outcome {
                             OverviewKeyOutcome::Actions(actions) => {
                                 FilterResult::Intercept(actions)
                             }
@@ -7447,32 +7545,22 @@ impl KylverState {
                         };
                     }
 
-                    if state.dnd_active && sym.raw() == xkb::keysyms::KEY_Escape {
+                    if state.dnd_active
+                        && (mod_sym.raw() == xkb::keysyms::KEY_Escape
+                            || sym.raw() == xkb::keysyms::KEY_Escape)
+                    {
                         cancel_dnd = true;
                         return FilterResult::Intercept(Vec::new());
                     }
-                    let key_name = {
-                        let raw_name = xkb::keysym_get_name(sym);
-                        if raw_name.is_empty() {
-                            xkb::keysym_get_name(mod_sym)
-                        } else {
-                            raw_name
-                        }
-                    };
-                    if !key_name.is_empty() {
-                        let chord = Self::build_key_chord_from_xkb(
-                            modifiers,
-                            &key_name,
-                            state.core.has_active_fullscreen(),
-                        );
-                        let ctx = state.workflow_context();
-                        if let Some(actions) = state
-                            .workflow_registry
-                            .dispatch_key_with_policy(&chord, &ctx, false, is_repeat)
-                        {
-                            matched_chord = Some(chord);
-                            return FilterResult::Intercept(actions);
-                        }
+                    if let Some((chord, _, actions)) = state.dispatch_workflow_key_candidates(
+                        modifiers,
+                        &keysym_handle,
+                        state.core.has_active_fullscreen(),
+                        false,
+                        is_repeat,
+                    ) {
+                        matched_chord = Some(chord);
+                        return FilterResult::Intercept(actions);
                     }
                 }
                 FilterResult::Forward
@@ -18572,6 +18660,250 @@ mod tests {
                 .info
                 .mirror_of,
             None
+        );
+    }
+
+    #[test]
+    fn non_latin_layout_ru_us_triggers_keybinds_and_overview_toggle() {
+        const EV_LEFTMETA: u32 = 125;
+        const EV_LEFTSHIFT: u32 = 42;
+        const EV_O: u32 = 24;
+        const EV_F: u32 = 33;
+        const EV_2: u32 = 3;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-non-latin-keybind-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        assert_eq!(state.core.focused_window(), Some(w1));
+
+        let keyboard = state.keyboard.clone();
+        keyboard
+            .set_xkb_config(
+                &mut state,
+                XkbConfig {
+                    layout: "ru,us",
+                    ..XkbConfig::default()
+                },
+            )
+            .expect("compile ru,us XKB keymap");
+
+        // Mod+O must open overview even while Russian (group 0) is active.
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 10);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Pressed, 11);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Released, 12);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 13);
+        assert!(
+            state.core.is_overview_active(),
+            "Mod+O must open overview when ru,us (Russian) layout is active"
+        );
+
+        // Mod+O must also close overview while Russian layout is active.
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 20);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Pressed, 21);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Released, 22);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 23);
+        assert!(
+            !state.core.is_overview_active(),
+            "Mod+O must close overview when ru,us (Russian) layout is active"
+        );
+
+        // Mod+Shift+F must toggle fullscreen on Russian layout (falls back to Latin `f`).
+        assert!(!state.core.window(w1).expect("w1 exists").fullscreen);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 30);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 31);
+        state.handle_key_event(Keycode::new(EV_F + 8), KeyState::Pressed, 32);
+        state.handle_key_event(Keycode::new(EV_F + 8), KeyState::Released, 33);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 34);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 35);
+        assert!(
+            state.core.window(w1).expect("w1 exists").fullscreen,
+            "Mod+Shift+F must toggle fullscreen while Russian layout is active"
+        );
+
+        // Mod+Shift+2 must move the focused window to workspace 2 on Russian layout.
+        assert_eq!(state.core.window(w1).expect("w1 exists").workspace, 1);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 40);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 41);
+        state.handle_key_event(Keycode::new(EV_2 + 8), KeyState::Pressed, 42);
+        state.handle_key_event(Keycode::new(EV_2 + 8), KeyState::Released, 43);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 44);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 45);
+        assert_eq!(
+            state.core.window(w1).expect("w1 exists").workspace,
+            2,
+            "Mod+Shift+2 must move focused window to workspace 2 while Russian layout is active"
+        );
+    }
+
+    #[test]
+    fn neo_layer4_modified_sym_triggers_mod_left_bind() {
+        const EV_LEFTMETA: u32 = 125;
+        const EV_RIGHTALT: u32 = 100;
+        const EV_S: u32 = 31;
+        const EV_LEFT: u32 = 105;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-neo-layer4-keybind-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let _ = state.set_layout("master").expect("switch to master layout");
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowAdded { id: w2 });
+        let start_ratio = state.core.master_ratio();
+        let start_workspace = state.core.active_workspace();
+
+        let keyboard = state.keyboard.clone();
+        keyboard
+            .set_xkb_config(
+                &mut state,
+                XkbConfig {
+                    layout: "de",
+                    variant: "neo",
+                    ..XkbConfig::default()
+                },
+            )
+            .expect("compile de(neo) XKB keymap");
+
+        // In de(neo), physical S is `i` on layer 1 and `Left` on layer 4 (Right Alt / Mod4).
+        // Super + Right Alt + S must match `Mod+Left` (resize) via modified_sym(), NOT raw `Mod+I`
+        // (workspace switch).
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 10);
+        state.handle_key_event(Keycode::new(EV_RIGHTALT + 8), KeyState::Pressed, 11);
+        state.handle_key_event(Keycode::new(EV_S + 8), KeyState::Pressed, 12);
+        state.handle_key_event(Keycode::new(EV_S + 8), KeyState::Released, 13);
+        state.handle_key_event(Keycode::new(EV_RIGHTALT + 8), KeyState::Released, 14);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 15);
+
+        let ratio_after_neo = state.core.master_ratio();
+        assert_eq!(
+            state.core.active_workspace(),
+            start_workspace,
+            "Neo layer-4 S (modified `Left`) must not fire raw `Mod+I` workspace switch"
+        );
+        assert!(
+            ratio_after_neo < start_ratio,
+            "Neo layer-4 Super+RightAlt+S must trigger Mod+Left resize (start={start_ratio}, after={ratio_after_neo})"
+        );
+
+        // Control check: real Mod+Left produces the same resize step direction.
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 20);
+        state.handle_key_event(Keycode::new(EV_LEFT + 8), KeyState::Pressed, 21);
+        state.handle_key_event(Keycode::new(EV_LEFT + 8), KeyState::Released, 22);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 23);
+        let ratio_after_arrow = state.core.master_ratio();
+        assert!(
+            ratio_after_arrow < ratio_after_neo,
+            "real Mod+Left arrow should continue decreasing master_ratio"
+        );
+
+        // Also verify Neo layer-4 RightAlt+S (`Left`) navigates selection in overview.
+        state.dispatch(Action::OpenOverview);
+        let before_sel = state.core.overview().selected;
+        state.handle_key_event(Keycode::new(EV_RIGHTALT + 8), KeyState::Pressed, 30);
+        state.handle_key_event(Keycode::new(EV_S + 8), KeyState::Pressed, 31);
+        state.handle_key_event(Keycode::new(EV_S + 8), KeyState::Released, 32);
+        state.handle_key_event(Keycode::new(EV_RIGHTALT + 8), KeyState::Released, 33);
+        assert_ne!(
+            state.core.overview().selected,
+            before_sel,
+            "Neo layer-4 RightAlt+S (`Left`) must navigate overview selection"
+        );
+    }
+
+    #[test]
+    fn shift_chords_and_fullscreen_alt_policy_preserved() {
+        const EV_LEFTMETA: u32 = 125;
+        const EV_LEFTALT: u32 = 56;
+        const EV_LEFTSHIFT: u32 = 42;
+        const EV_1: u32 = 2;
+        const EV_2: u32 = 3;
+        const EV_O: u32 = 24;
+        const EV_F: u32 = 33;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-shift-fullscreen-keybind-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        assert_eq!(state.core.window(w1).expect("w1 exists").workspace, 1);
+
+        // Mod+Shift+2 (modified `at`, raw `2`) must match `Mod+Shift+2`.
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 10);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 11);
+        state.handle_key_event(Keycode::new(EV_2 + 8), KeyState::Pressed, 12);
+        state.handle_key_event(Keycode::new(EV_2 + 8), KeyState::Released, 13);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 14);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 15);
+        assert_eq!(state.core.window(w1).expect("w1 exists").workspace, 2);
+
+        // Switch to workspace 2 and move back via Mod+Shift+1 (modified `exclam`, raw `1`).
+        state.dispatch(Action::SwitchWorkspace(2));
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 20);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 21);
+        state.handle_key_event(Keycode::new(EV_1 + 8), KeyState::Pressed, 22);
+        state.handle_key_event(Keycode::new(EV_1 + 8), KeyState::Released, 23);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 24);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 25);
+        assert_eq!(state.core.window(w1).expect("w1 exists").workspace, 1);
+
+        // Make w1 fullscreen on workspace 1 via Mod+Shift+F.
+        state.dispatch(Action::SwitchWorkspace(1));
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 30);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 31);
+        state.handle_key_event(Keycode::new(EV_F + 8), KeyState::Pressed, 32);
+        state.handle_key_event(Keycode::new(EV_F + 8), KeyState::Released, 33);
+        state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 34);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 35);
+        assert!(state.core.has_active_fullscreen());
+
+        // While fullscreen is active, Alt+O must NOT be stolen as Mod+O (`allow_alt_mod = false`).
+        state.handle_key_event(Keycode::new(EV_LEFTALT + 8), KeyState::Pressed, 40);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Pressed, 41);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Released, 42);
+        state.handle_key_event(Keycode::new(EV_LEFTALT + 8), KeyState::Released, 43);
+        assert!(
+            !state.core.is_overview_active(),
+            "Alt+O must not steal Alt while a fullscreen window is active"
+        );
+
+        // Super+O must still work while fullscreen is active.
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 50);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Pressed, 51);
+        state.handle_key_event(Keycode::new(EV_O + 8), KeyState::Released, 52);
+        state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 53);
+        assert!(
+            state.core.is_overview_active(),
+            "Super+O must still open overview while a fullscreen window is active"
         );
     }
 }
