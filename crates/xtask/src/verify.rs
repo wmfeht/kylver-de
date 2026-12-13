@@ -410,27 +410,134 @@ fn normalize_runtime_prefix(raw_prefix: &Path) -> PathBuf {
     }
 }
 
+fn normalize_needle_str(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    let mut trimmed = collapsed.trim_end_matches('/');
+    while let Some(stripped) = trimmed.strip_prefix("./") {
+        trimmed = stripped;
+    }
+    if trimmed.is_empty() && raw.starts_with('/') {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn collect_destdir_leak_needles(destdir: &Path, runtime_prefix: &Path) -> Vec<String> {
     let mut needles = Vec::new();
-    let runtime_str = runtime_prefix.to_string_lossy();
-    let runtime_trimmed = runtime_str.trim_end_matches('/');
+    let runtime_trimmed = normalize_needle_str(runtime_prefix);
+    let canonical_destdir = fs::canonicalize(destdir).ok();
 
-    let mut push_candidate = |path: &Path| {
-        let raw = path.to_string_lossy();
-        let trimmed = raw.trim_end_matches('/');
-        if trimmed.len() > 1
-            && trimmed != runtime_trimmed
-            && !needles.iter().any(|existing| existing == trimmed)
+    let mut push_unique = |candidate: String| {
+        if candidate.is_empty()
+            || candidate == "/"
+            || candidate == "."
+            || candidate == runtime_trimmed
         {
-            needles.push(trimmed.to_owned());
+            return;
+        }
+        if !needles.iter().any(|existing| existing == &candidate) {
+            needles.push(candidate);
         }
     };
 
-    push_candidate(destdir);
-    if let Ok(canonical) = fs::canonicalize(destdir) {
-        push_candidate(&canonical);
+    // Always track normalized `<destdir>/<runtime_prefix>` (both raw and canonicalized) so
+    // relative destdirs like `kylver` or ancestor destdirs like `/opt` with prefix `/opt/kylver`
+    // still catch leaks (`kylver/usr/...`, `/opt/opt/kylver/...`) without colliding with valid
+    // runtime paths.
+    let raw_staged = join_destdir(destdir, runtime_prefix);
+    push_unique(normalize_needle_str(&raw_staged));
+    if let Some(canonical) = &canonical_destdir {
+        let canonical_staged = join_destdir(canonical, runtime_prefix);
+        push_unique(normalize_needle_str(&canonical_staged));
     }
+
+    // Only track bare `destdir` / `canonical` when it is absolute, distinct from `runtime_prefix`,
+    // and NOT a path-component ancestor of `runtime_prefix`.
+    let mut push_bare_destdir = |path: &Path| {
+        if !path.is_absolute() {
+            return;
+        }
+        let trimmed = normalize_needle_str(path);
+        if trimmed.len() <= 1 || trimmed == runtime_trimmed {
+            return;
+        }
+        let ancestor_prefix = format!("{trimmed}/");
+        if runtime_trimmed.starts_with(&ancestor_prefix) {
+            return;
+        }
+        push_unique(trimmed);
+    };
+
+    push_bare_destdir(destdir);
+    if let Some(canonical) = &canonical_destdir {
+        push_bare_destdir(canonical);
+    }
+
     needles
+}
+
+/// Returns `true` iff `haystack` contains `needle` aligned on valid path/argument boundaries
+/// (preventing `/opt` from falsely matching `/opt-kylver`, while still matching `/opt/bin/...`,
+/// `"/opt/bin/..."`, `-/opt/bin/...`, `kylver/usr/...`, or `./kylver/usr/...`).
+fn contains_path_needle(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let needle_is_abs = needle.starts_with('/');
+    let mut search_start = 0usize;
+
+    while let Some(rel) = haystack.get(search_start..).and_then(|s| s.find(needle)) {
+        let match_start = search_start + rel;
+        let match_end = match_start + needle.len();
+
+        let left_ok = if match_start == 0 {
+            true
+        } else {
+            let prev = bytes.get(match_start - 1).copied();
+            matches!(prev, Some(b' ' | b'\t' | b'"' | b'\'' | b'='))
+                || (!needle_is_abs && prev == Some(b'/'))
+                || (needle_is_abs
+                    && haystack.get(..match_start).is_some_and(|prefix| {
+                        prefix
+                            .bytes()
+                            .all(|b| matches!(b, b'-' | b'@' | b':' | b'+' | b'!'))
+                    }))
+        };
+
+        let right_ok = match bytes.get(match_end).copied() {
+            None => true,
+            Some(b'/' | b' ' | b'\t' | b'"' | b'\'') => true,
+            Some(_) => false,
+        };
+
+        if left_ok && right_ok {
+            return true;
+        }
+
+        // Advance safely to the next UTF-8 character boundary.
+        let step = haystack
+            .get(match_start..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        search_start = match_start + step;
+    }
+
+    false
 }
 
 fn resolve_expected_extensions(
@@ -679,22 +786,19 @@ fn check_staged_extensions(
     expected_extensions: Option<&[String]>,
     errors: &mut Vec<String>,
 ) -> usize {
-    if !staged_extensions_dir.is_dir() {
+    let Ok(dir_meta) = fs::symlink_metadata(staged_extensions_dir) else {
+        return 0;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return 0;
     }
 
     let mut discovered = BTreeSet::new();
     if let Ok(entries) = fs::read_dir(staged_extensions_dir) {
         for entry in entries.flatten() {
-            let path = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&path)
-                && meta.is_dir()
-                && !meta.file_type().is_symlink()
-            {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("kylver.") {
-                    discovered.insert(name);
-                }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("kylver.") {
+                discovered.insert(name);
             }
         }
     }
@@ -718,9 +822,26 @@ fn check_staged_extensions(
 
     for ext_name in &to_verify {
         let ext_dir = staged_extensions_dir.join(ext_name);
-        if !ext_dir.is_dir() {
+        let meta = match fs::symlink_metadata(&ext_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                errors.push(format!(
+                    "missing bundled extension directory: {}",
+                    ext_dir.display()
+                ));
+                continue;
+            }
+            Err(err) => {
+                errors.push(format!(
+                    "failed to stat bundled extension directory {}: {err}",
+                    ext_dir.display()
+                ));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             errors.push(format!(
-                "missing bundled extension directory: {}",
+                "bundled extension path must be a real directory (not symlink or file): {}",
                 ext_dir.display()
             ));
             continue;
@@ -791,20 +912,20 @@ fn check_path_leaks(
     leaked_destdir_needles: &[String],
     errors: &mut Vec<String>,
 ) {
-    let mut reported_destdir = false;
+    let mut matched_destdir_needle: Option<&str> = None;
     for needle in leaked_destdir_needles {
-        if value.contains(needle.as_str()) {
+        if contains_path_needle(value, needle.as_str()) {
             errors.push(format!(
                 "{label}: `{key}` leaks staging destdir `{needle}` in `{value}`"
             ));
-            reported_destdir = true;
+            matched_destdir_needle = Some(needle.as_str());
             break;
         }
     }
 
     for fragment in FORBIDDEN_BUILD_PATH_FRAGMENTS {
         if value.contains(fragment)
-            && !(reported_destdir && leaked_destdir_needles.iter().any(|n| n.contains(fragment)))
+            && !matched_destdir_needle.is_some_and(|needle| needle.contains(fragment))
         {
             errors.push(format!(
                 "{label}: `{key}` leaks forbidden build/staging path fragment `{fragment}` in `{value}`"
@@ -819,6 +940,11 @@ fn check_path_leaks(
             ));
         }
     }
+}
+
+fn systemd_exec_is_absolute(value: &str) -> bool {
+    let rest = value.trim_start_matches(['-', '@', ':', '+', '!']);
+    rest.starts_with('/') || rest.starts_with("\"/") || rest.starts_with("'/")
 }
 
 fn validate_systemd_unit(
@@ -856,6 +982,11 @@ fn validate_systemd_unit(
                 } else {
                     if in_service {
                         has_exec_start = true;
+                    }
+                    if !systemd_exec_is_absolute(value) {
+                        errors.push(format!(
+                            "{label}: `ExecStart=` must invoke an absolute runtime path, found `{value}`"
+                        ));
                     }
                     check_path_leaks(label, "ExecStart=", value, leaked_destdir_needles, errors);
                 }
@@ -1374,6 +1505,13 @@ impl ArchiveEntry {
     fn is_world_readable(&self) -> bool {
         self.mode.as_bytes().get(7) == Some(&b'r')
     }
+
+    fn has_special_mode_bits(&self) -> bool {
+        let bytes = self.mode.as_bytes();
+        matches!(bytes.get(3), Some(b's' | b'S'))
+            || matches!(bytes.get(6), Some(b's' | b'S'))
+            || matches!(bytes.get(9), Some(b't' | b'T'))
+    }
 }
 
 fn is_zstd_archive(path: &Path) -> bool {
@@ -1662,6 +1800,12 @@ fn check_archive_extensions(
                     entry.mode
                 ));
             }
+            if entry.has_special_mode_bits() {
+                errors.push(format!(
+                    "archive member `{member}` has special permission bits set (`{}`)",
+                    entry.mode
+                ));
+            }
             if !entry.is_world_readable() {
                 errors.push(format!(
                     "archive member `{member}` is not world-readable (`{}`)",
@@ -1858,5 +2002,147 @@ mod tests {
         assert_eq!(path, "usr/bin/kylver-portal");
         assert_eq!(entry.mode, "-rwxr-xr-x");
         assert_eq!(entry.size, 4096);
+    }
+
+    #[test]
+    fn path_boundary_matcher_prevents_sibling_prefix_false_positives() {
+        assert!(!contains_path_needle("/opt-kylver/bin/kylver", "/opt"));
+        assert!(!contains_path_needle("/usr/bin/kylver", "kylver/usr"));
+        assert!(contains_path_needle("/opt/bin/kylver", "/opt"));
+        assert!(contains_path_needle(
+            "/opt/opt/kylver/bin/kylver",
+            "/opt/opt/kylver"
+        ));
+        assert!(contains_path_needle("\"/opt/bin/kylver\"", "/opt"));
+        assert!(contains_path_needle("-/opt/bin/kylver", "/opt"));
+        assert!(contains_path_needle("kylver/usr/bin/kylver", "kylver/usr"));
+        assert!(contains_path_needle(
+            "./kylver/usr/bin/kylver",
+            "kylver/usr"
+        ));
+    }
+
+    #[test]
+    fn systemd_exec_is_absolute_handles_prefixes_and_quotes() {
+        assert!(systemd_exec_is_absolute("/usr/bin/kylver --external-shell"));
+        assert!(systemd_exec_is_absolute("-/usr/bin/kylver"));
+        assert!(systemd_exec_is_absolute("+@-/usr/bin/kylver"));
+        assert!(systemd_exec_is_absolute("\"/opt/my bin/kylver-shell\""));
+        assert!(systemd_exec_is_absolute("-\"/opt/my bin/kylver-shell\""));
+        assert!(!systemd_exec_is_absolute("kylver-shell"));
+        assert!(!systemd_exec_is_absolute("-kylver-shell"));
+        assert!(!systemd_exec_is_absolute("kylver/usr/bin/kylver"));
+    }
+
+    #[test]
+    fn archive_entry_detects_special_permission_bits() {
+        for special in [
+            "-rwsr-xr-x",
+            "-rwSr--r--",
+            "-rwxr-sr-x",
+            "-rw-r-Sr--",
+            "-rwxr-xr-t",
+            "-rw-r--r-T",
+        ] {
+            let entry = ArchiveEntry {
+                mode: special.to_owned(),
+                size: 16,
+                raw_path: "usr/share/kylver/extensions/kylver.clock/manifest.toml".to_owned(),
+            };
+            assert!(
+                entry.has_special_mode_bits(),
+                "expected special bits detected for `{special}`"
+            );
+        }
+        let normal = ArchiveEntry {
+            mode: "-rw-r--r--".to_owned(),
+            size: 16,
+            raw_path: "usr/share/kylver/extensions/kylver.clock/manifest.toml".to_owned(),
+        };
+        assert!(!normal.has_special_mode_bits());
+    }
+
+    #[test]
+    fn collect_destdir_leak_needles_handles_ancestor_sibling_and_trailing_slash_destdirs() {
+        // Ancestor destdir `/opt` (and `/opt/`) with runtime prefix `/opt/kylver`:
+        // must NOT push bare `/opt`, MUST push `/opt/opt/kylver`.
+        for raw_destdir in ["/opt", "/opt/"] {
+            let needles =
+                collect_destdir_leak_needles(Path::new(raw_destdir), Path::new("/opt/kylver"));
+            assert!(
+                needles.iter().any(|n| n == "/opt/opt/kylver"),
+                "expected staged_prefix needle for `{raw_destdir}`, got: {needles:?}"
+            );
+            assert!(
+                !needles.iter().any(|n| n == "/opt"),
+                "ancestor destdir `{raw_destdir}` must not push bare `/opt`: {needles:?}"
+            );
+
+            let valid_unit = "[Unit]\n[Service]\nExecStart=/opt/kylver/bin/kylver\n";
+            let mut valid_errors = Vec::new();
+            validate_systemd_unit(
+                "kylver.service",
+                "kylver.service",
+                valid_unit,
+                &needles,
+                &mut valid_errors,
+            );
+            assert!(
+                valid_errors.is_empty(),
+                "valid runtime path under ancestor destdir failed: {valid_errors:?}"
+            );
+
+            let leaked_unit = "[Unit]\n[Service]\nExecStart=/opt/opt/kylver/bin/kylver\n";
+            let mut leak_errors = Vec::new();
+            validate_systemd_unit(
+                "kylver.service",
+                "kylver.service",
+                leaked_unit,
+                &needles,
+                &mut leak_errors,
+            );
+            assert!(
+                leak_errors
+                    .iter()
+                    .any(|e| e.contains("leaks staging destdir `/opt/opt/kylver`")),
+                "expected leaked staged_prefix error, got: {leak_errors:?}"
+            );
+        }
+
+        // Sibling destdir `/opt` with runtime prefix `/opt-kylver`:
+        // `/opt` IS pushed, and path-boundary matching ensures `/opt-kylver/bin/kylver` passes
+        // while `/opt/bin/kylver` and `/opt/opt-kylver/bin/kylver` fail.
+        let sibling_needles =
+            collect_destdir_leak_needles(Path::new("/opt"), Path::new("/opt-kylver"));
+        assert!(sibling_needles.iter().any(|n| n == "/opt"));
+        assert!(sibling_needles.iter().any(|n| n == "/opt/opt-kylver"));
+
+        let mut sibling_ok = Vec::new();
+        validate_systemd_unit(
+            "kylver.service",
+            "kylver.service",
+            "[Unit]\n[Service]\nExecStart=/opt-kylver/bin/kylver\n",
+            &sibling_needles,
+            &mut sibling_ok,
+        );
+        assert!(
+            sibling_ok.is_empty(),
+            "sibling prefix `/opt-kylver` must not falsely match `/opt`: {sibling_ok:?}"
+        );
+
+        let mut sibling_leak = Vec::new();
+        validate_systemd_unit(
+            "kylver.service",
+            "kylver.service",
+            "[Unit]\n[Service]\nExecStart=/opt/bin/kylver\n",
+            &sibling_needles,
+            &mut sibling_leak,
+        );
+        assert!(
+            sibling_leak
+                .iter()
+                .any(|e| e.contains("leaks staging destdir `/opt`")),
+            "expected `/opt` leak error, got: {sibling_leak:?}"
+        );
     }
 }

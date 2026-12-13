@@ -3,7 +3,7 @@
 //! Every test runs inside an isolated [`tempfile::TempDir`] without modifying any host paths.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -60,10 +60,14 @@ struct StagingFixture {
 
 impl StagingFixture {
     fn new(prefix: &str) -> Self {
+        Self::with_destdir_name("stage", prefix)
+    }
+
+    fn with_destdir_name(destdir_name: &str, prefix: &str) -> Self {
         let temp = tempfile::tempdir().expect("create isolated tempdir");
         let root = temp.path().to_path_buf();
         let source_bin_dir = root.join("release-bins");
-        let destdir = root.join("stage");
+        let destdir = root.join(destdir_name);
         fs::create_dir_all(&source_bin_dir).expect("create source bin dir");
         fs::create_dir_all(&destdir).expect("create destdir");
 
@@ -689,4 +693,301 @@ fn verify_staging_catches_unexpanded_placeholder_relative_dbus_exec_and_missing_
     assert!(msg.contains("kylver-portals.conf"), "msg: {msg}");
     assert!(msg.contains("@SHELL_BIN@"), "msg: {msg}");
     assert!(msg.contains("absolute runtime path"), "msg: {msg}");
+}
+
+#[test]
+fn verify_staging_handles_relative_ancestor_and_trailing_slash_destdirs() {
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+    let repo_str = repo_root().to_str().expect("utf8 repo root").to_owned();
+
+    // 1. Relative `--destdir kylver` and `--destdir usr` with `--prefix /usr`:
+    //    valid `/usr/bin/kylver` must pass without false positives, while leaked `kylver/usr/...`
+    //    or `usr/usr/...` must fail cleanly.
+    for rel_name in ["kylver", "usr"] {
+        let fixture = StagingFixture::with_destdir_name(rel_name, "/usr");
+
+        let ok_out = Command::new(xtask_bin)
+            .current_dir(&fixture.root)
+            .args([
+                "verify-staging",
+                "--destdir",
+                rel_name,
+                "--prefix",
+                "/usr",
+                "--repo-root",
+                &repo_str,
+            ])
+            .output()
+            .expect("run xtask verify-staging with relative destdir");
+        assert!(
+            ok_out.status.success(),
+            "relative destdir `{rel_name}` falsely failed on valid staging tree: stdout={} stderr={}",
+            String::from_utf8_lossy(&ok_out.stdout),
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+
+        // Inject relative `<destdir>/usr/...` leak into kylver.service.
+        let unit_path = fixture.destdir.join("usr/lib/systemd/user/kylver.service");
+        let original = fs::read_to_string(&unit_path).expect("read kylver.service");
+        let leaked = original.replace(
+            "ExecStart=/usr/bin/kylver --external-shell",
+            &format!("ExecStart={rel_name}/usr/bin/kylver --external-shell"),
+        );
+        fs::write(&unit_path, leaked).expect("write relative leak");
+
+        let fail_out = Command::new(xtask_bin)
+            .current_dir(&fixture.root)
+            .args([
+                "verify-staging",
+                "--destdir",
+                rel_name,
+                "--prefix",
+                "/usr",
+                "--repo-root",
+                &repo_str,
+            ])
+            .output()
+            .expect("run xtask verify-staging on leaked relative destdir");
+        assert!(
+            !fail_out.status.success(),
+            "leaked relative `{rel_name}/usr/...` must fail verification"
+        );
+        let stderr = String::from_utf8_lossy(&fail_out.stderr);
+        assert!(
+            stderr.contains(&format!("leaks staging destdir `{rel_name}/usr`")),
+            "expected staged_prefix leak error for `{rel_name}`, got stderr={stderr}"
+        );
+    }
+
+    // 2. Relative ancestor-named `--destdir opt/` (with trailing slash) and `--prefix /opt/kylver`:
+    //    valid `/opt/kylver/bin/kylver` passes, while leaked `opt/opt/kylver/...` fails.
+    let opt_fixture = StagingFixture::with_destdir_name("opt", "/opt/kylver");
+    let ok_opt = Command::new(xtask_bin)
+        .current_dir(&opt_fixture.root)
+        .args([
+            "verify-staging",
+            "--destdir",
+            "opt/",
+            "--prefix",
+            "/opt/kylver",
+            "--repo-root",
+            &repo_str,
+        ])
+        .output()
+        .expect("run verify-staging with trailing-slash destdir");
+    assert!(
+        ok_opt.status.success(),
+        "trailing-slash destdir `opt/` failed on valid tree: stderr={}",
+        String::from_utf8_lossy(&ok_opt.stderr)
+    );
+
+    let opt_unit = opt_fixture
+        .destdir
+        .join("opt/kylver/lib/systemd/user/kylver.service");
+    let opt_orig = fs::read_to_string(&opt_unit).expect("read opt kylver.service");
+    fs::write(
+        &opt_unit,
+        opt_orig.replace(
+            "ExecStart=/opt/kylver/bin/kylver --external-shell",
+            "ExecStart=opt/opt/kylver/bin/kylver --external-shell",
+        ),
+    )
+    .expect("write opt staged_prefix leak");
+
+    let fail_opt = Command::new(xtask_bin)
+        .current_dir(&opt_fixture.root)
+        .args([
+            "verify-staging",
+            "--destdir",
+            "opt/",
+            "--prefix",
+            "/opt/kylver",
+            "--repo-root",
+            &repo_str,
+        ])
+        .output()
+        .expect("run verify-staging on leaked opt/ destdir");
+    assert!(!fail_opt.status.success());
+    let opt_stderr = String::from_utf8_lossy(&fail_opt.stderr);
+    assert!(
+        opt_stderr.contains("leaks staging destdir `opt/opt/kylver`"),
+        "expected opt/opt/kylver leak, got: {opt_stderr}"
+    );
+
+    // 3. Absolute trailing-slash `--destdir <stage>/` passes when clean and catches leaks.
+    let abs_fixture = StagingFixture::new("/usr");
+    let trailing_destdir = PathBuf::from(format!("{}/", abs_fixture.destdir.display()));
+    let mut out = Vec::new();
+    run_verify_staging(
+        &VerifyStagingArgs {
+            destdir: trailing_destdir.clone(),
+            prefix: PathBuf::from("/usr"),
+            repo_root: Some(repo_root()),
+        },
+        &mut out,
+    )
+    .expect("absolute trailing-slash destdir must pass when clean");
+
+    let abs_unit = abs_fixture
+        .destdir
+        .join("usr/lib/systemd/user/kylver-shell.service");
+    let abs_orig = fs::read_to_string(&abs_unit).expect("read kylver-shell.service");
+    fs::write(
+        &abs_unit,
+        abs_orig.replace(
+            "ExecStart=/usr/bin/kylver-shell",
+            &format!(
+                "ExecStart={}/usr/bin/kylver-shell",
+                abs_fixture.destdir.display()
+            ),
+        ),
+    )
+    .expect("inject absolute destdir leak");
+    let mut err_out = Vec::new();
+    let err = run_verify_staging(
+        &VerifyStagingArgs {
+            destdir: trailing_destdir,
+            prefix: PathBuf::from("/usr"),
+            repo_root: Some(repo_root()),
+        },
+        &mut err_out,
+    )
+    .expect_err("leaked absolute trailing-slash destdir must fail");
+    assert!(
+        err.to_string().contains("leaks staging destdir"),
+        "msg: {err}"
+    );
+}
+
+#[test]
+fn verify_staging_rejects_symlinked_binaries_files_and_extension_directories() {
+    let fixture = StagingFixture::new("/usr");
+
+    // 1. Replace a staged binary with a symlink pointing to a real 0755 executable.
+    let real_bin = fixture.root.join("external-kylver");
+    write_executable(&real_bin, "#!/usr/bin/env sh\necho external\n");
+    let staged_bin = fixture.destdir.join("usr/bin/kylver");
+    fs::remove_file(&staged_bin).expect("remove original staged binary");
+    symlink(&real_bin, &staged_bin).expect("symlink binary");
+
+    // 2. Replace a bundled extension directory with a symlink pointing to a real dir with a valid
+    //    `manifest.toml` (0644).
+    let real_ext_dir = fixture.root.join("external-ext");
+    fs::create_dir_all(&real_ext_dir).expect("create external ext dir");
+    let ext_manifest_src = real_ext_dir.join("manifest.toml");
+    fs::write(&ext_manifest_src, "id = \"kylver.audio\"\n").expect("write external manifest");
+    fs::set_permissions(
+        &ext_manifest_src,
+        fs::Permissions::from_mode(MODE_DATA_FILE),
+    )
+    .expect("chmod external manifest");
+    let audio_dir = fixture
+        .destdir
+        .join("usr/share/kylver/extensions/kylver.audio");
+    fs::remove_dir_all(&audio_dir).expect("remove real kylver.audio dir");
+    symlink(&real_ext_dir, &audio_dir).expect("symlink extension dir");
+
+    // 3. Replace another extension's `manifest.toml` with a symlink to a regular file.
+    let clock_manifest = fixture
+        .destdir
+        .join("usr/share/kylver/extensions/kylver.clock/manifest.toml");
+    fs::remove_file(&clock_manifest).expect("remove real clock manifest");
+    symlink(&ext_manifest_src, &clock_manifest).expect("symlink clock manifest");
+
+    // 4. Add an extra symlinked `kylver.symlink-extra` directory to ensure discovered symlinks
+    //    are also rejected.
+    let extra_ext_symlink = fixture
+        .destdir
+        .join("usr/share/kylver/extensions/kylver.symlink-extra");
+    symlink(&real_ext_dir, &extra_ext_symlink).expect("symlink extra extension dir");
+
+    let err = fixture
+        .verify()
+        .expect_err("symlinked binaries, extension dirs, and manifests must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("usr/bin/kylver") && msg.contains("must be a regular file"),
+        "msg: {msg}"
+    );
+    assert!(
+        msg.contains("kylver.audio") && msg.contains("must be a real directory"),
+        "msg: {msg}"
+    );
+    assert!(
+        msg.contains("kylver.symlink-extra") && msg.contains("must be a real directory"),
+        "msg: {msg}"
+    );
+    assert!(
+        msg.contains("kylver.clock/manifest.toml") && msg.contains("must be a regular file"),
+        "msg: {msg}"
+    );
+}
+
+#[test]
+fn verify_staging_rejects_relative_systemd_exec_start() {
+    let fixture = StagingFixture::new("/usr");
+    let unit_path = fixture
+        .destdir
+        .join("usr/lib/systemd/user/kylver-shell.service");
+    let original = fs::read_to_string(&unit_path).expect("read kylver-shell.service");
+    fs::write(
+        &unit_path,
+        original.replace("ExecStart=/usr/bin/kylver-shell", "ExecStart=kylver-shell"),
+    )
+    .expect("write relative ExecStart");
+
+    let err = fixture
+        .verify()
+        .expect_err("relative ExecStart= in systemd unit must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ExecStart=") && msg.contains("absolute runtime path"),
+        "msg: {msg}"
+    );
+}
+
+#[test]
+fn verify_arch_pkg_handles_colon_filename_and_rejects_special_mode_bits_on_manifest() {
+    let fixture = StagingFixture::new("/usr");
+    fixture.write_valid_pkginfo();
+    fixture.write_valid_install_scriptlet();
+
+    // 1. Colon-containing archive filename directly exercises GNU `tar --force-local`.
+    let colon_pkg = fixture.root.join("arch:test.pkg.tar.gz");
+    fixture.pack_archive(&colon_pkg, &[".PKGINFO", ".INSTALL", "etc", "usr"], false);
+
+    let mut out = Vec::new();
+    run_verify_arch_pkg(
+        &VerifyArchPkgArgs {
+            package: colon_pkg,
+            repo_root: Some(repo_root()),
+        },
+        &mut out,
+    )
+    .expect("colon-containing archive filename must pass via --force-local");
+
+    // 2. Special permission bits (sticky bit `1644`) on archived extension manifest must fail.
+    let manifest = fixture
+        .destdir
+        .join("usr/share/kylver/extensions/kylver.clock/manifest.toml");
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o1644))
+        .expect("set sticky bit on manifest.toml");
+
+    let special_pkg = fixture.root.join("special-bits.pkg.tar.gz");
+    fixture.pack_archive(&special_pkg, &[".PKGINFO", ".INSTALL", "etc", "usr"], false);
+
+    let mut special_out = Vec::new();
+    let err = run_verify_arch_pkg(
+        &VerifyArchPkgArgs {
+            package: special_pkg,
+            repo_root: Some(repo_root()),
+        },
+        &mut special_out,
+    )
+    .expect_err("special permission bits on archived manifest must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("kylver.clock/manifest.toml") && msg.contains("special permission bits"),
+        "msg: {msg}"
+    );
 }
