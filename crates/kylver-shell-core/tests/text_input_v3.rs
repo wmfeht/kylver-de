@@ -170,14 +170,21 @@ impl MockWaylandServer {
         }
     }
 
-    fn dispatch_incoming(&mut self) {
+    fn dispatch_incoming(&mut self) -> bool {
         let mut chunk = [0_u8; 4096];
+        let mut alive = true;
         loop {
             match self.stream.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => {
+                    alive = false;
+                    break;
+                }
                 Ok(n) => self.rx_buf.extend_from_slice(&chunk[..n]),
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+                Err(_) => {
+                    alive = false;
+                    break;
+                }
             }
         }
 
@@ -295,6 +302,7 @@ impl MockWaylandServer {
                 }
             }
         }
+        alive
     }
 
     fn send_ti_enter(&mut self, surface_id: u32) {
@@ -398,19 +406,31 @@ impl ShellHarness {
 
         // Run our `Send` mock Wayland server on a scoped thread while the main thread executes
         // `WaylandShellClient::from_connection(conn)` (which is `!Send` due to `xkb::State`).
+        // An RAII guard ensures `done` is always set even on panic unwind, and `dispatch_incoming`
+        // also exits immediately on peer EOF so `thread::scope` can never deadlock.
+        struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
         let done = std::sync::atomic::AtomicBool::new(false);
         let (server, client) = std::thread::scope(|scope| {
             let done_ref = &done;
             let srv_handle = scope.spawn(move || {
                 while !done_ref.load(std::sync::atomic::Ordering::Acquire) {
-                    server.dispatch_incoming();
+                    if !server.dispatch_incoming() {
+                        break;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                server.dispatch_incoming();
+                let _ = server.dispatch_incoming();
                 server
             });
+            let stop_guard = StopOnDrop(&done);
             let client = WaylandShellClient::from_connection(conn);
-            done.store(true, std::sync::atomic::Ordering::Release);
+            drop(stop_guard);
             let server = srv_handle.join().expect("mock server handshake thread");
             (server, client.expect("WaylandShellClient::from_connection"))
         });
@@ -449,7 +469,7 @@ impl ShellHarness {
     fn pump(&mut self) {
         for _ in 0..4 {
             let _ = self.conn.flush();
-            self.server.dispatch_incoming();
+            let _ = self.server.dispatch_incoming();
             if let Some(guard) = self.queue.prepare_read() {
                 let _ = guard.read();
             }
@@ -776,9 +796,9 @@ fn wayland_text_input_v3_delete_surrounding_text_is_utf8_safe_and_preserves_pass
     route_wayland_events_to_runtime(ordered_events, &mut rt);
     assert!(rt.inspect_state(|s| s.search_query.is_composing()));
     let after_commit = rt.inspect_state(|s| s.search_query.text.clone());
-    assert!(
-        after_commit.contains("東京"),
-        "committed multibyte text must be present cleanly; got {after_commit:?}"
+    assert_eq!(
+        after_commit, "日本語テスト東京",
+        "multibyte surrounding text and committed text must remain intact while preedit is active"
     );
 
     // Extreme byte lengths (`u32::MAX`) must clear active preedit cleanly without panicking.
@@ -790,6 +810,11 @@ fn wayland_text_input_v3_delete_surrounding_text_is_utf8_safe_and_preserves_pass
     let extreme_events = harness.wayland.drain_events();
     route_wayland_events_to_runtime(extreme_events, &mut rt);
     assert!(!rt.inspect_state(|s| s.search_query.is_composing()));
+    assert_eq!(
+        rt.inspect_state(|s| s.search_query.text.clone()),
+        "日本語テスト東京",
+        "clearing preedit via delete_surrounding_text must leave exact multibyte committed text intact"
+    );
 
     // Switch to secure password input -> `delete_surrounding_text` MUST be a strict no-op.
     let _ = rt.update_state(|s, _tx| {

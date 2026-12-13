@@ -1695,6 +1695,8 @@ fn ime_round_trip_popup_layering_hotkey_priority_and_virtual_keyboard() {
     );
     let win_pose = state.visual_pose(win_id).expect("Client A visual pose");
     let content_rect = insets.content_rect(win_pose.rect);
+    let expected_x = (content_rect.x.round() as i32) + 100;
+    let expected_y = (content_rect.y.round() as i32) + 200 + 18 + IME_POPUP_CARET_GAP_PX;
     let expected_origin = compute_ime_popup_position(
         Rectangle::new(
             (content_rect.x.round() as i32, content_rect.y.round() as i32).into(),
@@ -1708,10 +1710,16 @@ fn ime_round_trip_popup_layering_hotkey_priority_and_virtual_keyboard() {
         SmithaySize::from((pop_w as i32, pop_h as i32)),
         SmithaySize::from((out_w as i32, out_h as i32)),
     );
+    assert_eq!(
+        (expected_origin.x, expected_origin.y),
+        (expected_x, expected_y),
+        "non-clamped IME popup origin must equal (content_x + caret_x, content_y + caret_y + caret_h + gap)"
+    );
     let visible_popups = state.ime.visible_popups();
     assert_eq!(visible_popups.len(), 1, "one IME popup must be visible");
     assert_eq!(
-        visible_popups[0].origin, expected_origin,
+        (visible_popups[0].origin.x, visible_popups[0].origin.y),
+        (expected_x, expected_y),
         "IME popup must anchor directly below caret + {IME_POPUP_CARET_GAP_PX}px gap"
     );
     assert!(
@@ -1754,106 +1762,105 @@ fn ime_round_trip_popup_layering_hotkey_priority_and_virtual_keyboard() {
     let _ = drain_raw_events(&mut im_cli);
 
     // 6. Verify Layer 8.5 IME popup composites ABOVE `PanelLayer::Overlay` (and drops out of
-    //    Direct Scanout) using the live Stage B Vulkan/`wgpu` scene compositor when headless
-    //    Vulkan (`llvmpipe`) is available.
-    if let Ok(vk_ctx) = VulkanHostContext::new_headless_fallback() {
-        let mut panel_host = MemfdPanelHost::new_internal_texture(vk_ctx);
-        let mut scene_host =
-            StageBSceneHost::new(panel_host.context()).expect("create StageBSceneHost");
+    //    Direct Scanout) using the live Stage B Vulkan/`wgpu` (`llvmpipe`) scene compositor.
+    let vk_ctx =
+        VulkanHostContext::new_headless_fallback().expect("headless llvmpipe VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(vk_ctx);
+    let mut scene_host =
+        StageBSceneHost::new(panel_host.context()).expect("create StageBSceneHost");
 
-        // Active IME popup blocks Direct Scanout even before mounting any shell panel.
-        let scanout_caps = OutputScanoutCaps {
-            output_size: Size::new(out_w as i32, out_h as i32),
-            scale: 1.0,
-            transform: OutputTransform::Normal,
-            primary_plane_formats: Vec::new(),
-            supports_explicit_sync: false,
-            has_hardware_cursor: true,
-            has_ctm_color_override: false,
-            supports_async_flip: false,
-            tearing_policy: TearingPolicy::Off,
-        };
-        assert_eq!(
-            scene_host.evaluate_output_scanout(&state, &scanout_caps),
-            DirectScanoutDecision::Composite {
-                reason: DirectScanoutFallbackReason::ObstructedByOverlay(
-                    OverlayBlockerKind::ShellPanel
-                )
-            },
-            "active IME popup must push OverlayBlocker and drop out of Direct Scanout"
-        );
-
-        let _overlay = mount_overlay_panel(
-            &mut display,
-            &mut state,
-            &shell_conn,
-            &mut shell_q,
-            &mut shell_client,
-            OverlayPanelSpec {
-                panel_key: "e2e-overlay-cover",
-                geom: (0, 0, out_w, out_h),
-                bg: Color {
-                    r: 0.0,
-                    g: 0.85,
-                    b: 0.90,
-                    a: 1.0,
-                },
-            },
-        );
-
-        let target_tex = panel_host
-            .context()
-            .device()
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("e2e-ime-layer85-target"),
-                size: wgpu::Extent3d {
-                    width: out_w,
-                    height: out_h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut opts = StageBRenderOptions::display();
-        opts.include_cursor = false;
-        scene_host
-            .render_frame_into_view(
-                &mut state,
-                &mut panel_host,
-                &target_view,
-                Some(&target_tex),
-                wgpu::TextureFormat::Rgba8Unorm,
-                (out_w, out_h),
-                opts,
+    // Active IME popup blocks Direct Scanout even before mounting any shell panel.
+    let scanout_caps = OutputScanoutCaps {
+        output_size: Size::new(out_w as i32, out_h as i32),
+        scale: 1.0,
+        transform: OutputTransform::Normal,
+        primary_plane_formats: Vec::new(),
+        supports_explicit_sync: false,
+        has_hardware_cursor: true,
+        has_ctm_color_override: false,
+        supports_async_flip: false,
+        tearing_policy: TearingPolicy::Off,
+    };
+    assert_eq!(
+        scene_host.evaluate_output_scanout(&state, &scanout_caps),
+        DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::ShellPanel
             )
-            .expect("render Stage B frame with Overlay panel + Layer 8.5 IME popup");
+        },
+        "active IME popup must push OverlayBlocker and drop out of Direct Scanout"
+    );
 
-        let rgba = readback_texture_rgba(panel_host.context(), &target_tex, out_w, out_h)
-            .expect("readback Stage B IME frame");
-        let px_at = |x: u32, y: u32| -> [u8; 4] {
-            let idx = ((y * out_w + x) * 4) as usize;
-            [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
-        };
-        let inside_x = (expected_origin.x + 20) as u32;
-        let inside_y = (expected_origin.y + 12) as u32;
-        let px_ime = px_at(inside_x, inside_y);
-        assert!(
-            px_ime[0] >= 240 && px_ime[1] <= 15 && px_ime[2] >= 240,
-            "Layer 8.5 IME popup must composite ABOVE PanelLayer::Overlay at ({inside_x},{inside_y}); got {px_ime:?}"
-        );
-        let px_overlay = px_at(4, 4);
-        assert!(
-            px_overlay[0] <= 20 && px_overlay[1] >= 200 && px_overlay[2] >= 210,
-            "outside IME popup must show PanelLayer::Overlay cyan; got {px_overlay:?}"
-        );
-    }
+    let _overlay = mount_overlay_panel(
+        &mut display,
+        &mut state,
+        &shell_conn,
+        &mut shell_q,
+        &mut shell_client,
+        OverlayPanelSpec {
+            panel_key: "e2e-overlay-cover",
+            geom: (0, 0, out_w, out_h),
+            bg: Color {
+                r: 0.0,
+                g: 0.85,
+                b: 0.90,
+                a: 1.0,
+            },
+        },
+    );
+
+    let target_tex = panel_host
+        .context()
+        .device()
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("e2e-ime-layer85-target"),
+            size: wgpu::Extent3d {
+                width: out_w,
+                height: out_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+    let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut opts = StageBRenderOptions::display();
+    opts.include_cursor = false;
+    scene_host
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &target_view,
+            Some(&target_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (out_w, out_h),
+            opts,
+        )
+        .expect("render Stage B frame with Overlay panel + Layer 8.5 IME popup");
+
+    let rgba = readback_texture_rgba(panel_host.context(), &target_tex, out_w, out_h)
+        .expect("readback Stage B IME frame");
+    let px_at = |x: u32, y: u32| -> [u8; 4] {
+        let idx = ((y * out_w + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+    let inside_x = (expected_x + 20) as u32;
+    let inside_y = (expected_y + 12) as u32;
+    let px_ime = px_at(inside_x, inside_y);
+    assert!(
+        px_ime[0] >= 240 && px_ime[1] <= 15 && px_ime[2] >= 240,
+        "Layer 8.5 IME popup must composite ABOVE PanelLayer::Overlay at ({inside_x},{inside_y}); got {px_ime:?}"
+    );
+    let px_overlay = px_at(4, 4);
+    assert!(
+        px_overlay[0] <= 20 && px_overlay[1] >= 200 && px_overlay[2] >= 210,
+        "outside IME popup must show PanelLayer::Overlay cyan; got {px_overlay:?}"
+    );
 
     // 7. Hardware key `'n'` reaches Mock-IME's keyboard grab (NOT Client A's `wl_keyboard`).
     app_client.keys.clear();
