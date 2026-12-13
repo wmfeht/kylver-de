@@ -6,10 +6,18 @@ local LayoutMap = require("layout_map")
 type MonitorInfo = LayoutMap.MonitorInfo
 type MonitorMode = LayoutMap.MonitorMode
 
+export type OutputBrightness = {
+	available: boolean,
+	percent: number,
+	backend: string,
+	device: string?,
+}
+
 export type ConnectorBrightness = {
 	available: boolean,
 	percent: number,
 	backend_kind: string?,
+	device: string?,
 }
 
 export type NightLightState = {
@@ -29,7 +37,11 @@ export type MonitorState = {
 	text_size_px: number,
 	brightness_available: boolean,
 	brightness_percent: number,
+	brightness_by_output: { [string]: OutputBrightness },
 	brightness_by_connector: { [string]: ConnectorBrightness },
+	night_light_available: boolean,
+	night_light_enabled: boolean,
+	night_light_temp_k: number,
 	night_light: NightLightState,
 	mirror: boolean,
 	rotate_menu_open: boolean,
@@ -42,6 +54,23 @@ export type MonitorState = {
 local Panel = {}
 
 Panel.TEXT_SIZE_STOPS = { 9, 10, 11, 12, 14, 16, 20 }
+Panel.NIGHT_LIGHT_MIN_K = 2500
+Panel.NIGHT_LIGHT_MAX_K = 6500
+Panel.NIGHT_LIGHT_STEP_K = 100
+Panel.NIGHT_LIGHT_DEFAULT_K = 4000
+
+local NIGHT_LIGHT_TICKS: { SliderTick } = {
+	{ value = 3000, label = "3000K" },
+	{ value = 4000, label = "4000K" },
+	{ value = 5000, label = "5000K" },
+	{ value = 6500, label = "6500K" },
+}
+
+local NIGHT_LIGHT_PRESETS: { { label: string, kelvin: number } } = {
+	{ label = "Warm 3500K", kelvin = 3500 },
+	{ label = "Balanced 4500K", kelvin = 4500 },
+	{ label = "Day 6500K", kelvin = 6500 },
+}
 
 local SCALE_CANDIDATES: { { label: string, value: number, scale_120: number, num: number, den: number } } = {
 	{ label = "1", value = 1.0, scale_120 = 120, num = 1, den = 1 },
@@ -400,24 +429,49 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 		)
 	end
 
-	-- Per-monitor Brightness slider (internal sysfs or external DDC/CI; hidden when unavailable)
-	if mon.brightness_available == true then
-		local bright_val = math.clamp(math.floor((mon.brightness or 100) + 0.5), 1, 100)
-		local bright_title = if mon.brightness_backend == "ddc-ci" then "Brightness · DDC/CI" else "Brightness"
+	-- Per-monitor Brightness slider (reading brightness_by_output[selected.name]; hidden when unavailable)
+	local sel_entry = state.brightness_by_output[mon.name]
+	local sel_bright_avail = if sel_entry ~= nil then sel_entry.available else (mon.brightness_available == true)
+	local sel_bright_pct = if sel_entry ~= nil
+		then math.clamp(math.floor(sel_entry.percent + 0.5), 0, 100)
+		else math.clamp(math.floor((mon.brightness or 100) + 0.5), 0, 100)
+	local sel_backend: string? = if sel_entry ~= nil then sel_entry.backend else mon.brightness_backend
+
+	if sel_bright_avail then
+		local header_left: any
+		if sel_backend == "ddc-ci" then
+			header_left = ui.text("Brightness · DDC/CI", { font_size = 11, font_weight = "medium" })
+		elseif sel_backend == "sysfs" then
+			header_left = ui.row({ align = "center", gap = 6 }, {
+				ui.text("Brightness", { font_size = 11, font_weight = "medium" }),
+				ui.text("Internal", {
+					key = "brightness_backend_tag:" .. mon.name,
+					font_size = 10,
+					color = "text.muted",
+				}),
+			})
+		else
+			header_left = ui.text("Brightness", { font_size = 11, font_weight = "medium" })
+		end
+
 		table.insert(
 			children,
 			ui.col({ key = "brightness_section:" .. mon.name, width = inner_width, gap = 4 }, {
 				ui.row({ width = inner_width, align = "center", justify = "space-between" }, {
-					ui.text(bright_title, { font_size = 11, font_weight = "medium" }),
-					ui.text(string.format("%d%%", bright_val), { font_size = 11, color = "text.muted" }),
+					header_left,
+					ui.text(string.format("%d%%", sel_bright_pct), {
+						key = "brightness_value:" .. mon.name,
+						font_size = 11,
+						color = "text.muted",
+					}),
 				}),
 				ui.slider({
 					key = "brightness_slider:" .. mon.name,
 					width = inner_width,
-					min = 1,
+					min = 0,
 					max = 100,
 					step = 1,
-					value = bright_val,
+					value = sel_bright_pct,
 					on_change = "brightness_change",
 					on_commit = "brightness_commit",
 				}),
@@ -425,11 +479,115 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 		)
 	end
 
-	-- Native Night Light toggle & color temperature slider (1700K..6500K, 4000K default warm)
+	-- Compact multi-monitor brightness list when >= 2 displays report available == true
 	do
+		local controllable: { { mon: MonitorInfo, percent: number, backend: string } } = {}
+		for _, m in ipairs(state.monitors) do
+			local entry = state.brightness_by_output[m.name]
+			local avail = if entry ~= nil then entry.available else (m.brightness_available == true)
+			if avail then
+				local pct = if entry ~= nil
+					then math.clamp(math.floor(entry.percent + 0.5), 0, 100)
+					else math.clamp(math.floor((m.brightness or 100) + 0.5), 0, 100)
+				local backend = if entry ~= nil
+					then entry.backend
+					elseif type(m.brightness_backend) == "string" then m.brightness_backend
+					elseif m.internal then "sysfs"
+					else "ddc-ci"
+				table.insert(controllable, {
+					mon = m,
+					percent = pct,
+					backend = backend,
+				})
+			end
+		end
+
+		if #controllable >= 2 then
+			local multi_inner_w = math.max(160, inner_width - 18)
+			local multi_rows: { any } = {
+				ui.row({ width = multi_inner_w, align = "center", justify = "space-between" }, {
+					ui.text("All Displays", { font_size = 11, font_weight = "medium" }),
+					ui.text(string.format("%d controllable", #controllable), {
+						font_size = 10,
+						color = "text.muted",
+					}),
+				}),
+			}
+			for _, item in ipairs(controllable) do
+				local tag = if item.backend == "ddc-ci"
+					then "DDC/CI"
+					elseif item.backend == "sysfs" then "Internal"
+					else nil
+				local label_parts: { any } = {
+					ui.text(item.mon.name, {
+						font_size = 11,
+						font_weight = if item.mon.name == mon.name then "semibold" else "normal",
+					}),
+				}
+				if tag ~= nil then
+					table.insert(
+						label_parts,
+						ui.text(tag, {
+							key = "multi_brightness_tag:" .. item.mon.name,
+							font_size = 10,
+							color = "text.muted",
+						})
+					)
+				end
+				table.insert(
+					multi_rows,
+					ui.col({ key = "multi_brightness_row:" .. item.mon.name, width = multi_inner_w, gap = 2 }, {
+						ui.row({ width = multi_inner_w, align = "center", justify = "space-between" }, {
+							ui.row({ align = "center", gap = 6 }, label_parts),
+							ui.text(string.format("%d%%", item.percent), {
+								key = "multi_brightness_value:" .. item.mon.name,
+								font_size = 11,
+								color = "text.muted",
+							}),
+						}),
+						ui.slider({
+							key = "multi_brightness_slider:" .. item.mon.name,
+							width = multi_inner_w,
+							min = 0,
+							max = 100,
+							step = 1,
+							value = item.percent,
+							on_change = ui.action("output_brightness_change", { output = item.mon.name }),
+							on_commit = ui.action("output_brightness_commit", { output = item.mon.name }),
+						}),
+					})
+				)
+			end
+			table.insert(
+				children,
+				ui.col({
+					key = "multi_monitor_brightness_section",
+					width = inner_width,
+					padding = { v = 6, h = 8 },
+					gap = 6,
+					bg = "surface.raised",
+					border_color = "border.muted",
+					border_width = 1,
+					radius = 6,
+				}, multi_rows)
+			)
+		end
+	end
+
+	-- Native Night Light toggle, temperature slider (2500K..6500K), and quick presets (shown when available)
+	if state.night_light_available then
 		local nl = state.night_light
-		local target_k = math.clamp(math.floor((nl.target_night_kelvin or 4000) + 0.5), 1700, 6500)
-		local eff_k = math.clamp(math.floor((nl.effective_kelvin or 6500) + 0.5), 1700, 6500)
+		local nl_enabled = state.night_light_enabled == true
+		local target_k = math.clamp(
+			math.floor((state.night_light_temp_k or Panel.NIGHT_LIGHT_DEFAULT_K) + 0.5),
+			Panel.NIGHT_LIGHT_MIN_K,
+			Panel.NIGHT_LIGHT_MAX_K
+		)
+		local eff_k = math.clamp(
+			math.floor((nl.effective_kelvin or 6500) + 0.5),
+			Panel.NIGHT_LIGHT_MIN_K,
+			Panel.NIGHT_LIGHT_MAX_K
+		)
 		local is_yielded = mon.gamma_controlled == true
 		if not is_yielded and type(nl.yielded_outputs) == "table" then
 			for _, out_name in ipairs(nl.yielded_outputs) do
@@ -443,49 +601,86 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 		local mode_tag = if nl.mode == "auto-solar"
 			then "Auto Solar"
 			elseif nl.mode == "schedule" then "Scheduled"
-			elseif nl.enabled then "Warm"
+			elseif nl_enabled then "Warm"
 			else "Off"
 		local nl_desc = if is_yielded
 			then string.format("%s · Yielded to gamma client", mode_tag)
-			elseif nl.active then string.format("%s · %dK", mode_tag, eff_k)
-			elseif nl.enabled and (nl.mode == "auto-solar" or nl.mode == "schedule") then string.format(
+			elseif nl_enabled and nl.active then string.format("%s · %dK", mode_tag, eff_k)
+			elseif nl_enabled and (nl.mode == "auto-solar" or nl.mode == "schedule") then string.format(
 				"%s · Standby",
 				mode_tag
 			)
+			elseif nl_enabled then string.format("%s · %dK", mode_tag, target_k)
 			else "Off · 6500K"
 
+		local nl_inner_w = math.max(160, inner_width - 18)
 		local nl_children: { any } = {
 			ui.toggle({
 				key = "night_light_toggle",
-				width = inner_width,
+				width = nl_inner_w,
 				label = "Night Light",
 				description = nl_desc,
-				checked = nl.enabled,
-				on_change = "night_light_toggle",
-			}),
-			ui.row({ width = inner_width, align = "center", justify = "space-between" }, {
-				ui.text(
-					if nl.mode == "auto-solar" then "Warmth · Auto Solar" else "Warmth",
-					{ font_size = 11, font_weight = "medium", color = "text.muted" }
-				),
-				ui.text(string.format("%dK", target_k), {
-					key = "night_light_temp_value",
-					font_size = 11,
-					color = if nl.active then "accent.fg" else "text.muted",
-				}),
-			}),
-			ui.slider({
-				key = "night_light_temp_slider",
-				width = inner_width,
-				min = 1700,
-				max = 6500,
-				step = 100,
-				value = target_k,
-				unit = "K",
-				on_change = "night_light_temp_change",
-				on_commit = "night_light_temp_commit",
+				checked = nl_enabled,
+				on_change = "toggle_night_light",
 			}),
 		}
+
+		if nl_enabled then
+			table.insert(
+				nl_children,
+				ui.row({ width = nl_inner_w, align = "center", justify = "space-between" }, {
+					ui.text(
+						if nl.mode == "auto-solar" then "Warmth · Auto Solar" else "Warmth",
+						{ font_size = 11, font_weight = "medium", color = "text.muted" }
+					),
+					ui.text(string.format("%dK", target_k), {
+						key = "night_light_temp_value",
+						font_size = 11,
+						color = if nl.active then "accent.fg" else "text.muted",
+					}),
+				})
+			)
+			table.insert(
+				nl_children,
+				ui.slider({
+					key = "night_light_temp_slider",
+					width = nl_inner_w,
+					min = Panel.NIGHT_LIGHT_MIN_K,
+					max = Panel.NIGHT_LIGHT_MAX_K,
+					step = Panel.NIGHT_LIGHT_STEP_K,
+					value = target_k,
+					unit = "K",
+					ticks = NIGHT_LIGHT_TICKS,
+					on_change = "night_light_temp_change",
+					on_commit = "night_light_temp_commit",
+				})
+			)
+
+			local preset_gap = 6
+			local preset_w = (nl_inner_w - preset_gap * (#NIGHT_LIGHT_PRESETS - 1)) / #NIGHT_LIGHT_PRESETS
+			local preset_btns: { any } = {}
+			for _, preset in ipairs(NIGHT_LIGHT_PRESETS) do
+				table.insert(
+					preset_btns,
+					ui.button({
+						key = "night_light_preset:" .. tostring(preset.kelvin),
+						label = preset.label,
+						variant = "pill",
+						width = preset_w,
+						font_size = 10,
+						padding = { h = 4 },
+						active = (target_k == preset.kelvin),
+						on_press = ui.action("set_night_light_preset", {
+							temperature_k = preset.kelvin,
+						}),
+					})
+				)
+			end
+			table.insert(
+				nl_children,
+				ui.row({ key = "night_light_presets", width = nl_inner_w, gap = preset_gap }, preset_btns)
+			)
+		end
 
 		table.insert(
 			children,
@@ -493,9 +688,9 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				key = "night_light_section",
 				width = inner_width,
 				padding = { v = 6, h = 8 },
-				gap = 4,
+				gap = 6,
 				bg = "surface.raised",
-				border_color = if nl.active then "accent" else "border.muted",
+				border_color = if nl_enabled and nl.active then "accent" else "border.muted",
 				border_width = 1,
 				radius = 6,
 			}, nl_children)
