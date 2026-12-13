@@ -81,7 +81,13 @@ use smithay::{
                 dumbbuffer::DumbBuffer, framebuffer, plane, property,
             },
         },
-        input::Libinput,
+        input::{
+            Event as LibinputEvent, Libinput,
+            event::{
+                DeviceEvent as LibinputDeviceEvent, EventTrait as LibinputEventTrait,
+                SwitchEvent as LibinputSwitchEvent,
+            },
+        },
         rustix::{
             fs::{OFlags, major as dev_major, minor as dev_minor},
             io::fcntl_dupfd_cloexec,
@@ -1645,7 +1651,7 @@ impl DrmHardwareCursor {
         let pointer_locked = !session_locked && state.is_pointer_locked();
         let local_x = state.pointer_location.x - f64::from(logical_rect.x);
         let local_y = state.pointer_location.y - f64::from(logical_rect.y);
-        let scale = f64::from(scale_120.max(60)) / 120.0;
+        let scale = f64::from(scale_120.clamp(60, 480)) / 120.0;
         let pointer_pos =
             map_point_logical_to_physical(local_x, local_y, scale, physical_size, output_transform);
 
@@ -2519,6 +2525,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 if let Err(err) = rt.libinput_context.resume() {
                     warn!(?err, "failed to resume libinput");
                 }
+                drain_pending_libinput_events(rt);
                 let input_cfg = rt.state.input_config();
                 let reconfigured = rt.devices.reapply_all(&input_cfg);
                 debug!(
@@ -2930,6 +2937,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         session_active: true,
         last_inactive_frame_cb: Instant::now(),
     };
+    drain_pending_libinput_events(&mut rt);
     sync_all_hw_cursors(&mut rt);
     sync_drm_gamma_and_night_light(&mut rt);
 
@@ -4663,6 +4671,41 @@ fn extract_drm_device_context(
     })
 }
 
+/// Dispatches and drains queued `libinput` device and switch events placed in `libinput`'s
+/// userspace ring buffer by `udev_assign_seat` or `Libinput::resume()` without making the epoll
+/// fd readable.
+fn drain_pending_libinput_events(rt: &mut DrmRuntime) {
+    if let Err(err) = rt.libinput_context.dispatch() {
+        warn!(error = %err, "failed to dispatch pending libinput events");
+        return;
+    }
+    let pending: Vec<LibinputEvent> = (&mut rt.libinput_context).collect();
+    for event in pending {
+        match event {
+            LibinputEvent::Device(LibinputDeviceEvent::Added(ev)) => {
+                handle_drm_input(
+                    rt,
+                    InputEvent::DeviceAdded {
+                        device: LibinputEventTrait::device(&ev),
+                    },
+                );
+            }
+            LibinputEvent::Device(LibinputDeviceEvent::Removed(ev)) => {
+                handle_drm_input(
+                    rt,
+                    InputEvent::DeviceRemoved {
+                        device: LibinputEventTrait::device(&ev),
+                    },
+                );
+            }
+            LibinputEvent::Switch(LibinputSwitchEvent::Toggle(ev)) => {
+                handle_drm_input(rt, InputEvent::SwitchToggle { event: ev });
+            }
+            _ => {}
+        }
+    }
+}
+
 fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>) {
     const BTN_LEFT: u32 = 0x110;
 
@@ -5094,6 +5137,18 @@ fn has_visible_pending_frame_callbacks_for_output(
             return true;
         }
     }
+    if !state.core.is_locked() {
+        let ime_popups = if state.core.outputs().len() > 1 {
+            state.ime.visible_popups_for_output(output_id)
+        } else {
+            state.ime.visible_popups()
+        };
+        for popup in ime_popups {
+            if surface_tree_has_frame_callbacks(popup.surface.wl_surface()) {
+                return true;
+            }
+        }
+    }
     false
 }
 
@@ -5139,6 +5194,16 @@ fn send_visible_frame_callbacks_for_output(
         }
         if let Some(ref dnd_icon) = state.dnd_icon {
             send_frames_surface_tree(&dnd_icon.surface, time_ms);
+        }
+    }
+    if !state.core.is_locked() {
+        let ime_popups = if state.core.outputs().len() > 1 {
+            state.ime.visible_popups_for_output(output_id)
+        } else {
+            state.ime.visible_popups()
+        };
+        for popup in ime_popups {
+            send_frames_surface_tree(popup.surface.wl_surface(), time_ms);
         }
     }
 }
@@ -6406,6 +6471,19 @@ fn collect_composited_explicit_sync_points_for_output(
             && cursor_surface.alive()
         {
             root_surfaces.push(cursor_surface.clone());
+        }
+    }
+
+    if !state.core.is_locked() {
+        let ime_popups = if state.core.outputs().len() > 1 {
+            state.ime.visible_popups_for_output(output_id)
+        } else {
+            state.ime.visible_popups()
+        };
+        for popup in ime_popups {
+            if popup.surface.wl_surface().alive() {
+                root_surfaces.push(popup.surface.wl_surface().clone());
+            }
         }
     }
 
@@ -11580,5 +11658,265 @@ mod tests {
         );
         assert_eq!(spec_2x, (96, 96, 12, 12));
         assert_eq!(plan_2x, HardwareCursorPlan::FallbackSoftware);
+    }
+
+    #[test]
+    fn drm_frame_callbacks_visit_visible_ime_popups_unlocked_and_skip_when_locked() {
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            sync::Arc,
+        };
+
+        use kylver_core::{Action, Size};
+        use smithay::reexports::wayland_server::Display;
+
+        use super::{
+            has_visible_pending_frame_callbacks_for_output,
+            send_visible_frame_callbacks_for_output, surface_tree_has_frame_callbacks,
+        };
+        use crate::state::{ClientState, KylverState};
+
+        fn wl_msg(obj: u32, opcode: u16, words: &[u32]) -> Vec<u8> {
+            let size = (8 + words.len() * 4) as u16;
+            let mut out = Vec::with_capacity(usize::from(size));
+            out.extend_from_slice(&obj.to_ne_bytes());
+            out.extend_from_slice(&((u32::from(size) << 16) | u32::from(opcode)).to_ne_bytes());
+            for w in words {
+                out.extend_from_slice(&w.to_ne_bytes());
+            }
+            out
+        }
+
+        fn wl_bind(reg: u32, name: u32, iface: &str, ver: u32, new_id: u32) -> Vec<u8> {
+            let mut str_bytes = iface.as_bytes().to_vec();
+            str_bytes.push(0);
+            let str_len = str_bytes.len() as u32;
+            while !str_bytes.len().is_multiple_of(4) {
+                str_bytes.push(0);
+            }
+            let size = (8 + 4 + 4 + str_bytes.len() + 4 + 4) as u16;
+            let mut out = Vec::with_capacity(usize::from(size));
+            out.extend_from_slice(&reg.to_ne_bytes());
+            out.extend_from_slice(&(u32::from(size) << 16).to_ne_bytes());
+            out.extend_from_slice(&name.to_ne_bytes());
+            out.extend_from_slice(&str_len.to_ne_bytes());
+            out.extend_from_slice(&str_bytes);
+            out.extend_from_slice(&ver.to_ne_bytes());
+            out.extend_from_slice(&new_id.to_ne_bytes());
+            out
+        }
+
+        fn pump_raw(
+            stream: &mut UnixStream,
+            bytes: &[u8],
+            display: &mut Display<KylverState>,
+            state: &mut KylverState,
+        ) -> Vec<u8> {
+            if !bytes.is_empty() {
+                stream.write_all(bytes).expect("write raw wayland bytes");
+            }
+            let _ = display.dispatch_clients(state);
+            let _ = display.flush_clients();
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) => panic!("read raw wayland stream failed: {err}"),
+                }
+            }
+            buf
+        }
+
+        fn parse_globals(bytes: &[u8]) -> Vec<(u32, String)> {
+            let mut out = Vec::new();
+            let mut pos = 0;
+            while pos + 8 <= bytes.len() {
+                let obj = u32::from_ne_bytes([
+                    bytes[pos],
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                    bytes[pos + 3],
+                ]);
+                let word = u32::from_ne_bytes([
+                    bytes[pos + 4],
+                    bytes[pos + 5],
+                    bytes[pos + 6],
+                    bytes[pos + 7],
+                ]);
+                let opcode = (word & 0xffff) as u16;
+                let size = (word >> 16) as usize;
+                if size < 8 || pos + size > bytes.len() {
+                    break;
+                }
+                if obj == 2 && opcode == 0 && size >= 16 {
+                    let name = u32::from_ne_bytes([
+                        bytes[pos + 8],
+                        bytes[pos + 9],
+                        bytes[pos + 10],
+                        bytes[pos + 11],
+                    ]);
+                    let slen = u32::from_ne_bytes([
+                        bytes[pos + 12],
+                        bytes[pos + 13],
+                        bytes[pos + 14],
+                        bytes[pos + 15],
+                    ]) as usize;
+                    if slen > 0 && pos + 16 + slen <= pos + size {
+                        let iface = String::from_utf8_lossy(&bytes[pos + 16..pos + 16 + slen - 1])
+                            .into_owned();
+                        out.push((name, iface));
+                    }
+                }
+                pos += size;
+            }
+            out
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-drm-ime-frame-cb-test".to_owned(),
+            Size::new(800, 600),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+        let output_id = state.primary_output().expect("primary output").id;
+
+        // Connect an app client with an xdg_toplevel surface and focus it so Smithay's
+        // `input_method_v2` activates and emits `InputMethodHandler::new_popup`.
+        let (app_srv, mut app_cli) = UnixStream::pair().expect("app pair");
+        app_cli.set_nonblocking(true).expect("app nonblocking");
+        let _app_server_client = display
+            .handle()
+            .insert_client(app_srv, Arc::new(ClientState::default()))
+            .expect("insert app client");
+        let app_reg_bytes = pump_raw(&mut app_cli, &wl_msg(1, 1, &[2]), &mut display, &mut state);
+        let app_globals = parse_globals(&app_reg_bytes);
+        let find_app = |iface: &str| {
+            app_globals
+                .iter()
+                .find(|(_, n)| n == iface)
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| panic!("missing global {iface}"))
+        };
+        let app_comp = find_app("wl_compositor");
+        let app_wm = find_app("xdg_wm_base");
+        let mut app_setup = Vec::new();
+        app_setup.extend_from_slice(&wl_bind(2, app_comp, "wl_compositor", 4, 3));
+        app_setup.extend_from_slice(&wl_bind(2, app_wm, "xdg_wm_base", 2, 4));
+        app_setup.extend_from_slice(&wl_msg(3, 0, &[5])); // create_surface(5)
+        app_setup.extend_from_slice(&wl_msg(4, 2, &[6, 5])); // get_xdg_surface(6, 5)
+        app_setup.extend_from_slice(&wl_msg(6, 1, &[7])); // get_toplevel(7)
+        app_setup.extend_from_slice(&wl_msg(5, 6, &[])); // wl_surface::commit()
+        let _ = pump_raw(&mut app_cli, &app_setup, &mut display, &mut state);
+
+        let server_app_surf = state
+            .windows
+            .values()
+            .next()
+            .and_then(crate::xwayland::ManagedWindow::wl_surface)
+            .expect("app window surface");
+        crate::ime::sync_text_input_focus(
+            &mut state,
+            Some(&crate::focus::FocusTarget::Wayland(server_app_surf)),
+        );
+
+        let (srv, mut cli) = UnixStream::pair().expect("pair");
+        cli.set_nonblocking(true).expect("nonblocking");
+        let _server_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert ime client");
+
+        let reg_bytes = pump_raw(&mut cli, &wl_msg(1, 1, &[2]), &mut display, &mut state);
+        let globals = parse_globals(&reg_bytes);
+        let find = |iface: &str| {
+            globals
+                .iter()
+                .find(|(_, n)| n == iface)
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| panic!("missing global {iface}"))
+        };
+        let seat_name = find("wl_seat");
+        let comp_name = find("wl_compositor");
+        let imm_name = find("zwp_input_method_manager_v2");
+
+        // Bind wl_seat(3), wl_compositor(4), zwp_input_method_manager_v2(5), create wl_surface(6),
+        // create zwp_input_method_v2(7), and attach zwp_input_popup_surface_v2(8) to surface 6.
+        let mut setup = Vec::new();
+        setup.extend_from_slice(&wl_bind(2, seat_name, "wl_seat", 7, 3));
+        setup.extend_from_slice(&wl_bind(2, comp_name, "wl_compositor", 4, 4));
+        setup.extend_from_slice(&wl_bind(2, imm_name, "zwp_input_method_manager_v2", 1, 5));
+        setup.extend_from_slice(&wl_msg(4, 0, &[6])); // create_surface(6)
+        setup.extend_from_slice(&wl_msg(5, 0, &[3, 7])); // get_input_method(3, 7)
+        setup.extend_from_slice(&wl_msg(7, 4, &[8, 6])); // get_input_popup_surface(8, 6)
+        let _ = pump_raw(&mut cli, &setup, &mut display, &mut state);
+
+        assert_eq!(state.ime.visible_popups().len(), 1);
+        assert!(
+            !has_visible_pending_frame_callbacks_for_output(&state, output_id),
+            "no pending frame callbacks before wl_surface.frame"
+        );
+
+        // Request wl_surface(6)::frame(new_id = 9) + commit().
+        let mut frame_req = Vec::new();
+        frame_req.extend_from_slice(&wl_msg(6, 3, &[9])); // wl_surface::frame(9)
+        frame_req.extend_from_slice(&wl_msg(6, 6, &[])); // wl_surface::commit()
+        let _ = pump_raw(&mut cli, &frame_req, &mut display, &mut state);
+
+        assert!(
+            has_visible_pending_frame_callbacks_for_output(&state, output_id),
+            "unlocked DRM frame-callback check must detect pending IME popup frame callback"
+        );
+
+        // Sending visible frame callbacks while unlocked must signal and clear the IME callback.
+        send_visible_frame_callbacks_for_output(&state, output_id, None);
+        assert!(
+            !has_visible_pending_frame_callbacks_for_output(&state, output_id),
+            "unlocked send_visible_frame_callbacks_for_output must clear IME popup frame callback"
+        );
+        let _ = pump_raw(&mut cli, &[], &mut display, &mut state);
+
+        // Queue a second frame callback (new_id = 10) and lock the session.
+        let mut frame_req_2 = Vec::new();
+        frame_req_2.extend_from_slice(&wl_msg(6, 3, &[10])); // wl_surface::frame(10)
+        frame_req_2.extend_from_slice(&wl_msg(6, 6, &[])); // wl_surface::commit()
+        let _ = pump_raw(&mut cli, &frame_req_2, &mut display, &mut state);
+        assert!(has_visible_pending_frame_callbacks_for_output(
+            &state, output_id
+        ));
+
+        let (popup_surface, popup_origin) = {
+            let entry = state.ime.visible_popups()[0];
+            (entry.surface.clone(), entry.origin)
+        };
+
+        state.dispatch(Action::LockSession);
+        assert!(state.core.is_locked());
+        // Even if a tracked IME popup entry exists while locked (defense-in-depth), DRM
+        // frame-callback helpers must skip it completely and never signal its frame callbacks.
+        state
+            .ime
+            .upsert_popup(popup_surface.clone(), popup_origin, output_id);
+        assert!(state.ime.has_visible_popups());
+        assert!(
+            !has_visible_pending_frame_callbacks_for_output(&state, output_id),
+            "locked DRM frame-callback check must skip IME popups"
+        );
+
+        // Sending frame callbacks while locked must NOT signal or clear the IME popup callback.
+        send_visible_frame_callbacks_for_output(&state, output_id, None);
+        assert!(
+            surface_tree_has_frame_callbacks(popup_surface.wl_surface()),
+            "locked send_visible_frame_callbacks_for_output must NOT signal IME popup frame callbacks"
+        );
     }
 }

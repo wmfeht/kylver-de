@@ -2334,31 +2334,6 @@ impl StageBSceneHost {
         self.compositor.begin_frame();
         self.backdrop_blur.begin_frame();
 
-        // Ensure the active named software cursor sprite is uploaded into `ShmTextureCache`.
-        let software_cursor_metrics = if options.include_cursor {
-            let force_default =
-                state.shell.has_visible_overlay_or_launcher() || state.core.is_overview_active();
-            let ssd_icon = self.ssd_hover.cursor_icon();
-            let icon = if force_default {
-                CursorIcon::Default
-            } else if ssd_icon != SsdCursorIcon::Default {
-                ssd_cursor_to_cursor_icon(ssd_icon)
-            } else if let CursorImageStatus::Named(named) = state.cursor_status {
-                named
-            } else {
-                CursorIcon::Default
-            };
-            let scale_120 = scale_to_scale_120(effective_scale);
-            Some(self.ensure_software_cursor_uploaded(
-                panel_host.context(),
-                state,
-                icon,
-                scale_120,
-            )?)
-        } else {
-            None
-        };
-
         // Prune closed windows from snapshots, crossfades, SSD builder, decoration host, and
         // compositor SSD cache using reusable scratch set (0 steady-state heap allocations).
         let mut live_ids = std::mem::take(&mut self.live_ids_scratch);
@@ -2406,6 +2381,27 @@ impl StageBSceneHost {
             } else {
                 ((out_w, out_h), effective_scale, spec.transform)
             };
+
+        // Ensure the active named software cursor sprite is uploaded into `ShmTextureCache` at
+        // `scene_scale` so mirrored intermediate rasterization matches the active scene DPI.
+        let software_cursor_metrics = if options.include_cursor {
+            let force_default =
+                state.shell.has_visible_overlay_or_launcher() || state.core.is_overview_active();
+            let ssd_icon = self.ssd_hover.cursor_icon();
+            let icon = if force_default {
+                CursorIcon::Default
+            } else if ssd_icon != SsdCursorIcon::Default {
+                ssd_cursor_to_cursor_icon(ssd_icon)
+            } else if let CursorImageStatus::Named(named) = state.cursor_status {
+                named
+            } else {
+                CursorIcon::Default
+            };
+            let scale_120 = scale_to_scale_120(scene_scale);
+            Some(self.ensure_software_cursor_uploaded(ctx, state, icon, scale_120)?)
+        } else {
+            None
+        };
 
         // Render `kylver-ssd` floating titlebars / tab strips at HiDPI `ceil(logical * scale)`
         // physical resolution matching `SceneCompositor`'s offscreen SSD surface dimensions.
@@ -3579,24 +3575,6 @@ impl StageBSceneHost {
         self.backdrop_blur.begin_frame();
 
         let active_lock_client = state.session_lock.active_client_id();
-        let software_cursor_metrics = if options.include_cursor {
-            let icon = if active_lock_client.is_some()
-                && let CursorImageStatus::Named(named) = state.cursor_status
-            {
-                named
-            } else {
-                CursorIcon::Default
-            };
-            let scale_120 = scale_to_scale_120(effective_scale);
-            Some(self.ensure_software_cursor_uploaded(
-                panel_host.context(),
-                state,
-                icon,
-                scale_120,
-            )?)
-        } else {
-            None
-        };
 
         let committed_lock_surface = (state.core.session_lock_phase()
             == kylver_core::SessionLockPhase::Locked)
@@ -3649,6 +3627,20 @@ impl StageBSceneHost {
             } else {
                 ((out_w, out_h), effective_scale, spec.transform)
             };
+
+        let software_cursor_metrics = if options.include_cursor {
+            let icon = if active_lock_client.is_some()
+                && let CursorImageStatus::Named(named) = state.cursor_status
+            {
+                named
+            } else {
+                CursorIcon::Default
+            };
+            let scale_120 = scale_to_scale_120(scene_scale);
+            Some(self.ensure_software_cursor_uploaded(ctx, state, icon, scale_120)?)
+        } else {
+            None
+        };
 
         let lock_cursor_surface = if options.include_cursor
             && let Some(ref lock_client) = active_lock_client

@@ -1480,6 +1480,7 @@ pub fn apply_nested_event_with_dpms(
         }
         NestedEvent::FocusChanged(focused) => {
             if !focused {
+                state.handle_pinch_end(true, state.elapsed_ms());
                 ssd_buttons.clear();
                 dpms.clear_wake_key_swallow();
                 if ssd_hover.clear() {
@@ -1516,10 +1517,10 @@ pub fn apply_nested_event_with_dpms(
                 }
                 InputEvent::PointerMotionAbsolute { .. }
                 | InputEvent::PointerAxis { .. }
-                | InputEvent::GesturePinchBegin { .. }
-                | InputEvent::GesturePinchUpdate { .. } => (InputWakeKind::Pointer, None, false),
-                InputEvent::TouchDown { .. } | InputEvent::TouchMotion { .. } => {
-                    (InputWakeKind::Touch, None, false)
+                | InputEvent::GesturePinchBegin { .. } => (InputWakeKind::Pointer, None, false),
+                InputEvent::TouchDown { .. } => (InputWakeKind::Touch, None, false),
+                InputEvent::TouchMotion { .. } | InputEvent::GesturePinchUpdate { .. } => {
+                    (InputWakeKind::Other, None, false)
                 }
                 InputEvent::TouchUp { .. }
                 | InputEvent::TouchCancel { .. }
@@ -4853,27 +4854,47 @@ mod tests {
         );
         pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
 
-        // Turn DPMS off: TouchUp must NOT wake DPMS, whereas TouchDown MUST wake DPMS and
-        // deliver both wl_touch::down and wl_touch::frame.
+        // Turn DPMS off: TouchUp, TouchMotion, and GesturePinchUpdate must NOT wake DPMS
+        // (preventing resting-finger jitter from waking a sleeping display), whereas TouchDown
+        // MUST wake DPMS and deliver both wl_touch::down and wl_touch::frame.
         state.dispatch(Action::SetDpms(DpmsMode::Off));
         let _ = dpms.apply_mode(DpmsMode::Off, t0);
-        let up_while_off = adapter.translate_touch_parts(
-            1,
-            TouchPhase::Ended,
-            PhysicalPosition::new(500.0, 300.0),
-            2_000,
-        );
-        let up_off_outcome = apply_nested_event_with_dpms(
-            up_while_off,
-            &mut state,
-            &mut ssd_hover,
-            &mut ssd_buttons,
-            ssd_policy,
-            &mut dpms,
-            t0 + Duration::from_millis(5),
-        );
-        assert!(!up_off_outcome.dpms_woken);
-        assert!(!state.core.is_dpms_on());
+        for (non_wake_ev, offset_ms) in [
+            (
+                adapter.translate_touch_parts(
+                    1,
+                    TouchPhase::Ended,
+                    PhysicalPosition::new(500.0, 300.0),
+                    2_000,
+                ),
+                5,
+            ),
+            (
+                adapter.translate_touch_parts(
+                    1,
+                    TouchPhase::Moved,
+                    PhysicalPosition::new(502.0, 301.0),
+                    2_100,
+                ),
+                6,
+            ),
+            (
+                adapter.translate_pinch_gesture(0.05, TouchPhase::Moved, 2_200),
+                7,
+            ),
+        ] {
+            let outcome = apply_nested_event_with_dpms(
+                non_wake_ev,
+                &mut state,
+                &mut ssd_hover,
+                &mut ssd_buttons,
+                ssd_policy,
+                &mut dpms,
+                t0 + Duration::from_millis(offset_ms),
+            );
+            assert!(!outcome.dpms_woken);
+            assert!(!state.core.is_dpms_on());
+        }
 
         let touch_down = adapter.translate_touch_parts(
             1,
@@ -4939,6 +4960,61 @@ mod tests {
         );
         assert_eq!(cli.pinch_ends, vec![0]);
 
+        // Losing host window focus mid-pinch MUST cancel the active pinch cleanly
+        // (`end(cancelled = 1)` delivered and gesture owner cleared so future pinches work).
+        let _ = apply_nested_event_with_dpms(
+            adapter.translate_pinch_gesture(0.0, TouchPhase::Started, 7_500),
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(25),
+        );
+        let _ = apply_nested_event_with_dpms(
+            NestedEvent::FocusChanged(false),
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(26),
+        );
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+        assert_eq!(cli.pinch_begins, 2);
+        assert_eq!(
+            cli.pinch_ends,
+            vec![0, 1],
+            "FocusChanged(false) mid-pinch must emit end(cancelled = 1)"
+        );
+
+        // Verify GesturePinchBegin wakes DPMS while off and starts cleanly after prior cancel.
+        state.dispatch(Action::SetDpms(DpmsMode::Off));
+        let _ = dpms.apply_mode(DpmsMode::Off, t0 + Duration::from_millis(27));
+        let pinch_wake_outcome = apply_nested_event_with_dpms(
+            adapter.translate_pinch_gesture(0.0, TouchPhase::Started, 7_700),
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(28),
+        );
+        assert!(pinch_wake_outcome.dpms_woken);
+        assert!(state.core.is_dpms_on());
+        let _ = apply_nested_event_with_dpms(
+            adapter.translate_pinch_gesture(0.0, TouchPhase::Ended, 7_800),
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(29),
+        );
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+        assert_eq!(cli.pinch_begins, 3);
+        assert_eq!(cli.pinch_ends, vec![0, 1, 0]);
+
         // Locked session MUST suppress all pinch forwarding to pre-lock clients.
         state.dispatch(Action::LockSession);
         for ev in [
@@ -4957,7 +5033,7 @@ mod tests {
             );
         }
         pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
-        assert_eq!(cli.pinch_begins, 1, "locked pinch must never reach client");
+        assert_eq!(cli.pinch_begins, 3, "locked pinch must never reach client");
     }
 
     #[test]
