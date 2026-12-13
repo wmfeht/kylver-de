@@ -350,9 +350,19 @@ pub fn compute_quick_align(
             let right_x = anchor.x.saturating_add(anchor.width);
             let left_x = anchor.x.saturating_sub(sel.width);
             let preferred_order = if sel.x >= anchor.x {
-                [right_x, left_x, max_peer_right, min_peer_x - sel.width]
+                [
+                    right_x,
+                    left_x,
+                    max_peer_right,
+                    min_peer_x.saturating_sub(sel.width),
+                ]
             } else {
-                [left_x, right_x, min_peer_x - sel.width, max_peer_right]
+                [
+                    left_x,
+                    right_x,
+                    min_peer_x.saturating_sub(sel.width),
+                    max_peer_right,
+                ]
             };
             for cx in preferred_order {
                 if !candidate_overlaps_peers(cx, ty, &sel, &peers) {
@@ -371,9 +381,19 @@ pub fn compute_quick_align(
             let right_x = anchor.x.saturating_add(anchor.width);
             let left_x = anchor.x.saturating_sub(sel.width);
             let preferred_order = if sel.x >= anchor.x {
-                [right_x, left_x, max_peer_right, min_peer_x - sel.width]
+                [
+                    right_x,
+                    left_x,
+                    max_peer_right,
+                    min_peer_x.saturating_sub(sel.width),
+                ]
             } else {
-                [left_x, right_x, min_peer_x - sel.width, max_peer_right]
+                [
+                    left_x,
+                    right_x,
+                    min_peer_x.saturating_sub(sel.width),
+                    max_peer_right,
+                ]
             };
             for cx in preferred_order {
                 if !candidate_overlaps_peers(cx, ty, &sel, &peers) {
@@ -418,6 +438,7 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         .or_else(|| state.display_draft_outputs.first());
 
     let mut first = true;
+    let mut rendered_draft_actions = false;
 
     // ── ARRANGEMENT ───────────────────────────────────────────────────────────
     if let Some(card) = arrangement_section(state, look, selected, &matches_display) {
@@ -434,6 +455,20 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         out.push(section_heading(look, &heading, first));
         first = false;
         out.push(card);
+        rendered_draft_actions = true;
+    }
+
+    if !rendered_draft_actions
+        && state.display_draft_has_changes()
+        && let Some(card) = group_card(look, vec![Some(draft_actions_footer(look, true))])
+    {
+        out.push(
+            col()
+                .w_full()
+                .pt(if first { 0.0 } else { 12.0 })
+                .child(card),
+        );
+        first = false;
     }
 
     // ── BRIGHTNESS ────────────────────────────────────────────────────────────
@@ -1151,46 +1186,51 @@ fn selected_display_section(
     }
 
     if !rows.is_empty() {
-        let dirty = state.display_draft_has_changes();
-        let mut actions = row().gap(8.0).items_center();
-        if dirty {
-            actions = actions.child(action_button(
-                look,
-                "displays-reset-draft".to_owned(),
-                "Reset Draft",
-                Some(IconName::Refresh),
-                false,
-                false,
-                |s, _| s.reset_display_draft(),
-            ));
-        }
-        actions = actions.child(action_button(
+        rows.push(Some(draft_actions_footer(
             look,
-            "displays-apply-changes".to_owned(),
-            "Apply Display Changes",
-            Some(IconName::Check),
-            true,
-            !dirty,
-            |s, _| s.apply_display_draft(),
-        ));
-
-        let footer = row()
-            .key("displays-draft-actions")
-            .w_full()
-            .px(18.0)
-            .py(13.0)
-            .gap(12.0)
-            .items_center()
-            .child(row().grow(1.0).items_center().child(if dirty {
-                badge_pill(look, "Unapplied changes", BadgeTone::Accent)
-            } else {
-                badge_pill(look, "Matches live layout", BadgeTone::Muted)
-            }))
-            .child(actions);
-        rows.push(Some(footer));
+            state.display_draft_has_changes(),
+        )));
     }
 
     group_card(look, rows)
+}
+
+fn draft_actions_footer(look: &KylverLook, dirty: bool) -> El {
+    let mut actions = row().gap(8.0).items_center();
+    if dirty {
+        actions = actions.child(action_button(
+            look,
+            "displays-reset-draft".to_owned(),
+            "Reset Draft",
+            Some(IconName::Refresh),
+            false,
+            false,
+            |s, _| s.reset_display_draft(),
+        ));
+    }
+    actions = actions.child(action_button(
+        look,
+        "displays-apply-changes".to_owned(),
+        "Apply Display Changes",
+        Some(IconName::Check),
+        true,
+        !dirty,
+        |s, _| s.apply_display_draft(),
+    ));
+
+    row()
+        .key("displays-draft-actions")
+        .w_full()
+        .px(18.0)
+        .py(13.0)
+        .gap(12.0)
+        .items_center()
+        .child(row().grow(1.0).items_center().child(if dirty {
+            badge_pill(look, "Unapplied changes", BadgeTone::Accent)
+        } else {
+            badge_pill(look, "Matches live layout", BadgeTone::Muted)
+        }))
+        .child(actions)
 }
 
 fn brightness_section(
@@ -1220,10 +1260,11 @@ fn brightness_section(
         } else if let Some(&pct) = state.displays.ddc_brightness.get(&sel.name) {
             rows.push(Some(external_ddc_row(state, look, &sel.name, pct, false)));
         } else {
+            let unavail_key = format!("displays-ddc-unavailable-{}", sel.name);
             rows.push(Some(option_row(
                 look,
                 RowSpec::new(
-                    "displays-ddc-unavailable",
+                    &unavail_key,
                     "Display brightness",
                     "External monitor brightness requires hardware DDC/CI support over DisplayPort or HDMI.",
                 ),
@@ -1280,6 +1321,7 @@ fn internal_backlight_row(
     device: Option<&str>,
     indented: bool,
 ) -> El {
+    let row_key = format!("displays-backlight-{connector}");
     let title = format!("{connector} brightness (Built-in)");
     let desc = match (available, device) {
         (true, Some(dev)) => format!("Internal panel backlight via {dev} (1–100%)."),
@@ -1290,7 +1332,7 @@ fn internal_backlight_row(
         keyed_slider_control(
             state,
             look,
-            format!("displays-backlight-{connector}"),
+            row_key.clone(),
             format!("{connector} backlight brightness"),
             f64::from(percent.clamp(1, 100)),
             Range::new(1.0, 100.0, 1.0).page(10.0),
@@ -1302,7 +1344,7 @@ fn internal_backlight_row(
     } else {
         badge_pill(look, "Backlight unavailable", BadgeTone::Muted)
     };
-    let mut spec = RowSpec::new("displays-backlight", &title, &desc);
+    let mut spec = RowSpec::new(&row_key, &title, &desc);
     if indented {
         spec = spec.indented();
     }
@@ -1316,6 +1358,7 @@ fn external_ddc_row(
     percent: u32,
     indented: bool,
 ) -> El {
+    let row_key = format!("displays-ddc-brightness-{connector}");
     let title = format!("{connector} brightness (DDC/CI)");
     let target_conn = connector.to_owned();
     let slider = keyed_slider_control(
@@ -1331,7 +1374,7 @@ fn external_ddc_row(
         },
     );
     let mut spec = RowSpec::new(
-        "displays-ddc-brightness",
+        &row_key,
         &title,
         "External monitor hardware luminance controlled via DDC/CI (0–100%).",
     );
@@ -1364,7 +1407,6 @@ fn night_light_section(
             status_badges = status_badges.child(badge_pill(look, "Hardware CTM", BadgeTone::Muted));
         }
 
-        let current_nl = nl.clone();
         rows.push(Some(switch_row(
             look,
             RowSpec::new(
@@ -1373,8 +1415,9 @@ fn night_light_section(
                 "Shift display colors warmer in the evening using hardware CRTC color-temperature matrices.",
             ),
             nl.enabled,
-            move |s, on, _| {
-                s.set_night_light(toggle_night_light(&current_nl, on));
+            |s, on, _| {
+                let next = toggle_night_light(&s.displays.night_light, on);
+                s.set_night_light(next);
             },
         )));
 
@@ -1421,9 +1464,6 @@ fn night_light_section(
             };
             disabled_segmented_preview(look, &labels, active_idx)
         } else {
-            let nl_manual = nl.clone();
-            let nl_solar = nl.clone();
-            let nl_custom = nl.clone();
             segmented_toggles(
                 look,
                 "displays-night-light-schedule",
@@ -1431,8 +1471,8 @@ fn night_light_section(
                     (
                         NightLightSchedule::Manual.label(),
                         schedule == NightLightSchedule::Manual,
-                        Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                            let mut next = nl_manual.clone();
+                        Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                            let mut next = s.displays.night_light.clone();
                             next.enabled = true;
                             next.mode = NightLightSchedule::Manual.as_mode_str().to_owned();
                             s.set_night_light(next);
@@ -1441,8 +1481,8 @@ fn night_light_section(
                     (
                         NightLightSchedule::AutoSolar.label(),
                         schedule == NightLightSchedule::AutoSolar,
-                        Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                            let mut next = nl_solar.clone();
+                        Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                            let mut next = s.displays.night_light.clone();
                             next.enabled = true;
                             next.mode = NightLightSchedule::AutoSolar.as_mode_str().to_owned();
                             s.set_night_light(next);
@@ -1451,8 +1491,8 @@ fn night_light_section(
                     (
                         NightLightSchedule::Custom.label(),
                         schedule == NightLightSchedule::Custom,
-                        Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                            let mut next = nl_custom.clone();
+                        Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                            let mut next = s.displays.night_light.clone();
                             next.enabled = true;
                             next.mode = NightLightSchedule::Custom.as_mode_str().to_owned();
                             s.set_night_light(next);
@@ -1480,7 +1520,6 @@ fn night_light_section(
         && matches("night light schedule custom start end hour time")
     {
         let start_hour = (nl.start_minute / 60).min(23);
-        let nl_start = nl.clone();
         let start_stepper = keyed_number_stepper(
             look,
             "displays-night-light-start-hour".to_owned(),
@@ -1489,8 +1528,8 @@ fn night_light_section(
             Range::new(0.0, 23.0, 1.0).page(4.0),
             ":00",
             false,
-            move |s, hour, _| {
-                let mut next = nl_start.clone();
+            |s, hour, _| {
+                let mut next = s.displays.night_light.clone();
                 let h = (hour.round().clamp(0.0, 23.0) as u16) % 24;
                 next.start_minute = h * 60;
                 s.set_night_light(next);
@@ -1508,7 +1547,6 @@ fn night_light_section(
         )));
 
         let end_hour = (nl.end_minute / 60).min(23);
-        let nl_end = nl.clone();
         let end_stepper = keyed_number_stepper(
             look,
             "displays-night-light-end-hour".to_owned(),
@@ -1517,8 +1555,8 @@ fn night_light_section(
             Range::new(0.0, 23.0, 1.0).page(4.0),
             ":00",
             false,
-            move |s, hour, _| {
-                let mut next = nl_end.clone();
+            |s, hour, _| {
+                let mut next = s.displays.night_light.clone();
                 let h = (hour.round().clamp(0.0, 23.0) as u16) % 24;
                 next.end_minute = h * 60;
                 s.set_night_light(next);
@@ -1549,15 +1587,17 @@ fn night_light_section(
         .page(500.0);
 
         let swatch_color = kelvin_to_rune_color(clamped_k);
-        let swatch = el()
+        let mut swatch = el()
             .key("displays-night-light-kelvin-swatch")
             .size(28.0, 22.0)
             .radius(look.round(6.0))
             .fill(swatch_color)
             .border(1.0, control_border(look))
             .a11y_hidden();
+        if disabled {
+            swatch = swatch.layer_opacity(DISABLED_OPACITY);
+        }
 
-        let nl_temp = nl.clone();
         let slider = if disabled {
             disabled_slider_preview(look, f64::from(clamped_k), temp_range, " K")
         } else {
@@ -1569,8 +1609,8 @@ fn night_light_section(
                 f64::from(clamped_k),
                 temp_range,
                 " K",
-                move |s, val, _| {
-                    let mut next = nl_temp.clone();
+                |s, val, _| {
+                    let mut next = s.displays.night_light.clone();
                     next.target_night_kelvin =
                         (val.round() as u32).clamp(NIGHT_LIGHT_MIN_KELVIN, NIGHT_LIGHT_MAX_KELVIN);
                     s.set_night_light(next);
@@ -1578,10 +1618,7 @@ fn night_light_section(
             )
         };
 
-        let mut control = row().gap(10.0).items_center().child(swatch).child(slider);
-        if disabled {
-            control = control.layer_opacity(DISABLED_OPACITY);
-        }
+        let control = row().gap(10.0).items_center().child(swatch).child(slider);
 
         rows.push(Some(option_row(
             look,
@@ -2033,5 +2070,112 @@ mod tests {
             .expect("render external no-ddc page")
             .expect("external no-ddc frame commits");
         assert!(ext_meta.instance_count > 20);
+    }
+
+    #[test]
+    fn quick_alignment_handles_rotated_transforms_and_fractional_scale() {
+        let mut primary = make_output("eDP-1", 0, 0, 2560, 1600, 180, true); // 1.5x -> 1707x1067
+        primary.transform = 1; // 90 deg -> logical 1067x1707
+        let mut portrait_ext = make_output("DP-1", 0, 2000, 3840, 2160, 150, false); // 1.25x -> 3072x1728
+        portrait_ext.transform = 3; // 270 deg -> logical 1728x3072
+
+        let outputs = vec![primary.clone(), portrait_ext.clone()];
+        let primary_rect = LogicalMonitorRect::from_output(&primary);
+        let sel_rect = LogicalMonitorRect::from_output(&portrait_ext);
+        assert_eq!((primary_rect.width, primary_rect.height), (1067, 1707));
+        assert_eq!((sel_rect.width, sel_rect.height), (1728, 3072));
+
+        for align in [
+            QuickAlign::SnapLeft,
+            QuickAlign::SnapRight,
+            QuickAlign::AlignTop,
+            QuickAlign::CenterVertically,
+        ] {
+            let (nx, ny) = compute_quick_align(&outputs, "DP-1", align)
+                .expect("rotated fractional quick align succeeds");
+            let moved = LogicalMonitorRect {
+                x: nx,
+                y: ny,
+                ..sel_rect.clone()
+            };
+            assert!(
+                !rects_overlap_logical(&moved, &primary_rect),
+                "rotated {align:?} overlapped primary: moved={moved:?}, primary={primary_rect:?}"
+            );
+            match align {
+                QuickAlign::SnapLeft => assert_eq!(nx, -sel_rect.width),
+                QuickAlign::SnapRight => assert_eq!(nx, primary_rect.width),
+                QuickAlign::AlignTop => assert_eq!(ny, 0),
+                QuickAlign::CenterVertically => {
+                    assert_eq!(ny, (primary_rect.height - sel_rect.height) / 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn headless_cpu_runtime_renders_multiple_external_ddc_monitors_and_dirty_search_footer() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Displays);
+        let hdmi = make_output("HDMI-A-1", 3840, 0, 2560, 1440, 120, false);
+        state.displays.outputs.push(hdmi.clone());
+        state.display_draft_outputs.push(hdmi);
+        state.displays.ddc_brightness.insert("DP-1".to_owned(), 75);
+        state
+            .displays
+            .ddc_brightness
+            .insert("HDMI-A-1".to_owned(), 60);
+        state.select_display("DP-1");
+
+        let mut rt_ddc =
+            CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+                .expect("create multi-ddc runtime");
+        assert_eq!(rt_ddc.font_smoothing(), FontSmoothing::Off);
+        let ddc_meta = rt_ddc
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("render multi-ddc displays page")
+            .expect("multi-ddc frame commits");
+        assert!(
+            ddc_meta.instance_count > 20,
+            "expected > 20 instances for multi-DDC page, got {}",
+            ddc_meta.instance_count
+        );
+
+        // Searching arrangement-only keywords ("position" / "snap") must still surface the
+        // Apply/Reset draft actions footer whenever display_draft_outputs is dirty.
+        let host_clean: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut clean_state = SettingsState::new(host_clean, SettingsPage::Displays);
+        clean_state.search_query.replace_text("position");
+        let mut clean_menus = Vec::new();
+        let clean_sections = build(&clean_state, &mut clean_menus);
+
+        let host_dirty: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut dirty_state = SettingsState::new(host_dirty, SettingsPage::Displays);
+        dirty_state.update_display_draft("DP-1", |o| o.x += 40);
+        assert!(dirty_state.display_draft_has_changes());
+        dirty_state.search_query.replace_text("position");
+        let mut dirty_menus = Vec::new();
+        let dirty_sections = build(&dirty_state, &mut dirty_menus);
+        assert!(
+            dirty_sections.len() > clean_sections.len(),
+            "dirty arrangement-only search should include standalone draft-actions card ({} vs {})",
+            dirty_sections.len(),
+            clean_sections.len()
+        );
+
+        let mut rt_dirty = CpuPanelRuntime::new(
+            APP_ID,
+            dirty_state,
+            view,
+            (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+            1.0,
+        )
+        .expect("create dirty search runtime");
+        assert_eq!(rt_dirty.font_smoothing(), FontSmoothing::Off);
+        let dirty_meta = rt_dirty
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("render dirty search page")
+            .expect("dirty search frame commits");
+        assert!(dirty_meta.instance_count > 20);
     }
 }
