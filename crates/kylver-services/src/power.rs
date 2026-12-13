@@ -423,7 +423,7 @@ impl PowerService {
                 usage_path: Some(usage_path),
                 usage_history: Mutex::new(history),
                 last_persisted_sample: Mutex::new(last_persisted),
-                offline_mode: AtomicBool::new(false),
+                offline_mode: AtomicBool::new(true),
                 capabilities: RwLock::new(PowerCapabilities::default()),
                 recorded_session_actions: Mutex::new(Vec::new()),
             }),
@@ -612,6 +612,7 @@ impl PowerService {
     ) -> tokio::task::JoinHandle<()> {
         let service = self.clone();
         let on_change = Arc::new(on_change);
+        service.inner.offline_mode.store(false, Ordering::Release);
         rt.spawn(async move {
             let conn = match Connection::system().await {
                 Ok(c) => c,
@@ -621,7 +622,6 @@ impl PowerService {
                 }
             };
             *service.inner.connection.lock().await = Some(conn.clone());
-            service.inner.offline_mode.store(false, Ordering::Release);
 
             let _ = service.probe_capabilities_with_conn(&conn).await;
             service.refresh_from_dbus(&conn, &on_change).await;
@@ -1254,5 +1254,34 @@ mod tests {
         let drained = svc.take_recorded_session_actions();
         assert_eq!(drained.len(), 4);
         assert!(svc.recorded_session_actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn with_usage_path_stays_offline_and_records_session_actions_before_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usage_path = dir.path().join("battery/usage.json");
+        let svc = PowerService::with_usage_path(usage_path);
+
+        // Before `start()` is invoked, `with_usage_path` must stay offline and never touch
+        // the host system D-Bus for Suspend/Reboot/PowerOff or capability probing.
+        assert_eq!(svc.probe_capabilities().await, PowerCapabilities::default());
+        svc.suspend()
+            .await
+            .expect("pre-start suspend records offline");
+        svc.reboot()
+            .await
+            .expect("pre-start reboot records offline");
+        svc.power_off()
+            .await
+            .expect("pre-start shutdown records offline");
+
+        assert_eq!(
+            svc.recorded_session_actions(),
+            vec![
+                SessionPowerAction::Suspend,
+                SessionPowerAction::Reboot,
+                SessionPowerAction::Shutdown,
+            ]
+        );
     }
 }

@@ -1546,7 +1546,9 @@ impl ServiceHub {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
 
-        let status = if let Some(root) = backlight_root {
+        let status = if let Some(root) = backlight_root
+            && read_backlight_status_in(&root).available
+        {
             adjust_backlight_percent_in(&root, delta_pct)?
         } else {
             let snap = self.snapshot();
@@ -3466,6 +3468,94 @@ mod tests {
         assert!(hub.snapshot().monitor.night_light_enabled);
         assert_eq!(hub.snapshot().monitor.night_light_kelvin, 3_800);
         assert_eq!(monitor_hits.load(Ordering::Acquire), 4);
+
+        hub.stop();
+    }
+
+    #[test]
+    fn service_hub_adjust_display_brightness_falls_back_to_ddc_when_sysfs_backlight_empty() {
+        let dir = tempfile::tempdir().expect("desktop tempdir");
+        let empty_bl_dir = dir.path().join("empty_backlight");
+        let drm_dir = dir.path().join("drm");
+        std::fs::create_dir_all(&empty_bl_dir).expect("mkdir empty backlight");
+        std::fs::create_dir_all(drm_dir.join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+
+        let transport = Arc::new(InMemoryDdcTransport::new().with_bus(7, 60));
+        let monitors = MonitorBrightnessService::with_deps(
+            drm_dir,
+            empty_bl_dir.clone(),
+            Arc::clone(&transport) as Arc<dyn DdcTransport>,
+            Duration::from_secs(30),
+            DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(15),
+            None,
+        );
+        let hub = ServiceHub::offline_with_monitors(monitors);
+        // Simulate a desktop PC where `/sys/class/backlight` exists and is configured, but empty.
+        hub.set_monitor_sysfs_roots(Some(empty_bl_dir), None);
+
+        let monitor_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let hits = Arc::clone(&monitor_hits);
+            hub.subscribe_slices(&[ServiceSlice::Monitor], move |_| {
+                hits.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            outputs: vec![kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 144_000,
+                scale_120: 120,
+                focused: true,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            }],
+            ..CompositorSnapshot::default()
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !hub.snapshot().brightness_by_connector.contains_key("DP-1")
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            hub.snapshot()
+                .brightness_by_connector
+                .get("DP-1")
+                .map(|b| b.percent),
+            Some(60)
+        );
+
+        let rev_before = hub.snapshot().slices.monitor;
+        let updated = hub
+            .adjust_display_brightness(10)
+            .expect("empty sysfs backlight must fall back to DDC/CI");
+        assert_eq!(
+            updated,
+            BacklightStatus {
+                available: true,
+                percent: 70,
+                device: Some("DP-1".to_owned()),
+            }
+        );
+        let snap = hub.snapshot();
+        assert!(
+            snap.slices.monitor > rev_before,
+            "DDC/CI fallback must bump slices.monitor"
+        );
+        assert_eq!(snap.monitor.display_backlight, updated);
+        assert!(monitor_hits.load(Ordering::Acquire) >= 1);
+
+        let write_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while transport.brightness_for_bus(7) != Some(70)
+            && std::time::Instant::now() < write_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.brightness_for_bus(7), Some(70));
 
         hub.stop();
     }

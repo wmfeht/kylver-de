@@ -381,22 +381,34 @@ pub fn set_kbd_backlight_percent_in(
     let (_, max) = read_raw_brightness(&dev_dir)
         .ok_or_else(|| format!("failed to read max_brightness for `{name}`"))?;
     let raw_target = kbd_percent_to_raw(clamped, max);
+    write_kbd_backlight_raw_in(root, &name, &dev_dir, raw_target, max)
+}
 
-    match fs::write(dev_dir.join("brightness"), format!("{raw_target}\n")) {
+fn write_kbd_backlight_raw_in(
+    root: &Path,
+    name: &str,
+    dev_dir: &Path,
+    raw_target: u64,
+    max: u64,
+) -> Result<KbdBacklightStatus, String> {
+    let clamped_raw = raw_target.min(max);
+    let quantized_pct = kbd_raw_to_percent(clamped_raw, max);
+
+    match fs::write(dev_dir.join("brightness"), format!("{clamped_raw}\n")) {
         Ok(()) => Ok(KbdBacklightStatus {
             available: true,
-            percent: clamped,
-            device: Some(name),
+            percent: quantized_pct,
+            device: Some(name.to_owned()),
         }),
         Err(err)
             if err.kind() == std::io::ErrorKind::PermissionDenied
                 && root == Path::new(SYSFS_LEDS_ROOT) =>
         {
-            set_kbd_backlight_via_upower_sync(clamped)?;
+            set_kbd_backlight_via_upower_sync(quantized_pct)?;
             Ok(KbdBacklightStatus {
                 available: true,
-                percent: clamped,
-                device: Some(name),
+                percent: quantized_pct,
+                device: Some(name.to_owned()),
             })
         }
         Err(err) => Err(format!(
@@ -417,6 +429,10 @@ pub fn adjust_kbd_backlight_percent(delta_percent: i32) -> Result<KbdBacklightSt
 /// Deterministic helper adjusting the primary keyboard LED backlight inside `root` relatively by
 /// `delta_percent` (clamped to `0..=100`).
 ///
+/// Guarantees at least one discrete hardware step when `delta_percent` is non-zero and the device
+/// is not already at `0` or `max_brightness` (preventing stalls on 2-step or 3-step laptop
+/// keyboard backlights).
+///
 /// # Errors
 /// Returns an error if no `*kbd_backlight` device is available in `root` or updating brightness
 /// fails.
@@ -424,15 +440,26 @@ pub fn adjust_kbd_backlight_percent_in(
     root: &Path,
     delta_percent: i32,
 ) -> Result<KbdBacklightStatus, String> {
-    let current = read_kbd_backlight_status_in(root);
-    if !current.available {
+    let Some((name, dev_dir)) = find_primary_kbd_backlight_device(root) else {
         return Err("no keyboard backlight device available".to_owned());
-    }
-    let next = i32::try_from(current.percent)
+    };
+    let (cur_raw, max) = read_raw_brightness(&dev_dir)
+        .ok_or_else(|| format!("failed to read max_brightness for `{name}`"))?;
+    let cur = cur_raw.min(max);
+    let current_pct = kbd_raw_to_percent(cur, max);
+    let next_pct = i32::try_from(current_pct)
         .unwrap_or(0)
         .saturating_add(delta_percent)
         .clamp(0, 100);
-    set_kbd_backlight_percent_in(root, u32::try_from(next).unwrap_or(0))
+    let mut raw_target = kbd_percent_to_raw(u32::try_from(next_pct).unwrap_or(0), max);
+
+    if delta_percent > 0 && cur < max && raw_target <= cur {
+        raw_target = cur.saturating_add(1).min(max);
+    } else if delta_percent < 0 && cur > 0 && raw_target >= cur {
+        raw_target = cur.saturating_sub(1);
+    }
+
+    write_kbd_backlight_raw_in(root, &name, &dev_dir, raw_target, max)
 }
 
 /// Sets keyboard backlight brightness (`0..=100`) natively over system D-Bus via
@@ -465,7 +492,9 @@ pub async fn set_kbd_backlight_via_upower(percent: u32) -> Result<(), String> {
             ));
         }
         let target_raw = kbd_percent_to_raw(clamped, u64::try_from(max_raw).unwrap_or(0));
-        let target_i32 = i32::try_from(target_raw).unwrap_or(max_raw);
+        let target_i32 = i32::try_from(target_raw)
+            .unwrap_or(max_raw)
+            .clamp(0, max_raw);
         let _: () = proxy
             .call("SetBrightness", &(target_i32,))
             .await
@@ -531,7 +560,11 @@ fn find_primary_kbd_backlight_device(root: &Path) -> Option<(String, PathBuf)> {
                 return None;
             }
             let path = e.path();
-            if path.join("brightness").exists() && path.join("max_brightness").exists() {
+            let has_brightness = fs::symlink_metadata(path.join("brightness"))
+                .is_ok_and(|m| m.file_type().is_file());
+            let has_max = fs::symlink_metadata(path.join("max_brightness"))
+                .is_ok_and(|m| m.file_type().is_file());
+            if has_brightness && has_max {
                 Some((name, path))
             } else {
                 None
@@ -563,29 +596,38 @@ fn raw_to_percent(cur: u64, max: u64) -> u32 {
     if max == 0 {
         return 100;
     }
-    let pct = ((cur as f64 / max as f64) * 100.0).round();
-    (pct.clamp(1.0, 100.0)) as u32
+    let cur128 = u128::from(cur.min(max));
+    let max128 = u128::from(max);
+    let pct = (cur128 * 100 + max128 / 2) / max128;
+    pct.clamp(1, 100) as u32
 }
 
 fn percent_to_raw(percent: u32, max: u64) -> u64 {
-    let raw = ((f64::from(percent.clamp(1, 100)) / 100.0) * max as f64).round();
-    (raw.clamp(1.0, max as f64)) as u64
+    if max == 0 {
+        return 0;
+    }
+    let max128 = u128::from(max);
+    let raw = (max128 * u128::from(percent.clamp(1, 100)) + 50) / 100;
+    raw.clamp(1, max128) as u64
 }
 
 fn kbd_raw_to_percent(cur: u64, max: u64) -> u32 {
     if max == 0 {
         return 0;
     }
-    let pct = ((cur as f64 / max as f64) * 100.0).round();
-    (pct.clamp(0.0, 100.0)) as u32
+    let cur128 = u128::from(cur.min(max));
+    let max128 = u128::from(max);
+    let pct = (cur128 * 100 + max128 / 2) / max128;
+    pct.min(100) as u32
 }
 
 fn kbd_percent_to_raw(percent: u32, max: u64) -> u64 {
     if percent == 0 || max == 0 {
         return 0;
     }
-    let raw = ((f64::from(percent.min(100)) / 100.0) * max as f64).round();
-    (raw.clamp(0.0, max as f64)) as u64
+    let max128 = u128::from(max);
+    let raw = (max128 * u128::from(percent.min(100)) + 50) / 100;
+    raw.min(max128) as u64
 }
 
 /// Scans `/sys/class/drm` to map display connector names (e.g. `"DP-1"`) to Linux I2C bus indices
@@ -3432,5 +3474,123 @@ Display 2
         assert!(!snap.kbd_backlight.available);
         assert!(!snap.night_light_enabled);
         assert_eq!(snap.night_light_kelvin, kylver_core::DEFAULT_DAY_TEMP_K);
+    }
+
+    #[test]
+    fn kbd_backlight_steps_cleanly_on_small_max_brightness_and_quantizes_percent() {
+        let dir = TempDir::new().expect("small max_brightness tempdir");
+        let kbd_dir = dir.path().join("tpacpi::kbd_backlight");
+        fs::create_dir_all(&kbd_dir).expect("mkdir tpacpi");
+        fs::write(kbd_dir.join("brightness"), "0\n").expect("write initial 0");
+        fs::write(kbd_dir.join("max_brightness"), "2\n").expect("write max 2");
+
+        // Stepping with ±10% on max_brightness=2 must advance through 0% -> 50% -> 100% -> 50% -> 0%
+        // without stalling.
+        let s1 = adjust_kbd_backlight_percent_in(dir.path(), 10).expect("step 0 -> 1");
+        assert_eq!(s1.percent, 50);
+        assert_eq!(
+            fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read raw 1")
+                .trim(),
+            "1"
+        );
+
+        let s2 = adjust_kbd_backlight_percent_in(dir.path(), 10).expect("step 1 -> 2");
+        assert_eq!(s2.percent, 100);
+        assert_eq!(
+            fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read raw 2")
+                .trim(),
+            "2"
+        );
+
+        // At upper boundary stays at 100%.
+        let s_top = adjust_kbd_backlight_percent_in(dir.path(), 10).expect("clamp top");
+        assert_eq!(s_top.percent, 100);
+
+        let s3 = adjust_kbd_backlight_percent_in(dir.path(), -10).expect("step 2 -> 1");
+        assert_eq!(s3.percent, 50);
+        assert_eq!(
+            fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read raw 1 down")
+                .trim(),
+            "1"
+        );
+
+        let s4 = adjust_kbd_backlight_percent_in(dir.path(), -10).expect("step 1 -> 0");
+        assert_eq!(s4.percent, 0);
+        assert_eq!(
+            fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read raw 0 down")
+                .trim(),
+            "0"
+        );
+
+        // At lower boundary stays at 0%.
+        let s_bot = adjust_kbd_backlight_percent_in(dir.path(), -10).expect("clamp bottom");
+        assert_eq!(s_bot.percent, 0);
+
+        // set_kbd_backlight_percent_in reports the actual quantized hardware percentage.
+        let quantized = set_kbd_backlight_percent_in(dir.path(), 40).expect("set 40% on max=2");
+        assert_eq!(quantized.percent, 50);
+        assert_eq!(
+            fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read quantized raw")
+                .trim(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn kbd_backlight_handles_zero_max_overflow_bounds_and_rejects_symlink_attributes() {
+        // max_brightness == 0 must degrade gracefully as unavailable/error.
+        let zero_dir = TempDir::new().expect("zero max tempdir");
+        let zero_dev = zero_dir.path().join("broken::kbd_backlight");
+        fs::create_dir_all(&zero_dev).expect("mkdir broken");
+        fs::write(zero_dev.join("brightness"), "0\n").expect("write cur");
+        fs::write(zero_dev.join("max_brightness"), "0\n").expect("write max 0");
+        assert!(!read_kbd_backlight_status_in(zero_dir.path()).available);
+        assert!(set_kbd_backlight_percent_in(zero_dir.path(), 50).is_err());
+        assert!(adjust_kbd_backlight_percent_in(zero_dir.path(), 10).is_err());
+
+        // Exact u128 scaling must not overflow or lose precision near u64::MAX.
+        let huge = u64::MAX - 10;
+        assert_eq!(kbd_percent_to_raw(0, huge), 0);
+        assert_eq!(kbd_percent_to_raw(100, huge), huge);
+        assert_eq!(kbd_raw_to_percent(huge, huge), 100);
+        assert_eq!(kbd_raw_to_percent(0, huge), 0);
+        let half_raw = kbd_percent_to_raw(50, huge);
+        assert_eq!(kbd_raw_to_percent(half_raw, huge), 50);
+        assert_eq!(percent_to_raw(100, huge), huge);
+        assert_eq!(raw_to_percent(huge, huge), 100);
+        assert_eq!(kbd_percent_to_raw(50, 0), 0);
+        assert_eq!(kbd_raw_to_percent(10, 0), 0);
+        assert_eq!(percent_to_raw(50, 0), 0);
+
+        // Symlinked `brightness` / `max_brightness` attributes must be ignored during discovery so
+        // spoofed entries cannot shadow real `*kbd_backlight` LEDs.
+        let sym_dir = TempDir::new().expect("symlink tempdir");
+        let fake_dev = sym_dir.path().join("aaa::kbd_backlight");
+        let real_dev = sym_dir.path().join("zzz::kbd_backlight");
+        fs::create_dir_all(&fake_dev).expect("mkdir fake");
+        fs::create_dir_all(&real_dev).expect("mkdir real");
+        let target_file = sym_dir.path().join("target.txt");
+        fs::write(&target_file, "100\n").expect("write target");
+        std::os::unix::fs::symlink(&target_file, fake_dev.join("brightness"))
+            .expect("symlink brightness");
+        std::os::unix::fs::symlink(&target_file, fake_dev.join("max_brightness"))
+            .expect("symlink max_brightness");
+        fs::write(real_dev.join("brightness"), "1\n").expect("write real cur");
+        fs::write(real_dev.join("max_brightness"), "2\n").expect("write real max");
+
+        let status = read_kbd_backlight_status_in(sym_dir.path());
+        assert_eq!(
+            status,
+            KbdBacklightStatus {
+                available: true,
+                percent: 50,
+                device: Some("zzz::kbd_backlight".to_owned()),
+            }
+        );
     }
 }
