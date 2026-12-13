@@ -79,7 +79,10 @@ use crate::{
     rune_surface::MAX_RUNE_SURFACE_DIMENSION,
     shell_protocol::ShellPanelRecord,
     ssd_input::{SsdCursorIcon, SsdHoverState, build_ssd_window_spec_with_policy},
-    state::{KylverState, managed_window_metadata, window_geometry_offset},
+    state::{
+        KylverState, managed_window_metadata, resolve_committed_surface_size,
+        window_geometry_offset,
+    },
     wallpaper::WallpaperRenderer,
     xwayland::ManagedWindow,
 };
@@ -497,6 +500,23 @@ fn fnv1a_hash_str(s: &str) -> u64 {
     hash
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UploadedSoftwareCursor {
+    icon: CursorIcon,
+    scale_120: u32,
+    logical_width: u32,
+    logical_height: u32,
+    logical_hotspot_x: i32,
+    logical_hotspot_y: i32,
+}
+
+fn scale_to_scale_120(scale: f32) -> u32 {
+    if !scale.is_finite() || scale <= 0.0 {
+        return 120;
+    }
+    (f64::from(scale) * 120.0).round().clamp(60.0, 480.0) as u32
+}
+
 /// Unified Stage B GPU scene host owning all per-output compositing, blur, client import, SSD,
 /// Luau decoration rendering, wallpaper crossfading, capture readback, and Direct Scanout state.
 pub struct StageBSceneHost {
@@ -533,7 +553,8 @@ pub struct StageBSceneHost {
     window_snapshots: HashMap<WindowId, StageBWindowSnapshot>,
     crossfades: HashMap<WindowId, StageBResizeCrossfade>,
     cursor_theme: CursorThemeCache,
-    uploaded_cursor: Option<(CursorIcon, u32, u32, i32, i32)>,
+    cursor_generation: u64,
+    uploaded_cursor: Option<UploadedSoftwareCursor>,
     wallpaper_slots: [(ClientBufferId, Option<u64>); 2],
     window_decorations: HashMap<WindowId, WindowDecorationPlan>,
     overview_filter_bar: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
@@ -593,6 +614,7 @@ impl StageBSceneHost {
             window_snapshots: HashMap::new(),
             crossfades: HashMap::new(),
             cursor_theme: CursorThemeCache::from_env(),
+            cursor_generation: u64::MAX,
             uploaded_cursor: None,
             wallpaper_slots: [
                 (WALLPAPER_BUFFER_IDS[0], None),
@@ -1682,6 +1704,15 @@ impl StageBSceneHost {
         }
         all_surfaces.clear();
 
+        self.sync_ime_popup_surfaces(
+            ctx,
+            state,
+            &mut synced,
+            &mut visited_surfaces,
+            &mut active_dmabuf_set,
+            &mut all_surfaces,
+        );
+
         // Prune retired commit-then-destroy buffers, SHM commits, and fallback tracking for
         // surfaces that are no longer live, evicting their GPU textures cleanly.
         self.retired_surface_buffers.retain(|surf_id, (_, cid)| {
@@ -1710,6 +1741,51 @@ impl StageBSceneHost {
         self.pruned_retired_scratch = pruned_retired_ids;
 
         synced
+    }
+
+    /// Uploads active `zwp_input_method_v2` candidate popup surfaces (and their subsurface trees)
+    /// into [`Self::shm_cache`], [`Self::dmabuf_cache`], or [`Self::single_pixel_cache`].
+    ///
+    /// Strictly skipped while `state.core.is_locked()` is `true` so pre-lock IME candidate buffers
+    /// are never uploaded or exposed on locked frames.
+    fn sync_ime_popup_surfaces(
+        &mut self,
+        ctx: &VulkanHostContext,
+        state: &mut KylverState,
+        synced: &mut SyncedSurfaceBuffers,
+        visited_surfaces: &mut HashSet<ObjectId>,
+        active_dmabuf_set: &mut HashSet<ClientBufferId>,
+        ime_surfaces_scratch: &mut Vec<WlSurface>,
+    ) {
+        if state.core.is_locked() {
+            return;
+        }
+        ime_surfaces_scratch.clear();
+        for popup in state.ime.visible_popups() {
+            with_surface_tree_downward(
+                popup.surface.wl_surface(),
+                (),
+                |_, _, ()| TraversalAction::DoChildren(()),
+                |surf, _, ()| {
+                    if visited_surfaces.insert(surf.id()) {
+                        ime_surfaces_scratch.push(surf.clone());
+                    }
+                },
+                |_, _, ()| true,
+            );
+        }
+        for surface in ime_surfaces_scratch.iter() {
+            if let Some(resolved) = self.sync_single_surface(ctx, state, surface) {
+                if resolved.is_dmabuf
+                    && let Some(buf_id) = resolved.buffer_id
+                    && active_dmabuf_set.insert(buf_id)
+                {
+                    synced.active_dmabuf_ids.push(buf_id);
+                }
+                synced.surfaces.insert(surface.id(), resolved);
+            }
+        }
+        ime_surfaces_scratch.clear();
     }
 
     /// Evaluates whether the active output can engage zero-copy Direct Scanout on this frame,
@@ -1848,6 +1924,36 @@ impl StageBSceneHost {
                     geo.loc.y as f32 - origin_y,
                     geo.size.w as f32,
                     geo.size.h as f32,
+                );
+                self.scanout_blockers_scratch.push(OverlayBlocker {
+                    kind: OverlayBlockerKind::ShellPanel,
+                    rect: logical_to_physical_scanout_rect(local_rect, caps),
+                    visible: true,
+                    blur_px: 0,
+                    opacity_u8: u8::MAX,
+                });
+            }
+        }
+
+        // 3b. Active `zwp_input_method_v2` candidate popups (always drop out of Direct Scanout).
+        if !state.core.is_locked() {
+            let ime_popups = if multi_output {
+                state.ime.visible_popups_for_output(output_id)
+            } else {
+                state.ime.visible_popups()
+            };
+            for popup in ime_popups {
+                let popup_size = resolve_committed_surface_size(
+                    popup.surface.wl_surface(),
+                    state.track_renderer_buffers,
+                    None,
+                );
+                let (w, h) = popup_size.map_or((1, 1), |sz| (sz.width.max(1), sz.height.max(1)));
+                let local_rect = Rect::new(
+                    popup.origin.x as f32,
+                    popup.origin.y as f32,
+                    w as f32,
+                    h as f32,
                 );
                 self.scanout_blockers_scratch.push(OverlayBlocker {
                     kind: OverlayBlockerKind::ShellPanel,
@@ -2242,7 +2348,13 @@ impl StageBSceneHost {
             } else {
                 CursorIcon::Default
             };
-            Some(self.ensure_software_cursor_uploaded(panel_host.context(), icon)?)
+            let scale_120 = scale_to_scale_120(effective_scale);
+            Some(self.ensure_software_cursor_uploaded(
+                panel_host.context(),
+                state,
+                icon,
+                scale_120,
+            )?)
         } else {
             None
         };
@@ -3170,6 +3282,26 @@ impl StageBSceneHost {
         emit_panel_layer!(PanelLayer::Top);
         emit_panel_layer!(PanelLayer::Overlay);
 
+        // Layer 8.5: Active `zwp_input_method_v2` candidate popups above Overlay panels and
+        // beneath drag-and-drop preview icons and the pointer cursor. Strictly suppressed while
+        // locked or during single-window isolated capture (`only_window.is_some()`).
+        if !state.core.is_locked() && !isolating_window {
+            let ime_popups = if multi_output {
+                state.ime.visible_popups_for_output(scene_output_id)
+            } else {
+                state.ime.visible_popups()
+            };
+            for popup in ime_popups {
+                push_surface_tree_items(
+                    &mut pending_items,
+                    popup.surface.wl_surface(),
+                    (popup.origin.x, popup.origin.y),
+                    1.0,
+                    &synced,
+                );
+            }
+        }
+
         let local_pointer = Point::<f64, Logical>::from((
             state.pointer_location.x - f64::from(src_origin_x),
             state.pointer_location.y - f64::from(src_origin_y),
@@ -3455,7 +3587,13 @@ impl StageBSceneHost {
             } else {
                 CursorIcon::Default
             };
-            Some(self.ensure_software_cursor_uploaded(panel_host.context(), icon)?)
+            let scale_120 = scale_to_scale_120(effective_scale);
+            Some(self.ensure_software_cursor_uploaded(
+                panel_host.context(),
+                state,
+                icon,
+                scale_120,
+            )?)
         } else {
             None
         };
@@ -3975,6 +4113,7 @@ impl StageBSceneHost {
         self.fallback_surfaces.clear();
         self.window_snapshots.clear();
         self.crossfades.clear();
+        self.cursor_generation = u64::MAX;
         self.uploaded_cursor = None;
         self.wallpaper_slots[0].1 = None;
         self.wallpaper_slots[1].1 = None;
@@ -4326,18 +4465,60 @@ impl StageBSceneHost {
         generation
     }
 
+    /// Synchronizes the internal [`CursorThemeCache`] against `state.cursor_generation()` and
+    /// `state.effective_cursor_config()`, clearing any cached software cursor upload whenever the
+    /// active theme or logical cursor size changed.
+    ///
+    /// Returns `true` when the cursor theme or generation changed and any software-cursor frame
+    /// should redraw.
+    pub fn sync_cursor_generation(&mut self, state: &KylverState) -> bool {
+        let state_gen = state.cursor_generation();
+        if self.cursor_generation == state_gen {
+            return false;
+        }
+        let was_initialized = self.cursor_generation != u64::MAX;
+        let (theme, size) = state.effective_cursor_config();
+        let reloaded = self.cursor_theme.reload(theme, size);
+        self.cursor_generation = state_gen;
+        if reloaded || was_initialized {
+            self.uploaded_cursor = None;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cursor_theme_cache_for_test(&mut self, cache: CursorThemeCache) {
+        self.cursor_theme = cache;
+        self.cursor_generation = u64::MAX;
+        self.uploaded_cursor = None;
+    }
+
     fn ensure_software_cursor_uploaded(
         &mut self,
         ctx: &VulkanHostContext,
+        state: &KylverState,
         icon: CursorIcon,
+        scale_120: u32,
     ) -> Result<(u32, u32, i32, i32), GpuError> {
-        if let Some((cached_icon, w, h, hx, hy)) = self.uploaded_cursor
-            && cached_icon == icon
+        let clamped_scale_120 = scale_120.clamp(60, 480);
+        let _ = self.sync_cursor_generation(state);
+        if let Some(cached) = self.uploaded_cursor
+            && cached.icon == icon
+            && cached.scale_120 == clamped_scale_120
             && self.shm_cache.contains(SOFTWARE_CURSOR_BUFFER_ID)
         {
-            return Ok((w, h, hx, hy));
+            return Ok((
+                cached.logical_width,
+                cached.logical_height,
+                cached.logical_hotspot_x,
+                cached.logical_hotspot_y,
+            ));
         }
-        let sprite = self.cursor_theme.get(icon).clone();
+        let sprite = self
+            .cursor_theme
+            .get_for_scale(icon, clamped_scale_120)
+            .clone();
         let _ = self.shm_cache.upload_full(
             ctx,
             SOFTWARE_CURSOR_BUFFER_ID,
@@ -4347,18 +4528,20 @@ impl StageBSceneHost {
             ShmPixelFormat::Abgr8888,
             &sprite.rgba8_premul,
         )?;
-        self.uploaded_cursor = Some((
+        let uploaded = UploadedSoftwareCursor {
             icon,
-            sprite.width,
-            sprite.height,
-            sprite.hotspot_x,
-            sprite.hotspot_y,
-        ));
+            scale_120: clamped_scale_120,
+            logical_width: sprite.logical_width.max(1),
+            logical_height: sprite.logical_height.max(1),
+            logical_hotspot_x: sprite.logical_hotspot_x,
+            logical_hotspot_y: sprite.logical_hotspot_y,
+        };
+        self.uploaded_cursor = Some(uploaded);
         Ok((
-            sprite.width,
-            sprite.height,
-            sprite.hotspot_x,
-            sprite.hotspot_y,
+            uploaded.logical_width,
+            uploaded.logical_height,
+            uploaded.logical_hotspot_x,
+            uploaded.logical_hotspot_y,
         ))
     }
 
@@ -9598,6 +9781,848 @@ mod tests {
                 &mut state,
             ),
             "unchanged multi-output frame must hit sync_window_decorations fast-path skip"
+        );
+    }
+
+    #[test]
+    fn ime_popup_composites_above_overlay_panel_blocks_scanout_and_is_censored_while_locked() {
+        use std::{
+            collections::HashMap as StdHashMap,
+            fs::File,
+            io::{IoSlice, Read, Write},
+            os::{
+                fd::{AsFd, BorrowedFd},
+                unix::net::UnixStream,
+            },
+            sync::Arc,
+        };
+
+        use kylver_core::Action;
+        use kylver_gpu::TearingPolicy;
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        use smithay::utils::{Logical, Rectangle};
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{
+                wl_compositor::WlCompositor,
+                wl_registry::{self, WlRegistry},
+                wl_surface::WlSurface as ClientWlSurface,
+            },
+        };
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        };
+
+        use crate::{focus::FocusTarget, ime::sync_text_input_focus, state::ClientState};
+
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        let out_w = 160_u32;
+        let out_h = 120_u32;
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = KylverState::new(
+            dh.clone(),
+            "kylver-ime-layer85-pixel-test".to_owned(),
+            Size::new(out_w as i32, out_h as i32),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        state.headless_mode = true;
+
+        // 1. Connect a minimal Wayland app client with a focused `xdg_toplevel` at (0, 0, 160, 120).
+        #[derive(Default)]
+        struct AppClient {
+            compositor: Option<WlCompositor>,
+            wm_base: Option<XdgWmBase>,
+        }
+        impl Dispatch<WlRegistry, ()> for AppClient {
+            fn event(
+                st: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            st.compositor =
+                                Some(reg.bind::<WlCompositor, _, _>(name, version.min(5), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            st.wm_base =
+                                Some(reg.bind::<XdgWmBase, _, _>(name, version.min(3), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for AppClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ClientWlSurface, ()> for AppClient {
+            fn event(
+                _: &mut Self,
+                _: &ClientWlSurface,
+                _: wayland_client::protocol::wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for AppClient {
+            fn event(
+                _: &mut Self,
+                wm: &XdgWmBase,
+                ev: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for AppClient {
+            fn event(
+                _: &mut Self,
+                xdg: &XdgSurface,
+                ev: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for AppClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let (app_srv, app_cli) = UnixStream::pair().expect("app pair");
+        let _app_client_handle = dh
+            .insert_client(app_srv, Arc::new(ClientState::default()))
+            .expect("insert app");
+        let app_conn = Connection::from_socket(app_cli).expect("app conn");
+        let mut app_q = app_conn.new_event_queue::<AppClient>();
+        let app_qh = app_q.handle();
+        let mut app_client = AppClient::default();
+        let _app_reg = app_conn.display().get_registry(&app_qh, ());
+        let pump_app = |display: &mut Display<KylverState>,
+                        state: &mut KylverState,
+                        conn: &Connection,
+                        q: &mut wayland_client::EventQueue<AppClient>,
+                        cli: &mut AppClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(g) = q.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = q.dispatch_pending(cli);
+            }
+        };
+        pump_app(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_q,
+            &mut app_client,
+        );
+
+        let app_surf = app_client
+            .compositor
+            .as_ref()
+            .expect("wl_compositor")
+            .create_surface(&app_qh, ());
+        let app_xdg = app_client
+            .wm_base
+            .as_ref()
+            .expect("xdg_wm_base")
+            .get_xdg_surface(&app_surf, &app_qh, ());
+        let _app_top = app_xdg.get_toplevel(&app_qh, ());
+        app_surf.commit();
+        pump_app(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_q,
+            &mut app_client,
+        );
+
+        let win_id = *state.windows.keys().next().expect("app window");
+        state.dispatch(Action::SetFloatingRect {
+            id: win_id,
+            rect: Rect::new(0.0, 0.0, out_w as f32, out_h as f32),
+        });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        let server_app_surf = state
+            .windows
+            .get(&win_id)
+            .and_then(ManagedWindow::wl_surface)
+            .expect("server app wl_surface");
+        let insets = crate::ssd_input::window_content_insets(
+            &state,
+            win_id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let win_pose = state.visual_pose(win_id).expect("app pose");
+        let content_rect = insets.content_rect(win_pose.rect);
+
+        sync_text_input_focus(&mut state, Some(&FocusTarget::Wayland(server_app_surf)));
+        // Caret at (20, 16) with height 12 inside content rect -> IME popup anchors below at
+        // (content_x + 20, content_y + 16 + 12 + 4).
+        let caret = Rectangle::<i32, Logical>::new((20, 16).into(), (2, 12).into());
+        state.ime.set_last_cursor_rectangle(Some(caret));
+        let expected_x = (content_rect.x.round() as i32) + 20;
+        let expected_y = (content_rect.y.round() as i32) + 16 + 12 + 4;
+
+        // 2. Connect privileged raw Wayland IME daemon, bind `zwp_input_method_manager_v2` +
+        //    `wl_shm`, create a `zwp_input_popup_surface_v2`, and commit a 32x20 bright magenta
+        //    `wl_shm` ARGB8888 buffer (BGRA = [255, 0, 255, 255]).
+        let wl_msg_u32s = |obj: u32, op: u16, args: &[u32]| -> Vec<u8> {
+            let size = u16::try_from(8 + args.len() * 4).expect("msg size");
+            let mut out = Vec::with_capacity(usize::from(size));
+            out.extend_from_slice(&obj.to_ne_bytes());
+            out.extend_from_slice(&((u32::from(size) << 16) | u32::from(op)).to_ne_bytes());
+            for &a in args {
+                out.extend_from_slice(&a.to_ne_bytes());
+            }
+            out
+        };
+        let wl_bind_msg = |reg: u32, name: u32, iface: &str, ver: u32, new_id: u32| -> Vec<u8> {
+            let str_len = iface.len() + 1;
+            let padded = (str_len + 3) & !3;
+            let total = 8 + 4 + 4 + padded + 4 + 4;
+            let size = u16::try_from(total).expect("bind size");
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(&reg.to_ne_bytes());
+            out.extend_from_slice(&(u32::from(size) << 16).to_ne_bytes());
+            out.extend_from_slice(&name.to_ne_bytes());
+            out.extend_from_slice(&(u32::try_from(str_len).expect("len")).to_ne_bytes());
+            out.extend_from_slice(iface.as_bytes());
+            out.resize(out.len() + (padded - iface.len()), 0);
+            out.extend_from_slice(&ver.to_ne_bytes());
+            out.extend_from_slice(&new_id.to_ne_bytes());
+            out
+        };
+        let send_raw = |sock: &mut UnixStream,
+                        bytes: &[u8],
+                        display: &mut Display<KylverState>,
+                        state: &mut KylverState| {
+            sock.write_all(bytes).expect("write raw wl");
+            sock.flush().expect("flush raw wl");
+            for _ in 0..3 {
+                display.dispatch_clients(state).expect("dispatch");
+                display.flush_clients().expect("flush");
+            }
+        };
+        let send_raw_with_fd = |sock: &UnixStream,
+                                bytes: &[u8],
+                                fd: BorrowedFd<'_>,
+                                display: &mut Display<KylverState>,
+                                state: &mut KylverState| {
+            let mut anc_space =
+                [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut anc_buf = SendAncillaryBuffer::new(&mut anc_space);
+            let fds = [fd];
+            assert!(anc_buf.push(SendAncillaryMessage::ScmRights(&fds)));
+            let ios = [IoSlice::new(bytes)];
+            let sent = sendmsg(sock, &ios, &mut anc_buf, SendFlags::empty()).expect("sendmsg fd");
+            assert_eq!(sent, bytes.len());
+            for _ in 0..3 {
+                display.dispatch_clients(state).expect("dispatch");
+                display.flush_clients().expect("flush");
+            }
+        };
+        let drain_raw = |sock: &mut UnixStream| -> Vec<u8> {
+            sock.set_nonblocking(true).expect("nonblocking");
+            let mut out = Vec::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("read raw wl failed: {e}"),
+                }
+            }
+            sock.set_nonblocking(false).expect("blocking");
+            out
+        };
+        let parse_globals = |bytes: &[u8], reg_id: u32| -> StdHashMap<String, u32> {
+            let mut globals = StdHashMap::new();
+            let mut off = 0_usize;
+            while off + 8 <= bytes.len() {
+                let obj = u32::from_ne_bytes(bytes[off..off + 4].try_into().expect("obj"));
+                let hdr = u32::from_ne_bytes(bytes[off + 4..off + 8].try_into().expect("hdr"));
+                let op = (hdr & 0xffff) as u16;
+                let sz = (hdr >> 16) as usize;
+                if sz < 8 || off + sz > bytes.len() {
+                    break;
+                }
+                if obj == reg_id && op == 0 && sz >= 16 {
+                    let name =
+                        u32::from_ne_bytes(bytes[off + 8..off + 12].try_into().expect("name"));
+                    let slen =
+                        u32::from_ne_bytes(bytes[off + 12..off + 16].try_into().expect("slen"))
+                            as usize;
+                    if slen > 0 && off + 16 + slen <= off + sz {
+                        let iface = String::from_utf8_lossy(&bytes[off + 16..off + 16 + slen - 1])
+                            .into_owned();
+                        globals.insert(iface, name);
+                    }
+                }
+                off += sz;
+            }
+            globals
+        };
+
+        let (im_srv, mut im_cli) = UnixStream::pair().expect("im pair");
+        let _im_client_handle = dh
+            .insert_client(im_srv, Arc::new(ClientState::default()))
+            .expect("insert im");
+        send_raw(
+            &mut im_cli,
+            &wl_msg_u32s(1, 1, &[2]),
+            &mut display,
+            &mut state,
+        );
+        let globals = parse_globals(&drain_raw(&mut im_cli), 2);
+        let seat_name = *globals.get("wl_seat").expect("wl_seat");
+        let comp_name = *globals.get("wl_compositor").expect("wl_compositor");
+        let shm_name = *globals.get("wl_shm").expect("wl_shm");
+        let im_mgr_name = *globals
+            .get("zwp_input_method_manager_v2")
+            .expect("zwp_input_method_manager_v2");
+
+        // Bind globals & create wl_shm (id 6) + popup surface (id 7) + zwp_input_method_v2 (id 8)
+        // + zwp_input_popup_surface_v2 (id 9) with strictly sequential Wayland client object IDs.
+        let mut setup = Vec::new();
+        setup.extend_from_slice(&wl_bind_msg(2, seat_name, "wl_seat", 7, 3));
+        setup.extend_from_slice(&wl_bind_msg(2, comp_name, "wl_compositor", 6, 4));
+        setup.extend_from_slice(&wl_bind_msg(
+            2,
+            im_mgr_name,
+            "zwp_input_method_manager_v2",
+            1,
+            5,
+        ));
+        setup.extend_from_slice(&wl_bind_msg(2, shm_name, "wl_shm", 1, 6));
+        setup.extend_from_slice(&wl_msg_u32s(4, 0, &[7])); // create_surface(7)
+        setup.extend_from_slice(&wl_msg_u32s(5, 0, &[3, 8])); // get_input_method(3, 8)
+        setup.extend_from_slice(&wl_msg_u32s(8, 4, &[9, 7])); // get_input_popup_surface(9, 7)
+        send_raw(&mut im_cli, &setup, &mut display, &mut state);
+
+        // Create 32x20 ARGB8888 wl_shm buffer filled with bright magenta (BGRA = [255, 0, 255, 255]).
+        let pop_w = 32_u32;
+        let pop_h = 20_u32;
+        let pop_stride = pop_w * 4;
+        let pop_bytes = (pop_stride * pop_h) as usize;
+        let mut shm_file: File = tempfile::tempfile().expect("ime shm tempfile");
+        let mut magenta = Vec::with_capacity(pop_bytes);
+        for _ in 0..(pop_w * pop_h) {
+            magenta.extend_from_slice(&[255_u8, 0, 255, 255]);
+        }
+        shm_file.write_all(&magenta).expect("write magenta");
+        shm_file.flush().expect("flush magenta");
+
+        // wl_shm(6)::create_pool(new_id = 10, fd, size)
+        let create_pool = wl_msg_u32s(6, 0, &[10, pop_bytes as u32]);
+        send_raw_with_fd(
+            &im_cli,
+            &create_pool,
+            shm_file.as_fd(),
+            &mut display,
+            &mut state,
+        );
+        // wl_shm_pool(10)::create_buffer(11, offset=0, w=32, h=20, stride=128, format=ARGB8888(0))
+        // wl_surface(7)::attach(11, 0, 0) + damage(0, 0, 32, 20) + commit()
+        let mut attach_commit = Vec::new();
+        attach_commit.extend_from_slice(&wl_msg_u32s(10, 0, &[11, 0, pop_w, pop_h, pop_stride, 0]));
+        attach_commit.extend_from_slice(&wl_msg_u32s(7, 1, &[11, 0, 0]));
+        attach_commit.extend_from_slice(&wl_msg_u32s(7, 2, &[0, 0, pop_w, pop_h]));
+        attach_commit.extend_from_slice(&wl_msg_u32s(7, 6, &[]));
+        send_raw(&mut im_cli, &attach_commit, &mut display, &mut state);
+
+        let visible_popups = state.ime.visible_popups();
+        assert_eq!(visible_popups.len(), 1);
+        assert_eq!(
+            (visible_popups[0].origin.x, visible_popups[0].origin.y),
+            (expected_x, expected_y),
+            "IME popup must anchor at cursor-relative origin"
+        );
+
+        // 3. Before mounting any shell panel, verify active IME popup pushes an OverlayBlocker
+        //    that immediately blocks Direct Scanout.
+        let scanout_caps = OutputScanoutCaps {
+            output_size: Size::new(out_w as i32, out_h as i32),
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            primary_plane_formats: Vec::new(),
+            supports_explicit_sync: false,
+            has_hardware_cursor: true,
+            has_ctm_color_override: false,
+            supports_async_flip: false,
+            tearing_policy: TearingPolicy::Off,
+        };
+        assert_eq!(
+            host.evaluate_output_scanout(&state, &scanout_caps),
+            DirectScanoutDecision::Composite {
+                reason: DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::ShellPanel
+                )
+            },
+            "active IME popup must push OverlayBlocker and drop out of Direct Scanout"
+        );
+
+        // 4. Mount a fullscreen solid-cyan `PanelLayer::Overlay` shell panel covering the entire
+        //    output so any Layer <= 8 content is occluded — only Layer 8.5 IME popup can appear
+        //    above it!
+        let (shell_conn, shell_queue, shell_client) = connect_mock_shell(&mut display, &mut state);
+        let shell_qh = shell_queue.handle();
+        let _overlay_panel = mount_mock_shell_panel(
+            &mut display,
+            &mut state,
+            &shell_conn,
+            &shell_qh,
+            &shell_client,
+            MockPanelSpec {
+                panel_key: "cyan-overlay-cover",
+                layer: PanelLayer::Overlay,
+                role: PanelRole::Panel,
+                geom: (0, 0, out_w, out_h),
+                bg: Color {
+                    r: 0.0,
+                    g: 0.85,
+                    b: 0.90,
+                    a: 1.0,
+                },
+                label: "",
+                glass: PanelGlassSpec {
+                    blur_px: 0,
+                    opacity_u8: 255,
+                },
+            },
+        );
+
+        let (target_tex, target_view) = create_offscreen_target(
+            panel_host.context(),
+            out_w,
+            out_h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+        let mut opts = StageBRenderOptions::display();
+        opts.include_cursor = false;
+        let _report = host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &target_view,
+                Some(&target_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                opts,
+            )
+            .expect("render unlocked frame with Overlay panel + Layer 8.5 IME popup");
+
+        let rgba = readback_texture_rgba(panel_host.context(), &target_tex, out_w, out_h)
+            .expect("readback unlocked IME frame");
+        let px_inside_ime = pixel_at(
+            &rgba,
+            out_w,
+            (expected_x + 12) as u32,
+            (expected_y + 10) as u32,
+        );
+        assert!(
+            px_inside_ime[0] >= 240 && px_inside_ime[1] <= 15 && px_inside_ime[2] >= 240,
+            "IME popup must composite ABOVE PanelLayer::Overlay at ({expected_x}, {expected_y}), got {px_inside_ime:?}"
+        );
+        let px_overlay_bg = pixel_at(&rgba, out_w, 4, 4);
+        assert!(
+            px_overlay_bg[0] <= 20 && px_overlay_bg[1] >= 200 && px_overlay_bg[2] >= 210,
+            "outside IME popup must show PanelLayer::Overlay cyan, got {px_overlay_bg:?}"
+        );
+
+        // 5. Single-window isolated capture MUST exclude the IME popup.
+        let mut isolated_opts = StageBRenderOptions::display();
+        isolated_opts.include_cursor = false;
+        isolated_opts.only_window = Some(win_id);
+        let _ = host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &target_view,
+                Some(&target_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                isolated_opts,
+            )
+            .expect("render isolated window frame");
+        let isolated_rgba = readback_texture_rgba(panel_host.context(), &target_tex, out_w, out_h)
+            .expect("readback isolated window frame");
+        let px_isolated = pixel_at(
+            &isolated_rgba,
+            out_w,
+            (expected_x + 12) as u32,
+            (expected_y + 10) as u32,
+        );
+        assert!(
+            !(px_isolated[0] >= 240 && px_isolated[1] <= 15 && px_isolated[2] >= 240),
+            "single-window isolated capture must NOT leak IME popup pixels, got {px_isolated:?}"
+        );
+
+        // 6. Lock session -> IME popup MUST be completely censored (solid opaque black).
+        state.dispatch(Action::LockSession);
+        assert!(state.core.is_locked());
+        let _ = host
+            .render_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &target_view,
+                Some(&target_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                (out_w, out_h),
+                opts,
+            )
+            .expect("render locked frame");
+        let locked_rgba = readback_texture_rgba(panel_host.context(), &target_tex, out_w, out_h)
+            .expect("readback locked frame");
+        let px_locked = pixel_at(
+            &locked_rgba,
+            out_w,
+            (expected_x + 12) as u32,
+            (expected_y + 10) as u32,
+        );
+        assert_eq!(
+            px_locked,
+            [0, 0, 0, 255],
+            "locked frame must censor IME popup completely to opaque black"
+        );
+    }
+
+    #[test]
+    fn hidpi_software_cursor_renders_at_logical_extents_and_updates_pixels_after_generation_bump() {
+        use super::OutputRenderTargetSpec;
+
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        struct SyntheticXcursorFrame {
+            nominal: u32,
+            w: u32,
+            h: u32,
+            xhot: u32,
+            yhot: u32,
+            bgra: [u8; 4],
+        }
+
+        let build_xcursor = |frames: &[SyntheticXcursorFrame]| -> Vec<u8> {
+            const XCURSOR_IMAGE_TYPE: u32 = 0xfffd_0002;
+            let ntoc = u32::try_from(frames.len()).expect("ntoc");
+            let mut out = Vec::new();
+            out.extend_from_slice(b"Xcur");
+            out.extend_from_slice(&16_u32.to_le_bytes());
+            out.extend_from_slice(&0x0001_0000_u32.to_le_bytes());
+            out.extend_from_slice(&ntoc.to_le_bytes());
+            let toc_start = out.len();
+            out.resize(toc_start + frames.len() * 12, 0);
+            for (i, frame) in frames.iter().enumerate() {
+                let pos = u32::try_from(out.len()).expect("pos");
+                let off = toc_start + i * 12;
+                out[off..off + 4].copy_from_slice(&XCURSOR_IMAGE_TYPE.to_le_bytes());
+                out[off + 4..off + 8].copy_from_slice(&frame.nominal.to_le_bytes());
+                out[off + 8..off + 12].copy_from_slice(&pos.to_le_bytes());
+                out.extend_from_slice(&36_u32.to_le_bytes());
+                out.extend_from_slice(&XCURSOR_IMAGE_TYPE.to_le_bytes());
+                out.extend_from_slice(&frame.nominal.to_le_bytes());
+                out.extend_from_slice(&1_u32.to_le_bytes());
+                out.extend_from_slice(&frame.w.to_le_bytes());
+                out.extend_from_slice(&frame.h.to_le_bytes());
+                out.extend_from_slice(&frame.xhot.to_le_bytes());
+                out.extend_from_slice(&frame.yhot.to_le_bytes());
+                out.extend_from_slice(&50_u32.to_le_bytes());
+                for _ in 0..(frame.w * frame.h) {
+                    out.extend_from_slice(&frame.bgra);
+                }
+            }
+            out
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let red_dir = tmp.path().join("theme_red").join("cursors");
+        let blue_dir = tmp.path().join("theme_blue").join("cursors");
+        std::fs::create_dir_all(&red_dir).expect("mkdir theme_red");
+        std::fs::create_dir_all(&blue_dir).expect("mkdir theme_blue");
+
+        // `theme_red`: 24px = solid RED (BGRA=[0,0,255,255], hotspot=(4,4)),
+        //              48px = solid GREEN (BGRA=[0,255,0,255], hotspot=(8,8)).
+        std::fs::write(
+            red_dir.join("default"),
+            build_xcursor(&[
+                SyntheticXcursorFrame {
+                    nominal: 24,
+                    w: 24,
+                    h: 24,
+                    xhot: 4,
+                    yhot: 4,
+                    bgra: [0, 0, 255, 255],
+                },
+                SyntheticXcursorFrame {
+                    nominal: 48,
+                    w: 48,
+                    h: 48,
+                    xhot: 8,
+                    yhot: 8,
+                    bgra: [0, 255, 0, 255],
+                },
+            ]),
+        )
+        .expect("write theme_red");
+        // `theme_blue`: 24px = solid BLUE (BGRA=[255,0,0,255], hotspot=(4,4)),
+        //               48px = solid YELLOW (BGRA=[0,255,255,255], hotspot=(8,8)).
+        std::fs::write(
+            blue_dir.join("default"),
+            build_xcursor(&[
+                SyntheticXcursorFrame {
+                    nominal: 24,
+                    w: 24,
+                    h: 24,
+                    xhot: 4,
+                    yhot: 4,
+                    bgra: [255, 0, 0, 255],
+                },
+                SyntheticXcursorFrame {
+                    nominal: 48,
+                    w: 48,
+                    h: 48,
+                    xhot: 8,
+                    yhot: 8,
+                    bgra: [0, 255, 255, 255],
+                },
+            ]),
+        )
+        .expect("write theme_blue");
+
+        let mut dark_tokens = SemanticTokens::dark_default();
+        dark_tokens.surface.base = Rgba::from_rgb8(10, 10, 10);
+        dark_tokens.wallpaper = None;
+
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-hidpi-cursor-pixel-test".to_owned(),
+            Size::new(96, 96),
+            true,
+            None,
+            None,
+            None,
+            kylver_tokens::ThemeStore::new(dark_tokens),
+        )
+        .expect("init state");
+        state.headless_mode = true;
+        let _ = state
+            .update_input_override(|ov| {
+                let cursor = ov.cursor.get_or_insert_with(Default::default);
+                cursor.theme = Some("theme_red".to_owned());
+                cursor.size = Some(24);
+            })
+            .expect("set theme_red");
+        state.pointer_location = Point::from((32.0, 32.0));
+
+        host.set_cursor_theme_cache_for_test(CursorThemeCache::new(
+            "theme_red".to_owned(),
+            24,
+            vec![tmp.path().to_path_buf()],
+        ));
+
+        let (tex_1x, view_1x) = create_offscreen_target(
+            panel_host.context(),
+            96,
+            96,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let (tex_2x, view_2x) = create_offscreen_target(
+            panel_host.context(),
+            192,
+            192,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+
+        let spec_1x = OutputRenderTargetSpec {
+            output_id: OutputId::DEFAULT,
+            logical_rect: Rect::new(0.0, 0.0, 96.0, 96.0),
+            physical_size: (96, 96),
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            mirror_source: None,
+            color_matrix: None,
+        };
+        let spec_2x = OutputRenderTargetSpec {
+            output_id: OutputId::DEFAULT,
+            logical_rect: Rect::new(0.0, 0.0, 96.0, 96.0),
+            physical_size: (192, 192),
+            scale: 2.0,
+            transform: OutputTransform::Normal,
+            mirror_source: None,
+            color_matrix: None,
+        };
+        let mut opts = StageBRenderOptions::display();
+        opts.include_cursor = true;
+
+        // 1. Render at 1.0x -> logical cursor rect is [28..52, 28..52], solid RED.
+        let _ = host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &view_1x,
+                Some(&tex_1x),
+                wgpu::TextureFormat::Rgba8Unorm,
+                spec_1x,
+                opts,
+            )
+            .expect("render 1x cursor");
+        let rgba_1x =
+            readback_texture_rgba(panel_host.context(), &tex_1x, 96, 96).expect("readback 1x");
+        assert_eq!(pixel_at(&rgba_1x, 96, 40, 40), [255, 0, 0, 255]);
+        assert_eq!(
+            pixel_at(&rgba_1x, 96, 26, 40),
+            [10, 10, 10, 255],
+            "left of logical hotspot offset must stay background"
+        );
+        assert_eq!(
+            pixel_at(&rgba_1x, 96, 54, 40),
+            [10, 10, 10, 255],
+            "right of logical 24px cursor extent must stay background"
+        );
+
+        // 2. Render at 2.0x -> logical cursor rect is STILL [28..52, 28..52] = physical
+        //    [56..104, 56..104], sampling the native 48x48 GREEN HiDPI XCursor frame!
+        let _ = host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &view_2x,
+                Some(&tex_2x),
+                wgpu::TextureFormat::Rgba8Unorm,
+                spec_2x,
+                opts,
+            )
+            .expect("render 2x cursor");
+        let rgba_2x =
+            readback_texture_rgba(panel_host.context(), &tex_2x, 192, 192).expect("readback 2x");
+        assert_eq!(
+            pixel_at(&rgba_2x, 192, 80, 80),
+            [0, 255, 0, 255],
+            "2.0x output must upload and sample the native 48px HiDPI sprite"
+        );
+        assert_eq!(
+            pixel_at(&rgba_2x, 192, 52, 80),
+            [10, 10, 10, 255],
+            "2.0x cursor must preserve exact logical hotspot bounds (left edge at phys 56)"
+        );
+        assert_eq!(
+            pixel_at(&rgba_2x, 192, 108, 80),
+            [10, 10, 10, 255],
+            "2.0x cursor must preserve exact 24px logical width (right edge at phys 104)"
+        );
+
+        // 3. Bump cursor_generation via `update_input_override` -> switch to `theme_blue`!
+        let gen_before = state.cursor_generation();
+        let _ = state
+            .update_input_override(|ov| {
+                ov.cursor.get_or_insert_with(Default::default).theme =
+                    Some("theme_blue".to_owned());
+            })
+            .expect("switch to theme_blue");
+        assert!(state.cursor_generation() > gen_before);
+
+        // 2.0x render must now sample `theme_blue` 48px YELLOW frame!
+        let _ = host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &view_2x,
+                Some(&tex_2x),
+                wgpu::TextureFormat::Rgba8Unorm,
+                spec_2x,
+                opts,
+            )
+            .expect("render reloaded 2x cursor");
+        let rgba_2x_reloaded = readback_texture_rgba(panel_host.context(), &tex_2x, 192, 192)
+            .expect("readback reloaded 2x");
+        assert_eq!(
+            pixel_at(&rgba_2x_reloaded, 192, 80, 80),
+            [255, 255, 0, 255],
+            "cursor_generation bump must reload theme and update rendered 2.0x pixels"
+        );
+
+        // 1.0x render must now sample `theme_blue` 24px BLUE frame!
+        let _ = host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &view_1x,
+                Some(&tex_1x),
+                wgpu::TextureFormat::Rgba8Unorm,
+                spec_1x,
+                opts,
+            )
+            .expect("render reloaded 1x cursor");
+        let rgba_1x_reloaded = readback_texture_rgba(panel_host.context(), &tex_1x, 96, 96)
+            .expect("readback reloaded 1x");
+        assert_eq!(
+            pixel_at(&rgba_1x_reloaded, 96, 40, 40),
+            [0, 0, 255, 255],
+            "cursor_generation bump must reload theme and update rendered 1.0x pixels"
         );
     }
 }

@@ -22,8 +22,11 @@ use kylver_ssd::SsdNegotiationPolicy;
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Device,
-        DeviceCapability, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, Keycode,
-        PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent, UnusedEvent,
+        DeviceCapability, Event, GestureBeginEvent, GestureEndEvent, GesturePinchBeginEvent,
+        GesturePinchEndEvent, GesturePinchUpdateEvent, InputBackend, InputEvent, KeyState,
+        KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent,
+        PointerMotionAbsoluteEvent, TouchCancelEvent, TouchDownEvent, TouchEvent, TouchFrameEvent,
+        TouchMotionEvent, TouchSlot, TouchUpEvent, UnusedEvent,
     },
     desktop::PopupManager,
     reexports::{
@@ -35,7 +38,7 @@ use tracing::{debug, info, warn};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
-    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{ElementState, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{NativeKeyCode, PhysicalKey},
     platform::{
@@ -114,7 +117,10 @@ impl Device for NestedInputDevice {
     fn has_capability(&self, capability: DeviceCapability) -> bool {
         matches!(
             capability,
-            DeviceCapability::Keyboard | DeviceCapability::Pointer
+            DeviceCapability::Keyboard
+                | DeviceCapability::Pointer
+                | DeviceCapability::Touch
+                | DeviceCapability::Gesture
         )
     }
 
@@ -282,6 +288,207 @@ impl PointerAxisEvent<NestedInputBackend> for NestedPointerAxisEvent {
     }
 }
 
+/// Translated touch down or touch motion event for [`NestedInputBackend`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NestedTouchPositionEvent {
+    time_us: u64,
+    slot: TouchSlot,
+    normalized_x: f64,
+    normalized_y: f64,
+    phys_x: f64,
+    phys_y: f64,
+}
+
+impl Event<NestedInputBackend> for NestedTouchPositionEvent {
+    fn time(&self) -> u64 {
+        self.time_us
+    }
+
+    fn device(&self) -> NestedInputDevice {
+        NestedInputDevice
+    }
+}
+
+impl TouchEvent<NestedInputBackend> for NestedTouchPositionEvent {
+    fn slot(&self) -> TouchSlot {
+        self.slot
+    }
+}
+
+impl AbsolutePositionEvent<NestedInputBackend> for NestedTouchPositionEvent {
+    fn x(&self) -> f64 {
+        self.phys_x
+    }
+
+    fn y(&self) -> f64 {
+        self.phys_y
+    }
+
+    fn x_transformed(&self, width: i32) -> f64 {
+        (self.normalized_x * f64::from(width.max(0))).max(0.0)
+    }
+
+    fn y_transformed(&self, height: i32) -> f64 {
+        (self.normalized_y * f64::from(height.max(0))).max(0.0)
+    }
+}
+
+impl TouchDownEvent<NestedInputBackend> for NestedTouchPositionEvent {}
+impl TouchMotionEvent<NestedInputBackend> for NestedTouchPositionEvent {}
+
+/// Translated touch contact release event for [`NestedInputBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NestedTouchUpEvent {
+    time_us: u64,
+    slot: TouchSlot,
+}
+
+impl Event<NestedInputBackend> for NestedTouchUpEvent {
+    fn time(&self) -> u64 {
+        self.time_us
+    }
+
+    fn device(&self) -> NestedInputDevice {
+        NestedInputDevice
+    }
+}
+
+impl TouchEvent<NestedInputBackend> for NestedTouchUpEvent {
+    fn slot(&self) -> TouchSlot {
+        self.slot
+    }
+}
+
+impl TouchUpEvent<NestedInputBackend> for NestedTouchUpEvent {}
+
+/// Translated touch cancellation event for [`NestedInputBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NestedTouchCancelEvent {
+    time_us: u64,
+    slot: TouchSlot,
+}
+
+impl Event<NestedInputBackend> for NestedTouchCancelEvent {
+    fn time(&self) -> u64 {
+        self.time_us
+    }
+
+    fn device(&self) -> NestedInputDevice {
+        NestedInputDevice
+    }
+}
+
+impl TouchEvent<NestedInputBackend> for NestedTouchCancelEvent {
+    fn slot(&self) -> TouchSlot {
+        self.slot
+    }
+}
+
+impl TouchCancelEvent<NestedInputBackend> for NestedTouchCancelEvent {}
+
+/// Translated touch frame terminator event for [`NestedInputBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NestedTouchFrameEvent {
+    time_us: u64,
+}
+
+impl Event<NestedInputBackend> for NestedTouchFrameEvent {
+    fn time(&self) -> u64 {
+        self.time_us
+    }
+
+    fn device(&self) -> NestedInputDevice {
+        NestedInputDevice
+    }
+}
+
+impl TouchFrameEvent<NestedInputBackend> for NestedTouchFrameEvent {}
+
+/// Translated pinch-gesture begin event for [`NestedInputBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NestedGesturePinchBeginEvent {
+    time_us: u64,
+    fingers: u32,
+}
+
+impl Event<NestedInputBackend> for NestedGesturePinchBeginEvent {
+    fn time(&self) -> u64 {
+        self.time_us
+    }
+
+    fn device(&self) -> NestedInputDevice {
+        NestedInputDevice
+    }
+}
+
+impl GestureBeginEvent<NestedInputBackend> for NestedGesturePinchBeginEvent {
+    fn fingers(&self) -> u32 {
+        self.fingers
+    }
+}
+
+impl GesturePinchBeginEvent<NestedInputBackend> for NestedGesturePinchBeginEvent {}
+
+/// Translated pinch-gesture update event for [`NestedInputBackend`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NestedGesturePinchUpdateEvent {
+    time_us: u64,
+    scale: f64,
+}
+
+impl Event<NestedInputBackend> for NestedGesturePinchUpdateEvent {
+    fn time(&self) -> u64 {
+        self.time_us
+    }
+
+    fn device(&self) -> NestedInputDevice {
+        NestedInputDevice
+    }
+}
+
+impl GesturePinchUpdateEvent<NestedInputBackend> for NestedGesturePinchUpdateEvent {
+    fn delta_x(&self) -> f64 {
+        0.0
+    }
+
+    fn delta_y(&self) -> f64 {
+        0.0
+    }
+
+    fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    fn rotation(&self) -> f64 {
+        0.0
+    }
+}
+
+/// Translated pinch-gesture end/cancel event for [`NestedInputBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NestedGesturePinchEndEvent {
+    time_us: u64,
+    cancelled: bool,
+}
+
+impl Event<NestedInputBackend> for NestedGesturePinchEndEvent {
+    fn time(&self) -> u64 {
+        self.time_us
+    }
+
+    fn device(&self) -> NestedInputDevice {
+        NestedInputDevice
+    }
+}
+
+impl GestureEndEvent<NestedInputBackend> for NestedGesturePinchEndEvent {
+    fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+}
+
+impl GesturePinchEndEvent<NestedInputBackend> for NestedGesturePinchEndEvent {}
+
 impl InputBackend for NestedInputBackend {
     type Device = NestedInputDevice;
     type KeyboardKeyEvent = NestedKeyboardEvent;
@@ -293,17 +500,17 @@ impl InputBackend for NestedInputBackend {
     type GestureSwipeBeginEvent = UnusedEvent;
     type GestureSwipeUpdateEvent = UnusedEvent;
     type GestureSwipeEndEvent = UnusedEvent;
-    type GesturePinchBeginEvent = UnusedEvent;
-    type GesturePinchUpdateEvent = UnusedEvent;
-    type GesturePinchEndEvent = UnusedEvent;
+    type GesturePinchBeginEvent = NestedGesturePinchBeginEvent;
+    type GesturePinchUpdateEvent = NestedGesturePinchUpdateEvent;
+    type GesturePinchEndEvent = NestedGesturePinchEndEvent;
     type GestureHoldBeginEvent = UnusedEvent;
     type GestureHoldEndEvent = UnusedEvent;
 
-    type TouchDownEvent = UnusedEvent;
-    type TouchUpEvent = UnusedEvent;
-    type TouchMotionEvent = UnusedEvent;
-    type TouchCancelEvent = UnusedEvent;
-    type TouchFrameEvent = UnusedEvent;
+    type TouchDownEvent = NestedTouchPositionEvent;
+    type TouchUpEvent = NestedTouchUpEvent;
+    type TouchMotionEvent = NestedTouchPositionEvent;
+    type TouchCancelEvent = NestedTouchCancelEvent;
+    type TouchFrameEvent = NestedTouchFrameEvent;
 
     type TabletToolAxisEvent = UnusedEvent;
     type TabletToolProximityEvent = UnusedEvent;
@@ -780,6 +987,12 @@ const fn map_element_state_to_button(state: ElementState) -> ButtonState {
     }
 }
 
+/// Maps a `winit` touch finger identifier (`u64`) to a Smithay [`TouchSlot`].
+#[must_use]
+pub fn winit_touch_id_to_slot(id: u64) -> TouchSlot {
+    TouchSlot::from(Some((id & (u32::MAX as u64)) as u32))
+}
+
 /// Stateful, display-independent adapter translating `winit::event::WindowEvent`s into
 /// [`NestedEvent`]s suitable for [`KylverState::handle_input_event`].
 #[derive(Debug, Clone)]
@@ -788,6 +1001,8 @@ pub struct NestedInputAdapter {
     window_height: u32,
     is_x11: bool,
     key_counter: u32,
+    pinch_scale: f64,
+    pinch_active: bool,
 }
 
 impl NestedInputAdapter {
@@ -800,6 +1015,8 @@ impl NestedInputAdapter {
             window_height: height,
             is_x11,
             key_counter: 0,
+            pinch_scale: 1.0,
+            pinch_active: false,
         }
     }
 
@@ -835,7 +1052,13 @@ impl NestedInputAdapter {
             }
             WindowEvent::RedrawRequested => Some(NestedEvent::RedrawRequested),
             WindowEvent::CloseRequested => Some(NestedEvent::CloseRequested),
-            WindowEvent::Focused(focused) => Some(NestedEvent::FocusChanged(*focused)),
+            WindowEvent::Focused(focused) => {
+                if !*focused {
+                    self.pinch_scale = 1.0;
+                    self.pinch_active = false;
+                }
+                Some(NestedEvent::FocusChanged(*focused))
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,
@@ -855,6 +1078,10 @@ impl NestedInputAdapter {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 Some(self.translate_mouse_wheel(*delta, time_us))
+            }
+            WindowEvent::Touch(touch) => Some(self.translate_touch(*touch, time_us)),
+            WindowEvent::PinchGesture { delta, phase, .. } => {
+                Some(self.translate_pinch_gesture(*delta, *phase, time_us))
             }
             _ => None,
         }
@@ -965,6 +1192,135 @@ impl NestedInputAdapter {
         NestedEvent::Input(InputEvent::PointerAxis {
             event: NestedPointerAxisEvent { time_us, delta },
         })
+    }
+
+    /// Translates a `winit` [`Touch`] event (`Started`, `Moved`, `Ended`, `Cancelled`) into the
+    /// corresponding [`InputEvent::TouchDown`] / [`InputEvent::TouchMotion`] /
+    /// [`InputEvent::TouchUp`] / [`InputEvent::TouchCancel`] event.
+    #[must_use]
+    pub fn translate_touch(&self, touch: Touch, time_us: u64) -> NestedEvent {
+        self.translate_touch_parts(touch.id, touch.phase, touch.location, time_us)
+    }
+
+    /// Translates raw touch components `(id, phase, location, time_us)` into a [`NestedEvent`]
+    /// (usable both from live `winit::event::WindowEvent::Touch` and deterministic unit tests).
+    #[must_use]
+    pub fn translate_touch_parts(
+        &self,
+        id: u64,
+        phase: TouchPhase,
+        location: PhysicalPosition<f64>,
+        time_us: u64,
+    ) -> NestedEvent {
+        let slot = winit_touch_id_to_slot(id);
+        let phys_x = if location.x.is_finite() {
+            location.x
+        } else {
+            0.0
+        };
+        let phys_y = if location.y.is_finite() {
+            location.y
+        } else {
+            0.0
+        };
+        let normalized_x = if self.window_width > 0 {
+            (phys_x / f64::from(self.window_width)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let normalized_y = if self.window_height > 0 {
+            (phys_y / f64::from(self.window_height)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        match phase {
+            TouchPhase::Started => NestedEvent::Input(InputEvent::TouchDown {
+                event: NestedTouchPositionEvent {
+                    time_us,
+                    slot,
+                    normalized_x,
+                    normalized_y,
+                    phys_x,
+                    phys_y,
+                },
+            }),
+            TouchPhase::Moved => NestedEvent::Input(InputEvent::TouchMotion {
+                event: NestedTouchPositionEvent {
+                    time_us,
+                    slot,
+                    normalized_x,
+                    normalized_y,
+                    phys_x,
+                    phys_y,
+                },
+            }),
+            TouchPhase::Ended => NestedEvent::Input(InputEvent::TouchUp {
+                event: NestedTouchUpEvent { time_us, slot },
+            }),
+            TouchPhase::Cancelled => NestedEvent::Input(InputEvent::TouchCancel {
+                event: NestedTouchCancelEvent { time_us, slot },
+            }),
+        }
+    }
+
+    /// Translates a `winit` `WindowEvent::PinchGesture` (`delta`, `phase`) into the corresponding
+    /// [`InputEvent::GesturePinchBegin`] / [`InputEvent::GesturePinchUpdate`] /
+    /// [`InputEvent::GesturePinchEnd`] event, accumulating `delta` into a strictly positive
+    /// Wayland pinch scale factor (`0.01..=100.0`) and guarding against `NaN`/infinite deltas.
+    #[must_use]
+    pub fn translate_pinch_gesture(
+        &mut self,
+        delta: f64,
+        phase: TouchPhase,
+        time_us: u64,
+    ) -> NestedEvent {
+        match phase {
+            TouchPhase::Started => {
+                self.pinch_scale = 1.0;
+                self.pinch_active = true;
+                NestedEvent::Input(InputEvent::GesturePinchBegin {
+                    event: NestedGesturePinchBeginEvent {
+                        time_us,
+                        fingers: 2,
+                    },
+                })
+            }
+            TouchPhase::Moved => {
+                if !self.pinch_active {
+                    self.pinch_scale = 1.0;
+                    self.pinch_active = true;
+                }
+                if delta.is_finite() {
+                    self.pinch_scale = (self.pinch_scale + delta).clamp(0.01, 100.0);
+                }
+                NestedEvent::Input(InputEvent::GesturePinchUpdate {
+                    event: NestedGesturePinchUpdateEvent {
+                        time_us,
+                        scale: self.pinch_scale,
+                    },
+                })
+            }
+            TouchPhase::Ended => {
+                self.pinch_scale = 1.0;
+                self.pinch_active = false;
+                NestedEvent::Input(InputEvent::GesturePinchEnd {
+                    event: NestedGesturePinchEndEvent {
+                        time_us,
+                        cancelled: false,
+                    },
+                })
+            }
+            TouchPhase::Cancelled => {
+                self.pinch_scale = 1.0;
+                self.pinch_active = false;
+                NestedEvent::Input(InputEvent::GesturePinchEnd {
+                    event: NestedGesturePinchEndEvent {
+                        time_us,
+                        cancelled: true,
+                    },
+                })
+            }
+        }
     }
 }
 
@@ -1158,9 +1514,17 @@ pub fn apply_nested_event_with_dpms(
                     };
                     (wake_kind, None, btn_state == ButtonState::Released)
                 }
-                InputEvent::PointerMotionAbsolute { .. } | InputEvent::PointerAxis { .. } => {
-                    (InputWakeKind::Pointer, None, false)
+                InputEvent::PointerMotionAbsolute { .. }
+                | InputEvent::PointerAxis { .. }
+                | InputEvent::GesturePinchBegin { .. }
+                | InputEvent::GesturePinchUpdate { .. } => (InputWakeKind::Pointer, None, false),
+                InputEvent::TouchDown { .. } | InputEvent::TouchMotion { .. } => {
+                    (InputWakeKind::Touch, None, false)
                 }
+                InputEvent::TouchUp { .. }
+                | InputEvent::TouchCancel { .. }
+                | InputEvent::TouchFrame { .. }
+                | InputEvent::GesturePinchEnd { .. } => (InputWakeKind::Other, None, true),
                 _ => (InputWakeKind::Other, None, false),
             };
 
@@ -1182,22 +1546,32 @@ pub fn apply_nested_event_with_dpms(
                 } else {
                     // Never wake DPMS on `KeyState::Released`, `ButtonState::Released`, or
                     // non-wake hardware keys (`KEY_POWER`). Still forward non-swallowed releases
-                    // so held modifiers/buttons release cleanly without triggering a redraw.
+                    // so held modifiers/buttons/touches/gestures release cleanly without triggering
+                    // a redraw.
                     if is_release {
-                        if let InputEvent::PointerButton { event } = input {
-                            let button_code = event.button_code();
-                            if ssd_buttons.take_consumed(button_code) {
-                                outcome.ssd_consumed = true;
-                                if state.core.active_grab().is_some() {
-                                    state.dispatch(Action::EndGrab);
+                        match input {
+                            InputEvent::PointerButton { event } => {
+                                let button_code = event.button_code();
+                                if ssd_buttons.take_consumed(button_code) {
+                                    outcome.ssd_consumed = true;
+                                    if state.core.active_grab().is_some() {
+                                        state.dispatch(Action::EndGrab);
+                                    }
+                                } else {
+                                    state.handle_input_event::<NestedInputBackend>(
+                                        InputEvent::PointerButton { event },
+                                    );
                                 }
-                            } else {
-                                state.handle_input_event::<NestedInputBackend>(
-                                    InputEvent::PointerButton { event },
-                                );
                             }
-                        } else {
-                            state.handle_input_event::<NestedInputBackend>(input);
+                            InputEvent::TouchUp { event } => {
+                                state.handle_input_event::<NestedInputBackend>(
+                                    InputEvent::TouchUp { event },
+                                );
+                                state.handle_touch_frame();
+                            }
+                            other => {
+                                state.handle_input_event::<NestedInputBackend>(other);
+                            }
                         }
                     }
                     return outcome;
@@ -1271,6 +1645,12 @@ pub fn apply_nested_event_with_dpms(
                     state.handle_input_event::<NestedInputBackend>(InputEvent::PointerButton {
                         event,
                     });
+                }
+                other @ (InputEvent::TouchDown { .. }
+                | InputEvent::TouchMotion { .. }
+                | InputEvent::TouchUp { .. }) => {
+                    state.handle_input_event::<NestedInputBackend>(other);
+                    state.handle_touch_frame();
                 }
                 other => {
                     state.handle_input_event::<NestedInputBackend>(other);
@@ -1722,6 +2102,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         config.settings_socket_path.clone(),
     )?;
     let _ = apply_nested_scale_120(&mut state, initial_scale_120);
+    let _ = scene.sync_cursor_generation(&state);
 
     let dmabuf_advertised = sync_vulkan_protocols(&mut state, panel_host.context());
 
@@ -2029,6 +2410,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 .take_night_light_resume_needed()
                 .is_empty()
             {
+                needs_redraw = true;
+            }
+
+            if scene.sync_cursor_generation(&state) {
+                window.set_cursor(map_ssd_cursor_icon(scene.ssd_hover.cursor_icon()));
                 needs_redraw = true;
             }
 
@@ -4038,5 +4424,583 @@ mod tests {
             ),
             Duration::from_millis(5)
         );
+    }
+
+    #[test]
+    fn nested_adapter_translates_touch_phases_and_pinch_gestures_with_nan_safety() {
+        use smithay::backend::input::{
+            AbsolutePositionEvent, GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent,
+            TouchEvent,
+        };
+        use winit::event::TouchPhase;
+
+        let mut adapter = NestedInputAdapter::new(1000, 500, false);
+
+        // Touch Started -> TouchDown with normalized coordinates and slot mapping.
+        let down = adapter.translate_touch_parts(
+            7,
+            TouchPhase::Started,
+            PhysicalPosition::new(250.0, 125.0),
+            10_000,
+        );
+        match down {
+            NestedEvent::Input(InputEvent::TouchDown { event }) => {
+                assert_eq!(event.slot(), winit_touch_id_to_slot(7));
+                assert!((event.x_transformed(1000) - 250.0).abs() < 1e-6);
+                assert!((event.y_transformed(500) - 125.0).abs() < 1e-6);
+            }
+            other => panic!("expected TouchDown, got {other:?}"),
+        }
+
+        // Touch Moved with NaN coordinates sanitizes to (0.0, 0.0).
+        let moved = adapter.translate_touch_parts(
+            7,
+            TouchPhase::Moved,
+            PhysicalPosition::new(f64::NAN, 250.0),
+            20_000,
+        );
+        match moved {
+            NestedEvent::Input(InputEvent::TouchMotion { event }) => {
+                assert_eq!(event.slot(), winit_touch_id_to_slot(7));
+                assert!((event.x_transformed(1000) - 0.0).abs() < 1e-6);
+                assert!((event.y_transformed(500) - 250.0).abs() < 1e-6);
+            }
+            other => panic!("expected TouchMotion, got {other:?}"),
+        }
+
+        // Touch Ended -> TouchUp, Cancelled -> TouchCancel.
+        match adapter.translate_touch_parts(
+            7,
+            TouchPhase::Ended,
+            PhysicalPosition::new(250.0, 250.0),
+            30_000,
+        ) {
+            NestedEvent::Input(InputEvent::TouchUp { event }) => {
+                assert_eq!(event.slot(), winit_touch_id_to_slot(7));
+            }
+            other => panic!("expected TouchUp, got {other:?}"),
+        }
+        match adapter.translate_touch_parts(
+            9,
+            TouchPhase::Cancelled,
+            PhysicalPosition::new(0.0, 0.0),
+            40_000,
+        ) {
+            NestedEvent::Input(InputEvent::TouchCancel { event }) => {
+                assert_eq!(event.slot(), winit_touch_id_to_slot(9));
+            }
+            other => panic!("expected TouchCancel, got {other:?}"),
+        }
+
+        // PinchGesture: Started -> Moved(+0.25) -> Moved(NaN ignored) -> Moved(-5.0 clamped) -> Cancelled.
+        match adapter.translate_pinch_gesture(0.0, TouchPhase::Started, 50_000) {
+            NestedEvent::Input(InputEvent::GesturePinchBegin { event }) => {
+                assert_eq!(event.fingers(), 2);
+            }
+            other => panic!("expected GesturePinchBegin, got {other:?}"),
+        }
+        match adapter.translate_pinch_gesture(0.25, TouchPhase::Moved, 60_000) {
+            NestedEvent::Input(InputEvent::GesturePinchUpdate { event }) => {
+                assert!((event.scale() - 1.25).abs() < 1e-6);
+            }
+            other => panic!("expected GesturePinchUpdate, got {other:?}"),
+        }
+        match adapter.translate_pinch_gesture(f64::NAN, TouchPhase::Moved, 70_000) {
+            NestedEvent::Input(InputEvent::GesturePinchUpdate { event }) => {
+                assert!((event.scale() - 1.25).abs() < 1e-6);
+            }
+            other => panic!("expected GesturePinchUpdate after NaN, got {other:?}"),
+        }
+        match adapter.translate_pinch_gesture(-5.0, TouchPhase::Moved, 80_000) {
+            NestedEvent::Input(InputEvent::GesturePinchUpdate { event }) => {
+                assert!((event.scale() - 0.01).abs() < 1e-6);
+            }
+            other => panic!("expected clamped GesturePinchUpdate, got {other:?}"),
+        }
+        match adapter.translate_pinch_gesture(0.0, TouchPhase::Cancelled, 90_000) {
+            NestedEvent::Input(InputEvent::GesturePinchEnd { event }) => {
+                assert!(event.cancelled());
+            }
+            other => panic!("expected cancelled GesturePinchEnd, got {other:?}"),
+        }
+        // Subsequent pinch starts fresh at scale 1.0 + 0.5 = 1.5 and ends uncancelled.
+        let _ = adapter.translate_pinch_gesture(0.0, TouchPhase::Started, 100_000);
+        match adapter.translate_pinch_gesture(0.5, TouchPhase::Moved, 110_000) {
+            NestedEvent::Input(InputEvent::GesturePinchUpdate { event }) => {
+                assert!((event.scale() - 1.5).abs() < 1e-6);
+            }
+            other => panic!("expected reset GesturePinchUpdate, got {other:?}"),
+        }
+        match adapter.translate_pinch_gesture(0.0, TouchPhase::Ended, 120_000) {
+            NestedEvent::Input(InputEvent::GesturePinchEnd { event }) => {
+                assert!(!event.cancelled());
+            }
+            other => panic!("expected uncancelled GesturePinchEnd, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_touch_and_pinch_honor_dpms_wake_lockscreen_and_wl_touch_framing() {
+        use std::os::unix::net::UnixStream;
+
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle, WEnum,
+            protocol::{
+                wl_compositor::WlCompositor,
+                wl_pointer::{self, WlPointer},
+                wl_registry::{self, WlRegistry},
+                wl_seat::{self, WlSeat},
+                wl_surface::WlSurface,
+                wl_touch::{self, WlTouch},
+            },
+        };
+        use wayland_protocols::{
+            wp::pointer_gestures::zv1::client::{
+                zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1},
+                zwp_pointer_gestures_v1::{self, ZwpPointerGesturesV1},
+            },
+            xdg::shell::client::{
+                xdg_surface::{self, XdgSurface},
+                xdg_toplevel::{self, XdgToplevel},
+                xdg_wm_base::{self, XdgWmBase},
+            },
+        };
+        use winit::event::TouchPhase;
+
+        use crate::state::ClientState;
+
+        #[derive(Default)]
+        struct TestClient {
+            compositor: Option<WlCompositor>,
+            wm_base: Option<XdgWmBase>,
+            seat: Option<WlSeat>,
+            pointer: Option<WlPointer>,
+            touch: Option<WlTouch>,
+            gestures: Option<ZwpPointerGesturesV1>,
+            pinch: Option<ZwpPointerGesturePinchV1>,
+            touch_downs: usize,
+            touch_ups: usize,
+            touch_frames: usize,
+            pinch_begins: usize,
+            pinch_scales: Vec<f64>,
+            pinch_ends: Vec<i32>,
+        }
+
+        impl Dispatch<WlRegistry, ()> for TestClient {
+            fn event(
+                st: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            st.compositor =
+                                Some(reg.bind::<WlCompositor, _, _>(name, version.min(5), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            st.wm_base =
+                                Some(reg.bind::<XdgWmBase, _, _>(name, version.min(3), qh, ()));
+                        }
+                        "wl_seat" => {
+                            st.seat = Some(reg.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
+                        }
+                        "zwp_pointer_gestures_v1" => {
+                            st.gestures = Some(reg.bind::<ZwpPointerGesturesV1, _, _>(
+                                name,
+                                version.min(3),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wayland_client::protocol::wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                wm: &XdgWmBase,
+                ev: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                xdg: &XdgSurface,
+                ev: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSeat, ()> for TestClient {
+            fn event(
+                st: &mut Self,
+                seat: &WlSeat,
+                ev: wl_seat::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(caps),
+                } = ev
+                {
+                    if caps.contains(wl_seat::Capability::Pointer) && st.pointer.is_none() {
+                        st.pointer = Some(seat.get_pointer(qh, ()));
+                    }
+                    if caps.contains(wl_seat::Capability::Touch) && st.touch.is_none() {
+                        st.touch = Some(seat.get_touch(qh, ()));
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlPointer, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlPointer,
+                _: wl_pointer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlTouch, ()> for TestClient {
+            fn event(
+                st: &mut Self,
+                _: &WlTouch,
+                ev: wl_touch::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    wl_touch::Event::Down { .. } => st.touch_downs += 1,
+                    wl_touch::Event::Up { .. } => st.touch_ups += 1,
+                    wl_touch::Event::Frame => st.touch_frames += 1,
+                    _ => {}
+                }
+            }
+        }
+        impl Dispatch<ZwpPointerGesturesV1, ()> for TestClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwpPointerGesturesV1,
+                _: zwp_pointer_gestures_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ZwpPointerGesturePinchV1, ()> for TestClient {
+            fn event(
+                st: &mut Self,
+                _: &ZwpPointerGesturePinchV1,
+                ev: zwp_pointer_gesture_pinch_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    zwp_pointer_gesture_pinch_v1::Event::Begin { .. } => st.pinch_begins += 1,
+                    zwp_pointer_gesture_pinch_v1::Event::Update { scale, .. } => {
+                        st.pinch_scales.push(scale);
+                    }
+                    zwp_pointer_gesture_pinch_v1::Event::End { cancelled, .. } => {
+                        st.pinch_ends.push(cancelled);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-nested-touch-pinch-test".to_owned(),
+            Size::new(1000, 600),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        let (srv, cli_sock) = UnixStream::pair().expect("pair");
+        let _server_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(cli_sock).expect("conn");
+        let mut queue = conn.new_event_queue::<TestClient>();
+        let qh = queue.handle();
+        let mut cli = TestClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<TestClient>,
+                    cli: &mut TestClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(g) = queue.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = queue.dispatch_pending(cli);
+            }
+        };
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+
+        let comp = cli.compositor.clone().expect("wl_compositor");
+        let wm = cli.wm_base.clone().expect("xdg_wm_base");
+        let ptr = cli.pointer.clone().expect("wl_pointer");
+        let gest = cli.gestures.clone().expect("zwp_pointer_gestures_v1");
+        cli.pinch = Some(gest.get_pinch_gesture(&ptr, &qh, ()));
+        let surf = comp.create_surface(&qh, ());
+        let xdg = wm.get_xdg_surface(&surf, &qh, ());
+        let _top = xdg.get_toplevel(&qh, ());
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+
+        let win_id = *state.windows.keys().next().expect("window id");
+        state.dispatch(Action::SetFloatingRect {
+            id: win_id,
+            rect: Rect::new(0.0, 0.0, 1000.0, 600.0),
+        });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        let mut adapter = NestedInputAdapter::new(1000, 600, false);
+        let mut ssd_hover = SsdHoverState::default();
+        let mut ssd_buttons = SsdButtonTracker::new();
+        let ssd_policy = SsdNegotiationPolicy::default();
+        let mut dpms = DpmsController::new();
+        let t0 = Instant::now();
+
+        // Focus pointer over the window so pinch gestures have a focused pointer surface.
+        let move_ev = adapter.translate_cursor_moved(PhysicalPosition::new(500.0, 300.0), 1_000);
+        let _ = apply_nested_event_with_dpms(
+            move_ev,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0,
+        );
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+
+        // Turn DPMS off: TouchUp must NOT wake DPMS, whereas TouchDown MUST wake DPMS and
+        // deliver both wl_touch::down and wl_touch::frame.
+        state.dispatch(Action::SetDpms(DpmsMode::Off));
+        let _ = dpms.apply_mode(DpmsMode::Off, t0);
+        let up_while_off = adapter.translate_touch_parts(
+            1,
+            TouchPhase::Ended,
+            PhysicalPosition::new(500.0, 300.0),
+            2_000,
+        );
+        let up_off_outcome = apply_nested_event_with_dpms(
+            up_while_off,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(5),
+        );
+        assert!(!up_off_outcome.dpms_woken);
+        assert!(!state.core.is_dpms_on());
+
+        let touch_down = adapter.translate_touch_parts(
+            1,
+            TouchPhase::Started,
+            PhysicalPosition::new(500.0, 300.0),
+            3_000,
+        );
+        let down_outcome = apply_nested_event_with_dpms(
+            touch_down,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(10),
+        );
+        assert!(down_outcome.dpms_woken);
+        assert!(state.core.is_dpms_on());
+
+        let touch_up = adapter.translate_touch_parts(
+            1,
+            TouchPhase::Ended,
+            PhysicalPosition::new(500.0, 300.0),
+            4_000,
+        );
+        let _ = apply_nested_event_with_dpms(
+            touch_up,
+            &mut state,
+            &mut ssd_hover,
+            &mut ssd_buttons,
+            ssd_policy,
+            &mut dpms,
+            t0 + Duration::from_millis(15),
+        );
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+        assert_eq!(cli.touch_downs, 1);
+        assert_eq!(cli.touch_ups, 1);
+        assert!(cli.touch_frames >= 2);
+
+        // Unlocked PinchGesture forwards begin -> update(scale = 1.25) -> end(cancelled = 0).
+        for ev in [
+            adapter.translate_pinch_gesture(0.0, TouchPhase::Started, 5_000),
+            adapter.translate_pinch_gesture(0.25, TouchPhase::Moved, 6_000),
+            adapter.translate_pinch_gesture(0.0, TouchPhase::Ended, 7_000),
+        ] {
+            let _ = apply_nested_event_with_dpms(
+                ev,
+                &mut state,
+                &mut ssd_hover,
+                &mut ssd_buttons,
+                ssd_policy,
+                &mut dpms,
+                t0 + Duration::from_millis(20),
+            );
+        }
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+        assert_eq!(cli.pinch_begins, 1);
+        assert_eq!(cli.pinch_scales.len(), 1);
+        assert!(
+            (cli.pinch_scales[0] - 1.25).abs() < 1e-4,
+            "expected scale 1.25, got {}",
+            cli.pinch_scales[0]
+        );
+        assert_eq!(cli.pinch_ends, vec![0]);
+
+        // Locked session MUST suppress all pinch forwarding to pre-lock clients.
+        state.dispatch(Action::LockSession);
+        for ev in [
+            adapter.translate_pinch_gesture(0.0, TouchPhase::Started, 8_000),
+            adapter.translate_pinch_gesture(0.2, TouchPhase::Moved, 9_000),
+            adapter.translate_pinch_gesture(0.0, TouchPhase::Ended, 10_000),
+        ] {
+            let _ = apply_nested_event_with_dpms(
+                ev,
+                &mut state,
+                &mut ssd_hover,
+                &mut ssd_buttons,
+                ssd_policy,
+                &mut dpms,
+                t0 + Duration::from_millis(30),
+            );
+        }
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+        assert_eq!(cli.pinch_begins, 1, "locked pinch must never reach client");
+    }
+
+    #[test]
+    fn nested_scene_cursor_generation_sync_reloads_on_input_config_change() {
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-nested-cursor-gen-test".to_owned(),
+            Size::new(640, 480),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        // Initial sync settles cleanly; repeating with unchanged generation returns false.
+        let _ = scene.sync_cursor_generation(&state);
+        assert!(!scene.sync_cursor_generation(&state));
+
+        // Mutating cursor size bumps `state.cursor_generation()` and triggers reload/redraw.
+        let prev_gen = state.cursor_generation();
+        let next_size = if state.effective_cursor_config().1 == 36 {
+            40
+        } else {
+            36
+        };
+        let _ = state
+            .update_input_override(|ov| {
+                ov.cursor.get_or_insert_with(Default::default).size = Some(next_size);
+            })
+            .expect("update cursor size");
+        assert!(state.cursor_generation() > prev_gen);
+        assert!(
+            scene.sync_cursor_generation(&state),
+            "sync_cursor_generation must return true when state.cursor_generation() advances"
+        );
+        assert!(!scene.sync_cursor_generation(&state));
     }
 }

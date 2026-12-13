@@ -58,8 +58,8 @@ use smithay::{
             gbm::{GbmFramebuffer, framebuffer_from_dmabuf},
         },
         input::{
-            ButtonState, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, PointerButtonEvent,
-            Switch, SwitchState, SwitchToggleEvent,
+            ButtonState, Event as InputEventTrait, InputBackend, InputEvent, KeyState,
+            KeyboardKeyEvent, PointerButtonEvent, Switch, SwitchState, SwitchToggleEvent,
         },
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::utils::{Buffer as RendererBuffer, with_renderer_surface_state},
@@ -92,7 +92,10 @@ use smithay::{
             protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
         },
     },
-    utils::{Buffer as BufferCoords, DeviceFd, IsAlive, Logical, Point, Rectangle, Transform},
+    utils::{
+        Buffer as BufferCoords, DeviceFd, IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER,
+        Transform,
+    },
     wayland::{
         compositor::{
             BufferAssignment, SurfaceAttributes, TraversalAction, with_states,
@@ -123,6 +126,7 @@ use crate::{
     },
     edid::{ParsedEdid, parse_edid},
     gamma_control::{GammaLut, MAX_GAMMA_LUT_SIZE, PendingGammaUpdate},
+    input_config::DeviceRegistry,
     ipc::{IpcServer, resolve_control_socket_path},
     logind::{LogindBridge, LogindConfig, SleepInhibitState},
     monitors::{
@@ -146,7 +150,7 @@ use crate::{
         SsdCursorIcon, SsdPointerOutcome, build_ssd_window_spec_with_policy,
         route_ssd_button_press_with_policy,
     },
-    state::{ClientState, KylverState},
+    state::{ClientState, InputDeviceContext, KylverState, resolve_committed_surface_size},
     syncobj::{
         PendingReleaseSyncQueue, ReleaseSyncOutcome, SurfaceSyncPoints, surface_sync_points,
         take_surface_sync_points, take_surface_sync_points_from_states,
@@ -1213,6 +1217,83 @@ fn atomic_cursor_has_pending_update(
     tracker.is_active() && current_state != last_applied
 }
 
+/// Outcome of uploading a named XCursor sprite into [`DrmHardwareCursor`]'s KMS dumb buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamedCursorUpload {
+    /// Sprite fit within [`HardwareCursorCaps`] and was packed into the active KMS dumb buffer.
+    Uploaded {
+        width: u32,
+        height: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
+    },
+    /// Physical cursor sprite exceeded `caps.max_width`/`max_height`; caller MUST fall back to
+    /// software cursor compositing rather than clipping or displaying a stale dumb buffer.
+    Oversized {
+        width: u32,
+        height: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
+    },
+    /// Dumb buffer storage was unavailable or mapping failed.
+    Unavailable,
+}
+
+/// Synchronizes a [`CursorThemeCache`] against `state_generation` and `effective_config`.
+///
+/// Returns `true` when any previously uploaded KMS cursor image must be invalidated and
+/// re-uploaded (either because `(theme, size)` changed or because `state_generation` advanced).
+fn sync_cursor_theme_for_generation(
+    cursor_theme: &mut CursorThemeCache,
+    current_generation: &mut u64,
+    state_generation: u64,
+    effective_config: (String, u32),
+) -> bool {
+    if *current_generation == state_generation {
+        return false;
+    }
+    let was_initialized = *current_generation != u64::MAX;
+    let reloaded = cursor_theme.reload(effective_config.0, effective_config.1);
+    *current_generation = state_generation;
+    reloaded || was_initialized
+}
+
+/// Pure planning helper evaluating whether a scale-aware named cursor sprite fits in `caps` or
+/// must fall back to [`HardwareCursorPlan::FallbackSoftware`], returning the planned action plus
+/// the resolved sprite's physical dimensions and hotspot.
+#[cfg(test)]
+fn plan_named_cursor_for_scale(
+    cursor_theme: &mut CursorThemeCache,
+    caps: &HardwareCursorCaps,
+    icon: CursorIcon,
+    scale_120: u32,
+    pre_rotate: OutputTransform,
+    available: bool,
+    pointer_pos: (i32, i32),
+) -> (HardwareCursorPlan, (u32, u32, i32, i32)) {
+    let base_sprite = cursor_theme.get_for_scale(icon, scale_120).clone();
+    let sprite = if pre_rotate == OutputTransform::Normal {
+        base_sprite
+    } else {
+        base_sprite.transformed(pre_rotate)
+    };
+    let spec = (
+        sprite.width,
+        sprite.height,
+        sprite.hotspot_x,
+        sprite.hotspot_y,
+    );
+    let source = classify_cursor_status(
+        &CursorImageStatus::Named(icon),
+        false,
+        false,
+        Some(spec),
+        None,
+    );
+    let plan = plan_hardware_cursor(caps, available, source, pointer_pos);
+    (plan, spec)
+}
+
 /// KMS hardware cursor plane (`DRM_PLANE_TYPE_CURSOR`) controller with 100% safe double-buffered
 /// `DumbBuffer` uploads, scale/rotation-aware `CursorIcon` theme support, per-output activation
 /// gating, and transparent software-cursor fallback.
@@ -1228,6 +1309,8 @@ struct DrmHardwareCursor {
     storage: [Option<CursorDumbBuffer>; 2],
     active_slot: usize,
     cursor_theme: CursorThemeCache,
+    cursor_generation: u64,
+    uploaded_scale_120: u32,
     uploaded_key: Option<(CursorIcon, u32, OutputTransform)>,
     uploaded_size: (u32, u32),
     uploaded_hotspot: (i32, i32),
@@ -1270,6 +1353,8 @@ impl DrmHardwareCursor {
             storage: [None, None],
             active_slot: 0,
             cursor_theme: CursorThemeCache::from_env(),
+            cursor_generation: u64::MAX,
+            uploaded_scale_120: 0,
             uploaded_key: None,
             uploaded_size: (
                 u32::try_from(CURSOR_WIDTH.max(1)).unwrap_or(16),
@@ -1328,37 +1413,48 @@ impl DrmHardwareCursor {
         icon: CursorIcon,
         scale_120: u32,
         pre_rotate: OutputTransform,
-    ) -> Option<(u32, u32, i32, i32)> {
+    ) -> NamedCursorUpload {
         let key = (icon, scale_120, pre_rotate);
-        if self.uploaded_key == Some(key) && self.storage[self.active_slot].is_some() {
-            return Some((
-                self.uploaded_size.0,
-                self.uploaded_size.1,
-                self.uploaded_hotspot.0,
-                self.uploaded_hotspot.1,
-            ));
+        if self.uploaded_key == Some(key)
+            && self.uploaded_scale_120 == scale_120
+            && self.storage[self.active_slot].is_some()
+        {
+            return NamedCursorUpload::Uploaded {
+                width: self.uploaded_size.0,
+                height: self.uploaded_size.1,
+                hotspot_x: self.uploaded_hotspot.0,
+                hotspot_y: self.uploaded_hotspot.1,
+            };
         }
 
-        let base_sprite = self.cursor_theme.get_scaled(icon, scale_120).clone();
+        let base_sprite = self.cursor_theme.get_for_scale(icon, scale_120).clone();
         let sprite = if pre_rotate == OutputTransform::Normal {
             base_sprite
         } else {
             base_sprite.transformed(pre_rotate)
         };
         if sprite.width > self.caps.max_width || sprite.height > self.caps.max_height {
-            return None;
+            return NamedCursorUpload::Oversized {
+                width: sprite.width,
+                height: sprite.height,
+                hotspot_x: sprite.hotspot_x,
+                hotspot_y: sprite.hotspot_y,
+            };
         }
 
-        let target_slot =
-            if self.uploaded_key.is_some() && self.storage[1 - self.active_slot].is_some() {
-                1 - self.active_slot
-            } else if self.storage[self.active_slot].is_some() {
-                self.active_slot
-            } else {
-                return None;
-            };
+        let target_slot = if (self.uploaded_key.is_some() || self.tracker.plane_attached)
+            && self.storage[1 - self.active_slot].is_some()
+        {
+            1 - self.active_slot
+        } else if self.storage[self.active_slot].is_some() {
+            self.active_slot
+        } else {
+            return NamedCursorUpload::Unavailable;
+        };
 
-        let slot = self.storage[target_slot].as_mut()?;
+        let Some(slot) = self.storage[target_slot].as_mut() else {
+            return NamedCursorUpload::Unavailable;
+        };
         let pitch = slot.buffer.pitch();
         let buf_w = slot.width;
         let buf_h = slot.height;
@@ -1382,20 +1478,21 @@ impl DrmHardwareCursor {
                 error = %err,
                 "failed to upload cursor sprite into ARGB8888 dumb buffer"
             );
-            return None;
+            return NamedCursorUpload::Unavailable;
         }
 
         self.active_slot = target_slot;
         self.uploaded_key = Some(key);
+        self.uploaded_scale_120 = scale_120;
         self.uploaded_size = (sprite.width, sprite.height);
         self.uploaded_hotspot = (sprite.hotspot_x, sprite.hotspot_y);
         self.applied_legacy_hotspot = None;
-        Some((
-            sprite.width,
-            sprite.height,
-            sprite.hotspot_x,
-            sprite.hotspot_y,
-        ))
+        NamedCursorUpload::Uploaded {
+            width: sprite.width,
+            height: sprite.height,
+            hotspot_x: sprite.hotspot_x,
+            hotspot_y: sprite.hotspot_y,
+        }
     }
 
     fn reinitialize(&mut self) {
@@ -1440,10 +1537,10 @@ impl DrmHardwareCursor {
         self.storage = [Some(slot0), slot1];
         self.active_slot = 0;
 
-        if self
-            .upload_named_icon(CursorIcon::Default, 120, OutputTransform::Normal)
-            .is_none()
-        {
+        if !matches!(
+            self.upload_named_icon(CursorIcon::Default, 120, OutputTransform::Normal),
+            NamedCursorUpload::Uploaded { .. }
+        ) {
             self.storage = [None, None];
             self.tracker.available = false;
             return;
@@ -1458,6 +1555,8 @@ impl DrmHardwareCursor {
         }
         self.storage = [None, None];
         self.active_slot = 0;
+        self.cursor_generation = u64::MAX;
+        self.uploaded_scale_120 = 0;
         self.uploaded_key = None;
         self.applied_legacy_hotspot = None;
         self.last_applied_atomic = None;
@@ -1505,6 +1604,17 @@ impl DrmHardwareCursor {
         scale_120: u32,
         output_transform: OutputTransform,
     ) {
+        if sync_cursor_theme_for_generation(
+            &mut self.cursor_theme,
+            &mut self.cursor_generation,
+            state.cursor_generation(),
+            state.effective_cursor_config(),
+        ) {
+            self.uploaded_key = None;
+            self.uploaded_scale_120 = 0;
+            self.applied_legacy_hotspot = None;
+        }
+
         if !pointer_on_this_output {
             self.hide();
             return;
@@ -1565,12 +1675,41 @@ impl DrmHardwareCursor {
             state.cursor_status.clone()
         };
 
-        let named_spec = if force_default_cursor {
-            self.upload_named_icon(CursorIcon::Default, scale_120, transform_plan.pre_rotate)
+        let (named_spec, named_upload_ok) = if force_default_cursor {
+            match self.upload_named_icon(CursorIcon::Default, scale_120, transform_plan.pre_rotate)
+            {
+                NamedCursorUpload::Uploaded {
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                } => (Some((width, height, hotspot_x, hotspot_y)), true),
+                NamedCursorUpload::Oversized {
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                } => (Some((width, height, hotspot_x, hotspot_y)), false),
+                NamedCursorUpload::Unavailable => (None, false),
+            }
         } else if !pointer_locked && let CursorImageStatus::Named(icon) = effective_status {
-            self.upload_named_icon(icon, scale_120, transform_plan.pre_rotate)
+            match self.upload_named_icon(icon, scale_120, transform_plan.pre_rotate) {
+                NamedCursorUpload::Uploaded {
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                } => (Some((width, height, hotspot_x, hotspot_y)), true),
+                NamedCursorUpload::Oversized {
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                } => (Some((width, height, hotspot_x, hotspot_y)), false),
+                NamedCursorUpload::Unavailable => (None, false),
+            }
         } else {
-            None
+            (None, true)
         };
 
         let surface_info = match effective_status {
@@ -1586,7 +1725,12 @@ impl DrmHardwareCursor {
             named_spec,
             surface_info,
         );
-        let plan = plan_hardware_cursor(&self.caps, self.is_available(), source, pointer_pos);
+        let plan = plan_hardware_cursor(
+            &self.caps,
+            self.is_available() && named_upload_ok,
+            source,
+            pointer_pos,
+        );
 
         match plan {
             HardwareCursorPlan::UseHardware {
@@ -1713,6 +1857,7 @@ impl DrmHardwareCursor {
             )
         {
             self.uploaded_key = None;
+            self.uploaded_scale_120 = 0;
             self.target_transform = Transform::Normal;
             // Temporarily deactivate cursor on this immediate retry commit while keeping
             // `tracker.available = true` so the next `sync_for_output` re-uploads a pre-rotated
@@ -1887,6 +2032,7 @@ struct DrmRuntime {
     loop_handle: LoopHandle<'static, Self>,
     session: LibSeatSession,
     libinput_context: Libinput,
+    devices: DeviceRegistry,
     primary_node: DrmNode,
     render_node: DrmNode,
     async_flip_caps: DrmAsyncFlipCaps,
@@ -2328,9 +2474,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             SessionEvent::PauseSession => {
                 info!(
                     outputs = rt.outputs.len(),
-                    "libseat session paused; releasing cursors, resetting CTM/gamma, and suspending libinput + DRM"
+                    "libseat session paused; releasing cursors, resetting input/CTM/gamma, and suspending libinput + DRM"
                 );
-                rt.state.reset_keyboard_modifiers();
+                rt.state.reset_input_state_for_session_pause();
                 rt.locked_frame_submitted = false;
                 let mut pending_overlay_dones = Vec::new();
                 for slot in rt.outputs.values_mut() {
@@ -2363,9 +2509,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             }
             SessionEvent::ActivateSession => {
                 info!(
-                    "libseat session activated; resuming DRM, reconciling outputs, and restoring color state"
+                    "libseat session activated; resuming DRM, reapplying libinput settings, reconciling outputs, and restoring color state"
                 );
-                rt.state.reset_keyboard_modifiers();
                 rt.locked_frame_submitted = false;
                 for slot in rt.outputs.values_mut() {
                     slot.locked_frame_pending = false;
@@ -2374,6 +2519,13 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 if let Err(err) = rt.libinput_context.resume() {
                     warn!(?err, "failed to resume libinput");
                 }
+                let input_cfg = rt.state.input_config();
+                let reconfigured = rt.devices.reapply_all(&input_cfg);
+                debug!(
+                    reconfigured,
+                    "reapplied input.toml settings across libinput devices after VT resume"
+                );
+                sync_drm_device_registry(rt);
                 if let Err(err) = rt.drm.activate(true) {
                     warn!(error = %err, "failed to reactivate DRM device");
                 }
@@ -2385,6 +2537,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 ) {
                     info!("lock_on_vt_return enabled; locking session on VT activation before presenting");
                     rt.state.dispatch(Action::LockSession);
+                }
+                {
+                    let mut xkb_runtime = std::mem::take(&mut rt.state.xkb_runtime);
+                    let keyboard = rt.state.keyboard.clone();
+                    let serial = SERIAL_COUNTER.next_serial();
+                    let time_ms = rt.state.elapsed_ms();
+                    xkb_runtime.verify_clean_on_resume(&mut rt.state, &keyboard, serial, time_ms);
+                    rt.state.xkb_runtime = xkb_runtime;
                 }
                 if !rt.state.core.is_dpms_on() {
                     rt.state.dispatch(Action::SetDpms(DpmsMode::On));
@@ -2741,6 +2901,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         loop_handle: handle.clone(),
         session,
         libinput_context,
+        devices: DeviceRegistry::new(),
         primary_node,
         render_node,
         async_flip_caps,
@@ -2962,6 +3123,15 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             }
 
             rt.state.poll_plugin_reloads();
+            if rt.state.take_pending_device_reconfig() {
+                let input_cfg = rt.state.input_config();
+                let reconfigured = rt.devices.reapply_all(&input_cfg);
+                debug!(
+                    reconfigured,
+                    "reapplied live input.toml settings across libinput devices"
+                );
+                sync_drm_device_registry(&mut rt);
+            }
             let _ = rt.state.poll_capture_completions();
             if rt.state.tick_night_light() {
                 rt.mark_all_enabled_outputs_dirty();
@@ -4430,8 +4600,94 @@ fn sync_all_hw_cursors(rt: &mut DrmRuntime) {
     }
 }
 
+/// Synchronizes tracked `libinput` device summaries, per-device scroll multipliers, and output
+/// mappings from [`DrmRuntime::devices`] into [`KylverState`].
+fn sync_drm_device_registry(rt: &mut DrmRuntime) {
+    let summaries = rt.devices.summaries();
+    let mut scroll_factors = HashMap::with_capacity(summaries.len());
+    let mut mapped_outputs = HashMap::new();
+    for summary in &summaries {
+        scroll_factors.insert(
+            summary.sysname.clone(),
+            rt.devices.scroll_factor_for_sysname(&summary.sysname),
+        );
+        if let Some(output) = rt.devices.mapped_output_for_sysname(&summary.sysname) {
+            mapped_outputs.insert(summary.sysname.clone(), output.to_owned());
+        }
+    }
+    rt.state
+        .sync_device_registry_state(summaries, scroll_factors, mapped_outputs);
+}
+
+/// Extracts [`InputDeviceContext`] (`sysname`, `scroll_factor`, `mapped_output`) for a
+/// `libinput`-originated [`InputEvent`] from [`DeviceRegistry`].
+fn extract_drm_device_context(
+    devices: &DeviceRegistry,
+    event: &InputEvent<LibinputInputBackend>,
+) -> Option<InputDeviceContext> {
+    let device = match event {
+        InputEvent::Keyboard { event } => InputEventTrait::device(event),
+        InputEvent::PointerMotion { event } => InputEventTrait::device(event),
+        InputEvent::PointerMotionAbsolute { event } => InputEventTrait::device(event),
+        InputEvent::PointerButton { event } => InputEventTrait::device(event),
+        InputEvent::PointerAxis { event } => InputEventTrait::device(event),
+        InputEvent::GestureSwipeBegin { event } => InputEventTrait::device(event),
+        InputEvent::GestureSwipeUpdate { event } => InputEventTrait::device(event),
+        InputEvent::GestureSwipeEnd { event } => InputEventTrait::device(event),
+        InputEvent::GesturePinchBegin { event } => InputEventTrait::device(event),
+        InputEvent::GesturePinchUpdate { event } => InputEventTrait::device(event),
+        InputEvent::GesturePinchEnd { event } => InputEventTrait::device(event),
+        InputEvent::GestureHoldBegin { event } => InputEventTrait::device(event),
+        InputEvent::GestureHoldEnd { event } => InputEventTrait::device(event),
+        InputEvent::TouchDown { event } => InputEventTrait::device(event),
+        InputEvent::TouchMotion { event } => InputEventTrait::device(event),
+        InputEvent::TouchUp { event } => InputEventTrait::device(event),
+        InputEvent::TouchCancel { event } => InputEventTrait::device(event),
+        InputEvent::TouchFrame { event } => InputEventTrait::device(event),
+        InputEvent::TabletToolAxis { event } => InputEventTrait::device(event),
+        InputEvent::TabletToolProximity { event } => InputEventTrait::device(event),
+        InputEvent::TabletToolTip { event } => InputEventTrait::device(event),
+        InputEvent::TabletToolButton { event } => InputEventTrait::device(event),
+        InputEvent::SwitchToggle { event } => InputEventTrait::device(event),
+        InputEvent::DeviceAdded { .. }
+        | InputEvent::DeviceRemoved { .. }
+        | InputEvent::Special { .. } => return None,
+    };
+    let sysname = device.sysname();
+    Some(InputDeviceContext {
+        sysname: Some(sysname.to_owned()),
+        scroll_factor: devices.scroll_factor_for_sysname(sysname),
+        mapped_output: devices
+            .mapped_output_for_sysname(sysname)
+            .map(str::to_owned),
+    })
+}
+
 fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>) {
     const BTN_LEFT: u32 = 0x110;
+
+    let event = match event {
+        InputEvent::DeviceAdded { device } => {
+            let input_cfg = rt.state.input_config();
+            let summary = rt.devices.on_device_added(device, &input_cfg);
+            debug!(
+                sysname = %summary.sysname,
+                name = %summary.name,
+                kind = %summary.kind,
+                "registered hotplugged libinput device"
+            );
+            sync_drm_device_registry(rt);
+            return;
+        }
+        InputEvent::DeviceRemoved { device } => {
+            let sysname = device.sysname().to_owned();
+            let removed = rt.devices.on_device_removed(&device);
+            debug!(sysname = %sysname, removed, "removed disconnected libinput device");
+            sync_drm_device_registry(rt);
+            return;
+        }
+        other => other,
+    };
 
     let now = Instant::now();
     if let InputEvent::SwitchToggle { ref event } = event
@@ -4589,7 +4845,9 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
         }
     }
 
-    rt.state.handle_input_event::<LibinputInputBackend>(event);
+    let device_ctx = extract_drm_device_context(&rt.devices, &event);
+    rt.state
+        .handle_input_event_with_device_context::<LibinputInputBackend>(event, device_ctx.as_ref());
     let _ = rt.scene.ssd_hover.update_from_pointer(
         &rt.state,
         rt.state.pointer_location.x as f32,
@@ -7270,6 +7528,36 @@ fn evaluate_drm_multi_plane_scanout(
                 geo.loc.y as f32 - origin_y,
                 geo.size.w as f32,
                 geo.size.h as f32,
+            );
+            blockers.push(OverlayBlocker {
+                kind: OverlayBlockerKind::ShellPanel,
+                rect: logical_to_physical_scanout_rect(local_rect, caps),
+                visible: true,
+                blur_px: 0,
+                opacity_u8: u8::MAX,
+            });
+        }
+    }
+
+    if !state.core.is_locked() {
+        let multi_output = state.core.outputs().len() > 1;
+        let ime_popups = if multi_output {
+            state.ime.visible_popups_for_output(output_id)
+        } else {
+            state.ime.visible_popups()
+        };
+        for popup in ime_popups {
+            let popup_size = resolve_committed_surface_size(
+                popup.surface.wl_surface(),
+                state.track_renderer_buffers,
+                None,
+            );
+            let (w, h) = popup_size.map_or((1, 1), |sz| (sz.width.max(1), sz.height.max(1)));
+            let local_rect = Rect::new(
+                popup.origin.x as f32,
+                popup.origin.y as f32,
+                w as f32,
+                h as f32,
             );
             blockers.push(OverlayBlocker {
                 kind: OverlayBlockerKind::ShellPanel,
@@ -11008,5 +11296,289 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    struct SyntheticXcursorFrame {
+        nominal: u32,
+        w: u32,
+        h: u32,
+        xhot: u32,
+        yhot: u32,
+        bgra: [u8; 4],
+    }
+
+    fn build_synthetic_xcursor_bytes(frames: &[SyntheticXcursorFrame]) -> Vec<u8> {
+        const XCURSOR_IMAGE_TYPE: u32 = 0xfffd_0002;
+        let header_len: u32 = 16;
+        let ntoc = u32::try_from(frames.len()).expect("frame count fits u32");
+        let mut out = Vec::new();
+        out.extend_from_slice(b"Xcur");
+        out.extend_from_slice(&header_len.to_le_bytes());
+        out.extend_from_slice(&0x0001_0000_u32.to_le_bytes());
+        out.extend_from_slice(&ntoc.to_le_bytes());
+
+        let toc_start = out.len();
+        out.resize(toc_start + frames.len() * 12, 0);
+
+        for (i, frame) in frames.iter().enumerate() {
+            let pos = u32::try_from(out.len()).expect("pos fits u32");
+            let toc_off = toc_start + i * 12;
+            out[toc_off..toc_off + 4].copy_from_slice(&XCURSOR_IMAGE_TYPE.to_le_bytes());
+            out[toc_off + 4..toc_off + 8].copy_from_slice(&frame.nominal.to_le_bytes());
+            out[toc_off + 8..toc_off + 12].copy_from_slice(&pos.to_le_bytes());
+
+            out.extend_from_slice(&36_u32.to_le_bytes());
+            out.extend_from_slice(&XCURSOR_IMAGE_TYPE.to_le_bytes());
+            out.extend_from_slice(&frame.nominal.to_le_bytes());
+            out.extend_from_slice(&1_u32.to_le_bytes());
+            out.extend_from_slice(&frame.w.to_le_bytes());
+            out.extend_from_slice(&frame.h.to_le_bytes());
+            out.extend_from_slice(&frame.xhot.to_le_bytes());
+            out.extend_from_slice(&frame.yhot.to_le_bytes());
+            out.extend_from_slice(&50_u32.to_le_bytes());
+            for _ in 0..(frame.w * frame.h) {
+                out.extend_from_slice(&frame.bgra);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn drm_hardware_cursor_reloads_on_generation_change_and_scales_physical_hotspot() {
+        use kylver_gpu::OutputTransform;
+
+        use super::{
+            HardwareCursorPlan, cursor_plane_origin, map_point_logical_to_physical,
+            plan_named_cursor_for_scale, sync_cursor_theme_for_generation,
+        };
+        use crate::cursor_theme::CursorThemeCache;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let alpha_dir = tmp.path().join("theme_alpha").join("cursors");
+        let beta_dir = tmp.path().join("theme_beta").join("cursors");
+        std::fs::create_dir_all(&alpha_dir).expect("mkdir alpha");
+        std::fs::create_dir_all(&beta_dir).expect("mkdir beta");
+
+        std::fs::write(
+            alpha_dir.join("default"),
+            build_synthetic_xcursor_bytes(&[
+                SyntheticXcursorFrame {
+                    nominal: 24,
+                    w: 24,
+                    h: 24,
+                    xhot: 3,
+                    yhot: 2,
+                    bgra: [0, 0, 255, 255],
+                },
+                SyntheticXcursorFrame {
+                    nominal: 48,
+                    w: 48,
+                    h: 48,
+                    xhot: 6,
+                    yhot: 4,
+                    bgra: [0, 255, 0, 255],
+                },
+            ]),
+        )
+        .expect("write alpha default");
+        std::fs::write(
+            beta_dir.join("default"),
+            build_synthetic_xcursor_bytes(&[
+                SyntheticXcursorFrame {
+                    nominal: 32,
+                    w: 32,
+                    h: 32,
+                    xhot: 5,
+                    yhot: 7,
+                    bgra: [255, 0, 0, 255],
+                },
+                SyntheticXcursorFrame {
+                    nominal: 64,
+                    w: 64,
+                    h: 64,
+                    xhot: 10,
+                    yhot: 14,
+                    bgra: [255, 255, 0, 255],
+                },
+            ]),
+        )
+        .expect("write beta default");
+
+        let mut cache =
+            CursorThemeCache::new("theme_alpha".to_owned(), 24, vec![tmp.path().to_path_buf()]);
+        let mut cursor_generation = u64::MAX;
+        let caps = HardwareCursorCaps {
+            max_width: 64,
+            max_height: 64,
+            supports_argb8888: true,
+        };
+
+        // Initial sync against matching theme/size records generation 0 without redundant reload.
+        assert!(!sync_cursor_theme_for_generation(
+            &mut cache,
+            &mut cursor_generation,
+            0,
+            ("theme_alpha".to_owned(), 24),
+        ));
+        assert_eq!(cursor_generation, 0);
+        assert!(!sync_cursor_theme_for_generation(
+            &mut cache,
+            &mut cursor_generation,
+            0,
+            ("theme_alpha".to_owned(), 24),
+        ));
+
+        // 1.0x output: logical (100, 50) -> physical (100, 50), 24x24 sprite, hotspot (3, 2).
+        let pos_1x =
+            map_point_logical_to_physical(100.0, 50.0, 1.0, (1920, 1080), OutputTransform::Normal);
+        let (plan_1x, spec_1x) = plan_named_cursor_for_scale(
+            &mut cache,
+            &caps,
+            CursorIcon::Default,
+            120,
+            OutputTransform::Normal,
+            true,
+            pos_1x,
+        );
+        assert_eq!(spec_1x, (24, 24, 3, 2));
+        assert_eq!(
+            plan_1x,
+            HardwareCursorPlan::UseHardware {
+                x: 100,
+                y: 50,
+                hotspot_x: 3,
+                hotspot_y: 2,
+            }
+        );
+        assert_eq!(cursor_plane_origin((100, 50), (3, 2)), (97, 48));
+
+        // 2.0x output: logical (100, 50) -> physical (200, 100), 48x48 sprite, hotspot (6, 4).
+        let pos_2x =
+            map_point_logical_to_physical(100.0, 50.0, 2.0, (3840, 2160), OutputTransform::Normal);
+        let (plan_2x, spec_2x) = plan_named_cursor_for_scale(
+            &mut cache,
+            &caps,
+            CursorIcon::Default,
+            240,
+            OutputTransform::Normal,
+            true,
+            pos_2x,
+        );
+        assert_eq!(spec_2x, (48, 48, 6, 4));
+        assert_eq!(
+            plan_2x,
+            HardwareCursorPlan::UseHardware {
+                x: 200,
+                y: 100,
+                hotspot_x: 6,
+                hotspot_y: 4,
+            }
+        );
+        assert_eq!(cursor_plane_origin((200, 100), (6, 4)), (194, 96));
+
+        // Generation bump (`0 -> 1`) reloads theme_beta @ 32px and invalidates uploaded cache.
+        assert!(sync_cursor_theme_for_generation(
+            &mut cache,
+            &mut cursor_generation,
+            1,
+            ("theme_beta".to_owned(), 32),
+        ));
+        assert_eq!(cursor_generation, 1);
+        let (plan_beta_2x, spec_beta_2x) = plan_named_cursor_for_scale(
+            &mut cache,
+            &caps,
+            CursorIcon::Default,
+            240,
+            OutputTransform::Normal,
+            true,
+            pos_2x,
+        );
+        assert_eq!(spec_beta_2x, (64, 64, 10, 14));
+        assert_eq!(
+            plan_beta_2x,
+            HardwareCursorPlan::UseHardware {
+                x: 200,
+                y: 100,
+                hotspot_x: 10,
+                hotspot_y: 14,
+            }
+        );
+    }
+
+    #[test]
+    fn drm_hardware_cursor_falls_back_to_software_when_scaled_sprite_exceeds_kms_caps() {
+        use kylver_gpu::OutputTransform;
+
+        use super::{HardwareCursorPlan, plan_named_cursor_for_scale};
+        use crate::cursor_theme::CursorThemeCache;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let big_dir = tmp.path().join("theme_large").join("cursors");
+        std::fs::create_dir_all(&big_dir).expect("mkdir large");
+        std::fs::write(
+            big_dir.join("default"),
+            build_synthetic_xcursor_bytes(&[
+                SyntheticXcursorFrame {
+                    nominal: 48,
+                    w: 48,
+                    h: 48,
+                    xhot: 6,
+                    yhot: 6,
+                    bgra: [0, 0, 255, 255],
+                },
+                SyntheticXcursorFrame {
+                    nominal: 96,
+                    w: 96,
+                    h: 96,
+                    xhot: 12,
+                    yhot: 12,
+                    bgra: [0, 255, 0, 255],
+                },
+            ]),
+        )
+        .expect("write large default");
+
+        let mut cache =
+            CursorThemeCache::new("theme_large".to_owned(), 48, vec![tmp.path().to_path_buf()]);
+        let caps = HardwareCursorCaps {
+            max_width: 64,
+            max_height: 64,
+            supports_argb8888: true,
+        };
+
+        // At 1.0x (48x48 <= 64x64), hardware cursor plane is engaged cleanly.
+        let (plan_1x, spec_1x) = plan_named_cursor_for_scale(
+            &mut cache,
+            &caps,
+            CursorIcon::Default,
+            120,
+            OutputTransform::Normal,
+            true,
+            (100, 100),
+        );
+        assert_eq!(spec_1x, (48, 48, 6, 6));
+        assert_eq!(
+            plan_1x,
+            HardwareCursorPlan::UseHardware {
+                x: 100,
+                y: 100,
+                hotspot_x: 6,
+                hotspot_y: 6,
+            }
+        );
+
+        // At 2.0x (96x96 > 64x64), hardware cursor plane MUST fall back cleanly to software
+        // compositing (no clipping and no stale dumb buffer).
+        let (plan_2x, spec_2x) = plan_named_cursor_for_scale(
+            &mut cache,
+            &caps,
+            CursorIcon::Default,
+            240,
+            OutputTransform::Normal,
+            true,
+            (200, 200),
+        );
+        assert_eq!(spec_2x, (96, 96, 12, 12));
+        assert_eq!(plan_2x, HardwareCursorPlan::FallbackSoftware);
     }
 }
