@@ -30,10 +30,10 @@ use smithay::{
         },
         wayland_protocols_misc::{
             zwp_input_method_v2::server::{
-                zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
+                zwp_input_method_keyboard_grab_v2::{self, ZwpInputMethodKeyboardGrabV2},
                 zwp_input_method_manager_v2::{self, ZwpInputMethodManagerV2},
                 zwp_input_method_v2::{self, ZwpInputMethodV2},
-                zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
+                zwp_input_popup_surface_v2::{self, ZwpInputPopupSurfaceV2},
             },
             zwp_virtual_keyboard_v1::server::{
                 zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
@@ -156,6 +156,10 @@ pub struct ImeState {
     virtual_keyboard_dispatch_depth: Arc<AtomicU32>,
     /// Number of currently bound live `zwp_input_method_v2` daemon instances.
     active_input_method_count: usize,
+    /// Object ID of the last `wl_surface` synced into `zwp_text_input_v3` focus so stale cursor
+    /// rectangles are cleared even when Smithay's `WlSurface::enter` updated `TextInputHandle`
+    /// before `SeatHandler::focus_changed` ran.
+    last_focused_surface: Option<ObjectId>,
 }
 
 impl ImeState {
@@ -436,17 +440,20 @@ pub fn unset_ime_keyboard_grab(state: &mut KylverState) -> bool {
 /// Synchronizes `zwp_text_input_v3` focus and IME lock-screen isolation with the current seat
 /// keyboard focus target.
 ///
+/// This function is safe to invoke directly from [`smithay::input::SeatHandler::focus_changed`]
+/// while Smithay's `KeyboardHandle` internal mutex is held: it NEVER locks `state.keyboard`.
+/// Callers outside `SeatHandler::focus_changed` that also want to tear down any active
+/// [`InputMethodKeyboardGrab`] (such as session-lock entry) should call
+/// [`clear_ime_for_session_lock`].
+///
 /// - When [`kylver_core::CompositorState::is_locked`] is `true`, or when focusing
 ///   [`FocusTarget::LockSurface`], [`FocusTarget::X11`], or `None`, clears `zwp_text_input_v3`
-///   focus, removes tracked IME popups, and (when locked or focusing a lock surface) immediately
-///   unsets any lingering [`InputMethodKeyboardGrab`] so lock-screen password entry can NEVER reach
-///   an IME daemon.
+///   focus, resets cached cursor rectangles, and removes tracked IME popups.
 /// - When unlocked and focusing [`FocusTarget::Wayland`] or [`FocusTarget::ShellPanel`], ensures
 ///   `seat.text_input()` targets that `wl_surface` without emitting duplicate `enter` events when
 ///   Smithay's `WlSurface` keyboard target already updated it.
 pub fn sync_text_input_focus(state: &mut KylverState, focused: Option<&FocusTarget>) {
     let locked = state.core.is_locked();
-    let is_lock_surface = matches!(focused, Some(FocusTarget::LockSurface(_)));
 
     let target_surface = if locked {
         None
@@ -465,6 +472,12 @@ pub fn sync_text_input_focus(state: &mut KylverState, focused: Option<&FocusTarg
 
     match target_surface {
         Some(surface) => {
+            let target_id = surface.id();
+            if state.ime.last_focused_surface.as_ref() != Some(&target_id) {
+                state.ime.last_cursor_rectangle = None;
+                state.ime.pending_cursor_rectangle = None;
+                state.ime.last_focused_surface = Some(target_id);
+            }
             if prev_focus.as_ref() != Some(&surface) {
                 if prev_focus.is_some() && has_im {
                     text_input.leave();
@@ -473,8 +486,6 @@ pub fn sync_text_input_focus(state: &mut KylverState, focused: Option<&FocusTarg
                 if has_im {
                     text_input.enter();
                 }
-                state.ime.last_cursor_rectangle = None;
-                state.ime.pending_cursor_rectangle = None;
             }
         }
         None => {
@@ -484,9 +495,7 @@ pub fn sync_text_input_focus(state: &mut KylverState, focused: Option<&FocusTarg
                 }
                 text_input.set_focus(None);
             }
-            if locked || is_lock_surface {
-                let _ = unset_ime_keyboard_grab(state);
-            }
+            state.ime.last_focused_surface = None;
             state.ime.last_cursor_rectangle = None;
             state.ime.pending_cursor_rectangle = None;
             if state.ime.clear_popups() {
@@ -494,6 +503,16 @@ pub fn sync_text_input_focus(state: &mut KylverState, focused: Option<&FocusTarg
             }
         }
     }
+}
+
+/// Tears down any active [`InputMethodKeyboardGrab`], clears `zwp_text_input_v3` focus, and
+/// removes all tracked IME popups upon session lock.
+///
+/// Must NOT be called re-entrantly from inside [`smithay::input::SeatHandler::focus_changed`]
+/// because unsetting the keyboard grab acquires Smithay's `KeyboardHandle` internal mutex.
+pub fn clear_ime_for_session_lock(state: &mut KylverState) {
+    let _ = unset_ime_keyboard_grab(state);
+    sync_text_input_focus(state, None);
 }
 
 /// Outcome of routing a hardware keyboard event through [`route_hardware_key_with_ime`].
@@ -520,6 +539,9 @@ pub enum ImeKeyRouting<T> {
 /// - When an IME grab is active and unlocked, evaluates [`should_bypass_ime_grab`] against both the
 ///   modified and raw keysyms; non-bypassed keys forward directly to [`InputMethodKeyboardGrab`]
 ///   ([`ImeKeyRouting::HandledByIme`]), while bypassed keys execute `compositor_filter`.
+/// - If a bypassed event during overview or active drag-and-drop returns [`FilterResult::Forward`],
+///   it is NOT leaked into [`InputMethodKeyboardGrab`]; if the session became locked during
+///   `compositor_filter`, any active [`InputMethodKeyboardGrab`] is unset before forwarding.
 pub fn route_hardware_key_with_ime<T, F>(
     state: &mut KylverState,
     keycode: Keycode,
@@ -548,7 +570,10 @@ where
 
     enum InterceptDecision<T> {
         ForwardToIme,
-        Bypass(FilterResult<T>),
+        Bypass {
+            result: FilterResult<T>,
+            suppress_ime_forward: bool,
+        },
     }
 
     let (decision, mods_changed) = keyboard.input_intercept(
@@ -577,7 +602,10 @@ where
                 session_locked,
             );
             if bypass {
-                InterceptDecision::Bypass(compositor_filter(state, modifiers, keysym_handle))
+                InterceptDecision::Bypass {
+                    result: compositor_filter(state, modifiers, keysym_handle),
+                    suppress_ime_forward: overview_active || dnd_active,
+                }
             } else {
                 InterceptDecision::ForwardToIme
             }
@@ -589,11 +617,20 @@ where
             keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
             ImeKeyRouting::HandledByIme
         }
-        InterceptDecision::Bypass(FilterResult::Intercept(val)) => {
-            ImeKeyRouting::Fallthrough(Some(val))
-        }
-        InterceptDecision::Bypass(FilterResult::Forward) => {
-            keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
+        InterceptDecision::Bypass {
+            result: FilterResult::Intercept(val),
+            ..
+        } => ImeKeyRouting::Fallthrough(Some(val)),
+        InterceptDecision::Bypass {
+            result: FilterResult::Forward,
+            suppress_ime_forward,
+        } => {
+            if state.core.is_locked() {
+                let _ = unset_ime_keyboard_grab(state);
+                keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
+            } else if !suppress_ime_forward {
+                keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
+            }
             ImeKeyRouting::Fallthrough(None)
         }
     }
@@ -693,7 +730,13 @@ pub fn resolve_parent_geometry(
                 .saturating_add(popup_loc.y)
                 .saturating_sub(popup_geo.loc.y)
                 .saturating_add(sub_offset.y);
-            return (Rectangle::new((x, y).into(), popup_geo.size), output_id);
+            return (
+                Rectangle::new(
+                    (x, y).into(),
+                    (popup_geo.size.w.max(0), popup_geo.size.h.max(0)).into(),
+                ),
+                output_id,
+            );
         }
     }
 
@@ -889,8 +932,61 @@ impl InputMethodHandler for KylverState {
 }
 
 // ---------------------------------------------------------------------------
-// Wayland protocol delegation with lock-screen and re-entrancy guards
+// Wayland protocol delegation with lock-screen, DoS, and re-entrancy guards
 // ---------------------------------------------------------------------------
+
+/// Zero-sized inert user-data tag for Wayland IME objects created while the session is locked or
+/// rejected due to a duplicate `zwp_input_method_manager_v2::get_input_method` request.
+#[derive(Debug, Clone, Copy, Default)]
+struct InertImeResource;
+
+impl Dispatch<ZwpInputMethodV2, InertImeResource> for KylverState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpInputMethodV2,
+        request: zwp_input_method_v2::Request,
+        _data: &InertImeResource,
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_input_method_v2::Request::GrabKeyboard { keyboard } => {
+                let _ = data_init.init(keyboard, InertImeResource);
+            }
+            zwp_input_method_v2::Request::GetInputPopupSurface { id, .. } => {
+                let _ = data_init.init(id, InertImeResource);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpInputMethodKeyboardGrabV2, InertImeResource> for KylverState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpInputMethodKeyboardGrabV2,
+        _request: zwp_input_method_keyboard_grab_v2::Request,
+        _data: &InertImeResource,
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpInputPopupSurfaceV2, InertImeResource> for KylverState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpInputPopupSurfaceV2,
+        _request: zwp_input_popup_surface_v2::Request,
+        _data: &InertImeResource,
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+    }
+}
 
 delegate_global_dispatch!(KylverState: [
     ZwpTextInputManagerV3: ()
@@ -910,15 +1006,37 @@ impl Dispatch<ZwpTextInputV3, TextInputUserData> for KylverState {
         dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
+        // Guard against sandboxed/untrusted client DoS panics: Smithay 0.7.0 calls
+        // `.into_result().unwrap()` on `cause`, `hint`, and `purpose` inside
+        // `TextInputManagerState::request`. Drop invalid wire enums before delegation.
+        if matches!(
+            &request,
+            zwp_text_input_v3::Request::SetTextChangeCause { cause } if cause.into_result().is_err()
+        ) {
+            debug!("ignoring zwp_text_input_v3 set_text_change_cause with unknown wire enum");
+            return;
+        }
+        if matches!(
+            &request,
+            zwp_text_input_v3::Request::SetContentType { hint, purpose }
+                if hint.into_result().is_err() || purpose.into_result().is_err()
+        ) {
+            debug!("ignoring zwp_text_input_v3 set_content_type with unknown wire enum");
+            return;
+        }
+
         if state.core.is_locked() {
             // Ensure text-input focus is cleared so Smithay still increments commit serials
             // (preventing protocol desync on unlock) while discarding all IME activation and
             // surrounding-text traffic while locked.
             let text_input = state.seat.text_input().clone();
             if text_input.focus().is_some() {
-                text_input.leave();
+                if state.ime.has_input_method() {
+                    text_input.leave();
+                }
                 text_input.set_focus(None);
             }
+            state.ime.last_focused_surface = None;
             state.ime.pending_cursor_rectangle = None;
             state.ime.last_cursor_rectangle = None;
         } else {
@@ -984,17 +1102,35 @@ impl Dispatch<ZwpInputMethodManagerV2, ()> for KylverState {
         dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        let is_get_input_method = matches!(
-            request,
-            zwp_input_method_manager_v2::Request::GetInputMethod { .. }
-        );
-        if is_get_input_method {
-            state.ime.active_input_method_count =
-                state.ime.active_input_method_count.saturating_add(1);
+        match request {
+            zwp_input_method_manager_v2::Request::GetInputMethod { seat, input_method } => {
+                if state.ime.has_input_method() {
+                    // Work around Smithay 0.7.0's duplicate `GetInputMethod` bug (which sends
+                    // `unavailable` to the existing active IME instead of the new duplicate):
+                    // initialize the duplicate as inert and send `unavailable` to the newcomer.
+                    debug!("rejecting duplicate zwp_input_method_v2 binding with unavailable");
+                    let im = data_init.init(input_method, InertImeResource);
+                    im.unavailable();
+                    return;
+                }
+                state.ime.active_input_method_count =
+                    state.ime.active_input_method_count.saturating_add(1);
+                <InputMethodManagerState as Dispatch<ZwpInputMethodManagerV2, (), Self>>::request(
+                    state,
+                    client,
+                    resource,
+                    zwp_input_method_manager_v2::Request::GetInputMethod { seat, input_method },
+                    data,
+                    dhandle,
+                    data_init,
+                );
+            }
+            other => {
+                <InputMethodManagerState as Dispatch<ZwpInputMethodManagerV2, (), Self>>::request(
+                    state, client, resource, other, data, dhandle, data_init,
+                );
+            }
         }
-        <InputMethodManagerState as Dispatch<ZwpInputMethodManagerV2, (), Self>>::request(
-            state, client, resource, request, data, dhandle, data_init,
-        );
     }
 
     fn destroyed(
@@ -1013,9 +1149,39 @@ delegate_dispatch!(KylverState: [
     ZwpInputMethodKeyboardGrabV2: InputMethodKeyboardUserData<Self>
 ] => InputMethodManagerState);
 
-delegate_dispatch!(KylverState: [
-    ZwpInputPopupSurfaceV2: InputMethodPopupSurfaceUserData
-] => InputMethodManagerState);
+impl Dispatch<ZwpInputPopupSurfaceV2, InputMethodPopupSurfaceUserData> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwpInputPopupSurfaceV2,
+        request: zwp_input_popup_surface_v2::Request,
+        data: &InputMethodPopupSurfaceUserData,
+        dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        <InputMethodManagerState as Dispatch<
+            ZwpInputPopupSurfaceV2,
+            InputMethodPopupSurfaceUserData,
+            Self,
+        >>::request(state, client, resource, request, data, dhandle, data_init);
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: ClientId,
+        resource: &ZwpInputPopupSurfaceV2,
+        data: &InputMethodPopupSurfaceUserData,
+    ) {
+        <InputMethodManagerState as Dispatch<
+            ZwpInputPopupSurfaceV2,
+            InputMethodPopupSurfaceUserData,
+            Self,
+        >>::destroyed(state, client, resource, data);
+        if state.ime.prune_dead_popups() {
+            state.needs_redraw = true;
+        }
+    }
+}
 
 impl Dispatch<ZwpInputMethodV2, InputMethodUserData<Self>> for KylverState {
     fn request(
@@ -1027,16 +1193,40 @@ impl Dispatch<ZwpInputMethodV2, InputMethodUserData<Self>> for KylverState {
         dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        let is_grab_keyboard = matches!(request, zwp_input_method_v2::Request::GrabKeyboard { .. });
+        if state.core.is_locked() {
+            match request {
+                zwp_input_method_v2::Request::CommitString { .. }
+                | zwp_input_method_v2::Request::SetPreeditString { .. }
+                | zwp_input_method_v2::Request::DeleteSurroundingText { .. }
+                | zwp_input_method_v2::Request::Commit { .. } => {
+                    debug!("ignoring zwp_input_method_v2 text request while session is locked");
+                    return;
+                }
+                zwp_input_method_v2::Request::GrabKeyboard { keyboard } => {
+                    debug!(
+                        "rejecting zwp_input_method_v2 grab_keyboard with inert resource while session is locked"
+                    );
+                    let _ = data_init.init(keyboard, InertImeResource);
+                    return;
+                }
+                zwp_input_method_v2::Request::GetInputPopupSurface { id, .. } => {
+                    debug!(
+                        "rejecting zwp_input_method_v2 get_input_popup_surface with inert resource while session is locked"
+                    );
+                    let _ = data_init.init(id, InertImeResource);
+                    return;
+                }
+                zwp_input_method_v2::Request::Destroy => {}
+                _ => {
+                    debug!("ignoring unknown zwp_input_method_v2 request while session is locked");
+                    return;
+                }
+            }
+        }
+
         <InputMethodManagerState as Dispatch<ZwpInputMethodV2, InputMethodUserData<Self>, Self>>::request(
             state, client, resource, request, data, dhandle, data_init,
         );
-        if state.core.is_locked() && is_grab_keyboard {
-            debug!(
-                "immediately unsetting zwp_input_method_v2 keyboard grab while session is locked"
-            );
-            let _ = unset_ime_keyboard_grab(state);
-        }
     }
 
     fn destroyed(
@@ -1073,15 +1263,8 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Self>> for KylverSta
         dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        let is_key_or_modifiers = matches!(
-            request,
-            zwp_virtual_keyboard_v1::Request::Key { .. }
-                | zwp_virtual_keyboard_v1::Request::Modifiers { .. }
-        );
-        if state.core.is_locked() && is_key_or_modifiers {
-            debug!(
-                "dropping zwp_virtual_keyboard_v1 key/modifiers injection while session is locked"
-            );
+        if state.core.is_locked() && !matches!(request, zwp_virtual_keyboard_v1::Request::Destroy) {
+            debug!("dropping zwp_virtual_keyboard_v1 request while session is locked");
             return;
         }
 
@@ -1959,5 +2142,639 @@ mod tests {
         let child_geo = state.parent_geometry(&server_child);
         assert_eq!(child_geo.loc.x, top_geo.loc.x + 24);
         assert_eq!(child_geo.loc.y, top_geo.loc.y + 16);
+    }
+
+    // -----------------------------------------------------------------------
+    // Raw Wayland wire test helpers for live zwp_input_method_v2,
+    // zwp_virtual_keyboard_v1, and malformed WEnum zwp_text_input_v3 frames
+    // -----------------------------------------------------------------------
+
+    fn wl_msg_u32s(obj_id: u32, opcode: u16, words: &[u32]) -> Vec<u8> {
+        let byte_len = u16::try_from(8 + words.len() * 4).expect("wire msg length fits u16");
+        let mut buf = Vec::with_capacity(usize::from(byte_len));
+        buf.extend_from_slice(&obj_id.to_ne_bytes());
+        buf.extend_from_slice(&((u32::from(byte_len) << 16) | u32::from(opcode)).to_ne_bytes());
+        for &w in words {
+            buf.extend_from_slice(&w.to_ne_bytes());
+        }
+        buf
+    }
+
+    fn wl_encode_string(out: &mut Vec<u32>, s: &str) {
+        let bytes = s.as_bytes();
+        let len_with_nul = u32::try_from(bytes.len() + 1).expect("wire string len fits u32");
+        out.push(len_with_nul);
+        let padded_words = (bytes.len() + 1).div_ceil(4);
+        let mut padded = vec![0_u8; padded_words * 4];
+        padded[..bytes.len()].copy_from_slice(bytes);
+        for &chunk in padded.as_chunks::<4>().0 {
+            out.push(u32::from_ne_bytes(chunk));
+        }
+    }
+
+    fn wl_bind_msg(
+        registry_id: u32,
+        name: u32,
+        interface: &str,
+        version: u32,
+        new_id: u32,
+    ) -> Vec<u8> {
+        let mut words = vec![name];
+        wl_encode_string(&mut words, interface);
+        words.push(version);
+        words.push(new_id);
+        wl_msg_u32s(registry_id, 0, &words)
+    }
+
+    fn drain_raw_events(stream: &mut UnixStream) -> Vec<(u32, u16, Vec<u8>)> {
+        use std::io::Read;
+
+        let _ = stream.set_nonblocking(true);
+        let mut raw = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        let mut events = Vec::new();
+        let mut off = 0;
+        while off + 8 <= raw.len() {
+            let obj_id = u32::from_ne_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+            let size_op =
+                u32::from_ne_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]]);
+            let size = (size_op >> 16) as usize;
+            let opcode = (size_op & 0xffff) as u16;
+            if size < 8 || off + size > raw.len() {
+                break;
+            }
+            events.push((obj_id, opcode, raw[off + 8..off + size].to_vec()));
+            off += size;
+        }
+        events
+    }
+
+    fn parse_registry_globals(
+        events: &[(u32, u16, Vec<u8>)],
+        registry_id: u32,
+    ) -> std::collections::HashMap<String, (u32, u32)> {
+        let mut map = std::collections::HashMap::new();
+        for (obj_id, opcode, payload) in events {
+            if *obj_id != registry_id || *opcode != 0 || payload.len() < 8 {
+                continue;
+            }
+            let name = u32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let str_len =
+                u32::from_ne_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+            if str_len == 0 || 8 + str_len > payload.len() {
+                continue;
+            }
+            let iface = String::from_utf8_lossy(&payload[8..8 + str_len - 1]).into_owned();
+            let padded_len = str_len.div_ceil(4) * 4;
+            let ver_off = 8 + padded_len;
+            if ver_off + 4 > payload.len() {
+                continue;
+            }
+            let version = u32::from_ne_bytes([
+                payload[ver_off],
+                payload[ver_off + 1],
+                payload[ver_off + 2],
+                payload[ver_off + 3],
+            ]);
+            map.insert(iface, (name, version));
+        }
+        map
+    }
+
+    fn raw_write_and_dispatch(
+        stream: &mut UnixStream,
+        bytes: &[u8],
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+    ) {
+        use std::io::Write;
+        stream.set_nonblocking(false).expect("blocking write");
+        stream
+            .write_all(bytes)
+            .expect("write raw wayland wire bytes");
+        display.dispatch_clients(state).expect("dispatch server");
+        display.flush_clients().expect("flush server");
+    }
+
+    #[test]
+    fn client_lacking_client_state_is_denied_privileged_ime_and_vk_globals() {
+        use smithay::reexports::wayland_server::backend::ClientData;
+
+        struct ForeignClientData;
+        impl ClientData for ForeignClientData {}
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = KylverState::new(
+            dh.clone(),
+            "kylver-ime-foreign-client".to_owned(),
+            CoreSize::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let (srv, cli) = UnixStream::pair().expect("pair");
+        let _foreign = dh
+            .insert_client(srv, Arc::new(ForeignClientData))
+            .expect("insert foreign client");
+        let conn = Connection::from_socket(cli).expect("conn");
+        let mut q = conn.new_event_queue::<GlobalsProbeClient>();
+        let qh = q.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = GlobalsProbeClient::default();
+        pump_probe(&mut display, &mut state, &conn, &mut q, &mut client);
+
+        assert!(
+            client.globals.contains("zwp_text_input_manager_v3"),
+            "zwp_text_input_manager_v3 remains visible to non-privileged clients"
+        );
+        assert!(
+            !client.globals.contains("zwp_input_method_manager_v2"),
+            "client lacking ClientState MUST NOT see zwp_input_method_manager_v2"
+        );
+        assert!(
+            !client.globals.contains("zwp_virtual_keyboard_manager_v1"),
+            "client lacking ClientState MUST NOT see zwp_virtual_keyboard_manager_v1"
+        );
+    }
+
+    #[test]
+    fn live_ime_and_virtual_keyboard_requests_are_isolated_while_locked_and_duplicate_im_rejected()
+    {
+        use std::os::fd::AsFd;
+
+        use rustix::{
+            fs::{MemfdFlags, memfd_create},
+            io::IoSlice,
+            net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg},
+        };
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = KylverState::new(
+            dh.clone(),
+            "kylver-ime-lock-wire-test".to_owned(),
+            CoreSize::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        // Connect raw privileged IME/VK client #1.
+        let (srv1, mut cli1) = UnixStream::pair().expect("pair 1");
+        let _c1 = dh
+            .insert_client(srv1, Arc::new(ClientState::default()))
+            .expect("insert client 1");
+        raw_write_and_dispatch(
+            &mut cli1,
+            &wl_msg_u32s(1, 1, &[2]),
+            &mut display,
+            &mut state,
+        );
+        let events1 = drain_raw_events(&mut cli1);
+        let globals = parse_registry_globals(&events1, 2);
+
+        let (seat_name, _) = *globals.get("wl_seat").expect("wl_seat global");
+        let (comp_name, _) = *globals.get("wl_compositor").expect("wl_compositor global");
+        let (im_mgr_name, _) = *globals
+            .get("zwp_input_method_manager_v2")
+            .expect("zwp_input_method_manager_v2 global");
+        let (vk_mgr_name, _) = *globals
+            .get("zwp_virtual_keyboard_manager_v1")
+            .expect("zwp_virtual_keyboard_manager_v1 global");
+
+        // Bind seat (3), compositor (4), im_mgr (5), vk_mgr (6), create surface (7),
+        // get_input_method (8), create_virtual_keyboard (9).
+        let mut setup = Vec::new();
+        setup.extend_from_slice(&wl_bind_msg(2, seat_name, "wl_seat", 7, 3));
+        setup.extend_from_slice(&wl_bind_msg(2, comp_name, "wl_compositor", 6, 4));
+        setup.extend_from_slice(&wl_bind_msg(
+            2,
+            im_mgr_name,
+            "zwp_input_method_manager_v2",
+            1,
+            5,
+        ));
+        setup.extend_from_slice(&wl_bind_msg(
+            2,
+            vk_mgr_name,
+            "zwp_virtual_keyboard_manager_v1",
+            1,
+            6,
+        ));
+        setup.extend_from_slice(&wl_msg_u32s(4, 0, &[7])); // wl_compositor.create_surface(7)
+        setup.extend_from_slice(&wl_msg_u32s(5, 0, &[3, 8])); // get_input_method(seat=3, id=8)
+        setup.extend_from_slice(&wl_msg_u32s(6, 0, &[3, 9])); // create_virtual_keyboard(seat=3, id=9)
+        raw_write_and_dispatch(&mut cli1, &setup, &mut display, &mut state);
+        let _ = drain_raw_events(&mut cli1);
+        assert!(state.ime.has_input_method());
+
+        // Duplicate `get_input_method` from client #2 MUST receive `unavailable` (opcode 6 on
+        // `zwp_input_method_v2`) without disrupting client #1.
+        let (srv2, mut cli2) = UnixStream::pair().expect("pair 2");
+        let _c2 = dh
+            .insert_client(srv2, Arc::new(ClientState::default()))
+            .expect("insert client 2");
+        let mut dup = Vec::new();
+        dup.extend_from_slice(&wl_msg_u32s(1, 1, &[2]));
+        dup.extend_from_slice(&wl_bind_msg(2, seat_name, "wl_seat", 7, 3));
+        dup.extend_from_slice(&wl_bind_msg(
+            2,
+            im_mgr_name,
+            "zwp_input_method_manager_v2",
+            1,
+            4,
+        ));
+        dup.extend_from_slice(&wl_msg_u32s(4, 0, &[3, 5])); // duplicate get_input_method(3, 5)
+        raw_write_and_dispatch(&mut cli2, &dup, &mut display, &mut state);
+        let dup_events = drain_raw_events(&mut cli2);
+        assert!(
+            dup_events.iter().any(|(id, op, _)| *id == 5 && *op == 6),
+            "duplicate zwp_input_method_v2 must receive `unavailable` event (opcode 6)"
+        );
+        assert!(
+            state.ime.has_input_method(),
+            "primary active IME must remain active after duplicate rejection"
+        );
+
+        // Lock the session and send EVERY privileged IME & virtual-keyboard request over the wire.
+        let _ = kylver_core::reduce(&mut state.core, Action::LockSession);
+        assert!(state.core.is_locked());
+
+        let mut locked_im_reqs = Vec::new();
+        let mut commit_str_words = Vec::new();
+        wl_encode_string(&mut commit_str_words, "injected-secret");
+        locked_im_reqs.extend_from_slice(&wl_msg_u32s(8, 0, &commit_str_words)); // commit_string
+        let mut preedit_words = Vec::new();
+        wl_encode_string(&mut preedit_words, "pre");
+        preedit_words.extend_from_slice(&[0, 3]);
+        locked_im_reqs.extend_from_slice(&wl_msg_u32s(8, 1, &preedit_words)); // set_preedit_string
+        locked_im_reqs.extend_from_slice(&wl_msg_u32s(8, 3, &[0])); // commit
+        locked_im_reqs.extend_from_slice(&wl_msg_u32s(8, 4, &[10, 7])); // get_input_popup_surface(10, 7)
+        locked_im_reqs.extend_from_slice(&wl_msg_u32s(8, 5, &[11])); // grab_keyboard(11)
+        // Release the inert grab (opcode 0) and destroy the inert popup (opcode 0) to confirm no crash.
+        locked_im_reqs.extend_from_slice(&wl_msg_u32s(11, 0, &[]));
+        locked_im_reqs.extend_from_slice(&wl_msg_u32s(10, 0, &[]));
+        raw_write_and_dispatch(&mut cli1, &locked_im_reqs, &mut display, &mut state);
+        let grab_reply = drain_raw_events(&mut cli1);
+
+        assert!(
+            !super::has_ime_keyboard_grab(&state),
+            "grab_keyboard while locked MUST NOT install InputMethodKeyboardGrab"
+        );
+        assert!(
+            state.ime.popups().is_empty(),
+            "get_input_popup_surface while locked MUST NOT register an IME popup"
+        );
+        assert!(
+            !grab_reply.iter().any(|(id, _, _)| *id == 11),
+            "inert locked grab_keyboard MUST NOT emit keymap/modifiers/repeat_info events"
+        );
+
+        // Send `zwp_virtual_keyboard_v1.keymap(format=1, fd, size=4)`, `key`, and `modifiers`
+        // while locked: all MUST be dropped cleanly without error or panic.
+        let keymap_fd = memfd_create(c"vk-lock-test", MemfdFlags::CLOEXEC).expect("memfd");
+        let keymap_msg = wl_msg_u32s(9, 0, &[1, 4]); // keymap(format=1, size=4) + fd via SCM_RIGHTS
+        let fds = [keymap_fd.as_fd()];
+        let mut cmsg_space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut cmsg = SendAncillaryBuffer::new(&mut cmsg_space);
+        assert!(cmsg.push(SendAncillaryMessage::ScmRights(&fds)));
+        cli1.set_nonblocking(false).expect("blocking");
+        sendmsg(
+            cli1.as_fd(),
+            &[IoSlice::new(&keymap_msg)],
+            &mut cmsg,
+            SendFlags::empty(),
+        )
+        .expect("sendmsg keymap with fd");
+
+        let mut vk_reqs = Vec::new();
+        vk_reqs.extend_from_slice(&wl_msg_u32s(9, 1, &[100, 30, 1])); // key
+        vk_reqs.extend_from_slice(&wl_msg_u32s(9, 2, &[1, 0, 0, 0])); // modifiers
+        raw_write_and_dispatch(&mut cli1, &vk_reqs, &mut display, &mut state);
+        let vk_events = drain_raw_events(&mut cli1);
+        assert!(
+            !vk_events.iter().any(|(id, op, _)| *id == 1 && *op == 0),
+            "locked virtual keyboard key/modifiers/keymap must be dropped without wl_display.error"
+        );
+    }
+
+    #[test]
+    fn sandboxed_text_input_unknown_wire_enums_do_not_panic_compositor() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = KylverState::new(
+            dh.clone(),
+            "kylver-ime-wenum-dos-test".to_owned(),
+            CoreSize::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        // 1. Bind a privileged IME daemon so `TextInputManagerState` actually processes requests.
+        let (im_srv, mut im_cli) = UnixStream::pair().expect("im pair");
+        let im_server_client = dh
+            .insert_client(im_srv, Arc::new(ClientState::default()))
+            .expect("insert im client");
+        raw_write_and_dispatch(
+            &mut im_cli,
+            &wl_msg_u32s(1, 1, &[2]),
+            &mut display,
+            &mut state,
+        );
+        let im_globals = parse_registry_globals(&drain_raw_events(&mut im_cli), 2);
+        let (seat_name, _) = *im_globals.get("wl_seat").expect("wl_seat");
+        let (im_mgr_name, _) = *im_globals
+            .get("zwp_input_method_manager_v2")
+            .expect("im_mgr");
+        let mut im_setup = Vec::new();
+        im_setup.extend_from_slice(&wl_bind_msg(2, seat_name, "wl_seat", 7, 3));
+        im_setup.extend_from_slice(&wl_bind_msg(
+            2,
+            im_mgr_name,
+            "zwp_input_method_manager_v2",
+            1,
+            4,
+        ));
+        im_setup.extend_from_slice(&wl_msg_u32s(4, 0, &[3, 5])); // get_input_method(seat=3, id=5)
+        raw_write_and_dispatch(&mut im_cli, &im_setup, &mut display, &mut state);
+
+        // 2. Connect a sandboxed client, map an xdg_toplevel so its surface has text-input focus,
+        //    and send malformed `WEnum::Unknown(999)` values to `set_text_change_cause` and
+        //    `set_content_type`.
+        let ctx = SecurityContext {
+            sandbox_engine: Some("flatpak".to_owned()),
+            app_id: Some("org.evil.Sandboxed".to_owned()),
+            instance_id: Some("inst-dos".to_owned()),
+            creator_client_id: im_server_client.id(),
+        };
+        let (sbx_srv, mut sbx_cli) = UnixStream::pair().expect("sbx pair");
+        let _sbx = dh
+            .insert_client(sbx_srv, Arc::new(ClientState::sandboxed(ctx)))
+            .expect("insert sandboxed client");
+        raw_write_and_dispatch(
+            &mut sbx_cli,
+            &wl_msg_u32s(1, 1, &[2]),
+            &mut display,
+            &mut state,
+        );
+        let sbx_globals = parse_registry_globals(&drain_raw_events(&mut sbx_cli), 2);
+        let (comp_name, _) = *sbx_globals.get("wl_compositor").expect("wl_compositor");
+        let (wm_name, _) = *sbx_globals.get("xdg_wm_base").expect("xdg_wm_base");
+        let (ti_mgr_name, _) = *sbx_globals
+            .get("zwp_text_input_manager_v3")
+            .expect("zwp_text_input_manager_v3");
+
+        let mut sbx_setup = Vec::new();
+        sbx_setup.extend_from_slice(&wl_bind_msg(2, seat_name, "wl_seat", 7, 3));
+        sbx_setup.extend_from_slice(&wl_bind_msg(2, comp_name, "wl_compositor", 6, 4));
+        sbx_setup.extend_from_slice(&wl_bind_msg(2, wm_name, "xdg_wm_base", 6, 5));
+        sbx_setup.extend_from_slice(&wl_bind_msg(
+            2,
+            ti_mgr_name,
+            "zwp_text_input_manager_v3",
+            1,
+            6,
+        ));
+        sbx_setup.extend_from_slice(&wl_msg_u32s(4, 0, &[7])); // create_surface(7)
+        sbx_setup.extend_from_slice(&wl_msg_u32s(5, 2, &[8, 7])); // get_xdg_surface(8, 7)
+        sbx_setup.extend_from_slice(&wl_msg_u32s(8, 1, &[9])); // get_toplevel(9)
+        sbx_setup.extend_from_slice(&wl_msg_u32s(7, 6, &[])); // wl_surface.commit
+        sbx_setup.extend_from_slice(&wl_msg_u32s(6, 1, &[10, 3])); // get_text_input(10, seat=3)
+        raw_write_and_dispatch(&mut sbx_cli, &sbx_setup, &mut display, &mut state);
+
+        // Focus the sandboxed surface explicitly so Smithay enters `TextInputManagerState::request`.
+        let win_id = *state.windows.keys().next().expect("sandboxed toplevel");
+        let sbx_surface = state
+            .windows
+            .get(&win_id)
+            .and_then(crate::xwayland::ManagedWindow::wl_surface)
+            .expect("sandboxed surface");
+        sync_text_input_focus(&mut state, Some(&FocusTarget::Wayland(sbx_surface)));
+
+        // Send `enable`, `set_text_change_cause(999)`, `set_content_type(999, 999)`, and `commit`.
+        let mut evil = Vec::new();
+        evil.extend_from_slice(&wl_msg_u32s(10, 1, &[])); // enable
+        evil.extend_from_slice(&wl_msg_u32s(10, 4, &[999])); // set_text_change_cause(Unknown(999))
+        evil.extend_from_slice(&wl_msg_u32s(10, 5, &[999, 999])); // set_content_type(Unknown(999), Unknown(999))
+        evil.extend_from_slice(&wl_msg_u32s(10, 7, &[])); // commit
+        raw_write_and_dispatch(&mut sbx_cli, &evil, &mut display, &mut state);
+
+        assert!(
+            state.ime.has_input_method(),
+            "compositor must survive unknown WEnum values from sandboxed zwp_text_input_v3 clients"
+        );
+    }
+
+    #[test]
+    fn ime_popup_surface_destroy_prunes_tracked_popups_and_marks_redraw() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = KylverState::new(
+            dh.clone(),
+            "kylver-ime-popup-destroy-test".to_owned(),
+            CoreSize::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        // Create a focused client toplevel first so the IME popup has a parent surface.
+        let (app_srv, app_cli) = UnixStream::pair().expect("app pair");
+        let _app = dh
+            .insert_client(app_srv, Arc::new(ClientState::default()))
+            .expect("insert app");
+        let app_conn = Connection::from_socket(app_cli).expect("app conn");
+        let mut app_q = app_conn.new_event_queue::<GlobalsProbeClient>();
+        let app_qh = app_q.handle();
+        let _app_reg = app_conn.display().get_registry(&app_qh, ());
+        let mut app_client = GlobalsProbeClient::default();
+        pump_probe(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_q,
+            &mut app_client,
+        );
+        let app_surf = app_client
+            .compositor
+            .as_ref()
+            .expect("comp")
+            .create_surface(&app_qh, ());
+        let app_xdg = app_client
+            .wm_base
+            .as_ref()
+            .expect("wm_base")
+            .get_xdg_surface(&app_surf, &app_qh, ());
+        let _app_top = app_xdg.get_toplevel(&app_qh, ());
+        app_surf.commit();
+        pump_probe(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_q,
+            &mut app_client,
+        );
+
+        let win_id = *state.windows.keys().next().expect("app window");
+        let server_app_surf = state
+            .windows
+            .get(&win_id)
+            .and_then(crate::xwayland::ManagedWindow::wl_surface)
+            .expect("server app surface");
+        sync_text_input_focus(&mut state, Some(&FocusTarget::Wayland(server_app_surf)));
+
+        // Connect raw IME daemon, create a popup surface, verify it is tracked, then destroy it.
+        let (im_srv, mut im_cli) = UnixStream::pair().expect("im pair");
+        let _im = dh
+            .insert_client(im_srv, Arc::new(ClientState::default()))
+            .expect("insert im");
+        raw_write_and_dispatch(
+            &mut im_cli,
+            &wl_msg_u32s(1, 1, &[2]),
+            &mut display,
+            &mut state,
+        );
+        let globals = parse_registry_globals(&drain_raw_events(&mut im_cli), 2);
+        let (seat_name, _) = *globals.get("wl_seat").expect("wl_seat");
+        let (comp_name, _) = *globals.get("wl_compositor").expect("wl_compositor");
+        let (im_mgr_name, _) = *globals.get("zwp_input_method_manager_v2").expect("im_mgr");
+
+        let mut create_popup = Vec::new();
+        create_popup.extend_from_slice(&wl_bind_msg(2, seat_name, "wl_seat", 7, 3));
+        create_popup.extend_from_slice(&wl_bind_msg(2, comp_name, "wl_compositor", 6, 4));
+        create_popup.extend_from_slice(&wl_bind_msg(
+            2,
+            im_mgr_name,
+            "zwp_input_method_manager_v2",
+            1,
+            5,
+        ));
+        create_popup.extend_from_slice(&wl_msg_u32s(4, 0, &[6])); // create_surface(6)
+        create_popup.extend_from_slice(&wl_msg_u32s(5, 0, &[3, 7])); // get_input_method(3, 7)
+        create_popup.extend_from_slice(&wl_msg_u32s(7, 4, &[8, 6])); // get_input_popup_surface(8, 6)
+        raw_write_and_dispatch(&mut im_cli, &create_popup, &mut display, &mut state);
+
+        assert_eq!(
+            state.ime.popups().len(),
+            1,
+            "get_input_popup_surface must register popup in ImeState"
+        );
+
+        state.needs_redraw = false;
+        raw_write_and_dispatch(
+            &mut im_cli,
+            &wl_msg_u32s(8, 0, &[]),
+            &mut display,
+            &mut state,
+        );
+        assert!(
+            state.ime.popups().is_empty(),
+            "zwp_input_popup_surface_v2::destroy must prune state.ime.popups"
+        );
+        assert!(
+            state.needs_redraw,
+            "zwp_input_popup_surface_v2::destroy must set state.needs_redraw = true"
+        );
+    }
+
+    #[test]
+    fn resolve_parent_geometry_translates_second_output_to_output_local_coordinates() {
+        use kylver_protocol::ipc::OutputSummary;
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = KylverState::new(
+            dh.clone(),
+            "kylver-ime-multi-output-test".to_owned(),
+            CoreSize::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let out2 = state.add_output(OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 1920,
+            y: 0,
+            ..OutputSummary::default()
+        });
+        state.dispatch(Action::FocusOutput { id: out2 });
+        assert_eq!(state.core.focused_output(), out2);
+
+        let (srv, cli) = UnixStream::pair().expect("pair");
+        let _c = dh
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(cli).expect("conn");
+        let mut q = conn.new_event_queue::<GlobalsProbeClient>();
+        let qh = q.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = GlobalsProbeClient::default();
+        pump_probe(&mut display, &mut state, &conn, &mut q, &mut client);
+
+        let surf = client
+            .compositor
+            .as_ref()
+            .expect("comp")
+            .create_surface(&qh, ());
+        let xdg = client
+            .wm_base
+            .as_ref()
+            .expect("wm")
+            .get_xdg_surface(&surf, &qh, ());
+        let _top = xdg.get_toplevel(&qh, ());
+        surf.commit();
+        pump_probe(&mut display, &mut state, &conn, &mut q, &mut client);
+
+        let win_id = *state.windows.keys().next().expect("second-output window");
+        assert_eq!(state.core.output_for_window(win_id), Some(out2));
+        let server_surf = state
+            .windows
+            .get(&win_id)
+            .and_then(crate::xwayland::ManagedWindow::wl_surface)
+            .expect("server surface");
+
+        let pose = state.visual_pose(win_id).expect("pose");
+        let insets = crate::ssd_input::window_content_insets(
+            &state,
+            win_id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let global_content = insets.content_rect(pose.rect);
+        assert!(
+            global_content.x >= 1920.0,
+            "window on DP-2 should have global X >= 1920, got {}",
+            global_content.x
+        );
+
+        let (local_rect, resolved_out) = super::resolve_parent_geometry(&state, &server_surf);
+        assert_eq!(resolved_out, out2);
+        assert_eq!(local_rect.loc.x, (global_content.x - 1920.0).round() as i32);
+        assert_eq!(local_rect.loc.y, global_content.y.round() as i32);
     }
 }
