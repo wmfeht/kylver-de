@@ -408,6 +408,16 @@ pub const fn should_bypass_ime_grab(
     if modifiers.logo {
         return true;
     }
+    if matches!(
+        raw,
+        xkb::keysyms::KEY_XF86ScreenSaver
+            | xkb::keysyms::KEY_XF86PowerOff
+            | xkb::keysyms::KEY_XF86Sleep
+            | xkb::keysyms::KEY_XF86Suspend
+            | xkb::keysyms::KEY_XF86Hibernate
+    ) {
+        return true;
+    }
     if modifiers.alt && (raw == xkb::keysyms::KEY_Tab || raw == xkb::keysyms::KEY_ISO_Left_Tab) {
         return true;
     }
@@ -1493,7 +1503,21 @@ mod tests {
             false,
         ));
 
-        // 4. `Alt+Tab` and `Alt+Shift+Tab` (`ISO_Left_Tab`) ALWAYS bypass.
+        // 4. Hardware lock and power/sleep/suspend/hibernate keys ALWAYS bypass.
+        for raw_key in [
+            xkb::keysyms::KEY_XF86ScreenSaver,
+            xkb::keysyms::KEY_XF86PowerOff,
+            xkb::keysyms::KEY_XF86Sleep,
+            xkb::keysyms::KEY_XF86Suspend,
+            xkb::keysyms::KEY_XF86Hibernate,
+        ] {
+            assert!(
+                should_bypass_ime_grab(&plain, Keysym::from(raw_key), false, false, false),
+                "hardware key {raw_key:#x} must bypass IME keyboard grab"
+            );
+        }
+
+        // 5. `Alt+Tab` and `Alt+Shift+Tab` (`ISO_Left_Tab`) ALWAYS bypass.
         assert!(should_bypass_ime_grab(
             &alt_mod,
             Keysym::from(xkb::keysyms::KEY_Tab),

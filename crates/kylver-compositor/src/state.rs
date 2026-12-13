@@ -26,7 +26,8 @@ use kylver_luau::{
 use kylver_protocol::{
     ipc::{
         CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,
-        CompositorSnapshot, InputSnapshot, NightLightCommand, NightLightSnapshot, OutputSummary,
+        CompositorSnapshot, CursorSnapshot, InputDeviceSummary, InputSnapshot,
+        KeyboardLayoutSnapshot, NightLightCommand, NightLightSnapshot, OutputSummary,
         OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
     },
     wayland::server::{
@@ -38,18 +39,21 @@ use kylver_protocol::{
 };
 use kylver_ssd::{DEFAULT_LABEL_HEIGHT, SsdEngine, hit_test_tab_segment, quantize_label_width};
 use kylver_tokens::{
-    ThemeOverride, ThemeSnapshot, ThemeStore, WallpaperEntry, WallpaperFit,
-    discover_wallpapers_in_dirs, is_supported_wallpaper_path,
+    DEFAULT_SCROLL_FACTOR, InputConfig, InputConfigOverride, InputConfigSnapshot, InputConfigStore,
+    KeyboardConfig, MAX_SCROLL_FACTOR, MIN_SCROLL_FACTOR, ThemeOverride, ThemeSnapshot, ThemeStore,
+    WallpaperEntry, WallpaperFit, discover_wallpapers_in_dirs, is_supported_wallpaper_path,
 };
 use smithay::{
     backend::{
         allocator::{Format, dmabuf::Dmabuf},
         drm::DrmDeviceFd,
         input::{
-            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
-            GestureEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
-            KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
-            Switch, SwitchState, SwitchToggleEvent,
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, Event, GestureBeginEvent,
+            GestureEndEvent, GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend,
+            InputEvent, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent,
+            PointerMotionEvent, ProximityState, Switch, SwitchState, SwitchToggleEvent,
+            TabletToolButtonEvent, TabletToolDescriptor, TabletToolEvent, TabletToolProximityEvent,
+            TabletToolTipEvent, TabletToolTipState, TouchEvent, TouchSlot,
         },
         renderer::{
             sync::Fence,
@@ -59,28 +63,48 @@ use smithay::{
     delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_data_device,
     delegate_dmabuf, delegate_drm_syncobj, delegate_foreign_toplevel_list,
     delegate_fractional_scale, delegate_idle_inhibit, delegate_output,
-    delegate_pointer_constraints, delegate_presentation, delegate_primary_selection,
-    delegate_relative_pointer, delegate_seat, delegate_shm, delegate_single_pixel_buffer,
-    delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_dialog,
-    delegate_xdg_shell, delegate_xdg_system_bell, delegate_xwayland_keyboard_grab,
-    delegate_xwayland_shell,
+    delegate_pointer_constraints, delegate_pointer_gestures, delegate_presentation,
+    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
+    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
+    delegate_xdg_decoration, delegate_xdg_dialog, delegate_xdg_shell, delegate_xdg_system_bell,
+    delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
     desktop::{
         PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
         find_popup_root_surface, utils::under_from_surface_tree,
     },
     input::{
         Seat, SeatHandler, SeatState,
-        keyboard::{FilterResult, KeyboardHandle, ModifiersState, XkbConfig, xkb},
+        keyboard::{FilterResult, KeyboardHandle, Layout, ModifiersState, XkbConfig, xkb},
         pointer::{
-            AxisFrame, ButtonEvent, CursorImageStatus, Focus, MotionEvent, PointerHandle,
+            AxisFrame, ButtonEvent, CursorImageStatus, Focus,
+            GestureHoldBeginEvent as PointerGestureHoldBeginEvent,
+            GestureHoldEndEvent as PointerGestureHoldEndEvent,
+            GesturePinchBeginEvent as PointerGesturePinchBeginEvent,
+            GesturePinchEndEvent as PointerGesturePinchEndEvent,
+            GesturePinchUpdateEvent as PointerGesturePinchUpdateEvent,
+            GestureSwipeBeginEvent as PointerGestureSwipeBeginEvent,
+            GestureSwipeEndEvent as PointerGestureSwipeEndEvent,
+            GestureSwipeUpdateEvent as PointerGestureSwipeUpdateEvent, MotionEvent, PointerHandle,
             RelativeMotionEvent,
+        },
+        touch::{
+            DownEvent as TouchDownEventData, MotionEvent as TouchMotionEventData, TouchHandle,
+            TouchTarget, UpEvent as TouchUpEventData,
         },
     },
     output::Output,
     reexports::{
         calloop::LoopHandle,
         wayland_protocols::{
-            wp::content_type::v1::server::wp_content_type_v1,
+            wp::{
+                content_type::v1::server::wp_content_type_v1,
+                tablet::zv2::server::{
+                    zwp_tablet_manager_v2::{self, ZwpTabletManagerV2},
+                    zwp_tablet_seat_v2::{self, ZwpTabletSeatV2},
+                    zwp_tablet_tool_v2::ZwpTabletToolV2,
+                    zwp_tablet_v2::ZwpTabletV2,
+                },
+            },
             xdg::{
                 decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
                 shell::server::xdg_toplevel,
@@ -92,8 +116,9 @@ use smithay::{
             screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
         },
         wayland_server::{
-            Client, DisplayHandle, Resource,
+            Client, DataInit, Dispatch, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason, ObjectId},
+            delegate_dispatch, delegate_global_dispatch,
             protocol::{
                 wl_buffer, wl_data_device_manager::DndAction, wl_data_source::WlDataSource,
                 wl_output, wl_seat, wl_surface::WlSurface,
@@ -124,6 +149,7 @@ use smithay::{
             PointerConstraint, PointerConstraintsHandler, PointerConstraintsState,
             with_pointer_constraint,
         },
+        pointer_gestures::PointerGesturesState,
         presentation::{PresentationFeedbackCachedState, PresentationState},
         relative_pointer::RelativePointerManagerState,
         seat::WaylandFocus,
@@ -148,7 +174,10 @@ use smithay::{
         },
         shm::{ShmHandler, ShmState},
         single_pixel_buffer::{SinglePixelBufferState, get_single_pixel_buffer},
-        tablet_manager::TabletSeatHandler,
+        tablet_manager::{
+            TabletDescriptor, TabletManagerState, TabletSeatHandler, TabletSeatTrait,
+            TabletSeatUserData, TabletToolHandle, TabletToolUserData, TabletUserData,
+        },
         viewporter::{ViewportCachedState, ViewporterState},
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
@@ -169,7 +198,7 @@ use crate::{
     gamma_control::{ColorControlArbiter, GammaControlState, OutputColorPlan, PendingGammaUpdate},
     idle::IdleTracker,
     image_capture::ImageCopyCaptureManager,
-    ime::ImeState,
+    ime::{ImeKeyRouting, ImeState},
     monitors::{MonitorConfigStore, PendingOutputChange, SavedMonitorConfig, TearingPolicy},
     night_light::NightLightManager,
     output_management::{self, OutputManagementState},
@@ -192,6 +221,7 @@ use crate::{
         evaluate_syncobj_readiness, snapshot_surface_sync_points,
     },
     theme_watch::ThemeWatcher,
+    xkb_state::XkbRuntimeState,
     xwayland::{ManagedWindow, XWaylandScaleMode},
 };
 
@@ -431,6 +461,45 @@ struct ActiveSwipeGesture {
     locked_axis: Option<SwipeAxis>,
 }
 
+/// Ownership decision recorded when a multi-finger touchpad gesture begins, ensuring updates and
+/// completion events stay routed consistently to either the compositor or the focused Wayland
+/// client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveGestureOwner {
+    /// Compositor-owned workspace / layout swipe (`config.gestures.workspace_swipe_fingers`).
+    CompositorWorkspace,
+    /// Compositor-owned overview toggle / pan swipe (`config.gestures.overview_swipe_fingers`).
+    CompositorOverview,
+    /// Client-owned `zwp_pointer_gesture_swipe_v1` swipe forwarded via [`PointerHandle`].
+    ClientSwipe,
+    /// Client-owned `zwp_pointer_gesture_pinch_v1` pinch forwarded via [`PointerHandle`].
+    ClientPinch,
+    /// Client-owned `zwp_pointer_gesture_hold_v1` hold forwarded via [`PointerHandle`].
+    ClientHold,
+}
+
+/// Originating hardware device context supplied by backend input loops (such as `libinput` on DRM)
+/// alongside [`InputEvent`]s.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputDeviceContext {
+    /// Kernel sysfs device name (e.g. `"event4"`), if known.
+    pub sysname: Option<String>,
+    /// Effective scroll delta multiplier for this device (clamped to `0.1..=10.0`).
+    pub scroll_factor: f64,
+    /// Optional Wayland output connector name mapped to this touchscreen or graphics tablet.
+    pub mapped_output: Option<String>,
+}
+
+impl Default for InputDeviceContext {
+    fn default() -> Self {
+        Self {
+            sysname: None,
+            scroll_factor: DEFAULT_SCROLL_FACTOR,
+            mapped_output: None,
+        }
+    }
+}
+
 /// Outcome of handling a key press while global overview mode is active.
 enum OverviewKeyOutcome {
     Actions(Vec<Action>),
@@ -594,6 +663,32 @@ pub struct KylverState {
     pub theme_watcher: Option<ThemeWatcher>,
     /// Atomic layered TOML theme store shared with control IPC and `kylver_shell_v1`.
     pub theme_store: ThemeStore,
+    /// Layered `input.toml` configuration store (keyboard, touchpad, pointer, cursor, gestures,
+    /// and per-device overrides).
+    pub input_store: InputConfigStore,
+    /// Tracks whether [`Self::input_store`] was explicitly injected (e.g. by a hermetic test), so
+    /// headless mode without an explicit store stays in-memory and never writes to `~/.config`.
+    input_store_explicit: bool,
+    /// Live `notify` filesystem watcher for layered `input.toml` hot-reloads.
+    pub input_watcher: Option<ThemeWatcher>,
+    /// Runtime XKB layout engine, short-code snapshot cache, and held-key tracker for VT hygiene.
+    pub xkb_runtime: XkbRuntimeState,
+    /// Cached summaries of connected `libinput` devices synchronized from the hardware backend.
+    pub device_summaries: Vec<InputDeviceSummary>,
+    /// Set to `true` whenever `input.toml` changes so the DRM backend re-applies `libinput`
+    /// settings across all connected devices on the next loop tick.
+    pub pending_device_reconfig: bool,
+    /// Monotonically increasing counter bumped whenever effective `(cursor_theme, cursor_size)`
+    /// changes so DRM hardware cursors and software cursor caches reload cleanly.
+    pub cursor_generation: u64,
+    /// Last effective `(cursor_theme, cursor_size)` applied by [`Self::apply_input_config`].
+    last_applied_cursor: (String, u32),
+    /// Last normalized [`KeyboardConfig`] applied by [`Self::apply_input_config`].
+    last_applied_keyboard: KeyboardConfig,
+    /// Per-device resolved scroll speed multipliers keyed by kernel sysname (`"event4"`, ...).
+    pub device_scroll_factors: HashMap<String, f64>,
+    /// Per-device resolved Wayland output connector mappings keyed by kernel sysname.
+    pub device_mapped_outputs: HashMap<String, String>,
     /// Privileged `kylver_shell_v1` protocol server state for out-of-process `kylver-shell`.
     pub shell: ShellProtocolState,
     /// Active shell ownership mode reported in [`CompositorSnapshot`].
@@ -789,6 +884,36 @@ pub struct KylverState {
     pub keyboard: KeyboardHandle<Self>,
     /// Pointer handle on the primary seat.
     pub pointer: PointerHandle<Self>,
+    /// Multi-touch handle on the primary seat (`wl_touch`).
+    pub touch: TouchHandle<Self>,
+    /// `zwp_pointer_gestures_v1` global state (swipe, pinch, and hold touchpad gestures).
+    pub pointer_gestures_state: PointerGesturesState,
+    /// `zwp_tablet_v2` global state (graphics tablet and stylus tools).
+    pub tablet_manager_state: TabletManagerState,
+    /// Active `wl_touch` contact slots mapped to their hit-tested target on `TouchDown`.
+    pub active_touch_points: HashMap<TouchSlot, FocusTarget>,
+    /// Surface logical origins associated with active `wl_touch` slots.
+    active_touch_origins: HashMap<TouchSlot, Point<f64, Logical>>,
+    /// Active touch slots with events not yet finalized by `wl_touch::frame` (used to guarantee
+    /// `wl_touch::cancel` delivery after `touch.frame()` in Smithay 0.7).
+    touch_unframed_slots: HashSet<TouchSlot>,
+    /// Tracks whether at least one lock-surface touch event was delivered since lock entry so
+    /// `handle_touch_frame` never forwards stale pre-lock `wl_touch::frame` events to background
+    /// clients while locked.
+    lock_touch_frame_pending: bool,
+    /// Active multi-finger touchpad gesture ownership (compositor vs. focused Wayland client).
+    pub active_gesture_owner: Option<ActiveGestureOwner>,
+    /// Ref-counted clients currently holding a live `zwp_tablet_seat_v2` object.
+    tablet_seat_clients: HashMap<ClientId, usize>,
+    /// Tracks whether a synthetic fallback left-mouse button is currently held by a tablet stylus
+    /// tip targeting a surface whose client has not bound `zwp_tablet_v2`.
+    tablet_fallback_tip_down: bool,
+    /// Active synthetic pointer button codes currently pressed via tablet stylus fallback so
+    /// releases always match prior presses across surface transitions.
+    tablet_fallback_buttons: HashSet<u32>,
+    /// Tablet tools currently in proximity so session lock / VT pause can cleanly emit
+    /// `proximity_out`.
+    active_tablet_tools: Vec<TabletToolDescriptor>,
     /// Current client-requested cursor image status (`Default`, `Named`, `Surface`, `Hidden`).
     pub cursor_status: CursorImageStatus,
     /// Whether a client-initiated Wayland drag-and-drop grab is currently active.
@@ -1026,6 +1151,8 @@ impl KylverState {
         let cursor_shape_state = CursorShapeManagerState::new::<Self>(&display_handle);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
+        let pointer_gestures_state = PointerGesturesState::new::<Self>(&display_handle);
+        let tablet_manager_state = TabletManagerState::new::<Self>(&display_handle);
         let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&display_handle);
         let presentation_clock_id = CLOCK_MONOTONIC_ID;
         let presentation_state =
@@ -1040,7 +1167,7 @@ impl KylverState {
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let _shell_manager_global =
-            display_handle.create_global::<Self, KylverShellManagerV1, ()>(4, ());
+            display_handle.create_global::<Self, KylverShellManagerV1, ()>(5, ());
         let _rune_surface_manager_global =
             display_handle.create_global::<Self, KylverRuneSurfaceManagerV1, ()>(1, ());
         let _screencopy_global =
@@ -1056,11 +1183,64 @@ impl KylverState {
         let capture = CaptureManager::new();
         let image_capture = ImageCopyCaptureManager::new();
 
+        #[cfg(test)]
+        let input_store = InputConfigStore::in_memory(InputConfig::default());
+        #[cfg(not(test))]
+        let input_store = InputConfigStore::load_default();
+        let input_watcher = build_input_watcher(&input_store);
+        let initial_input_cfg = input_store.snapshot().config;
+        let initial_kb_cfg = initial_input_cfg.keyboard.clone().normalized();
+        let (raw_initial_cursor_theme, initial_cursor_size) =
+            crate::cursor_theme::effective_cursor_config(&initial_input_cfg.cursor);
+        let initial_cursor = (
+            crate::xwayland::sanitize_cursor_theme(&raw_initial_cursor_theme).to_owned(),
+            initial_cursor_size,
+        );
+
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat-0");
-        let keyboard = seat
-            .add_keyboard(XkbConfig::default(), 200, 25)
-            .map_err(|err| anyhow::anyhow!("failed to initialize xkb keyboard: {err}"))?;
+        let initial_xkb_options =
+            (!initial_kb_cfg.options.is_empty()).then(|| initial_kb_cfg.options.clone());
+        let initial_xkb_config = XkbConfig {
+            rules: &initial_kb_cfg.rules,
+            model: &initial_kb_cfg.model,
+            layout: &initial_kb_cfg.layout,
+            variant: &initial_kb_cfg.variant,
+            options: initial_xkb_options,
+        };
+        let (keyboard, effective_kb_cfg) = match seat.add_keyboard(
+            initial_xkb_config,
+            initial_kb_cfg.repeat_delay,
+            initial_kb_cfg.repeat_rate,
+        ) {
+            Ok(kbd) => (kbd, initial_kb_cfg),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    layout = %initial_kb_cfg.layout,
+                    variant = %initial_kb_cfg.variant,
+                    "failed to compile configured startup XKB keymap; falling back to default"
+                );
+                let fallback_kb = KeyboardConfig {
+                    repeat_delay: initial_kb_cfg.repeat_delay,
+                    repeat_rate: initial_kb_cfg.repeat_rate,
+                    ..KeyboardConfig::default()
+                };
+                let kbd = seat
+                    .add_keyboard(
+                        XkbConfig::default(),
+                        fallback_kb.repeat_delay,
+                        fallback_kb.repeat_rate,
+                    )
+                    .map_err(|fallback_err| {
+                        anyhow::anyhow!("failed to initialize xkb keyboard: {fallback_err}")
+                    })?;
+                (kbd, fallback_kb)
+            }
+        };
+        let xkb_runtime = XkbRuntimeState::from_keyboard_handle(&keyboard, effective_kb_cfg);
+        let last_applied_keyboard = xkb_runtime.config().clone();
         let pointer = seat.add_pointer();
+        let touch = seat.add_touch();
 
         let initial_w = u32::try_from(initial_size.width.max(1)).unwrap_or(1);
         let initial_h = u32::try_from(initial_size.height.max(1)).unwrap_or(1);
@@ -1138,6 +1318,17 @@ impl KylverState {
             keybinds_watcher,
             theme_watcher,
             theme_store,
+            input_store,
+            input_store_explicit: false,
+            input_watcher,
+            xkb_runtime,
+            device_summaries: Vec::new(),
+            pending_device_reconfig: false,
+            cursor_generation: 0,
+            last_applied_cursor: initial_cursor,
+            last_applied_keyboard,
+            device_scroll_factors: HashMap::new(),
+            device_mapped_outputs: HashMap::new(),
             shell,
             shell_ownership_mode: ShellOwnershipMode::Disabled,
             shell_supervisor_status: SupervisorStatus::Disabled,
@@ -1226,6 +1417,18 @@ impl KylverState {
             seat,
             keyboard,
             pointer,
+            touch,
+            pointer_gestures_state,
+            tablet_manager_state,
+            active_touch_points: HashMap::new(),
+            active_touch_origins: HashMap::new(),
+            touch_unframed_slots: HashSet::new(),
+            lock_touch_frame_pending: false,
+            active_gesture_owner: None,
+            tablet_seat_clients: HashMap::new(),
+            tablet_fallback_tip_down: false,
+            tablet_fallback_buttons: HashSet::new(),
+            active_tablet_tools: Vec::new(),
             cursor_status: CursorImageStatus::default_named(),
             dnd_active: false,
             dnd_icon: None,
@@ -2051,7 +2254,17 @@ impl KylverState {
             xwayland_restart_count: Some(self.xwayland_restart_count),
             locked: self.core.is_locked(),
             dpms_on: self.core.is_dpms_on(),
-            input: InputSnapshot::default(),
+            input: {
+                let (cursor_theme, cursor_size) = self.effective_cursor_config();
+                InputSnapshot {
+                    keyboard: self.xkb_runtime.snapshot().clone(),
+                    cursor: CursorSnapshot {
+                        theme: cursor_theme,
+                        size: cursor_size,
+                    },
+                    devices: self.device_summaries.clone(),
+                }
+            },
         }
     }
 
@@ -2073,6 +2286,255 @@ impl KylverState {
             snapshot.locked = true;
         }
         snapshot
+    }
+
+    /// Returns a cloned snapshot of the active normalized [`InputConfig`].
+    #[must_use]
+    pub fn input_config(&self) -> InputConfig {
+        self.input_store.snapshot().config
+    }
+
+    /// Resolves the effective `(cursor_theme, cursor_size)` from the active `input.toml`
+    /// `[cursor]` table with `$XCURSOR_THEME` / `$XCURSOR_SIZE` fallbacks.
+    #[must_use]
+    pub fn effective_cursor_config(&self) -> (String, u32) {
+        let cfg = self.input_store.snapshot().config;
+        let (theme, size) = crate::cursor_theme::effective_cursor_config(&cfg.cursor);
+        (
+            crate::xwayland::sanitize_cursor_theme(&theme).to_owned(),
+            size,
+        )
+    }
+
+    /// Returns the monotonically increasing cursor reload generation counter (bumped whenever
+    /// effective `(cursor_theme, cursor_size)` changes).
+    #[must_use]
+    pub const fn cursor_generation(&self) -> u64 {
+        self.cursor_generation
+    }
+
+    /// Consumes and returns the `pending_device_reconfig` flag set whenever `input.toml` changes
+    /// so `drm.rs` can re-apply `libinput` settings across connected devices.
+    #[must_use]
+    pub fn take_pending_device_reconfig(&mut self) -> bool {
+        std::mem::take(&mut self.pending_device_reconfig)
+    }
+
+    /// Replaces the cached connected input device summaries (and derives `device_mapped_outputs`
+    /// from any `mapped_output` fields), pushing a fresh [`CompositorSnapshot`] if the device list
+    /// changed.
+    pub fn set_input_devices(&mut self, summaries: Vec<InputDeviceSummary>) {
+        let mapped_outputs: HashMap<String, String> = summaries
+            .iter()
+            .filter_map(|dev| {
+                dev.mapped_output
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|out| (dev.sysname.clone(), out.to_owned()))
+            })
+            .collect();
+        self.device_mapped_outputs = mapped_outputs;
+        if self.device_summaries != summaries {
+            self.device_summaries = summaries;
+            self.push_shell_state_snapshot();
+        }
+    }
+
+    /// Synchronizes full `DeviceRegistry` state (`summaries`, `scroll_factors`, and
+    /// `mapped_outputs`) from a live hardware backend such as DRM `libinput` into [`KylverState`].
+    pub fn sync_device_registry_state(
+        &mut self,
+        summaries: Vec<InputDeviceSummary>,
+        scroll_factors: HashMap<String, f64>,
+        mapped_outputs: HashMap<String, String>,
+    ) {
+        self.device_scroll_factors = scroll_factors;
+        self.device_mapped_outputs = mapped_outputs;
+        if self.device_summaries != summaries {
+            self.device_summaries = summaries;
+            self.push_shell_state_snapshot();
+        }
+    }
+
+    /// Replaces [`Self::input_store`] with an explicit store (rebuilding [`Self::input_watcher`]
+    /// and immediately applying the loaded configuration). Intended for hermetic tests and custom
+    /// configuration paths.
+    pub fn set_input_store(&mut self, store: InputConfigStore) {
+        self.input_watcher = build_input_watcher(&store);
+        self.input_store = store;
+        self.input_store_explicit = true;
+        self.apply_input_config();
+    }
+
+    /// Reloads layered `input.toml` files from disk and applies any updated keyboard, device,
+    /// gesture, and cursor configuration live.
+    ///
+    /// Returns `Ok(true)` if the effective [`InputConfig`] changed on disk, `Ok(false)` if
+    /// unchanged (still flagging `pending_device_reconfig = true` so hardware devices re-sync).
+    ///
+    /// # Errors
+    /// Returns a human-readable error if an existing `input.toml` file cannot be read or parsed
+    /// (preserving the last known-good configuration).
+    pub fn reload_input_config(&mut self) -> Result<bool, String> {
+        let changed = self.input_store.reload().map_err(|err| err.to_string())?;
+        self.apply_input_config();
+        Ok(changed)
+    }
+
+    /// Atomically updates and persists per-user `input.toml` overrides, drains
+    /// [`Self::input_watcher`] to avoid redundant self-reloads, and applies the updated
+    /// configuration live.
+    ///
+    /// In `headless_mode` without an explicitly injected [`InputConfigStore`], operates purely in
+    /// memory so tests never mutate the real user's `~/.config/kylver/input.toml`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if reading, serializing, or atomically writing `input.toml`
+    /// fails.
+    pub fn update_input_override(
+        &mut self,
+        mutate: impl FnOnce(&mut InputConfigOverride),
+    ) -> Result<InputConfigSnapshot, String> {
+        if self.headless_mode && !self.input_store_explicit {
+            let current = self.input_store.snapshot().config;
+            self.input_store = InputConfigStore::in_memory(current);
+            self.input_watcher = None;
+        }
+        let snapshot = self
+            .input_store
+            .update_user_override(mutate)
+            .map_err(|err| err.to_string())?;
+        if let Some(watcher) = &self.input_watcher {
+            let _ = watcher.poll_changed();
+        }
+        self.apply_input_config();
+        Ok(snapshot)
+    }
+
+    /// Live-applies a candidate [`KeyboardConfig`] to the seat's XKB keymap and repeat parameters
+    /// without persisting to disk, returning the resulting [`KeyboardLayoutSnapshot`] on success.
+    ///
+    /// # Errors
+    /// Returns a descriptive error if `xkbcommon` fails to compile the requested keymap (leaving
+    /// the previous keymap untouched).
+    pub fn apply_keyboard_config_live(
+        &mut self,
+        cfg: &KeyboardConfig,
+    ) -> Result<KeyboardLayoutSnapshot, String> {
+        let mut xkb_runtime = std::mem::take(&mut self.xkb_runtime);
+        let keyboard = self.keyboard.clone();
+        let result = xkb_runtime.apply_keyboard_config(self, &keyboard, cfg);
+        self.xkb_runtime = xkb_runtime;
+        match result {
+            Ok(snapshot) => {
+                self.last_applied_keyboard = self.xkb_runtime.config().clone();
+                self.push_shell_state_snapshot();
+                self.needs_redraw = true;
+                Ok(snapshot)
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Applies the current [`Self::input_store`] snapshot live across XKB keyboard settings,
+    /// `libinput` device reconfiguration (`pending_device_reconfig`), XWayland/D-Bus cursor
+    /// propagation, and `kylver_shell_v1` state snapshots.
+    pub fn apply_input_config(&mut self) {
+        let cfg = self.input_store.snapshot().config;
+
+        if cfg.keyboard != self.last_applied_keyboard {
+            let mut xkb_runtime = std::mem::take(&mut self.xkb_runtime);
+            let keyboard = self.keyboard.clone();
+            let result = xkb_runtime.apply_keyboard_config(self, &keyboard, &cfg.keyboard);
+            self.xkb_runtime = xkb_runtime;
+            match result {
+                Ok(_) => {
+                    self.last_applied_keyboard = cfg.keyboard.clone();
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        layout = %cfg.keyboard.layout,
+                        variant = %cfg.keyboard.variant,
+                        "failed to apply updated keyboard XKB config; keeping previous keymap"
+                    );
+                }
+            }
+        }
+
+        self.pending_device_reconfig = true;
+
+        let effective_cursor = self.effective_cursor_config();
+        if effective_cursor != self.last_applied_cursor {
+            self.last_applied_cursor = effective_cursor.clone();
+            self.cursor_generation = self.cursor_generation.saturating_add(1);
+            self.sync_xwayland_cursor();
+            if !self.headless_mode && !cfg!(test) {
+                crate::xwayland::sync_cursor_activation_environment(
+                    &effective_cursor.0,
+                    effective_cursor.1,
+                );
+            }
+            self.needs_redraw = true;
+        }
+
+        self.push_shell_state_snapshot();
+    }
+
+    /// Cycles the active XKB keyboard layout group by `delta` (`+1` next, `-1` previous) and
+    /// broadcasts the updated [`CompositorSnapshot`] to `kylver-shell`.
+    ///
+    /// Works identically on both unlocked and locked sessions.
+    pub fn cycle_keyboard_layout(&mut self, delta: i32) -> KeyboardLayoutSnapshot {
+        let mut xkb_runtime = std::mem::take(&mut self.xkb_runtime);
+        let keyboard = self.keyboard.clone();
+        let snapshot = xkb_runtime.cycle_layout(self, &keyboard, delta);
+        self.xkb_runtime = xkb_runtime;
+        self.push_shell_state_snapshot();
+        self.needs_redraw = true;
+        snapshot
+    }
+
+    /// Activates the 0-based XKB keyboard layout group `index` and broadcasts the updated
+    /// [`CompositorSnapshot`] to `kylver-shell`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if `index` is out of range for the live keymap.
+    pub fn set_keyboard_layout_index(
+        &mut self,
+        index: u32,
+    ) -> Result<KeyboardLayoutSnapshot, String> {
+        let mut xkb_runtime = std::mem::take(&mut self.xkb_runtime);
+        let keyboard = self.keyboard.clone();
+        let result = xkb_runtime.set_layout_index(self, &keyboard, index);
+        self.xkb_runtime = xkb_runtime;
+        if result.is_ok() {
+            self.push_shell_state_snapshot();
+            self.needs_redraw = true;
+        }
+        result
+    }
+
+    /// Activates an XKB keyboard layout group matching `target` (numeric 0-based index, layout
+    /// code, indicator short code, or layout name/prefix) and broadcasts the updated
+    /// [`CompositorSnapshot`] to `kylver-shell`.
+    ///
+    /// # Errors
+    /// Returns a descriptive error if `target` is empty, out of range, ambiguous, or unmatched.
+    pub fn set_keyboard_layout_by_target(
+        &mut self,
+        target: &str,
+    ) -> Result<KeyboardLayoutSnapshot, String> {
+        let mut xkb_runtime = std::mem::take(&mut self.xkb_runtime);
+        let keyboard = self.keyboard.clone();
+        let result = xkb_runtime.set_layout_by_target(self, &keyboard, target);
+        self.xkb_runtime = xkb_runtime;
+        if result.is_ok() {
+            self.push_shell_state_snapshot();
+            self.needs_redraw = true;
+        }
+        result
     }
 
     /// Synchronizes live [`crate::shell_supervisor::ShellSupervisor`] ownership mode, status, and
@@ -2566,7 +3028,8 @@ impl KylverState {
     /// Removes a destroyed or disconnected shell panel and synchronizes exclusive zones, keyboard
     /// focus, and state snapshots.
     pub fn remove_shell_panel(&mut self, id: PanelId) {
-        if self.shell.remove_panel(id).is_some() {
+        if let Some(removed) = self.shell.remove_panel(id) {
+            self.prune_touch_points_for_surface(&removed.surface.id());
             self.sync_shell_exclusive_zone();
             self.sync_shell_keyboard_focus();
             let time_ms = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
@@ -2707,8 +3170,17 @@ impl KylverState {
         min_rank: u8,
         max_rank: u8,
     ) -> Option<(FocusTarget, Point<f64, Logical>)> {
-        let px = self.pointer_location.x;
-        let py = self.pointer_location.y;
+        self.shell_panel_under_point_in_layers(self.pointer_location, min_rank, max_rank)
+    }
+
+    fn shell_panel_under_point_in_layers(
+        &self,
+        pos: Point<f64, Logical>,
+        min_rank: u8,
+        max_rank: u8,
+    ) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        let px = pos.x;
+        let py = pos.y;
 
         for panel in self.shell.visible_panels_front_to_back() {
             if panel.role == PanelRole::Hud {
@@ -3576,9 +4048,35 @@ impl KylverState {
             }
         }
 
+        let input_changed = self
+            .input_watcher
+            .as_ref()
+            .is_some_and(ThemeWatcher::poll_changed);
+        if input_changed {
+            match self.input_store.reload() {
+                Ok(true) => {
+                    info!("detected input.toml change; applying updated input configuration");
+                    self.apply_input_config();
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "detected input.toml change but reload failed; preserving previous config"
+                    );
+                }
+            }
+        }
+
         if self.perf.poll() {
             self.push_shell_state_snapshot();
         }
+    }
+
+    /// Alias for [`Self::poll_plugin_reloads`] that polls Luau plugins, `keybinds.toml`,
+    /// `theme.toml`, and `input.toml` watchers at ~4 Hz.
+    pub fn poll_config_reloads(&mut self) {
+        self.poll_plugin_reloads();
     }
 
     /// Records a presented compositor frame for live FPS telemetry.
@@ -4012,8 +4510,8 @@ impl KylverState {
                     "executing SpawnProcess effect"
                 );
                 let activation_token = self.mint_external_activation_token(None);
-                let xcursor_size = crate::cursor_theme::effective_cursor_size().to_string();
-                let xcursor_theme = crate::cursor_theme::effective_cursor_theme_name();
+                let (xcursor_theme, cursor_size_px) = self.effective_cursor_config();
+                let xcursor_size = cursor_size_px.to_string();
                 let mut cmd = Command::new(&program);
                 cmd.args(&args)
                     .env("WAYLAND_DISPLAY", &self.socket_name)
@@ -4125,16 +4623,22 @@ impl KylverState {
                 self.needs_redraw = true;
             }
             Effect::CycleKeyboardLayout { delta } => {
+                let snap = self.cycle_keyboard_layout(delta);
                 debug!(
                     delta,
-                    "received Effect::CycleKeyboardLayout (runtime XKB layout switching wired in WP-04-5)"
+                    active_index = snap.active_index,
+                    active_short_code = %snap.active_short_code,
+                    "cycled active XKB keyboard layout"
                 );
             }
             Effect::SetKeyboardLayoutIndex(index) => {
-                debug!(
-                    index,
-                    "received Effect::SetKeyboardLayoutIndex (runtime XKB layout switching wired in WP-04-5)"
-                );
+                if let Err(err) = self.set_keyboard_layout_index(index) {
+                    warn!(
+                        index,
+                        error = %err,
+                        "failed to apply Effect::SetKeyboardLayoutIndex"
+                    );
+                }
             }
         }
     }
@@ -5161,37 +5665,251 @@ impl KylverState {
         self.pending_vt_switch.take()
     }
 
-    /// Releases all currently tracked pressed keys through the XKB keyboard handle and clears
-    /// depressed modifier state (used on VT switch pause/resume so `Ctrl+Alt` never sticks).
+    /// Releases all currently tracked pressed keys through [`Self::xkb_runtime`] and clears
+    /// depressed/latched modifier state while preserving locked CapsLock/NumLock and the active
+    /// XKB layout group.
     pub fn reset_keyboard_modifiers(&mut self) {
-        let mut pressed: Vec<Keycode> = self.keyboard.pressed_keys().into_iter().collect();
-        pressed.sort_by_key(|keycode| keycode.raw());
-        let keyboard = self.keyboard.clone();
+        let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.elapsed_ms();
-        for keycode in pressed {
-            let serial = SERIAL_COUNTER.next_serial();
-            let _ = keyboard.input::<(), _>(
-                self,
-                keycode,
-                KeyState::Released,
-                serial,
-                time_ms,
-                |state, modifiers, _| {
-                    state.modifiers = *modifiers;
-                    FilterResult::Forward
-                },
-            );
+        let mut xkb_runtime = std::mem::take(&mut self.xkb_runtime);
+        let keyboard = self.keyboard.clone();
+        let _ = xkb_runtime.reset_pressed_keys_for_pause(self, &keyboard, serial, time_ms);
+        self.xkb_runtime = xkb_runtime;
+    }
+
+    /// Cancels all active multi-finger gestures (both compositor-owned and client-owned
+    /// `zwp_pointer_gestures_v1` swipe/pinch/hold streams), sending `cancelled = true` to clients
+    /// so no gesture can stick across VT pause or session lock.
+    fn cancel_active_gestures(&mut self, serial: Serial, time_ms: u32) {
+        let owner = self.active_gesture_owner.take();
+        let swipe = self.active_swipe.take();
+        match owner {
+            Some(ActiveGestureOwner::ClientSwipe) => {
+                let pointer = self.pointer.clone();
+                pointer.gesture_swipe_end(
+                    self,
+                    &PointerGestureSwipeEndEvent {
+                        serial,
+                        time: time_ms,
+                        cancelled: true,
+                    },
+                );
+            }
+            Some(ActiveGestureOwner::ClientPinch) => {
+                let pointer = self.pointer.clone();
+                pointer.gesture_pinch_end(
+                    self,
+                    &PointerGesturePinchEndEvent {
+                        serial,
+                        time: time_ms,
+                        cancelled: true,
+                    },
+                );
+            }
+            Some(ActiveGestureOwner::ClientHold) => {
+                let pointer = self.pointer.clone();
+                pointer.gesture_hold_end(
+                    self,
+                    &PointerGestureHoldEndEvent {
+                        serial,
+                        time: time_ms,
+                        cancelled: true,
+                    },
+                );
+            }
+            Some(ActiveGestureOwner::CompositorWorkspace) => {
+                if let Some(swipe) = swipe
+                    && !self.core.is_overview_active()
+                    && !self.core.is_locked()
+                {
+                    self.dispatch(Action::LayoutGesture {
+                        phase: GesturePhase::Cancel,
+                        fingers: swipe.fingers,
+                        dx: 0.0,
+                        dy: 0.0,
+                        vx: 0.0,
+                        vy: 0.0,
+                    });
+                }
+            }
+            Some(ActiveGestureOwner::CompositorOverview) | None => {}
         }
-        let mut synced = keyboard.modifier_state();
-        synced.ctrl = false;
-        synced.alt = false;
-        synced.shift = false;
-        synced.logo = false;
-        synced.serialized.depressed = 0;
-        self.modifiers = synced;
+        self.overview_pan_drag = false;
+    }
+
+    /// Cancels all active `wl_touch` contact points, clears tracked slot state, and unsets any
+    /// active Smithay touch grab (including `frame_pending` slots after a pre-lock `TouchUp`).
+    fn cancel_active_touches(&mut self) {
+        let active_slots = std::mem::take(&mut self.active_touch_points);
+        let unframed_slots = std::mem::take(&mut self.touch_unframed_slots);
+        self.active_touch_origins.clear();
+        self.lock_touch_frame_pending = false;
+
+        let mut already_cancelled_clients: HashSet<ClientId> = HashSet::new();
+        for (&slot, target) in &active_slots {
+            if unframed_slots.contains(&slot)
+                && let Some(cid) = target.wl_surface().and_then(|s| s.client()).map(|c| c.id())
+            {
+                already_cancelled_clients.insert(cid);
+            }
+        }
+
+        // Unconditionally invoke Smithay's `TouchHandle::cancel` and clear any active touch grab
+        // so `TouchDownGrab` and any `frame_pending` slots (e.g. `TouchUp` immediately before
+        // session lock) are always cleared cleanly.
+        let touch = self.touch.clone();
+        touch.cancel(self);
+        if touch.is_grabbed() {
+            touch.unset_grab(self);
+        }
+
+        // Smithay 0.7's `TouchInternal::cancel` skips slots whose `current >= pending` (i.e. any
+        // slot finalized by `touch.frame()`, which is the common case on VT pause / session lock).
+        // Emit `TouchTarget::cancel` directly for any active target whose client was not already
+        // cancelled above, sharing one `seq` so Smithay deduplicates per `wl_touch` resource.
+        if !active_slots.is_empty() {
+            let seat = self.seat.clone();
+            let cancel_seq = SERIAL_COUNTER.next_serial();
+            for (slot, target) in active_slots {
+                if unframed_slots.contains(&slot) {
+                    continue;
+                }
+                let cid = target.wl_surface().and_then(|s| s.client()).map(|c| c.id());
+                if let Some(ref cid) = cid
+                    && already_cancelled_clients.contains(cid)
+                {
+                    continue;
+                }
+                TouchTarget::cancel(&target, &seat, self, cancel_seq);
+                if let Some(cid) = cid {
+                    already_cancelled_clients.insert(cid);
+                }
+            }
+        }
+    }
+
+    /// Prunes tracked `wl_touch` slots and unsets any active touch grab targeting `surface_id`
+    /// when that surface is destroyed, unmapped, or disconnected.
+    pub(crate) fn prune_touch_points_for_surface(&mut self, surface_id: &ObjectId) {
+        let stale_slots: Vec<TouchSlot> = self
+            .active_touch_points
+            .iter()
+            .filter_map(|(&slot, target)| {
+                target
+                    .wl_surface()
+                    .is_some_and(|s| s.id() == *surface_id)
+                    .then_some(slot)
+            })
+            .collect();
+        for slot in stale_slots {
+            self.active_touch_points.remove(&slot);
+            self.active_touch_origins.remove(&slot);
+            self.touch_unframed_slots.remove(&slot);
+        }
+        let grab_matches = self
+            .touch
+            .grab_start_data()
+            .and_then(|data| data.focus)
+            .is_some_and(|(target, _)| target.wl_surface().is_some_and(|s| s.id() == *surface_id));
+        if grab_matches {
+            let touch = self.touch.clone();
+            touch.unset_grab(self);
+        }
+    }
+
+    /// Emits `proximity_out` for all tablet tools currently in proximity and clears any synthetic
+    /// fallback stylus tip or side button presses.
+    fn cancel_active_tablet_tools(&mut self, time_ms: u32, send_fallback_release: bool) {
+        let tablet_seat = self.seat.tablet_seat();
+        for tool_desc in std::mem::take(&mut self.active_tablet_tools) {
+            if let Some(tool) = tablet_seat.get_tool(&tool_desc) {
+                tool.proximity_out(time_ms);
+            }
+        }
+        if std::mem::take(&mut self.tablet_fallback_tip_down)
+            && send_fallback_release
+            && !self.core.is_locked()
+        {
+            self.apply_pointer_button(0x110, ButtonState::Released, time_ms);
+        }
+        let held_buttons: Vec<u32> = self.tablet_fallback_buttons.drain().collect();
+        if send_fallback_release && !self.core.is_locked() {
+            for button in held_buttons {
+                self.apply_pointer_button(button, ButtonState::Released, time_ms);
+            }
+        }
+    }
+
+    /// Resets all transient input state prior to `SessionEvent::PauseSession` / VT switch:
+    /// - Releases all held hardware keys and clears depressed/latched XKB modifiers while
+    ///   preserving locked CapsLock/NumLock and the active XKB layout group.
+    /// - Cancels active `wl_touch` sessions via `touch.cancel(...)`.
+    /// - Ends any active client or compositor swipe/pinch/hold gesture with `cancelled = true`.
+    /// - Emits `proximity_out` for any in-proximity tablet tools.
+    /// - Cancels active drag-and-drop and unsets active pointer/keyboard/touch grabs.
+    pub fn reset_input_state_for_session_pause(&mut self) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let time_ms = self.elapsed_ms();
+
+        // 1. Release all held keys and clear depressed/latched modifiers cleanly.
+        let mut xkb_runtime = std::mem::take(&mut self.xkb_runtime);
+        let keyboard = self.keyboard.clone();
+        let _ = xkb_runtime.reset_pressed_keys_for_pause(self, &keyboard, serial, time_ms);
+        self.xkb_runtime = xkb_runtime;
+
+        // 2. Cancel active multi-touch contacts and in-progress gestures.
+        self.cancel_active_touches();
+        self.cancel_active_gestures(serial, time_ms);
+        self.cancel_active_tablet_tools(time_ms, true);
+
+        // 3. Cancel active drag-and-drop without re-entering desktop surfaces when locked.
+        if self.dnd_active {
+            if self.core.is_locked() {
+                let pointer = self.pointer.clone();
+                pointer.motion(
+                    self,
+                    None,
+                    &MotionEvent {
+                        location: self.pointer_location,
+                        serial,
+                        time: time_ms,
+                    },
+                );
+                pointer.unset_grab(self, serial, time_ms);
+                pointer.frame(self);
+                self.dnd_active = false;
+                self.dnd_icon = None;
+            } else {
+                self.cancel_dnd(serial, time_ms);
+            }
+        }
+
+        // 4. Unset any remaining seat grabs and interactive compositor window move/resize grabs.
+        let pointer = self.pointer.clone();
+        if pointer.is_grabbed() {
+            pointer.unset_grab(self, serial, time_ms);
+            pointer.frame(self);
+        }
+        let keyboard = self.keyboard.clone();
+        if keyboard.is_grabbed() {
+            keyboard.unset_grab(self);
+        }
+        let touch = self.touch.clone();
+        if touch.is_grabbed() {
+            touch.unset_grab(self);
+        }
+        if self.core.active_grab().is_some() && !self.core.is_locked() {
+            self.dispatch(Action::EndGrab);
+        }
+        self.needs_redraw = true;
     }
 
     pub(crate) fn clear_lock_transient_input_state(&mut self) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let time_ms = self.elapsed_ms();
+        self.cancel_active_touches();
+        self.cancel_active_gestures(serial, time_ms);
+        self.cancel_active_tablet_tools(time_ms, false);
         self.overview_pan_drag = false;
         self.active_swipe = None;
     }
@@ -6157,20 +6875,21 @@ impl KylverState {
             )
     }
 
-    /// Processes a raw XKB keycode press or release through the seat keyboard, VT switcher,
-    /// overview keyboard interceptor, and Luau workflow keybind registry.
+    /// Processes a raw XKB keycode press or release through held-key tracking, the Wayland IME
+    /// grab arbitration layer, VT switcher, overview keyboard interceptor, and Luau workflow
+    /// keybind registry.
     pub fn handle_key_event(&mut self, keycode: Keycode, key_state: KeyState, time: u32) {
+        self.xkb_runtime.record_key_transition(keycode, key_state);
         if self.core.is_locked() {
             let _ = self.poll_session_lock();
             self.sync_lock_keyboard_focus();
         }
         let serial = SERIAL_COUNTER.next_serial();
-        let keyboard = self.keyboard.clone();
         let mut cancel_dnd = false;
         let mut overview_close_window: Option<WindowId> = None;
         let mut suppress_idle_wake = matches!(keycode.raw(), 124 | 150 | 213);
 
-        let intercepted_actions = keyboard.input::<Vec<Action>, _>(
+        let routing = crate::ime::route_hardware_key_with_ime::<Vec<Action>, _>(
             self,
             keycode,
             key_state,
@@ -6292,9 +7011,22 @@ impl KylverState {
             },
         );
 
+        // Keep cached XKB layout snapshot in sync when native XKB options (e.g.
+        // `grp:win_space_toggle`) switch the active layout group directly.
+        let active_group = Layout(self.keyboard.modifier_state().serialized.layout_effective);
+        if self.xkb_runtime.sync_active_layout_from_xkb(active_group) {
+            self.push_shell_state_snapshot();
+        }
+
         if key_state == KeyState::Pressed && !suppress_idle_wake {
             self.notify_user_activity(Instant::now());
         }
+
+        let intercepted_actions = match routing {
+            ImeKeyRouting::HandledByIme => return,
+            ImeKeyRouting::Fallthrough(actions) => actions,
+        };
+
         if key_state == KeyState::Pressed
             && !self.core.is_locked()
             && !cancel_dnd
@@ -6325,8 +7057,564 @@ impl KylverState {
         }
     }
 
-    /// Processes a backend input event (keyboard shortcuts, pointer focus, gestures, and forwarding).
+    /// Resolves the sanitized scroll speed multiplier (`0.1..=10.0`, default `1.0`) for an axis
+    /// event from explicit `device_ctx` or the cached [`Self::device_scroll_factors`] map.
+    fn resolve_scroll_factor(&self, device_ctx: Option<&InputDeviceContext>, dev_id: &str) -> f64 {
+        let raw = device_ctx.map(|ctx| ctx.scroll_factor).unwrap_or_else(|| {
+            self.device_scroll_factors
+                .get(dev_id)
+                .copied()
+                .unwrap_or(DEFAULT_SCROLL_FACTOR)
+        });
+        if raw.is_finite() {
+            raw.clamp(MIN_SCROLL_FACTOR, MAX_SCROLL_FACTOR)
+        } else {
+            DEFAULT_SCROLL_FACTOR
+        }
+    }
+
+    /// Resolves an optional Wayland output connector mapping for a touchscreen or tablet device.
+    fn resolve_mapped_output<'a>(
+        &'a self,
+        device_ctx: Option<&'a InputDeviceContext>,
+        dev_id: &str,
+    ) -> Option<&'a str> {
+        device_ctx
+            .and_then(|ctx| ctx.mapped_output.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.device_mapped_outputs
+                    .get(dev_id)
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    /// Maps an [`AbsolutePositionEvent`] into global logical compositor coordinates, honoring an
+    /// optional `mapped_output` connector name and otherwise targeting the focused or primary
+    /// independent output.
+    fn map_absolute_event_to_logical<B: InputBackend, E: AbsolutePositionEvent<B>>(
+        &self,
+        event: &E,
+        mapped_output: Option<&str>,
+    ) -> Point<f64, Logical> {
+        let target_output = mapped_output
+            .and_then(|name| {
+                self.outputs
+                    .iter()
+                    .find(|out| out.enabled && out.is_independent() && out.info.name == name)
+            })
+            .or_else(|| {
+                self.focused_output()
+                    .filter(|out| out.enabled && out.is_independent())
+                    .or_else(|| self.primary_output())
+            });
+
+        if let Some(out) = target_output {
+            let logical = out.logical_size();
+            let w = logical.width.max(1);
+            let h = logical.height.max(1);
+            let rel = event.position_transformed((w, h).into());
+            (
+                f64::from(out.logical_rect.x) + rel.x,
+                f64::from(out.logical_rect.y) + rel.y,
+            )
+                .into()
+        } else {
+            let out_size = self.core.output_size();
+            event.position_transformed((out_size.width.max(1), out_size.height.max(1)).into())
+        }
+    }
+
+    /// Returns `true` if `surface` belongs to a client with an active `zwp_tablet_seat_v2` object.
+    #[must_use]
+    fn surface_supports_tablet(&self, surface: &WlSurface) -> bool {
+        surface
+            .client()
+            .is_some_and(|client| self.tablet_seat_clients.contains_key(&client.id()))
+    }
+
+    /// Focuses the touched or stylus-tapped managed window or `OnDemand` shell panel during an
+    /// unlocked interaction, honoring modal redirects and exclusive shell keyboard panels.
+    fn focus_surface_on_direct_contact(
+        &mut self,
+        pos: Point<f64, Logical>,
+        hit: Option<&(FocusTarget, Point<f64, Logical>, Option<WindowId>)>,
+        serial: Serial,
+    ) {
+        self.sync_pointer_output_focus(pos);
+        match hit {
+            Some((FocusTarget::ShellPanel(panel_surface), _, None)) => {
+                if self.shell.exclusive_keyboard_surface().is_none()
+                    && self
+                        .shell
+                        .panel_for_surface(panel_surface)
+                        .is_some_and(|p| {
+                            p.keyboard_interactivity == KeyboardInteractivity::OnDemand
+                        })
+                {
+                    let keyboard = self.keyboard.clone();
+                    keyboard.set_focus(
+                        self,
+                        Some(FocusTarget::ShellPanel(panel_surface.clone())),
+                        serial,
+                    );
+                }
+            }
+            Some((_, _, Some(win_id))) => {
+                let win_id = *win_id;
+                if let Some(modal_id) = self.topmost_modal_descendant(win_id) {
+                    self.redirect_focus_to_modal(modal_id, serial);
+                    return;
+                }
+                self.dispatch(Action::FocusWindow { id: win_id });
+                let expected = self.focused_window_target();
+                if self.shell.exclusive_keyboard_surface().is_none()
+                    && self.keyboard.current_focus() != expected
+                {
+                    let keyboard = self.keyboard.clone();
+                    keyboard.set_focus(self, expected, serial);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Delivers a logical `wl_touch` contact-down event at `pos`, enforcing lock-screen isolation,
+    /// overview isolation, multi-finger grab attribution, focus updates, slot tracking, and
+    /// `xdg_activation_v1` input serial recording strictly for the actual receiving client.
+    pub fn handle_touch_down(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, time_msec: u32) {
+        self.notify_user_activity(Instant::now());
+        let serial = SERIAL_COUNTER.next_serial();
+
+        if self.core.is_locked() {
+            let _ = self.poll_session_lock();
+            let lock_under = if let Some(grab_data) = self.touch.grab_start_data() {
+                match grab_data.focus {
+                    Some((FocusTarget::LockSurface(lock_surf), origin)) => {
+                        Some((FocusTarget::LockSurface(lock_surf), origin))
+                    }
+                    _ => None,
+                }
+            } else {
+                match self.lock_surface_under_point(pos) {
+                    Some((FocusTarget::LockSurface(lock_surf), origin)) => {
+                        Some((FocusTarget::LockSurface(lock_surf), origin))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((target, origin)) = lock_under {
+                if !self.touch.is_grabbed()
+                    && self.keyboard.current_focus().as_ref() != Some(&target)
+                {
+                    let keyboard = self.keyboard.clone();
+                    if keyboard.is_grabbed() {
+                        keyboard.unset_grab(self);
+                    }
+                    keyboard.set_focus(self, Some(target.clone()), serial);
+                }
+                self.active_touch_points.insert(slot, target.clone());
+                self.active_touch_origins.insert(slot, origin);
+                self.touch_unframed_slots.insert(slot);
+                self.lock_touch_frame_pending = true;
+                let touch = self.touch.clone();
+                touch.down(
+                    self,
+                    Some((target, origin)),
+                    &TouchDownEventData {
+                        slot,
+                        location: pos,
+                        serial,
+                        time: time_msec,
+                    },
+                );
+            }
+            return;
+        }
+
+        if self.core.is_overview_active() {
+            if let Some(grab_data) = self.touch.grab_start_data() {
+                if let Some((target @ FocusTarget::ShellPanel(_), origin)) = grab_data.focus {
+                    let receiving_client =
+                        target.wl_surface().and_then(|s| s.client()).map(|c| c.id());
+                    self.active_touch_points.insert(slot, target.clone());
+                    self.active_touch_origins.insert(slot, origin);
+                    self.touch_unframed_slots.insert(slot);
+                    let touch = self.touch.clone();
+                    touch.down(
+                        self,
+                        Some((target, origin)),
+                        &TouchDownEventData {
+                            slot,
+                            location: pos,
+                            serial,
+                            time: time_msec,
+                        },
+                    );
+                    if let Some(client_id) = receiving_client {
+                        self.record_input_serial(serial, client_id, Instant::now());
+                    }
+                }
+                return;
+            }
+
+            if let Some((FocusTarget::ShellPanel(panel_surface), origin)) = self
+                .shell_panel_under_point_in_layers(
+                    pos,
+                    panel_layer_rank(PanelLayer::Bar),
+                    panel_layer_rank(PanelLayer::Overlay),
+                )
+            {
+                if self.shell.exclusive_keyboard_surface().is_none()
+                    && self
+                        .shell
+                        .panel_for_surface(&panel_surface)
+                        .is_some_and(|p| {
+                            p.keyboard_interactivity == KeyboardInteractivity::OnDemand
+                        })
+                {
+                    let keyboard = self.keyboard.clone();
+                    keyboard.set_focus(
+                        self,
+                        Some(FocusTarget::ShellPanel(panel_surface.clone())),
+                        serial,
+                    );
+                }
+                let target = FocusTarget::ShellPanel(panel_surface);
+                let receiving_client = target.wl_surface().and_then(|s| s.client()).map(|c| c.id());
+                self.active_touch_points.insert(slot, target.clone());
+                self.active_touch_origins.insert(slot, origin);
+                self.touch_unframed_slots.insert(slot);
+                let touch = self.touch.clone();
+                touch.down(
+                    self,
+                    Some((target, origin)),
+                    &TouchDownEventData {
+                        slot,
+                        location: pos,
+                        serial,
+                        time: time_msec,
+                    },
+                );
+                if let Some(client_id) = receiving_client {
+                    self.record_input_serial(serial, client_id, Instant::now());
+                }
+                return;
+            }
+
+            if let Some(win_id) = self.overview_window_at(pos.x as f32, pos.y as f32) {
+                self.dispatch(Action::OverviewSelectWindow(win_id));
+                self.dispatch(Action::CloseOverview { confirm: true });
+            } else {
+                self.dispatch(Action::CloseOverview { confirm: false });
+            }
+            self.refresh_pointer_focus(time_msec);
+            return;
+        }
+
+        // If a Smithay `TouchDownGrab` is already active, secondary fingers belong to the
+        // existing grab target (do NOT focus another window mid-gesture or attribute the
+        // activation serial to an unrelated client).
+        if let Some(grab_data) = self.touch.grab_start_data() {
+            let Some((grab_target, grab_origin)) = grab_data.focus else {
+                return;
+            };
+            let receiving_client = grab_target
+                .wl_surface()
+                .and_then(|s| s.client())
+                .map(|c| c.id());
+            self.active_touch_points.insert(slot, grab_target.clone());
+            self.active_touch_origins.insert(slot, grab_origin);
+            self.touch_unframed_slots.insert(slot);
+            let touch = self.touch.clone();
+            touch.down(
+                self,
+                Some((grab_target, grab_origin)),
+                &TouchDownEventData {
+                    slot,
+                    location: pos,
+                    serial,
+                    time: time_msec,
+                },
+            );
+            if let Some(client_id) = receiving_client {
+                self.record_input_serial(serial, client_id, Instant::now());
+            }
+            return;
+        }
+
+        // First finger down with no active grab: if empty desktop is tapped (`hit.is_none()`),
+        // return early WITHOUT calling `touch.down(self, None, ...)` so Smithay 0.7 does not
+        // install an un-releasable `TouchDownGrab { focus: None }`.
+        let Some((target, origin, hit_window)) = self.surface_under_point_with_window(pos) else {
+            return;
+        };
+        let hit_ref = (target.clone(), origin, hit_window);
+        self.focus_surface_on_direct_contact(pos, Some(&hit_ref), serial);
+
+        let receiving_client = target.wl_surface().and_then(|s| s.client()).map(|c| c.id());
+        self.active_touch_points.insert(slot, target.clone());
+        self.active_touch_origins.insert(slot, origin);
+        self.touch_unframed_slots.insert(slot);
+
+        let touch = self.touch.clone();
+        touch.down(
+            self,
+            Some((target, origin)),
+            &TouchDownEventData {
+                slot,
+                location: pos,
+                serial,
+                time: time_msec,
+            },
+        );
+        if let Some(client_id) = receiving_client {
+            self.record_input_serial(serial, client_id, Instant::now());
+        }
+    }
+
+    /// Delivers a logical `wl_touch` motion event at `pos` for `slot`, enforcing lock-screen
+    /// isolation so pre-lock contacts can never leak motion to background windows.
+    pub fn handle_touch_motion(
+        &mut self,
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        time_msec: u32,
+    ) {
+        self.notify_user_activity(Instant::now());
+        if self.core.is_locked() {
+            if !matches!(
+                self.active_touch_points.get(&slot),
+                Some(FocusTarget::LockSurface(_))
+            ) {
+                return;
+            }
+            self.touch_unframed_slots.insert(slot);
+            self.lock_touch_frame_pending = true;
+            let under = self.lock_surface_under_point(pos);
+            let touch = self.touch.clone();
+            touch.motion(
+                self,
+                under,
+                &TouchMotionEventData {
+                    slot,
+                    location: pos,
+                    time: time_msec,
+                },
+            );
+            return;
+        }
+
+        if !self.active_touch_points.contains_key(&slot) {
+            return;
+        }
+        self.touch_unframed_slots.insert(slot);
+        let under = self.surface_under_point(pos);
+        let touch = self.touch.clone();
+        touch.motion(
+            self,
+            under,
+            &TouchMotionEventData {
+                slot,
+                location: pos,
+                time: time_msec,
+            },
+        );
+    }
+
+    /// Delivers a `wl_touch` contact-up event for `slot`, dropping non-lock-surface slots safely
+    /// while locked.
+    pub fn handle_touch_up(&mut self, slot: TouchSlot, time_msec: u32) {
+        self.notify_user_activity(Instant::now());
+        let prev = self.active_touch_points.remove(&slot);
+        self.active_touch_origins.remove(&slot);
+        self.touch_unframed_slots.remove(&slot);
+        let Some(prev) = prev else {
+            return;
+        };
+        if self.core.is_locked() {
+            if !matches!(prev, FocusTarget::LockSurface(_)) {
+                return;
+            }
+            self.lock_touch_frame_pending = true;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        let touch = self.touch.clone();
+        touch.up(
+            self,
+            &TouchUpEventData {
+                slot,
+                serial,
+                time: time_msec,
+            },
+        );
+    }
+
+    /// Cancels active `wl_touch` sessions and clears tracked contact slots.
+    pub fn handle_touch_cancel(&mut self, _slot: TouchSlot) {
+        self.cancel_active_touches();
+    }
+
+    /// Emits `wl_touch::frame` to finalize the current batch of touch events, suppressing frames
+    /// while locked unless a lock-surface touch event occurred since lock entry.
+    pub fn handle_touch_frame(&mut self) {
+        if self.core.is_locked() && !std::mem::take(&mut self.lock_touch_frame_pending) {
+            return;
+        }
+        self.touch_unframed_slots.clear();
+        let touch = self.touch.clone();
+        touch.frame(self);
+    }
+
+    /// Handles a touchpad pinch-begin event, forwarding to the focused Wayland client via
+    /// `zwp_pointer_gestures_v1` when unlocked, outside overview, and `pinch_to_client` is enabled.
+    pub fn handle_pinch_begin(&mut self, fingers: u32, time_msec: u32) {
+        self.notify_user_activity(Instant::now());
+        if self.core.is_locked() || self.core.is_overview_active() {
+            return;
+        }
+        if !self.input_store.snapshot().config.gestures.pinch_to_client {
+            return;
+        }
+        if self.active_gesture_owner.is_some() {
+            self.cancel_active_gestures(SERIAL_COUNTER.next_serial(), time_msec);
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        self.active_gesture_owner = Some(ActiveGestureOwner::ClientPinch);
+        let pointer = self.pointer.clone();
+        pointer.gesture_pinch_begin(
+            self,
+            &PointerGesturePinchBeginEvent {
+                serial,
+                time: time_msec,
+                fingers,
+            },
+        );
+    }
+
+    /// Handles a touchpad pinch-update event when a client-owned pinch is active.
+    pub fn handle_pinch_update(
+        &mut self,
+        delta: Point<f64, Logical>,
+        scale: f64,
+        rotation: f64,
+        time_msec: u32,
+    ) {
+        self.notify_user_activity(Instant::now());
+        if self.core.is_locked()
+            || self.active_gesture_owner != Some(ActiveGestureOwner::ClientPinch)
+        {
+            return;
+        }
+        let pointer = self.pointer.clone();
+        pointer.gesture_pinch_update(
+            self,
+            &PointerGesturePinchUpdateEvent {
+                time: time_msec,
+                delta,
+                scale,
+                rotation,
+            },
+        );
+    }
+
+    /// Handles a touchpad pinch-end event when a client-owned pinch is active.
+    pub fn handle_pinch_end(&mut self, cancelled: bool, time_msec: u32) {
+        self.notify_user_activity(Instant::now());
+        if self.active_gesture_owner != Some(ActiveGestureOwner::ClientPinch) {
+            return;
+        }
+        self.active_gesture_owner = None;
+        if self.core.is_locked() {
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        let pointer = self.pointer.clone();
+        pointer.gesture_pinch_end(
+            self,
+            &PointerGesturePinchEndEvent {
+                serial,
+                time: time_msec,
+                cancelled,
+            },
+        );
+    }
+
+    /// Handles a touchpad hold-begin event, forwarding to the focused Wayland client via
+    /// `zwp_pointer_gestures_v1` when unlocked, outside overview, and `pinch_to_client` is enabled.
+    pub fn handle_hold_begin(&mut self, fingers: u32, time_msec: u32) {
+        self.notify_user_activity(Instant::now());
+        if self.core.is_locked() || self.core.is_overview_active() {
+            return;
+        }
+        if !self.input_store.snapshot().config.gestures.pinch_to_client {
+            return;
+        }
+        if self.active_gesture_owner.is_some() {
+            self.cancel_active_gestures(SERIAL_COUNTER.next_serial(), time_msec);
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        self.active_gesture_owner = Some(ActiveGestureOwner::ClientHold);
+        let pointer = self.pointer.clone();
+        pointer.gesture_hold_begin(
+            self,
+            &PointerGestureHoldBeginEvent {
+                serial,
+                time: time_msec,
+                fingers,
+            },
+        );
+    }
+
+    /// Handles a touchpad hold-end event when a client-owned hold is active.
+    pub fn handle_hold_end(&mut self, cancelled: bool, time_msec: u32) {
+        self.notify_user_activity(Instant::now());
+        if self.active_gesture_owner != Some(ActiveGestureOwner::ClientHold) {
+            return;
+        }
+        self.active_gesture_owner = None;
+        if self.core.is_locked() {
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        let pointer = self.pointer.clone();
+        pointer.gesture_hold_end(
+            self,
+            &PointerGestureHoldEndEvent {
+                serial,
+                time: time_msec,
+                cancelled,
+            },
+        );
+    }
+
+    fn track_active_tablet_tool(&mut self, desc: &TabletToolDescriptor) {
+        if !self.active_tablet_tools.contains(desc) {
+            self.active_tablet_tools.push(desc.clone());
+        }
+    }
+
+    fn untrack_active_tablet_tool(&mut self, desc: &TabletToolDescriptor) {
+        self.active_tablet_tools.retain(|existing| existing != desc);
+    }
+
+    /// Processes a backend input event (keyboard shortcuts, pointer focus, touch, gestures,
+    /// graphics tablet tools, and forwarding).
     pub fn handle_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
+        self.handle_input_event_with_device_context(event, None);
+    }
+
+    /// Processes a backend input event with optional originating hardware [`InputDeviceContext`]
+    /// (`scroll_factor` and `mapped_output`), falling back to cached per-device maps keyed by
+    /// `Event::device(&event).id()`.
+    pub fn handle_input_event_with_device_context<B: InputBackend>(
+        &mut self,
+        event: InputEvent<B>,
+        device_ctx: Option<&InputDeviceContext>,
+    ) {
         match event {
             InputEvent::Keyboard { event } => {
                 self.handle_key_event(event.key_code(), event.state(), Event::time_msec(&event));
@@ -6357,15 +7645,27 @@ impl KylverState {
             }
             InputEvent::PointerAxis { event } => {
                 self.notify_user_activity(Instant::now());
+                let dev_id = event.device().id();
+                let scroll_factor = self.resolve_scroll_factor(device_ctx, &dev_id);
                 let source = event.source();
-                let horizontal_v120 = event.amount_v120(Axis::Horizontal);
-                let vertical_v120 = event.amount_v120(Axis::Vertical);
+                let horizontal_v120 = event
+                    .amount_v120(Axis::Horizontal)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v * scroll_factor);
+                let vertical_v120 = event
+                    .amount_v120(Axis::Vertical)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v * scroll_factor);
                 let horizontal = event
                     .amount(Axis::Horizontal)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v * scroll_factor)
                     .or_else(|| horizontal_v120.map(|v| v * 15.0 / 120.0))
                     .unwrap_or(0.0);
                 let vertical = event
                     .amount(Axis::Vertical)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v * scroll_factor)
                     .or_else(|| vertical_v120.map(|v| v * 15.0 / 120.0))
                     .unwrap_or(0.0);
 
@@ -6436,145 +7736,520 @@ impl KylverState {
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
+            InputEvent::TouchDown { event } => {
+                let dev_id = event.device().id();
+                let mapped_output = self
+                    .resolve_mapped_output(device_ctx, &dev_id)
+                    .map(str::to_owned);
+                let pos = self.map_absolute_event_to_logical(&event, mapped_output.as_deref());
+                self.handle_touch_down(event.slot(), pos, event.time_msec());
+            }
+            InputEvent::TouchMotion { event } => {
+                let dev_id = event.device().id();
+                let mapped_output = self
+                    .resolve_mapped_output(device_ctx, &dev_id)
+                    .map(str::to_owned);
+                let pos = self.map_absolute_event_to_logical(&event, mapped_output.as_deref());
+                self.handle_touch_motion(event.slot(), pos, event.time_msec());
+            }
+            InputEvent::TouchUp { event } => {
+                self.handle_touch_up(event.slot(), event.time_msec());
+            }
+            InputEvent::TouchCancel { event } => {
+                self.handle_touch_cancel(event.slot());
+            }
+            InputEvent::TouchFrame { .. } => {
+                self.handle_touch_frame();
+            }
             InputEvent::GestureSwipeBegin { event } => {
                 self.notify_user_activity(Instant::now());
                 if self.core.is_locked() {
                     self.active_swipe = None;
+                    self.active_gesture_owner = None;
                     return;
                 }
                 let fingers = event.fingers();
                 let time_ms = event.time_msec();
-                self.active_swipe = Some(ActiveSwipeGesture {
-                    fingers,
-                    accum_dx: 0.0,
-                    accum_dy: 0.0,
-                    last_time_ms: time_ms,
-                    vx: 0.0,
-                    vy: 0.0,
-                    locked_axis: None,
-                });
-                if fingers == 3 && !self.core.is_overview_active() {
-                    self.dispatch(Action::LayoutGesture {
-                        phase: GesturePhase::Begin,
-                        fingers: 3,
-                        dx: 0.0,
-                        dy: 0.0,
-                        vx: 0.0,
-                        vy: 0.0,
-                    });
+                if self.active_gesture_owner.is_some() {
+                    self.cancel_active_gestures(SERIAL_COUNTER.next_serial(), time_ms);
+                }
+                let gestures = self.input_store.snapshot().config.gestures;
+                let owner = if self.is_pointer_locked() {
+                    ActiveGestureOwner::ClientSwipe
+                } else if gestures.workspace_swipe_fingers > 0
+                    && fingers == gestures.workspace_swipe_fingers
+                {
+                    ActiveGestureOwner::CompositorWorkspace
+                } else if gestures.overview_swipe_fingers > 0
+                    && fingers == gestures.overview_swipe_fingers
+                {
+                    ActiveGestureOwner::CompositorOverview
+                } else {
+                    ActiveGestureOwner::ClientSwipe
+                };
+                if owner == ActiveGestureOwner::ClientSwipe && self.core.is_overview_active() {
+                    return;
+                }
+                self.active_gesture_owner = Some(owner);
+
+                match owner {
+                    ActiveGestureOwner::CompositorWorkspace => {
+                        self.active_swipe = Some(ActiveSwipeGesture {
+                            fingers,
+                            accum_dx: 0.0,
+                            accum_dy: 0.0,
+                            last_time_ms: time_ms,
+                            vx: 0.0,
+                            vy: 0.0,
+                            locked_axis: None,
+                        });
+                        if !self.core.is_overview_active() {
+                            self.dispatch(Action::LayoutGesture {
+                                phase: GesturePhase::Begin,
+                                fingers,
+                                dx: 0.0,
+                                dy: 0.0,
+                                vx: 0.0,
+                                vy: 0.0,
+                            });
+                        }
+                    }
+                    ActiveGestureOwner::CompositorOverview => {
+                        self.active_swipe = Some(ActiveSwipeGesture {
+                            fingers,
+                            accum_dx: 0.0,
+                            accum_dy: 0.0,
+                            last_time_ms: time_ms,
+                            vx: 0.0,
+                            vy: 0.0,
+                            locked_axis: None,
+                        });
+                    }
+                    ActiveGestureOwner::ClientSwipe => {
+                        self.active_swipe = None;
+                        let serial = SERIAL_COUNTER.next_serial();
+                        let pointer = self.pointer.clone();
+                        pointer.gesture_swipe_begin(
+                            self,
+                            &PointerGestureSwipeBeginEvent {
+                                serial,
+                                time: time_ms,
+                                fingers,
+                            },
+                        );
+                    }
+                    ActiveGestureOwner::ClientPinch | ActiveGestureOwner::ClientHold => {}
                 }
             }
             InputEvent::GestureSwipeUpdate { event } => {
                 self.notify_user_activity(Instant::now());
                 if self.core.is_locked() {
                     self.active_swipe = None;
+                    self.active_gesture_owner = None;
                     return;
                 }
                 let delta = event.delta();
                 let time_ms = event.time_msec();
-                let overview_active = self.core.is_overview_active();
-                let Some(swipe) = self.active_swipe.as_mut() else {
-                    return;
-                };
-                let dt_ms = time_ms.wrapping_sub(swipe.last_time_ms);
-                swipe.last_time_ms = time_ms;
-                swipe.accum_dx += delta.x;
-                swipe.accum_dy += delta.y;
-                let cam_dx = -delta.x * 2.0;
-                let cam_dy = -delta.y * 2.0;
-                if dt_ms > 0 && dt_ms < 500 {
-                    let dt_s = f64::from(dt_ms) / 1000.0;
-                    let inst_vx = cam_dx / dt_s;
-                    let inst_vy = cam_dy / dt_s;
-                    const VEL_SMOOTHING: f64 = 0.35;
-                    swipe.vx = swipe.vx * (1.0 - VEL_SMOOTHING) + inst_vx * VEL_SMOOTHING;
-                    swipe.vy = swipe.vy * (1.0 - VEL_SMOOTHING) + inst_vy * VEL_SMOOTHING;
-                }
-                if swipe.fingers == 3
-                    && overview_active
-                    && swipe.locked_axis.is_none()
-                    && swipe.accum_dx.abs().max(swipe.accum_dy.abs()) >= 8.0
-                {
-                    swipe.locked_axis = Some(if swipe.accum_dy.abs() > swipe.accum_dx.abs() {
-                        SwipeAxis::Vertical
-                    } else {
-                        SwipeAxis::Horizontal
-                    });
-                }
-                let fingers = swipe.fingers;
-                let locked_axis = swipe.locked_axis;
-                let vx = swipe.vx;
-                let vy = swipe.vy;
-                if fingers == 3 {
-                    if overview_active {
-                        if locked_axis == Some(SwipeAxis::Horizontal) && delta.x != 0.0 {
-                            self.dispatch(Action::OverviewPanCamera(cam_dx as f32));
-                        }
-                    } else {
-                        self.dispatch(Action::LayoutGesture {
-                            phase: GesturePhase::Update,
-                            fingers: 3,
-                            dx: cam_dx as f32,
-                            dy: cam_dy as f32,
-                            vx: vx as f32,
-                            vy: vy as f32,
-                        });
+                match self.active_gesture_owner {
+                    Some(ActiveGestureOwner::ClientSwipe) => {
+                        let pointer = self.pointer.clone();
+                        pointer.gesture_swipe_update(
+                            self,
+                            &PointerGestureSwipeUpdateEvent {
+                                time: time_ms,
+                                delta,
+                            },
+                        );
                     }
+                    Some(
+                        owner @ (ActiveGestureOwner::CompositorWorkspace
+                        | ActiveGestureOwner::CompositorOverview),
+                    ) => {
+                        let overview_active = self.core.is_overview_active();
+                        let invert_x = self
+                            .input_store
+                            .snapshot()
+                            .config
+                            .gestures
+                            .workspace_swipe_invert;
+                        let x_sign = if invert_x { -1.0 } else { 1.0 };
+                        let Some(swipe) = self.active_swipe.as_mut() else {
+                            return;
+                        };
+                        let dt_ms = time_ms.wrapping_sub(swipe.last_time_ms);
+                        swipe.last_time_ms = time_ms;
+                        swipe.accum_dx += delta.x;
+                        swipe.accum_dy += delta.y;
+                        let cam_dx = -delta.x * 2.0 * x_sign;
+                        let cam_dy = -delta.y * 2.0;
+                        if dt_ms > 0 && dt_ms < 500 {
+                            let dt_s = f64::from(dt_ms) / 1000.0;
+                            let inst_vx = cam_dx / dt_s;
+                            let inst_vy = cam_dy / dt_s;
+                            const VEL_SMOOTHING: f64 = 0.35;
+                            swipe.vx = swipe.vx * (1.0 - VEL_SMOOTHING) + inst_vx * VEL_SMOOTHING;
+                            swipe.vy = swipe.vy * (1.0 - VEL_SMOOTHING) + inst_vy * VEL_SMOOTHING;
+                        }
+                        if owner == ActiveGestureOwner::CompositorWorkspace
+                            && overview_active
+                            && swipe.locked_axis.is_none()
+                            && swipe.accum_dx.abs().max(swipe.accum_dy.abs()) >= 8.0
+                        {
+                            swipe.locked_axis =
+                                Some(if swipe.accum_dy.abs() > swipe.accum_dx.abs() {
+                                    SwipeAxis::Vertical
+                                } else {
+                                    SwipeAxis::Horizontal
+                                });
+                        }
+                        let fingers = swipe.fingers;
+                        let locked_axis = swipe.locked_axis;
+                        let vx = swipe.vx;
+                        let vy = swipe.vy;
+                        if owner == ActiveGestureOwner::CompositorWorkspace {
+                            if overview_active {
+                                if locked_axis == Some(SwipeAxis::Horizontal) && delta.x != 0.0 {
+                                    self.dispatch(Action::OverviewPanCamera(cam_dx as f32));
+                                }
+                            } else {
+                                self.dispatch(Action::LayoutGesture {
+                                    phase: GesturePhase::Update,
+                                    fingers,
+                                    dx: cam_dx as f32,
+                                    dy: cam_dy as f32,
+                                    vx: vx as f32,
+                                    vy: vy as f32,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             InputEvent::GestureSwipeEnd { event } => {
                 self.notify_user_activity(Instant::now());
                 if self.core.is_locked() {
                     self.active_swipe = None;
+                    self.active_gesture_owner = None;
                     return;
                 }
                 let cancelled = event.cancelled();
-                let Some(swipe) = self.active_swipe.take() else {
-                    return;
-                };
-                let overview_active = self.core.is_overview_active();
-                if swipe.fingers == 3 {
-                    if !overview_active {
-                        self.dispatch(Action::LayoutGesture {
-                            phase: if cancelled {
-                                GesturePhase::Cancel
-                            } else {
-                                GesturePhase::End
+                let time_ms = event.time_msec();
+                match self.active_gesture_owner.take() {
+                    Some(ActiveGestureOwner::ClientSwipe) => {
+                        self.active_swipe = None;
+                        let serial = SERIAL_COUNTER.next_serial();
+                        let pointer = self.pointer.clone();
+                        pointer.gesture_swipe_end(
+                            self,
+                            &PointerGestureSwipeEndEvent {
+                                serial,
+                                time: time_ms,
+                                cancelled,
                             },
-                            fingers: 3,
-                            dx: 0.0,
-                            dy: 0.0,
-                            vx: swipe.vx as f32,
-                            vy: swipe.vy as f32,
-                        });
-                    } else if !cancelled
-                        && swipe.locked_axis == Some(SwipeAxis::Vertical)
-                        && swipe.accum_dy.abs() > 40.0
-                    {
-                        let delta = if swipe.accum_dy < 0.0 { 1 } else { -1 };
-                        self.dispatch(Action::OverviewSwitchWorkspaceDelta(delta));
+                        );
                     }
-                } else if swipe.fingers == 4 && !cancelled {
-                    if swipe.accum_dy < -40.0 && !overview_active {
-                        self.dispatch(Action::OpenOverview);
-                    } else if swipe.accum_dy > 40.0 && overview_active {
-                        self.dispatch(Action::CloseOverview { confirm: true });
+                    Some(ActiveGestureOwner::CompositorWorkspace) => {
+                        let Some(swipe) = self.active_swipe.take() else {
+                            return;
+                        };
+                        let overview_active = self.core.is_overview_active();
+                        if !overview_active {
+                            self.dispatch(Action::LayoutGesture {
+                                phase: if cancelled {
+                                    GesturePhase::Cancel
+                                } else {
+                                    GesturePhase::End
+                                },
+                                fingers: swipe.fingers,
+                                dx: 0.0,
+                                dy: 0.0,
+                                vx: swipe.vx as f32,
+                                vy: swipe.vy as f32,
+                            });
+                        } else if !cancelled
+                            && swipe.locked_axis == Some(SwipeAxis::Vertical)
+                            && swipe.accum_dy.abs() > 40.0
+                        {
+                            let delta = if swipe.accum_dy < 0.0 { 1 } else { -1 };
+                            self.dispatch(Action::OverviewSwitchWorkspaceDelta(delta));
+                        }
+                    }
+                    Some(ActiveGestureOwner::CompositorOverview) => {
+                        let Some(swipe) = self.active_swipe.take() else {
+                            return;
+                        };
+                        let overview_active = self.core.is_overview_active();
+                        if !cancelled {
+                            if swipe.accum_dy < -40.0 && !overview_active {
+                                self.dispatch(Action::OpenOverview);
+                            } else if swipe.accum_dy > 40.0 && overview_active {
+                                self.dispatch(Action::CloseOverview { confirm: true });
+                            }
+                        }
+                    }
+                    _ => {
+                        self.active_swipe = None;
                     }
                 }
             }
-            InputEvent::GesturePinchBegin { .. }
-            | InputEvent::GesturePinchUpdate { .. }
-            | InputEvent::GesturePinchEnd { .. }
-            | InputEvent::GestureHoldBegin { .. }
-            | InputEvent::GestureHoldEnd { .. }
-            | InputEvent::TouchDown { .. }
-            | InputEvent::TouchMotion { .. }
-            | InputEvent::TouchUp { .. }
-            | InputEvent::TabletToolAxis { .. }
-            | InputEvent::TabletToolProximity { .. }
-            | InputEvent::TabletToolTip { .. }
-            | InputEvent::TabletToolButton { .. } => {
+            InputEvent::GesturePinchBegin { event } => {
+                self.handle_pinch_begin(event.fingers(), event.time_msec());
+            }
+            InputEvent::GesturePinchUpdate { event } => {
+                self.handle_pinch_update(
+                    event.delta(),
+                    event.scale(),
+                    event.rotation(),
+                    event.time_msec(),
+                );
+            }
+            InputEvent::GesturePinchEnd { event } => {
+                self.handle_pinch_end(event.cancelled(), event.time_msec());
+            }
+            InputEvent::GestureHoldBegin { event } => {
+                self.handle_hold_begin(event.fingers(), event.time_msec());
+            }
+            InputEvent::GestureHoldEnd { event } => {
+                self.handle_hold_end(event.cancelled(), event.time_msec());
+            }
+            InputEvent::TabletToolProximity { event } => {
                 self.notify_user_activity(Instant::now());
+                let time_ms = event.time_msec();
+                if self.core.is_locked() {
+                    self.cancel_active_tablet_tools(time_ms, false);
+                    return;
+                }
+                let dev_id = event.device().id();
+                let mapped_output = self
+                    .resolve_mapped_output(device_ctx, &dev_id)
+                    .map(str::to_owned);
+                let raw_pos = self.map_absolute_event_to_logical(&event, mapped_output.as_deref());
+                let pos = self.clamp_pointer(raw_pos);
+                let serial = SERIAL_COUNTER.next_serial();
+                let dh = self.display_handle.clone();
+                let tablet_seat = self.seat.tablet_seat();
+                let tablet_desc = TabletDescriptor::from(&event.device());
+                let tablet = tablet_seat.add_tablet::<Self>(&dh, &tablet_desc);
+                let tool_desc = event.tool();
+                let tool = tablet_seat.add_tool::<Self>(self, &dh, &tool_desc);
+
+                match event.state() {
+                    ProximityState::In => {
+                        self.track_active_tablet_tool(&tool_desc);
+                        self.pointer_location = pos;
+                        self.needs_redraw = true;
+                        if self.core.is_overview_active() || self.tablet_fallback_tip_down {
+                            tool.proximity_out(time_ms);
+                            self.apply_pointer_motion(pos, time_ms);
+                            return;
+                        }
+                        let hit = self.surface_under_point(pos);
+                        let wl_focus = hit.and_then(|(target, origin)| {
+                            target.wl_surface().map(|s| (s.into_owned(), origin))
+                        });
+                        if let Some((wl, origin)) = wl_focus
+                            && self.surface_supports_tablet(&wl)
+                        {
+                            tool.proximity_in(pos, (wl, origin), &tablet, serial, time_ms);
+                        } else {
+                            self.apply_pointer_motion(pos, time_ms);
+                        }
+                    }
+                    ProximityState::Out => {
+                        self.untrack_active_tablet_tool(&tool_desc);
+                        tool.proximity_out(time_ms);
+                        if std::mem::take(&mut self.tablet_fallback_tip_down) {
+                            self.apply_pointer_button(0x110, ButtonState::Released, time_ms);
+                        }
+                        let held_buttons: Vec<u32> = self.tablet_fallback_buttons.drain().collect();
+                        for button in held_buttons {
+                            self.apply_pointer_button(button, ButtonState::Released, time_ms);
+                        }
+                    }
+                }
+            }
+            InputEvent::TabletToolAxis { event } => {
+                self.notify_user_activity(Instant::now());
+                let time_ms = event.time_msec();
+                if self.core.is_locked() {
+                    self.cancel_active_tablet_tools(time_ms, false);
+                    return;
+                }
+                let dev_id = event.device().id();
+                let mapped_output = self
+                    .resolve_mapped_output(device_ctx, &dev_id)
+                    .map(str::to_owned);
+                let raw_pos = self.map_absolute_event_to_logical(&event, mapped_output.as_deref());
+                let pos = self.clamp_pointer(raw_pos);
+                let serial = SERIAL_COUNTER.next_serial();
+                let dh = self.display_handle.clone();
+                let tablet_seat = self.seat.tablet_seat();
+                let tablet_desc = TabletDescriptor::from(&event.device());
+                let tablet = tablet_seat.add_tablet::<Self>(&dh, &tablet_desc);
+                let tool_desc = event.tool();
+                let tool = tablet_seat.add_tool::<Self>(self, &dh, &tool_desc);
+                self.track_active_tablet_tool(&tool_desc);
+
+                self.pointer_location = pos;
+                self.needs_redraw = true;
+                if self.core.is_overview_active() || self.tablet_fallback_tip_down {
+                    tool.proximity_out(time_ms);
+                    self.apply_pointer_motion(pos, time_ms);
+                    return;
+                }
+                let hit = self.surface_under_point(pos);
+                let wl_focus = hit.and_then(|(target, origin)| {
+                    target.wl_surface().map(|s| (s.into_owned(), origin))
+                });
+                if let Some((wl, origin)) = wl_focus
+                    && self.surface_supports_tablet(&wl)
+                {
+                    queue_tablet_tool_axes(&tool, &event);
+                    tool.motion(pos, Some((wl, origin)), &tablet, serial, time_ms);
+                } else {
+                    tool.proximity_out(time_ms);
+                    self.apply_pointer_motion(pos, time_ms);
+                }
+            }
+            InputEvent::TabletToolTip { event } => {
+                self.notify_user_activity(Instant::now());
+                let time_ms = event.time_msec();
+                if self.core.is_locked() {
+                    self.cancel_active_tablet_tools(time_ms, false);
+                    return;
+                }
+                let dev_id = event.device().id();
+                let mapped_output = self
+                    .resolve_mapped_output(device_ctx, &dev_id)
+                    .map(str::to_owned);
+                let raw_pos = self.map_absolute_event_to_logical(&event, mapped_output.as_deref());
+                let pos = self.clamp_pointer(raw_pos);
+                let serial = SERIAL_COUNTER.next_serial();
+                let dh = self.display_handle.clone();
+                let tablet_seat = self.seat.tablet_seat();
+                let tablet_desc = TabletDescriptor::from(&event.device());
+                let tablet = tablet_seat.add_tablet::<Self>(&dh, &tablet_desc);
+                let tool_desc = event.tool();
+                let tool = tablet_seat.add_tool::<Self>(self, &dh, &tool_desc);
+                self.track_active_tablet_tool(&tool_desc);
+
+                self.pointer_location = pos;
+                self.needs_redraw = true;
+
+                // If an active fallback pointer tip-down drag is finishing, always release it on
+                // the fallback pointer path even if the stylus crossed onto a tablet-aware client.
+                if event.tip_state() == TabletToolTipState::Up
+                    && std::mem::take(&mut self.tablet_fallback_tip_down)
+                {
+                    tool.proximity_out(time_ms);
+                    self.apply_pointer_motion(pos, time_ms);
+                    self.apply_pointer_button(0x110, ButtonState::Released, time_ms);
+                    return;
+                }
+
+                if self.core.is_overview_active() {
+                    tool.proximity_out(time_ms);
+                    self.apply_pointer_motion(pos, time_ms);
+                    if event.tip_state() == TabletToolTipState::Down {
+                        self.tablet_fallback_tip_down = true;
+                        self.apply_pointer_button(0x110, ButtonState::Pressed, time_ms);
+                    }
+                    return;
+                }
+
+                let hit = self.surface_under_point_with_window(pos);
+                let wl_focus = hit.as_ref().and_then(|(target, origin, _)| {
+                    target.wl_surface().map(|s| (s.into_owned(), *origin))
+                });
+                if let Some((wl, origin)) = wl_focus
+                    && self.surface_supports_tablet(&wl)
+                {
+                    let client_id = wl.client().map(|c| c.id());
+                    if event.tip_state() == TabletToolTipState::Down {
+                        self.focus_surface_on_direct_contact(pos, hit.as_ref(), serial);
+                    }
+                    queue_tablet_tool_axes(&tool, &event);
+                    tool.motion(pos, Some((wl, origin)), &tablet, serial, time_ms);
+                    match event.tip_state() {
+                        TabletToolTipState::Down => {
+                            tool.tip_down(serial, time_ms);
+                            if let Some(cid) = client_id {
+                                self.record_input_serial(serial, cid, Instant::now());
+                            }
+                        }
+                        TabletToolTipState::Up => {
+                            tool.tip_up(time_ms);
+                        }
+                    }
+                } else {
+                    tool.proximity_out(time_ms);
+                    self.apply_pointer_motion(pos, time_ms);
+                    match event.tip_state() {
+                        TabletToolTipState::Down => {
+                            self.tablet_fallback_tip_down = true;
+                            self.apply_pointer_button(0x110, ButtonState::Pressed, time_ms);
+                        }
+                        TabletToolTipState::Up => {
+                            // Only emit a synthetic release if a matching synthetic press occurred
+                            // (already handled above); never synthesize unmatched releases.
+                        }
+                    }
+                }
+            }
+            InputEvent::TabletToolButton { event } => {
+                self.notify_user_activity(Instant::now());
+                let time_ms = event.time_msec();
+                if self.core.is_locked() {
+                    self.cancel_active_tablet_tools(time_ms, false);
+                    return;
+                }
+                let serial = SERIAL_COUNTER.next_serial();
+                let dh = self.display_handle.clone();
+                let tablet_seat = self.seat.tablet_seat();
+                let tool_desc = event.tool();
+                let tool = tablet_seat.add_tool::<Self>(self, &dh, &tool_desc);
+                self.track_active_tablet_tool(&tool_desc);
+                let mapped_button = match event.button() {
+                    0x14b => 0x111, // BTN_STYLUS -> BTN_RIGHT
+                    0x14c => 0x112, // BTN_STYLUS2 -> BTN_MIDDLE
+                    other => other,
+                };
+
+                // Always pair a release with any prior synthetic fallback button press regardless
+                // of which surface is currently under the stylus.
+                if event.button_state() == ButtonState::Released
+                    && self.tablet_fallback_buttons.remove(&mapped_button)
+                {
+                    self.apply_pointer_button(mapped_button, ButtonState::Released, time_ms);
+                    return;
+                }
+
+                if self.core.is_overview_active() {
+                    tool.proximity_out(time_ms);
+                    if event.button_state() == ButtonState::Pressed {
+                        self.tablet_fallback_buttons.insert(mapped_button);
+                        self.apply_pointer_button(mapped_button, ButtonState::Pressed, time_ms);
+                    }
+                    return;
+                }
+
+                let hit = self.surface_under_point(self.pointer_location);
+                let wl_focus =
+                    hit.and_then(|(target, _)| target.wl_surface().map(|s| s.into_owned()));
+                if let Some(wl) = wl_focus
+                    && self.surface_supports_tablet(&wl)
+                {
+                    tool.button(event.button(), event.button_state(), serial, time_ms);
+                    if event.button_state() == ButtonState::Pressed
+                        && let Some(client) = wl.client()
+                    {
+                        self.record_input_serial(serial, client.id(), Instant::now());
+                    }
+                } else if event.button_state() == ButtonState::Pressed {
+                    self.tablet_fallback_buttons.insert(mapped_button);
+                    self.apply_pointer_button(mapped_button, ButtonState::Pressed, time_ms);
+                }
             }
             InputEvent::SwitchToggle { event } => {
                 // Lid opened (`SwitchState::Off`) counts as user activity; lid closed
@@ -6602,22 +8277,60 @@ impl KylverState {
     }
 
     pub(crate) fn surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
-        self.surface_under_pointer_with_window()
+        self.surface_under_point(self.pointer_location)
+    }
+
+    pub(crate) fn surface_under_point(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        self.surface_under_point_with_window(pos)
             .map(|(target, origin, _)| (target, origin))
+    }
+
+    fn lock_surface_under_point(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        if pos == self.pointer_location {
+            return self.lock_surface_under_pointer();
+        }
+        if self.core.session_lock_phase() != kylver_core::SessionLockPhase::Locked {
+            return None;
+        }
+        let out = self
+            .outputs
+            .output_at_point(pos)
+            .or_else(|| self.outputs.primary_output())?;
+        let entry = self.session_lock.committed_surface_for_output(out.id)?;
+        let origin: Point<f64, Logical> =
+            (f64::from(out.logical_rect.x), f64::from(out.logical_rect.y)).into();
+        Some((
+            FocusTarget::LockSurface(entry.lock_surface.wl_surface().clone()),
+            origin,
+        ))
     }
 
     fn surface_under_pointer_with_window(
         &self,
     ) -> Option<(FocusTarget, Point<f64, Logical>, Option<WindowId>)> {
+        self.surface_under_point_with_window(self.pointer_location)
+    }
+
+    fn surface_under_point_with_window(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(FocusTarget, Point<f64, Logical>, Option<WindowId>)> {
         if self.core.is_locked() {
             return self
-                .lock_surface_under_pointer()
+                .lock_surface_under_point(pos)
                 .map(|(target, origin)| (target, origin, None));
         }
 
-        // 1. Topmost Overlay & Top shell panels intercept pointer input above popups & windows
-        //    (Top is skipped while a fullscreen window covers that output).
-        if let Some((target, origin)) = self.shell_panel_under_pointer_in_layers(
+        // 1. Topmost Overlay & Top shell panels intercept pointer/touch input above popups &
+        //    windows (Top is skipped while a fullscreen window covers that output).
+        if let Some((target, origin)) = self.shell_panel_under_point_in_layers(
+            pos,
             panel_layer_rank(PanelLayer::Top),
             panel_layer_rank(PanelLayer::Overlay),
         ) {
@@ -6625,20 +8338,21 @@ impl KylverState {
         }
 
         // 2. Popups and X11 override-redirect menus sit above regular windows and the bar.
-        if let Some((target, origin)) = self.popup_surface_under_pointer() {
+        if let Some((target, origin)) = self.popup_surface_under_point(pos) {
             return Some((target, origin, None));
         }
 
         // 3. Docked Bar layer panels sit above managed windows (unless fullscreen).
-        if let Some((target, origin)) = self.shell_panel_under_pointer_in_layers(
+        if let Some((target, origin)) = self.shell_panel_under_point_in_layers(
+            pos,
             panel_layer_rank(PanelLayer::Bar),
             panel_layer_rank(PanelLayer::Bar),
         ) {
             return Some((target, origin, None));
         }
 
-        let px = self.pointer_location.x;
-        let py = self.pointer_location.y;
+        let px = pos.x;
+        let py = pos.y;
         let sliding = self.reconciler.is_workspace_sliding();
 
         // 4. Find the topmost visible managed window across all enabled outputs containing
@@ -6739,7 +8453,8 @@ impl KylverState {
         }
 
         // 5. Bottom and Background shell panels sit behind managed windows.
-        self.shell_panel_under_pointer_in_layers(
+        self.shell_panel_under_point_in_layers(
+            pos,
             panel_layer_rank(PanelLayer::Background),
             panel_layer_rank(PanelLayer::Bottom),
         )
@@ -6747,11 +8462,18 @@ impl KylverState {
     }
 
     fn popup_surface_under_pointer(&self) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        self.popup_surface_under_point(self.pointer_location)
+    }
+
+    fn popup_surface_under_point(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(FocusTarget, Point<f64, Logical>)> {
         if self.core.is_overview_active() {
             return None;
         }
-        let px = self.pointer_location.x;
-        let py = self.pointer_location.y;
+        let px = pos.x;
+        let py = pos.y;
 
         // 1. Check X11 override-redirect windows (Steam dropdowns, tooltips, menus) topmost-first.
         for or_win in self.override_redirect_windows.iter().rev() {
@@ -7449,6 +9171,7 @@ impl XdgShellHandler for KylverState {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl_id = surface.wl_surface().id();
+        self.prune_touch_points_for_surface(&wl_id);
         if let Some(id) = self.surface_to_window.get(&wl_id).copied() {
             let was_focused = self.core.focused_window() == Some(id);
             let was_modal = self.modal_windows.remove(&id);
@@ -7825,7 +9548,15 @@ impl SeatHandler for KylverState {
     }
 }
 
-impl TabletSeatHandler for KylverState {}
+impl TabletSeatHandler for KylverState {
+    fn tablet_tool_image(&mut self, _tool: &TabletToolDescriptor, image: CursorImageStatus) {
+        if self.core.is_locked() {
+            return;
+        }
+        self.cursor_status = image;
+        self.needs_redraw = true;
+    }
+}
 
 impl FractionalScaleHandler for KylverState {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
@@ -8192,11 +9923,125 @@ delegate_xdg_activation!(KylverState);
 delegate_cursor_shape!(KylverState);
 delegate_relative_pointer!(KylverState);
 delegate_pointer_constraints!(KylverState);
+delegate_pointer_gestures!(KylverState);
 delegate_idle_inhibit!(KylverState);
 delegate_presentation!(KylverState);
 delegate_content_type!(KylverState);
 delegate_xwayland_shell!(KylverState);
 delegate_xwayland_keyboard_grab!(KylverState);
+
+delegate_global_dispatch!(KylverState: [
+    ZwpTabletManagerV2: ()
+] => TabletManagerState);
+
+delegate_dispatch!(KylverState: [
+    ZwpTabletV2: TabletUserData
+] => TabletManagerState);
+
+delegate_dispatch!(KylverState: [
+    ZwpTabletToolV2: TabletToolUserData
+] => TabletManagerState);
+
+impl Dispatch<ZwpTabletManagerV2, ()> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwpTabletManagerV2,
+        request: zwp_tablet_manager_v2::Request,
+        data: &(),
+        dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let is_get_seat = matches!(
+            request,
+            zwp_tablet_manager_v2::Request::GetTabletSeat { .. }
+        );
+        <TabletManagerState as Dispatch<ZwpTabletManagerV2, (), Self>>::request(
+            state, client, resource, request, data, dhandle, data_init,
+        );
+        if is_get_seat {
+            let count = state.tablet_seat_clients.entry(client.id()).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletSeatV2, TabletSeatUserData> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwpTabletSeatV2,
+        request: zwp_tablet_seat_v2::Request,
+        data: &TabletSeatUserData,
+        dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        <TabletManagerState as Dispatch<ZwpTabletSeatV2, TabletSeatUserData, Self>>::request(
+            state, client, resource, request, data, dhandle, data_init,
+        );
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client_id: ClientId,
+        resource: &ZwpTabletSeatV2,
+        data: &TabletSeatUserData,
+    ) {
+        <TabletManagerState as Dispatch<ZwpTabletSeatV2, TabletSeatUserData, Self>>::destroyed(
+            state,
+            client_id.clone(),
+            resource,
+            data,
+        );
+        if let Some(count) = state.tablet_seat_clients.get_mut(&client_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.tablet_seat_clients.remove(&client_id);
+            }
+        }
+    }
+}
+
+fn build_input_watcher(store: &InputConfigStore) -> Option<ThemeWatcher> {
+    let mut watched_files: Vec<PathBuf> = store.system_paths().to_vec();
+    if let Some(user_path) = store.user_path() {
+        watched_files.push(user_path.to_path_buf());
+    }
+    if watched_files.is_empty() {
+        return None;
+    }
+    match ThemeWatcher::new(watched_files, Vec::new()) {
+        Ok(watcher) => Some(watcher),
+        Err(err) => {
+            warn!(error = %err, "failed to initialize input.toml hot-reload watcher");
+            None
+        }
+    }
+}
+
+fn queue_tablet_tool_axes<B: InputBackend, E: TabletToolEvent<B>>(
+    tool: &TabletToolHandle,
+    event: &E,
+) {
+    if event.pressure_has_changed() {
+        tool.pressure(event.pressure());
+    }
+    if event.distance_has_changed() {
+        tool.distance(event.distance());
+    }
+    if event.tilt_has_changed() {
+        tool.tilt(event.tilt());
+    }
+    if event.rotation_has_changed() {
+        tool.rotation(event.rotation());
+    }
+    if event.slider_has_changed() {
+        tool.slider_position(event.slider_position());
+    }
+    if event.wheel_has_changed() {
+        tool.wheel(event.wheel_delta(), event.wheel_delta_discrete());
+    }
+}
 
 /// Resolves `window_id`'s immediate parent from `raw_parent` while breaking any directed cycle
 /// deterministically (dropping the unique outgoing edge from the lowest [`WindowId`] in the
@@ -12318,5 +14163,3529 @@ mod tests {
         pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
         assert_eq!(state.core.focused_window(), Some(w_id));
         assert!(!state.has_active_modal_child(p_id));
+    }
+
+    #[test]
+    fn wl_touch_hit_testing_forwarding_serial_recording_and_lock_isolation() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use smithay::backend::input::{
+            AbsolutePositionEvent, Device, DeviceCapability, Event as InputEventTrait,
+            InputBackend, TouchDownEvent, TouchEvent, TouchFrameEvent, TouchMotionEvent, TouchSlot,
+            TouchUpEvent, UnusedEvent,
+        };
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{
+            wl_buffer::WlBuffer,
+            wl_compositor::WlCompositor,
+            wl_registry::{self, WlRegistry},
+            wl_seat::{self, WlSeat},
+            wl_shm::{Format as ShmFormat, WlShm},
+            wl_shm_pool::WlShmPool,
+            wl_surface::WlSurface,
+            wl_touch::{self, WlTouch},
+        };
+        use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        };
+
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct TouchDev(String);
+        impl Device for TouchDev {
+            fn id(&self) -> String {
+                self.0.clone()
+            }
+            fn name(&self) -> String {
+                "Test Touchscreen".to_owned()
+            }
+            fn has_capability(&self, cap: DeviceCapability) -> bool {
+                cap == DeviceCapability::Touch
+            }
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                None
+            }
+            fn syspath(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+        }
+
+        struct MockTouchPos {
+            dev: TouchDev,
+            slot: TouchSlot,
+            x: f64,
+            y: f64,
+            time_us: u64,
+        }
+        impl InputEventTrait<TouchTestBackend> for MockTouchPos {
+            fn time(&self) -> u64 {
+                self.time_us
+            }
+            fn device(&self) -> TouchDev {
+                self.dev.clone()
+            }
+        }
+        impl TouchEvent<TouchTestBackend> for MockTouchPos {
+            fn slot(&self) -> TouchSlot {
+                self.slot
+            }
+        }
+        impl AbsolutePositionEvent<TouchTestBackend> for MockTouchPos {
+            fn x(&self) -> f64 {
+                self.x
+            }
+            fn y(&self) -> f64 {
+                self.y
+            }
+            fn x_transformed(&self, width: i32) -> f64 {
+                self.x * f64::from(width)
+            }
+            fn y_transformed(&self, height: i32) -> f64 {
+                self.y * f64::from(height)
+            }
+        }
+        impl TouchDownEvent<TouchTestBackend> for MockTouchPos {}
+        impl TouchMotionEvent<TouchTestBackend> for MockTouchPos {}
+
+        struct MockTouchUp {
+            dev: TouchDev,
+            slot: TouchSlot,
+            time_us: u64,
+        }
+        impl InputEventTrait<TouchTestBackend> for MockTouchUp {
+            fn time(&self) -> u64 {
+                self.time_us
+            }
+            fn device(&self) -> TouchDev {
+                self.dev.clone()
+            }
+        }
+        impl TouchEvent<TouchTestBackend> for MockTouchUp {
+            fn slot(&self) -> TouchSlot {
+                self.slot
+            }
+        }
+        impl TouchUpEvent<TouchTestBackend> for MockTouchUp {}
+
+        struct MockTouchFrame {
+            dev: TouchDev,
+            time_us: u64,
+        }
+        impl InputEventTrait<TouchTestBackend> for MockTouchFrame {
+            fn time(&self) -> u64 {
+                self.time_us
+            }
+            fn device(&self) -> TouchDev {
+                self.dev.clone()
+            }
+        }
+        impl TouchFrameEvent<TouchTestBackend> for MockTouchFrame {}
+
+        struct TouchTestBackend;
+        impl InputBackend for TouchTestBackend {
+            type Device = TouchDev;
+            type KeyboardKeyEvent = UnusedEvent;
+            type PointerAxisEvent = UnusedEvent;
+            type PointerButtonEvent = UnusedEvent;
+            type PointerMotionEvent = UnusedEvent;
+            type PointerMotionAbsoluteEvent = UnusedEvent;
+            type GestureSwipeBeginEvent = UnusedEvent;
+            type GestureSwipeUpdateEvent = UnusedEvent;
+            type GestureSwipeEndEvent = UnusedEvent;
+            type GesturePinchBeginEvent = UnusedEvent;
+            type GesturePinchUpdateEvent = UnusedEvent;
+            type GesturePinchEndEvent = UnusedEvent;
+            type GestureHoldBeginEvent = UnusedEvent;
+            type GestureHoldEndEvent = UnusedEvent;
+            type TouchDownEvent = MockTouchPos;
+            type TouchUpEvent = MockTouchUp;
+            type TouchMotionEvent = MockTouchPos;
+            type TouchCancelEvent = UnusedEvent;
+            type TouchFrameEvent = MockTouchFrame;
+            type TabletToolAxisEvent = UnusedEvent;
+            type TabletToolProximityEvent = UnusedEvent;
+            type TabletToolTipEvent = UnusedEvent;
+            type TabletToolButtonEvent = UnusedEvent;
+            type SwitchToggleEvent = UnusedEvent;
+            type SpecialEvent = UnusedEvent;
+        }
+
+        #[derive(Default)]
+        struct TouchClient {
+            compositor: Option<WlCompositor>,
+            shm: Option<WlShm>,
+            wm_base: Option<XdgWmBase>,
+            seat: Option<WlSeat>,
+            touch: Option<WlTouch>,
+            downs: Vec<(u32, i32, f64, f64)>,
+            motions: Vec<(i32, f64, f64)>,
+            ups: Vec<i32>,
+            frames: usize,
+            cancels: usize,
+        }
+
+        impl Dispatch<WlRegistry, ()> for TouchClient {
+            fn event(
+                state: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor =
+                                Some(reg.bind::<WlCompositor, _, _>(name, version.min(5), qh, ()));
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(reg.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base =
+                                Some(reg.bind::<XdgWmBase, _, _>(name, version.min(3), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat =
+                                Some(reg.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for TouchClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for TouchClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wayland_client::protocol::wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShm, ()> for TouchClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShm,
+                _: wayland_client::protocol::wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShmPool, ()> for TouchClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShmPool,
+                _: wayland_client::protocol::wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlBuffer, ()> for TouchClient {
+            fn event(
+                _: &mut Self,
+                _: &WlBuffer,
+                _: wayland_client::protocol::wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for TouchClient {
+            fn event(
+                _: &mut Self,
+                wm: &XdgWmBase,
+                ev: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for TouchClient {
+            fn event(
+                _: &mut Self,
+                xdg: &XdgSurface,
+                ev: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for TouchClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSeat, ()> for TouchClient {
+            fn event(
+                state: &mut Self,
+                seat: &WlSeat,
+                ev: wl_seat::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(caps),
+                } = ev
+                    && caps.contains(wl_seat::Capability::Touch)
+                    && state.touch.is_none()
+                {
+                    state.touch = Some(seat.get_touch(qh, ()));
+                }
+            }
+        }
+        impl Dispatch<WlTouch, ()> for TouchClient {
+            fn event(
+                state: &mut Self,
+                _: &WlTouch,
+                ev: wl_touch::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    wl_touch::Event::Down {
+                        serial, id, x, y, ..
+                    } => {
+                        state.downs.push((serial, id, x, y));
+                    }
+                    wl_touch::Event::Motion { id, x, y, .. } => {
+                        state.motions.push((id, x, y));
+                    }
+                    wl_touch::Event::Up { id, .. } => {
+                        state.ups.push(id);
+                    }
+                    wl_touch::Event::Frame => {
+                        state.frames += 1;
+                    }
+                    wl_touch::Event::Cancel => {
+                        state.cancels += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-touch-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        let pump_two = |display: &mut Display<KylverState>,
+                        state: &mut KylverState,
+                        conn_a: &Connection,
+                        eq_a: &mut wayland_client::EventQueue<TouchClient>,
+                        cli_a: &mut TouchClient,
+                        conn_b: &Connection,
+                        eq_b: &mut wayland_client::EventQueue<TouchClient>,
+                        cli_b: &mut TouchClient| {
+            for _ in 0..4 {
+                let _ = conn_a.flush();
+                let _ = conn_b.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(g) = eq_a.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq_a.dispatch_pending(cli_a);
+                if let Some(g) = eq_b.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq_b.dispatch_pending(cli_b);
+            }
+        };
+
+        let (srv_a, cli_sock_a) = UnixStream::pair().expect("pair A");
+        let server_client_a = display
+            .handle()
+            .insert_client(srv_a, Arc::new(ClientState::default()))
+            .expect("insert A");
+        let conn_a = Connection::from_socket(cli_sock_a).expect("conn A");
+        let mut eq_a = conn_a.new_event_queue::<TouchClient>();
+        let qh_a = eq_a.handle();
+        let mut cli_a = TouchClient::default();
+        let _reg_a = conn_a.display().get_registry(&qh_a, ());
+
+        let (srv_b, cli_sock_b) = UnixStream::pair().expect("pair B");
+        let server_client_b = display
+            .handle()
+            .insert_client(srv_b, Arc::new(ClientState::default()))
+            .expect("insert B");
+        let conn_b = Connection::from_socket(cli_sock_b).expect("conn B");
+        let mut eq_b = conn_b.new_event_queue::<TouchClient>();
+        let qh_b = eq_b.handle();
+        let mut cli_b = TouchClient::default();
+        let _reg_b = conn_b.display().get_registry(&qh_b, ());
+
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert!(cli_a.touch.is_some(), "wl_seat must advertise Touch");
+        assert!(cli_b.touch.is_some());
+
+        // Map Client A's window at (100, 100, 400, 300) and Client B's at (700, 100, 400, 300).
+        let make_window =
+            |cli: &TouchClient, qh: &QueueHandle<TouchClient>, name: &std::ffi::CStr| {
+                let memfd = memfd_create(name, MemfdFlags::CLOEXEC).expect("memfd");
+                let file = std::fs::File::from(memfd);
+                file.set_len(400 * 300 * 4).expect("set_len");
+                let pool =
+                    cli.shm
+                        .as_ref()
+                        .expect("shm")
+                        .create_pool(file.as_fd(), 400 * 300 * 4, qh, ());
+                let buf = pool.create_buffer(0, 400, 300, 400 * 4, ShmFormat::Argb8888, qh, ());
+                let surf = cli
+                    .compositor
+                    .as_ref()
+                    .expect("comp")
+                    .create_surface(qh, ());
+                let xdg = cli
+                    .wm_base
+                    .as_ref()
+                    .expect("wm")
+                    .get_xdg_surface(&surf, qh, ());
+                let tl = xdg.get_toplevel(qh, ());
+                surf.attach(Some(&buf), 0, 0);
+                surf.commit();
+                (file, pool, buf, surf, xdg, tl)
+            };
+        let _win_a_objs = make_window(&cli_a, &qh_a, c"touch-a");
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        let win_a = *state.windows.keys().next().expect("win_a");
+
+        let _win_b_objs = make_window(&cli_b, &qh_b, c"touch-b");
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        let win_b = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != win_a)
+            .expect("win_b");
+
+        state.dispatch(Action::SetFloatingRect {
+            id: win_a,
+            rect: Rect::new(100.0, 100.0, 400.0, 300.0),
+        });
+        state.dispatch(Action::SetFloatingRect {
+            id: win_b,
+            rect: Rect::new(700.0, 100.0, 400.0, 300.0),
+        });
+        state.dispatch(Action::FocusWindow { id: win_b });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+        assert_eq!(state.core.focused_window(), Some(win_b));
+
+        // Map touch device explicitly to kylver-0.
+        let mut mapped_outputs = HashMap::new();
+        mapped_outputs.insert("touch0".to_owned(), "kylver-0".to_owned());
+        state.sync_device_registry_state(Vec::new(), HashMap::new(), mapped_outputs);
+
+        let dev = TouchDev("touch0".to_owned());
+        let slot = TouchSlot::from(Some(0));
+        // Normalized (250/1280, 250/720) lands inside Client A's window (100..500, 100..400).
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
+            event: MockTouchPos {
+                dev: dev.clone(),
+                slot,
+                x: 250.0 / 1280.0,
+                y: 250.0 / 720.0,
+                time_us: 10_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchFrame {
+            event: MockTouchFrame {
+                dev: dev.clone(),
+                time_us: 10_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchMotion {
+            event: MockTouchPos {
+                dev: dev.clone(),
+                slot,
+                x: 270.0 / 1280.0,
+                y: 260.0 / 720.0,
+                time_us: 20_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchUp {
+            event: MockTouchUp {
+                dev: dev.clone(),
+                slot,
+                time_us: 30_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchFrame {
+            event: MockTouchFrame {
+                dev: dev.clone(),
+                time_us: 30_000,
+            },
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+
+        assert_eq!(cli_a.downs.len(), 1, "Client A must receive wl_touch::down");
+        assert_eq!(
+            cli_a.motions.len(),
+            1,
+            "Client A must receive wl_touch::motion"
+        );
+        assert_eq!(cli_a.ups.len(), 1, "Client A must receive wl_touch::up");
+        assert!(cli_a.frames >= 2);
+        assert!(
+            cli_b.downs.is_empty(),
+            "Client B must not receive Client A touch"
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(win_a),
+            "TouchDown must focus tapped window"
+        );
+
+        // Verify xdg_activation_v1 serial was recorded ONLY for Client A (not Client B).
+        let touch_serial = Serial::from(cli_a.downs[0].0);
+        assert!(
+            state.is_recent_input_serial(touch_serial, &server_client_a.id(), Instant::now()),
+            "TouchDown serial must validate for receiving Client A"
+        );
+        assert!(
+            !state.is_recent_input_serial(touch_serial, &server_client_b.id(), Instant::now()),
+            "TouchDown serial must NOT validate for non-receiving Client B"
+        );
+
+        // Regression 1a: tapping empty desktop (10, 10) must NOT install an un-releasable
+        // Smithay TouchDownGrab that bricks subsequent window touches.
+        cli_a.downs.clear();
+        cli_a.motions.clear();
+        cli_a.ups.clear();
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
+            event: MockTouchPos {
+                dev: dev.clone(),
+                slot,
+                x: 10.0 / 1280.0,
+                y: 10.0 / 720.0,
+                time_us: 32_000,
+            },
+        });
+        assert!(
+            !state.touch.is_grabbed(),
+            "empty-desktop touch must NOT install a Smithay TouchDownGrab"
+        );
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchUp {
+            event: MockTouchUp {
+                dev: dev.clone(),
+                slot,
+                time_us: 33_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchFrame {
+            event: MockTouchFrame {
+                dev: dev.clone(),
+                time_us: 33_000,
+            },
+        });
+        // Subsequent tap on Client A must succeed cleanly!
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
+            event: MockTouchPos {
+                dev: dev.clone(),
+                slot,
+                x: 250.0 / 1280.0,
+                y: 250.0 / 720.0,
+                time_us: 34_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchFrame {
+            event: MockTouchFrame {
+                dev: dev.clone(),
+                time_us: 34_000,
+            },
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert_eq!(
+            cli_a.downs.len(),
+            1,
+            "Client A must receive touch after an empty-desktop tap"
+        );
+
+        // Regression 2a: secondary finger landing over Client B while finger 0 holds Client A
+        // must stay bound to Client A (no focus steal, no serial for Client B, serial for Client A).
+        let slot1 = TouchSlot::from(Some(1));
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
+            event: MockTouchPos {
+                dev: dev.clone(),
+                slot: slot1,
+                x: 800.0 / 1280.0,
+                y: 250.0 / 720.0,
+                time_us: 35_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchFrame {
+            event: MockTouchFrame {
+                dev: dev.clone(),
+                time_us: 35_000,
+            },
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(win_a),
+            "secondary finger over Client B must not steal focus mid-touch"
+        );
+        assert_eq!(
+            cli_a.downs.len(),
+            2,
+            "Client A must receive secondary finger"
+        );
+        assert!(
+            cli_b.downs.is_empty(),
+            "Client B must receive zero touch events"
+        );
+        let second_serial = Serial::from(cli_a.downs[1].0);
+        assert!(
+            state.is_recent_input_serial(second_serial, &server_client_a.id(), Instant::now()),
+            "secondary finger serial must validate for actual receiving Client A"
+        );
+        assert!(
+            !state.is_recent_input_serial(second_serial, &server_client_b.id(), Instant::now()),
+            "secondary finger serial must NOT validate for Client B"
+        );
+
+        // Release both fingers with TouchUp right before lock (WITHOUT sending TouchFrame yet).
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchUp {
+            event: MockTouchUp {
+                dev: dev.clone(),
+                slot: slot1,
+                time_us: 36_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchUp {
+            event: MockTouchUp {
+                dev: dev.clone(),
+                slot,
+                time_us: 36_500,
+            },
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+
+        // Regression 1b & Lock-screen isolation: engage session lock immediately after TouchUp,
+        // then deliver TouchFrame + TouchDown/Motion/Up/Frame while locked -> ZERO frames or
+        // touch events may leak to background Client A.
+        cli_a.downs.clear();
+        cli_a.motions.clear();
+        cli_a.ups.clear();
+        cli_a.frames = 0;
+        state.dispatch(Action::LockSession);
+        assert!(state.core.is_locked());
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchFrame {
+            event: MockTouchFrame {
+                dev: dev.clone(),
+                time_us: 37_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
+            event: MockTouchPos {
+                dev: dev.clone(),
+                slot,
+                x: 250.0 / 1280.0,
+                y: 250.0 / 720.0,
+                time_us: 40_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchMotion {
+            event: MockTouchPos {
+                dev: dev.clone(),
+                slot,
+                x: 260.0 / 1280.0,
+                y: 260.0 / 720.0,
+                time_us: 50_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchUp {
+            event: MockTouchUp {
+                dev: dev.clone(),
+                slot,
+                time_us: 60_000,
+            },
+        });
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchFrame {
+            event: MockTouchFrame {
+                dev: dev.clone(),
+                time_us: 60_000,
+            },
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert!(
+            cli_a.downs.is_empty()
+                && cli_a.motions.is_empty()
+                && cli_a.ups.is_empty()
+                && cli_a.frames == 0,
+            "ZERO touch or frame events may leak to background clients while locked (frames={})",
+            cli_a.frames
+        );
+
+        // Regression 3: overview isolation — touch in overview closes/selects overview and NEVER
+        // forwards wl_touch::down to background windows.
+        state.dispatch(Action::SessionUnlocked);
+        assert!(!state.core.is_locked());
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        cli_a.downs.clear();
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
+            event: MockTouchPos {
+                dev: dev.clone(),
+                slot,
+                x: 250.0 / 1280.0,
+                y: 250.0 / 720.0,
+                time_us: 70_000,
+            },
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert!(
+            !state.core.is_overview_active(),
+            "tap in overview must exit/select overview"
+        );
+        assert!(
+            cli_a.downs.is_empty(),
+            "tap in overview must NOT forward wl_touch::down to background window"
+        );
+
+        // Regression 2b: destroying a touched toplevel mid-touch prunes active_touch_points and
+        // unsets Smithay's touch grab so subsequent touches work cleanly.
+        state.handle_input_event::<TouchTestBackend>(InputEvent::TouchDown {
+            event: MockTouchPos {
+                dev,
+                slot,
+                x: 250.0 / 1280.0,
+                y: 250.0 / 720.0,
+                time_us: 80_000,
+            },
+        });
+        assert!(!state.active_touch_points.is_empty());
+        assert!(state.touch.is_grabbed());
+        _win_a_objs.5.destroy();
+        _win_a_objs.4.destroy();
+        _win_a_objs.3.destroy();
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert!(
+            state.active_touch_points.is_empty(),
+            "destroying touched toplevel must prune active_touch_points"
+        );
+        assert!(
+            !state.touch.is_grabbed(),
+            "destroying touched toplevel must unset Smithay touch grab"
+        );
+    }
+
+    #[test]
+    fn pointer_gestures_v1_swipe_arbitration_pinch_hold_and_lock_isolation() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use smithay::backend::input::{
+            Device, DeviceCapability, Event as InputEventTrait, GestureBeginEvent, GestureEndEvent,
+            GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
+            GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+            GestureSwipeEndEvent, GestureSwipeUpdateEvent, InputBackend, UnusedEvent,
+        };
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{
+            wl_buffer::WlBuffer,
+            wl_compositor::WlCompositor,
+            wl_pointer::{self, WlPointer},
+            wl_registry::{self, WlRegistry},
+            wl_seat::{self, WlSeat},
+            wl_shm::{Format as ShmFormat, WlShm},
+            wl_shm_pool::WlShmPool,
+            wl_surface::WlSurface,
+        };
+        use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+        use wayland_protocols::wp::pointer_gestures::zv1::client::{
+            zwp_pointer_gesture_hold_v1::{self, ZwpPointerGestureHoldV1},
+            zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1},
+            zwp_pointer_gesture_swipe_v1::{self, ZwpPointerGestureSwipeV1},
+            zwp_pointer_gestures_v1::ZwpPointerGesturesV1,
+        };
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        };
+
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct GestDev;
+        impl Device for GestDev {
+            fn id(&self) -> String {
+                "touchpad0".to_owned()
+            }
+            fn name(&self) -> String {
+                "Test Touchpad".to_owned()
+            }
+            fn has_capability(&self, cap: DeviceCapability) -> bool {
+                cap == DeviceCapability::Gesture
+            }
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                None
+            }
+            fn syspath(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+        }
+
+        struct MockBegin {
+            fingers: u32,
+            time_us: u64,
+        }
+        impl InputEventTrait<GestBackend> for MockBegin {
+            fn time(&self) -> u64 {
+                self.time_us
+            }
+            fn device(&self) -> GestDev {
+                GestDev
+            }
+        }
+        impl GestureBeginEvent<GestBackend> for MockBegin {
+            fn fingers(&self) -> u32 {
+                self.fingers
+            }
+        }
+        impl GestureSwipeBeginEvent<GestBackend> for MockBegin {}
+        impl GesturePinchBeginEvent<GestBackend> for MockBegin {}
+        impl GestureHoldBeginEvent<GestBackend> for MockBegin {}
+
+        struct MockSwipeUpdate {
+            dx: f64,
+            dy: f64,
+            time_us: u64,
+        }
+        impl InputEventTrait<GestBackend> for MockSwipeUpdate {
+            fn time(&self) -> u64 {
+                self.time_us
+            }
+            fn device(&self) -> GestDev {
+                GestDev
+            }
+        }
+        impl GestureSwipeUpdateEvent<GestBackend> for MockSwipeUpdate {
+            fn delta_x(&self) -> f64 {
+                self.dx
+            }
+            fn delta_y(&self) -> f64 {
+                self.dy
+            }
+        }
+
+        struct MockPinchUpdate {
+            dx: f64,
+            dy: f64,
+            scale: f64,
+            rot: f64,
+            time_us: u64,
+        }
+        impl InputEventTrait<GestBackend> for MockPinchUpdate {
+            fn time(&self) -> u64 {
+                self.time_us
+            }
+            fn device(&self) -> GestDev {
+                GestDev
+            }
+        }
+        impl GesturePinchUpdateEvent<GestBackend> for MockPinchUpdate {
+            fn delta_x(&self) -> f64 {
+                self.dx
+            }
+            fn delta_y(&self) -> f64 {
+                self.dy
+            }
+            fn scale(&self) -> f64 {
+                self.scale
+            }
+            fn rotation(&self) -> f64 {
+                self.rot
+            }
+        }
+
+        struct MockEnd {
+            cancelled: bool,
+            time_us: u64,
+        }
+        impl InputEventTrait<GestBackend> for MockEnd {
+            fn time(&self) -> u64 {
+                self.time_us
+            }
+            fn device(&self) -> GestDev {
+                GestDev
+            }
+        }
+        impl GestureEndEvent<GestBackend> for MockEnd {
+            fn cancelled(&self) -> bool {
+                self.cancelled
+            }
+        }
+        impl GestureSwipeEndEvent<GestBackend> for MockEnd {}
+        impl GesturePinchEndEvent<GestBackend> for MockEnd {}
+        impl GestureHoldEndEvent<GestBackend> for MockEnd {}
+
+        struct GestBackend;
+        impl InputBackend for GestBackend {
+            type Device = GestDev;
+            type KeyboardKeyEvent = UnusedEvent;
+            type PointerAxisEvent = UnusedEvent;
+            type PointerButtonEvent = UnusedEvent;
+            type PointerMotionEvent = UnusedEvent;
+            type PointerMotionAbsoluteEvent = UnusedEvent;
+            type GestureSwipeBeginEvent = MockBegin;
+            type GestureSwipeUpdateEvent = MockSwipeUpdate;
+            type GestureSwipeEndEvent = MockEnd;
+            type GesturePinchBeginEvent = MockBegin;
+            type GesturePinchUpdateEvent = MockPinchUpdate;
+            type GesturePinchEndEvent = MockEnd;
+            type GestureHoldBeginEvent = MockBegin;
+            type GestureHoldEndEvent = MockEnd;
+            type TouchDownEvent = UnusedEvent;
+            type TouchUpEvent = UnusedEvent;
+            type TouchMotionEvent = UnusedEvent;
+            type TouchCancelEvent = UnusedEvent;
+            type TouchFrameEvent = UnusedEvent;
+            type TabletToolAxisEvent = UnusedEvent;
+            type TabletToolProximityEvent = UnusedEvent;
+            type TabletToolTipEvent = UnusedEvent;
+            type TabletToolButtonEvent = UnusedEvent;
+            type SwitchToggleEvent = UnusedEvent;
+            type SpecialEvent = UnusedEvent;
+        }
+
+        #[derive(Default)]
+        struct GestClient {
+            compositor: Option<WlCompositor>,
+            shm: Option<WlShm>,
+            wm_base: Option<XdgWmBase>,
+            seat: Option<WlSeat>,
+            pointer: Option<WlPointer>,
+            gestures: Option<ZwpPointerGesturesV1>,
+            swipe: Option<ZwpPointerGestureSwipeV1>,
+            pinch: Option<ZwpPointerGesturePinchV1>,
+            hold: Option<ZwpPointerGestureHoldV1>,
+            swipe_begins: Vec<u32>,
+            swipe_updates: Vec<(f64, f64)>,
+            swipe_ends: Vec<i32>,
+            pinch_begins: Vec<u32>,
+            pinch_updates: Vec<(f64, f64)>,
+            pinch_ends: Vec<i32>,
+            hold_begins: Vec<u32>,
+            hold_ends: Vec<i32>,
+        }
+
+        impl Dispatch<WlRegistry, ()> for GestClient {
+            fn event(
+                state: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor =
+                                Some(reg.bind::<WlCompositor, _, _>(name, version.min(5), qh, ()));
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(reg.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base =
+                                Some(reg.bind::<XdgWmBase, _, _>(name, version.min(3), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat =
+                                Some(reg.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
+                        }
+                        "zwp_pointer_gestures_v1" => {
+                            state.gestures = Some(reg.bind::<ZwpPointerGesturesV1, _, _>(
+                                name,
+                                version.min(3),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for GestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for GestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wayland_client::protocol::wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShm, ()> for GestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShm,
+                _: wayland_client::protocol::wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShmPool, ()> for GestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShmPool,
+                _: wayland_client::protocol::wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlBuffer, ()> for GestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlBuffer,
+                _: wayland_client::protocol::wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for GestClient {
+            fn event(
+                _: &mut Self,
+                wm: &XdgWmBase,
+                ev: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for GestClient {
+            fn event(
+                _: &mut Self,
+                xdg: &XdgSurface,
+                ev: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for GestClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSeat, ()> for GestClient {
+            fn event(
+                state: &mut Self,
+                seat: &WlSeat,
+                ev: wl_seat::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(caps),
+                } = ev
+                    && caps.contains(wl_seat::Capability::Pointer)
+                    && state.pointer.is_none()
+                {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            }
+        }
+        impl Dispatch<WlPointer, ()> for GestClient {
+            fn event(
+                _: &mut Self,
+                _: &WlPointer,
+                _: wl_pointer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ZwpPointerGesturesV1, ()> for GestClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwpPointerGesturesV1,
+                _: wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ZwpPointerGestureSwipeV1, ()> for GestClient {
+            fn event(
+                state: &mut Self,
+                _: &ZwpPointerGestureSwipeV1,
+                ev: zwp_pointer_gesture_swipe_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    zwp_pointer_gesture_swipe_v1::Event::Begin { fingers, .. } => {
+                        state.swipe_begins.push(fingers);
+                    }
+                    zwp_pointer_gesture_swipe_v1::Event::Update { dx, dy, .. } => {
+                        state.swipe_updates.push((dx, dy));
+                    }
+                    zwp_pointer_gesture_swipe_v1::Event::End { cancelled, .. } => {
+                        state.swipe_ends.push(cancelled);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        impl Dispatch<ZwpPointerGesturePinchV1, ()> for GestClient {
+            fn event(
+                state: &mut Self,
+                _: &ZwpPointerGesturePinchV1,
+                ev: zwp_pointer_gesture_pinch_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    zwp_pointer_gesture_pinch_v1::Event::Begin { fingers, .. } => {
+                        state.pinch_begins.push(fingers);
+                    }
+                    zwp_pointer_gesture_pinch_v1::Event::Update {
+                        scale, rotation, ..
+                    } => {
+                        state.pinch_updates.push((scale, rotation));
+                    }
+                    zwp_pointer_gesture_pinch_v1::Event::End { cancelled, .. } => {
+                        state.pinch_ends.push(cancelled);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        impl Dispatch<ZwpPointerGestureHoldV1, ()> for GestClient {
+            fn event(
+                state: &mut Self,
+                _: &ZwpPointerGestureHoldV1,
+                ev: zwp_pointer_gesture_hold_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    zwp_pointer_gesture_hold_v1::Event::Begin { fingers, .. } => {
+                        state.hold_begins.push(fingers);
+                    }
+                    zwp_pointer_gesture_hold_v1::Event::End { cancelled, .. } => {
+                        state.hold_ends.push(cancelled);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-gestures-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        let (srv, cli_sock) = UnixStream::pair().expect("pair");
+        let _server_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(cli_sock).expect("conn");
+        let mut eq = conn.new_event_queue::<GestClient>();
+        let qh = eq.handle();
+        let mut cli = GestClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<GestClient>,
+                    cli: &mut GestClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(g) = eq.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq.dispatch_pending(cli);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        let ptr = cli.pointer.clone().expect("wl_pointer");
+        let gest = cli.gestures.clone().expect("zwp_pointer_gestures_v1");
+        cli.swipe = Some(gest.get_swipe_gesture(&ptr, &qh, ()));
+        cli.pinch = Some(gest.get_pinch_gesture(&ptr, &qh, ()));
+        cli.hold = Some(gest.get_hold_gesture(&ptr, &qh, ()));
+
+        let memfd = memfd_create(c"gest-win", MemfdFlags::CLOEXEC).expect("memfd");
+        let file = std::fs::File::from(memfd);
+        file.set_len(640 * 480 * 4).expect("set_len");
+        let pool = cli
+            .shm
+            .as_ref()
+            .expect("shm")
+            .create_pool(file.as_fd(), 640 * 480 * 4, &qh, ());
+        let buf = pool.create_buffer(0, 640, 480, 640 * 4, ShmFormat::Argb8888, &qh, ());
+        let surf = cli
+            .compositor
+            .as_ref()
+            .expect("comp")
+            .create_surface(&qh, ());
+        let xdg = cli
+            .wm_base
+            .as_ref()
+            .expect("wm")
+            .get_xdg_surface(&surf, &qh, ());
+        let _tl = xdg.get_toplevel(&qh, ());
+        surf.attach(Some(&buf), 0, 0);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        state.apply_pointer_motion((200.0, 200.0).into(), 10);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        // 1. Default 3-finger swipe is compositor-owned (NOT forwarded to client).
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeBegin {
+            event: MockBegin {
+                fingers: 3,
+                time_us: 10_000,
+            },
+        });
+        assert_eq!(
+            state.active_gesture_owner,
+            Some(ActiveGestureOwner::CompositorWorkspace)
+        );
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeUpdate {
+            event: MockSwipeUpdate {
+                dx: 12.0,
+                dy: 0.0,
+                time_us: 20_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeEnd {
+            event: MockEnd {
+                cancelled: false,
+                time_us: 30_000,
+            },
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            cli.swipe_begins.is_empty(),
+            "3-finger compositor swipe must not leak to client"
+        );
+
+        // 2. Default 4-finger swipe up opens overview (compositor-owned), swipe down closes it.
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeBegin {
+            event: MockBegin {
+                fingers: 4,
+                time_us: 40_000,
+            },
+        });
+        assert_eq!(
+            state.active_gesture_owner,
+            Some(ActiveGestureOwner::CompositorOverview)
+        );
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeUpdate {
+            event: MockSwipeUpdate {
+                dx: 0.0,
+                dy: -60.0,
+                time_us: 50_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeEnd {
+            event: MockEnd {
+                cancelled: false,
+                time_us: 60_000,
+            },
+        });
+        assert!(
+            state.core.is_overview_active(),
+            "4-finger swipe up must open overview"
+        );
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeBegin {
+            event: MockBegin {
+                fingers: 4,
+                time_us: 70_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeUpdate {
+            event: MockSwipeUpdate {
+                dx: 0.0,
+                dy: 60.0,
+                time_us: 80_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeEnd {
+            event: MockEnd {
+                cancelled: false,
+                time_us: 90_000,
+            },
+        });
+        assert!(
+            !state.core.is_overview_active(),
+            "4-finger swipe down must close overview"
+        );
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(cli.swipe_begins.is_empty());
+
+        // 3. Disabling workspace_swipe_fingers (0) forwards 3-finger swipes to the client.
+        state
+            .update_input_override(|cfg| {
+                cfg.gestures
+                    .get_or_insert_with(Default::default)
+                    .workspace_swipe_fingers = Some(0);
+            })
+            .expect("update gestures");
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeBegin {
+            event: MockBegin {
+                fingers: 3,
+                time_us: 100_000,
+            },
+        });
+        assert_eq!(
+            state.active_gesture_owner,
+            Some(ActiveGestureOwner::ClientSwipe)
+        );
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeUpdate {
+            event: MockSwipeUpdate {
+                dx: 5.5,
+                dy: -2.0,
+                time_us: 110_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeEnd {
+            event: MockEnd {
+                cancelled: false,
+                time_us: 120_000,
+            },
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.swipe_begins, vec![3]);
+        assert_eq!(cli.swipe_updates.len(), 1);
+        assert_eq!(cli.swipe_ends, vec![0]);
+
+        // 4. Pinch & hold forward to client when pinch_to_client = true.
+        state.handle_input_event::<GestBackend>(InputEvent::GesturePinchBegin {
+            event: MockBegin {
+                fingers: 2,
+                time_us: 130_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GesturePinchUpdate {
+            event: MockPinchUpdate {
+                dx: 1.0,
+                dy: 2.0,
+                scale: 1.5,
+                rot: 15.0,
+                time_us: 140_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GesturePinchEnd {
+            event: MockEnd {
+                cancelled: false,
+                time_us: 150_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureHoldBegin {
+            event: MockBegin {
+                fingers: 3,
+                time_us: 160_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureHoldEnd {
+            event: MockEnd {
+                cancelled: false,
+                time_us: 170_000,
+            },
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.pinch_begins, vec![2]);
+        assert_eq!(cli.pinch_updates.len(), 1);
+        assert_eq!(cli.pinch_ends, vec![0]);
+        assert_eq!(cli.hold_begins, vec![3]);
+        assert_eq!(cli.hold_ends, vec![0]);
+
+        // 5. Disabling pinch_to_client suppresses pinch & hold delivery.
+        cli.pinch_begins.clear();
+        cli.hold_begins.clear();
+        state
+            .update_input_override(|cfg| {
+                cfg.gestures
+                    .get_or_insert_with(Default::default)
+                    .pinch_to_client = Some(false);
+            })
+            .expect("disable pinch");
+        state.handle_input_event::<GestBackend>(InputEvent::GesturePinchBegin {
+            event: MockBegin {
+                fingers: 2,
+                time_us: 180_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GesturePinchEnd {
+            event: MockEnd {
+                cancelled: false,
+                time_us: 190_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureHoldBegin {
+            event: MockBegin {
+                fingers: 2,
+                time_us: 200_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureHoldEnd {
+            event: MockEnd {
+                cancelled: false,
+                time_us: 210_000,
+            },
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(cli.pinch_begins.is_empty());
+        assert!(cli.hold_begins.is_empty());
+
+        // 6. Lock-screen isolation: re-enable pinch_to_client and lock; ZERO gestures may fire.
+        state
+            .update_input_override(|cfg| {
+                cfg.gestures
+                    .get_or_insert_with(Default::default)
+                    .pinch_to_client = Some(true);
+            })
+            .expect("enable pinch");
+        cli.swipe_begins.clear();
+        cli.pinch_begins.clear();
+        cli.hold_begins.clear();
+        state.dispatch(Action::LockSession);
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeBegin {
+            event: MockBegin {
+                fingers: 4,
+                time_us: 220_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeUpdate {
+            event: MockSwipeUpdate {
+                dx: 0.0,
+                dy: -80.0,
+                time_us: 230_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeEnd {
+            event: MockEnd {
+                cancelled: false,
+                time_us: 240_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeBegin {
+            event: MockBegin {
+                fingers: 3,
+                time_us: 250_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureSwipeEnd {
+            event: MockEnd {
+                cancelled: false,
+                time_us: 260_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GesturePinchBegin {
+            event: MockBegin {
+                fingers: 2,
+                time_us: 270_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GesturePinchEnd {
+            event: MockEnd {
+                cancelled: false,
+                time_us: 280_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureHoldBegin {
+            event: MockBegin {
+                fingers: 2,
+                time_us: 290_000,
+            },
+        });
+        state.handle_input_event::<GestBackend>(InputEvent::GestureHoldEnd {
+            event: MockEnd {
+                cancelled: false,
+                time_us: 300_000,
+            },
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            !state.core.is_overview_active(),
+            "4-finger swipe must not open overview while locked"
+        );
+        assert!(cli.swipe_begins.is_empty());
+        assert!(cli.pinch_begins.is_empty());
+        assert!(cli.hold_begins.is_empty());
+    }
+
+    #[test]
+    fn tablet_v2_stylus_delivery_and_fallback_pointer_synthesis() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use smithay::backend::input::{
+            AbsolutePositionEvent, ButtonState, Device, DeviceCapability, Event as InputEventTrait,
+            InputBackend, ProximityState, TabletToolAxisEvent, TabletToolButtonEvent,
+            TabletToolCapabilities, TabletToolDescriptor, TabletToolEvent,
+            TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState, TabletToolType,
+            UnusedEvent,
+        };
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{
+            wl_buffer::WlBuffer,
+            wl_compositor::WlCompositor,
+            wl_pointer::{self, WlPointer},
+            wl_registry::{self, WlRegistry},
+            wl_seat::{self, WlSeat},
+            wl_shm::{Format as ShmFormat, WlShm},
+            wl_shm_pool::WlShmPool,
+            wl_surface::WlSurface,
+        };
+        use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+        use wayland_protocols::wp::tablet::zv2::client::{
+            zwp_tablet_manager_v2::ZwpTabletManagerV2,
+            zwp_tablet_pad_v2::ZwpTabletPadV2,
+            zwp_tablet_seat_v2::{self, ZwpTabletSeatV2},
+            zwp_tablet_tool_v2::{self, ZwpTabletToolV2},
+            zwp_tablet_v2::ZwpTabletV2,
+        };
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        };
+
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct StylusDev;
+        impl Device for StylusDev {
+            fn id(&self) -> String {
+                "wacom0".to_owned()
+            }
+            fn name(&self) -> String {
+                "Test Wacom Pen".to_owned()
+            }
+            fn has_capability(&self, cap: DeviceCapability) -> bool {
+                cap == DeviceCapability::TabletTool
+            }
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                Some((0x056a, 0x0374))
+            }
+            fn syspath(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+        }
+
+        fn mock_tool_desc() -> TabletToolDescriptor {
+            TabletToolDescriptor {
+                tool_type: TabletToolType::Pen,
+                hardware_serial: 42,
+                hardware_id_wacom: 7,
+                capabilities: TabletToolCapabilities::PRESSURE | TabletToolCapabilities::TILT,
+            }
+        }
+
+        struct MockTabletEvent {
+            x: f64,
+            y: f64,
+            pressure: f64,
+            tilt_x: f64,
+            tilt_y: f64,
+            proximity: ProximityState,
+            tip: TabletToolTipState,
+            button: u32,
+            button_state: ButtonState,
+            time_us: u64,
+        }
+        impl InputEventTrait<TabletTestBackend> for MockTabletEvent {
+            fn time(&self) -> u64 {
+                self.time_us
+            }
+            fn device(&self) -> StylusDev {
+                StylusDev
+            }
+        }
+        impl TabletToolEvent<TabletTestBackend> for MockTabletEvent {
+            fn delta_x(&self) -> f64 {
+                0.0
+            }
+            fn delta_y(&self) -> f64 {
+                0.0
+            }
+            fn distance(&self) -> f64 {
+                0.0
+            }
+            fn distance_has_changed(&self) -> bool {
+                false
+            }
+            fn pressure(&self) -> f64 {
+                self.pressure
+            }
+            fn pressure_has_changed(&self) -> bool {
+                true
+            }
+            fn slider_position(&self) -> f64 {
+                0.0
+            }
+            fn slider_has_changed(&self) -> bool {
+                false
+            }
+            fn tilt_x(&self) -> f64 {
+                self.tilt_x
+            }
+            fn tilt_x_has_changed(&self) -> bool {
+                true
+            }
+            fn tilt_y(&self) -> f64 {
+                self.tilt_y
+            }
+            fn tilt_y_has_changed(&self) -> bool {
+                true
+            }
+            fn rotation(&self) -> f64 {
+                0.0
+            }
+            fn rotation_has_changed(&self) -> bool {
+                false
+            }
+            fn wheel_delta(&self) -> f64 {
+                0.0
+            }
+            fn wheel_delta_discrete(&self) -> i32 {
+                0
+            }
+            fn wheel_has_changed(&self) -> bool {
+                false
+            }
+            fn tool(&self) -> TabletToolDescriptor {
+                mock_tool_desc()
+            }
+        }
+        impl AbsolutePositionEvent<TabletTestBackend> for MockTabletEvent {
+            fn x(&self) -> f64 {
+                self.x
+            }
+            fn y(&self) -> f64 {
+                self.y
+            }
+            fn x_transformed(&self, width: i32) -> f64 {
+                self.x * f64::from(width)
+            }
+            fn y_transformed(&self, height: i32) -> f64 {
+                self.y * f64::from(height)
+            }
+        }
+        impl TabletToolAxisEvent<TabletTestBackend> for MockTabletEvent {}
+        impl TabletToolProximityEvent<TabletTestBackend> for MockTabletEvent {
+            fn state(&self) -> ProximityState {
+                self.proximity
+            }
+        }
+        impl TabletToolTipEvent<TabletTestBackend> for MockTabletEvent {
+            fn tip_state(&self) -> TabletToolTipState {
+                self.tip
+            }
+        }
+        impl TabletToolButtonEvent<TabletTestBackend> for MockTabletEvent {
+            fn button(&self) -> u32 {
+                self.button
+            }
+            fn seat_button_count(&self) -> u32 {
+                1
+            }
+            fn button_state(&self) -> ButtonState {
+                self.button_state
+            }
+        }
+
+        struct TabletTestBackend;
+        impl InputBackend for TabletTestBackend {
+            type Device = StylusDev;
+            type KeyboardKeyEvent = UnusedEvent;
+            type PointerAxisEvent = UnusedEvent;
+            type PointerButtonEvent = UnusedEvent;
+            type PointerMotionEvent = UnusedEvent;
+            type PointerMotionAbsoluteEvent = UnusedEvent;
+            type GestureSwipeBeginEvent = UnusedEvent;
+            type GestureSwipeUpdateEvent = UnusedEvent;
+            type GestureSwipeEndEvent = UnusedEvent;
+            type GesturePinchBeginEvent = UnusedEvent;
+            type GesturePinchUpdateEvent = UnusedEvent;
+            type GesturePinchEndEvent = UnusedEvent;
+            type GestureHoldBeginEvent = UnusedEvent;
+            type GestureHoldEndEvent = UnusedEvent;
+            type TouchDownEvent = UnusedEvent;
+            type TouchUpEvent = UnusedEvent;
+            type TouchMotionEvent = UnusedEvent;
+            type TouchCancelEvent = UnusedEvent;
+            type TouchFrameEvent = UnusedEvent;
+            type TabletToolAxisEvent = MockTabletEvent;
+            type TabletToolProximityEvent = MockTabletEvent;
+            type TabletToolTipEvent = MockTabletEvent;
+            type TabletToolButtonEvent = MockTabletEvent;
+            type SwitchToggleEvent = UnusedEvent;
+            type SpecialEvent = UnusedEvent;
+        }
+
+        #[derive(Default)]
+        struct TabletClient {
+            bind_tablet: bool,
+            compositor: Option<WlCompositor>,
+            shm: Option<WlShm>,
+            wm_base: Option<XdgWmBase>,
+            seat: Option<WlSeat>,
+            pointer: Option<WlPointer>,
+            tablet_manager: Option<ZwpTabletManagerV2>,
+            tablet_seat: Option<ZwpTabletSeatV2>,
+            tablets: Vec<ZwpTabletV2>,
+            tools: Vec<ZwpTabletToolV2>,
+            proximity_ins: usize,
+            proximity_outs: usize,
+            tool_motions: Vec<(f64, f64)>,
+            tool_pressures: Vec<u32>,
+            tool_tilts: Vec<(f64, f64)>,
+            tool_downs: Vec<u32>,
+            tool_ups: usize,
+            tool_buttons: Vec<(u32, u32)>,
+            pointer_motions: Vec<(f64, f64)>,
+            pointer_buttons: Vec<(u32, wl_pointer::ButtonState)>,
+        }
+
+        impl Dispatch<WlRegistry, ()> for TabletClient {
+            fn event(
+                state: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor =
+                                Some(reg.bind::<WlCompositor, _, _>(name, version.min(5), qh, ()));
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(reg.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base =
+                                Some(reg.bind::<XdgWmBase, _, _>(name, version.min(3), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat =
+                                Some(reg.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
+                        }
+                        "zwp_tablet_manager_v2" if state.bind_tablet => {
+                            state.tablet_manager = Some(reg.bind::<ZwpTabletManagerV2, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for TabletClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for TabletClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wayland_client::protocol::wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShm, ()> for TabletClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShm,
+                _: wayland_client::protocol::wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShmPool, ()> for TabletClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShmPool,
+                _: wayland_client::protocol::wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlBuffer, ()> for TabletClient {
+            fn event(
+                _: &mut Self,
+                _: &WlBuffer,
+                _: wayland_client::protocol::wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for TabletClient {
+            fn event(
+                _: &mut Self,
+                wm: &XdgWmBase,
+                ev: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for TabletClient {
+            fn event(
+                _: &mut Self,
+                xdg: &XdgSurface,
+                ev: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for TabletClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSeat, ()> for TabletClient {
+            fn event(
+                state: &mut Self,
+                seat: &WlSeat,
+                ev: wl_seat::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(caps),
+                } = ev
+                    && caps.contains(wl_seat::Capability::Pointer)
+                    && state.pointer.is_none()
+                {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            }
+        }
+        impl Dispatch<WlPointer, ()> for TabletClient {
+            fn event(
+                state: &mut Self,
+                _: &WlPointer,
+                ev: wl_pointer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    wl_pointer::Event::Motion {
+                        surface_x,
+                        surface_y,
+                        ..
+                    } => state.pointer_motions.push((surface_x, surface_y)),
+                    wl_pointer::Event::Button {
+                        button,
+                        state: WEnum::Value(st),
+                        ..
+                    } => state.pointer_buttons.push((button, st)),
+                    _ => {}
+                }
+            }
+        }
+        impl Dispatch<ZwpTabletManagerV2, ()> for TabletClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwpTabletManagerV2,
+                _: wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ZwpTabletSeatV2, ()> for TabletClient {
+            fn event(
+                state: &mut Self,
+                _: &ZwpTabletSeatV2,
+                ev: zwp_tablet_seat_v2::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    zwp_tablet_seat_v2::Event::TabletAdded { id } => state.tablets.push(id),
+                    zwp_tablet_seat_v2::Event::ToolAdded { id } => state.tools.push(id),
+                    _ => {}
+                }
+            }
+            wayland_client::event_created_child!(TabletClient, ZwpTabletSeatV2, [
+                zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (ZwpTabletV2, ()),
+                zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE => (ZwpTabletToolV2, ()),
+                zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE => (ZwpTabletPadV2, ()),
+            ]);
+        }
+        impl Dispatch<ZwpTabletV2, ()> for TabletClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwpTabletV2,
+                _: wayland_protocols::wp::tablet::zv2::client::zwp_tablet_v2::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ZwpTabletPadV2, ()> for TabletClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwpTabletPadV2,
+                _: wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_v2::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ZwpTabletToolV2, ()> for TabletClient {
+            fn event(
+                state: &mut Self,
+                _: &ZwpTabletToolV2,
+                ev: zwp_tablet_tool_v2::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    zwp_tablet_tool_v2::Event::ProximityIn { .. } => state.proximity_ins += 1,
+                    zwp_tablet_tool_v2::Event::ProximityOut => state.proximity_outs += 1,
+                    zwp_tablet_tool_v2::Event::Motion { x, y } => state.tool_motions.push((x, y)),
+                    zwp_tablet_tool_v2::Event::Pressure { pressure } => {
+                        state.tool_pressures.push(pressure);
+                    }
+                    zwp_tablet_tool_v2::Event::Tilt { tilt_x, tilt_y } => {
+                        state.tool_tilts.push((tilt_x, tilt_y));
+                    }
+                    zwp_tablet_tool_v2::Event::Down { serial } => state.tool_downs.push(serial),
+                    zwp_tablet_tool_v2::Event::Up => state.tool_ups += 1,
+                    zwp_tablet_tool_v2::Event::Button {
+                        button,
+                        state: WEnum::Value(st),
+                        ..
+                    } => state.tool_buttons.push((button, st as u32)),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-tablet-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        let pump_two = |display: &mut Display<KylverState>,
+                        state: &mut KylverState,
+                        conn_a: &Connection,
+                        eq_a: &mut wayland_client::EventQueue<TabletClient>,
+                        cli_a: &mut TabletClient,
+                        conn_b: &Connection,
+                        eq_b: &mut wayland_client::EventQueue<TabletClient>,
+                        cli_b: &mut TabletClient| {
+            for _ in 0..4 {
+                let _ = conn_a.flush();
+                let _ = conn_b.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(g) = eq_a.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq_a.dispatch_pending(cli_a);
+                if let Some(g) = eq_b.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq_b.dispatch_pending(cli_b);
+            }
+        };
+
+        let (srv_a, sock_a) = UnixStream::pair().expect("pair A");
+        let server_client_a = display
+            .handle()
+            .insert_client(srv_a, Arc::new(ClientState::default()))
+            .expect("insert A");
+        let conn_a = Connection::from_socket(sock_a).expect("conn A");
+        let mut eq_a = conn_a.new_event_queue::<TabletClient>();
+        let qh_a = eq_a.handle();
+        let mut cli_a = TabletClient {
+            bind_tablet: true,
+            ..TabletClient::default()
+        };
+        let _reg_a = conn_a.display().get_registry(&qh_a, ());
+
+        let (srv_b, sock_b) = UnixStream::pair().expect("pair B");
+        let _server_client_b = display
+            .handle()
+            .insert_client(srv_b, Arc::new(ClientState::default()))
+            .expect("insert B");
+        let conn_b = Connection::from_socket(sock_b).expect("conn B");
+        let mut eq_b = conn_b.new_event_queue::<TabletClient>();
+        let qh_b = eq_b.handle();
+        let mut cli_b = TabletClient {
+            bind_tablet: false,
+            ..TabletClient::default()
+        };
+        let _reg_b = conn_b.display().get_registry(&qh_b, ());
+
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        let mgr = cli_a.tablet_manager.clone().expect("zwp_tablet_manager_v2");
+        let seat_a = cli_a.seat.clone().expect("seat A");
+        cli_a.tablet_seat = Some(mgr.get_tablet_seat(&seat_a, &qh_a, ()));
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+
+        let make_window =
+            |cli: &TabletClient, qh: &QueueHandle<TabletClient>, name: &std::ffi::CStr| {
+                let memfd = memfd_create(name, MemfdFlags::CLOEXEC).expect("memfd");
+                let file = std::fs::File::from(memfd);
+                file.set_len(500 * 400 * 4).expect("set_len");
+                let pool =
+                    cli.shm
+                        .as_ref()
+                        .expect("shm")
+                        .create_pool(file.as_fd(), 500 * 400 * 4, qh, ());
+                let buf = pool.create_buffer(0, 500, 400, 500 * 4, ShmFormat::Argb8888, qh, ());
+                let surf = cli
+                    .compositor
+                    .as_ref()
+                    .expect("comp")
+                    .create_surface(qh, ());
+                let xdg = cli
+                    .wm_base
+                    .as_ref()
+                    .expect("wm")
+                    .get_xdg_surface(&surf, qh, ());
+                let tl = xdg.get_toplevel(qh, ());
+                surf.attach(Some(&buf), 0, 0);
+                surf.commit();
+                (file, pool, buf, surf, xdg, tl)
+            };
+        let _objs_a = make_window(&cli_a, &qh_a, c"tablet-a");
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        let win_a = *state.windows.keys().next().expect("win_a");
+
+        let _objs_b = make_window(&cli_b, &qh_b, c"tablet-b");
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        let win_b = state
+            .windows
+            .keys()
+            .copied()
+            .find(|&id| id != win_a)
+            .expect("win_b");
+
+        state.dispatch(Action::SetFloatingRect {
+            id: win_a,
+            rect: Rect::new(50.0, 50.0, 500.0, 400.0),
+        });
+        state.dispatch(Action::SetFloatingRect {
+            id: win_b,
+            rect: Rect::new(650.0, 50.0, 500.0, 400.0),
+        });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        // 1. Stylus over Client A (tablet-aware): delivers zwp_tablet_tool_v2 events.
+        let mk_ev = |px: f64,
+                     py: f64,
+                     prox: ProximityState,
+                     tip: TabletToolTipState,
+                     btn: u32,
+                     btn_st: ButtonState,
+                     t: u64| MockTabletEvent {
+            x: px / 1280.0,
+            y: py / 720.0,
+            pressure: 0.5,
+            tilt_x: 12.0,
+            tilt_y: -8.0,
+            proximity: prox,
+            tip,
+            button: btn,
+            button_state: btn_st,
+            time_us: t,
+        };
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolProximity {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                10_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolAxis {
+            event: mk_ev(
+                220.0,
+                210.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                20_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                220.0,
+                210.0,
+                ProximityState::In,
+                TabletToolTipState::Down,
+                0,
+                ButtonState::Released,
+                30_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolButton {
+            event: mk_ev(
+                220.0,
+                210.0,
+                ProximityState::In,
+                TabletToolTipState::Down,
+                0x14b,
+                ButtonState::Pressed,
+                35_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                220.0,
+                210.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                40_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolProximity {
+            event: mk_ev(
+                220.0,
+                210.0,
+                ProximityState::Out,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                50_000,
+            ),
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+
+        assert!(
+            !cli_a.tablets.is_empty(),
+            "Client A must receive tablet_added"
+        );
+        assert!(!cli_a.tools.is_empty(), "Client A must receive tool_added");
+        assert!(cli_a.proximity_ins >= 1);
+        assert!(cli_a.proximity_outs >= 1);
+        assert!(!cli_a.tool_motions.is_empty());
+        assert!(!cli_a.tool_pressures.is_empty());
+        assert!(!cli_a.tool_tilts.is_empty());
+        assert_eq!(cli_a.tool_downs.len(), 1);
+        assert_eq!(cli_a.tool_ups, 1);
+        assert!(!cli_a.tool_buttons.is_empty());
+        assert!((state.pointer_location.x - 220.0).abs() < 1.0);
+        assert!(
+            state.is_recent_input_serial(
+                Serial::from(cli_a.tool_downs[0]),
+                &server_client_a.id(),
+                Instant::now()
+            ),
+            "Tablet tip down serial must validate for receiving Client A"
+        );
+
+        // 2. Stylus over Client B (no zwp_tablet_v2): synthesizes wl_pointer motion + BTN_LEFT.
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolProximity {
+            event: mk_ev(
+                800.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                60_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolAxis {
+            event: mk_ev(
+                820.0,
+                220.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                70_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                820.0,
+                220.0,
+                ProximityState::In,
+                TabletToolTipState::Down,
+                0,
+                ButtonState::Released,
+                80_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                820.0,
+                220.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                90_000,
+            ),
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert!(
+            !cli_b.pointer_motions.is_empty(),
+            "Client B must receive fallback pointer motion"
+        );
+        assert!(
+            cli_b
+                .pointer_buttons
+                .contains(&(0x110, wl_pointer::ButtonState::Pressed))
+                && cli_b
+                    .pointer_buttons
+                    .contains(&(0x110, wl_pointer::ButtonState::Released)),
+            "Client B must receive fallback BTN_LEFT press & release: {:?}",
+            cli_b.pointer_buttons
+        );
+
+        // Regression 4a & 4b: fallback tip-down drag & side button press started over Client B,
+        // dragged onto tablet-aware Client A, and released over Client A must pair cleanly on the
+        // fallback pointer path without sticking BTN_LEFT/BTN_RIGHT or leaking tablet events to A.
+        cli_a.proximity_ins = 0;
+        cli_a.tool_motions.clear();
+        cli_a.tool_downs.clear();
+        cli_a.tool_ups = 0;
+        cli_b.pointer_buttons.clear();
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                820.0,
+                220.0,
+                ProximityState::In,
+                TabletToolTipState::Down,
+                0,
+                ButtonState::Released,
+                91_000,
+            ),
+        });
+        assert!(state.tablet_fallback_tip_down);
+        // Drag across onto Client A (200, 200) while tip is down.
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolAxis {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Down,
+                0,
+                ButtonState::Released,
+                92_000,
+            ),
+        });
+        // Release tip over Client A.
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                93_000,
+            ),
+        });
+        // Press side button (BTN_STYLUS -> BTN_RIGHT=0x111) over Client B, move onto Client A, release.
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolAxis {
+            event: mk_ev(
+                820.0,
+                220.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                94_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolButton {
+            event: mk_ev(
+                820.0,
+                220.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0x14b,
+                ButtonState::Pressed,
+                95_000,
+            ),
+        });
+        assert!(state.tablet_fallback_buttons.contains(&0x111));
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolAxis {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                96_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolButton {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0x14b,
+                ButtonState::Released,
+                97_000,
+            ),
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert!(
+            !state.tablet_fallback_tip_down,
+            "fallback tip-down must clear after cross-surface tip-up"
+        );
+        assert!(
+            state.tablet_fallback_buttons.is_empty(),
+            "fallback buttons must clear after cross-surface button release"
+        );
+        assert_eq!(
+            cli_a.tool_ups, 0,
+            "Client A must not receive stray tablet tip_up from Client B's fallback drag"
+        );
+        assert!(
+            cli_b
+                .pointer_buttons
+                .contains(&(0x110, wl_pointer::ButtonState::Pressed))
+                && cli_b
+                    .pointer_buttons
+                    .contains(&(0x110, wl_pointer::ButtonState::Released)),
+            "Client B must receive matched BTN_LEFT press & release across surface transition"
+        );
+        assert!(
+            cli_b
+                .pointer_buttons
+                .contains(&(0x111, wl_pointer::ButtonState::Pressed))
+                && cli_b
+                    .pointer_buttons
+                    .contains(&(0x111, wl_pointer::ButtonState::Released)),
+            "Client B must receive matched BTN_RIGHT press & release across surface transition"
+        );
+
+        // Regression 3: overview isolation — tablet events over Client A while overview is active
+        // must NEVER deliver zwp_tablet_tool_v2 events to Client A.
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        cli_a.proximity_ins = 0;
+        cli_a.tool_motions.clear();
+        cli_a.tool_downs.clear();
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolProximity {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                98_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolAxis {
+            event: mk_ev(
+                210.0,
+                210.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                98_500,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                210.0,
+                210.0,
+                ProximityState::In,
+                TabletToolTipState::Down,
+                0,
+                ButtonState::Released,
+                99_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                210.0,
+                210.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                99_500,
+            ),
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert_eq!(
+            cli_a.proximity_ins, 0,
+            "overview must block tablet proximity_in to background Client A"
+        );
+        assert!(
+            cli_a.tool_motions.is_empty() && cli_a.tool_downs.is_empty(),
+            "overview must block tablet motion/down to background Client A"
+        );
+
+        // 3. Lock-screen isolation: ZERO tablet or fallback pointer events may leak while locked.
+        cli_a.proximity_ins = 0;
+        cli_a.tool_motions.clear();
+        cli_a.tool_downs.clear();
+        cli_b.pointer_motions.clear();
+        cli_b.pointer_buttons.clear();
+        state.dispatch(Action::LockSession);
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolProximity {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Up,
+                0,
+                ButtonState::Released,
+                100_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                200.0,
+                200.0,
+                ProximityState::In,
+                TabletToolTipState::Down,
+                0,
+                ButtonState::Released,
+                110_000,
+            ),
+        });
+        state.handle_input_event::<TabletTestBackend>(InputEvent::TabletToolTip {
+            event: mk_ev(
+                820.0,
+                220.0,
+                ProximityState::In,
+                TabletToolTipState::Down,
+                0,
+                ButtonState::Released,
+                120_000,
+            ),
+        });
+        pump_two(
+            &mut display,
+            &mut state,
+            &conn_a,
+            &mut eq_a,
+            &mut cli_a,
+            &conn_b,
+            &mut eq_b,
+            &mut cli_b,
+        );
+        assert_eq!(cli_a.proximity_ins, 0);
+        assert!(cli_a.tool_motions.is_empty());
+        assert!(cli_a.tool_downs.is_empty());
+        assert!(cli_b.pointer_motions.is_empty());
+        assert!(cli_b.pointer_buttons.is_empty());
+    }
+
+    #[test]
+    fn pointer_axis_applies_per_device_scroll_factor() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use smithay::backend::input::{
+            Axis, AxisRelativeDirection, AxisSource, Device, DeviceCapability,
+            Event as InputEventTrait, InputBackend, PointerAxisEvent, UnusedEvent,
+        };
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{
+            wl_buffer::WlBuffer,
+            wl_compositor::WlCompositor,
+            wl_pointer::{self, WlPointer},
+            wl_registry::{self, WlRegistry},
+            wl_seat::{self, WlSeat},
+            wl_shm::{Format as ShmFormat, WlShm},
+            wl_shm_pool::WlShmPool,
+            wl_surface::WlSurface,
+        };
+        use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        };
+
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct ScaledDev;
+        impl Device for ScaledDev {
+            fn id(&self) -> String {
+                "mouse-scaled".to_owned()
+            }
+            fn name(&self) -> String {
+                "Scaled Mouse".to_owned()
+            }
+            fn has_capability(&self, cap: DeviceCapability) -> bool {
+                cap == DeviceCapability::Pointer
+            }
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                None
+            }
+            fn syspath(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+        }
+
+        struct ScaledAxisEvent;
+        impl InputEventTrait<ScaledBackend> for ScaledAxisEvent {
+            fn time(&self) -> u64 {
+                20_000
+            }
+            fn device(&self) -> ScaledDev {
+                ScaledDev
+            }
+        }
+        impl PointerAxisEvent<ScaledBackend> for ScaledAxisEvent {
+            fn amount(&self, axis: Axis) -> Option<f64> {
+                match axis {
+                    Axis::Vertical => Some(15.0),
+                    Axis::Horizontal => None,
+                }
+            }
+            fn amount_v120(&self, axis: Axis) -> Option<f64> {
+                match axis {
+                    Axis::Vertical => Some(120.0),
+                    Axis::Horizontal => None,
+                }
+            }
+            fn source(&self) -> AxisSource {
+                AxisSource::Wheel
+            }
+            fn relative_direction(&self, _: Axis) -> AxisRelativeDirection {
+                AxisRelativeDirection::Identical
+            }
+        }
+
+        struct ScaledBackend;
+        impl InputBackend for ScaledBackend {
+            type Device = ScaledDev;
+            type KeyboardKeyEvent = UnusedEvent;
+            type PointerAxisEvent = ScaledAxisEvent;
+            type PointerButtonEvent = UnusedEvent;
+            type PointerMotionEvent = UnusedEvent;
+            type PointerMotionAbsoluteEvent = UnusedEvent;
+            type GestureSwipeBeginEvent = UnusedEvent;
+            type GestureSwipeUpdateEvent = UnusedEvent;
+            type GestureSwipeEndEvent = UnusedEvent;
+            type GesturePinchBeginEvent = UnusedEvent;
+            type GesturePinchUpdateEvent = UnusedEvent;
+            type GesturePinchEndEvent = UnusedEvent;
+            type GestureHoldBeginEvent = UnusedEvent;
+            type GestureHoldEndEvent = UnusedEvent;
+            type TouchDownEvent = UnusedEvent;
+            type TouchUpEvent = UnusedEvent;
+            type TouchMotionEvent = UnusedEvent;
+            type TouchCancelEvent = UnusedEvent;
+            type TouchFrameEvent = UnusedEvent;
+            type TabletToolAxisEvent = UnusedEvent;
+            type TabletToolProximityEvent = UnusedEvent;
+            type TabletToolTipEvent = UnusedEvent;
+            type TabletToolButtonEvent = UnusedEvent;
+            type SwitchToggleEvent = UnusedEvent;
+            type SpecialEvent = UnusedEvent;
+        }
+
+        #[derive(Default)]
+        struct ScaledClient {
+            compositor: Option<WlCompositor>,
+            shm: Option<WlShm>,
+            wm_base: Option<XdgWmBase>,
+            seat: Option<WlSeat>,
+            pointer: Option<WlPointer>,
+            axis_values: Vec<(wl_pointer::Axis, f64)>,
+            axis_v120s: Vec<(wl_pointer::Axis, i32)>,
+        }
+        impl Dispatch<WlRegistry, ()> for ScaledClient {
+            fn event(
+                state: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor =
+                                Some(reg.bind::<WlCompositor, _, _>(name, version.min(5), qh, ()))
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(reg.bind::<WlShm, _, _>(name, version.min(1), qh, ()))
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base =
+                                Some(reg.bind::<XdgWmBase, _, _>(name, version.min(3), qh, ()))
+                        }
+                        "wl_seat" => {
+                            state.seat =
+                                Some(reg.bind::<WlSeat, _, _>(name, version.min(9), qh, ()))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for ScaledClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for ScaledClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wayland_client::protocol::wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShm, ()> for ScaledClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShm,
+                _: wayland_client::protocol::wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShmPool, ()> for ScaledClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShmPool,
+                _: wayland_client::protocol::wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlBuffer, ()> for ScaledClient {
+            fn event(
+                _: &mut Self,
+                _: &WlBuffer,
+                _: wayland_client::protocol::wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for ScaledClient {
+            fn event(
+                _: &mut Self,
+                wm: &XdgWmBase,
+                ev: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for ScaledClient {
+            fn event(
+                _: &mut Self,
+                xdg: &XdgSurface,
+                ev: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for ScaledClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSeat, ()> for ScaledClient {
+            fn event(
+                state: &mut Self,
+                seat: &WlSeat,
+                ev: wl_seat::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(caps),
+                } = ev
+                    && caps.contains(wl_seat::Capability::Pointer)
+                    && state.pointer.is_none()
+                {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            }
+        }
+        impl Dispatch<WlPointer, ()> for ScaledClient {
+            fn event(
+                state: &mut Self,
+                _: &WlPointer,
+                ev: wl_pointer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    wl_pointer::Event::Axis {
+                        axis: WEnum::Value(ax),
+                        value,
+                        ..
+                    } => {
+                        state.axis_values.push((ax, value));
+                    }
+                    wl_pointer::Event::AxisValue120 {
+                        axis: WEnum::Value(ax),
+                        value120,
+                    } => {
+                        state.axis_v120s.push((ax, value120));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-scroll-factor-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        let (srv, sock) = UnixStream::pair().expect("pair");
+        let _sc = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert");
+        let conn = Connection::from_socket(sock).expect("conn");
+        let mut eq = conn.new_event_queue::<ScaledClient>();
+        let qh = eq.handle();
+        let mut cli = ScaledClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<ScaledClient>,
+                    cli: &mut ScaledClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(g) = eq.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq.dispatch_pending(cli);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        let memfd = memfd_create(c"scaled-win", MemfdFlags::CLOEXEC).expect("memfd");
+        let file = std::fs::File::from(memfd);
+        file.set_len(640 * 480 * 4).expect("set_len");
+        let pool = cli
+            .shm
+            .as_ref()
+            .expect("shm")
+            .create_pool(file.as_fd(), 640 * 480 * 4, &qh, ());
+        let buf = pool.create_buffer(0, 640, 480, 640 * 4, ShmFormat::Argb8888, &qh, ());
+        let surf = cli
+            .compositor
+            .as_ref()
+            .expect("comp")
+            .create_surface(&qh, ());
+        let xdg = cli
+            .wm_base
+            .as_ref()
+            .expect("wm")
+            .get_xdg_surface(&surf, &qh, ());
+        let _tl = xdg.get_toplevel(&qh, ());
+        surf.attach(Some(&buf), 0, 0);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        state.apply_pointer_motion((200.0, 200.0).into(), 10);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        let mut factors = HashMap::new();
+        factors.insert("mouse-scaled".to_owned(), 2.0);
+        state.sync_device_registry_state(Vec::new(), factors, HashMap::new());
+
+        state.handle_input_event::<ScaledBackend>(InputEvent::PointerAxis {
+            event: ScaledAxisEvent,
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        assert!(
+            cli.axis_values
+                .iter()
+                .any(|&(ax, v)| ax == wl_pointer::Axis::VerticalScroll && (v - 30.0).abs() < 0.01),
+            "expected scaled axis value 30.0, got {:?}",
+            cli.axis_values
+        );
+        assert!(
+            cli.axis_v120s
+                .contains(&(wl_pointer::Axis::VerticalScroll, 240)),
+            "expected scaled v120=240, got {:?}",
+            cli.axis_v120s
+        );
+    }
+
+    #[test]
+    fn reset_input_state_for_session_pause_clears_modifiers_touches_and_gestures() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use smithay::backend::input::{KeyState, Keycode, TouchSlot};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::{
+            wl_buffer::WlBuffer,
+            wl_compositor::WlCompositor,
+            wl_pointer::{self, WlPointer},
+            wl_registry::{self, WlRegistry},
+            wl_seat::{self, WlSeat},
+            wl_shm::{Format as ShmFormat, WlShm},
+            wl_shm_pool::WlShmPool,
+            wl_surface::WlSurface,
+            wl_touch::{self, WlTouch},
+        };
+        use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+        use wayland_protocols::wp::pointer_gestures::zv1::client::{
+            zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1},
+            zwp_pointer_gestures_v1::ZwpPointerGesturesV1,
+        };
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        };
+
+        #[derive(Default)]
+        struct PauseClient {
+            compositor: Option<WlCompositor>,
+            shm: Option<WlShm>,
+            wm_base: Option<XdgWmBase>,
+            seat: Option<WlSeat>,
+            pointer: Option<WlPointer>,
+            touch: Option<WlTouch>,
+            gestures: Option<ZwpPointerGesturesV1>,
+            pinch: Option<ZwpPointerGesturePinchV1>,
+            touch_cancels: usize,
+            pinch_ends: Vec<i32>,
+        }
+        impl Dispatch<WlRegistry, ()> for PauseClient {
+            fn event(
+                state: &mut Self,
+                reg: &WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor =
+                                Some(reg.bind::<WlCompositor, _, _>(name, version.min(5), qh, ()))
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(reg.bind::<WlShm, _, _>(name, version.min(1), qh, ()))
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base =
+                                Some(reg.bind::<XdgWmBase, _, _>(name, version.min(3), qh, ()))
+                        }
+                        "wl_seat" => {
+                            state.seat =
+                                Some(reg.bind::<WlSeat, _, _>(name, version.min(9), qh, ()))
+                        }
+                        "zwp_pointer_gestures_v1" => {
+                            state.gestures = Some(reg.bind::<ZwpPointerGesturesV1, _, _>(
+                                name,
+                                version.min(3),
+                                qh,
+                                (),
+                            ))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for PauseClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for PauseClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wayland_client::protocol::wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShm, ()> for PauseClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShm,
+                _: wayland_client::protocol::wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShmPool, ()> for PauseClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShmPool,
+                _: wayland_client::protocol::wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlBuffer, ()> for PauseClient {
+            fn event(
+                _: &mut Self,
+                _: &WlBuffer,
+                _: wayland_client::protocol::wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for PauseClient {
+            fn event(
+                _: &mut Self,
+                wm: &XdgWmBase,
+                ev: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for PauseClient {
+            fn event(
+                _: &mut Self,
+                xdg: &XdgSurface,
+                ev: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for PauseClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSeat, ()> for PauseClient {
+            fn event(
+                state: &mut Self,
+                seat: &WlSeat,
+                ev: wl_seat::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(caps),
+                } = ev
+                {
+                    if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                        state.pointer = Some(seat.get_pointer(qh, ()));
+                    }
+                    if caps.contains(wl_seat::Capability::Touch) && state.touch.is_none() {
+                        state.touch = Some(seat.get_touch(qh, ()));
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlPointer, ()> for PauseClient {
+            fn event(
+                _: &mut Self,
+                _: &WlPointer,
+                _: wl_pointer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlTouch, ()> for PauseClient {
+            fn event(
+                state: &mut Self,
+                _: &WlTouch,
+                ev: wl_touch::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(ev, wl_touch::Event::Cancel) {
+                    state.touch_cancels += 1;
+                }
+            }
+        }
+        impl Dispatch<ZwpPointerGesturesV1, ()> for PauseClient {
+            fn event(
+                _: &mut Self,
+                _: &ZwpPointerGesturesV1,
+                _: wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ZwpPointerGesturePinchV1, ()> for PauseClient {
+            fn event(
+                state: &mut Self,
+                _: &ZwpPointerGesturePinchV1,
+                ev: zwp_pointer_gesture_pinch_v1::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let zwp_pointer_gesture_pinch_v1::Event::End { cancelled, .. } = ev {
+                    state.pinch_ends.push(cancelled);
+                }
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-pause-reset-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        // Configure two keyboard layouts and activate group 1 ("de").
+        state
+            .update_input_override(|cfg| {
+                cfg.keyboard.get_or_insert_with(Default::default).layout = Some("us,de".to_owned());
+            })
+            .expect("set layouts");
+        let switched = state
+            .set_keyboard_layout_index(1)
+            .expect("switch to group 1");
+        assert_eq!(switched.active_index, 1);
+
+        let (srv, sock) = UnixStream::pair().expect("pair");
+        let _sc = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert");
+        let conn = Connection::from_socket(sock).expect("conn");
+        let mut eq = conn.new_event_queue::<PauseClient>();
+        let qh = eq.handle();
+        let mut cli = PauseClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<PauseClient>,
+                    cli: &mut PauseClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(g) = eq.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq.dispatch_pending(cli);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        let ptr = cli.pointer.clone().expect("pointer");
+        let gest = cli.gestures.clone().expect("gestures");
+        cli.pinch = Some(gest.get_pinch_gesture(&ptr, &qh, ()));
+
+        let memfd = memfd_create(c"pause-win", MemfdFlags::CLOEXEC).expect("memfd");
+        let file = std::fs::File::from(memfd);
+        file.set_len(640 * 480 * 4).expect("set_len");
+        let pool = cli
+            .shm
+            .as_ref()
+            .expect("shm")
+            .create_pool(file.as_fd(), 640 * 480 * 4, &qh, ());
+        let buf = pool.create_buffer(0, 640, 480, 640 * 4, ShmFormat::Argb8888, &qh, ());
+        let surf = cli
+            .compositor
+            .as_ref()
+            .expect("comp")
+            .create_surface(&qh, ());
+        let xdg = cli
+            .wm_base
+            .as_ref()
+            .expect("wm")
+            .get_xdg_surface(&surf, &qh, ());
+        let _tl = xdg.get_toplevel(&qh, ());
+        surf.attach(Some(&buf), 0, 0);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        state.apply_pointer_motion((200.0, 200.0).into(), 10);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        // Toggle CapsLock (evdev 58 -> XKB 66) so locked modifier is active.
+        state.handle_key_event(Keycode::new(66), KeyState::Pressed, 20);
+        state.handle_key_event(Keycode::new(66), KeyState::Released, 25);
+        assert!(state.keyboard.modifier_state().caps_lock);
+
+        // Hold Ctrl (evdev 29 -> XKB 37) + Alt (evdev 56 -> XKB 64) + 'a' (evdev 30 -> XKB 38).
+        state.handle_key_event(Keycode::new(37), KeyState::Pressed, 30);
+        state.handle_key_event(Keycode::new(64), KeyState::Pressed, 31);
+        state.handle_key_event(Keycode::new(38), KeyState::Pressed, 32);
+        assert!(state.keyboard.modifier_state().ctrl);
+        assert!(state.keyboard.modifier_state().alt);
+
+        // Start active touch contact and active client pinch gesture.
+        state.handle_touch_down(TouchSlot::from(Some(0)), (200.0, 200.0).into(), 40);
+        state.handle_touch_frame();
+        assert!(!state.active_touch_points.is_empty());
+
+        state.handle_pinch_begin(2, 50);
+        assert_eq!(
+            state.active_gesture_owner,
+            Some(ActiveGestureOwner::ClientPinch)
+        );
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        // Execute VT session-pause reset!
+        state.reset_input_state_for_session_pause();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        // 1. Pressed keys and depressed/latched modifiers must be clean; CapsLock & layout 1 preserved.
+        assert!(
+            state.xkb_runtime.pressed_keycodes().is_empty(),
+            "pressed keys must be cleared after session pause"
+        );
+        let mods = state.keyboard.modifier_state();
+        assert!(!mods.ctrl && !mods.alt, "Ctrl/Alt must be cleared");
+        assert!(mods.caps_lock, "CapsLock locked state must be preserved");
+        assert_eq!(
+            state.xkb_runtime.snapshot().active_index,
+            1,
+            "active XKB layout group must be preserved across session pause"
+        );
+
+        // 2. Active touch slots cancelled and client notified.
+        assert!(state.active_touch_points.is_empty());
+        assert!(cli.touch_cancels >= 1, "wl_touch::cancel must be delivered");
+
+        // 3. Active pinch gesture cancelled and client notified with cancelled=1.
+        assert_eq!(state.active_gesture_owner, None);
+        assert_eq!(
+            cli.pinch_ends,
+            vec![1],
+            "pinch gesture must end with cancelled=1 on session pause"
+        );
     }
 }

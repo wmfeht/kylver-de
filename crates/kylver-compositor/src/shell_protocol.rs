@@ -677,17 +677,20 @@ impl ShellProtocolState {
         }
     }
 
-    fn remove_panels_for_client(&mut self, client_id: &ClientId) -> Vec<PanelId> {
+    fn remove_panels_for_client(&mut self, client_id: &ClientId) -> Vec<ShellPanelRecord> {
         let stale: Vec<PanelId> = self
             .panels
             .iter()
             .filter_map(|(&id, panel)| (&panel.client_id == client_id).then_some(id))
             .collect();
-        for &id in &stale {
-            self.panels.remove(&id);
-            self.removed_panel_ids.push(id);
+        let mut removed = Vec::with_capacity(stale.len());
+        for id in stale {
+            if let Some(record) = self.panels.remove(&id) {
+                self.removed_panel_ids.push(id);
+                removed.push(record);
+            }
         }
-        stale
+        removed
     }
 
     fn insert_panel(&mut self, record: ShellPanelRecord) {
@@ -1023,14 +1026,46 @@ pub fn spawn_trusted_shell(
     spawn_trusted_shell_with_args(display_handle, binary_hint, &[], socket_name, &[])
 }
 
+/// Spawns the trusted out-of-process `kylver-shell` binary for a live [`KylverState`], inheriting
+/// the compositor's live effective `(XCURSOR_THEME, XCURSOR_SIZE)` configuration from
+/// [`KylverState::effective_cursor_config`] alongside any `extra_env` session overrides.
+///
+/// # Errors
+/// Returns an error if creating the socket pair, clearing `FD_CLOEXEC`, spawning `kylver-shell`,
+/// or inserting the trusted client into `state.display_handle` fails.
+pub fn spawn_trusted_shell_for_state(
+    state: &KylverState,
+    binary_hint: Option<&Path>,
+    args: &[&str],
+    extra_env: &[(String, String)],
+) -> anyhow::Result<(Client, Child)> {
+    let (cursor_theme, cursor_size) = state.effective_cursor_config();
+    let mut merged_env: Vec<(String, String)> = Vec::with_capacity(extra_env.len() + 2);
+    merged_env.extend(
+        extra_env
+            .iter()
+            .filter(|(k, _)| k != "XCURSOR_THEME" && k != "XCURSOR_SIZE")
+            .cloned(),
+    );
+    merged_env.push(("XCURSOR_THEME".to_owned(), cursor_theme));
+    merged_env.push(("XCURSOR_SIZE".to_owned(), cursor_size.to_string()));
+    spawn_trusted_shell_with_args(
+        &state.display_handle,
+        binary_hint,
+        args,
+        &state.socket_name,
+        &merged_env,
+    )
+}
+
 /// Spawns the trusted out-of-process `kylver-shell` binary with explicit CLI arguments and
 /// additional session environment variables, connected via a pre-authenticated
 /// `UnixStream::pair()` (`WAYLAND_SOCKET`) with `ClientState::is_trusted_shell = true`.
 ///
 /// Entries in `extra_env` (such as `KYLVER_SOCKET`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`,
-/// or keyring variables) are passed directly to `Command::env` without mutating process-wide
-/// environment state. `WAYLAND_SOCKET` is always pinned to the newly created socket-pair descriptor
-/// and cannot be overridden by `extra_env`.
+/// `XCURSOR_THEME`, `XCURSOR_SIZE`, or keyring variables) are passed directly to `Command::env`
+/// without mutating process-wide environment state. `WAYLAND_SOCKET` is always pinned to the newly
+/// created socket-pair descriptor and cannot be overridden by `extra_env`.
 ///
 /// # Errors
 /// Returns an error if creating the socket pair, clearing `FD_CLOEXEC`, spawning `kylver-shell`,
@@ -1050,8 +1085,22 @@ pub fn spawn_trusted_shell_with_args(
         .context("failed to clear FD_CLOEXEC on kylver-shell WAYLAND_SOCKET")?;
     let child_fd = child_stream.as_raw_fd();
 
-    let xcursor_size = crate::cursor_theme::effective_cursor_size().to_string();
-    let xcursor_theme = crate::cursor_theme::effective_cursor_theme_name();
+    let has_explicit_theme = extra_env.iter().any(|(k, _)| k == "XCURSOR_THEME");
+    let has_explicit_size = extra_env.iter().any(|(k, _)| k == "XCURSOR_SIZE");
+    let (xcursor_theme, cursor_size_px) = if has_explicit_theme && has_explicit_size {
+        crate::cursor_theme::effective_cursor_config(&kylver_tokens::CursorConfig::default())
+    } else {
+        #[cfg(test)]
+        let cfg = kylver_tokens::CursorConfig::default();
+        #[cfg(not(test))]
+        let cfg = kylver_tokens::InputConfigStore::load_default()
+            .snapshot()
+            .config
+            .cursor;
+        crate::cursor_theme::effective_cursor_config(&cfg)
+    };
+    let xcursor_theme = crate::xwayland::sanitize_cursor_theme(&xcursor_theme).to_owned();
+    let xcursor_size = cursor_size_px.to_string();
     let mut cmd = Command::new(&binary);
     cmd.args(args)
         .env("WAYLAND_SOCKET", child_fd.to_string())
@@ -1456,6 +1505,9 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
         state.shell.remove_manager(resource);
         let pruned = state.shell.remove_panels_for_client(&client_id);
         if !pruned.is_empty() {
+            for panel in &pruned {
+                state.prune_touch_points_for_surface(&panel.surface.id());
+            }
             info!(
                 ?client_id,
                 pruned_panels = pruned.len(),
@@ -2057,7 +2109,7 @@ mod tests {
 
         pump_shell_client(&mut display, &mut state, &conn, &mut queue, &mut client);
 
-        assert_eq!(client.advertised_manager_version, Some(4));
+        assert_eq!(client.advertised_manager_version, Some(5));
         let manager = client
             .manager
             .clone()
@@ -2880,8 +2932,8 @@ mod tests {
             &mut v4_client,
         );
 
-        assert_eq!(v3_client.advertised_version, Some(4));
-        assert_eq!(v4_client.advertised_version, Some(4));
+        assert_eq!(v3_client.advertised_version, Some(5));
+        assert_eq!(v4_client.advertised_version, Some(5));
         let v4_mgr = v4_client.manager.clone().expect("v4 manager bound");
 
         // 1. v4 set_dpms(Off, "DP-1") -> dispatches Action::SetDpms(Off), emits dpms_changed ONLY to v4.
@@ -3296,5 +3348,152 @@ mod tests {
             vec![(true, false)],
             "v4 manager binding while locked must immediately receive initial lock_state_changed"
         );
+    }
+
+    #[test]
+    fn manager_v5_keyboard_layout_switching_and_snapshot_broadcast() {
+        use kylver_protocol::ipc::CompositorSnapshot;
+        use kylver_tokens::{InputConfig, InputConfigStore, KeyboardConfig};
+
+        #[derive(Default)]
+        struct V5ShellClient {
+            advertised_version: Option<u32>,
+            manager: Option<ClientManager>,
+            snapshots: Vec<CompositorSnapshot>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for V5ShellClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                    && interface == "kylver_shell_manager_v1"
+                {
+                    state.advertised_version = Some(version);
+                    state.manager =
+                        Some(registry.bind::<ClientManager, _, _>(name, version.min(5), qh, ()));
+                }
+            }
+        }
+
+        impl Dispatch<ClientManager, ()> for V5ShellClient {
+            fn event(
+                state: &mut Self,
+                _: &ClientManager,
+                event: ClientManagerEvent,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    ClientManagerEvent::StateSnapshot { json_payload } => {
+                        if let Ok(snap) = serde_json::from_str::<CompositorSnapshot>(&json_payload)
+                        {
+                            state.snapshots.push(snap);
+                        }
+                    }
+                    ClientManagerEvent::StateSnapshotFd { memfd, byte_size } => {
+                        if let Ok(json_payload) = super::read_shell_reply_memfd(memfd, byte_size)
+                            && let Ok(snap) =
+                                serde_json::from_str::<CompositorSnapshot>(&json_payload)
+                        {
+                            state.snapshots.push(snap);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut display = Display::<KylverState>::new().expect("create display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-v5-kbd-test".to_owned(),
+            kylver_core::Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        state.headless_mode = true;
+        state.set_input_store(InputConfigStore::in_memory(InputConfig {
+            keyboard: KeyboardConfig {
+                layout: "us,de,fr".to_owned(),
+                ..KeyboardConfig::default()
+            },
+            ..InputConfig::default()
+        }));
+
+        let (srv, cli) = UnixStream::pair().expect("socket pair");
+        let _handle = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell");
+        let conn = Connection::from_socket(cli).expect("connect shell");
+        let mut queue = conn.new_event_queue::<V5ShellClient>();
+        let qh = queue.handle();
+        let mut client = V5ShellClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<V5ShellClient>,
+                    client: &mut V5ShellClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(client.advertised_version, Some(5));
+        let mgr = client.manager.clone().expect("v5 manager bound");
+
+        let initial = client.snapshots.last().expect("initial snapshot");
+        assert_eq!(initial.input.keyboard.active_index, 0);
+        assert_eq!(initial.input.keyboard.active_short_code, "US");
+        assert_eq!(initial.input.keyboard.layouts.len(), 3);
+
+        // 1. v5 switch_keyboard_layout(+1) cycles to index 1 ("DE").
+        mgr.switch_keyboard_layout(1);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.xkb_runtime.active_layout_index(), 1);
+        let after_next = client.snapshots.last().expect("snapshot after +1");
+        assert_eq!(after_next.input.keyboard.active_index, 1);
+        assert_eq!(after_next.input.keyboard.active_short_code, "DE");
+
+        // 2. v5 set_keyboard_layout_index(2) activates index 2 ("FR").
+        mgr.set_keyboard_layout_index(2);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.xkb_runtime.active_layout_index(), 2);
+        let after_set = client.snapshots.last().expect("snapshot after set(2)");
+        assert_eq!(after_set.input.keyboard.active_index, 2);
+        assert_eq!(after_set.input.keyboard.active_short_code, "FR");
+
+        // 3. v5 switch_keyboard_layout(-1) works even while session is locked.
+        state.dispatch(kylver_core::Action::LockSession);
+        assert!(state.core.is_locked());
+        mgr.switch_keyboard_layout(-1);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.xkb_runtime.active_layout_index(), 1);
+        let after_locked_prev = client.snapshots.last().expect("snapshot after locked -1");
+        assert_eq!(after_locked_prev.input.keyboard.active_index, 1);
+        assert_eq!(after_locked_prev.input.keyboard.active_short_code, "DE");
     }
 }

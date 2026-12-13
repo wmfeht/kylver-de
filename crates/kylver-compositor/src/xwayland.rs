@@ -45,9 +45,9 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    cursor_theme::{CursorThemeCache, effective_cursor_size, effective_cursor_theme_name},
+    cursor_theme::CursorThemeCache,
     focus::FocusTarget,
-    session::SessionEnvSync,
+    session::{CommandRunner, SessionEnvSync, SystemCommandRunner},
     state::{KylverState, SelectionOrigin},
 };
 
@@ -557,10 +557,11 @@ impl XWaylandHost {
     }
 }
 
-fn apply_scaled_x11_cursor(wm: &mut X11Wm, scale_120: u32) {
+fn apply_scaled_x11_cursor(wm: &mut X11Wm, scale_120: u32, theme: &str, size: u32) {
     let mut cursor_cache = CursorThemeCache::from_env();
+    let _ = cursor_cache.reload(theme.to_owned(), size);
     let default_cursor =
-        cursor_cache.get_scaled(smithay::input::pointer::CursorIcon::Default, scale_120);
+        cursor_cache.get_for_scale(smithay::input::pointer::CursorIcon::Default, scale_120);
     let cw = u16::try_from(default_cursor.width).unwrap_or(24);
     let ch = u16::try_from(default_cursor.height).unwrap_or(24);
     let hx = u16::try_from(default_cursor.hotspot_x.max(0)).unwrap_or(0);
@@ -571,6 +572,82 @@ fn apply_scaled_x11_cursor(wm: &mut X11Wm, scale_120: u32) {
         (hx, hy).into(),
     ) {
         debug!(error = %err, "failed to set scaled XWayland root cursor");
+    }
+}
+
+/// Maximum accepted byte length for a cursor theme identifier.
+pub const MAX_CURSOR_THEME_BYTES: usize = 128;
+
+/// Returns `true` if `theme` (after trimming surrounding whitespace) is a safe, valid XCursor
+/// theme identifier: non-empty, at most [`MAX_CURSOR_THEME_BYTES`] bytes, containing no control
+/// characters, `'='`, `'/'`, or `'\\'`, and not `"."` or `".."`.
+#[must_use]
+pub fn is_valid_cursor_theme(theme: &str) -> bool {
+    let trimmed = theme.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CURSOR_THEME_BYTES
+        || trimmed == "."
+        || trimmed == ".."
+    {
+        return false;
+    }
+    !trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '=' | '/' | '\\'))
+}
+
+/// Sanitizes a cursor theme identifier, returning the trimmed value when valid under
+/// [`is_valid_cursor_theme`] or `"default"` otherwise.
+#[must_use]
+pub fn sanitize_cursor_theme(theme: &str) -> &str {
+    let trimmed = theme.trim();
+    if is_valid_cursor_theme(trimmed) {
+        trimmed
+    } else {
+        "default"
+    }
+}
+
+/// Asynchronously updates `XCURSOR_THEME` and `XCURSOR_SIZE` in the D-Bus and `systemd --user`
+/// activation environments without blocking the compositor event loop.
+pub fn sync_cursor_activation_environment(theme: &str, size: u32) {
+    let effective_theme = sanitize_cursor_theme(theme);
+    let size_str = size.to_string();
+    let mut envs = std::collections::BTreeMap::new();
+    envs.insert("XCURSOR_THEME".to_owned(), effective_theme.to_owned());
+    envs.insert("XCURSOR_SIZE".to_owned(), size_str.clone());
+
+    let runner = SystemCommandRunner;
+    let theme_arg = format!("XCURSOR_THEME={effective_theme}");
+    let size_arg = format!("XCURSOR_SIZE={size_str}");
+    if let Err(err) = runner.spawn_detached(
+        "systemctl",
+        &[
+            "--user",
+            "set-environment",
+            theme_arg.as_str(),
+            size_arg.as_str(),
+        ],
+        &std::collections::BTreeMap::new(),
+    ) {
+        debug!(
+            theme = effective_theme,
+            size,
+            error = %err,
+            "failed to spawn systemctl --user set-environment for cursor update"
+        );
+    }
+    if let Err(err) = runner.spawn_detached(
+        "dbus-update-activation-environment",
+        &["--systemd", "XCURSOR_THEME", "XCURSOR_SIZE"],
+        &envs,
+    ) {
+        debug!(
+            theme = effective_theme,
+            size,
+            error = %err,
+            "failed to spawn dbus-update-activation-environment for cursor update"
+        );
     }
 }
 
@@ -662,8 +739,8 @@ fn spawn_xwayland_source(
     let loop_handle = event_loop.handle();
     let wm_handle = event_loop.handle();
 
-    let xcursor_size = effective_cursor_size().to_string();
-    let xcursor_theme = effective_cursor_theme_name();
+    let (xcursor_theme, cursor_size_px) = state.effective_cursor_config();
+    let xcursor_size = cursor_size_px.to_string();
     let (xwayland, client) = XWayland::spawn(
         &state.display_handle,
         None,
@@ -1227,6 +1304,7 @@ impl KylverState {
             self.sync_x11_geometries_force(true);
         }
 
+        let (cursor_theme, cursor_size) = self.effective_cursor_config();
         let primary_wl_output = self.primary_output().map(|out| out.wl_output.clone());
         if let Some(xwm) = self.xwm.as_mut() {
             if let Some(ref primary) = primary_wl_output
@@ -1248,7 +1326,7 @@ impl KylverState {
             if let Err(err) = xwm.set_xsettings(settings.into_iter()) {
                 debug!(error = %err, "failed to update XWayland XSETTINGS");
             }
-            apply_scaled_x11_cursor(xwm, scale_120_for_cursor);
+            apply_scaled_x11_cursor(xwm, scale_120_for_cursor, &cursor_theme, cursor_size);
         }
 
         let resource_dpi = (96.0 * scale).round() as i32;
@@ -1258,6 +1336,22 @@ impl KylverState {
         {
             self.last_xwayland_xft_dpi = Some(resource_dpi);
             publish_xft_dpi_async(display, resource_dpi);
+        }
+    }
+
+    /// Updates the live XWayland root cursor bitmap using the active `(cursor_theme, cursor_size)`
+    /// at the primary output's effective scale.
+    pub fn sync_xwayland_cursor(&mut self) {
+        let scale_120 = self
+            .primary_output()
+            .map(|out| out.info.scale_120.max(60))
+            .unwrap_or_else(|| {
+                let scale = target_xwayland_scale(self);
+                (scale * 120.0).round().clamp(120.0, 480.0) as u32
+            });
+        let (cursor_theme, cursor_size) = self.effective_cursor_config();
+        if let Some(xwm) = self.xwm.as_mut() {
+            apply_scaled_x11_cursor(xwm, scale_120, &cursor_theme, cursor_size);
         }
     }
 
@@ -1351,6 +1445,9 @@ impl KylverState {
 
     fn remove_x11_window(&mut self, window: &X11Surface) {
         let x11_id = window.window_id();
+        if let Some(wl) = window.wl_surface() {
+            self.prune_touch_points_for_surface(&wl.id());
+        }
         let prev_or_len = self.override_redirect_windows.len();
         self.override_redirect_windows
             .retain(|w| w.window_id() != x11_id);
@@ -1366,6 +1463,7 @@ impl KylverState {
             if let Some(win) = self.windows.remove(&id)
                 && let Some(wl) = win.wl_surface()
             {
+                self.prune_touch_points_for_surface(&wl.id());
                 self.surface_to_window.remove(&wl.id());
             }
             info!(?id, x11_id, "unmapped/destroyed X11 window");
