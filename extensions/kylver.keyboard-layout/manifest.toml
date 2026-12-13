@@ -1,0 +1,36 @@
+id = "kylver.keyboard-layout"
+name = "Keyboard Layout"
+version = "1.0.0"
+description = "Compact XKB keyboard layout and Fcitx5 input method indicator with click cycling and quick switcher popup"
+entry = "init.luau"
+kinds = ["bar", "panel"]
+capabilities = ["compositor", "fcitx5", "ui", "ipc"]
+
+[panel]
+kind = "popup_card"
+width = 260
+max_height = 380
+
+[defaults]
+section = "right"
+priority = -18
+always_show = false
+click_action = "cycle"
+
+[[settings_schema]]
+key = "always_show"
+label = "Always show indicator"
+description = "Keep the keyboard layout indicator visible on the bar even when only one layout or input method is configured"
+section = "Display"
+type = "bool"
+
+[[settings_schema]]
+key = "click_action"
+label = "Primary click action"
+description = "Action performed on left-click (secondary click always performs the opposite action)"
+section = "Behavior"
+type = "enum"
+options = [
+    { value = "cycle", label = "Cycle layout / input method" },
+    { value = "panel", label = "Open quick switcher popup" },
+]
