@@ -26,13 +26,19 @@ use crate::fs_ops::{
     path_exists_or_symlink, remove_managed_file,
 };
 use crate::render::{
-    UnitRenderParams, render_dbus_service, render_settings_desktop, render_systemd_unit,
-    render_wayland_session_desktop,
+    UnitRenderParams, render_dbus_service, render_managed_config_file, render_settings_desktop,
+    render_systemd_unit, render_wayland_session_desktop,
 };
 use crate::runner::{BuildRunner, CargoBuildRunner, ProcessSystemctlRunner, SystemctlRunner};
 
 /// Workspace binaries installed by `xtask`.
-pub const BINARIES: &[&str] = &["kylver", "kylver-shell", "kylver-settings", "kylverctl"];
+pub const BINARIES: &[&str] = &[
+    "kylver",
+    "kylver-portal",
+    "kylver-shell",
+    "kylver-settings",
+    "kylverctl",
+];
 
 /// Bundled asset directories synced atomically into `<data_dir>/kylver/<dest>`.
 ///
@@ -58,6 +64,11 @@ pub const SYSTEMD_UNITS: &[(&str, &str, bool)] = &[
     ),
     ("systemd/kylver.service", "kylver.service", false),
     ("systemd/kylver-shell.service", "kylver-shell.service", true),
+    (
+        "systemd/xdg-desktop-portal-kylver.service",
+        "xdg-desktop-portal-kylver.service",
+        false,
+    ),
 ];
 
 /// D-Bus activation templates rendered and installed by `xtask`.
@@ -71,6 +82,10 @@ pub const DBUS_TEMPLATES: &[(&str, &str)] = &[
     (
         "data/dbus/org.kylver.Compositor.service.in",
         "org.kylver.Compositor.service",
+    ),
+    (
+        "data/org.freedesktop.impl.portal.desktop.kylver.service",
+        "org.freedesktop.impl.portal.desktop.kylver.service",
     ),
 ];
 
@@ -260,6 +275,9 @@ struct InstallLayout {
     wayland_sessions_dir: Option<PathBuf>,
     systemd_user_dir: PathBuf,
     dbus_services_dir: PathBuf,
+    portal_backends_dir: PathBuf,
+    portal_config_dir: PathBuf,
+    pam_service_path: Option<PathBuf>,
     user_config_dir: Option<PathBuf>,
 }
 
@@ -283,6 +301,9 @@ impl InstallLayout {
                 wayland_sessions_dir: Some(staged_prefix.join("share/wayland-sessions")),
                 systemd_user_dir: staged_prefix.join("lib/systemd/user"),
                 dbus_services_dir: staged_prefix.join("share/dbus-1/services"),
+                portal_backends_dir: staged_prefix.join("share/xdg-desktop-portal/portals"),
+                portal_config_dir: staged_prefix.join("share/xdg-desktop-portal"),
+                pam_service_path: Some(join_destdir(destdir, Path::new("/etc/pam.d/kylver-lock"))),
                 user_config_dir: None,
             })
         } else {
@@ -304,6 +325,9 @@ impl InstallLayout {
                 wayland_sessions_dir: None,
                 systemd_user_dir: config_home.join("systemd/user"),
                 dbus_services_dir: data_home.join("dbus-1/services"),
+                portal_backends_dir: data_home.join("xdg-desktop-portal/portals"),
+                portal_config_dir: config_home.join("xdg-desktop-portal"),
+                pam_service_path: None,
                 user_config_dir: Some(user_config_dir),
             })
         }
@@ -378,12 +402,15 @@ fn validate_install_sources(repo_root: &Path, source_bin_dir: &Path) -> Result<(
     for rel_file in [
         "data/kylver.desktop",
         "data/kylver-settings.desktop",
-        "systemd/kylver-session.target",
-        "systemd/kylver.service",
-        "systemd/kylver-shell.service",
-        "data/dbus/org.kylver.Notifications.service.in",
-        "data/dbus/org.kylver.Compositor.service.in",
-    ] {
+        "data/input.toml",
+        "data/kylver.portal",
+        "data/kylver-portals.conf",
+        "data/pam/kylver-lock",
+    ]
+    .into_iter()
+    .chain(SYSTEMD_UNITS.iter().map(|(src, _, _)| *src))
+    .chain(DBUS_TEMPLATES.iter().map(|(src, _)| *src))
+    {
         let path = repo_root.join(rel_file);
         if !path.is_file() {
             bail!("required source asset not found at {}", path.display());
@@ -436,6 +463,12 @@ pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> 
         }
         writeln!(
             ctx.stdout,
+            "[dry-run] Would install reference input config: {} -> {} (0644)",
+            repo_root.join("data/input.toml").display(),
+            layout.install_kylver_data_dir.join("input.toml").display()
+        )?;
+        writeln!(
+            ctx.stdout,
             "[dry-run] Would install managed desktop entry: {} -> {} (0644)",
             repo_root.join("data/kylver-settings.desktop").display(),
             layout
@@ -472,6 +505,34 @@ pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> 
                 layout.dbus_services_dir.join(dbus_name).display()
             )?;
         }
+        writeln!(
+            ctx.stdout,
+            "[dry-run] Would install managed portal descriptor ({MANAGED_MARKER}): {} -> {} (0644)",
+            repo_root.join("data/kylver.portal").display(),
+            layout.portal_backends_dir.join("kylver.portal").display()
+        )?;
+        writeln!(
+            ctx.stdout,
+            "[dry-run] Would install managed portal config ({MANAGED_MARKER}): {} -> {} (0644)",
+            repo_root.join("data/kylver-portals.conf").display(),
+            layout
+                .portal_config_dir
+                .join("kylver-portals.conf")
+                .display()
+        )?;
+        if let Some(pam_path) = &layout.pam_service_path {
+            writeln!(
+                ctx.stdout,
+                "[dry-run] Would install PAM lock-screen policy: {} -> {} (0644)",
+                repo_root.join("data/pam/kylver-lock").display(),
+                pam_path.display()
+            )?;
+        } else {
+            writeln!(
+                ctx.stdout,
+                "[dry-run] Note: system PAM policy installs to /etc/pam.d/kylver-lock via `--destdir`/system packaging; when absent, `kylver-shell --locker` automatically falls back to /etc/pam.d/login."
+            )?;
+        }
         if layout.is_local {
             writeln!(
                 ctx.stdout,
@@ -499,7 +560,7 @@ pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> 
     // Validate all required sources before mutating any destination paths on disk.
     validate_install_sources(&repo_root, &source_bin_dir)?;
 
-    // 1. Install all 4 binaries atomically with mode 0755.
+    // 1. Install all 5 binaries atomically with mode 0755.
     for bin in BINARIES {
         let src = source_bin_dir.join(bin);
         let dst = layout.install_bin_dir.join(bin);
@@ -513,7 +574,8 @@ pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> 
     }
 
     // 2. Atomically sync bundled data directories (extensions, layouts, decorations, workflows,
-    //    types, themes, emojis) without ever touching `~/.config/kylver/*`.
+    //    types, themes, emojis) and install reference `input.toml` without ever touching
+    //    `~/.config/kylver/*`.
     for (rel_src, dest_subdir) in BUNDLED_ASSET_DIRS {
         let src = repo_root.join(rel_src);
         let dst = layout.install_kylver_data_dir.join(dest_subdir);
@@ -525,6 +587,18 @@ pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> 
         )?;
         atomic_sync_dir(&src, &dst)?;
     }
+
+    let input_toml_src = repo_root.join("data/input.toml");
+    let input_toml_bytes =
+        fs::read(&input_toml_src).with_context(|| format!("read {}", input_toml_src.display()))?;
+    let input_toml_dst = layout.install_kylver_data_dir.join("input.toml");
+    writeln!(
+        ctx.stdout,
+        "Installing reference input config {} -> {}",
+        input_toml_src.display(),
+        input_toml_dst.display()
+    )?;
+    atomic_write_file(&input_toml_dst, &input_toml_bytes, MODE_DATA_FILE)?;
 
     // 3. Install desktop entries (0644).
     let settings_desktop_tpl = fs::read_to_string(repo_root.join("data/kylver-settings.desktop"))
@@ -585,7 +659,39 @@ pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> 
         install_managed_with_warning(&dst, &rendered, ctx)?;
     }
 
-    // 6. Reload (and optionally enable) systemd user units in `--local` mode only.
+    // 6. Install XDG Desktop Portal descriptor & routing config (0644, `# managed-by: kylver`).
+    let portal_desc_tpl = fs::read_to_string(repo_root.join("data/kylver.portal"))
+        .context("read data/kylver.portal")?;
+    let portal_desc_rendered = render_managed_config_file(&portal_desc_tpl);
+    let portal_desc_dst = layout.portal_backends_dir.join("kylver.portal");
+    install_managed_with_warning(&portal_desc_dst, &portal_desc_rendered, ctx)?;
+
+    let portal_conf_tpl = fs::read_to_string(repo_root.join("data/kylver-portals.conf"))
+        .context("read data/kylver-portals.conf")?;
+    let portal_conf_rendered = render_managed_config_file(&portal_conf_tpl);
+    let portal_conf_dst = layout.portal_config_dir.join("kylver-portals.conf");
+    install_managed_with_warning(&portal_conf_dst, &portal_conf_rendered, ctx)?;
+
+    // 7. Install PAM lock-screen policy in `--destdir` mode (0644), or emit fallback note locally.
+    if let Some(pam_path) = &layout.pam_service_path {
+        let pam_src = repo_root.join("data/pam/kylver-lock");
+        let pam_bytes =
+            fs::read(&pam_src).with_context(|| format!("read {}", pam_src.display()))?;
+        writeln!(
+            ctx.stdout,
+            "Installing PAM lock-screen policy {}",
+            pam_path.display()
+        )?;
+        atomic_write_file(pam_path, &pam_bytes, MODE_DATA_FILE)?;
+    } else {
+        writeln!(
+            ctx.stdout,
+            "Note: system PAM policy installs to /etc/pam.d/kylver-lock via `--destdir`/system packaging; \
+             when absent, `kylver-shell --locker` automatically falls back to /etc/pam.d/login."
+        )?;
+    }
+
+    // 8. Reload (and optionally enable) systemd user units in `--local` mode only.
     if layout.is_local {
         let reload = ctx.systemctl.run_user(&["daemon-reload"])?;
         if !reload.success {
@@ -648,12 +754,14 @@ pub fn run_uninstall(args: &UninstallArgs, ctx: &mut TaskContext<'_>) -> Result<
     let kylver_config_dir = config_home.join("kylver");
     let systemd_user_dir = config_home.join("systemd/user");
     let dbus_services_dir = data_home.join("dbus-1/services");
+    let portal_descriptor = data_home.join("xdg-desktop-portal/portals/kylver.portal");
+    let portal_config = config_home.join("xdg-desktop-portal/kylver-portals.conf");
     let settings_desktop = data_home.join("applications/kylver-settings.desktop");
 
     if args.dry_run {
         writeln!(
             ctx.stdout,
-            "[dry-run] Would run: systemctl --user stop kylver-session.target kylver-shell.service kylver.service"
+            "[dry-run] Would run: systemctl --user stop kylver-session.target kylver-shell.service xdg-desktop-portal-kylver.service kylver.service"
         )?;
         writeln!(
             ctx.stdout,
@@ -673,6 +781,16 @@ pub fn run_uninstall(args: &UninstallArgs, ctx: &mut TaskContext<'_>) -> Result<
                 dbus_services_dir.join(dbus_name).display()
             )?;
         }
+        writeln!(
+            ctx.stdout,
+            "[dry-run] Would remove managed portal descriptor (only if carrying `{MANAGED_MARKER}`): {}",
+            portal_descriptor.display()
+        )?;
+        writeln!(
+            ctx.stdout,
+            "[dry-run] Would remove managed portal config (only if carrying `{MANAGED_MARKER}`): {}",
+            portal_config.display()
+        )?;
         writeln!(
             ctx.stdout,
             "[dry-run] Would remove managed desktop entry (only if carrying `{MANAGED_MARKER}`): {}",
@@ -719,6 +837,7 @@ pub fn run_uninstall(args: &UninstallArgs, ctx: &mut TaskContext<'_>) -> Result<
         "stop",
         "kylver-session.target",
         "kylver-shell.service",
+        "xdg-desktop-portal-kylver.service",
         "kylver.service",
     ])?;
     if !stop.success {
@@ -740,13 +859,15 @@ pub fn run_uninstall(args: &UninstallArgs, ctx: &mut TaskContext<'_>) -> Result<
         )?;
     }
 
-    // 2. Remove managed systemd user units, D-Bus activation files, and desktop entry.
+    // 2. Remove managed systemd user units, D-Bus activation files, portal files, and desktop entry.
     for (_, unit_name, _) in SYSTEMD_UNITS {
         remove_managed_with_log(&systemd_user_dir.join(unit_name), ctx)?;
     }
     for (_, dbus_name) in DBUS_TEMPLATES {
         remove_managed_with_log(&dbus_services_dir.join(dbus_name), ctx)?;
     }
+    remove_managed_with_log(&portal_descriptor, ctx)?;
+    remove_managed_with_log(&portal_config, ctx)?;
     remove_managed_with_log(&settings_desktop, ctx)?;
 
     let reload = ctx.systemctl.run_user(&["daemon-reload"])?;

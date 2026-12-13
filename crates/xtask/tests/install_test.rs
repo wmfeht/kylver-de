@@ -278,6 +278,14 @@ fn dry_run_install_and_uninstall_make_zero_fs_changes_and_zero_systemctl_calls()
         .expect("local install --dry-run");
     assert!(stdout.contains("[dry-run]"));
     assert!(stdout.contains("cargo build --release"));
+    assert!(stdout.contains("kylver-portal"));
+    assert!(stdout.contains("input.toml"));
+    assert!(stdout.contains("xdg-desktop-portal-kylver.service"));
+    assert!(stdout.contains("org.freedesktop.impl.portal.desktop.kylver.service"));
+    assert!(stdout.contains("xdg-desktop-portal/portals/kylver.portal"));
+    assert!(stdout.contains("xdg-desktop-portal/kylver-portals.conf"));
+    assert!(stdout.contains("/etc/pam.d/kylver-lock"));
+    assert!(stdout.contains("/etc/pam.d/login"));
     assert!(stdout.contains("systemctl --user daemon-reload"));
     assert!(stdout.contains("systemctl --user enable kylver.service kylver-shell.service"));
     assert!(stderr.is_empty());
@@ -301,6 +309,12 @@ fn dry_run_install_and_uninstall_make_zero_fs_changes_and_zero_systemctl_calls()
         .run_install_captured(&destdir_args, &mut systemctl, &mut builder)
         .expect("destdir install --dry-run");
     assert!(stdout.contains("wayland-sessions/kylver.desktop"));
+    assert!(stdout.contains("share/kylver/input.toml"));
+    assert!(stdout.contains("xdg-desktop-portal-kylver.service"));
+    assert!(stdout.contains("org.freedesktop.impl.portal.desktop.kylver.service"));
+    assert!(stdout.contains("share/xdg-desktop-portal/portals/kylver.portal"));
+    assert!(stdout.contains("share/xdg-desktop-portal/kylver-portals.conf"));
+    assert!(stdout.contains("etc/pam.d/kylver-lock"));
     assert!(stderr.is_empty());
     assert_eq!(snapshot_tree(&sb.root), before);
     assert!(systemctl.calls.is_empty());
@@ -316,6 +330,11 @@ fn dry_run_install_and_uninstall_make_zero_fs_changes_and_zero_systemctl_calls()
     assert!(stdout.contains("[dry-run]"));
     assert!(stdout.contains("purge user config directory"));
     assert!(stdout.contains("systemctl --user stop"));
+    assert!(stdout.contains("xdg-desktop-portal-kylver.service"));
+    assert!(stdout.contains("org.freedesktop.impl.portal.desktop.kylver.service"));
+    assert!(stdout.contains("xdg-desktop-portal/portals/kylver.portal"));
+    assert!(stdout.contains("xdg-desktop-portal/kylver-portals.conf"));
+    assert!(stdout.contains("kylver-portal"));
     assert!(stderr.is_empty());
     assert_eq!(snapshot_tree(&sb.root), before);
     assert!(systemctl.calls.is_empty());
@@ -338,10 +357,12 @@ fn local_install_is_idempotent_cleans_stale_assets_and_preserves_user_config() {
 
     // Seed user config & user override extension under `~/.config/kylver/` that must NEVER be touched.
     let user_theme = sb.config_home.join("kylver/theme.toml");
+    let user_input = sb.config_home.join("kylver/input.toml");
     let user_ext = sb
         .config_home
         .join("kylver/extensions/user.custom/init.luau");
     write_file(&user_theme, "name = \"user-custom\"\n");
+    write_file(&user_input, "[keyboard]\nlayout = \"de\"\n");
     write_file(&user_ext, "-- user override\nreturn {}\n");
 
     let mut systemctl = RecordingSystemctl::default();
@@ -354,16 +375,21 @@ fn local_install_is_idempotent_cleans_stale_assets_and_preserves_user_config() {
         .run_install_captured(&args, &mut systemctl, &mut builder)
         .expect("first local install");
     assert!(stdout.contains("/usr/share/wayland-sessions/kylver.desktop"));
+    assert!(stdout.contains("/etc/pam.d/kylver-lock"));
+    assert!(stdout.contains("/etc/pam.d/login"));
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
 
-    // All 4 binaries installed with 0755
+    // All 5 binaries installed with 0755
+    assert_eq!(BINARIES.len(), 5);
+    assert!(BINARIES.contains(&"kylver-portal"));
     for bin in BINARIES {
         let installed = sb.bin_dir.join(bin);
         assert!(installed.is_file(), "missing binary {bin}");
         assert_eq!(file_mode(&installed), MODE_EXECUTABLE);
     }
 
-    // All 6 bundled asset subtrees synced atomically, stale entries removed, no leftover tmp/bak dirs
+    // All 7 bundled asset subtrees + reference `input.toml` synced atomically, stale entries
+    // removed, no leftover tmp/bak dirs
     let kylver_data = sb.data_home.join("kylver");
     assert!(
         kylver_data
@@ -387,6 +413,13 @@ fn local_install_is_idempotent_cleans_stale_assets_and_preserves_user_config() {
     assert!(kylver_data.join("types/kylver-decoration.d.luau").is_file());
     assert!(kylver_data.join("themes/default.toml").is_file());
     assert!(kylver_data.join("emojis/emojis.json").is_file());
+    let local_input_toml = kylver_data.join("input.toml");
+    assert!(local_input_toml.is_file(), "missing reference input.toml");
+    assert_eq!(file_mode(&local_input_toml), MODE_DATA_FILE);
+    assert_eq!(
+        fs::read(&local_input_toml).expect("read installed input.toml"),
+        fs::read(repo_root().join("data/input.toml")).expect("read repo data/input.toml")
+    );
     assert!(!kylver_data.join("extensions/stale.removed").exists());
     assert!(!kylver_data.join("layouts/stale.layout").exists());
 
@@ -423,12 +456,14 @@ fn local_install_is_idempotent_cleans_stale_assets_and_preserves_user_config() {
             .exists()
     );
 
-    // Systemd units installed (0644) with `# managed-by: kylver`, malloc tuning, Conflicts, and updated ExecStart
+    // All 4 systemd units installed (0644) with `# managed-by: kylver`, malloc tuning, Conflicts,
+    // and updated ExecStart
     let unit_dir = sb.config_home.join("systemd/user");
     for unit in [
         "kylver-session.target",
         "kylver.service",
         "kylver-shell.service",
+        "xdg-desktop-portal-kylver.service",
     ] {
         let path = unit_dir.join(unit);
         assert!(path.is_file(), "missing unit {unit}");
@@ -465,15 +500,25 @@ fn local_install_is_idempotent_cleans_stale_assets_and_preserves_user_config() {
             .count(),
         1
     );
+    let portal_unit = fs::read_to_string(unit_dir.join("xdg-desktop-portal-kylver.service"))
+        .expect("read xdg-desktop-portal-kylver.service");
+    assert!(portal_unit.contains(&format!(
+        "ExecStart={}",
+        sb.bin_dir.join("kylver-portal").display()
+    )));
+    assert!(!portal_unit.contains("MALLOC_ARENA_MAX"));
 
-    // D-Bus activation files installed (0644) with `# managed-by: kylver`
+    // All 3 D-Bus activation files installed (0644) with `# managed-by: kylver`
     let dbus_dir = sb.data_home.join("dbus-1/services");
     let notif_dbus = dbus_dir.join("org.kylver.Notifications.service");
     let comp_dbus = dbus_dir.join("org.kylver.Compositor.service");
+    let portal_dbus = dbus_dir.join("org.freedesktop.impl.portal.desktop.kylver.service");
     assert_eq!(file_mode(&notif_dbus), MODE_DATA_FILE);
     assert_eq!(file_mode(&comp_dbus), MODE_DATA_FILE);
+    assert_eq!(file_mode(&portal_dbus), MODE_DATA_FILE);
     let notif_text = fs::read_to_string(&notif_dbus).expect("read notif dbus");
     assert!(notif_text.contains(MANAGED_MARKER));
+    assert!(notif_text.contains("[D-BUS Service]"));
     assert!(notif_text.contains("Name=org.freedesktop.Notifications"));
     assert!(notif_text.contains(&format!(
         "Exec={}",
@@ -483,14 +528,49 @@ fn local_install_is_idempotent_cleans_stale_assets_and_preserves_user_config() {
 
     let comp_text = fs::read_to_string(&comp_dbus).expect("read comp dbus");
     assert!(comp_text.contains(MANAGED_MARKER));
+    assert!(comp_text.contains("[D-BUS Service]"));
     assert!(comp_text.contains("Name=org.kylver.Compositor"));
     assert!(comp_text.contains("Exec=/usr/bin/false"));
     assert!(comp_text.contains("SystemdService=kylver.service"));
 
-    // User config completely untouched
+    let portal_dbus_text = fs::read_to_string(&portal_dbus).expect("read portal dbus");
+    assert!(portal_dbus_text.contains(MANAGED_MARKER));
+    assert!(portal_dbus_text.contains("[D-BUS Service]"));
+    assert!(!portal_dbus_text.contains("[D-Bus Service]"));
+    assert!(portal_dbus_text.contains("Name=org.freedesktop.impl.portal.desktop.kylver"));
+    assert!(portal_dbus_text.contains(&format!(
+        "Exec={}",
+        sb.bin_dir.join("kylver-portal").display()
+    )));
+    assert!(portal_dbus_text.contains("SystemdService=xdg-desktop-portal-kylver.service"));
+
+    // XDG Desktop Portal descriptors installed locally (0644) with `# managed-by: kylver`
+    let local_portal_desc = sb
+        .data_home
+        .join("xdg-desktop-portal/portals/kylver.portal");
+    let local_portal_conf = sb
+        .config_home
+        .join("xdg-desktop-portal/kylver-portals.conf");
+    assert!(local_portal_desc.is_file());
+    assert!(local_portal_conf.is_file());
+    assert_eq!(file_mode(&local_portal_desc), MODE_DATA_FILE);
+    assert_eq!(file_mode(&local_portal_conf), MODE_DATA_FILE);
+    let portal_desc_text = fs::read_to_string(&local_portal_desc).expect("read kylver.portal");
+    assert!(portal_desc_text.lines().any(|line| line == MANAGED_MARKER));
+    assert!(portal_desc_text.contains("DBusName=org.freedesktop.impl.portal.desktop.kylver"));
+    let portal_conf_text =
+        fs::read_to_string(&local_portal_conf).expect("read kylver-portals.conf");
+    assert!(portal_conf_text.lines().any(|line| line == MANAGED_MARKER));
+    assert!(portal_conf_text.contains("org.freedesktop.impl.portal.ScreenCast=kylver"));
+
+    // User config completely untouched (including user input.toml)
     assert_eq!(
         fs::read_to_string(&user_theme).expect("read user theme"),
         "name = \"user-custom\"\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&user_input).expect("read user input.toml"),
+        "[keyboard]\nlayout = \"de\"\n"
     );
     assert_eq!(
         fs::read_to_string(&user_ext).expect("read user ext"),
@@ -527,8 +607,9 @@ fn local_install_is_idempotent_cleans_stale_assets_and_preserves_user_config() {
 fn spaces_percent_quotes_and_unmanaged_file_protection_work_correctly() {
     let sb = Sandbox::with_dir_names(r#"my o'brien "bin" 100%"#, "my share data %dir");
 
-    // Seed unmanaged user unit (regular file), unmanaged D-Bus file (regular file), and unmanaged
-    // symlink at another unit path — all must survive install AND uninstall untouched.
+    // Seed unmanaged user unit (regular file), unmanaged D-Bus file (regular file), unmanaged
+    // portal config file, and unmanaged symlink at another unit path — all must survive install
+    // AND uninstall untouched.
     let unit_dir = sb.config_home.join("systemd/user");
     let custom_compositor_unit = unit_dir.join("kylver.service");
     let custom_compositor_content = "[Unit]\nDescription=User custom compositor unit\n";
@@ -549,6 +630,12 @@ fn spaces_percent_quotes_and_unmanaged_file_protection_work_correctly() {
     let custom_dbus_content = "[D-BUS Service]\nName=org.kylver.Compositor\nExec=/custom/bin\n";
     write_file(&custom_dbus, custom_dbus_content);
 
+    let custom_portal_conf = sb
+        .config_home
+        .join("xdg-desktop-portal/kylver-portals.conf");
+    let custom_portal_conf_content = "[preferred]\ndefault=wlr\n";
+    write_file(&custom_portal_conf, custom_portal_conf_content);
+
     let mut systemctl = RecordingSystemctl::default();
     let mut builder = RecordingBuilder::default();
     let args = sb.local_install_args();
@@ -557,10 +644,14 @@ fn spaces_percent_quotes_and_unmanaged_file_protection_work_correctly() {
         .run_install_captured(&args, &mut systemctl, &mut builder)
         .expect("install with special chars and unmanaged files");
 
-    // Warnings emitted for all three unmanaged paths
+    // Warnings emitted for all unmanaged paths
     assert!(
         stderr.contains("refusing to overwrite unmanaged user file"),
         "expected unmanaged-file warning in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("kylver-portals.conf"),
+        "expected unmanaged portal config warning in stderr, got: {stderr}"
     );
 
     // Unmanaged regular files and symlink untouched byte-for-byte
@@ -577,6 +668,10 @@ fn spaces_percent_quotes_and_unmanaged_file_protection_work_correctly() {
     assert_eq!(
         fs::read_to_string(&custom_dbus).expect("read custom dbus"),
         custom_dbus_content
+    );
+    assert_eq!(
+        fs::read_to_string(&custom_portal_conf).expect("read custom portal conf"),
+        custom_portal_conf_content
     );
 
     // Managed kylver-shell.service rendered with properly quoted & escaped path (`\"` and `%%`)
@@ -603,7 +698,22 @@ fn spaces_percent_quotes_and_unmanaged_file_protection_work_correctly() {
         shell_unit.contains("Conflicts=mako.service dunst.service swaync.service hokum.service")
     );
 
-    // Managed D-Bus Notifications file POSIX single-quotes the path containing space, `'`, `"`, `%`
+    // Managed xdg-desktop-portal-kylver.service also escapes & quotes spaced path
+    let portal_unit = fs::read_to_string(unit_dir.join("xdg-desktop-portal-kylver.service"))
+        .expect("read xdg-desktop-portal-kylver.service");
+    let expected_escaped_portal = sb
+        .bin_dir
+        .join("kylver-portal")
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    assert!(
+        portal_unit.contains(&format!("ExecStart=\"{expected_escaped_portal}\"")),
+        "expected escaped ExecStart in xdg-desktop-portal-kylver.service:\n{portal_unit}"
+    );
+
+    // Managed D-Bus Notifications & Portal files POSIX single-quote the path containing space, `'`, `"`, `%`
     let notif_dbus = sb
         .data_home
         .join("dbus-1/services/org.kylver.Notifications.service");
@@ -617,6 +727,27 @@ fn spaces_percent_quotes_and_unmanaged_file_protection_work_correctly() {
         notif_text.contains(&format!("Exec='{expected_posix_shell}'")),
         "expected POSIX-quoted Exec in D-Bus activation file:\n{notif_text}"
     );
+
+    let portal_dbus = sb
+        .data_home
+        .join("dbus-1/services/org.freedesktop.impl.portal.desktop.kylver.service");
+    let portal_dbus_text = fs::read_to_string(&portal_dbus).expect("read portal dbus");
+    let expected_posix_portal = sb
+        .bin_dir
+        .join("kylver-portal")
+        .to_string_lossy()
+        .replace('\'', "'\\''");
+    assert!(portal_dbus_text.contains("[D-BUS Service]"));
+    assert!(
+        portal_dbus_text.contains(&format!("Exec='{expected_posix_portal}'")),
+        "expected POSIX-quoted Exec in portal D-Bus file:\n{portal_dbus_text}"
+    );
+
+    // Managed kylver.portal installed alongside preserved unmanaged kylver-portals.conf
+    let managed_portal_desc = sb
+        .data_home
+        .join("xdg-desktop-portal/portals/kylver.portal");
+    assert!(managed_portal_desc.is_file());
 
     // Managed kylver-settings.desktop applies two-layer Freedesktop escaping (layer-2 Exec
     // quoting/escaping followed by layer-1 key-file string escaping: `\` -> `\\\\`, `"` -> `\\"`,
@@ -636,7 +767,7 @@ fn spaces_percent_quotes_and_unmanaged_file_protection_work_correctly() {
         "expected two-layer desktop-escaped Exec in kylver-settings.desktop:\n{settings_desktop}"
     );
 
-    // Uninstall removes managed files while leaving all three unmanaged files untouched!
+    // Uninstall removes managed files while leaving all four unmanaged files untouched!
     let (_u_stdout, u_stderr) = sb
         .run_uninstall_captured(&sb.local_uninstall_args(), &mut systemctl)
         .expect("uninstall preserving unmanaged files");
@@ -655,8 +786,15 @@ fn spaces_percent_quotes_and_unmanaged_file_protection_work_correctly() {
         fs::read_to_string(&custom_dbus).expect("custom dbus preserved"),
         custom_dbus_content
     );
+    assert_eq!(
+        fs::read_to_string(&custom_portal_conf).expect("custom portal conf preserved"),
+        custom_portal_conf_content
+    );
     assert!(!unit_dir.join("kylver-shell.service").exists());
+    assert!(!unit_dir.join("xdg-desktop-portal-kylver.service").exists());
     assert!(!notif_dbus.exists());
+    assert!(!portal_dbus.exists());
+    assert!(!managed_portal_desc.exists());
 }
 
 #[test]
@@ -688,14 +826,16 @@ fn destdir_packaging_installs_exact_fhs_tree_without_touching_systemd_or_leaking
         systemctl.calls
     );
 
-    // 1. All 4 binaries in <pkgdir>/usr/bin (0755)
+    // 1. All 5 binaries in <pkgdir>/usr/bin (0755)
+    assert_eq!(BINARIES.len(), 5);
+    assert!(BINARIES.contains(&"kylver-portal"));
     for bin in BINARIES {
         let path = pkgdir.join("usr/bin").join(bin);
         assert!(path.is_file(), "missing FHS binary {}", path.display());
         assert_eq!(file_mode(&path), MODE_EXECUTABLE);
     }
 
-    // 2. All 7 asset subtrees in <pkgdir>/usr/share/kylver/
+    // 2. All 7 asset subtrees + reference `input.toml` in <pkgdir>/usr/share/kylver/
     for (_, subdir) in BUNDLED_ASSET_DIRS {
         let dir = pkgdir.join("usr/share/kylver").join(subdir);
         assert!(dir.is_dir(), "missing FHS data dir {}", dir.display());
@@ -713,6 +853,16 @@ fn destdir_packaging_installs_exact_fhs_tree_without_touching_systemd_or_leaking
     assert!(
         pkgdir.join("usr/share/kylver/emojis/emojis.json").is_file(),
         "missing staged emoji dataset /usr/share/kylver/emojis/emojis.json"
+    );
+    let staged_input_toml = pkgdir.join("usr/share/kylver/input.toml");
+    assert!(
+        staged_input_toml.is_file(),
+        "missing staged reference /usr/share/kylver/input.toml"
+    );
+    assert_eq!(file_mode(&staged_input_toml), MODE_DATA_FILE);
+    assert_eq!(
+        fs::read(&staged_input_toml).expect("read staged input.toml"),
+        fs::read(repo_root().join("data/input.toml")).expect("read repo input.toml")
     );
     for ext_id in [
         "kylver.audio",
@@ -764,13 +914,15 @@ fn destdir_packaging_installs_exact_fhs_tree_without_touching_systemd_or_leaking
     assert!(settings_text.contains("Exec=/usr/bin/kylver-settings"));
     assert!(!settings_text.contains(&pkgdir.display().to_string()));
 
-    // 4. Systemd units in <pkgdir>/usr/lib/systemd/user/ (0644)
+    // 4. All 4 systemd units in <pkgdir>/usr/lib/systemd/user/ (0644)
     for unit in [
         "kylver-session.target",
         "kylver.service",
         "kylver-shell.service",
+        "xdg-desktop-portal-kylver.service",
     ] {
         let path = pkgdir.join("usr/lib/systemd/user").join(unit);
+        assert!(path.is_file(), "missing staged unit {unit}");
         assert_eq!(file_mode(&path), MODE_DATA_FILE);
         let text = fs::read_to_string(&path).expect("read staged unit");
         assert!(text.contains(MANAGED_MARKER));
@@ -783,18 +935,66 @@ fn destdir_packaging_installs_exact_fhs_tree_without_touching_systemd_or_leaking
         fs::read_to_string(pkgdir.join("usr/lib/systemd/user/kylver-shell.service"))
             .expect("read staged kylver-shell.service");
     assert!(staged_shell_unit.contains("ExecStart=/usr/bin/kylver-shell"));
+    let staged_portal_unit =
+        fs::read_to_string(pkgdir.join("usr/lib/systemd/user/xdg-desktop-portal-kylver.service"))
+            .expect("read staged xdg-desktop-portal-kylver.service");
+    assert!(staged_portal_unit.contains("ExecStart=/usr/bin/kylver-portal"));
 
-    // 5. D-Bus activation files in <pkgdir>/usr/share/dbus-1/services/ (0644)
+    // 5. All 3 D-Bus activation files in <pkgdir>/usr/share/dbus-1/services/ (0644)
     let staged_notif_dbus =
         pkgdir.join("usr/share/dbus-1/services/org.kylver.Notifications.service");
     let staged_comp_dbus = pkgdir.join("usr/share/dbus-1/services/org.kylver.Compositor.service");
+    let staged_portal_dbus =
+        pkgdir.join("usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.kylver.service");
     assert_eq!(file_mode(&staged_notif_dbus), MODE_DATA_FILE);
     assert_eq!(file_mode(&staged_comp_dbus), MODE_DATA_FILE);
+    assert_eq!(file_mode(&staged_portal_dbus), MODE_DATA_FILE);
     let staged_notif_text = fs::read_to_string(&staged_notif_dbus).expect("read notif dbus");
+    assert!(staged_notif_text.contains("[D-BUS Service]"));
     assert!(staged_notif_text.contains("Exec=/usr/bin/kylver-shell"));
     assert!(!staged_notif_text.contains(&pkgdir.display().to_string()));
+    let staged_portal_dbus_text =
+        fs::read_to_string(&staged_portal_dbus).expect("read portal dbus");
+    assert!(staged_portal_dbus_text.contains(MANAGED_MARKER));
+    assert!(staged_portal_dbus_text.contains("[D-BUS Service]"));
+    assert!(!staged_portal_dbus_text.contains("[D-Bus Service]"));
+    assert!(staged_portal_dbus_text.contains("Exec=/usr/bin/kylver-portal"));
+    assert!(!staged_portal_dbus_text.contains(&pkgdir.display().to_string()));
 
-    // 6. Custom prefix (/usr/local) renders /usr/local/bin/* runtime paths
+    // 6. XDG Desktop Portal descriptors in <pkgdir>/usr/share/xdg-desktop-portal/ (0644)
+    let staged_portal_desc = pkgdir.join("usr/share/xdg-desktop-portal/portals/kylver.portal");
+    let staged_portal_conf = pkgdir.join("usr/share/xdg-desktop-portal/kylver-portals.conf");
+    assert!(staged_portal_desc.is_file());
+    assert!(staged_portal_conf.is_file());
+    assert_eq!(file_mode(&staged_portal_desc), MODE_DATA_FILE);
+    assert_eq!(file_mode(&staged_portal_conf), MODE_DATA_FILE);
+    let staged_portal_desc_text =
+        fs::read_to_string(&staged_portal_desc).expect("read staged kylver.portal");
+    assert!(staged_portal_desc_text.contains("[portal]"));
+    assert!(
+        staged_portal_desc_text.contains("DBusName=org.freedesktop.impl.portal.desktop.kylver")
+    );
+    let staged_portal_conf_text =
+        fs::read_to_string(&staged_portal_conf).expect("read staged kylver-portals.conf");
+    assert!(staged_portal_conf_text.contains("[preferred]"));
+    assert!(staged_portal_conf_text.contains("org.freedesktop.impl.portal.ScreenCast=kylver"));
+
+    // 7. PAM lock-screen policy in <pkgdir>/etc/pam.d/kylver-lock (0644)
+    let staged_pam = pkgdir.join("etc/pam.d/kylver-lock");
+    assert!(
+        staged_pam.is_file(),
+        "missing staged /etc/pam.d/kylver-lock"
+    );
+    assert_eq!(file_mode(&staged_pam), MODE_DATA_FILE);
+    let staged_pam_text = fs::read_to_string(&staged_pam).expect("read staged pam policy");
+    assert!(staged_pam_text.starts_with("#%PAM-1.0\n"));
+    assert_eq!(
+        staged_pam_text,
+        fs::read_to_string(repo_root().join("data/pam/kylver-lock")).expect("read repo pam policy")
+    );
+
+    // 8. Custom prefix (/usr/local) renders /usr/local/bin/* runtime paths while keeping
+    //    /etc/pam.d/kylver-lock under <destdir>/etc/pam.d/
     let pkgdir_local = sb.root.join("pkgdir-local");
     let custom_args = InstallArgs {
         destdir: Some(pkgdir_local.clone()),
@@ -808,6 +1008,33 @@ fn destdir_packaging_installs_exact_fhs_tree_without_touching_systemd_or_leaking
             .expect("read /usr/local wayland desktop");
     assert!(local_wayland.contains("Exec=/usr/local/bin/kylver --session"));
     assert!(local_wayland.contains("TryExec=/usr/local/bin/kylver"));
+    let local_portal_unit = fs::read_to_string(
+        pkgdir_local.join("usr/local/lib/systemd/user/xdg-desktop-portal-kylver.service"),
+    )
+    .expect("read /usr/local portal systemd unit");
+    assert!(local_portal_unit.contains("ExecStart=/usr/local/bin/kylver-portal"));
+    let local_portal_dbus = fs::read_to_string(pkgdir_local.join(
+        "usr/local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.kylver.service",
+    ))
+    .expect("read /usr/local portal D-Bus service");
+    assert!(local_portal_dbus.contains("[D-BUS Service]"));
+    assert!(local_portal_dbus.contains("Exec=/usr/local/bin/kylver-portal"));
+    assert!(
+        pkgdir_local
+            .join("usr/local/share/xdg-desktop-portal/portals/kylver.portal")
+            .is_file()
+    );
+    assert!(
+        pkgdir_local
+            .join("usr/local/share/xdg-desktop-portal/kylver-portals.conf")
+            .is_file()
+    );
+    assert!(
+        pkgdir_local
+            .join("usr/local/share/kylver/input.toml")
+            .is_file()
+    );
+    assert!(pkgdir_local.join("etc/pam.d/kylver-lock").is_file());
 }
 
 #[test]
@@ -853,6 +1080,11 @@ fn uninstall_preserves_user_config_by_default_and_purges_only_with_flag() {
             .exists()
     );
     assert!(
+        !sb.config_home
+            .join("systemd/user/xdg-desktop-portal-kylver.service")
+            .exists()
+    );
+    assert!(
         !sb.data_home
             .join("dbus-1/services/org.kylver.Notifications.service")
             .exists()
@@ -860,6 +1092,21 @@ fn uninstall_preserves_user_config_by_default_and_purges_only_with_flag() {
     assert!(
         !sb.data_home
             .join("dbus-1/services/org.kylver.Compositor.service")
+            .exists()
+    );
+    assert!(
+        !sb.data_home
+            .join("dbus-1/services/org.freedesktop.impl.portal.desktop.kylver.service")
+            .exists()
+    );
+    assert!(
+        !sb.data_home
+            .join("xdg-desktop-portal/portals/kylver.portal")
+            .exists()
+    );
+    assert!(
+        !sb.config_home
+            .join("xdg-desktop-portal/kylver-portals.conf")
             .exists()
     );
     assert!(
@@ -873,6 +1120,7 @@ fn uninstall_preserves_user_config_by_default_and_purges_only_with_flag() {
                 "stop".to_owned(),
                 "kylver-session.target".to_owned(),
                 "kylver-shell.service".to_owned(),
+                "xdg-desktop-portal-kylver.service".to_owned(),
                 "kylver.service".to_owned(),
             ],
             vec![
@@ -900,7 +1148,7 @@ fn uninstall_preserves_user_config_by_default_and_purges_only_with_flag() {
 #[test]
 fn preflight_validation_fails_without_mutating_disk_when_binary_is_missing() {
     let sb = Sandbox::new();
-    fs::remove_file(sb.source_bin_dir.join("kylverctl")).expect("remove kylverctl dummy");
+    fs::remove_file(sb.source_bin_dir.join("kylver-portal")).expect("remove kylver-portal dummy");
 
     let before = snapshot_tree(&sb.root);
     let mut systemctl = RecordingSystemctl::default();
@@ -909,7 +1157,7 @@ fn preflight_validation_fails_without_mutating_disk_when_binary_is_missing() {
     let err = sb
         .run_install_captured(&sb.local_install_args(), &mut systemctl, &mut builder)
         .expect_err("missing binary should fail preflight");
-    assert!(err.to_string().contains("kylverctl"));
+    assert!(err.to_string().contains("kylver-portal"));
     assert_eq!(
         snapshot_tree(&sb.root),
         before,
@@ -956,11 +1204,28 @@ fn cli_binary_end_to_end_local_install_and_uninstall_with_hermetic_systemctl_stu
         String::from_utf8_lossy(&install_out.stderr)
     );
     assert!(sb.bin_dir.join("kylver").is_file());
+    assert!(sb.bin_dir.join("kylver-portal").is_file());
     assert!(
         sb.config_home
             .join("systemd/user/kylver-shell.service")
             .is_file()
     );
+    assert!(
+        sb.config_home
+            .join("systemd/user/xdg-desktop-portal-kylver.service")
+            .is_file()
+    );
+    assert!(
+        sb.data_home
+            .join("xdg-desktop-portal/portals/kylver.portal")
+            .is_file()
+    );
+    assert!(
+        sb.config_home
+            .join("xdg-desktop-portal/kylver-portals.conf")
+            .is_file()
+    );
+    assert!(sb.data_home.join("kylver/input.toml").is_file());
 
     // 2. CLI uninstall --local
     let uninstall_out = Command::new(xtask_bin)
@@ -983,9 +1248,25 @@ fn cli_binary_end_to_end_local_install_and_uninstall_with_hermetic_systemctl_stu
         String::from_utf8_lossy(&uninstall_out.stderr)
     );
     assert!(!sb.bin_dir.join("kylver").exists());
+    assert!(!sb.bin_dir.join("kylver-portal").exists());
     assert!(
         !sb.config_home
             .join("systemd/user/kylver-shell.service")
+            .exists()
+    );
+    assert!(
+        !sb.config_home
+            .join("systemd/user/xdg-desktop-portal-kylver.service")
+            .exists()
+    );
+    assert!(
+        !sb.data_home
+            .join("xdg-desktop-portal/portals/kylver.portal")
+            .exists()
+    );
+    assert!(
+        !sb.config_home
+            .join("xdg-desktop-portal/kylver-portals.conf")
             .exists()
     );
 
@@ -995,7 +1276,7 @@ fn cli_binary_end_to_end_local_install_and_uninstall_with_hermetic_systemctl_stu
         lines,
         vec![
             "systemctl --user daemon-reload",
-            "systemctl --user stop kylver-session.target kylver-shell.service kylver.service",
+            "systemctl --user stop kylver-session.target kylver-shell.service xdg-desktop-portal-kylver.service kylver.service",
             "systemctl --user disable kylver-shell.service kylver.service",
             "systemctl --user daemon-reload",
         ]
@@ -1099,12 +1380,30 @@ fn destdir_packaging_succeeds_in_clean_chroot_without_home() {
         String::from_utf8_lossy(&inst_out.stderr)
     );
     assert!(pkgdir.join("usr/bin/kylver").is_file());
+    assert!(pkgdir.join("usr/bin/kylver-portal").is_file());
     assert!(
         pkgdir
             .join("usr/share/wayland-sessions/kylver.desktop")
             .is_file()
     );
     assert!(pkgdir.join("usr/lib/systemd/user/kylver.service").is_file());
+    assert!(
+        pkgdir
+            .join("usr/lib/systemd/user/xdg-desktop-portal-kylver.service")
+            .is_file()
+    );
+    assert!(
+        pkgdir
+            .join("usr/share/xdg-desktop-portal/portals/kylver.portal")
+            .is_file()
+    );
+    assert!(
+        pkgdir
+            .join("usr/share/xdg-desktop-portal/kylver-portals.conf")
+            .is_file()
+    );
+    assert!(pkgdir.join("usr/share/kylver/input.toml").is_file());
+    assert!(pkgdir.join("etc/pam.d/kylver-lock").is_file());
 
     // 3. `--local` without HOME (and without XDG_*/BIN_DIR overrides) still fails with a clear error.
     let local_out = Command::new(xtask_bin)
