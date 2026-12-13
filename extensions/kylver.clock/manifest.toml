@@ -1,16 +1,25 @@
 id = "kylver.clock"
 name = "Clock"
 version = "1.0.0"
-description = "Formatted wall-clock readout powered by Kylver's native clock service"
+description = "Formatted wall-clock readout with interactive calendar popup and optional world clocks"
 entry = "init.luau"
-kinds = ["bar"]
-capabilities = ["clock", "config", "timer", "ipc"]
+kinds = ["bar", "panel"]
+capabilities = ["clock", "config", "timer", "tz", "ui", "ipc"]
+
+[panel]
+kind = "popup_card"
+width = 360
+max_height = 540
 
 [defaults]
 section = "center"
 show_date = true
 show_seconds = false
 format = ""
+week_start_day = "monday"
+show_iso_weeks = true
+show_year_progress = true
+world_clocks = []
 
 [[settings_schema]]
 key = "show_date"
@@ -33,3 +42,35 @@ description = "Optional custom format string passed to shell.clock.format (leave
 section = "Display"
 type = "string"
 placeholder = "%a %b %-d %H:%M"
+
+[[settings_schema]]
+key = "week_start_day"
+label = "Week start day"
+description = "First day of the week in the calendar popup"
+section = "Calendar"
+type = "enum"
+options = [
+    { value = "monday", label = "Monday" },
+    { value = "sunday", label = "Sunday" },
+]
+
+[[settings_schema]]
+key = "show_iso_weeks"
+label = "Show ISO week numbers"
+description = "Display leading ISO-8601 week numbers in the calendar grid"
+section = "Calendar"
+type = "bool"
+
+[[settings_schema]]
+key = "show_year_progress"
+label = "Show year progress"
+description = "Display the current year progress bar in the calendar popup"
+section = "Calendar"
+type = "bool"
+
+[[settings_schema]]
+key = "world_clocks"
+label = "World clocks"
+description = "IANA timezone names (e.g. UTC, America/New_York, Asia/Tokyo) displayed in the calendar popup"
+section = "World Clocks"
+type = "string_list"
