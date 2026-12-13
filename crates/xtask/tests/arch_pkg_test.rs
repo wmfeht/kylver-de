@@ -1384,6 +1384,101 @@ fn arch_container_and_qemu_scripts_are_executable_valid_bash_and_safe_in_dry_run
     assert!(qemu_stdout.contains("mount_tag=kylver-repo"));
     assert!(qemu_stdout.contains("-display none"));
     assert!(qemu_stdout.contains("hostfwd=tcp:127.0.0.1:2222-:22"));
+
+    // Regression: relative CARGO_TARGET_DIR must resolve to an absolute `/work` bind-mount path.
+    let rel_target_dry = Command::new(arch_dir.join("build-arch-pkg.sh"))
+        .current_dir(temp.path())
+        .env("CARGO_TARGET_DIR", "rel-target")
+        .arg("--dry-run")
+        .output()
+        .expect("run build-arch-pkg.sh with relative CARGO_TARGET_DIR");
+    assert!(
+        rel_target_dry.status.success(),
+        "build-arch-pkg.sh --dry-run with relative CARGO_TARGET_DIR failed: {}",
+        String::from_utf8_lossy(&rel_target_dry.stderr)
+    );
+    let expected_abs_mount = format!("-v {}/rel-target/arch-pkg:/work:", temp.path().display());
+    let rel_target_stdout = String::from_utf8_lossy(&rel_target_dry.stdout);
+    assert!(
+        rel_target_stdout.contains(&expected_abs_mount),
+        "expected absolute /work bind-mount `{expected_abs_mount}` in:\n{rel_target_stdout}"
+    );
+    assert!(
+        rel_target_stdout.contains("verify-arch-pkg"),
+        "expected verify-arch-pkg before repo-add in:\n{rel_target_stdout}"
+    );
+
+    // Regression: `--repo-dir` containing `&` must not be corrupted by bash 5.2+ patsub_replacement.
+    let amp_provision = Command::new(arch_dir.join("qemu/kylver-qemu-provision.sh"))
+        .args(["--dry-run", "--repo-dir", "/mnt/foo&bar"])
+        .output()
+        .expect("run kylver-qemu-provision.sh with & in repo-dir");
+    assert!(
+        amp_provision.status.success(),
+        "kylver-qemu-provision.sh --dry-run with & failed: {}",
+        String::from_utf8_lossy(&amp_provision.stderr)
+    );
+    let amp_stdout = String::from_utf8_lossy(&amp_provision.stdout);
+    assert!(
+        amp_stdout.contains("Server = file:///mnt/foo&bar"),
+        "expected literal `&` in rendered repo snippet:\n{amp_stdout}"
+    );
+    assert!(amp_stdout.contains("sudo"));
+
+    // Regression: run-qemu.sh rejects commas in --ovmf-code and --ovmf-vars without --ovmf-code.
+    let bad_ovmf_comma = Command::new(arch_dir.join("qemu/run-qemu.sh"))
+        .args([
+            "--image",
+            fake_image.to_str().expect("utf8 image path"),
+            "--ovmf-code",
+            "/tmp/bad,comma.fd",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run run-qemu.sh with comma in --ovmf-code");
+    assert!(
+        !bad_ovmf_comma.status.success(),
+        "run-qemu.sh must reject commas in --ovmf-code"
+    );
+
+    let vars_without_code = Command::new(arch_dir.join("qemu/run-qemu.sh"))
+        .args([
+            "--image",
+            fake_image.to_str().expect("utf8 image path"),
+            "--ovmf-vars",
+            "/tmp/vars.fd",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run run-qemu.sh with --ovmf-vars without --ovmf-code");
+    assert!(
+        !vars_without_code.status.success(),
+        "run-qemu.sh must reject --ovmf-vars without --ovmf-code"
+    );
+
+    // Regression: cross-arch aarch64 QEMU uses `-machine virt` and avoids misleading SeaBIOS note.
+    let aarch_dry = Command::new(arch_dir.join("qemu/run-qemu.sh"))
+        .args([
+            "--image",
+            fake_image.to_str().expect("utf8 image path"),
+            "--qemu-bin",
+            "qemu-system-aarch64",
+            "--gpu",
+            "headless",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run run-qemu.sh --qemu-bin qemu-system-aarch64 --dry-run");
+    assert!(
+        aarch_dry.status.success(),
+        "run-qemu.sh aarch64 --dry-run failed: {}",
+        String::from_utf8_lossy(&aarch_dry.stderr)
+    );
+    let aarch_stdout = String::from_utf8_lossy(&aarch_dry.stdout);
+    let aarch_stderr = String::from_utf8_lossy(&aarch_dry.stderr);
+    assert!(aarch_stdout.contains("-machine virt"));
+    assert!(aarch_stdout.contains("virtio-gpu-pci"));
+    assert!(!aarch_stderr.contains("SeaBIOS"));
 }
 
 #[test]
@@ -1396,8 +1491,10 @@ fn arch_dockerfile_qemu_templates_and_mise_container_task_stay_in_sync() {
         "ARG BUILDER_UID=1000",
         "ARG BUILDER_GID=1000",
         "ARG USE_RUSTUP=0",
+        "rust_pkgs=(rust)",
         "pacman -Syu --noconfirm --needed",
         "pacman -Scc --noconfirm",
+        "visudo -cf /etc/sudoers.d/builder-pacman",
         "wayland-protocols",
         "vulkan-headers",
         "xdg-desktop-portal",
@@ -1411,6 +1508,14 @@ fn arch_dockerfile_qemu_templates_and_mise_container_task_stay_in_sync() {
             "Dockerfile.arch-builder missing `{required}`"
         );
     }
+    assert!(
+        !dockerfile.contains("groupmod -n"),
+        "Dockerfile.arch-builder must never rename an existing system group"
+    );
+    assert!(
+        !dockerfile.contains("rust_pkgs=(rust cargo)"),
+        "Dockerfile.arch-builder should install `rust` directly without virtual `cargo`"
+    );
 
     let repo_conf = fs::read_to_string(root.join("packaging/arch/qemu/pacman-local.conf.in"))
         .expect("read pacman-local.conf.in");
@@ -1435,12 +1540,17 @@ fn arch_dockerfile_qemu_templates_and_mise_container_task_stay_in_sync() {
         "run-qemu.sh",
         "smoke-test-guest.sh",
         "kylver-repo",
+        "sudo bash -c",
     ] {
         assert!(
             readme.contains(required),
             "packaging/arch/qemu/README.md missing `{required}`"
         );
     }
+    assert!(
+        !readme.contains("sudo pacman --config <("),
+        "README must wrap process substitution inside `sudo bash -c` so sudo closefrom does not close FD >= 3"
+    );
 
     let mise = fs::read_to_string(root.join("mise.toml")).expect("read mise.toml");
     assert!(

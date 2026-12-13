@@ -52,20 +52,29 @@ require_value() {
 }
 
 render_repo_snippet() {
-  local snippet=""
   if [[ -f "${REPO_TEMPLATE}" ]]; then
-    snippet="$(grep -Ev '^[[:space:]]*(#|$)' "${REPO_TEMPLATE}")"
-    snippet="${snippet//\[kylver-local\]/[${REPO_NAME}]}"
-    snippet="${snippet//@REPO_DIR@/${REPO_DIR}}"
+    local line
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      case "${line}" in
+        ''|'#'*|[[:space:]]*'#'*)
+          continue
+          ;;
+        '[kylver-local]')
+          printf '[%s]\n' "${REPO_NAME}"
+          ;;
+        *'@REPO_DIR@'*)
+          # Split around `@REPO_DIR@` instead of `${var//...}` so bash 5.2+
+          # `patsub_replacement` never expands `&` inside `REPO_DIR`.
+          printf '%s%s%s\n' "${line%%@REPO_DIR@*}" "${REPO_DIR}" "${line#*@REPO_DIR@}"
+          ;;
+        *)
+          printf '%s\n' "${line}"
+          ;;
+      esac
+    done < "${REPO_TEMPLATE}"
   else
-    snippet="$(cat <<EOF
-[${REPO_NAME}]
-SigLevel = Optional TrustAll
-Server = file://${REPO_DIR}
-EOF
-)"
+    printf '[%s]\nSigLevel = Optional TrustAll\nServer = file://%s\n' "${REPO_NAME}" "${REPO_DIR}"
   fi
-  printf '%s\n' "${snippet}"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -142,6 +151,7 @@ PACKAGES=(
   wireplumber
   dbus-broker
   openssh
+  sudo
 )
 
 USER_GROUPS=(wheel video input seat render)
@@ -174,11 +184,18 @@ if [[ ! -f /etc/pacman.conf ]]; then
   die "/etc/pacman.conf not found; run this script inside an Arch Linux rootfs"
 fi
 
-TMP_PACMAN_CONF="$(mktemp /tmp/kylver-pacman.XXXXXX.conf)"
+TMP_PACMAN_CONF=""
+SUDOERS_TMP=""
+PROFILE_TMP=""
 cleanup() {
-  rm -f "${TMP_PACMAN_CONF}"
+  rm -f -- \
+    ${TMP_PACMAN_CONF:+"${TMP_PACMAN_CONF}"} \
+    ${SUDOERS_TMP:+"${SUDOERS_TMP}"} \
+    ${PROFILE_TMP:+"${PROFILE_TMP}"}
 }
 trap cleanup EXIT
+
+TMP_PACMAN_CONF="$(mktemp /tmp/kylver-pacman.XXXXXX.conf)"
 
 # Build a temporary pacman.conf with the local repo appended so host/guest
 # /etc/pacman.conf is never mutated or duplicated across repeated runs.
@@ -189,7 +206,7 @@ trap cleanup EXIT
 } > "${TMP_PACMAN_CONF}"
 
 printf '==> [1/4] Installing kylver-de and QEMU desktop test stack from [%s]\n' "${REPO_NAME}"
-pacman --config "${TMP_PACMAN_CONF}" -Sy --noconfirm --needed "${PACKAGES[@]}"
+pacman --config "${TMP_PACMAN_CONF}" -Syu --noconfirm --needed "${PACKAGES[@]}"
 
 printf '==> [2/4] Enabling system services\n'
 if [[ -f /usr/lib/systemd/system/seatd.service || -f /etc/systemd/system/seatd.service ]]; then
@@ -223,8 +240,10 @@ if command -v visudo >/dev/null 2>&1; then
 fi
 install -Dm0440 "${SUDOERS_TMP}" /etc/sudoers.d/90-kylver-qemu
 rm -f "${SUDOERS_TMP}"
+SUDOERS_TMP=""
 
 USER_HOME="$(getent passwd "${USER_NAME}" | cut -d: -f6)"
+USER_GROUP="$(id -gn "${USER_NAME}")"
 if [[ -z "${USER_HOME}" || ! -d "${USER_HOME}" ]]; then
   die "failed to resolve home directory for user '${USER_NAME}'"
 fi
@@ -253,11 +272,11 @@ printf '==> [4/4] Configuring TTY1 autologin mode (%s)\n' "${AUTOLOGIN_MODE}"
 case "${AUTOLOGIN_MODE}" in
   enable)
     mkdir -p "${AUTOLOGIN_DIR}"
-    cat > "${AUTOLOGIN_CONF}" <<EOF
-[Service]
-ExecStart=
-ExecStart=-/sbin/agetty -o '-p -f -- \\u' --noclear --autologin ${USER_NAME} %I \$TERM
-EOF
+    printf '%s\n' \
+      '[Service]' \
+      'ExecStart=' \
+      'ExecStart=-/sbin/agetty -o '\''-p -f -- \\u'\'' --noclear --autologin '"${USER_NAME}"' %I $TERM' \
+      > "${AUTOLOGIN_CONF}"
     chmod 0644 "${AUTOLOGIN_CONF}"
 
     PROFILE_TMP="$(mktemp /tmp/kylver-profile.XXXXXX)"
@@ -283,8 +302,9 @@ if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" && "$(tty 2>/dev/null || tr
 fi
 # <<< kylver-qemu-autologin <<<
 EOF
-    install -Dm0644 -o "${USER_NAME}" -g "${USER_NAME}" "${PROFILE_TMP}" "${BASH_PROFILE}"
+    install -Dm0644 -o "${USER_NAME}" -g "${USER_GROUP}" "${PROFILE_TMP}" "${BASH_PROFILE}"
     rm -f "${PROFILE_TMP}"
+    PROFILE_TMP=""
     ;;
   disable)
     rm -f "${AUTOLOGIN_CONF}"
@@ -292,8 +312,9 @@ EOF
     if [[ -f "${BASH_PROFILE}" ]]; then
       PROFILE_TMP="$(mktemp /tmp/kylver-profile.XXXXXX)"
       strip_managed_profile_block "${BASH_PROFILE}" "${PROFILE_TMP}"
-      install -Dm0644 -o "${USER_NAME}" -g "${USER_NAME}" "${PROFILE_TMP}" "${BASH_PROFILE}"
+      install -Dm0644 -o "${USER_NAME}" -g "${USER_GROUP}" "${PROFILE_TMP}" "${BASH_PROFILE}"
       rm -f "${PROFILE_TMP}"
+      PROFILE_TMP=""
     fi
     ;;
   keep)

@@ -169,9 +169,8 @@ after code changes requires zero disk-image rebuilds:
    mountpoint -q /mnt/kylver-repo || \
      sudo mount -t 9p -o trans=virtio,version=9p2000.L,ro kylver-repo /mnt/kylver-repo
 
-   # Use a temporary config (or /etc/pacman.d/kylver-local.conf):
-   sudo pacman --config <(cat /etc/pacman.conf; printf '\n[kylver-local]\nSigLevel = Optional TrustAll\nServer = file:///mnt/kylver-repo\n') \
-     -Syu --noconfirm kylver-de
+   # Use a temporary config inside sudo bash so process-substitution FDs are preserved:
+   sudo bash -c 'pacman --config <(cat /etc/pacman.conf; printf "\n[kylver-local]\nSigLevel = Optional TrustAll\nServer = file:///mnt/kylver-repo\n") -Syu --noconfirm kylver-de'
    ```
 
 3. Restart the session (or re-run `/tmp/smoke-test-guest.sh`).

@@ -74,30 +74,45 @@ resolve_path() {
 }
 
 discover_ovmf() {
+  local guest_arch="$1"
   if [[ -n "${OVMF_CODE_OVERRIDE}" ]]; then
     FOUND_OVMF_CODE="${OVMF_CODE_OVERRIDE}"
     FOUND_OVMF_VARS="${OVMF_VARS_OVERRIDE}"
     return 0
   fi
 
-  local candidates=(
-    # Arch Linux (edk2-ovmf)
-    "/usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd"
-    "/usr/share/edk2/x64/OVMF_CODE.fd:/usr/share/edk2/x64/OVMF_VARS.fd"
-    "/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd"
-    "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"
-    # Ubuntu / Debian (ovmf)
-    "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
-    "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd"
-    # Fedora / RHEL (edk2-ovmf)
-    "/usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd"
-  )
+  local candidates=()
+  if [[ "${guest_arch}" == "aarch64" ]]; then
+    candidates=(
+      # Arch Linux (edk2-armvirt)
+      "/usr/share/edk2/aarch64/QEMU_EFI.fd:/usr/share/edk2/aarch64/QEMU_VARS.fd"
+      "/usr/share/edk2-armvirt/aarch64/QEMU_EFI.fd:/usr/share/edk2-armvirt/aarch64/QEMU_VARS.fd"
+      # Ubuntu / Debian (qemu-efi-aarch64)
+      "/usr/share/AAVMF/AAVMF_CODE.fd:/usr/share/AAVMF/AAVMF_VARS.fd"
+      "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd:"
+      # Fedora / RHEL (edk2-aarch64)
+      "/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw:/usr/share/edk2/aarch64/vars-template-pflash.raw"
+    )
+  else
+    candidates=(
+      # Arch Linux (edk2-ovmf)
+      "/usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+      "/usr/share/edk2/x64/OVMF_CODE.fd:/usr/share/edk2/x64/OVMF_VARS.fd"
+      "/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd"
+      "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"
+      # Ubuntu / Debian (ovmf)
+      "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
+      "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd"
+      # Fedora / RHEL (edk2-ovmf)
+      "/usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd"
+    )
+  fi
 
   local entry code vars
   for entry in "${candidates[@]}"; do
     code="${entry%%:*}"
     vars="${entry#*:}"
-    if [[ -r "${code}" && -r "${vars}" ]]; then
+    if [[ -r "${code}" ]] && [[ -z "${vars}" || -r "${vars}" ]]; then
       FOUND_OVMF_CODE="${code}"
       FOUND_OVMF_VARS="${vars}"
       return 0
@@ -228,12 +243,35 @@ if [[ -n "${SERIAL_LOG}" && "${SERIAL_LOG}" == *,* ]]; then
   die "--serial-log path must not contain commas (QEMU -chardev delimiter): ${SERIAL_LOG}"
 fi
 
+if [[ -n "${OVMF_CODE_OVERRIDE}" && "${OVMF_CODE_OVERRIDE}" == *,* ]]; then
+  die "--ovmf-code path must not contain commas (QEMU -drive delimiter): ${OVMF_CODE_OVERRIDE}"
+fi
+
+if [[ -n "${OVMF_VARS_OVERRIDE}" && "${OVMF_VARS_OVERRIDE}" == *,* ]]; then
+  die "--ovmf-vars path must not contain commas (QEMU -drive delimiter): ${OVMF_VARS_OVERRIDE}"
+fi
+
+if [[ -n "${OVMF_VARS_OVERRIDE}" && -z "${OVMF_CODE_OVERRIDE}" ]]; then
+  die "--ovmf-vars requires --ovmf-code"
+fi
+
+HOST_ARCH="$(uname -m)"
+if [[ "${HOST_ARCH}" == "arm64" ]]; then
+  HOST_ARCH="aarch64"
+fi
+
 if [[ -z "${QEMU_BIN}" ]]; then
-  case "$(uname -m)" in
-    aarch64|arm64) QEMU_BIN="qemu-system-aarch64" ;;
+  case "${HOST_ARCH}" in
+    aarch64) QEMU_BIN="qemu-system-aarch64" ;;
     *) QEMU_BIN="qemu-system-x86_64" ;;
   esac
 fi
+
+GUEST_ARCH="${HOST_ARCH}"
+case "${QEMU_BIN}" in
+  *aarch64*|*arm64*) GUEST_ARCH="aarch64" ;;
+  *x86_64*) GUEST_ARCH="x86_64" ;;
+esac
 
 if [[ "${DRY_RUN}" -eq 0 ]]; then
   if ! command -v "${QEMU_BIN}" >/dev/null 2>&1; then
@@ -245,6 +283,12 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
   if [[ -n "${REPO_DIR}" && ! -d "${REPO_DIR}" ]]; then
     die "--repo-dir does not exist or is not a directory: ${REPO_DIR}"
   fi
+  if [[ -n "${OVMF_CODE_OVERRIDE}" && ! -r "${OVMF_CODE_OVERRIDE}" ]]; then
+    die "--ovmf-code firmware image is not readable: ${OVMF_CODE_OVERRIDE}"
+  fi
+  if [[ -n "${OVMF_VARS_OVERRIDE}" && ! -r "${OVMF_VARS_OVERRIDE}" ]]; then
+    die "--ovmf-vars template is not readable: ${OVMF_VARS_OVERRIDE}"
+  fi
 fi
 
 IMAGE_FORMAT="qcow2"
@@ -255,7 +299,7 @@ esac
 MACHINE_TYPE="q35"
 GPU_VIRGL_DEV="virtio-vga-gl"
 GPU_SWRAST_DEV="virtio-vga"
-if [[ "${QEMU_BIN}" == *aarch64* ]]; then
+if [[ "${GUEST_ARCH}" == "aarch64" ]]; then
   MACHINE_TYPE="virt"
   GPU_VIRGL_DEV="virtio-gpu-gl-pci"
   GPU_SWRAST_DEV="virtio-gpu-pci"
@@ -269,29 +313,37 @@ QEMU_CMD=(
   -smp "${CPUS}"
 )
 
-# KVM hardware acceleration auto-detection with clean TCG fallback.
-if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+# KVM hardware acceleration auto-detection (only when guest arch matches host)
+# with clean TCG fallback.
+if [[ -r /dev/kvm && -w /dev/kvm && "${GUEST_ARCH}" == "${HOST_ARCH}" ]]; then
   QEMU_CMD+=(-enable-kvm -cpu host)
 else
-  printf 'note: /dev/kvm is not accessible; falling back to TCG software emulation\n' >&2
+  if [[ "${GUEST_ARCH}" != "${HOST_ARCH}" ]]; then
+    printf 'note: guest arch (%s) differs from host arch (%s); using TCG emulation\n' \
+      "${GUEST_ARCH}" "${HOST_ARCH}" >&2
+  else
+    printf 'note: /dev/kvm is not accessible; falling back to TCG software emulation\n' >&2
+  fi
   QEMU_CMD+=(-accel tcg -cpu max)
 fi
 
-# Firmware selection (UEFI OVMF auto-discovery vs legacy BIOS).
+# Firmware selection (UEFI OVMF/AAVMF auto-discovery vs legacy BIOS).
 FOUND_OVMF_CODE=""
 FOUND_OVMF_VARS=""
 if [[ "${FIRMWARE_MODE}" != "bios" ]]; then
-  if discover_ovmf; then
+  if discover_ovmf "${GUEST_ARCH}"; then
     QEMU_CMD+=(-drive "if=pflash,format=raw,readonly=on,file=${FOUND_OVMF_CODE}")
     if [[ -n "${FOUND_OVMF_VARS}" ]]; then
       VM_OVMF_VARS="${IMAGE}.ovmf_vars.fd"
       if [[ "${DRY_RUN}" -eq 0 && ! -f "${VM_OVMF_VARS}" ]]; then
-        cp "${FOUND_OVMF_VARS}" "${VM_OVMF_VARS}"
+        install -m 0644 "${FOUND_OVMF_VARS}" "${VM_OVMF_VARS}"
       fi
       QEMU_CMD+=(-drive "if=pflash,format=raw,file=${VM_OVMF_VARS}")
     fi
   elif [[ "${FIRMWARE_MODE}" == "uefi" ]]; then
-    die "UEFI requested (--uefi), but no OVMF firmware was found; install edk2-ovmf/ovmf or pass --ovmf-code"
+    die "UEFI requested (--uefi), but no UEFI firmware was found for ${GUEST_ARCH}; install edk2-ovmf/edk2-armvirt/ovmf or pass --ovmf-code"
+  elif [[ "${GUEST_ARCH}" == "aarch64" ]]; then
+    printf 'note: AAVMF/UEFI firmware not found for aarch64; booting without pflash firmware (install edk2-armvirt/qemu-efi-aarch64 or pass --ovmf-code)\n' >&2
   else
     printf 'note: OVMF firmware not found; booting with legacy SeaBIOS\n' >&2
   fi

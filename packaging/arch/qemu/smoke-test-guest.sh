@@ -221,7 +221,8 @@ fi
 # 4. Systemd user unit syntax verification
 if command -v systemd-analyze >/dev/null 2>&1; then
   analyze_args=()
-  if systemd-analyze verify --help 2>&1 | grep -q -- '--recursive-errors'; then
+  analyze_help="$(systemd-analyze verify --help 2>&1 || true)"
+  if [[ "${analyze_help}" == *--recursive-errors* ]]; then
     analyze_args+=(--recursive-errors=no)
   fi
 
@@ -230,7 +231,7 @@ if command -v systemd-analyze >/dev/null 2>&1; then
   elif analyze_out_sys="$(systemd-analyze verify "${analyze_args[@]}" "${SYSTEMD_UNITS[@]}" 2>&1)"; then
     pass "systemd-analyze verify passed for all ${#SYSTEMD_UNITS[@]} units"
   else
-    fail "systemd-analyze verify failed: ${analyze_out:-${analyze_out_sys}}"
+    fail "systemd-analyze verify failed: ${analyze_out_sys:-${analyze_out}}"
   fi
 else
   fail "systemd-analyze not found on PATH"

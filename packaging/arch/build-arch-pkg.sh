@@ -183,6 +183,8 @@ if ! [[ "${REPO_NAME}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
   die "invalid --repo-name '${REPO_NAME}' (must match [A-Za-z0-9][A-Za-z0-9._-]*)"
 fi
 
+OUT_DIR="$(resolve_path "${OUT_DIR}")"
+
 if [[ ! -f "${DOCKERFILE}" ]]; then
   die "missing Arch builder Dockerfile at ${DOCKERFILE}"
 fi
@@ -195,6 +197,8 @@ BUILDER_UID="${HOST_UID}"
 BUILDER_GID="${HOST_GID}"
 if [[ "${BUILDER_UID}" -eq 0 ]]; then
   BUILDER_UID=1000
+fi
+if [[ "${BUILDER_GID}" -eq 0 ]]; then
   BUILDER_GID=1000
 fi
 
@@ -249,8 +253,10 @@ if command -v zstd >/dev/null 2>&1; then
   HOST_HAS_ZSTD=1
 fi
 
+# Always verify inside the container before `repo-add` when verification is
+# enabled so a defective package can never be published into the local repo DB.
 VERIFY_IN_CONTAINER=0
-if [[ "${NO_VERIFY}" -eq 0 && "${HOST_HAS_ZSTD}" -eq 0 ]]; then
+if [[ "${NO_VERIFY}" -eq 0 ]]; then
   VERIFY_IN_CONTAINER=1
 fi
 
@@ -265,16 +271,21 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '[dry-run] Step 2 (image)   :'
   printf ' %q' "${BUILD_CMD[@]}"
   printf '\n'
+  if [[ "${VERIFY_IN_CONTAINER}" -eq 1 ]]; then
+    step3_desc="<makepkg + verify-arch-pkg + repo-add ${REPO_NAME}.db.tar.gz>"
+  else
+    step3_desc="<makepkg + repo-add ${REPO_NAME}.db.tar.gz>"
+  fi
   printf '[dry-run] Step 3 (makepkg) :'
-  printf ' %q' "${CONTAINER_RUN_ARGS[@]}" "${IMAGE_NAME}" bash -euo pipefail -c "<makepkg + repo-add ${REPO_NAME}.db.tar.gz>"
+  printf ' %q' "${CONTAINER_RUN_ARGS[@]}" "${IMAGE_NAME}" bash -euo pipefail -c "${step3_desc}"
   printf '\n'
   if [[ "${NO_VERIFY}" -eq 1 ]]; then
     printf '[dry-run] Step 4 (verify)  : skipped (--no-verify)\n'
-  elif [[ "${VERIFY_IN_CONTAINER}" -eq 1 ]]; then
-    printf '[dry-run] Step 4 (verify)  : in-container xtask verify-arch-pkg (host lacks zstd)\n'
-  else
-    printf '[dry-run] Step 4 (verify)  : cargo run --manifest-path %q -p xtask -- verify-arch-pkg --repo-root %q %q\n' \
+  elif [[ "${HOST_HAS_ZSTD}" -eq 1 ]]; then
+    printf '[dry-run] Step 4 (verify)  : in-container verify before repo-add + host cargo run --manifest-path %q -p xtask -- verify-arch-pkg --repo-root %q %q\n' \
       "${REPO_ROOT}/Cargo.toml" "${REPO_ROOT}" "${OUT_DIR}/kylver-de-<pkgver>-${PKGREL}-<arch>.pkg.tar.zst"
+  else
+    printf '[dry-run] Step 4 (verify)  : in-container xtask verify-arch-pkg before repo-add (host lacks zstd)\n'
   fi
   printf '[dry-run] Dry run complete; no changes were made.\n'
   exit 0
@@ -310,6 +321,13 @@ for stale in \
   rm -f "${stale}"
 done
 shopt -u nullglob
+
+# When invoked as root on the host (e.g. CI container), ensure the unprivileged
+# `builder` user inside the container can write SRCDEST/PKGDEST and repo-add
+# outputs into the mounted `/work` directory.
+if [[ "${HOST_UID}" -eq 0 ]]; then
+  chown -R "${BUILDER_UID}:${BUILDER_GID}" "${OUT_DIR}"
+fi
 
 CONTAINER_SCRIPT="$(cat <<'EOS'
 set -euo pipefail
@@ -388,12 +406,12 @@ REPO_DB="${OUT_DIR}/${REPO_NAME}.db.tar.gz"
 
 if [[ "${NO_VERIFY}" -eq 1 ]]; then
   printf '==> [4/4] Skipping package verification (--no-verify)\n'
-elif [[ "${VERIFY_IN_CONTAINER}" -eq 1 ]]; then
-  printf '==> [4/4] Package verified inside container (host lacks zstd)\n'
-else
+elif [[ "${HOST_HAS_ZSTD}" -eq 1 ]]; then
   printf '==> [4/4] Verifying built package on host with xtask verify-arch-pkg\n'
   cargo run --manifest-path "${REPO_ROOT}/Cargo.toml" -p xtask -- \
     verify-arch-pkg --repo-root "${REPO_ROOT}" "${BUILT_PKG}"
+else
+  printf '==> [4/4] Package verified inside container before repo-add (host lacks zstd)\n'
 fi
 
 printf '\nArch package build complete:\n'
