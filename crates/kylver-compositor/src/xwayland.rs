@@ -971,13 +971,27 @@ impl XwmHandler for KylverState {
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let _ = window.set_maximized(true);
-        self.sync_x11_geometries();
+        if let Some(&id) = self.x11_to_window.get(&window.window_id()) {
+            self.dispatch(Action::SetMaximized {
+                id,
+                maximized: true,
+            });
+        } else {
+            let _ = window.set_maximized(true);
+            self.sync_x11_geometries();
+        }
     }
 
     fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let _ = window.set_maximized(false);
-        self.sync_x11_geometries();
+        if let Some(&id) = self.x11_to_window.get(&window.window_id()) {
+            self.dispatch(Action::SetMaximized {
+                id,
+                maximized: false,
+            });
+        } else {
+            let _ = window.set_maximized(false);
+            self.sync_x11_geometries();
+        }
     }
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -1147,6 +1161,9 @@ impl XwmHandler for KylverState {
         let x11_ids: Vec<WindowId> = self.x11_to_window.values().copied().collect();
         self.x11_to_window.clear();
         for id in x11_ids {
+            self.modal_windows.remove(&id);
+            self.foreign_toplevels
+                .remove(&mut self.foreign_toplevel_list, id);
             if let Some(win) = self.windows.remove(&id)
                 && let Some(wl) = win.wl_surface()
             {
@@ -1278,6 +1295,8 @@ impl KylverState {
             "mapped X11 window"
         );
         self.dispatch(Action::WindowAdded { id });
+        self.foreign_toplevels
+            .register::<Self>(&mut self.foreign_toplevel_list, id, title, class);
         self.sync_window_output_membership(id);
         let _ = self.sync_window_metadata(id);
 
@@ -1341,6 +1360,9 @@ impl KylverState {
         }
 
         if let Some(id) = self.x11_to_window.remove(&x11_id) {
+            self.modal_windows.remove(&id);
+            self.foreign_toplevels
+                .remove(&mut self.foreign_toplevel_list, id);
             if let Some(win) = self.windows.remove(&id)
                 && let Some(wl) = win.wl_surface()
             {

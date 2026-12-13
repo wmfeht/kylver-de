@@ -227,11 +227,12 @@ pub fn build_ssd_window_spec_with_policy(
         .visual_pose(window_id)
         .unwrap_or_else(|| win.desired_pose.clone());
 
-    let (app_id, title, client_prefers_csd, is_maximized) = state
+    let (app_id, title, client_prefers_csd, surface_maximized) = state
         .windows
         .get(&window_id)
         .map(extract_managed_window_ssd_info)
         .unwrap_or_default();
+    let is_maximized = !win.fullscreen && (win.maximized || surface_maximized);
 
     let style = negotiate_decoration_style(
         policy.mode,
@@ -424,7 +425,7 @@ pub fn hit_test_windows_ssd_with_policy(
 /// - Left-button presses on SSD controls map directly to compositor actions:
 ///   - [`SsdHitZone::ButtonClose`] → `close_window = true`
 ///   - [`SsdHitZone::ButtonFloat`] → `Action::ToggleFloating { id }`
-///   - [`SsdHitZone::ButtonMaximize`] → `Action::SetFullscreen { id, fullscreen }`
+///   - [`SsdHitZone::ButtonMaximize`] → `Action::SetMaximized { id, maximized }`
 ///   - [`SsdHitZone::TitlebarDrag`] → `Action::BeginMove` + `start_move = true`
 ///   - [`SsdHitZone::BorderResize`] → `Action::BeginResize` + `start_resize = Some(edge)`
 ///   - [`SsdHitZone::TabSelect`] → `Action::FocusWindow { id: tab_window_id }`
@@ -466,6 +467,17 @@ pub fn route_ssd_button_press_with_policy(
         return SsdPointerOutcome::ClientArea { window_id };
     }
 
+    if let Some(modal_id) = state.topmost_modal_descendant(window_id) {
+        return SsdPointerOutcome::HandledAction {
+            window_id: modal_id,
+            zone,
+            action: Some(Action::FocusWindow { id: modal_id }),
+            start_move: false,
+            start_resize: None,
+            close_window: false,
+        };
+    }
+
     if !is_left_button {
         return SsdPointerOutcome::HandledAction {
             window_id,
@@ -496,16 +508,16 @@ pub fn route_ssd_button_press_with_policy(
             close_window: false,
         },
         SsdHitZone::ButtonMaximize => {
-            let currently_fullscreen = state
+            let currently_maximized = state
                 .core
                 .window(window_id)
-                .is_some_and(|win| win.fullscreen);
+                .is_some_and(|win| win.maximized && !win.fullscreen);
             SsdPointerOutcome::HandledAction {
                 window_id,
                 zone,
-                action: Some(Action::SetFullscreen {
+                action: Some(Action::SetMaximized {
                     id: window_id,
-                    fullscreen: !currently_fullscreen,
+                    maximized: !currently_maximized,
                 }),
                 start_move: false,
                 start_resize: None,
@@ -605,7 +617,7 @@ fn active_windows_front_to_back(state: &KylverState) -> Vec<(WindowId, WindowPos
             (win.id, pose)
         })
         .collect();
-    ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
+    ordered.sort_by_key(|(id, pose)| (state.effective_modal_z_index(*id, pose.z_index), *id));
     ordered.reverse();
     ordered
 }
@@ -847,7 +859,7 @@ mod tests {
             }
         );
 
-        // 4. Maximize button.
+        // 4. Maximize button dispatches real maximize (not fullscreen).
         let max_btn = layout.maximize_button.expect("maximize button must fit");
         let max_x = rect.x + max_btn.x + max_btn.width * 0.5;
         let max_y = rect.y + max_btn.y + max_btn.height * 0.5;
@@ -856,9 +868,9 @@ mod tests {
             SsdPointerOutcome::HandledAction {
                 window_id: win_id,
                 zone: SsdHitZone::ButtonMaximize,
-                action: Some(Action::SetFullscreen {
+                action: Some(Action::SetMaximized {
                     id: win_id,
-                    fullscreen: true,
+                    maximized: true,
                 }),
                 start_move: false,
                 start_resize: None,
@@ -1207,6 +1219,90 @@ mod tests {
         assert_eq!(
             route_ssd_button_press(&state, probe_x, probe_y, true),
             SsdPointerOutcome::Miss
+        );
+    }
+
+    #[test]
+    fn ssd_maximize_button_toggles_maximize_and_suppresses_border_resize_handles() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        let original = Rect::new(160.0, 90.0, 640.0, 420.0);
+        let win_id = add_floating_window(&mut state, original);
+
+        let tokens = state.theme_store.snapshot().tokens.clone();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let layout = compute_titlebar_layout(original.width, SsdWindowState::Focused, &metrics);
+        let max_btn = layout.maximize_button.expect("maximize button must fit");
+
+        // Clicking maximize on an unmaximized window emits `SetMaximized { maximized: true }`.
+        let first_click = route_ssd_button_press(
+            &state,
+            original.x + max_btn.x + max_btn.width * 0.5,
+            original.y + max_btn.y + max_btn.height * 0.5,
+            true,
+        );
+        assert_eq!(
+            first_click,
+            SsdPointerOutcome::HandledAction {
+                window_id: win_id,
+                zone: SsdHitZone::ButtonMaximize,
+                action: Some(Action::SetMaximized {
+                    id: win_id,
+                    maximized: true,
+                }),
+                start_move: false,
+                start_resize: None,
+                close_window: false,
+            }
+        );
+
+        state.dispatch(Action::SetMaximized {
+            id: win_id,
+            maximized: true,
+        });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        let spec = build_ssd_window_spec(&state, win_id, None).expect("maximized spec");
+        assert!(spec.is_maximized);
+        assert_eq!(spec.style, DecorationStyle::FloatingTitlebar);
+
+        // Border resize handle on the right edge is suppressed while maximized.
+        let max_rect = state.visual_pose(win_id).expect("maximized pose").rect;
+        assert_eq!(
+            hit_test_windows_ssd(
+                &state,
+                max_rect.x + max_rect.width - 2.0,
+                max_rect.y + max_rect.height * 0.5,
+            ),
+            Some((win_id, SsdHitZone::ClientArea))
+        );
+
+        // Clicking maximize again on the maximized titlebar emits `SetMaximized { maximized: false }`.
+        let max_layout = compute_titlebar_layout(max_rect.width, SsdWindowState::Focused, &metrics);
+        let restore_btn = max_layout
+            .maximize_button
+            .expect("restore button must fit on maximized titlebar");
+        assert_eq!(
+            route_ssd_button_press(
+                &state,
+                max_rect.x + restore_btn.x + restore_btn.width * 0.5,
+                max_rect.y + restore_btn.y + restore_btn.height * 0.5,
+                true,
+            ),
+            SsdPointerOutcome::HandledAction {
+                window_id: win_id,
+                zone: SsdHitZone::ButtonMaximize,
+                action: Some(Action::SetMaximized {
+                    id: win_id,
+                    maximized: false,
+                }),
+                start_move: false,
+                start_resize: None,
+                close_window: false,
+            }
         );
     }
 }

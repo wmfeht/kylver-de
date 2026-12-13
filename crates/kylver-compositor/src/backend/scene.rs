@@ -112,6 +112,13 @@ const BLUR_INTERMEDIATE_SOURCE_ID: u64 = u64::MAX;
 /// Semi-transparent backdrop scrim rendered behind managed windows while overview mode is active.
 const OVERVIEW_SCRIM_COLOR: [f32; 4] = [0.03, 0.04, 0.06, 0.38];
 
+/// Subtle dim scrim rendered over a parent window that currently has an active `xdg_dialog_v1`
+/// modal child raised above it.
+const MODAL_PARENT_SCRIM_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.25];
+
+/// Peak alpha for the brief compositor visual bell flash overlay.
+const VISUAL_BELL_FLASH_MAX_ALPHA: f32 = 0.08;
+
 /// Vertical gap (px) between an overview window card's bottom edge and its label pill.
 const OVERVIEW_LABEL_GAP: i32 = 12;
 
@@ -1843,6 +1850,16 @@ impl StageBSceneHost {
             });
         }
 
+        if state.last_visual_bell().is_some() && state.visual_bell_alpha(Instant::now()) > 0.0 {
+            self.scanout_blockers_scratch.push(OverlayBlocker {
+                kind: OverlayBlockerKind::BackdropScrim,
+                rect: caps.output_rect(),
+                visible: true,
+                blur_px: 0,
+                opacity_u8: u8::MAX,
+            });
+        }
+
         // 5. Managed client window candidates on `output_id`'s active workspace in back-to-front
         //    stacking order.
         let output_windows = if core_output.is_some() {
@@ -1858,9 +1875,22 @@ impl StageBSceneHost {
                 (win.id, pose)
             }));
         self.scanout_ordered_scratch
-            .sort_by_key(|(id, pose)| (pose.z_index, *id));
+            .sort_by_key(|(id, pose)| (state.effective_modal_z_index(*id, pose.z_index), *id));
 
+        let mut pushed_modal_blocker = false;
         for &(win_id, ref pose) in &self.scanout_ordered_scratch {
+            if !pushed_modal_blocker
+                && (state.has_active_modal_child(win_id) || state.modal_windows.contains(&win_id))
+            {
+                self.scanout_blockers_scratch.push(OverlayBlocker {
+                    kind: OverlayBlockerKind::BackdropScrim,
+                    rect: caps.output_rect(),
+                    visible: true,
+                    blur_px: 0,
+                    opacity_u8: u8::MAX,
+                });
+                pushed_modal_blocker = true;
+            }
             let Some(managed) = state.windows.get(&win_id) else {
                 continue;
             };
@@ -2926,6 +2956,25 @@ impl StageBSceneHost {
                     viewport_clip,
                 );
             }
+
+            // 3e-2. Subtle modal dim scrim directly over any parent window blocked by an active
+            //       `xdg_dialog_v1` modal child (drawn strictly below the modal dialog itself).
+            if !item.outgoing
+                && !item.in_overview
+                && !isolating_window
+                && state.has_active_modal_child(win_id)
+                && let Some(scrim_rect) = match content_viewport_clip {
+                    Some(vp) => clip_rect_with_uv(pose.rect, Rect::new(0.0, 0.0, 1.0, 1.0), vp)
+                        .map(|(r, _)| r),
+                    None => Some(pose.rect),
+                }
+            {
+                pending_items.push(SceneItem::SolidRect {
+                    pose: child_pose_sharing_pivot(pose, scrim_rect),
+                    corner_radius_px: content_radius_px,
+                    color: MODAL_PARENT_SCRIM_COLOR,
+                });
+            }
         }
 
         if !drop_preview_emitted && let Some(preview_rect) = drop_preview_rect {
@@ -2934,6 +2983,18 @@ impl StageBSceneHost {
                 corner_radius_px: 0.0,
                 color: drop_preview_color,
             });
+        }
+
+        // Layer 3e-3: Subtle visual bell pulse flash above managed windows when active.
+        if !isolating_window && !state.core.is_locked() && state.last_visual_bell().is_some() {
+            let bell_alpha = state.visual_bell_alpha(Instant::now());
+            if bell_alpha > 0.0 {
+                pending_items.push(SceneItem::SolidRect {
+                    pose: screen_pose(Rect::new(0.0, 0.0, src_logical_w, src_logical_h), 1.0),
+                    corner_radius_px: 0.0,
+                    color: [1.0, 1.0, 1.0, bell_alpha * VISUAL_BELL_FLASH_MAX_ALPHA],
+                });
+            }
         }
 
         // Layer 3f: In-compositor overview live-filter bar and centered empty-state HUD pills
@@ -5131,7 +5192,15 @@ fn collect_visible_windows_for_output_into(
                 in_overview,
             });
         }
-        out.sort_by_key(|w| (!w.outgoing, w.pose.z_index, w.id));
+    }
+    if !state.modal_windows.is_empty() || !sliding_this_output {
+        out.sort_by_key(|w| {
+            (
+                !w.outgoing,
+                state.effective_modal_z_index(w.id, w.pose.z_index),
+                w.id,
+            )
+        });
     }
 }
 
