@@ -214,7 +214,7 @@ local function refresh_status(state: BluetoothState): boolean
 	return false
 end
 
-local function set_discovery(state: BluetoothState, enable: boolean): boolean
+local function set_discovery(state: BluetoothState, enable: boolean, owned: boolean): boolean
 	local adapter = Panel.default_adapter(state)
 	if not state.available or adapter == nil or not adapter.powered then
 		state.owns_discovery = false
@@ -225,7 +225,7 @@ local function set_discovery(state: BluetoothState, enable: boolean): boolean
 	if call_succeeded(ok, res) then
 		-- Keep optimistic state; BlueZ updates Discovering asynchronously via bluetooth.changed.
 		adapter.discovering = enable
-		state.owns_discovery = enable
+		state.owns_discovery = enable and owned
 		state.discovery_confirmed = false
 		state.status_message = nil
 		state.fingerprint = compute_fingerprint(state)
@@ -255,7 +255,7 @@ local function handle_panel_opened(state: BluetoothState)
 	refresh_status(state)
 	local adapter = Panel.default_adapter(state)
 	if state.auto_scan_on_open and state.available and adapter ~= nil and adapter.powered and not adapter.discovering then
-		set_discovery(state, true)
+		set_discovery(state, true, true)
 	end
 end
 
@@ -266,6 +266,22 @@ local function handle_panel_closed(state: BluetoothState)
 	state.confirm_forget_address = nil
 	state.status_message = nil
 	stop_owned_discovery(state)
+end
+
+local function toggle_panel_state(state: BluetoothState, monitor: string?): boolean
+	local ok, res: any = pcall(shell.ui.toggle_panel, EXT_ID, monitor)
+	local next_open: boolean
+	if ok and type(res) == "table" and type(res.visible) == "boolean" then
+		next_open = res.visible
+	else
+		next_open = not state.panel_open
+	end
+	if next_open then
+		handle_panel_opened(state)
+	else
+		handle_panel_closed(state)
+	end
+	return ok
 end
 
 local function set_powered(state: BluetoothState, desired: boolean): boolean
@@ -409,13 +425,7 @@ function M.on_action(state: BluetoothState, action_id: string, payload: JsonValu
 
 	if action_id == "toggle_panel" then
 		local monitor: string? = if type(raw) == "table" and type(raw.monitor) == "string" then raw.monitor else nil
-		local next_open = not state.panel_open
-		pcall(shell.ui.toggle_panel, EXT_ID, monitor)
-		if next_open then
-			handle_panel_opened(state)
-		else
-			handle_panel_closed(state)
-		end
+		toggle_panel_state(state, monitor)
 	elseif action_id == "toggle_power" or action_id == "power" then
 		local adapter = Panel.default_adapter(state)
 		if adapter == nil then
@@ -441,7 +451,7 @@ function M.on_action(state: BluetoothState, action_id: string, payload: JsonValu
 		elseif type(raw) == "table" and type(raw.discovering) == "boolean" then
 			desired = raw.discovering
 		end
-		set_discovery(state, desired)
+		set_discovery(state, desired, true)
 	elseif action_id == "connect_device" or action_id == "connect" then
 		local address = extract_address(raw)
 		if address ~= nil then
@@ -577,7 +587,7 @@ function M.on_action(state: BluetoothState, action_id: string, payload: JsonValu
 		elseif key == "s" or key == "S" or key == "r" or key == "R" then
 			local adapter = Panel.default_adapter(state)
 			if adapter ~= nil and adapter.powered then
-				set_discovery(state, not adapter.discovering)
+				set_discovery(state, not adapter.discovering, true)
 			end
 		end
 	end
@@ -607,22 +617,23 @@ function M.on_ipc(state: BluetoothState, action: string, args: { JsonValue }): J
 	local arg2: any = if type(args) == "table" then args[2] else nil
 
 	if action == "open" or action == "show" then
-		handle_panel_opened(state)
-		pcall(shell.ui.open_panel, EXT_ID)
-		return { ok = true, open = true }
+		local ok, res: any = pcall(shell.ui.open_panel, EXT_ID)
+		local visible = if ok and type(res) == "table" and type(res.visible) == "boolean"
+			then res.visible
+			else true
+		if visible then
+			handle_panel_opened(state)
+		else
+			handle_panel_closed(state)
+		end
+		return { ok = ok, open = state.panel_open }
 	elseif action == "close" or action == "hide" then
 		handle_panel_closed(state)
 		pcall(shell.ui.close_panel, EXT_ID)
 		return { ok = true, open = false }
 	elseif action == "toggle" then
-		local next_open = not state.panel_open
-		if next_open then
-			handle_panel_opened(state)
-		else
-			handle_panel_closed(state)
-		end
-		pcall(shell.ui.toggle_panel, EXT_ID)
-		return { ok = true, open = state.panel_open }
+		local ok = toggle_panel_state(state, nil)
+		return { ok = ok, open = state.panel_open }
 	elseif action == "power" then
 		local adapter = Panel.default_adapter(state)
 		if not state.available or adapter == nil then
@@ -662,7 +673,7 @@ function M.on_ipc(state: BluetoothState, action: string, args: { JsonValue }): J
 			end
 			desired = explicit
 		end
-		local ok = set_discovery(state, desired)
+		local ok = set_discovery(state, desired, false)
 		local updated = Panel.default_adapter(state)
 		return {
 			ok = ok,

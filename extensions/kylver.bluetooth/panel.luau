@@ -205,17 +205,19 @@ local function is_uuid_like(value: string): boolean
 	return false
 end
 
-function Panel.has_human_name(dev: BluetoothDevice): boolean
-	local candidate = ""
-	if type(dev.name) == "string" and trim_str(dev.name) ~= "" then
-		candidate = trim_str(dev.name)
-	elseif type(dev.alias) == "string" and trim_str(dev.alias) ~= "" then
-		candidate = trim_str(dev.alias)
+local function is_human_label(value: any): boolean
+	if type(value) ~= "string" then
+		return false
 	end
+	local candidate = trim_str(value)
 	if candidate == "" then
 		return false
 	end
 	return not is_address_like(candidate) and not is_uuid_like(candidate)
+end
+
+function Panel.has_human_name(dev: BluetoothDevice): boolean
+	return is_human_label(dev.name) or is_human_label(dev.alias)
 end
 
 function Panel.categorize_devices(

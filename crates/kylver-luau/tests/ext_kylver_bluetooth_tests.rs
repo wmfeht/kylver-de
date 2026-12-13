@@ -8,8 +8,8 @@ use std::{
 };
 
 use kylver_luau::{
-    ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge, HostResult, IconSource,
-    MonitorCtx, PanelCtx, ServiceDomain, UiCommand, ViewNode,
+    ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge, HostError, HostResult,
+    IconSource, MonitorCtx, PanelCtx, ServiceDomain, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
 
@@ -84,6 +84,8 @@ struct BluetoothMockState {
     adapters: Vec<MockAdapter>,
     devices: Vec<MockDevice>,
     config: Value,
+    panel_visible: bool,
+    fail_set_discovery: bool,
     calls: Vec<(ServiceDomain, String, Value)>,
     ui_commands: Vec<UiCommand>,
     ipc_targets: Vec<String>,
@@ -102,6 +104,8 @@ impl Default for BluetoothMockState {
             }],
             devices: Vec::new(),
             config: json!({}),
+            panel_visible: false,
+            fail_set_discovery: false,
             calls: Vec::new(),
             ui_commands: Vec::new(),
             ipc_targets: Vec::new(),
@@ -157,9 +161,43 @@ impl HostBridge for BluetoothMockBridge {
         Ok(self.lock_state().config.clone())
     }
 
-    fn ui_command(&self, _ext_id: &str, command: UiCommand) -> HostResult<Value> {
-        self.lock_state().ui_commands.push(command);
-        Ok(json!({ "ok": true }))
+    fn ui_command(&self, ext_id: &str, command: UiCommand) -> HostResult<Value> {
+        let mut s = self.lock_state();
+        s.ui_commands.push(command.clone());
+        match command {
+            UiCommand::TogglePanel { panel_id, .. }
+            | UiCommand::TogglePopup {
+                popup_id: panel_id, ..
+            } => {
+                let owner = panel_id
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or_else(|| ext_id.to_owned());
+                s.panel_visible = !s.panel_visible;
+                Ok(json!({
+                    "panel_id": owner,
+                    "visible": s.panel_visible,
+                }))
+            }
+            UiCommand::OpenPanel { panel_id, .. }
+            | UiCommand::OpenPopup {
+                popup_id: panel_id, ..
+            } => {
+                let owner = panel_id
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or_else(|| ext_id.to_owned());
+                s.panel_visible = true;
+                Ok(json!({
+                    "panel_id": owner,
+                    "visible": true,
+                }))
+            }
+            UiCommand::ClosePanel { .. } | UiCommand::ClosePopup { .. } => {
+                let closed = s.panel_visible;
+                s.panel_visible = false;
+                Ok(json!({ "closed": closed }))
+            }
+            _ => Ok(json!({ "ok": true })),
+        }
     }
 
     fn ipc_register(&self, _ext_id: &str, target: &str) -> HostResult<()> {
@@ -194,6 +232,11 @@ impl HostBridge for BluetoothMockBridge {
                 Ok(json!({ "ok": true, "powered": powered }))
             }
             "set_discovery" => {
+                if s.fail_set_discovery {
+                    return Err(HostError::OperationFailed(
+                        "BlueZ SetDiscovery failed".to_owned(),
+                    ));
+                }
                 let discovering = params.as_bool().unwrap_or(false);
                 if let Some(adapter) = s.adapters.first_mut() {
                     adapter.discovering = discovering;
@@ -652,6 +695,12 @@ fn panel_rendering_covers_states_device_categories_ble_filtering_and_reduce_moti
         let mut hex_beacon = sample_device("DE:AD:BE:EF:00:03", "0x1A2B3C4D");
         hex_beacon.rssi = Some(-41);
 
+        // User-renamed device whose raw advertised name is MAC-like but alias is human-readable (must be kept!)
+        let mut renamed_speaker = sample_device("DE:AD:BE:EF:00:09", "DE:AD:BE:EF:00:09");
+        renamed_speaker.alias = "Living Room Speaker".to_owned();
+        renamed_speaker.icon = Some("audio-speakers".to_owned());
+        renamed_speaker.rssi = Some(-58);
+
         s.devices = vec![
             connected_hp,
             paired_mouse,
@@ -659,6 +708,7 @@ fn panel_rendering_covers_states_device_categories_ble_filtering_and_reduce_moti
             mac_beacon,
             uuid_beacon,
             hex_beacon,
+            renamed_speaker,
         ];
     }
     let _ = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
@@ -676,6 +726,7 @@ fn panel_rendering_covers_states_device_categories_ble_filtering_and_reduce_moti
         "MX Master 3S",
         "Available",
         "8BitDo Pro 2",
+        "Living Room Speaker",
         "Stop",
     ] {
         assert!(
@@ -688,10 +739,11 @@ fn panel_rendering_covers_states_device_categories_ble_filtering_and_reduce_moti
         scan_texts.iter().any(|t| t.contains("-52 dBm")),
         "expected RSSI dBm readout, got {scan_texts:?}"
     );
-    // Raw BLE beacons filtered out!
+    // Raw BLE beacons filtered out, while alias-renamed device is preserved!
     assert!(find_node_by_key(&scan_panel, "bt_dev_available:DE:AD:BE:EF:00:01").is_none());
     assert!(find_node_by_key(&scan_panel, "bt_dev_available:DE:AD:BE:EF:00:02").is_none());
     assert!(find_node_by_key(&scan_panel, "bt_dev_available:DE:AD:BE:EF:00:03").is_none());
+    assert!(find_node_by_key(&scan_panel, "bt_dev_available:DE:AD:BE:EF:00:09").is_some());
 
     // Icon heuristics verified
     match assert_some(
@@ -962,6 +1014,159 @@ fn owned_discovery_starts_and_stops_cleanly_without_clobbering_external_scan() {
         "destroy must stop owned discovery; calls={destroy_calls:?}"
     );
     assert!(!bridge.lock_state().adapters[0].discovering);
+}
+
+#[test]
+fn panel_toggle_syncs_host_visible_cli_scan_and_destroy_edge_cases() {
+    // 1. Host-side Escape/backdrop dismissal desync regression:
+    //    `panel_visible` becomes false on the host without `render_bar(panel_open = true)`.
+    //    Both `toggle_panel` action and `on_ipc("toggle")` MUST sync from `{ visible }`
+    //    instead of inverting stale local `state.panel_open`.
+    let bridge = Arc::new(BluetoothMockBridge::default());
+    let mut mgr = load_bluetooth_manager(Arc::clone(&bridge));
+    bridge.clear_calls();
+
+    // Open panel via bar button -> host toggles panel_visible to true, owned discovery starts.
+    assert_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_panel", json!({ "monitor": "DP-1" })),
+        "initial toggle_panel open",
+    );
+    assert!(bridge.lock_state().panel_visible);
+    assert!(bridge.lock_state().adapters[0].discovering);
+
+    // Simulate host-side Escape / backdrop dismissal without any intermediate render_bar(true)
+    // and with BlueZ discovery stopped externally.
+    {
+        let mut s = bridge.lock_state();
+        s.panel_visible = false;
+        s.adapters[0].discovering = false;
+    }
+    let _ = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    bridge.clear_calls();
+
+    // Clicking the bar button again: host toggles panel_visible false -> true and returns
+    // `{ panel_id, visible: true }`. Extension must sync to open and start owned discovery.
+    assert_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_panel", json!({ "monitor": "DP-1" })),
+        "re-open after host dismissal",
+    );
+    assert!(bridge.lock_state().panel_visible);
+    assert!(
+        bridge
+            .bt_calls()
+            .iter()
+            .any(|(m, p)| m == "set_discovery" && *p == json!(true)),
+        "re-opening after host dismissal must start owned discovery; calls={:?}",
+        bridge.bt_calls()
+    );
+
+    // Simulate another host-side dismissal, then invoke IPC `toggle`:
+    // host toggles false -> true, so IPC must return `{ ok: true, open: true }` and start discovery.
+    {
+        let mut s = bridge.lock_state();
+        s.panel_visible = false;
+        s.adapters[0].discovering = false;
+    }
+    let _ = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    bridge.clear_calls();
+
+    let ipc_reopen = assert_ok(
+        mgr.on_ipc("bluetooth", "toggle", Vec::new()),
+        "ipc toggle after host dismissal",
+    );
+    assert_eq!(ipc_reopen["ok"], json!(true));
+    assert_eq!(ipc_reopen["open"], json!(true));
+    assert!(bridge.lock_state().panel_visible);
+    assert!(bridge.lock_state().adapters[0].discovering);
+
+    // Next IPC `toggle` toggles true -> false and stops owned discovery.
+    bridge.clear_calls();
+    let ipc_close = assert_ok(
+        mgr.on_ipc("bluetooth", "toggle", Vec::new()),
+        "ipc toggle close",
+    );
+    assert_eq!(ipc_close["ok"], json!(true));
+    assert_eq!(ipc_close["open"], json!(false));
+    assert!(!bridge.lock_state().panel_visible);
+    assert!(
+        bridge
+            .bt_calls()
+            .iter()
+            .any(|(m, p)| m == "set_discovery" && *p == json!(false)),
+        "closing via ipc toggle must stop owned discovery; calls={:?}",
+        bridge.bt_calls()
+    );
+
+    // 2. CLI/IPC-initiated scan (`on_ipc("scan", ["on"])`) must NOT be owned by the popup,
+    //    so opening and closing the popup must leave the CLI scan running.
+    bridge.clear_calls();
+    let cli_scan = assert_ok(
+        mgr.on_ipc("bluetooth", "scan", vec![json!("on")]),
+        "cli scan on",
+    );
+    assert_eq!(cli_scan["ok"], json!(true));
+    assert_eq!(cli_scan["discovering"], json!(true));
+    bridge.clear_calls();
+
+    let ipc_open = assert_ok(mgr.on_ipc("bluetooth", "open", Vec::new()), "ipc open");
+    assert_eq!(ipc_open["ok"], json!(true));
+    assert_eq!(ipc_open["open"], json!(true));
+    let ipc_close_after_cli = assert_ok(mgr.on_ipc("bluetooth", "close", Vec::new()), "ipc close");
+    assert_eq!(ipc_close_after_cli["ok"], json!(true));
+    assert_eq!(ipc_close_after_cli["open"], json!(false));
+    assert!(
+        !bridge.bt_calls().iter().any(|(m, _)| m == "set_discovery"),
+        "closing popup must not stop CLI-initiated scan; calls={:?}",
+        bridge.bt_calls()
+    );
+    assert!(bridge.lock_state().adapters[0].discovering);
+
+    // 3. destroy() when adapters list is empty succeeds cleanly without errors.
+    {
+        let bridge_empty = Arc::new(BluetoothMockBridge::default());
+        let mut mgr_empty = load_bluetooth_manager(Arc::clone(&bridge_empty));
+        assert_ok(
+            mgr_empty.dispatch_action(EXT_ID, "toggle_panel", json!({ "monitor": "DP-1" })),
+            "open panel before adapter removal",
+        );
+        bridge_empty.lock_state().adapters.clear();
+        let _ = mgr_empty.deliver_event("bluetooth.changed", bridge_empty.snapshot());
+        bridge_empty.clear_calls();
+        assert_ok(
+            mgr_empty.set_enabled(EXT_ID, false),
+            "destroy with empty adapters",
+        );
+        assert!(
+            !bridge_empty
+                .bt_calls()
+                .iter()
+                .any(|(m, _)| m == "set_discovery"),
+            "destroy with empty adapters must not call set_discovery"
+        );
+    }
+
+    // 4. destroy() when set_discovery returns an error succeeds cleanly without failing.
+    {
+        let bridge_err = Arc::new(BluetoothMockBridge::default());
+        let mut mgr_err = load_bluetooth_manager(Arc::clone(&bridge_err));
+        assert_ok(
+            mgr_err.dispatch_action(EXT_ID, "toggle_panel", json!({ "monitor": "DP-1" })),
+            "open panel before failing destroy",
+        );
+        bridge_err.lock_state().fail_set_discovery = true;
+        bridge_err.clear_calls();
+        assert_ok(
+            mgr_err.set_enabled(EXT_ID, false),
+            "destroy when set_discovery fails",
+        );
+        assert!(
+            bridge_err
+                .bt_calls()
+                .iter()
+                .any(|(m, p)| m == "set_discovery" && *p == json!(false)),
+            "destroy should still attempt set_discovery(false) safely"
+        );
+    }
 }
 
 #[test]
