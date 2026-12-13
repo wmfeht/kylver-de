@@ -9,8 +9,8 @@ use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::launcher::actions::parse_exec_argv;
 use kylver_services::launcher::{
     AppBadge, BuiltInMenuRoute, DisplayRow, LauncherActionKind, LauncherSnapshot, MenuItem,
-    MenuKind, MenuTree, OpenWindowEntry, PinEntry, PowerActionKind, RecentFile, ResolvedRoute,
-    RowSection,
+    MenuKind, MenuTree, OpenWindowEntry, PinEntry, PowerActionKind, ProviderRegistry, RecentFile,
+    ResolvedRoute, RowSection, parse_command_runner_query,
 };
 use kylver_services::{
     BarPosition, LauncherConfig, LauncherLayout, PinnedLayout, ServiceSlice, SessionPowerAction,
@@ -172,6 +172,10 @@ pub struct PinnedTile {
 /// Section grouping for full-width ranked search results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SearchSection {
+    /// Inline calculator evaluation result.
+    Calculator,
+    /// Exclusive `>` command runner entry, history item, or `$PATH` completion.
+    Command,
     /// Pinned favorite matching the active query.
     Pinned,
     /// Open compositor window matching the active query.
@@ -189,6 +193,8 @@ impl SearchSection {
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
+            Self::Calculator => "CALCULATOR",
+            Self::Command => "RUN COMMAND",
             Self::Pinned => "PINNED",
             Self::Windows => "OPEN WINDOWS",
             Self::Apps => "APPLICATIONS",
@@ -294,6 +300,9 @@ pub struct StartMenuState {
     pub active_theme_name: String,
     /// Snapshot of installed apps, open windows, recent files, pins, and menu tree.
     pub launcher: LauncherSnapshot,
+    /// Ordered pluggable search provider registry (calculator, `>` command runner, apps, windows,
+    /// recent files, and future extensions).
+    pub provider_registry: ProviderRegistry,
     /// Launcher layout and provider preferences (`StartMenu` vs `Omacast`, `max_recent`, etc.).
     pub config: LauncherConfig,
     /// Automatically computed top inset derived from a top-docked status bar (`0.0` otherwise).
@@ -378,6 +387,7 @@ impl StartMenuState {
             look,
             active_theme_name,
             launcher,
+            provider_registry: ProviderRegistry::default_built_in(),
             config: config.normalized(),
             bar_top_inset: 0.0,
             visible: false,
@@ -411,6 +421,20 @@ impl StartMenuState {
         };
         state.rebuild_all();
         state
+    }
+
+    /// Replaces the search [`ProviderRegistry`] on this state and rebuilds ranked search rows.
+    #[must_use]
+    pub fn with_provider_registry(mut self, registry: ProviderRegistry) -> Self {
+        self.set_provider_registry(registry);
+        self
+    }
+
+    /// Replaces the active search [`ProviderRegistry`] in place and rebuilds ranked search rows.
+    pub fn set_provider_registry(&mut self, registry: ProviderRegistry) {
+        self.provider_registry = registry;
+        self.rebuild_search_rows();
+        self.clamp_selections();
     }
 
     /// Creates a [`StartMenuState`] initialized directly from a reactive [`ShellSnapshot`].
@@ -547,6 +571,22 @@ impl StartMenuState {
         !self.query.text.trim().is_empty()
     }
 
+    /// Returns `true` when the `>` command runner mode is enabled and active for the current query.
+    #[must_use]
+    pub fn is_command_mode(&self) -> bool {
+        self.config.enable_command_runner && parse_command_runner_query(&self.query.text).is_some()
+    }
+
+    /// Returns the currently highlighted [`SearchRow`] when search mode is active.
+    #[must_use]
+    pub fn selected_search_row(&self) -> Option<&SearchRow> {
+        if self.is_searching() {
+            self.search_rows.get(self.search_selected)
+        } else {
+            None
+        }
+    }
+
     /// Returns the number of columns in the right-column pinned area (`1` in
     /// [`PinnedLayout::List`], `3` for [`LauncherLayout::StartMenu`] tiles, `4` for
     /// [`LauncherLayout::Omacast`] tiles).
@@ -650,6 +690,7 @@ impl StartMenuState {
         self.visible = true;
         self.query.focused = true;
         self.context_menu = None;
+        self.status_hint = None;
         self.last_pointer_pos = None;
         self.rebuild_all();
     }
@@ -1431,9 +1472,9 @@ impl StartMenuState {
             ViewMode::Browse { route, .. } => route.as_str(),
             ViewMode::Home => self.active_menu.as_str(),
         };
-        let mut rows = self
-            .launcher
-            .search(route, "", self.config.show_open_windows);
+        let mut rows =
+            self.launcher
+                .search_with_registry(&self.provider_registry, route, "", &self.config);
         if route == "recent" {
             rows.truncate(self.config.max_recent);
         }
@@ -1452,10 +1493,15 @@ impl StartMenuState {
             ViewMode::Browse { route, .. } => route.as_str(),
         };
 
-        let raw = self
-            .launcher
-            .search(scope, trimmed, self.config.show_open_windows);
+        let raw = self.launcher.search_with_registry(
+            &self.provider_registry,
+            scope,
+            trimmed,
+            &self.config,
+        );
 
+        let mut calculator_bucket = Vec::new();
+        let mut command_bucket = Vec::new();
         let mut pinned_bucket = Vec::new();
         let mut windows_bucket = Vec::new();
         let mut apps_bucket = Vec::new();
@@ -1463,23 +1509,30 @@ impl StartMenuState {
         let mut system_bucket = Vec::new();
 
         for row in raw {
-            let section = if row.pinned {
-                SearchSection::Pinned
-            } else {
-                match row.section {
-                    RowSection::Pinned => SearchSection::Pinned,
-                    RowSection::Windows => SearchSection::Windows,
-                    RowSection::Apps => SearchSection::Apps,
-                    RowSection::Recent => SearchSection::Recent,
-                    RowSection::Main
-                    | RowSection::Drilldown
-                    | RowSection::Calculator
-                    | RowSection::Command
-                    | RowSection::Extension => SearchSection::System,
-                }
-            };
+            let section =
+                if row.kind == MenuKind::Calculator || row.section == RowSection::Calculator {
+                    SearchSection::Calculator
+                } else if row.kind == MenuKind::Command || row.section == RowSection::Command {
+                    SearchSection::Command
+                } else if row.pinned {
+                    SearchSection::Pinned
+                } else {
+                    match row.section {
+                        RowSection::Calculator => SearchSection::Calculator,
+                        RowSection::Command => SearchSection::Command,
+                        RowSection::Pinned => SearchSection::Pinned,
+                        RowSection::Windows => SearchSection::Windows,
+                        RowSection::Apps => SearchSection::Apps,
+                        RowSection::Recent => SearchSection::Recent,
+                        RowSection::Main | RowSection::Drilldown | RowSection::Extension => {
+                            SearchSection::System
+                        }
+                    }
+                };
             let entry = SearchRow { section, row };
             match section {
+                SearchSection::Calculator => calculator_bucket.push(entry),
+                SearchSection::Command => command_bucket.push(entry),
                 SearchSection::Pinned => pinned_bucket.push(entry),
                 SearchSection::Windows => windows_bucket.push(entry),
                 SearchSection::Apps => apps_bucket.push(entry),
@@ -1488,9 +1541,24 @@ impl StartMenuState {
             }
         }
 
-        // Order non-empty sections by their top match's rank score so `search_rows[0]` is always
-        // the single best match across all providers while keeping clean section headers.
-        let mut buckets: Vec<(i64, SearchSection, Vec<SearchRow>)> = [
+        // Keep Calculator and Command sections pinned at the very top, then order all remaining
+        // non-empty sections by their top match's rank score so `search_rows[0]` is always the
+        // single best match across providers while keeping clean section headers.
+        let section_tier = |sec: SearchSection| -> u8 {
+            match sec {
+                SearchSection::Calculator => 0,
+                SearchSection::Command => 1,
+                SearchSection::Pinned
+                | SearchSection::Windows
+                | SearchSection::Apps
+                | SearchSection::Recent
+                | SearchSection::System => 2,
+            }
+        };
+
+        let mut buckets: Vec<(u8, i64, SearchSection, Vec<SearchRow>)> = [
+            (SearchSection::Calculator, calculator_bucket),
+            (SearchSection::Command, command_bucket),
             (SearchSection::Pinned, pinned_bucket),
             (SearchSection::Apps, apps_bucket),
             (SearchSection::Windows, windows_bucket),
@@ -1500,15 +1568,15 @@ impl StartMenuState {
         .into_iter()
         .filter_map(|(sec, items)| {
             let best_score = items.first()?.row.score;
-            Some((best_score, sec, items))
+            Some((section_tier(sec), best_score, sec, items))
         })
         .collect();
 
-        buckets.sort_by_key(|(score, sec, _)| (*score, *sec));
+        buckets.sort_by_key(|(tier, score, sec, _)| (*tier, *score, *sec));
 
-        let total: usize = buckets.iter().map(|(_, _, v)| v.len()).sum();
+        let total: usize = buckets.iter().map(|(_, _, _, v)| v.len()).sum();
         let mut ordered = Vec::with_capacity(total);
-        for (_, _, items) in buckets {
+        for (_, _, _, items) in buckets {
             ordered.extend(items);
         }
         self.search_rows = ordered;
@@ -1871,15 +1939,17 @@ impl StartMenuState {
     }
 
     /// Triggers a session/power action by [`PowerActionKind`], routing destructive actions
-    /// (`Logout`, `Suspend`, `Reboot`, `Shutdown`) through the unified confirmation prompt and
-    /// executing `Lock` immediately.
+    /// (`Logout`, `Suspend`, `Reboot`, `Shutdown`) through the unified confirmation prompt when
+    /// `self.config.confirm_power_actions` is enabled and executing `Lock` immediately.
     pub fn trigger_power_action(&mut self, action: PowerActionKind, tx: Option<&mut Tx>) {
-        let skip_confirm = matches!(action, PowerActionKind::Lock);
+        let skip_confirm =
+            matches!(action, PowerActionKind::Lock) || !self.config.confirm_power_actions;
         self.trigger_power_action_with_confirm(action, skip_confirm, tx);
     }
 
     /// Triggers a session/power action by [`PowerActionKind`] with explicit confirmation bypass
-    /// control (`skip_confirm = true` for `Lock`, `Shift+Enter`, or `Shift`-click).
+    /// control (`skip_confirm = true` for `Lock`, `Shift+Enter`, `Shift`-click, or when
+    /// `self.config.confirm_power_actions == false`).
     ///
     /// Dismisses the launcher first and emits [`ShellAction::RequestSessionAction`].
     pub fn trigger_power_action_with_confirm(
@@ -1889,7 +1959,9 @@ impl StartMenuState {
         tx: Option<&mut Tx>,
     ) {
         let session_action = session_power_action_for(action);
-        let effective_skip_confirm = skip_confirm || matches!(action, PowerActionKind::Lock);
+        let effective_skip_confirm = skip_confirm
+            || !self.config.confirm_power_actions
+            || matches!(action, PowerActionKind::Lock);
         self.dismiss(tx);
         self.queue_action(ShellAction::RequestSessionAction {
             action: session_action,
@@ -1903,6 +1975,95 @@ impl StartMenuState {
         self.queue_action(ShellAction::ReloadTheme);
     }
 
+    /// Completes the highlighted `$PATH` executable or history item (or the top-ranked completion
+    /// when the primary `cmd.run` row is highlighted) into [`Self::query`] as `"> <command> "`
+    /// while in `>` command runner mode. Returns `true` when the query was updated.
+    pub fn complete_command_runner(&mut self, tx: Option<&mut Tx>) -> bool {
+        if !self.is_command_mode() {
+            return false;
+        }
+        let Some(command) = self.command_runner_completion_candidate() else {
+            return false;
+        };
+        let next_query = format!("> {command} ");
+        if self.query.text == next_query {
+            return false;
+        }
+        self.query.replace_text(next_query);
+        self.on_query_changed();
+        if let Some(tx) = tx {
+            tx.focus(QUERY_FIELD_KEY, true);
+        }
+        true
+    }
+
+    fn command_runner_completion_candidate(&self) -> Option<String> {
+        let extract_candidate = |entry: &SearchRow| -> Option<String> {
+            let row = &entry.row;
+            if row.kind != MenuKind::Command || row.item_id == "cmd.run" {
+                return None;
+            }
+            if !row.item_id.starts_with("cmd.path.") && !row.item_id.starts_with("cmd.history.") {
+                return None;
+            }
+            match &row.action_kind {
+                LauncherActionKind::RunCommand { command, .. } if !command.trim().is_empty() => {
+                    Some(command.trim().to_owned())
+                }
+                _ => {
+                    let trimmed = row.label.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                }
+            }
+        };
+
+        if let Some(selected) = self.search_rows.get(self.search_selected)
+            && let Some(cmd) = extract_candidate(selected)
+        {
+            return Some(cmd);
+        }
+
+        let mut fallback: Option<String> = None;
+        for entry in &self.search_rows {
+            if let Some(cmd) = extract_candidate(entry) {
+                if format!("> {cmd} ") != self.query.text {
+                    return Some(cmd);
+                }
+                if fallback.is_none() {
+                    fallback = Some(cmd);
+                }
+            }
+        }
+        fallback
+    }
+
+    fn try_copy_calculator_row(&mut self, tx: &Tx) -> bool {
+        let Some(entry) = self
+            .selected_search_row()
+            .filter(|entry| entry.row.kind == MenuKind::Calculator)
+            .cloned()
+        else {
+            return false;
+        };
+        if !tx.key_repeat() {
+            let (value, feedback) = match &entry.row.action_kind {
+                LauncherActionKind::CopyText { value, feedback } => {
+                    (value.clone(), feedback.clone())
+                }
+                _ => (
+                    entry.row.label.clone(),
+                    format!("Copied {}", entry.row.label),
+                ),
+            };
+            self.status_hint = Some(feedback.clone());
+            self.queue_action(ShellAction::CopyToClipboard {
+                text: value,
+                feedback,
+            });
+        }
+        true
+    }
+
     fn open_file_path(&mut self, path: &Path, tx: Option<&mut Tx>) {
         self.queue_action(ShellAction::OpenFile(path.to_string_lossy().into_owned()));
         self.dismiss(tx);
@@ -1912,7 +2073,7 @@ impl StartMenuState {
         &mut self,
         item_id: &str,
         action: &LauncherActionKind,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
         if item_id == RELOAD_THEME_ITEM_ID {
@@ -1958,7 +2119,7 @@ impl StartMenuState {
                 self.dismiss(tx);
             }
             LauncherActionKind::PowerAction { action } => {
-                self.trigger_power_action_with_confirm(*action, skip_confirm, tx);
+                self.trigger_power_action_with_confirm(*action, shift_held, tx);
             }
             LauncherActionKind::Submenu { target } => {
                 self.open_route(target, tx);
@@ -1967,17 +2128,17 @@ impl StartMenuState {
                 self.open_route(route.as_str(), tx);
             }
             LauncherActionKind::CopyText { value, feedback } => {
-                self.status_hint = Some(feedback.clone());
                 self.queue_action(ShellAction::CopyToClipboard {
                     text: value.clone(),
                     feedback: feedback.clone(),
                 });
                 self.dismiss(tx);
+                self.status_hint = Some(feedback.clone());
             }
             LauncherActionKind::RunCommand { command, terminal } => {
                 self.queue_action(ShellAction::RunCommand {
                     command: command.clone(),
-                    terminal: *terminal,
+                    terminal: *terminal || shift_held,
                 });
                 self.dismiss(tx);
             }
@@ -2027,9 +2188,15 @@ impl StartMenuState {
             }
         }
 
-        // Ctrl shortcuts: navigation (N/P/J/K), query clear (U/W), reload theme (R).
+        // Ctrl shortcuts: calculator copy (C), navigation (N/P/J/K), query clear (U/W),
+        // reload theme (R), open settings (,).
         if mods.ctrl && !mods.alt && !mods.cmd && !mods.logo {
             match &ev.key {
+                Key::Text(ch) if ch.eq_ignore_ascii_case("c") || ch == "\u{3}" => {
+                    if self.query.anchor == self.query.focus && self.try_copy_calculator_row(tx) {
+                        return true;
+                    }
+                }
                 Key::Text(ch) if ch.eq_ignore_ascii_case("n") || ch.eq_ignore_ascii_case("j") => {
                     self.step_selection(1, Some(tx));
                     return true;
@@ -2059,6 +2226,15 @@ impl StartMenuState {
                     }
                     return true;
                 }
+                _ if tx
+                    .key_base()
+                    .is_some_and(|ch| ch.eq_ignore_ascii_case(&'c'))
+                    || tx.physical_key() == Some(PhysicalKeyCode::KeyC) =>
+                {
+                    if self.query.anchor == self.query.focus && self.try_copy_calculator_row(tx) {
+                        return true;
+                    }
+                }
                 _ if tx.key_base() == Some(',')
                     || tx.physical_key() == Some(PhysicalKeyCode::Comma) =>
                 {
@@ -2074,7 +2250,11 @@ impl StartMenuState {
 
         match ev.key {
             Key::Tab if plain_or_shift => {
-                if matches!(self.mode, ViewMode::Home) && !self.is_searching() {
+                if self.is_command_mode() && !mods.shift {
+                    if !tx.key_repeat() {
+                        self.complete_command_runner(Some(tx));
+                    }
+                } else if matches!(self.mode, ViewMode::Home) && !self.is_searching() {
                     self.home_focus = match self.home_focus {
                         HomeFocus::Menu if !self.pinned_tiles.is_empty() => HomeFocus::Pinned,
                         HomeFocus::Menu | HomeFocus::Pinned => HomeFocus::Menu,
