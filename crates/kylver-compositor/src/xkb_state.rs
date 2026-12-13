@@ -12,12 +12,14 @@ use kylver_protocol::ipc::{KeyboardLayoutSnapshot, XkbLayoutEntry};
 use kylver_tokens::KeyboardConfig;
 use smithay::{
     backend::input::{KeyState, Keycode},
-    input::keyboard::{FilterResult, KeyboardHandle, KeyboardTarget, Layout, XkbConfig, xkb},
-    utils::Serial,
+    input::keyboard::{
+        FilterResult, KeyboardHandle, KeyboardTarget, Layout, ModifiersState, XkbConfig, xkb,
+    },
+    utils::{SERIAL_COUNTER, Serial},
 };
 use tracing::debug;
 
-use crate::state::KylverState;
+use crate::{focus::FocusTarget, state::KylverState};
 
 /// Maximum number of simultaneously held hardware keycodes tracked for VT-switch hygiene.
 ///
@@ -151,44 +153,63 @@ fn normalize_csv_non_empty(raw: &str) -> String {
         .join(",")
 }
 
-/// Normalizes a positional comma-separated variant list while preserving empty intermediate
-/// slots (e.g. `", nodeadkeys , "` → `",nodeadkeys,"`, `" , "` → `""`).
-fn normalize_csv_positional(raw: &str) -> String {
-    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
-    if parts.iter().all(|part| part.is_empty()) {
-        String::new()
-    } else {
-        parts.join(",")
+/// Normalizes paired comma-separated `layout` and positional `variant` strings together so
+/// empty middle layout slots (e.g. `"us, , de"` paired with `", , nodeadkeys"`) drop both the
+/// empty layout and its aligned variant slot, and excess trailing empty variants are trimmed.
+fn normalize_layout_and_variant(layout: &str, variant: &str) -> (String, String) {
+    let raw_layouts: Vec<&str> = layout.split(',').map(str::trim).collect();
+    let raw_variants: Vec<&str> = variant.split(',').map(str::trim).collect();
+
+    if raw_layouts.iter().all(|part| part.is_empty()) {
+        let mut trimmed_variants = raw_variants;
+        while trimmed_variants.last().is_some_and(|part| part.is_empty()) {
+            trimmed_variants.pop();
+        }
+        return (String::new(), trimmed_variants.join(","));
     }
+
+    let mut kept_layouts = Vec::new();
+    let mut kept_variants = Vec::new();
+    for (idx, raw_layout) in raw_layouts.into_iter().enumerate() {
+        if raw_layout.is_empty() {
+            continue;
+        }
+        kept_layouts.push(raw_layout);
+        kept_variants.push(raw_variants.get(idx).copied().unwrap_or(""));
+    }
+
+    while kept_variants.last().is_some_and(|part| part.is_empty()) {
+        kept_variants.pop();
+    }
+
+    (kept_layouts.join(","), kept_variants.join(","))
 }
 
-/// Normalizes a [`KeyboardConfig`] including trimming comma-separated layout/variant/option
-/// tokens and clamping repeat delay/rate.
+/// Normalizes a [`KeyboardConfig`] including aligned layout/variant normalization, option
+/// trimming, and repeat delay/rate clamping.
 fn normalize_keyboard_config(cfg: KeyboardConfig) -> KeyboardConfig {
     let mut normalized = cfg.normalized();
-    normalized.layout = normalize_csv_non_empty(&normalized.layout);
-    normalized.variant = normalize_csv_positional(&normalized.variant);
+    let (layout, variant) = normalize_layout_and_variant(&normalized.layout, &normalized.variant);
+    normalized.layout = layout;
+    normalized.variant = variant;
     normalized.options = normalize_csv_non_empty(&normalized.options);
     normalized
 }
 
-/// Parses comma-separated `layout` and positional `variant` strings into [`XkbLayoutSlot`]s.
+/// Parses comma-separated `layout` and positional `variant` strings into [`XkbLayoutSlot`]s,
+/// keeping variants aligned when empty layout entries are filtered out.
 #[must_use]
 pub fn parse_layout_slots(layout: &str, variant: &str) -> Vec<XkbLayoutSlot> {
-    let raw_layouts: Vec<&str> = layout
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect();
-    if raw_layouts.is_empty() {
-        return Vec::new();
-    }
-
+    let raw_layouts: Vec<&str> = layout.split(',').map(str::trim).collect();
     let raw_variants: Vec<&str> = variant.split(',').map(str::trim).collect();
+
     raw_layouts
         .into_iter()
         .enumerate()
-        .map(|(idx, token)| {
+        .filter_map(|(idx, token)| {
+            if token.is_empty() {
+                return None;
+            }
             let (base_code, inline_variant) = strip_inline_variant(token);
             let positional_variant = raw_variants.get(idx).copied().unwrap_or("");
             let resolved_variant = if !positional_variant.is_empty() {
@@ -196,10 +217,10 @@ pub fn parse_layout_slots(layout: &str, variant: &str) -> Vec<XkbLayoutSlot> {
             } else {
                 inline_variant.unwrap_or("")
             };
-            XkbLayoutSlot {
+            Some(XkbLayoutSlot {
                 code: base_code.to_owned(),
                 variant: resolved_variant.to_owned(),
-            }
+            })
         })
         .collect()
 }
@@ -408,7 +429,7 @@ impl XkbRuntimeState {
 
     /// Live-reconfigures Smithay's [`KeyboardHandle`] with `cfg`, updating the XKB keymap and
     /// key repeat parameters (`wl_keyboard::keymap` and `wl_keyboard::repeat_info`), preserving
-    /// the previous active layout index when still in range (clamping to `0` otherwise).
+    /// the previous live active layout index when still in range (clamping to `0` otherwise).
     ///
     /// On XKB compilation failure, leaves the previous keymap, repeat parameters, and cached
     /// snapshot untouched.
@@ -421,6 +442,10 @@ impl XkbRuntimeState {
         keyboard: &KeyboardHandle<KylverState>,
         cfg: &KeyboardConfig,
     ) -> anyhow::Result<KeyboardLayoutSnapshot> {
+        if state.core.is_locked() {
+            state.sync_lock_keyboard_focus();
+        }
+
         let normalized = normalize_keyboard_config(cfg.clone());
         let options = (!normalized.options.is_empty()).then(|| normalized.options.clone());
         let xkb_config = XkbConfig {
@@ -431,7 +456,8 @@ impl XkbRuntimeState {
             options,
         };
 
-        let prev_active = self.snapshot.active_index;
+        let (_, live_active) = Self::read_live_xkb_layouts(state, keyboard);
+        let prev_active = live_active.0;
         keyboard.set_xkb_config(state, xkb_config).map_err(|err| {
             anyhow::anyhow!(
                 "failed to compile XKB keymap (rules={:?}, model={:?}, layout={:?}, variant={:?}, options={:?}): {err}",
@@ -488,6 +514,10 @@ impl XkbRuntimeState {
         keyboard: &KeyboardHandle<KylverState>,
         delta: i32,
     ) -> KeyboardLayoutSnapshot {
+        if state.core.is_locked() {
+            state.sync_lock_keyboard_focus();
+        }
+
         let (keymap_names, next_index) = keyboard.with_xkb_state(state, |mut ctx| {
             let (names, current_index) = {
                 let xkb = ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
@@ -527,6 +557,10 @@ impl XkbRuntimeState {
         keyboard: &KeyboardHandle<KylverState>,
         index: u32,
     ) -> Result<KeyboardLayoutSnapshot, String> {
+        if state.core.is_locked() {
+            state.sync_lock_keyboard_focus();
+        }
+
         let result = keyboard.with_xkb_state(state, |mut ctx| {
             let names = {
                 let xkb = ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
@@ -712,8 +746,12 @@ impl XkbRuntimeState {
 
     /// Drains all held hardware keycodes before suspending input (`SessionEvent::PauseSession`),
     /// synthesizes `KeyState::Released` for every held key through `keyboard.input(...)`, clears
-    /// depressed/latched modifier state on `state.modifiers`, and preserves the active XKB locked
-    /// layout group.
+    /// any remaining depressed/latched modifier bits in Smithay's internal `xkb::State` (while
+    /// preserving locked CapsLock/NumLock and the active XKB locked layout group), and syncs
+    /// `state.modifiers` from the live keyboard state.
+    ///
+    /// While the session is locked, enforces exclusive lock-surface focus gating so pre-lock
+    /// clients never receive synthetic key or modifier events.
     ///
     /// Returns the number of synthesized key-release events.
     pub fn reset_pressed_keys_for_pause(
@@ -723,6 +761,11 @@ impl XkbRuntimeState {
         serial: Serial,
         time_ms: u32,
     ) -> usize {
+        if state.core.is_locked() {
+            state.sync_lock_keyboard_focus();
+        }
+        let allow_focus_delivery = Self::allow_focus_delivery(state, keyboard);
+
         let (keymap_names, live_layout) = Self::read_live_xkb_layouts(state, keyboard);
         let preserved_group = if u32::try_from(keymap_names.len())
             .is_ok_and(|count| count > 0 && live_layout.0 < count)
@@ -747,36 +790,56 @@ impl XkbRuntimeState {
 
         let released_count = keys_to_release.len();
         for code in keys_to_release {
+            let release_serial = SERIAL_COUNTER.next_serial();
             let _ = keyboard.input::<(), _>(
                 state,
                 code,
                 KeyState::Released,
-                serial,
+                release_serial,
                 time_ms,
                 |state, modifiers, _| {
                     state.modifiers = *modifiers;
-                    FilterResult::Forward
+                    if allow_focus_delivery {
+                        FilterResult::Forward
+                    } else {
+                        FilterResult::Intercept(())
+                    }
                 },
             );
+        }
+
+        let current_mods = keyboard.modifier_state();
+        let forced_mod_clear = current_mods.serialized.depressed != 0
+            || current_mods.serialized.latched != 0
+            || current_mods.ctrl
+            || current_mods.alt
+            || current_mods.shift
+            || current_mods.logo
+            || current_mods.iso_level3_shift
+            || current_mods.iso_level5_shift;
+
+        if forced_mod_clear {
+            let _ = keyboard.set_modifier_state(ModifiersState {
+                caps_lock: current_mods.caps_lock,
+                num_lock: current_mods.num_lock,
+                ..ModifiersState::default()
+            });
         }
 
         keyboard.with_xkb_state(state, |mut ctx| {
             ctx.set_layout(Layout(preserved_group));
         });
 
-        let mut cleared = keyboard.modifier_state();
-        cleared.ctrl = false;
-        cleared.alt = false;
-        cleared.shift = false;
-        cleared.logo = false;
-        cleared.caps_lock = false;
-        cleared.num_lock = false;
-        cleared.iso_level3_shift = false;
-        cleared.iso_level5_shift = false;
-        cleared.serialized.depressed = 0;
-        cleared.serialized.latched = 0;
-        cleared.serialized.layout_effective = preserved_group;
-        state.modifiers = cleared;
+        state.modifiers = keyboard.modifier_state();
+
+        if forced_mod_clear
+            && preserved_group == 0
+            && allow_focus_delivery
+            && let Some(focus) = keyboard.current_focus()
+        {
+            let seat = state.seat.clone();
+            KeyboardTarget::modifiers(&focus, &seat, state, state.modifiers, serial);
+        }
 
         if !keymap_names.is_empty() {
             self.snapshot =
@@ -789,8 +852,9 @@ impl XkbRuntimeState {
     }
 
     /// Defensively verifies clean keyboard state on VT resume (`SessionEvent::ActivateSession`):
-    /// clears any stray tracked keys, zeroes depressed/latched modifiers while preserving the
-    /// active XKB locked layout group, and broadcasts current modifiers to the focused surface.
+    /// clears any stray tracked keys, zeroes depressed/latched modifiers in Smithay's XKB state
+    /// while preserving locked CapsLock/NumLock and the active XKB locked layout group, and
+    /// broadcasts current modifiers to the focused surface when delivery is permitted.
     pub fn verify_clean_on_resume(
         &mut self,
         state: &mut KylverState,
@@ -798,12 +862,25 @@ impl XkbRuntimeState {
         serial: Serial,
         time_ms: u32,
     ) {
+        if state.core.is_locked() {
+            state.sync_lock_keyboard_focus();
+        }
         let _ = self.reset_pressed_keys_for_pause(state, keyboard, serial, time_ms);
 
-        if let Some(focus) = keyboard.current_focus() {
+        if Self::allow_focus_delivery(state, keyboard)
+            && let Some(focus) = keyboard.current_focus()
+        {
             let seat = state.seat.clone();
             KeyboardTarget::modifiers(&focus, &seat, state, state.modifiers, serial);
         }
+    }
+
+    /// Returns `true` when synthetic key or modifier delivery to the currently focused surface is
+    /// permitted (unlocked session, or focused exclusively on an active `ext-session-lock-v1`
+    /// lock surface while locked).
+    fn allow_focus_delivery(state: &KylverState, keyboard: &KeyboardHandle<KylverState>) -> bool {
+        !state.core.is_locked()
+            || matches!(keyboard.current_focus(), Some(FocusTarget::LockSurface(_)))
     }
 
     /// Reads live XKB layout names and the active layout index from Smithay's [`KeyboardHandle`].
@@ -827,11 +904,11 @@ impl XkbRuntimeState {
 mod tests {
     use std::{os::unix::net::UnixStream, sync::Arc};
 
-    use kylver_core::Size;
+    use kylver_core::{Action, Size};
     use kylver_tokens::{MAX_REPEAT_DELAY_MS, MAX_REPEAT_RATE, MIN_REPEAT_DELAY_MS};
     use smithay::{
         backend::input::{KeyState, Keycode},
-        input::keyboard::{FilterResult, Layout},
+        input::keyboard::{FilterResult, Layout, ModifiersState},
         reexports::wayland_server::Display,
         utils::{SERIAL_COUNTER, Serial},
     };
@@ -850,6 +927,8 @@ mod tests {
     const XKB_KEY_LEFTCTRL: Keycode = Keycode::new(29 + 8);
     /// Linux evdev keycode `KEY_LEFTALT` (56) + XKB offset (8).
     const XKB_KEY_LEFTALT: Keycode = Keycode::new(56 + 8);
+    /// Linux evdev keycode `KEY_CAPSLOCK` (58) + XKB offset (8).
+    const XKB_KEY_CAPSLOCK: Keycode = Keycode::new(58 + 8);
     /// Linux evdev keycode `KEY_F2` (60) + XKB offset (8).
     const XKB_KEY_F2: Keycode = Keycode::new(60 + 8);
 
@@ -1636,5 +1715,465 @@ mod tests {
         assert!(!empty_runtime.snapshot().layouts.is_empty());
         assert_eq!(empty_runtime.active_layout_index(), 0);
         assert!(!empty_runtime.snapshot().active_short_code.is_empty());
+    }
+
+    #[test]
+    fn pause_reset_clears_stuck_internal_xkb_modifiers_without_pressed_keys_and_preserves_group() {
+        let (_display, mut state) = new_test_state();
+        let keyboard = state.keyboard.clone();
+        let mut xkb_runtime = XkbRuntimeState::new(KeyboardConfig::default());
+
+        let cfg = KeyboardConfig {
+            layout: "us,de".to_owned(),
+            ..KeyboardConfig::default()
+        };
+        let _ = xkb_runtime
+            .apply_keyboard_config(&mut state, &keyboard, &cfg)
+            .expect("apply us,de");
+        let _ = xkb_runtime
+            .set_layout_index(&mut state, &keyboard, 1)
+            .expect("activate de at group 1");
+
+        // Inject stuck Shift + Ctrl directly into Smithay's internal xkb::State with ZERO
+        // tracked pressed keys, then restore group 1 so both Shift/Ctrl and group 1 are live.
+        let _ = keyboard.set_modifier_state(ModifiersState {
+            shift: true,
+            ctrl: true,
+            ..ModifiersState::default()
+        });
+        keyboard.with_xkb_state(&mut state, |mut ctx| ctx.set_layout(Layout(1)));
+        state.modifiers = keyboard.modifier_state();
+
+        assert!(xkb_runtime.pressed_keycodes().is_empty());
+        assert!(keyboard.pressed_keys().is_empty());
+        assert!(keyboard.modifier_state().shift);
+        assert!(keyboard.modifier_state().ctrl);
+        assert_eq!(keyboard.modifier_state().serialized.layout_effective, 1);
+        // Before pause reset, stuck Shift turns German KEY_Y ('z') into uppercase 'Z'.
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('Z')
+        );
+
+        let released = xkb_runtime.reset_pressed_keys_for_pause(
+            &mut state,
+            &keyboard,
+            SERIAL_COUNTER.next_serial(),
+            300,
+        );
+        assert_eq!(released, 0);
+
+        let kbd_mods = keyboard.modifier_state();
+        assert!(!state.modifiers.shift);
+        assert!(!state.modifiers.ctrl);
+        assert!(!kbd_mods.shift);
+        assert!(!kbd_mods.ctrl);
+        assert_eq!(state.modifiers.serialized.depressed, 0);
+        assert_eq!(state.modifiers.serialized.latched, 0);
+        assert_eq!(kbd_mods.serialized.depressed, 0);
+        assert_eq!(kbd_mods.serialized.latched, 0);
+        assert_eq!(state.modifiers.serialized.layout_effective, 1);
+        assert_eq!(kbd_mods.serialized.layout_effective, 1);
+        assert_eq!(state.modifiers, kbd_mods);
+
+        // Subsequent key translation must no longer be shifted AND must stay on German ('z').
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('z')
+        );
+    }
+
+    #[test]
+    fn pause_and_resume_preserve_caps_lock_consistency_across_state_and_smithay() {
+        let (_display, mut state) = new_test_state();
+        let keyboard = state.keyboard.clone();
+        let mut xkb_runtime = XkbRuntimeState::new(KeyboardConfig::default());
+
+        let cfg = KeyboardConfig {
+            layout: "us,de".to_owned(),
+            ..KeyboardConfig::default()
+        };
+        let _ = xkb_runtime
+            .apply_keyboard_config(&mut state, &keyboard, &cfg)
+            .expect("apply us,de");
+        let _ = xkb_runtime
+            .set_layout_index(&mut state, &keyboard, 1)
+            .expect("activate de at group 1");
+
+        // Toggle CapsLock ON via real key press + release.
+        for (key_state, time) in [(KeyState::Pressed, 10), (KeyState::Released, 11)] {
+            xkb_runtime.record_key_transition(XKB_KEY_CAPSLOCK, key_state);
+            let _ = keyboard.input::<(), _>(
+                &mut state,
+                XKB_KEY_CAPSLOCK,
+                key_state,
+                SERIAL_COUNTER.next_serial(),
+                time,
+                |state, modifiers, _| {
+                    state.modifiers = *modifiers;
+                    FilterResult::Forward
+                },
+            );
+        }
+        assert!(state.modifiers.caps_lock);
+        assert_ne!(state.modifiers.serialized.locked, 0);
+        let locked_mask_before = state.modifiers.serialized.locked;
+
+        // Also hold Ctrl+Alt and inject a lingering Alt modifier to exercise both paths.
+        for (idx, code) in [XKB_KEY_LEFTCTRL, XKB_KEY_LEFTALT].into_iter().enumerate() {
+            xkb_runtime.record_key_transition(code, KeyState::Pressed);
+            let _ = keyboard.input::<(), _>(
+                &mut state,
+                code,
+                KeyState::Pressed,
+                SERIAL_COUNTER.next_serial(),
+                u32::try_from(20 + idx).expect("small time"),
+                |state, modifiers, _| {
+                    state.modifiers = *modifiers;
+                    FilterResult::Forward
+                },
+            );
+        }
+
+        let released = xkb_runtime.reset_pressed_keys_for_pause(
+            &mut state,
+            &keyboard,
+            SERIAL_COUNTER.next_serial(),
+            100,
+        );
+        assert_eq!(released, 2);
+
+        let kbd_mods = keyboard.modifier_state();
+        assert!(!state.modifiers.ctrl);
+        assert!(!state.modifiers.alt);
+        assert!(state.modifiers.caps_lock);
+        assert!(kbd_mods.caps_lock);
+        assert_eq!(state.modifiers.serialized.locked, locked_mask_before);
+        assert_eq!(kbd_mods.serialized.locked, locked_mask_before);
+        assert_eq!(state.modifiers.serialized.layout_effective, 1);
+        assert_eq!(state.modifiers, kbd_mods);
+
+        // Also test CapsLock preservation when forced_mod_clear fires with empty pressed keys.
+        let _ = keyboard.set_modifier_state(ModifiersState {
+            ctrl: true,
+            caps_lock: true,
+            ..ModifiersState::default()
+        });
+        keyboard.with_xkb_state(&mut state, |mut ctx| ctx.set_layout(Layout(1)));
+
+        xkb_runtime.verify_clean_on_resume(
+            &mut state,
+            &keyboard,
+            SERIAL_COUNTER.next_serial(),
+            200,
+        );
+        let kbd_mods_after = keyboard.modifier_state();
+        assert!(!state.modifiers.ctrl);
+        assert!(state.modifiers.caps_lock);
+        assert!(kbd_mods_after.caps_lock);
+        assert_eq!(state.modifiers.serialized.locked, locked_mask_before);
+        assert_eq!(kbd_mods_after.serialized.locked, locked_mask_before);
+        assert_eq!(state.modifiers.serialized.layout_effective, 1);
+        assert_eq!(state.modifiers, kbd_mods_after);
+    }
+
+    #[test]
+    fn verify_clean_on_resume_leaks_zero_key_or_modifier_events_to_prelock_client_when_locked() {
+        #[derive(Default)]
+        struct PreLockClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            keyboard: Option<wl_keyboard::WlKeyboard>,
+            key_events: usize,
+            modifiers_events: usize,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for PreLockClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for PreLockClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for PreLockClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for PreLockClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for PreLockClient {
+            fn event(
+                _: &mut Self,
+                xdg_surf: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg_surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for PreLockClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_seat::WlSeat, ()> for PreLockClient {
+            fn event(
+                state: &mut Self,
+                seat: &wl_seat::WlSeat,
+                event: wl_seat::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if matches!(event, wl_seat::Event::Capabilities { .. }) && state.keyboard.is_none()
+                {
+                    state.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            }
+        }
+        impl Dispatch<wl_keyboard::WlKeyboard, ()> for PreLockClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_keyboard::WlKeyboard,
+                event: wl_keyboard::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    wl_keyboard::Event::Key { .. } => state.key_events += 1,
+                    wl_keyboard::Event::Modifiers { .. } => state.modifiers_events += 1,
+                    _ => {}
+                }
+            }
+        }
+
+        let (mut display, mut state) = new_test_state();
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect client");
+        let mut queue = conn.new_event_queue::<PreLockClient>();
+        let qh = queue.handle();
+        let mut client = PreLockClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<PreLockClient>,
+                    client: &mut PreLockClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor bound");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base bound");
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let keyboard = state.keyboard.clone();
+        assert!(keyboard.current_focus().is_some());
+
+        let mut xkb_runtime =
+            XkbRuntimeState::from_keyboard_handle(&keyboard, KeyboardConfig::default());
+        let cfg = KeyboardConfig {
+            layout: "us,de".to_owned(),
+            ..KeyboardConfig::default()
+        };
+        let _ = xkb_runtime
+            .apply_keyboard_config(&mut state, &keyboard, &cfg)
+            .expect("apply us,de");
+
+        // Hold a key and lock the session (with no lock surface yet).
+        xkb_runtime.record_key_transition(XKB_KEY_LEFTCTRL, KeyState::Pressed);
+        let _ = keyboard.input::<(), _>(
+            &mut state,
+            XKB_KEY_LEFTCTRL,
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            10,
+            |state, modifiers, _| {
+                state.modifiers = *modifiers;
+                FilterResult::Forward
+            },
+        );
+        state.dispatch(Action::LockSession);
+        assert!(state.core.is_locked());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        // Snapshot counts AFTER locking so any events from verify_clean_on_resume are isolated.
+        let key_events_before = client.key_events;
+        let mod_events_before = client.modifiers_events;
+
+        // Also inject a stuck modifier on group 0 to test forced_mod_clear + resume broadcast path.
+        let _ = keyboard.set_modifier_state(ModifiersState {
+            alt: true,
+            ..ModifiersState::default()
+        });
+        xkb_runtime.verify_clean_on_resume(&mut state, &keyboard, Serial::from(77), 600);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert_eq!(
+            client.key_events, key_events_before,
+            "locked verify_clean_on_resume must deliver ZERO wl_keyboard::key events to pre-lock client"
+        );
+        assert_eq!(
+            client.modifiers_events, mod_events_before,
+            "locked verify_clean_on_resume must deliver ZERO wl_keyboard::modifiers events to pre-lock client"
+        );
+        assert!(!state.modifiers.ctrl);
+        assert!(!state.modifiers.alt);
+        assert!(xkb_runtime.pressed_keycodes().is_empty());
+    }
+
+    #[test]
+    fn empty_middle_layout_slot_keeps_positional_variants_strictly_aligned() {
+        let slots = parse_layout_slots("us, , de, ", ", , nodeadkeys, ");
+        assert_eq!(
+            slots,
+            vec![
+                XkbLayoutSlot {
+                    code: "us".to_owned(),
+                    variant: String::new(),
+                },
+                XkbLayoutSlot {
+                    code: "de".to_owned(),
+                    variant: "nodeadkeys".to_owned(),
+                },
+            ]
+        );
+
+        let cfg = normalize_keyboard_config(KeyboardConfig {
+            layout: "us, , de, ".to_owned(),
+            variant: ", , nodeadkeys, ".to_owned(),
+            ..KeyboardConfig::default()
+        });
+        assert_eq!(cfg.layout, "us,de");
+        assert_eq!(cfg.variant, ",nodeadkeys");
+
+        let trimmed_trailing = normalize_keyboard_config(KeyboardConfig {
+            layout: "us, de".to_owned(),
+            variant: "intl, , ".to_owned(),
+            ..KeyboardConfig::default()
+        });
+        assert_eq!(trimmed_trailing.layout, "us,de");
+        assert_eq!(trimmed_trailing.variant, "intl");
+    }
+
+    #[test]
+    fn apply_keyboard_config_preserves_live_native_xkb_group_even_when_snapshot_stale() {
+        let (_display, mut state) = new_test_state();
+        let keyboard = state.keyboard.clone();
+        let mut xkb_runtime = XkbRuntimeState::new(KeyboardConfig::default());
+
+        let cfg = KeyboardConfig {
+            layout: "us,de".to_owned(),
+            ..KeyboardConfig::default()
+        };
+        let _ = xkb_runtime
+            .apply_keyboard_config(&mut state, &keyboard, &cfg)
+            .expect("apply us,de");
+        assert_eq!(xkb_runtime.active_layout_index(), 0);
+
+        // Simulate a native XKB group toggle (e.g. grp:win_space_toggle) directly in Smithay
+        // without updating xkb_runtime.snapshot first.
+        keyboard.with_xkb_state(&mut state, |mut ctx| ctx.set_layout(Layout(1)));
+        assert_eq!(xkb_runtime.active_layout_index(), 0);
+
+        // Reloading config must read live XKB active group (1) instead of stale cached 0.
+        let reloaded = KeyboardConfig {
+            layout: "us,de,fr".to_owned(),
+            repeat_rate: 40,
+            ..KeyboardConfig::default()
+        };
+        let snap = xkb_runtime
+            .apply_keyboard_config(&mut state, &keyboard, &reloaded)
+            .expect("reload us,de,fr");
+        assert_eq!(snap.active_index, 1);
+        assert_eq!(snap.active_short_code, "DE");
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('z')
+        );
     }
 }
