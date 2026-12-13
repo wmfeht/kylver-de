@@ -1671,6 +1671,7 @@ fn is_ssd_pointer_obstructed(state: &KylverState) -> bool {
         || state.core.active_grab().is_some()
         || state.has_popup_grab()
         || state.dnd_active
+        || state.has_active_pointer_constraint()
     {
         return true;
     }

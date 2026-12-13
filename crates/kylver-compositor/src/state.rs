@@ -6671,7 +6671,7 @@ impl KylverState {
             return;
         }
 
-        if self.is_pointer_locked() {
+        if self.has_active_pointer_constraint() {
             let utime = u64::from(time_msec) * 1_000;
             let _ = self.apply_relative_pointer_motion(delta, delta, time_msec, utime);
             return;
@@ -6887,7 +6887,13 @@ impl KylverState {
 
     /// Refreshes pointer focus (or active `DnDGrab` target surface) at the current pointer
     /// coordinates without moving the cursor (used after DnD drops and cross-workspace drags).
+    ///
+    /// No-ops while an active pointer lock or confinement is held so unrelated panel/output
+    /// refreshes never emit `wl_pointer.motion` or steal focus from the constrained surface.
     pub fn refresh_pointer_focus(&mut self, time_msec: u32) {
+        if self.has_active_pointer_constraint() {
+            return;
+        }
         let serial = SERIAL_COUNTER.next_serial();
         let under = self.surface_under_pointer();
         let pointer = self.pointer.clone();
@@ -7038,9 +7044,10 @@ impl KylverState {
             return;
         }
 
-        // When an xdg_popup or DnD grab is active, deliver button events directly to Smithay's
-        // grab without starting window move/resize grabs or stealing focus mid-drag.
-        if !self.pointer.is_grabbed() {
+        // When an xdg_popup, DnD grab, or active pointer lock/confinement is active, deliver
+        // button events directly to the current pointer focus without starting window move/resize
+        // grabs or stealing focus via hit-testing at `pointer_location`.
+        if !self.pointer.is_grabbed() && !self.has_active_pointer_constraint() {
             if state == ButtonState::Pressed {
                 self.sync_pointer_output_focus(self.pointer_location);
             }
@@ -7127,6 +7134,29 @@ impl KylverState {
                     }
                 }
             }
+
+            // If pointer focus is stale relative to the surface currently under `pointer_location`
+            // (for example right after a locked pointer is destroyed following a
+            // `set_cursor_position_hint` over an overlapping window), synchronize pointer focus
+            // before delivering the press so the clicked surface receives the event.
+            if state == ButtonState::Pressed {
+                let under = self.surface_under_pointer();
+                if self.pointer.current_focus().as_ref() != under.as_ref().map(|(target, _)| target)
+                {
+                    let enter_serial = SERIAL_COUNTER.next_serial();
+                    let pointer = self.pointer.clone();
+                    pointer.motion(
+                        self,
+                        under,
+                        &MotionEvent {
+                            location: self.pointer_location,
+                            serial: enter_serial,
+                            time: time_msec,
+                        },
+                    );
+                    pointer.frame(self);
+                }
+            }
         }
 
         let target_client = (state == ButtonState::Pressed)
@@ -7137,19 +7167,20 @@ impl KylverState {
             })
             .flatten();
         let was_dnd = self.dnd_active;
+        let button_serial = SERIAL_COUNTER.next_serial();
         let pointer = self.pointer.clone();
         pointer.button(
             self,
             &ButtonEvent {
                 button,
                 state,
-                serial,
+                serial: button_serial,
                 time: time_msec,
             },
         );
         pointer.frame(self);
         if let Some(client_id) = target_client {
-            self.record_input_serial(serial, client_id, Instant::now());
+            self.record_input_serial(button_serial, client_id, Instant::now());
         }
 
         // Immediately snap normal pointer focus onto the drop target after a DnD release so hover
@@ -10471,6 +10502,7 @@ impl PointerConstraintsHandler for KylverState {
             .is_some_and(|wl| wl == *surface);
 
         if !currently_focused
+            && !self.has_active_pointer_constraint()
             && let Some((target, origin)) = self.surface_under_pointer()
             && target.wl_surface().is_some_and(|wl| wl.as_ref() == surface)
         {
@@ -10518,14 +10550,30 @@ impl PointerConstraintsHandler for KylverState {
         pointer: &PointerHandle<Self>,
         location: Point<f64, Logical>,
     ) {
-        if self.core.is_locked() {
+        if self.core.is_locked() || !location.x.is_finite() || !location.y.is_finite() {
             return;
         }
-        let active = with_pointer_constraint(surface, pointer, |constraint| {
-            constraint.is_some_and(|c| c.is_active())
+        let focused = pointer
+            .current_focus()
+            .and_then(|f| f.wl_surface().map(std::borrow::Cow::into_owned))
+            .is_some_and(|wl| wl == *surface);
+        if !focused {
+            return;
+        }
+        let active_lock = with_pointer_constraint(surface, pointer, |constraint| {
+            matches!(
+                constraint.as_deref(),
+                Some(PointerConstraint::Locked(_))
+                    if constraint.as_ref().is_some_and(|c| c.is_active())
+            )
         });
-        if active && let Some(bounds) = self.surface_bounds_for_wl(surface) {
-            self.pointer_location = self.clamp_pointer(bounds.loc + location);
+        if active_lock && let Some(bounds) = self.surface_bounds_for_wl(surface) {
+            let local_x = location.x.clamp(0.0, (bounds.size.w - 1.0).max(0.0));
+            let local_y = location.y.clamp(0.0, (bounds.size.h - 1.0).max(0.0));
+            let next = self.clamp_pointer((bounds.loc.x + local_x, bounds.loc.y + local_y).into());
+            self.pointer_location = next;
+            pointer.set_location(next);
+            self.sync_image_copy_cursors();
             self.needs_redraw = true;
         }
     }
@@ -19054,6 +19102,291 @@ mod tests {
         assert!(
             !state.is_key_suppressed(f2_code),
             "reset_input_state_for_session_pause must clear suppressed_keys"
+        );
+    }
+
+    #[test]
+    fn active_pointer_lock_blocks_ssd_stealing_refresh_focus_and_clamps_out_of_bounds_hint() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{wl_compositor, wl_pointer, wl_registry, wl_seat, wl_surface},
+        };
+        use wayland_protocols::{
+            wp::pointer_constraints::zv1::client::{
+                zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+            },
+            xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+        };
+
+        #[derive(Default)]
+        struct LockTestClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+            pointer: Option<wl_pointer::WlPointer>,
+            locked: bool,
+            unlocks: usize,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for LockTestClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat = Some(reg.bind(name, version.min(7), qh, ()));
+                        }
+                        "zwp_pointer_constraints_v1" => {
+                            state.constraints = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for LockTestClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for LockTestClient {
+            fn event(
+                state: &mut Self,
+                _: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
+                ev: zwp_locked_pointer_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    zwp_locked_pointer_v1::Event::Locked => state.locked = true,
+                    zwp_locked_pointer_v1::Event::Unlocked => {
+                        state.locked = false;
+                        state.unlocks += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        wayland_client::delegate_noop!(LockTestClient: ignore wl_compositor::WlCompositor);
+        wayland_client::delegate_noop!(LockTestClient: ignore wl_surface::WlSurface);
+        wayland_client::delegate_noop!(LockTestClient: ignore xdg_wm_base::XdgWmBase);
+        wayland_client::delegate_noop!(LockTestClient: ignore xdg_toplevel::XdgToplevel);
+        wayland_client::delegate_noop!(LockTestClient: ignore wl_seat::WlSeat);
+        wayland_client::delegate_noop!(LockTestClient: ignore wl_pointer::WlPointer);
+        wayland_client::delegate_noop!(
+            LockTestClient: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1
+        );
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<LockTestClient>,
+                    cli: &mut LockTestClient| {
+            for _ in 0..8 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cli);
+            }
+        };
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-pointer-lock-ssd-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (s_sock, c_sock) = UnixStream::pair().expect("unix pair");
+        let _ = s_sock.set_nonblocking(true);
+        let _ = c_sock.set_nonblocking(true);
+        display
+            .handle()
+            .insert_client(s_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(c_sock).expect("client connection");
+        let mut eq = conn.new_event_queue::<LockTestClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut cli = LockTestClient::default();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        cli.pointer = Some(cli.seat.as_ref().expect("wl_seat").get_pointer(&qh, ()));
+        let surf_a = cli
+            .compositor
+            .as_ref()
+            .expect("wl_compositor")
+            .create_surface(&qh, ());
+        let xdg_a = cli
+            .wm_base
+            .as_ref()
+            .expect("xdg_wm_base")
+            .get_xdg_surface(&surf_a, &qh, ());
+        let _top_a = xdg_a.get_toplevel(&qh, ());
+        surf_a.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        surf_a.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        let win_a = *state.core.window_order().first().expect("window A mapped");
+        // Add floating window B overlapping A with a standard floating SSD titlebar.
+        let win_b = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: win_b });
+        state.dispatch(Action::SetFloatingRect {
+            id: win_b,
+            rect: kylver_core::Rect::new(400.0, 150.0, 400.0, 300.0),
+        });
+        state.dispatch(Action::FocusWindow { id: win_a });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        // Move pointer into uncovered A and lock pointer on A.
+        state.apply_pointer_motion((50.0, 50.0).into(), 10);
+        let locked_ptr = cli
+            .constraints
+            .as_ref()
+            .expect("pointer constraints")
+            .lock_pointer(
+                &surf_a,
+                cli.pointer.as_ref().expect("wl_pointer"),
+                None,
+                zwp_pointer_constraints_v1::Lifetime::Persistent,
+                &qh,
+                (),
+            );
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(cli.locked && state.is_pointer_locked());
+
+        // Hint directly onto floating B's SSD titlebar region (y = 150 + 14 = 164).
+        let a_bounds = state.visual_pose(win_a).expect("pose A").rect;
+        let titlebar_x = 600.0_f64;
+        let titlebar_y = 164.0_f64;
+        locked_ptr.set_cursor_position_hint(
+            titlebar_x - f64::from(a_bounds.x),
+            titlebar_y - f64::from(a_bounds.y),
+        );
+        surf_a.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        // SSD hit-testing, routing, and hover fast-path updates must all yield None / Miss while
+        // pointer lock is active (both over B's titlebar and inside A's client area).
+        let mut ssd_hover = crate::ssd_input::SsdHoverState::new();
+        assert_eq!(
+            crate::ssd_input::hit_test_windows_ssd(&state, titlebar_x as f32, titlebar_y as f32),
+            None,
+            "SSD hit-test must return None while a pointer lock is active"
+        );
+        assert_eq!(
+            crate::ssd_input::route_ssd_button_press(
+                &state,
+                titlebar_x as f32,
+                titlebar_y as f32,
+                true
+            ),
+            crate::ssd_input::SsdPointerOutcome::Miss,
+            "SSD button routing must NOT steal clicks while a pointer lock is active"
+        );
+        // Pre-seed hover state on A's client area so `update_from_pointer` enters the fast path;
+        // while locked, it must clear back to `(None, None)` instead of returning `ClientArea`.
+        ssd_hover.update(Some((win_a, kylver_ssd::SsdHitZone::ClientArea)));
+        assert!(
+            ssd_hover.update_from_pointer(&state, 50.0, 50.0),
+            "SsdHoverState::update_from_pointer must clear pre-existing client-area hover while locked"
+        );
+        assert_eq!(
+            ssd_hover.hovered(),
+            (None, None),
+            "SsdHoverState must remain cleared on fast-path coordinates while pointer lock is active"
+        );
+        assert!(
+            !ssd_hover.update_from_pointer(&state, titlebar_x as f32, titlebar_y as f32),
+            "SsdHoverState must stay cleared over B's titlebar while locked"
+        );
+        assert_eq!(ssd_hover.hovered(), (None, None));
+
+        // Unrelated `refresh_pointer_focus` must NOT break the lock or change focus to B.
+        state.refresh_pointer_focus(20);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            state.is_pointer_locked() && cli.locked && cli.unlocks == 0,
+            "refresh_pointer_focus must preserve active pointer lock"
+        );
+
+        // Out-of-bounds cursor_position_hint must be clamped within A's surface bounds.
+        locked_ptr.set_cursor_position_hint(99_999.0, -500.0);
+        surf_a.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            state.pointer_location.x <= f64::from(a_bounds.x + a_bounds.width)
+                && state.pointer_location.y >= f64::from(a_bounds.y),
+            "out-of-bounds cursor_position_hint must clamp to locking surface bounds: {:?} vs {:?}",
+            state.pointer_location,
+            a_bounds
+        );
+
+        // After destroying the lock, SSD hit-testing and hover on B's titlebar work normally again.
+        locked_ptr.destroy();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(!state.has_active_pointer_constraint());
+        assert!(
+            ssd_hover.update_from_pointer(&state, titlebar_x as f32, titlebar_y as f32),
+            "SsdHoverState must resume tracking B's titlebar once unlocked"
+        );
+        assert_eq!(ssd_hover.window_id(), Some(win_b));
+        assert!(
+            matches!(
+                crate::ssd_input::route_ssd_button_press(
+                    &state,
+                    titlebar_x as f32,
+                    titlebar_y as f32,
+                    true
+                ),
+                crate::ssd_input::SsdPointerOutcome::HandledAction { window_id, .. }
+                    if window_id == win_b
+            ),
+            "SSD titlebar click on floating B must work normally once pointer lock is released"
         );
     }
 }

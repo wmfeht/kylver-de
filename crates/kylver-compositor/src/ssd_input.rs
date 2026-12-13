@@ -485,7 +485,7 @@ pub fn hit_test_windows_ssd_with_policy(
     point_y: f32,
     policy: SsdNegotiationPolicy,
 ) -> Option<(WindowId, SsdHitZone)> {
-    if state.core.is_overview_active() {
+    if state.core.is_overview_active() || state.has_active_pointer_constraint() {
         return None;
     }
     let hit = topmost_window_at_point(state, point_x, point_y)?;
@@ -815,6 +815,7 @@ fn try_fast_client_area_window(
         || state.core.active_grab().is_some()
         || state.has_popup_grab()
         || state.dnd_active
+        || state.has_active_pointer_constraint()
         || has_obstructing_panel_at(state, f64::from(point_x), f64::from(point_y))
         || has_override_redirect_at(state, f64::from(point_x), f64::from(point_y))
     {
