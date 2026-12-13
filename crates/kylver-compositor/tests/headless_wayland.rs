@@ -112,6 +112,7 @@ struct TestClient {
     pointer: Option<wl_pointer::WlPointer>,
     data_device: Option<wl_data_device::WlDataDevice>,
     last_button_press_serial: Option<u32>,
+    pointer_motion_count: usize,
     dnd_offers: Vec<String>,
     active_offer: Option<wl_data_offer::WlDataOffer>,
     dnd_entered: bool,
@@ -392,13 +393,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_pointer::Event::Button {
-            serial,
-            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
-            ..
-        } = event
-        {
-            state.last_button_press_serial = Some(serial);
+        match event {
+            wl_pointer::Event::Button {
+                serial,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => {
+                state.last_button_press_serial = Some(serial);
+            }
+            wl_pointer::Event::Motion { .. } => {
+                state.pointer_motion_count += 1;
+            }
+            _ => {}
         }
     }
 }
@@ -3358,4 +3364,78 @@ fn headless_xdg_activation_rejects_untrusted_focus_steal_and_accepts_clicked_cli
         .handle
         .stop()
         .expect("clean xdg_activation shutdown");
+}
+
+#[test]
+fn stalled_client_survives_pointer_motion_burst_without_disconnect() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    state.pointer = Some(
+        state
+            .seat
+            .as_ref()
+            .expect("wl_seat bound")
+            .get_pointer(&qh, ()),
+    );
+
+    let win = ManagedTestWindow::create(1, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win.ack_and_attach(&mut state);
+    queue.roundtrip(&mut state).expect("initial map roundtrip");
+
+    let poses = harness.handle.window_poses().expect("window poses");
+    let pose = poses
+        .first()
+        .expect("mapped window must have a visible pose");
+    let cx = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let cy = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+
+    // Enter the mapped surface first while the client is actively reading.
+    harness
+        .handle
+        .send_pointer_motion(cx, cy)
+        .expect("initial pointer enter");
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after pointer enter");
+    let motions_before_burst = state.pointer_motion_count;
+
+    // Simulate a temporarily stalled client: send a large burst of high-frequency pointer
+    // motion events while the client does not read from its Wayland socket.
+    // With wayland-backend's default 4 KiB per-client outgoing buffer, 15,000 motions
+    // overflow the kernel socket buffer + 4 KiB user buffer and disconnect the client.
+    const BURST_MOTIONS: usize = 15_000;
+    for i in 0..BURST_MOTIONS {
+        let offset = if i % 2 == 0 { 0.0 } else { 1.0 };
+        harness
+            .handle
+            .send_pointer_motion(cx + offset, cy)
+            .expect("send burst pointer motion");
+    }
+
+    // Barrier: wait until the compositor has processed all 15,000 motion events before
+    // the client resumes reading.
+    let _ = harness
+        .handle
+        .compositor_snapshot()
+        .expect("compositor snapshot barrier after motion burst");
+
+    // Client resumes reading; it must still be connected, complete a roundtrip cleanly,
+    // and receive the queued burst of motion events.
+    queue
+        .roundtrip(&mut state)
+        .expect("stalled client must survive 15,000 pointer motions without disconnect");
+    let received_burst_motions = state.pointer_motion_count - motions_before_burst;
+    assert_eq!(
+        received_burst_motions, BURST_MOTIONS,
+        "client must receive all {BURST_MOTIONS} buffered pointer motion events after resuming"
+    );
+
+    win.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
 }
