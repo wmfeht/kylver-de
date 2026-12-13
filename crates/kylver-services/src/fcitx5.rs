@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use zbus::fdo::DBusProxy;
 use zbus::proxy::CacheProperties;
-use zbus::{Connection, Proxy};
+use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
 use crate::ServiceError;
 use crate::fs_watch::{self, WatchGuard, WatchTarget};
@@ -21,6 +23,8 @@ pub const FCITX5_BUS_NAME: &str = "org.fcitx.Fcitx5";
 pub const FCITX5_CONTROLLER_PATH: &str = "/controller";
 /// Fcitx5 controller D-Bus interface name.
 pub const FCITX5_CONTROLLER_INTERFACE: &str = "org.fcitx.Fcitx.Controller1";
+
+type Fcitx5Subscriber = Arc<dyn Fn(&Fcitx5Snapshot) + Send + Sync>;
 
 /// Single input method entry inside a Fcitx5 profile group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +290,8 @@ fn snapshot_from_profile(
 struct Fcitx5ServiceInner {
     profile_path: Option<PathBuf>,
     snapshot: RwLock<Fcitx5Snapshot>,
+    last_ime: Mutex<Option<String>>,
+    subscribers: Mutex<Vec<Fcitx5Subscriber>>,
     connection: Mutex<Option<Connection>>,
     watcher: Mutex<Option<WatchGuard>>,
 }
@@ -304,10 +310,13 @@ impl Fcitx5Service {
             .map(|raw| parse_fcitx5_profile(&raw))
             .unwrap_or_default();
         let initial = snapshot_from_profile(profile, None, false);
+        let initial_ime = initial.is_ime_active.then(|| initial.active_im.clone());
         Self {
             inner: Arc::new(Fcitx5ServiceInner {
                 profile_path: Some(profile_path),
                 snapshot: RwLock::new(initial),
+                last_ime: Mutex::new(initial_ime),
+                subscribers: Mutex::new(Vec::new()),
                 connection: Mutex::new(None),
                 watcher: Mutex::new(None),
             }),
@@ -321,6 +330,8 @@ impl Fcitx5Service {
             inner: Arc::new(Fcitx5ServiceInner {
                 profile_path: None,
                 snapshot: RwLock::new(Fcitx5Snapshot::default()),
+                last_ime: Mutex::new(None),
+                subscribers: Mutex::new(Vec::new()),
                 connection: Mutex::new(None),
                 watcher: Mutex::new(None),
             }),
@@ -332,6 +343,16 @@ impl Fcitx5Service {
     #[must_use]
     pub fn live() -> Self {
         Self::with_profile_path(default_profile_path())
+    }
+
+    /// Registers a subscriber notified whenever the [`Fcitx5Snapshot`] changes due to profile
+    /// reloads, local/offline state transitions, or live D-Bus updates.
+    pub fn subscribe(&self, callback: impl Fn(&Fcitx5Snapshot) + Send + Sync + 'static) {
+        self.inner
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::new(callback));
     }
 
     /// Returns the configured Fcitx5 profile path, if any.
@@ -356,19 +377,33 @@ impl Fcitx5Service {
         let profile = fs::read_to_string(path)
             .map(|raw| parse_fcitx5_profile(&raw))
             .unwrap_or_default();
-        let mut guard = self
-            .inner
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prev_active = (!guard.active_im.is_empty()).then(|| guard.active_im.clone());
-        let next = snapshot_from_profile(profile, prev_active, guard.available);
-        if *guard != next {
-            *guard = next.clone();
-            Some(next)
-        } else {
-            None
+        let updated = {
+            let mut guard = self
+                .inner
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev_active = (!guard.active_im.is_empty()).then(|| guard.active_im.clone());
+            let next = snapshot_from_profile(profile, prev_active, guard.available);
+            if *guard != next {
+                *guard = next.clone();
+                Some(next)
+            } else {
+                None
+            }
+        };
+        if let Some(ref snap) = updated {
+            if snap.is_ime_active {
+                *self
+                    .inner
+                    .last_ime
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(snap.active_im.clone());
+            }
+            self.notify_subscribers(snap);
         }
+        updated
     }
 
     /// Queries the current input method over `org.fcitx.Fcitx5` D-Bus (or returns the cached value
@@ -391,10 +426,12 @@ impl Fcitx5Service {
         self.snapshot().active_im
     }
 
-    /// Invokes `org.fcitx.Fcitx.Controller1.Toggle`, falling back to offline profile cycling.
+    /// Invokes `org.fcitx.Fcitx.Controller1.Toggle`, falling back to deterministic offline IME
+    /// toggling (switching between the active/remembered IME and primary keyboard layout, or
+    /// cycling when only keyboard layouts are configured).
     ///
     /// # Errors
-    /// Returns [`ServiceError`] if neither D-Bus nor profile methods are available.
+    /// Returns [`ServiceError`] if neither D-Bus nor profile input methods are available.
     pub async fn toggle(&self) -> Result<Fcitx5Snapshot, ServiceError> {
         let conn_opt = self
             .inner
@@ -409,7 +446,7 @@ impl Fcitx5Service {
             let _ = self.current_input_method().await;
             return Ok(self.snapshot());
         }
-        self.cycle_local()
+        self.toggle_local()
     }
 
     /// Invokes `NextInputMethod` (falling back to `SetCurrentIM` on the next profile entry or
@@ -448,10 +485,12 @@ impl Fcitx5Service {
         self.cycle_local()
     }
 
-    /// Sets the active input method explicitly via `SetCurrentIM` (or locally when offline).
+    /// Sets the active input method explicitly via `SetCurrentIM` (or locally against the loaded
+    /// profile when offline).
     ///
     /// # Errors
-    /// Returns [`ServiceError::InvalidArgs`] if `im_name` is empty.
+    /// Returns [`ServiceError::InvalidArgs`] if `im_name` is empty or (when offline) not present
+    /// in the configured profile, or [`ServiceError::Dbus`] if the live D-Bus call fails.
     pub async fn set_current_im(&self, im_name: &str) -> Result<Fcitx5Snapshot, ServiceError> {
         let trimmed = im_name.trim();
         if trimmed.is_empty() {
@@ -472,8 +511,22 @@ impl Fcitx5Service {
                 .call_method("SetCurrentIM", &(trimmed,))
                 .await
                 .map_err(|e| ServiceError::Dbus(e.to_string()))?;
+            self.apply_active_im(trimmed.to_owned(), true);
+            return Ok(self.snapshot());
         }
-        self.apply_active_im(trimmed.to_owned(), self.snapshot().available);
+
+        let snap = self.snapshot();
+        let known = snap.input_methods.iter().any(|m| m.name == trimmed)
+            || snap
+                .groups
+                .iter()
+                .any(|g| g.items.iter().any(|m| m.name == trimmed));
+        if !known {
+            return Err(ServiceError::InvalidArgs(format!(
+                "unknown Fcitx5 input method `{trimmed}`"
+            )));
+        }
+        self.apply_active_im(trimmed.to_owned(), snap.available);
         Ok(self.snapshot())
     }
 
@@ -491,7 +544,9 @@ impl Fcitx5Service {
             .take();
     }
 
-    /// Starts the Fcitx5 profile `inotify` watcher and (optionally) session D-Bus polling/updates.
+    /// Starts the Fcitx5 profile `inotify` watcher and (optionally) reactive session D-Bus signal
+    /// listeners (`PropertiesChanged` on `/controller`, `org.fcitx.Fcitx.Controller1` signals, and
+    /// `NameOwnerChanged` for `org.fcitx.Fcitx5`) with automatic 2-second polling fallback.
     pub fn start(
         &self,
         rt: &tokio::runtime::Handle,
@@ -543,17 +598,121 @@ impl Fcitx5Service {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
 
             let Some(proxy) = build_fcitx5_proxy(&conn).await else {
+                service
+                    .inner
+                    .connection
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
                 return;
             };
 
+            let mut owner_stream = match DBusProxy::new(&conn).await {
+                Ok(dbus) => dbus.receive_name_owner_changed().await.ok(),
+                Err(_) => None,
+            };
+            let mut props_stream = match MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .interface("org.freedesktop.DBus.Properties")
+                .and_then(|b| b.member("PropertiesChanged"))
+                .and_then(|b| b.path(FCITX5_CONTROLLER_PATH))
+            {
+                Ok(builder) => MessageStream::for_match_rule(builder.build(), &conn, Some(32))
+                    .await
+                    .ok(),
+                Err(_) => None,
+            };
+            let mut controller_stream = match MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .interface(FCITX5_CONTROLLER_INTERFACE)
+            {
+                Ok(builder) => MessageStream::for_match_rule(builder.build(), &conn, Some(32))
+                    .await
+                    .ok(),
+                Err(_) => None,
+            };
+
+            refresh_fcitx5_from_dbus(&service, &proxy, &on_change).await;
+
+            let mut poll_interval = tokio::time::interval(Duration::from_secs(2));
+            poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume the immediate first tick because we just refreshed above.
+            poll_interval.tick().await;
+
             while running.load(Ordering::Acquire) {
-                if let Ok(reply) = proxy.call_method("CurrentInputMethod", &()).await
-                    && let Ok(im) = reply.body().deserialize::<String>()
-                    && service.apply_active_im(im, true)
-                {
-                    on_change(service.snapshot());
+                tokio::select! {
+                    sig_opt = async {
+                        match owner_stream.as_mut() {
+                            Some(s) => s.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match sig_opt {
+                            Some(sig) => {
+                                if let Ok(args) = sig.args()
+                                    && args.name().as_str() == FCITX5_BUS_NAME
+                                {
+                                    let gone = args
+                                        .new_owner()
+                                        .as_ref()
+                                        .is_none_or(|owner| owner.is_empty());
+                                    if gone {
+                                        let cur = service.snapshot();
+                                        let profile_available = !cur.input_methods.is_empty();
+                                        let fallback_im = if profile_available {
+                                            cur.active_im
+                                        } else {
+                                            String::new()
+                                        };
+                                        if service.apply_active_im(fallback_im, profile_available) {
+                                            on_change(service.snapshot());
+                                        }
+                                    } else {
+                                        refresh_fcitx5_from_dbus(&service, &proxy, &on_change).await;
+                                    }
+                                }
+                            }
+                            None => {
+                                owner_stream = None;
+                            }
+                        }
+                    }
+                    msg_opt = async {
+                        match props_stream.as_mut() {
+                            Some(s) => s.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match msg_opt {
+                            Some(Ok(_)) => {
+                                refresh_fcitx5_from_dbus(&service, &proxy, &on_change).await;
+                            }
+                            Some(Err(_)) => {}
+                            None => {
+                                props_stream = None;
+                            }
+                        }
+                    }
+                    msg_opt = async {
+                        match controller_stream.as_mut() {
+                            Some(s) => s.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match msg_opt {
+                            Some(Ok(_)) => {
+                                refresh_fcitx5_from_dbus(&service, &proxy, &on_change).await;
+                            }
+                            Some(Err(_)) => {}
+                            None => {
+                                controller_stream = None;
+                            }
+                        }
+                    }
+                    _ = poll_interval.tick() => {
+                        refresh_fcitx5_from_dbus(&service, &proxy, &on_change).await;
+                    }
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
             }
             service
                 .inner
@@ -577,6 +736,49 @@ impl Fcitx5Service {
         Some(snap.input_methods[idx].name.clone())
     }
 
+    fn toggle_local(&self) -> Result<Fcitx5Snapshot, ServiceError> {
+        let snap = self.snapshot();
+        if snap.input_methods.is_empty() {
+            return Err(ServiceError::Dbus(
+                "no Fcitx5 input methods configured".to_owned(),
+            ));
+        }
+
+        let target = if snap.is_ime_active {
+            *self
+                .inner
+                .last_ime
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snap.active_im.clone());
+            snap.input_methods
+                .iter()
+                .find(|m| m.is_keyboard)
+                .map(|m| m.name.clone())
+        } else {
+            let remembered = self
+                .inner
+                .last_ime
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            remembered
+                .filter(|im| is_ime_name(im) && snap.input_methods.iter().any(|m| m.name == *im))
+                .or_else(|| {
+                    snap.input_methods
+                        .iter()
+                        .find(|m| !m.is_keyboard)
+                        .map(|m| m.name.clone())
+                })
+        };
+
+        if let Some(next_im) = target {
+            self.apply_active_im(next_im, snap.available);
+            Ok(self.snapshot())
+        } else {
+            self.cycle_local()
+        }
+    }
+
     fn cycle_local(&self) -> Result<Fcitx5Snapshot, ServiceError> {
         let Some(next) = self.next_im_name() else {
             return Err(ServiceError::Dbus(
@@ -589,26 +791,67 @@ impl Fcitx5Service {
     }
 
     fn apply_active_im(&self, active_im: String, available: bool) -> bool {
-        let mut guard = self
-            .inner
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let short_label = ime_short_label(&active_im);
-        let is_ime_active = is_ime_name(&active_im);
-        if guard.active_im != active_im
-            || guard.short_label != short_label
-            || guard.is_ime_active != is_ime_active
-            || guard.available != available
-        {
-            guard.available = available;
-            guard.active_im = active_im;
-            guard.short_label = short_label;
-            guard.is_ime_active = is_ime_active;
+        let updated = {
+            let mut guard = self
+                .inner
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let short_label = ime_short_label(&active_im);
+            let is_ime_active = is_ime_name(&active_im);
+            if guard.active_im != active_im
+                || guard.short_label != short_label
+                || guard.is_ime_active != is_ime_active
+                || guard.available != available
+            {
+                guard.available = available;
+                guard.active_im = active_im;
+                guard.short_label = short_label;
+                guard.is_ime_active = is_ime_active;
+                Some(guard.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = updated {
+            if snap.is_ime_active {
+                *self
+                    .inner
+                    .last_ime
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(snap.active_im.clone());
+            }
+            self.notify_subscribers(&snap);
             true
         } else {
             false
         }
+    }
+
+    fn notify_subscribers(&self, snap: &Fcitx5Snapshot) {
+        let subs: Vec<Fcitx5Subscriber> = self
+            .inner
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for cb in subs {
+            cb(snap);
+        }
+    }
+}
+
+async fn refresh_fcitx5_from_dbus(
+    service: &Fcitx5Service,
+    proxy: &Proxy<'_>,
+    on_change: &Arc<impl Fn(Fcitx5Snapshot) + Send + Sync + 'static>,
+) {
+    if let Ok(reply) = proxy.call_method("CurrentInputMethod", &()).await
+        && let Ok(im) = reply.body().deserialize::<String>()
+        && service.apply_active_im(im, true)
+    {
+        on_change(service.snapshot());
     }
 }
 
@@ -629,23 +872,9 @@ async fn build_fcitx5_proxy(conn: &Connection) -> Option<Proxy<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ServiceHub, ServicePaths};
 
-    #[test]
-    fn maps_ime_short_glyphs_and_keyboard_codes() {
-        assert_eq!(ime_short_label("mozc"), "あ");
-        assert_eq!(ime_short_label("hangul"), "한");
-        assert_eq!(ime_short_label("pinyin"), "拼");
-        assert_eq!(ime_short_label("chewing"), "注");
-        assert_eq!(ime_short_label("cangjie5"), "倉");
-        assert_eq!(ime_short_label("keyboard-us"), "US");
-        assert_eq!(ime_short_label("keyboard-de-nodeadkeys"), "DE");
-        assert!(is_ime_name("mozc"));
-        assert!(!is_ime_name("keyboard-us"));
-    }
-
-    #[test]
-    fn parses_fcitx5_profile_and_cycles_input_methods() {
-        let raw = r#"
+    const SAMPLE_PROFILE: &str = r#"
 [Groups/0]
 Name=Default
 Default Layout=us
@@ -666,7 +895,23 @@ Layout=
 [GroupOrder]
 0=Default
 "#;
-        let parsed = parse_fcitx5_profile(raw);
+
+    #[test]
+    fn maps_ime_short_glyphs_and_keyboard_codes() {
+        assert_eq!(ime_short_label("mozc"), "あ");
+        assert_eq!(ime_short_label("hangul"), "한");
+        assert_eq!(ime_short_label("pinyin"), "拼");
+        assert_eq!(ime_short_label("chewing"), "注");
+        assert_eq!(ime_short_label("cangjie5"), "倉");
+        assert_eq!(ime_short_label("keyboard-us"), "US");
+        assert_eq!(ime_short_label("keyboard-de-nodeadkeys"), "DE");
+        assert!(is_ime_name("mozc"));
+        assert!(!is_ime_name("keyboard-us"));
+    }
+
+    #[test]
+    fn parses_fcitx5_profile_and_cycles_input_methods() {
+        let parsed = parse_fcitx5_profile(SAMPLE_PROFILE);
         assert_eq!(parsed.groups.len(), 1);
         assert_eq!(parsed.groups[0].name, "Default");
         assert_eq!(parsed.groups[0].default_im, "mozc");
@@ -677,7 +922,7 @@ Layout=
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("profile");
-        fs::write(&path, raw).expect("write profile");
+        fs::write(&path, SAMPLE_PROFILE).expect("write profile");
 
         let svc = Fcitx5Service::with_profile_path(path);
         let snap = svc.snapshot();
@@ -698,5 +943,98 @@ Layout=
         assert_eq!(next2.active_im, "keyboard-us");
         assert_eq!(next2.short_label, "US");
         assert!(!next2.is_ime_active);
+    }
+
+    #[test]
+    fn offline_toggle_and_set_current_im_validate_and_bump_slice_revisions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile_dir = dir.path().join("config/fcitx5");
+        fs::create_dir_all(&profile_dir).expect("create fcitx5 dir");
+        fs::write(profile_dir.join("profile"), SAMPLE_PROFILE).expect("write profile");
+
+        let hub = ServiceHub::with_paths(ServicePaths::in_dir(dir.path()));
+        let rt = hub.runtime_handle();
+
+        let rev0 = hub.snapshot().slices.fcitx5;
+        assert_eq!(hub.snapshot().fcitx5.active_im, "mozc");
+        assert!(hub.snapshot().fcitx5.is_ime_active);
+
+        // Toggle off active IME -> switches to primary keyboard layout and bumps Fcitx5 slice.
+        let toggled_off = rt.block_on(hub.fcitx5().toggle()).expect("toggle off");
+        assert_eq!(toggled_off.active_im, "keyboard-us");
+        assert_eq!(toggled_off.short_label, "US");
+        assert!(!toggled_off.is_ime_active);
+        let rev1 = hub.snapshot().slices.fcitx5;
+        assert_eq!(rev1, rev0 + 1);
+        assert_eq!(hub.snapshot().fcitx5.active_im, "keyboard-us");
+
+        // Toggle back on -> restores remembered IME ("mozc") and bumps Fcitx5 slice.
+        let toggled_on = rt.block_on(hub.fcitx5().toggle()).expect("toggle on");
+        assert_eq!(toggled_on.active_im, "mozc");
+        assert_eq!(toggled_on.short_label, "あ");
+        assert!(toggled_on.is_ime_active);
+        let rev2 = hub.snapshot().slices.fcitx5;
+        assert_eq!(rev2, rev1 + 1);
+
+        // set_current_im validates empty, whitespace-only, and unknown IM names without bumping.
+        for invalid in ["", "   ", "nonexistent-im"] {
+            let err = rt
+                .block_on(hub.fcitx5().set_current_im(invalid))
+                .expect_err("invalid IM must be rejected");
+            assert!(
+                matches!(err, ServiceError::InvalidArgs(_)),
+                "expected InvalidArgs for `{invalid}`, got {err:?}"
+            );
+        }
+        assert_eq!(hub.snapshot().slices.fcitx5, rev2);
+        assert_eq!(hub.snapshot().fcitx5.active_im, "mozc");
+
+        // set_current_im to already-active IM is a strict no-op (no slice revision bump).
+        let noop = rt
+            .block_on(hub.fcitx5().set_current_im("mozc"))
+            .expect("noop set_current_im");
+        assert_eq!(noop.active_im, "mozc");
+        assert_eq!(hub.snapshot().slices.fcitx5, rev2);
+
+        // set_current_im to another configured IM updates state, remembers last IME, and bumps.
+        let hangul = rt
+            .block_on(hub.fcitx5().set_current_im("hangul"))
+            .expect("set hangul");
+        assert_eq!(hangul.active_im, "hangul");
+        assert_eq!(hangul.short_label, "한");
+        assert!(hangul.is_ime_active);
+        let rev3 = hub.snapshot().slices.fcitx5;
+        assert_eq!(rev3, rev2 + 1);
+
+        // Subsequent toggle remembers "hangul" across off -> on transitions.
+        let off2 = rt.block_on(hub.fcitx5().toggle()).expect("toggle off 2");
+        assert_eq!(off2.active_im, "keyboard-us");
+        let on2 = rt.block_on(hub.fcitx5().toggle()).expect("toggle on 2");
+        assert_eq!(on2.active_im, "hangul");
+        assert_eq!(hub.snapshot().slices.fcitx5, rev3 + 2);
+
+        hub.stop();
+    }
+
+    #[test]
+    fn offline_service_without_profile_rejects_mutations_with_zero_dbus_io() {
+        let svc = Fcitx5Service::offline();
+        assert!(!svc.snapshot().available);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        assert!(rt.block_on(svc.toggle()).is_err());
+        assert!(rt.block_on(svc.next_input_method()).is_err());
+        assert!(matches!(
+            rt.block_on(svc.set_current_im("")),
+            Err(ServiceError::InvalidArgs(_))
+        ));
+        assert!(matches!(
+            rt.block_on(svc.set_current_im("mozc")),
+            Err(ServiceError::InvalidArgs(_))
+        ));
+        assert!(!svc.snapshot().available);
     }
 }

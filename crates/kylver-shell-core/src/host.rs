@@ -174,6 +174,8 @@ trait HostTransport {
     fn set_night_light(&self, enabled: bool, temperature_k: u32, mode: &str) -> bool;
     fn set_dpms(&self, mode: DpmsMode, output_name: Option<&str>) -> bool;
     fn request_lock(&self) -> bool;
+    fn switch_keyboard_layout(&mut self, delta: i32) -> bool;
+    fn set_keyboard_layout_index(&mut self, index: u32) -> bool;
     fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool;
     fn clear_idle_timeout(&mut self, kind: IdleNotificationKind);
     fn sync_text_input(
@@ -306,6 +308,14 @@ impl HostTransport for WaylandShellState {
 
     fn request_lock(&self) -> bool {
         WaylandShellState::request_lock(self)
+    }
+
+    fn switch_keyboard_layout(&mut self, delta: i32) -> bool {
+        WaylandShellState::switch_keyboard_layout(self, delta)
+    }
+
+    fn set_keyboard_layout_index(&mut self, index: u32) -> bool {
+        WaylandShellState::set_keyboard_layout_index(self, index)
     }
 
     fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
@@ -2288,6 +2298,12 @@ impl<T: HostTransport> HostRuntime<T> {
             ShellAction::RequestLock => {
                 let _ = self.wayland.request_lock();
             }
+            ShellAction::SwitchKeyboardLayout(delta) => {
+                let _ = self.wayland.switch_keyboard_layout(delta);
+            }
+            ShellAction::SetKeyboardLayoutIndex(index) => {
+                let _ = self.wayland.set_keyboard_layout_index(index);
+            }
             ShellAction::RequestSessionAction {
                 action,
                 skip_confirm,
@@ -3570,6 +3586,8 @@ mod tests {
         night_light_calls: Vec<(bool, u32, String)>,
         dpms_calls: Vec<(DpmsMode, Option<String>)>,
         lock_calls: usize,
+        keyboard_layout_switches: Vec<i32>,
+        keyboard_layout_indices: Vec<u32>,
         idle_timeouts: Vec<(IdleNotificationKind, u32)>,
         cleared_idle_timeouts: Vec<IdleNotificationKind>,
         text_input_syncs: Vec<PanelImeState>,
@@ -3750,6 +3768,24 @@ mod tests {
 
         fn request_lock(&self) -> bool {
             self.records.lock().expect("records lock").lock_calls += 1;
+            true
+        }
+
+        fn switch_keyboard_layout(&mut self, delta: i32) -> bool {
+            self.records
+                .lock()
+                .expect("records lock")
+                .keyboard_layout_switches
+                .push(delta);
+            true
+        }
+
+        fn set_keyboard_layout_index(&mut self, index: u32) -> bool {
+            self.records
+                .lock()
+                .expect("records lock")
+                .keyboard_layout_indices
+                .push(index);
             true
         }
 
@@ -5601,5 +5637,17 @@ return M
             1,
             "HostRuntime must route wl_touch events to the touched panel driver"
         );
+    }
+
+    #[test]
+    fn host_runtime_forwards_keyboard_layout_actions_to_transport() {
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+        runtime.handle_action(ShellAction::SwitchKeyboardLayout(1));
+        runtime.handle_action(ShellAction::SwitchKeyboardLayout(-1));
+        runtime.handle_action(ShellAction::SetKeyboardLayoutIndex(2));
+
+        let rec = records.lock().expect("records");
+        assert_eq!(rec.keyboard_layout_switches, vec![1, -1]);
+        assert_eq!(rec.keyboard_layout_indices, vec![2]);
     }
 }
