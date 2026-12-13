@@ -953,13 +953,13 @@ impl RealHostBridge {
                     .dispatch(ShellAction::SetLayout(layout.to_owned()));
                 Ok(json!({ "ok": true, "layout": layout }))
             }
-            "switch_keyboard_layout" => {
+            "switch_keyboard_layout" | "cycle_xkb_layout" => {
                 let delta = parse_switch_keyboard_layout_delta(&params)?;
                 self.dispatcher
                     .dispatch(ShellAction::SwitchKeyboardLayout(delta));
                 Ok(json!({ "ok": true, "delta": delta }))
             }
-            "set_keyboard_layout" => {
+            "set_keyboard_layout" | "set_xkb_layout" => {
                 let index = parse_set_keyboard_layout_index(&params)?;
                 self.dispatcher
                     .dispatch(ShellAction::SetKeyboardLayoutIndex(index));
@@ -1057,52 +1057,12 @@ impl RealHostBridge {
                     ))),
                 }
             }
-            "night_light_get" => {
-                let current = snap
-                    .compositor
-                    .raw()
-                    .night_light
-                    .clone()
-                    .unwrap_or_else(|| NightLightSnapshot {
-                        enabled: snap.monitor.night_light_enabled,
-                        active: snap.monitor.night_light_enabled,
-                        mode: if snap.monitor.night_light_enabled {
-                            "manual".to_owned()
-                        } else {
-                            "off".to_owned()
-                        },
-                        effective_kelvin: if snap.monitor.night_light_enabled {
-                            snap.monitor.night_light_kelvin
-                        } else {
-                            NightLightSnapshot::default().effective_kelvin
-                        },
-                        target_night_kelvin: snap.monitor.night_light_kelvin,
-                        ..NightLightSnapshot::default()
-                    });
+            "night_light_get" | "night_light_status" => {
+                let current = current_night_light_snapshot(&snap);
                 serialize_json(&current)
             }
-            "night_light_set" => {
-                let current = snap
-                    .compositor
-                    .raw()
-                    .night_light
-                    .clone()
-                    .unwrap_or_else(|| NightLightSnapshot {
-                        enabled: snap.monitor.night_light_enabled,
-                        active: snap.monitor.night_light_enabled,
-                        mode: if snap.monitor.night_light_enabled {
-                            "manual".to_owned()
-                        } else {
-                            "off".to_owned()
-                        },
-                        effective_kelvin: if snap.monitor.night_light_enabled {
-                            snap.monitor.night_light_kelvin
-                        } else {
-                            NightLightSnapshot::default().effective_kelvin
-                        },
-                        target_night_kelvin: snap.monitor.night_light_kelvin,
-                        ..NightLightSnapshot::default()
-                    });
+            "night_light_set" | "set_night_light" => {
+                let current = current_night_light_snapshot(&snap);
                 let mode_opt = extract_str(&params, &["mode"])
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1167,25 +1127,56 @@ impl RealHostBridge {
                     "mode": reported_mode,
                 }))
             }
+            "toggle_night_light" => {
+                let current = current_night_light_snapshot(&snap);
+                let next_enabled = !current.enabled;
+                let mode = if next_enabled {
+                    if current.mode.is_empty() || current.mode == "off" {
+                        "manual".to_owned()
+                    } else {
+                        current.mode.clone()
+                    }
+                } else {
+                    "off".to_owned()
+                };
+                self.dispatcher.dispatch(ShellAction::SetNightLight {
+                    enabled: next_enabled,
+                    temperature_k: 0,
+                    mode: mode.clone(),
+                });
+                let monitor_snap = self.hub.set_night_light(next_enabled, 0);
+                Ok(json!({
+                    "ok": true,
+                    "enabled": next_enabled,
+                    "temperature_k": current.target_night_kelvin,
+                    "kelvin": monitor_snap.night_light_kelvin,
+                    "mode": mode,
+                }))
+            }
+            "brightness_list" => serialize_json(&self.hub.monitors().entries()),
             "brightness_get" => {
                 let connector_opt =
                     extract_str(&params, &["connector", "monitor", "name", "output"])
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
                 if let Some(connector) = connector_opt {
-                    if let Some(info) = snap.brightness_by_connector.get(connector) {
-                        return serialize_json(info);
+                    if let Some(info) = snap
+                        .brightness_by_connector
+                        .get(connector)
+                        .cloned()
+                        .or_else(|| self.hub.monitors().get_cached(connector))
+                    {
+                        return serialize_json(&info);
                     }
                     if kylver_services::is_internal_connector(connector)
-                        && !self.offline_io_sandbox
-                        && !self.hub.monitors().is_offline()
+                        && snap.monitor.display_backlight.available
                     {
-                        let bl = kylver_services::read_backlight_status();
-                        let backend = match (bl.available, bl.device) {
-                            (true, Some(device)) => {
-                                kylver_services::BrightnessBackend::Sysfs { device }
-                            }
-                            _ => kylver_services::BrightnessBackend::Unavailable,
+                        let bl = &snap.monitor.display_backlight;
+                        let backend = match &bl.device {
+                            Some(device) => kylver_services::BrightnessBackend::Sysfs {
+                                device: device.clone(),
+                            },
+                            None => kylver_services::BrightnessBackend::Unavailable,
                         };
                         return serialize_json(&kylver_services::DisplayBrightnessInfo {
                             connector: connector.to_owned(),
@@ -1215,16 +1206,15 @@ impl RealHostBridge {
                 {
                     return serialize_json(any_avail);
                 }
-
-                if self.offline_io_sandbox {
-                    return serialize_json(&kylver_services::BacklightStatus {
-                        available: false,
-                        percent: 100,
-                        device: None,
-                    });
+                if snap.monitor.display_backlight.available {
+                    return serialize_json(&snap.monitor.display_backlight);
                 }
-                let status = kylver_services::read_backlight_status();
-                serialize_json(&status)
+
+                serialize_json(&kylver_services::BacklightStatus {
+                    available: false,
+                    percent: 100,
+                    device: None,
+                })
             }
             "brightness_set" => {
                 let pct = extract_u64(&params, &["percent", "value", "brightness"])
@@ -1248,54 +1238,34 @@ impl RealHostBridge {
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
 
-                if let Some(connector) = connector_opt {
-                    match self.hub.set_connector_brightness(connector, pct) {
-                        Ok(info) => return serialize_json(&info),
-                        Err(err) => {
-                            if kylver_services::is_internal_connector(connector)
-                                && !self.offline_io_sandbox
-                                && !self.hub.monitors().is_offline()
-                            {
-                                let status = kylver_services::set_backlight_percent(pct)
-                                    .map_err(HostError::OperationFailed)?;
-                                return serialize_json(&status);
-                            }
-                            return Err(HostError::OperationFailed(err));
-                        }
-                    }
-                }
-
-                if let Some(focused) = snap.compositor.focused_output()
-                    && let Some(info) = snap.brightness_by_connector.get(&focused.name)
-                    && info.available
-                {
-                    let updated = self
-                        .hub
-                        .set_connector_brightness(&focused.name, pct)
-                        .map_err(HostError::OperationFailed)?;
-                    return serialize_json(&updated);
-                }
-                if snap.compositor.focused_output().is_none()
-                    && let Some(any_avail) = snap
+                let target_output = if let Some(connector) = connector_opt {
+                    Some(connector)
+                } else if let Some(focused) = snap.compositor.focused_output()
+                    && snap
                         .brightness_by_connector
-                        .values()
-                        .find(|info| info.available)
+                        .get(&focused.name)
+                        .is_some_and(|info| info.available)
                 {
-                    let updated = self
-                        .hub
-                        .set_connector_brightness(&any_avail.connector, pct)
-                        .map_err(HostError::OperationFailed)?;
-                    return serialize_json(&updated);
-                }
+                    Some(focused.name.as_str())
+                } else {
+                    None
+                };
 
-                if self.offline_io_sandbox {
+                if self.offline_io_sandbox
+                    && target_output.is_none()
+                    && snap.brightness_by_connector.is_empty()
+                {
                     return Err(HostError::OperationFailed(
                         "backlight control unavailable in offline sandbox".to_owned(),
                     ));
                 }
-                let status = kylver_services::set_backlight_percent(pct)
+
+                let entry = self
+                    .hub
+                    .monitors()
+                    .set_monitor_brightness(target_output, pct)
                     .map_err(HostError::OperationFailed)?;
-                serialize_json(&status)
+                Ok(monitor_brightness_entry_to_json(&entry))
             }
             "brightness_adjust" => {
                 let delta = extract_i64(&params, &["delta", "step"])
@@ -1318,20 +1288,11 @@ impl RealHostBridge {
                         .filter(|s| !s.is_empty());
 
                 if let Some(connector) = connector_opt {
-                    match self.hub.adjust_connector_brightness(connector, delta) {
-                        Ok(info) => return serialize_json(&info),
-                        Err(err) => {
-                            if kylver_services::is_internal_connector(connector)
-                                && !self.offline_io_sandbox
-                                && !self.hub.monitors().is_offline()
-                            {
-                                let status = kylver_services::adjust_backlight_percent(delta)
-                                    .map_err(HostError::OperationFailed)?;
-                                return serialize_json(&status);
-                            }
-                            return Err(HostError::OperationFailed(err));
-                        }
-                    }
+                    let updated = self
+                        .hub
+                        .adjust_connector_brightness(connector, delta)
+                        .map_err(HostError::OperationFailed)?;
+                    return serialize_json(&updated);
                 }
 
                 if let Some(focused) = snap.compositor.focused_output()
@@ -1344,11 +1305,10 @@ impl RealHostBridge {
                         .map_err(HostError::OperationFailed)?;
                     return serialize_json(&updated);
                 }
-                if snap.compositor.focused_output().is_none()
-                    && let Some(any_avail) = snap
-                        .brightness_by_connector
-                        .values()
-                        .find(|info| info.available)
+                if let Some(any_avail) = snap
+                    .brightness_by_connector
+                    .values()
+                    .find(|info| info.available)
                 {
                     let updated = self
                         .hub
@@ -1357,12 +1317,14 @@ impl RealHostBridge {
                     return serialize_json(&updated);
                 }
 
-                if self.offline_io_sandbox {
+                if self.offline_io_sandbox || self.hub.monitors().is_offline() {
                     return Err(HostError::OperationFailed(
                         "backlight control unavailable in offline sandbox".to_owned(),
                     ));
                 }
-                let status = kylver_services::adjust_backlight_percent(delta)
+                let status = self
+                    .hub
+                    .adjust_display_brightness(delta)
                     .map_err(HostError::OperationFailed)?;
                 serialize_json(&status)
             }
@@ -1479,16 +1441,18 @@ impl RealHostBridge {
                 }
                 Ok(value)
             }
-            "list" => Ok(json!(self.hub.available_themes())),
-            "current" => Ok(json!(snap.theme.active_preset)),
+            "list" => serialize_json(&self.hub.list_theme_entries()),
+            "current" => serialize_json(&self.hub.current_theme_info()),
             "reload" => {
                 self.dispatcher.dispatch(ShellAction::ReloadTheme);
                 let next = self.hub.reload_theme();
                 Ok(json!({ "ok": true, "preset": next.active_preset }))
             }
             "apply" | "preset" => {
-                let preset =
-                    extract_str(&params, &["preset", "name", "theme"]).ok_or_else(|| {
+                let preset = extract_str(&params, &["slug", "preset", "name", "theme"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
                         HostError::InvalidArgument("theme.apply requires preset name".to_owned())
                     })?;
                 let next = self
@@ -1499,7 +1463,34 @@ impl RealHostBridge {
                     .dispatch(ShellAction::ApplyThemePreset(preset.to_owned()));
                 Ok(json!({ "ok": true, "preset": next.active_preset }))
             }
-            "preview_colors" => self.theme_tokens(),
+            "preview_colors" => {
+                let slug = parse_theme_preview_slug(&params)?;
+                let next = self
+                    .hub
+                    .preview_theme_preset(slug.as_deref())
+                    .map_err(service_err_to_host)?;
+                self.dispatcher.dispatch(ShellAction::RequestRedraw);
+                Ok(json!({
+                    "ok": true,
+                    "preset": next.active_preset,
+                    "previewing": slug.is_some(),
+                    "revision": next.revision,
+                    "tokens": next.tokens,
+                }))
+            }
+            "remove" => {
+                let slug = extract_str(&params, &["slug", "preset", "name", "theme"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("theme.remove requires theme slug".to_owned())
+                    })?;
+                self.hub
+                    .remove_user_theme(slug)
+                    .map_err(service_err_to_host)?;
+                self.dispatcher.dispatch(ShellAction::RequestRedraw);
+                Ok(json!({ "ok": true, "slug": slug }))
+            }
             "backgrounds" => {
                 let (theme_override, all_themes) = extract_background_query(&params);
                 let entries = self.hub.list_wallpapers(theme_override, all_themes);
@@ -1581,14 +1572,17 @@ impl RealHostBridge {
             }
             "text_size" => Ok(json!(snap.theme.tokens.typography.base_size)),
             "set_text_size" => {
-                let px = extract_f64(&params, &["size", "px", "base_size", "value"]).ok_or_else(
-                    || {
+                let px_f64 = extract_f64(&params, &["size", "px", "base_size", "value"])
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| {
                         HostError::InvalidArgument(
-                            "theme.set_text_size requires numeric px size".to_owned(),
+                            "theme.set_text_size requires finite numeric px size".to_owned(),
                         )
-                    },
-                )? as f32;
-                let next = self.hub.set_text_size(px).map_err(service_err_to_host)?;
+                    })?;
+                let next = self
+                    .hub
+                    .set_text_size(px_f64 as f32)
+                    .map_err(service_err_to_host)?;
                 self.dispatcher.dispatch(ShellAction::ReloadTheme);
                 Ok(json!({
                     "ok": true,
@@ -1756,6 +1750,7 @@ impl RealHostBridge {
                     .media()
                     .select_player(key)
                     .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
             "play_pause" => {
@@ -1783,6 +1778,101 @@ impl RealHostBridge {
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": true }))
             }
+            "seek" => {
+                let offset_us = parse_media_seek_offset_json(&params)?;
+                if self.offline_io_sandbox {
+                    let active = self.hub.media().snapshot().active.ok_or_else(|| {
+                        HostError::OperationFailed("no active MPRIS player".to_owned())
+                    })?;
+                    if !active.can_seek {
+                        return Err(HostError::InvalidArgument(format!(
+                            "active MPRIS player `{}` does not support seeking",
+                            active.key
+                        )));
+                    }
+                    let next_pos = kylver_services::media::apply_relative_seek_us(
+                        active.position_us,
+                        offset_us,
+                        active.length_us,
+                    );
+                    let now_ms = now_unix_epoch_ms();
+                    let next_i64 = i64::try_from(next_pos).unwrap_or(i64::MAX);
+                    let _ =
+                        self.hub
+                            .media()
+                            .apply_seeked_signal(&active.bus_name, next_i64, now_ms);
+                    self.hub.sync_service_snapshots();
+                    return Ok(json!({
+                        "ok": true,
+                        "offset_us": offset_us,
+                        "position_us": next_pos,
+                    }));
+                }
+                self.try_block_on(self.hub.media().seek(offset_us))?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                let pos = self
+                    .hub
+                    .media()
+                    .snapshot()
+                    .active
+                    .and_then(|p| p.position_us);
+                Ok(json!({
+                    "ok": true,
+                    "offset_us": offset_us,
+                    "position_us": pos,
+                }))
+            }
+            "set_position" => {
+                let position_us = parse_media_position_json(&params)?;
+                if self.offline_io_sandbox {
+                    let active = self.hub.media().snapshot().active.ok_or_else(|| {
+                        HostError::OperationFailed("no active MPRIS player".to_owned())
+                    })?;
+                    if !active.can_seek {
+                        return Err(HostError::InvalidArgument(format!(
+                            "active MPRIS player `{}` does not support seeking",
+                            active.key
+                        )));
+                    }
+                    let clamped =
+                        kylver_services::media::clamp_position_us(position_us, active.length_us);
+                    let now_ms = now_unix_epoch_ms();
+                    let clamped_i64 = i64::try_from(clamped).unwrap_or(i64::MAX);
+                    let _ =
+                        self.hub
+                            .media()
+                            .apply_seeked_signal(&active.bus_name, clamped_i64, now_ms);
+                    self.hub.sync_service_snapshots();
+                    return Ok(json!({
+                        "ok": true,
+                        "position_us": clamped,
+                    }));
+                }
+                self.try_block_on(self.hub.media().set_position(position_us))?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                let pos = self
+                    .hub
+                    .media()
+                    .snapshot()
+                    .active
+                    .and_then(|p| p.position_us);
+                Ok(json!({
+                    "ok": true,
+                    "position_us": pos,
+                }))
+            }
+            "refresh_position" => {
+                let pos = self
+                    .try_block_on(self.hub.media().refresh_position())?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                Ok(json!({
+                    "ok": true,
+                    "position_us": pos,
+                }))
+            }
             other => Err(HostError::Unsupported(format!("service.media.{other}"))),
         }
     }
@@ -1794,6 +1884,35 @@ impl RealHostBridge {
                 snapshot_domain_to_json(&snap, ServiceDomain::Network)
             }
             "wifi_list" => serialize_json(&snap.network.access_points),
+            "vpn_list" => serialize_json(&snap.network.vpns),
+            "vpn_connect" => {
+                let target = extract_str(&params, &["uuid", "name", "id", "vpn"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "network.vpn_connect requires VPN uuid or name".to_owned(),
+                        )
+                    })?;
+                self.try_block_on(self.hub.network().vpn_connect(target))?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                Ok(json!({ "ok": true, "uuid": target }))
+            }
+            "vpn_disconnect" => {
+                let target = extract_str(&params, &["uuid", "name", "id", "vpn"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "network.vpn_disconnect requires VPN uuid or name".to_owned(),
+                        )
+                    })?;
+                self.try_block_on(self.hub.network().vpn_disconnect(target))?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                Ok(json!({ "ok": true, "uuid": target }))
+            }
             "stats" => {
                 let iface = extract_str(&params, &["iface", "interface"]);
                 let stats = self
@@ -1851,6 +1970,45 @@ impl RealHostBridge {
                 snapshot_domain_to_json(&snap, ServiceDomain::Power)
             }
             "capabilities" => serialize_json(&self.hub.power().capabilities()),
+            "set_charge_limit" => {
+                let (enabled, percent) = parse_power_charge_limit_params(&params)?;
+                let power = self.hub.power().clone();
+                let updated = self
+                    .try_block_on(
+                        self.hub
+                            .spawn_blocking(move || power.set_charge_limit(enabled, percent)),
+                    )?
+                    .map_err(|err| {
+                        HostError::OperationFailed(format!("power charge limit task failed: {err}"))
+                    })?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                Ok(charge_limit_response_json(&updated))
+            }
+            "top_up_once" => {
+                let power = self.hub.power().clone();
+                let updated = self
+                    .try_block_on(self.hub.spawn_blocking(move || power.top_up_once()))?
+                    .map_err(|err| {
+                        HostError::OperationFailed(format!("power top_up_once task failed: {err}"))
+                    })?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                Ok(charge_limit_response_json(&updated))
+            }
+            "cancel_top_up" => {
+                let power = self.hub.power().clone();
+                let updated = self
+                    .try_block_on(self.hub.spawn_blocking(move || power.cancel_top_up()))?
+                    .map_err(|err| {
+                        HostError::OperationFailed(format!(
+                            "power cancel_top_up task failed: {err}"
+                        ))
+                    })?
+                    .map_err(service_err_to_host)?;
+                self.hub.sync_service_snapshots();
+                Ok(charge_limit_response_json(&updated))
+            }
             "session_action" => {
                 let raw_action = extract_str_at(&params, &["action", "kind", "name"], 0)
                     .ok_or_else(|| {
@@ -2237,7 +2395,7 @@ impl RealHostBridge {
                 self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
-            "set_current_im" => {
+            "set_current_im" | "set_im" => {
                 let im_name = extract_str(&params, &["im_name", "im", "name"])
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -2372,9 +2530,69 @@ impl RealHostBridge {
                     .map_err(service_err_to_host)?;
                 Ok(json!({ "ok": removed, "deleted": removed }))
             }
+            "pin" => {
+                let id = extract_str(&params, &["id", "entry_id"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("clipboard.pin requires id".to_owned())
+                    })?;
+                let changed = self
+                    .hub
+                    .clipboard()
+                    .set_pinned(id, true)
+                    .map_err(service_err_to_host)?;
+                Ok(json!({
+                    "ok": true,
+                    "id": id,
+                    "pinned": true,
+                    "changed": changed,
+                }))
+            }
+            "unpin" => {
+                let id = extract_str(&params, &["id", "entry_id"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("clipboard.unpin requires id".to_owned())
+                    })?;
+                let changed = self
+                    .hub
+                    .clipboard()
+                    .set_pinned(id, false)
+                    .map_err(service_err_to_host)?;
+                Ok(json!({
+                    "ok": true,
+                    "id": id,
+                    "pinned": false,
+                    "changed": changed,
+                }))
+            }
+            "toggle_pin" => {
+                let id = extract_str(&params, &["id", "entry_id"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("clipboard.toggle_pin requires id".to_owned())
+                    })?;
+                let pinned = self
+                    .hub
+                    .clipboard()
+                    .toggle_pin(id)
+                    .map_err(service_err_to_host)?;
+                Ok(json!({
+                    "ok": true,
+                    "id": id,
+                    "pinned": pinned,
+                }))
+            }
             "clear" => {
-                self.hub.clipboard().clear().map_err(service_err_to_host)?;
-                Ok(json!({ "ok": true }))
+                let include_pinned = parse_clipboard_clear_include_pinned_json(&params)?;
+                self.hub
+                    .clipboard()
+                    .clear_with_options(include_pinned)
+                    .map_err(service_err_to_host)?;
+                Ok(json!({ "ok": true, "include_pinned": include_pinned }))
             }
             other => Err(HostError::Unsupported(format!("service.clipboard.{other}"))),
         }
@@ -4913,6 +5131,251 @@ fn parse_set_keyboard_layout_index(params: &Value) -> HostResult<u32> {
         other => other,
     };
     parse_json_strict_u32(raw, "set_keyboard_layout index")
+}
+
+fn current_night_light_snapshot(snap: &ShellSnapshot) -> NightLightSnapshot {
+    snap.compositor
+        .raw()
+        .night_light
+        .clone()
+        .unwrap_or_else(|| NightLightSnapshot {
+            enabled: snap.monitor.night_light_enabled,
+            active: snap.monitor.night_light_enabled,
+            mode: if snap.monitor.night_light_enabled {
+                "manual".to_owned()
+            } else {
+                "off".to_owned()
+            },
+            effective_kelvin: if snap.monitor.night_light_enabled {
+                snap.monitor.night_light_kelvin
+            } else {
+                NightLightSnapshot::default().effective_kelvin
+            },
+            target_night_kelvin: snap.monitor.night_light_kelvin,
+            ..NightLightSnapshot::default()
+        })
+}
+
+fn monitor_brightness_entry_to_json(entry: &kylver_services::MonitorBrightnessEntry) -> Value {
+    json!({
+        "connector": entry.output_name,
+        "output_name": entry.output_name,
+        "available": entry.available,
+        "percent": entry.percent,
+        "backend": entry.backend,
+        "device": entry.device,
+    })
+}
+
+fn charge_limit_response_json(limit: &kylver_services::ChargeLimitSnapshot) -> Value {
+    json!({
+        "ok": true,
+        "charge_limit": limit,
+        "supported": limit.supported,
+        "writable": limit.writable,
+        "enabled": limit.enabled,
+        "percent": limit.percent,
+        "top_up_active": limit.top_up_active,
+        "device": limit.device,
+    })
+}
+
+fn now_unix_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn parse_json_strict_i64(val: &Value, label: &str) -> HostResult<i64> {
+    if let Some(i) = val.as_i64() {
+        return Ok(i);
+    }
+    if let Some(u) = val.as_u64() {
+        return i64::try_from(u).map_err(|_| {
+            HostError::InvalidArgument(format!("{label} must be a finite 64-bit integer, got {u}"))
+        });
+    }
+    if let Some(f) = val.as_f64() {
+        const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0;
+        const TWO_POW_63_F64: f64 = 9_223_372_036_854_775_808.0;
+        if f.is_finite() && f.fract() == 0.0 && (MIN_I64_F64..TWO_POW_63_F64).contains(&f) {
+            return Ok(f as i64);
+        }
+        return Err(HostError::InvalidArgument(format!(
+            "{label} must be a finite 64-bit integer, got {f}"
+        )));
+    }
+    Err(HostError::InvalidArgument(format!(
+        "{label} must be a finite 64-bit integer"
+    )))
+}
+
+fn parse_media_seek_offset_json(params: &Value) -> HostResult<i64> {
+    let raw = match params {
+        Value::Object(map) => ["offset_us", "offset", "delta_us", "delta"]
+            .iter()
+            .find_map(|k| map.get(*k))
+            .ok_or_else(|| {
+                HostError::InvalidArgument("media.seek requires finite `offset_us`".to_owned())
+            })?,
+        Value::Array(arr) => arr.first().ok_or_else(|| {
+            HostError::InvalidArgument("media.seek requires finite `offset_us`".to_owned())
+        })?,
+        Value::Null => {
+            return Err(HostError::InvalidArgument(
+                "media.seek requires finite `offset_us`".to_owned(),
+            ));
+        }
+        other => other,
+    };
+    parse_json_strict_i64(raw, "media.seek offset_us")
+}
+
+fn parse_media_position_json(params: &Value) -> HostResult<i64> {
+    let raw = match params {
+        Value::Object(map) => ["position_us", "position"]
+            .iter()
+            .find_map(|k| map.get(*k))
+            .ok_or_else(|| {
+                HostError::InvalidArgument(
+                    "media.set_position requires non-negative finite `position_us`".to_owned(),
+                )
+            })?,
+        Value::Array(arr) => arr.first().ok_or_else(|| {
+            HostError::InvalidArgument(
+                "media.set_position requires non-negative finite `position_us`".to_owned(),
+            )
+        })?,
+        Value::Null => {
+            return Err(HostError::InvalidArgument(
+                "media.set_position requires non-negative finite `position_us`".to_owned(),
+            ));
+        }
+        other => other,
+    };
+    let parsed = parse_json_strict_i64(raw, "media.set_position position_us")?;
+    if parsed < 0 {
+        return Err(HostError::InvalidArgument(format!(
+            "media.set_position position_us must be non-negative, got {parsed}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn parse_theme_preview_slug(params: &Value) -> HostResult<Option<String>> {
+    let raw = match params {
+        Value::Null => return Ok(None),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            return Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+        }
+        Value::Array(arr) => match arr.first() {
+            None | Some(Value::Null) => return Ok(None),
+            Some(v) => v,
+        },
+        Value::Object(map) => {
+            if map.is_empty() {
+                return Ok(None);
+            }
+            match ["slug", "preset", "name", "theme"]
+                .iter()
+                .find_map(|k| map.get(*k))
+            {
+                None | Some(Value::Null) => return Ok(None),
+                Some(v) => v,
+            }
+        }
+        other => other,
+    };
+    match raw {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        other => Err(HostError::InvalidArgument(format!(
+            "theme.preview_colors expects optional string slug, got {other}"
+        ))),
+    }
+}
+
+fn parse_power_charge_limit_params(params: &Value) -> HostResult<(bool, Option<u8>)> {
+    let (raw_enabled, raw_percent) = match params {
+        Value::Bool(_) => (params, None),
+        Value::Array(arr) => {
+            let enabled = arr.first().ok_or_else(|| {
+                HostError::InvalidArgument(
+                    "power.set_charge_limit requires boolean `enabled`".to_owned(),
+                )
+            })?;
+            let pct = arr.get(1).filter(|v| !v.is_null());
+            (enabled, pct)
+        }
+        Value::Object(map) => {
+            let enabled = map.get("enabled").ok_or_else(|| {
+                HostError::InvalidArgument(
+                    "power.set_charge_limit requires boolean `enabled`".to_owned(),
+                )
+            })?;
+            let pct = map.get("percent").filter(|v| !v.is_null());
+            (enabled, pct)
+        }
+        _ => {
+            return Err(HostError::InvalidArgument(
+                "power.set_charge_limit requires boolean `enabled` and optional `percent` (50..=95)"
+                    .to_owned(),
+            ));
+        }
+    };
+    let enabled = raw_enabled.as_bool().ok_or_else(|| {
+        HostError::InvalidArgument(format!(
+            "power.set_charge_limit expects boolean `enabled`, got {raw_enabled}"
+        ))
+    })?;
+    let percent = match raw_percent {
+        None => None,
+        Some(v) => {
+            let parsed = parse_json_strict_u32(v, "power.set_charge_limit percent")?;
+            if !(u32::from(kylver_services::MIN_CHARGE_LIMIT_PERCENT)
+                ..=u32::from(kylver_services::MAX_CHARGE_LIMIT_PERCENT))
+                .contains(&parsed)
+            {
+                return Err(HostError::InvalidArgument(format!(
+                    "power.set_charge_limit percent must be in {}..={}, got {parsed}",
+                    kylver_services::MIN_CHARGE_LIMIT_PERCENT,
+                    kylver_services::MAX_CHARGE_LIMIT_PERCENT
+                )));
+            }
+            Some(parsed as u8)
+        }
+    };
+    Ok((enabled, percent))
+}
+
+fn parse_clipboard_clear_include_pinned_json(params: &Value) -> HostResult<bool> {
+    match params {
+        Value::Null => Ok(false),
+        Value::Bool(b) => Ok(*b),
+        Value::Array(arr) => match arr.first() {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(other) => Err(HostError::InvalidArgument(format!(
+                "clipboard.clear expects optional boolean `include_pinned`, got {other}"
+            ))),
+        },
+        Value::Object(map) => match map.get("include_pinned") {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(other) => Err(HostError::InvalidArgument(format!(
+                "clipboard.clear expects optional boolean `include_pinned`, got {other}"
+            ))),
+        },
+        other => Err(HostError::InvalidArgument(format!(
+            "clipboard.clear expects optional boolean `include_pinned`, got {other}"
+        ))),
+    }
 }
 
 fn zeroize_json_value(value: &mut Value) {
@@ -7814,6 +8277,611 @@ return M
                 "num_lock": false,
             })
         );
+        hub.stop();
+    }
+
+    #[test]
+    fn wave8_media_seek_set_position_and_refresh_position_bridge() {
+        let (bridge, hub, _rx) = make_bridge();
+
+        hub.media().set_players(
+            vec![kylver_services::media::MprisPlayer {
+                bus_name: "org.mpris.MediaPlayer2.spotify".to_owned(),
+                key: "spotify".to_owned(),
+                identity: "Spotify".to_owned(),
+                playback_status: kylver_services::media::PlaybackStatus::Playing,
+                title: "Track One".to_owned(),
+                artist: "Artist".to_owned(),
+                album: "Album".to_owned(),
+                art_url: None,
+                track_id: Some("/org/mpris/MediaPlayer2/Track/1".to_owned()),
+                length_us: Some(180_000_000),
+                position_us: Some(30_000_000),
+                position_updated_at_ms: Some(1_000),
+                can_play: true,
+                can_pause: true,
+                can_go_next: true,
+                can_go_previous: true,
+                can_seek: true,
+                can_control: true,
+                is_proxy: false,
+                has_active_audio_stream: true,
+            }],
+            true,
+        );
+        hub.sync_service_snapshots();
+
+        let refreshed = bridge
+            .media_call("test.media", "refresh_position", Value::Null)
+            .expect("refresh_position");
+        assert_eq!(refreshed["ok"], json!(true));
+        assert_eq!(refreshed["position_us"], json!(30_000_000));
+
+        let set_res = bridge
+            .media_call(
+                "test.media",
+                "set_position",
+                json!({ "position_us": 60_000_000 }),
+            )
+            .expect("set_position");
+        assert_eq!(set_res["ok"], json!(true));
+        assert_eq!(set_res["position_us"], json!(60_000_000));
+        assert_eq!(
+            hub.snapshot().media.active.and_then(|p| p.position_us),
+            Some(60_000_000)
+        );
+
+        let seek_res = bridge
+            .media_call("test.media", "seek", json!({ "offset_us": -15_000_000 }))
+            .expect("seek backward");
+        assert_eq!(seek_res["ok"], json!(true));
+        assert_eq!(seek_res["position_us"], json!(45_000_000));
+
+        // Clamps above track length cleanly.
+        let clamped_res = bridge
+            .media_call("test.media", "set_position", json!(999_000_000))
+            .expect("clamped set_position");
+        assert_eq!(clamped_res["position_us"], json!(180_000_000));
+
+        // Negative position_us and non-integer inputs are strictly rejected.
+        assert!(
+            bridge
+                .media_call("test.media", "set_position", json!(-5))
+                .is_err()
+        );
+        assert!(bridge.media_call("test.media", "seek", json!(1.5)).is_err());
+
+        // Player with can_seek == false rejects seek & set_position.
+        hub.media().set_players(
+            vec![kylver_services::media::MprisPlayer {
+                bus_name: "org.mpris.MediaPlayer2.radio".to_owned(),
+                key: "radio".to_owned(),
+                identity: "Radio".to_owned(),
+                playback_status: kylver_services::media::PlaybackStatus::Playing,
+                title: "Live".to_owned(),
+                artist: String::new(),
+                album: String::new(),
+                art_url: None,
+                track_id: None,
+                length_us: None,
+                position_us: Some(0),
+                position_updated_at_ms: Some(1_000),
+                can_play: true,
+                can_pause: true,
+                can_go_next: false,
+                can_go_previous: false,
+                can_seek: false,
+                can_control: true,
+                is_proxy: false,
+                has_active_audio_stream: true,
+            }],
+            true,
+        );
+        assert!(
+            bridge
+                .media_call("test.media", "set_position", json!(5_000_000))
+                .is_err()
+        );
+        assert!(
+            bridge
+                .media_call("test.media", "seek", json!(5_000_000))
+                .is_err()
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn wave8_clipboard_pin_unpin_toggle_pin_and_clear_options_bridge() {
+        let (bridge, hub, _rx) = make_bridge();
+
+        let _ = hub.clipboard().record_text("first note", &["text/plain"]);
+        let _ = hub.clipboard().record_text("second note", &["text/plain"]);
+        let entries = hub.clipboard().list();
+        assert_eq!(entries.len(), 2);
+        let id_first = entries
+            .iter()
+            .find(|e| e.text.as_deref() == Some("first note"))
+            .expect("first entry")
+            .id
+            .clone();
+
+        let pin_res = bridge
+            .clipboard_call("test.clip", "pin", json!({ "id": id_first }))
+            .expect("clipboard.pin");
+        assert_eq!(pin_res["ok"], json!(true));
+        assert_eq!(pin_res["pinned"], json!(true));
+
+        // clear(false) preserves pinned entry and removes unpinned entry.
+        let clear_unpinned = bridge
+            .clipboard_call("test.clip", "clear", json!({ "include_pinned": false }))
+            .expect("clipboard.clear(false)");
+        assert_eq!(clear_unpinned["ok"], json!(true));
+        assert_eq!(clear_unpinned["include_pinned"], json!(false));
+        let remaining = hub.clipboard().list();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, id_first);
+        assert!(remaining[0].pinned);
+
+        // toggle_pin flips true -> false -> true, and unpin sets false.
+        let toggle_off = bridge
+            .clipboard_call("test.clip", "toggle_pin", json!(id_first))
+            .expect("clipboard.toggle_pin off");
+        assert_eq!(toggle_off["pinned"], json!(false));
+        let toggle_on = bridge
+            .clipboard_call("test.clip", "toggle_pin", json!(id_first))
+            .expect("clipboard.toggle_pin on");
+        assert_eq!(toggle_on["pinned"], json!(true));
+        let unpin_res = bridge
+            .clipboard_call("test.clip", "unpin", json!(id_first))
+            .expect("clipboard.unpin");
+        assert_eq!(unpin_res["pinned"], json!(false));
+
+        // Re-pin then clear(true) wipes everything including pinned.
+        bridge
+            .clipboard_call("test.clip", "pin", json!(id_first))
+            .expect("re-pin");
+        let clear_all = bridge
+            .clipboard_call("test.clip", "clear", json!(true))
+            .expect("clipboard.clear(true)");
+        assert_eq!(clear_all["include_pinned"], json!(true));
+        assert!(hub.clipboard().list().is_empty());
+
+        // Non-boolean include_pinned is rejected.
+        assert!(
+            bridge
+                .clipboard_call("test.clip", "clear", json!("yes"))
+                .is_err()
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn wave8_theme_list_current_preview_colors_revert_and_remove_bridge() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = kylver_services::ServicePaths::in_dir(tmp.path());
+        let user_themes_dir = tmp.path().join("config/themes");
+        std::fs::create_dir_all(&user_themes_dir).expect("mkdir user themes");
+        let user_theme_file = user_themes_dir.join("my-sunset.toml");
+        std::fs::write(
+            &user_theme_file,
+            r##"
+name = "My Sunset"
+is_light = false
+
+[surface]
+base = "#1c1418"
+accent = "#e87a5d"
+"##,
+        )
+        .expect("write user theme");
+        let user_theme_toml = tmp.path().join("config/theme.toml");
+        std::fs::write(&user_theme_toml, "preset = \"tokyo-night\"\n").expect("write theme.toml");
+
+        let hub = ServiceHub::with_paths(paths);
+        let (tx, rx) = mpsc::channel();
+        let bridge = RealHostBridge::new(
+            hub.clone(),
+            ShellDispatcher::from_mpsc(tx),
+            Arc::new(Mutex::new(PopupCoordinator::new())),
+        )
+        .with_offline_io_sandbox(true);
+
+        // 1. theme.list returns rich ThemeEntry objects including stock + user themes.
+        let list = bridge
+            .theme_call("test.theme", "list", Value::Null)
+            .expect("theme.list");
+        let entries = list.as_array().expect("list array");
+        let custom = entries
+            .iter()
+            .find(|e| e["slug"] == "my-sunset")
+            .expect("custom my-sunset entry");
+        assert_eq!(custom["is_user"], json!(true));
+        assert_eq!(custom["deletable"], json!(true));
+        assert!(custom["palette"]["background"].as_str().is_some());
+        assert!(custom["palette"]["accent"].as_str().is_some());
+
+        let stock = entries
+            .iter()
+            .find(|e| e["slug"] == "tokyo-night")
+            .expect("stock tokyo-night entry");
+        assert_eq!(stock["is_stock"], json!(true));
+        assert_eq!(stock["is_active"], json!(true));
+        assert_eq!(stock["deletable"], json!(false));
+
+        // 2. theme.current returns committed ThemeCurrentInfo.
+        let current = bridge
+            .theme_call("test.theme", "current", Value::Null)
+            .expect("theme.current");
+        assert_eq!(current["slug"], json!("tokyo-night"));
+        assert_eq!(current["is_light"], json!(false));
+
+        // 3. theme.preview_colors("nord") previews in-memory without writing theme.toml.
+        let preview = bridge
+            .theme_call("test.theme", "preview_colors", json!("nord"))
+            .expect("theme.preview_colors(nord)");
+        assert_eq!(preview["ok"], json!(true));
+        assert_eq!(preview["preset"], json!("nord"));
+        assert_eq!(preview["previewing"], json!(true));
+        assert_eq!(hub.snapshot().theme.active_preset, "nord");
+        assert_eq!(
+            std::fs::read_to_string(&user_theme_toml).expect("read theme.toml"),
+            "preset = \"tokyo-night\"\n"
+        );
+        assert!(
+            rx.try_iter()
+                .any(|a| matches!(a, ShellAction::RequestRedraw)),
+            "preview_colors must dispatch RequestRedraw"
+        );
+
+        // 4. theme.preview_colors(null) reverts cleanly to committed theme.
+        let reverted = bridge
+            .theme_call("test.theme", "preview_colors", Value::Null)
+            .expect("theme.preview_colors(nil)");
+        assert_eq!(reverted["ok"], json!(true));
+        assert_eq!(reverted["preset"], json!("tokyo-night"));
+        assert_eq!(reverted["previewing"], json!(false));
+        assert_eq!(hub.snapshot().theme.active_preset, "tokyo-night");
+        assert!(
+            rx.try_iter()
+                .any(|a| matches!(a, ShellAction::RequestRedraw)),
+            "preview_colors revert must dispatch RequestRedraw"
+        );
+
+        // 5. theme.remove deletes inactive user theme and rejects stock/traversal slugs.
+        assert!(
+            bridge
+                .theme_call("test.theme", "remove", json!("tokyo-night"))
+                .is_err()
+        );
+        assert!(
+            bridge
+                .theme_call("test.theme", "remove", json!("../escape"))
+                .is_err()
+        );
+        let removed = bridge
+            .theme_call("test.theme", "remove", json!("my-sunset"))
+            .expect("theme.remove(my-sunset)");
+        assert_eq!(removed["ok"], json!(true));
+        assert!(!user_theme_file.exists());
+
+        hub.stop();
+    }
+
+    #[test]
+    fn wave8_network_vpn_list_connect_and_disconnect_bridge() {
+        let (bridge, hub, _rx) = make_bridge();
+
+        let mut net = hub.network().snapshot();
+        net.vpns = vec![
+            kylver_services::network::VpnConnection {
+                uuid: "11111111-1111-1111-1111-111111111111".to_owned(),
+                name: "Work WireGuard".to_owned(),
+                vpn_type: "wireguard".to_owned(),
+                active: true,
+                state: kylver_services::network::NM_ACTIVE_CONNECTION_STATE_ACTIVATED,
+                settings_path: Some("/org/freedesktop/NetworkManager/Settings/1".to_owned()),
+                active_path: Some("/org/freedesktop/NetworkManager/ActiveConnection/1".to_owned()),
+            },
+            kylver_services::network::VpnConnection {
+                uuid: "22222222-2222-2222-2222-222222222222".to_owned(),
+                name: "Home OpenVPN".to_owned(),
+                vpn_type: "vpn".to_owned(),
+                active: false,
+                state: kylver_services::network::NM_ACTIVE_CONNECTION_STATE_UNKNOWN,
+                settings_path: Some("/org/freedesktop/NetworkManager/Settings/2".to_owned()),
+                active_path: None,
+            },
+        ];
+        net.active_vpn = Some("Work WireGuard".to_owned());
+        hub.network().set_snapshot(net);
+        hub.sync_service_snapshots();
+
+        let vpn_list = bridge
+            .network_call("test.net", "vpn_list", Value::Null)
+            .expect("network.vpn_list");
+        let arr = vpn_list.as_array().expect("vpn array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["name"], json!("Work WireGuard"));
+        assert_eq!(arr[0]["vpn_type"], json!("wireguard"));
+        assert_eq!(arr[0]["active"], json!(true));
+        assert_eq!(arr[1]["name"], json!("Home OpenVPN"));
+        assert_eq!(arr[1]["active"], json!(false));
+
+        // Unknown/unsafe VPN returns InvalidArgument; inactive disconnect returns InvalidArgument;
+        // valid VPN in offline mode reaches NetworkService and returns OperationFailed (not Unsupported).
+        assert!(matches!(
+            bridge.network_call("test.net", "vpn_connect", json!("nonexistent")),
+            Err(HostError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            bridge.network_call("test.net", "vpn_disconnect", json!("Home OpenVPN")),
+            Err(HostError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            bridge.network_call("test.net", "vpn_connect", json!("Home OpenVPN")),
+            Err(HostError::OperationFailed(_))
+        ));
+        assert!(matches!(
+            bridge.network_call("test.net", "vpn_disconnect", json!("Work WireGuard")),
+            Err(HostError::OperationFailed(_))
+        ));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn wave8_power_charge_limit_top_up_once_and_cancel_top_up_bridge() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sysfs_root = tmp.path().join("power_supply");
+        let bat0 = sysfs_root.join("BAT0");
+        std::fs::create_dir_all(&bat0).expect("mkdir BAT0");
+        let threshold_file = bat0.join("charge_control_end_threshold");
+        std::fs::write(&threshold_file, "100\n").expect("write threshold");
+        let state_file = tmp.path().join("charge-limit.json");
+
+        let (bridge, hub, _rx) = make_bridge();
+        let initial = hub
+            .power()
+            .set_charge_limit_paths(sysfs_root, Some(state_file));
+        assert!(initial.supported);
+        assert!(initial.writable);
+        hub.sync_service_snapshots();
+
+        let power_events = Arc::new(AtomicU64::new(0));
+        let power_events_sub = Arc::clone(&power_events);
+        hub.subscribe_slices(&[ServiceSlice::Power], move |_| {
+            power_events_sub.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let rev_before = hub.snapshot().slices.get(ServiceSlice::Power);
+
+        // Enable 80% charge limit.
+        let enabled_res = bridge
+            .power_call("test.power", "set_charge_limit", json!([true, 80]))
+            .expect("power.set_charge_limit(true, 80)");
+        assert_eq!(enabled_res["ok"], json!(true));
+        assert_eq!(enabled_res["enabled"], json!(true));
+        assert_eq!(enabled_res["percent"], json!(80));
+        assert_eq!(enabled_res["top_up_active"], json!(false));
+        assert_eq!(
+            std::fs::read_to_string(&threshold_file)
+                .expect("read threshold")
+                .trim(),
+            "80"
+        );
+        assert!(hub.snapshot().slices.get(ServiceSlice::Power) > rev_before);
+        assert!(power_events.load(Ordering::SeqCst) >= 1);
+
+        // One-shot top-up writes 100 and marks top_up_active = true.
+        let top_up_res = bridge
+            .power_call("test.power", "top_up_once", Value::Null)
+            .expect("power.top_up_once");
+        assert_eq!(top_up_res["ok"], json!(true));
+        assert_eq!(top_up_res["top_up_active"], json!(true));
+        assert_eq!(
+            std::fs::read_to_string(&threshold_file)
+                .expect("read threshold after top_up_once")
+                .trim(),
+            "100"
+        );
+        assert!(hub.snapshot().power.top_up_active);
+
+        // Cancel top-up re-arms 80% immediately.
+        let cancel_res = bridge
+            .power_call("test.power", "cancel_top_up", Value::Null)
+            .expect("power.cancel_top_up");
+        assert_eq!(cancel_res["ok"], json!(true));
+        assert_eq!(cancel_res["top_up_active"], json!(false));
+        assert_eq!(cancel_res["percent"], json!(80));
+        assert_eq!(
+            std::fs::read_to_string(&threshold_file)
+                .expect("read threshold after cancel_top_up")
+                .trim(),
+            "80"
+        );
+
+        // Disable charge limit writes 100 while preserving saved percent.
+        let disable_res = bridge
+            .power_call(
+                "test.power",
+                "set_charge_limit",
+                json!({ "enabled": false }),
+            )
+            .expect("power.set_charge_limit(false)");
+        assert_eq!(disable_res["enabled"], json!(false));
+        assert_eq!(
+            std::fs::read_to_string(&threshold_file)
+                .expect("read threshold after disable")
+                .trim(),
+            "100"
+        );
+
+        // Out-of-bounds percent and non-bool enabled are rejected cleanly.
+        assert!(matches!(
+            bridge.power_call("test.power", "set_charge_limit", json!([true, 49])),
+            Err(HostError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            bridge.power_call("test.power", "set_charge_limit", json!([true, 96])),
+            Err(HostError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            bridge.power_call("test.power", "set_charge_limit", json!(["yes", 80])),
+            Err(HostError::InvalidArgument(_))
+        ));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn wave8_fcitx5_set_im_and_compositor_aliases_bridge() {
+        let tmp = TempDir::new().expect("tempdir");
+        let profile_path = tmp.path().join("config/fcitx5/profile");
+        std::fs::create_dir_all(profile_path.parent().expect("parent")).expect("mkdir fcitx5");
+        std::fs::write(
+            &profile_path,
+            r#"
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=keyboard-us
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=mozc
+Layout=
+
+[GroupOrder]
+0=Default
+"#,
+        )
+        .expect("write fcitx5 profile");
+
+        let drm_dir = tmp.path().join("drm");
+        let bl_dir = tmp.path().join("backlight");
+        std::fs::create_dir_all(drm_dir.join("card0-DP-1/ddc/i2c-5")).expect("mkdir ddc");
+        std::fs::create_dir_all(&bl_dir).expect("mkdir backlight");
+        let transport = Arc::new(kylver_services::InMemoryDdcTransport::new().with_bus(5, 70));
+        let monitors = kylver_services::MonitorBrightnessService::with_deps(
+            drm_dir,
+            bl_dir,
+            transport,
+            kylver_services::DEFAULT_BRIGHTNESS_CACHE_TTL,
+            kylver_services::DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(20),
+            None,
+        );
+        let paths = kylver_services::ServicePaths::in_dir(tmp.path());
+        let hub = ServiceHub::with_paths_and_monitors(paths, monitors);
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            outputs: vec![kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                internal: false,
+                focused: true,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            }],
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if hub
+                .snapshot()
+                .brightness_by_connector
+                .get("DP-1")
+                .is_some_and(|b| b.available && b.percent == 70)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let bridge = RealHostBridge::new(
+            hub.clone(),
+            ShellDispatcher::from_mpsc(tx),
+            Arc::new(Mutex::new(PopupCoordinator::new())),
+        )
+        .with_offline_io_sandbox(true);
+
+        // fcitx5.set_im switches active input method cleanly.
+        let im_snap = bridge
+            .fcitx5_call("test.im", "set_im", json!("mozc"))
+            .expect("fcitx5.set_im");
+        assert_eq!(im_snap["active_im"], json!("mozc"));
+        assert_eq!(im_snap["is_ime_active"], json!(true));
+
+        // compositor.brightness_list returns MonitorBrightnessEntry array.
+        let blist = bridge
+            .compositor_call("test.comp", "brightness_list", Value::Null)
+            .expect("brightness_list");
+        let blist_arr = blist.as_array().expect("brightness_list array");
+        assert_eq!(blist_arr.len(), 1);
+        assert_eq!(blist_arr[0]["output_name"], json!("DP-1"));
+        assert_eq!(blist_arr[0]["percent"], json!(70));
+        assert_eq!(blist_arr[0]["device"], json!("i2c-5"));
+
+        // brightness_set accepts `output` key and updates MonitorBrightnessService.
+        let bset = bridge
+            .compositor_call(
+                "test.comp",
+                "brightness_set",
+                json!({ "percent": 55, "output": "DP-1" }),
+            )
+            .expect("brightness_set with output");
+        assert_eq!(bset["output_name"], json!("DP-1"));
+        assert_eq!(bset["connector"], json!("DP-1"));
+        assert_eq!(bset["percent"], json!(55));
+
+        // night_light_status, set_night_light, toggle_night_light.
+        let nl0 = bridge
+            .compositor_call("test.comp", "night_light_status", Value::Null)
+            .expect("night_light_status");
+        assert_eq!(nl0["enabled"], json!(false));
+
+        let nl1 = bridge
+            .compositor_call("test.comp", "set_night_light", json!([true, 3600]))
+            .expect("set_night_light");
+        assert_eq!(nl1["enabled"], json!(true));
+        assert_eq!(nl1["kelvin"], json!(3600));
+
+        let nl2 = bridge
+            .compositor_call("test.comp", "toggle_night_light", Value::Null)
+            .expect("toggle_night_light off");
+        assert_eq!(nl2["enabled"], json!(false));
+
+        let nl3 = bridge
+            .compositor_call("test.comp", "toggle_night_light", Value::Null)
+            .expect("toggle_night_light on");
+        assert_eq!(nl3["enabled"], json!(true));
+
+        // cycle_xkb_layout & set_xkb_layout dispatch expected ShellActions.
+        let cyc = bridge
+            .compositor_call("test.comp", "cycle_xkb_layout", json!(1))
+            .expect("cycle_xkb_layout");
+        assert_eq!(cyc["delta"], json!(1));
+        let set_xkb = bridge
+            .compositor_call("test.comp", "set_xkb_layout", json!(2))
+            .expect("set_xkb_layout");
+        assert_eq!(set_xkb["index"], json!(2));
+
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        assert!(actions.contains(&ShellAction::SwitchKeyboardLayout(1)));
+        assert!(actions.contains(&ShellAction::SetKeyboardLayoutIndex(2)));
+        assert!(
+            actions
+                .iter()
+                .filter(|a| matches!(a, ShellAction::SetNightLight { .. }))
+                .count()
+                >= 3
+        );
+
         hub.stop();
     }
 }
