@@ -1,0 +1,37 @@
+id = "kylver.theme-picker"
+name = "Theme Picker"
+version = "1.0.0"
+description = "Frameless 3D depth-cascade coverflow theme picker with live color preview, mini-desktop palette swatches, and type-to-filter"
+entry = "init.luau"
+kinds = ["bar", "modal"]
+capabilities = ["theme", "ui", "ipc", "timer"]
+
+[modal]
+placement = "center"
+max_width_fraction = 0.94
+max_height_fraction = 0.85
+keys = "exclusive"
+backdrop_dim = true
+dismiss_on_outside_click = true
+dismiss_on_escape = false
+chrome = "frameless"
+preload_on_start = true
+commands = ["picker.theme", "theme-picker", "themes"]
+
+[defaults]
+diffuse_backdrop = true
+live_preview_on_navigate = true
+
+[[settings_schema]]
+key = "diffuse_backdrop"
+label = "Diffuse shadow backdrop"
+description = "Render a soft ambient shadow halo behind the carousel to separate cards from busy wallpapers."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "live_preview_on_navigate"
+label = "Live preview while navigating"
+description = "Automatically preview each focused theme's colors as you step through the carousel; reverts cleanly on cancel."
+section = "Behavior"
+type = "bool"

@@ -33,6 +33,7 @@ const BUNDLED_EXTENSION_IDS: &[&str] = &[
     "kylver.polkit",
     "kylver.portal-picker",
     "kylver.power",
+    "kylver.theme-picker",
     "kylver.tray",
     "kylver.wallpaper-picker",
     "kylver.workspaces",
@@ -655,6 +656,60 @@ impl HostBridge for RealisticMockHostBridge {
                     "width": 2560,
                     "height": 1440,
                     "file_size": 2_000_000
+                }
+            ])),
+            (ServiceDomain::Theme, "list") => Ok(json!([
+                {
+                    "slug": "tokyo-night",
+                    "name": "Tokyo Night",
+                    "dir": "",
+                    "is_user": false,
+                    "is_stock": true,
+                    "deletable": false,
+                    "is_active": true,
+                    "is_light": false,
+                    "preview_path": "/usr/share/kylver/themes/tokyo-night/bg.png",
+                    "preview_file_size": 450_000,
+                    "thumbnail_path": "/cache/thumbs/tokyo-night.jpg",
+                    "background_count": 1,
+                    "palette": {
+                        "background": "#1a1b26",
+                        "lighter_background": "#24283b",
+                        "foreground": "#c0caf5",
+                        "accent": "#7aa2f7",
+                        "red": "#f7768e",
+                        "orange": "#ff9e64",
+                        "yellow": "#e0af68",
+                        "green": "#9ece6a",
+                        "blue": "#7aa2f7",
+                        "magenta": "#bb9af7"
+                    }
+                },
+                {
+                    "slug": "everforest-light",
+                    "name": "Everforest Light",
+                    "dir": "",
+                    "is_user": false,
+                    "is_stock": true,
+                    "deletable": false,
+                    "is_active": false,
+                    "is_light": true,
+                    "preview_path": null,
+                    "preview_file_size": null,
+                    "thumbnail_path": null,
+                    "background_count": 0,
+                    "palette": {
+                        "background": "#fdf6e3",
+                        "lighter_background": "#f4f0d9",
+                        "foreground": "#5c6a72",
+                        "accent": "#8da101",
+                        "red": "#f85552",
+                        "orange": "#f57d26",
+                        "yellow": "#dfa000",
+                        "green": "#8da101",
+                        "blue": "#3a94c5",
+                        "magenta": "#df69ba"
+                    }
                 }
             ])),
             (ServiceDomain::Theme, "set_background") => Ok(json!({ "ok": true })),
