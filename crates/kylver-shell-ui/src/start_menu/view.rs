@@ -2125,7 +2125,10 @@ fn display_list_row(
 ) -> El {
     let kit = &look.kit;
     let is_container = matches!(item.kind, MenuKind::Menu | MenuKind::Link);
-    let pinnable = !matches!(item.kind, MenuKind::Window | MenuKind::RecentFile);
+    let pinnable = !matches!(
+        item.kind,
+        MenuKind::Window | MenuKind::RecentFile | MenuKind::Calculator | MenuKind::Command
+    );
 
     let mut row_el = display_list_row_visual(item, idx, active, active_theme, look);
 

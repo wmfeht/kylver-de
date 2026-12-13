@@ -52,6 +52,10 @@ const MAX_DISK_HEADER_PROBE_BYTES: usize = 256 * 1024;
 /// Bounded wait for one-shot `wl-paste` invocations so a stalled clipboard owner never hangs.
 const WL_PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Bounded wait for one-shot `wl-copy` invocations so a stalled clipboard process never leaks a
+/// blocking worker thread.
+const WL_COPY_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Backoff before restarting an exited `wl-paste --watch` supervisor child.
 const WATCHER_RESTART_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -1051,6 +1055,40 @@ impl ClipboardHistoryService {
         }
     }
 
+    /// Copies `text` to the Wayland clipboard via `wl-copy` with a bounded 3-second timeout and
+    /// immediately records non-empty text into clipboard history.
+    ///
+    /// When this service runs in in-memory offline mode ([`Self::in_memory`]), the text is
+    /// recorded in memory without spawning an external `wl-copy` process.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if recording history fails or if spawning, writing to, or waiting
+    /// for `wl-copy` fails or times out.
+    pub fn copy_text(&self, text: &str, wayland_display: Option<&str>) -> Result<(), ServiceError> {
+        self.copy_text_with_timeout(text, wayland_display, WL_COPY_TIMEOUT)
+    }
+
+    fn copy_text_with_timeout(
+        &self,
+        text: &str,
+        wayland_display: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(), ServiceError> {
+        if !text.trim().is_empty() {
+            let _ = self.record_text(text, &["text/plain"])?;
+        }
+        if !self.inner.persist_to_disk {
+            return Ok(());
+        }
+        run_wl_copy_bounded(
+            &self.inner.wl_copy_program,
+            None,
+            text.as_bytes(),
+            wayland_display,
+            timeout,
+        )
+    }
+
     /// Sets the pinned state for the entry matching `id`, re-sorts pinned entries ahead of
     /// unpinned entries, persists atomically (`0600`), and notifies subscribers.
     ///
@@ -1473,16 +1511,28 @@ fn run_wl_paste_bounded(
 }
 
 fn run_wl_copy(program: &str, mime: Option<&str>, bytes: &[u8]) -> Result<(), ServiceError> {
+    run_wl_copy_bounded(program, mime, bytes, None, WL_COPY_TIMEOUT)
+}
+
+fn run_wl_copy_bounded(
+    program: &str,
+    mime: Option<&str>,
+    bytes: &[u8],
+    wayland_display: Option<&str>,
+    timeout: Duration,
+) -> Result<(), ServiceError> {
     let mut cmd = Command::new(program);
     if let Some(m) = mime {
         cmd.args(["--type", m]);
     }
-    let mut child = cmd
-        .stdin(Stdio::piped())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .env_remove("WAYLAND_SOCKET")
-        .spawn()?;
+        .env_remove("WAYLAND_SOCKET");
+    if let Some(wd) = wayland_display.filter(|s| !s.is_empty()) {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    let mut child = cmd.spawn()?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let write_result = stdin.write_all(bytes).and_then(|()| stdin.flush());
@@ -1494,9 +1544,24 @@ fn run_wl_copy(program: &str, mime: Option<&str>, bytes: &[u8]) -> Result<(), Se
         }
     }
 
-    let status = child.wait()?;
-    if !status.success() {
-        return Err(ServiceError::Watch(format!("wl-copy failed ({status})")));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    let Some(st) = status else {
+        return Err(ServiceError::Watch("wl-copy timed out".to_owned()));
+    };
+    if !st.success() {
+        return Err(ServiceError::Watch(format!("wl-copy failed ({st})")));
     }
     Ok(())
 }
@@ -2223,5 +2288,80 @@ mod tests {
         assert_eq!(list[0].width, Some(21));
         assert_eq!(list[0].height, Some(15));
         assert_eq!(list[0].size_bytes, Some(legacy_png.len() as u64));
+    }
+
+    #[test]
+    fn copy_text_supports_in_memory_offline_live_env_and_bounded_timeout() {
+        // 1. In-memory offline mode records non-empty text without spawning external `wl-copy`.
+        let mem = ClipboardHistoryService::in_memory(DEFAULT_MAX_ENTRIES);
+        mem.copy_text("   ", Some("wayland-99"))
+            .expect("whitespace copy succeeds without recording");
+        assert!(mem.list().is_empty());
+
+        mem.copy_text("42", Some("wayland-99"))
+            .expect("in-memory copy_text succeeds offline");
+        let list = mem.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].text.as_deref(), Some("42"));
+
+        // 2. Live/disk-backed service records history and passes stdin + WAYLAND_DISPLAY cleanly
+        //    while stripping WAYLAND_SOCKET.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let capture_path = dir.path().join("captured.txt");
+        let ok_script = dir.path().join("mock-wl-copy.sh");
+        fs::write(
+            &ok_script,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|' \"$WAYLAND_DISPLAY\" \"${{WAYLAND_SOCKET:-unset}}\" > '{}'\ncat >> '{}'\n",
+                capture_path.display(),
+                capture_path.display()
+            ),
+        )
+        .expect("write mock wl-copy");
+        fs::set_permissions(&ok_script, Permissions::from_mode(0o700)).expect("chmod mock");
+
+        let svc = ClipboardHistoryService::offline_with_programs(
+            ClipboardHistoryPaths::from_root(dir.path().join("state")),
+            DEFAULT_MAX_ENTRIES,
+            ok_script.to_string_lossy().into_owned(),
+            "wl-paste",
+        );
+        svc.copy_text("3.14159", Some("wayland-test-7"))
+            .expect("mock wl-copy succeeds");
+        assert_eq!(
+            fs::read_to_string(&capture_path).expect("read captured output"),
+            "wayland-test-7|unset|3.14159"
+        );
+        let persisted_list = svc.list();
+        assert_eq!(persisted_list.len(), 1);
+        assert_eq!(persisted_list[0].text.as_deref(), Some("3.14159"));
+
+        // 3. Hanging `wl-copy` stub is killed and reaped when the bounded timeout expires.
+        let hang_script = dir.path().join("hang-wl-copy.sh");
+        fs::write(&hang_script, "#!/bin/sh\nexec sleep 30\n").expect("write hanging stub");
+        fs::set_permissions(&hang_script, Permissions::from_mode(0o700)).expect("chmod hang");
+
+        let hang_svc = ClipboardHistoryService::offline_with_programs(
+            ClipboardHistoryPaths::from_root(dir.path().join("state-hang")),
+            DEFAULT_MAX_ENTRIES,
+            hang_script.to_string_lossy().into_owned(),
+            "wl-paste",
+        );
+        let started = Instant::now();
+        let err = hang_svc
+            .copy_text_with_timeout("99", Some("wayland-hang"), Duration::from_millis(120))
+            .expect_err("hanging wl-copy must fail with bounded timeout");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, ServiceError::Watch(ref msg) if msg.contains("timed out")),
+            "expected timeout Watch error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded timeout must return promptly, elapsed={elapsed:?}"
+        );
+        // History entry was still recorded immediately before external wl-copy timed out.
+        assert_eq!(hang_svc.list().len(), 1);
+        assert_eq!(hang_svc.list()[0].text.as_deref(), Some("99"));
     }
 }

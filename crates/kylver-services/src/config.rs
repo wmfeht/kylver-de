@@ -58,6 +58,12 @@ pub const MAX_IDLE_DIM_PERCENT: u32 = 100;
 pub const DEFAULT_DPMS_SECS: u64 = 300;
 /// Default automatic system suspend timeout in seconds (`0` disables).
 pub const DEFAULT_SUSPEND_SECS: u64 = 0;
+/// Default battery charge threshold percentage (`50..=100`).
+pub const DEFAULT_POWER_CHARGE_LIMIT_PCT: u8 = 80;
+/// Minimum allowed battery charge threshold percentage (`50..=100`).
+pub const MIN_POWER_CHARGE_LIMIT_PCT: u8 = 50;
+/// Maximum allowed battery charge threshold percentage (`50..=100`).
+pub const MAX_POWER_CHARGE_LIMIT_PCT: u8 = 100;
 
 /// `[general]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +456,13 @@ pub struct LauncherConfig {
     pub top_inset_px: f32,
     /// Backdrop dimming percentage behind the launcher overlay (`0..=100`, default `36`).
     pub backdrop_dim: u8,
+    /// Whether inline calculator evaluation is enabled in launcher search (default `true`).
+    pub enable_calculator: bool,
+    /// Whether the `>` command runner mode is enabled in the launcher (default `true`).
+    pub enable_command_runner: bool,
+    /// Whether destructive session/power actions (`Logout`, `Reboot`, `Shutdown`) prompt for
+    /// confirmation before executing (default `true`).
+    pub confirm_power_actions: bool,
 }
 
 impl Default for LauncherConfig {
@@ -462,6 +475,9 @@ impl Default for LauncherConfig {
             top_inset_auto: true,
             top_inset_px: DEFAULT_LAUNCHER_TOP_INSET_PX,
             backdrop_dim: DEFAULT_LAUNCHER_BACKDROP_DIM,
+            enable_calculator: true,
+            enable_command_runner: true,
+            confirm_power_actions: true,
         }
     }
 }
@@ -523,7 +539,8 @@ pub struct IdleConfig {
     /// Target screen brightness percentage during idle dimming (`1..=100`, default `20`).
     pub dim_percent: u32,
     /// Display power-off (DPMS) timeout in seconds (`0` disables, clamped `0..=86400`, default
-    /// `300`).
+    /// `300`; accepts `dpms_off_secs` alias).
+    #[serde(alias = "dpms_off_secs")]
     pub dpms_secs: u64,
     /// Screen lock timeout in seconds (`0` disables, clamped `0..=86400`, default `300`).
     pub lock_secs: u64,
@@ -548,6 +565,34 @@ impl Default for IdleConfig {
 }
 
 impl IdleConfig {
+    /// Returns the dim/screensaver stage timeout in seconds (`0` disables).
+    #[must_use]
+    pub const fn dim_secs(&self) -> u64 {
+        self.screensaver_secs
+    }
+
+    /// Updates the dim/screensaver stage timeout in seconds (`0` disables).
+    pub const fn set_dim_secs(&mut self, secs: u64) {
+        self.screensaver_secs = secs;
+    }
+
+    /// Returns the legacy screensaver stage timeout in seconds (alias for [`Self::dim_secs`]).
+    #[must_use]
+    pub const fn screensaver_secs(&self) -> u64 {
+        self.screensaver_secs
+    }
+
+    /// Returns the DPMS output power-off stage timeout in seconds (`0` disables).
+    #[must_use]
+    pub const fn dpms_off_secs(&self) -> u64 {
+        self.dpms_secs
+    }
+
+    /// Updates the DPMS output power-off stage timeout in seconds (`0` disables).
+    pub const fn set_dpms_off_secs(&mut self, secs: u64) {
+        self.dpms_secs = secs;
+    }
+
     /// Returns a normalized copy with timeouts clamped to `0..=86400` seconds and `dim_percent`
     /// clamped to `1..=100`.
     #[must_use]
@@ -563,6 +608,82 @@ impl IdleConfig {
     }
 }
 
+/// Action triggered by a hardware power event (lid close or power button) under `[power]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PowerTriggerAction {
+    /// Take no action.
+    Nothing,
+    /// Lock the active desktop session.
+    Lock,
+    /// Suspend the machine to RAM.
+    Suspend,
+    /// Hibernate the machine to disk.
+    Hibernate,
+    /// Shut down the machine cleanly.
+    Shutdown,
+    /// Prompt the user with the interactive power menu.
+    #[default]
+    Ask,
+}
+
+impl PowerTriggerAction {
+    /// Returns the canonical kebab-case config/wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nothing => "nothing",
+            Self::Lock => "lock",
+            Self::Suspend => "suspend",
+            Self::Hibernate => "hibernate",
+            Self::Shutdown => "shutdown",
+            Self::Ask => "ask",
+        }
+    }
+}
+
+/// `[power]` section of `~/.config/kylver/shell.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PowerPolicyConfig {
+    /// Action triggered when the laptop lid closes on battery power (default
+    /// [`PowerTriggerAction::Suspend`]).
+    pub lid_close_battery: PowerTriggerAction,
+    /// Action triggered when the laptop lid closes on AC power (default
+    /// [`PowerTriggerAction::Lock`]).
+    pub lid_close_ac: PowerTriggerAction,
+    /// Action triggered when the hardware power button is pressed (default
+    /// [`PowerTriggerAction::Ask`]).
+    pub power_button: PowerTriggerAction,
+    /// Whether battery charge threshold limiting is enabled (default `false`).
+    pub charge_limit_enabled: bool,
+    /// Battery charge threshold percentage (`50..=100`, default `80`).
+    pub charge_limit_pct: u8,
+}
+
+impl Default for PowerPolicyConfig {
+    fn default() -> Self {
+        Self {
+            lid_close_battery: PowerTriggerAction::Suspend,
+            lid_close_ac: PowerTriggerAction::Lock,
+            power_button: PowerTriggerAction::Ask,
+            charge_limit_enabled: false,
+            charge_limit_pct: DEFAULT_POWER_CHARGE_LIMIT_PCT,
+        }
+    }
+}
+
+impl PowerPolicyConfig {
+    /// Returns a normalized copy with `charge_limit_pct` clamped into `50..=100`.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.charge_limit_pct = self
+            .charge_limit_pct
+            .clamp(MIN_POWER_CHARGE_LIMIT_PCT, MAX_POWER_CHARGE_LIMIT_PCT);
+        self
+    }
+}
+
 /// `[lock]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -571,7 +692,9 @@ pub struct LockConfig {
     /// `kylver-lock` then `login`). Blank strings normalize to `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pam_service: Option<String>,
-    /// Lock the session automatically before system suspend (`PrepareForSleep`, default `true`).
+    /// Lock the session automatically before system suspend (`PrepareForSleep`, default `true`;
+    /// accepts `lock_before_suspend` alias).
+    #[serde(alias = "lock_before_suspend")]
     pub lock_on_sleep: bool,
     /// Lock the session immediately when returning from another Linux VT (default `false`).
     pub lock_on_vt_return: bool,
@@ -580,8 +703,14 @@ pub struct LockConfig {
     pub allow_media_keys: bool,
     /// Allow `Ctrl+Alt+F1..F12` VT switching while locked (default `true`).
     pub allow_vt_switch_while_locked: bool,
-    /// Show the MPRIS now-playing media widget on the built-in lock screen (default `true`).
+    /// Show the clock widget on the built-in lock screen (default `true`).
+    pub show_clock: bool,
+    /// Show the MPRIS now-playing media widget on the built-in lock screen (default `true`;
+    /// accepts `show_media` alias).
+    #[serde(alias = "show_media")]
     pub show_media_widget: bool,
+    /// Blur the desktop wallpaper behind the built-in lock screen (default `true`).
+    pub blur_wallpaper: bool,
     /// Show suspend/reboot/shutdown action pills on the built-in lock screen (default `true`).
     pub show_power_pills: bool,
     /// Action triggered when a laptop lid is closed (default [`LidCloseAction::LockAndSuspend`]).
@@ -591,6 +720,9 @@ pub struct LockConfig {
     pub power_button_action: PowerButtonAction,
 }
 
+/// Alias for [`LockConfig`] matching Component 09 lock-screen settings terminology.
+pub type LockScreenConfig = LockConfig;
+
 impl Default for LockConfig {
     fn default() -> Self {
         Self {
@@ -599,7 +731,9 @@ impl Default for LockConfig {
             lock_on_vt_return: false,
             allow_media_keys: true,
             allow_vt_switch_while_locked: true,
+            show_clock: true,
             show_media_widget: true,
+            blur_wallpaper: true,
             show_power_pills: true,
             lid_close_action: LidCloseAction::LockAndSuspend,
             power_button_action: PowerButtonAction::ShowPowerMenu,
@@ -608,6 +742,20 @@ impl Default for LockConfig {
 }
 
 impl LockConfig {
+    /// Returns whether the lock screen shows the MPRIS media widget (alias for
+    /// [`Self::show_media_widget`]).
+    #[must_use]
+    pub const fn show_media(&self) -> bool {
+        self.show_media_widget
+    }
+
+    /// Returns whether the session locks automatically before suspend (alias for
+    /// [`Self::lock_on_sleep`]).
+    #[must_use]
+    pub const fn lock_before_suspend(&self) -> bool {
+        self.lock_on_sleep
+    }
+
     /// Returns a normalized copy with `pam_service` trimmed and blank strings collapsed to `None`.
     #[must_use]
     pub fn normalized(mut self) -> Self {
@@ -615,6 +763,50 @@ impl LockConfig {
             .pam_service
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
+        self
+    }
+}
+
+/// Feedback mode for terminal/system bell alerts (`audio.system_bell_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SystemBellMode {
+    /// Play an audible system bell sound.
+    #[default]
+    Sound,
+    /// Flash a visual bell indicator without audio.
+    Visual,
+    /// Trigger both audible and visual bell feedback.
+    Both,
+    /// Disable system bell feedback completely.
+    Off,
+}
+
+impl SystemBellMode {
+    /// Returns the canonical kebab-case config/wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sound => "sound",
+            Self::Visual => "visual",
+            Self::Both => "both",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// `[audio]` section of `~/.config/kylver/shell.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioPreferencesConfig {
+    /// System bell feedback mode (default [`SystemBellMode::Sound`]).
+    pub system_bell_mode: SystemBellMode,
+}
+
+impl AudioPreferencesConfig {
+    /// Returns a normalized copy of audio preferences.
+    #[must_use]
+    pub const fn normalized(self) -> Self {
         self
     }
 }
@@ -812,8 +1004,12 @@ pub struct ShellConfig {
     pub notifications: NotificationsConfig,
     /// Screensaver, dim, DPMS, lock, and suspend timeout configuration.
     pub idle: IdleConfig,
+    /// Power trigger policies (lid close, power button) and battery charge limit configuration.
+    pub power: PowerPolicyConfig,
     /// Session lock screen, PAM service, and hardware switch policy configuration.
     pub lock: LockConfig,
+    /// Audio and system bell preferences.
+    pub audio: AudioPreferencesConfig,
     /// Luau shell extension enablement and per-extension setting overrides.
     pub extensions: ExtensionsConfig,
 }
@@ -888,7 +1084,7 @@ impl ShellConfig {
                     continue;
                 }
             };
-            let table = match toml::from_str::<toml::Table>(&raw) {
+            let mut table = match toml::from_str::<toml::Table>(&raw) {
                 Ok(table) => table,
                 Err(err) => {
                     tracing::warn!(
@@ -899,6 +1095,7 @@ impl ShellConfig {
                     continue;
                 }
             };
+            canonicalize_shell_toml_aliases(&mut table);
             let mut candidate = merged.clone();
             merge_toml_tables(&mut candidate, table);
             match toml::Value::Table(candidate.clone()).try_into::<Self>() {
@@ -970,7 +1167,9 @@ impl ShellConfig {
             scrollbars: self.scrollbars.normalized(),
             notifications: self.notifications.clamped(),
             idle: self.idle.normalized(),
+            power: self.power.normalized(),
             lock: self.lock.normalized(),
+            audio: self.audio.normalized(),
             extensions: self.extensions.normalized(),
         }
     }
@@ -995,6 +1194,25 @@ pub fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
                 base.insert(key, other);
             }
         }
+    }
+}
+
+fn canonicalize_shell_toml_aliases(table: &mut toml::Table) {
+    if let Some(toml::Value::Table(idle)) = table.get_mut("idle") {
+        rename_alias_key(idle, "dim_secs", "screensaver_secs");
+        rename_alias_key(idle, "dpms_off_secs", "dpms_secs");
+    }
+    if let Some(toml::Value::Table(lock)) = table.get_mut("lock") {
+        rename_alias_key(lock, "show_media", "show_media_widget");
+        rename_alias_key(lock, "lock_before_suspend", "lock_on_sleep");
+    }
+}
+
+fn rename_alias_key(section: &mut toml::Table, alias: &str, canonical: &str) {
+    if !section.contains_key(canonical)
+        && let Some(val) = section.remove(alias)
+    {
+        section.insert(canonical.to_owned(), val);
     }
 }
 
@@ -1712,5 +1930,214 @@ power_button_action = "suspend"
             .expect("serialize shell.toml");
         let reparsed = ShellConfig::from_toml_str(&serialized).expect("reparse shell.toml");
         assert_eq!(reparsed, custom);
+    }
+
+    #[test]
+    fn component_09_config_defaults_aliases_clamping_and_legacy_backwards_compat() {
+        // 1. Default values for [launcher], [power], [lock], [audio].
+        let defaults = ShellConfig::from_toml_str("").expect("empty toml parses");
+        assert!(defaults.launcher.enable_calculator);
+        assert!(defaults.launcher.enable_command_runner);
+        assert!(defaults.launcher.confirm_power_actions);
+
+        assert_eq!(defaults.idle.dim_secs(), DEFAULT_SCREENSAVER_SECS);
+        assert_eq!(defaults.idle.screensaver_secs(), DEFAULT_SCREENSAVER_SECS);
+        assert_eq!(defaults.idle.dpms_off_secs(), DEFAULT_DPMS_SECS);
+        assert_eq!(defaults.idle.lock_secs, DEFAULT_LOCK_SECS);
+        assert_eq!(defaults.idle.suspend_secs, DEFAULT_SUSPEND_SECS);
+
+        assert_eq!(
+            defaults.power.lid_close_battery,
+            PowerTriggerAction::Suspend
+        );
+        assert_eq!(defaults.power.lid_close_ac, PowerTriggerAction::Lock);
+        assert_eq!(defaults.power.power_button, PowerTriggerAction::Ask);
+        assert!(!defaults.power.charge_limit_enabled);
+        assert_eq!(
+            defaults.power.charge_limit_pct,
+            DEFAULT_POWER_CHARGE_LIMIT_PCT
+        );
+
+        let lock_screen: &LockScreenConfig = &defaults.lock;
+        assert!(lock_screen.show_clock);
+        assert!(lock_screen.show_media());
+        assert!(lock_screen.show_media_widget);
+        assert!(lock_screen.blur_wallpaper);
+        assert!(lock_screen.lock_before_suspend());
+        assert!(lock_screen.lock_on_sleep);
+
+        assert_eq!(defaults.audio.system_bell_mode, SystemBellMode::Sound);
+        assert_eq!(SystemBellMode::Sound.as_str(), "sound");
+        assert_eq!(SystemBellMode::Visual.as_str(), "visual");
+        assert_eq!(SystemBellMode::Both.as_str(), "both");
+        assert_eq!(SystemBellMode::Off.as_str(), "off");
+
+        assert_eq!(PowerTriggerAction::Nothing.as_str(), "nothing");
+        assert_eq!(PowerTriggerAction::Lock.as_str(), "lock");
+        assert_eq!(PowerTriggerAction::Suspend.as_str(), "suspend");
+        assert_eq!(PowerTriggerAction::Hibernate.as_str(), "hibernate");
+        assert_eq!(PowerTriggerAction::Shutdown.as_str(), "shutdown");
+        assert_eq!(PowerTriggerAction::Ask.as_str(), "ask");
+
+        // 2. Legacy `screensaver_secs`-only shell.toml migrates losslessly with safe defaults for
+        //    all new sections.
+        let legacy = ShellConfig::from_toml_str(
+            r#"
+[idle]
+screensaver_secs = 180
+lock_secs = 420
+"#,
+        )
+        .expect("legacy screensaver_secs-only toml parses");
+        assert_eq!(legacy.idle.screensaver_secs, 180);
+        assert_eq!(legacy.idle.dim_secs(), 180);
+        assert_eq!(legacy.idle.dpms_secs, DEFAULT_DPMS_SECS);
+        assert_eq!(legacy.idle.dpms_off_secs(), DEFAULT_DPMS_SECS);
+        assert_eq!(legacy.idle.lock_secs, 420);
+        assert_eq!(legacy.idle.suspend_secs, DEFAULT_SUSPEND_SECS);
+        assert!(legacy.launcher.enable_calculator);
+        assert!(legacy.launcher.enable_command_runner);
+        assert!(legacy.launcher.confirm_power_actions);
+        assert_eq!(legacy.power, PowerPolicyConfig::default());
+        assert_eq!(legacy.audio, AudioPreferencesConfig::default());
+
+        // 3. Component 09 aliases (`dim_secs`, `dpms_off_secs`, `show_media`,
+        //    `lock_before_suspend`) and charge_limit_pct clamping (`50..=100`).
+        let low_clamped = ShellConfig::from_toml_str(
+            r#"
+[launcher]
+enable_calculator = false
+enable_command_runner = false
+confirm_power_actions = false
+
+[idle]
+dim_secs = 95
+dpms_off_secs = 210
+lock_secs = 330
+suspend_secs = 900
+
+[power]
+lid_close_battery = "hibernate"
+lid_close_ac = "nothing"
+power_button = "shutdown"
+charge_limit_enabled = true
+charge_limit_pct = 10
+
+[lock]
+show_clock = false
+show_media = false
+blur_wallpaper = false
+lock_before_suspend = false
+
+[audio]
+system_bell_mode = "visual"
+"#,
+        )
+        .expect("aliased component 09 toml parses");
+
+        assert!(!low_clamped.launcher.enable_calculator);
+        assert!(!low_clamped.launcher.enable_command_runner);
+        assert!(!low_clamped.launcher.confirm_power_actions);
+
+        assert_eq!(low_clamped.idle.dim_secs(), 95);
+        assert_eq!(low_clamped.idle.screensaver_secs, 95);
+        assert_eq!(low_clamped.idle.dpms_off_secs(), 210);
+        assert_eq!(low_clamped.idle.dpms_secs, 210);
+        assert_eq!(low_clamped.idle.lock_secs, 330);
+        assert_eq!(low_clamped.idle.suspend_secs, 900);
+
+        assert_eq!(
+            low_clamped.power.lid_close_battery,
+            PowerTriggerAction::Hibernate
+        );
+        assert_eq!(low_clamped.power.lid_close_ac, PowerTriggerAction::Nothing);
+        assert_eq!(low_clamped.power.power_button, PowerTriggerAction::Shutdown);
+        assert!(low_clamped.power.charge_limit_enabled);
+        assert_eq!(
+            low_clamped.power.charge_limit_pct,
+            MIN_POWER_CHARGE_LIMIT_PCT
+        );
+
+        assert!(!low_clamped.lock.show_clock);
+        assert!(!low_clamped.lock.show_media_widget);
+        assert!(!low_clamped.lock.show_media());
+        assert!(!low_clamped.lock.blur_wallpaper);
+        assert!(!low_clamped.lock.lock_on_sleep);
+        assert!(!low_clamped.lock.lock_before_suspend());
+
+        assert_eq!(low_clamped.audio.system_bell_mode, SystemBellMode::Visual);
+
+        // Upper clamp check (`charge_limit_pct > 100` -> `100`).
+        let high_clamped = ShellConfig::from_toml_str(
+            r#"
+[power]
+charge_limit_pct = 250
+
+[audio]
+system_bell_mode = "both"
+"#,
+        )
+        .expect("high charge limit clamps");
+        assert_eq!(
+            high_clamped.power.charge_limit_pct,
+            MAX_POWER_CHARGE_LIMIT_PCT
+        );
+        assert_eq!(high_clamped.audio.system_bell_mode, SystemBellMode::Both);
+
+        // Full TOML round-trip preserves every new section identically.
+        let serialized = low_clamped
+            .to_toml_string_pretty()
+            .expect("serialize component 09 shell.toml");
+        let reparsed =
+            ShellConfig::from_toml_str(&serialized).expect("reparse component 09 shell.toml");
+        assert_eq!(reparsed, low_clamped);
+    }
+
+    #[test]
+    fn load_layered_canonicalizes_idle_and_lock_alias_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sys_path = dir.path().join("system/shell.toml");
+        let user_path = dir.path().join("user/shell.toml");
+        fs::create_dir_all(sys_path.parent().expect("sys parent")).expect("mkdir sys");
+        fs::create_dir_all(user_path.parent().expect("user parent")).expect("mkdir user");
+
+        fs::write(
+            &sys_path,
+            r#"
+[idle]
+screensaver_secs = 150
+dpms_secs = 300
+
+[lock]
+show_media_widget = true
+lock_on_sleep = true
+"#,
+        )
+        .expect("write sys shell.toml");
+
+        fs::write(
+            &user_path,
+            r#"
+[idle]
+dim_secs = 75
+dpms_off_secs = 180
+
+[lock]
+show_media = false
+lock_before_suspend = false
+"#,
+        )
+        .expect("write user shell.toml");
+
+        let merged = ShellConfig::load_layered(&[sys_path, user_path])
+            .expect("user alias layer cleanly overrides system canonical keys");
+        assert_eq!(merged.idle.screensaver_secs, 75);
+        assert_eq!(merged.idle.dim_secs(), 75);
+        assert_eq!(merged.idle.dpms_secs, 180);
+        assert_eq!(merged.idle.dpms_off_secs(), 180);
+        assert!(!merged.lock.show_media_widget);
+        assert!(!merged.lock.show_media());
+        assert!(!merged.lock.lock_on_sleep);
+        assert!(!merged.lock.lock_before_suspend());
     }
 }

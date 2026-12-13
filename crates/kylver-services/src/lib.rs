@@ -57,16 +57,18 @@ pub use clock::{
 };
 pub use compositor::{KylverCompositorSnapshot, layout_icon_for};
 pub use config::{
-    BarBackgroundMode, BarConfig, BarEdge, BarLayoutConfig, BarPosition, BarZone,
-    DEFAULT_DPMS_SECS, DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y,
+    AudioPreferencesConfig, BarBackgroundMode, BarConfig, BarEdge, BarLayoutConfig, BarPosition,
+    BarZone, DEFAULT_DPMS_SECS, DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y,
     DEFAULT_IDLE_DIM_PERCENT, DEFAULT_LAUNCHER_BACKDROP_DIM, DEFAULT_LAUNCHER_TOP_INSET_PX,
-    DEFAULT_MAX_RECENT, DEFAULT_SCROLLBAR_HOVER_WIDTH, DEFAULT_SUSPEND_SECS, ExtensionsConfig,
-    GeneralConfig, IdleConfig, LauncherConfig, LauncherLayout, LidCloseAction, LockConfig,
-    MAX_BAR_HEIGHT_SCALE, MAX_FLOATING_MARGIN, MAX_IDLE_DIM_PERCENT, MAX_IDLE_TIMEOUT_SECS,
-    MAX_LAUNCHER_BACKDROP_DIM, MAX_LAUNCHER_TOP_INSET_PX, MAX_RECENT_LIMIT,
+    DEFAULT_MAX_RECENT, DEFAULT_POWER_CHARGE_LIMIT_PCT, DEFAULT_SCROLLBAR_HOVER_WIDTH,
+    DEFAULT_SUSPEND_SECS, ExtensionsConfig, GeneralConfig, IdleConfig, LauncherConfig,
+    LauncherLayout, LidCloseAction, LockConfig, LockScreenConfig, MAX_BAR_HEIGHT_SCALE,
+    MAX_FLOATING_MARGIN, MAX_IDLE_DIM_PERCENT, MAX_IDLE_TIMEOUT_SECS, MAX_LAUNCHER_BACKDROP_DIM,
+    MAX_LAUNCHER_TOP_INSET_PX, MAX_POWER_CHARGE_LIMIT_PCT, MAX_RECENT_LIMIT,
     MAX_SCROLLBAR_HOVER_WIDTH, MIN_BAR_HEIGHT_SCALE, MIN_IDLE_DIM_PERCENT,
-    MIN_SCROLLBAR_HOVER_WIDTH, PinnedLayout, PowerButtonAction, SYSTEM_SHELL_CONFIG_PATH,
-    ScrollbarsConfig, ShellConfig, default_shell_config_path, kylver_cache_dir, kylver_config_dir,
+    MIN_POWER_CHARGE_LIMIT_PCT, MIN_SCROLLBAR_HOVER_WIDTH, PinnedLayout, PowerButtonAction,
+    PowerPolicyConfig, PowerTriggerAction, SYSTEM_SHELL_CONFIG_PATH, ScrollbarsConfig, ShellConfig,
+    SystemBellMode, default_shell_config_path, kylver_cache_dir, kylver_config_dir,
     kylver_state_dir, merge_toml_tables, shell_config_layers_for_env,
 };
 pub use editor::{
@@ -93,9 +95,10 @@ pub use io_host::{
     TcpSocketManager, UnixSocketManager,
 };
 pub use launcher::{
-    AppBadge, BuiltInMenuRoute, DesktopApp, DisplayRow, LauncherActionKind, LauncherSnapshot,
-    MenuItem, MenuKind, MenuTree, OpenWindowEntry, PinEntry, PinStore, PinTarget, PinnedChild,
-    PowerActionKind, RecentFile, ResolvedRoute, RowSection,
+    AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, DEFAULT_PROVIDER_PRIORITY, DesktopApp,
+    DisplayRow, LauncherActionKind, LauncherSnapshot, MenuItem, MenuKind, MenuTree,
+    OpenWindowEntry, PinEntry, PinStore, PinTarget, PinnedChild, PowerActionKind, ProviderRegistry,
+    RecentFile, ResolvedRoute, RowSection, SearchContext, SearchProvider,
 };
 pub use media::{MediaService, MediaSnapshot, MprisPlayer, PlaybackStatus};
 pub use monitor::{
