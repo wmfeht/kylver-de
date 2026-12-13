@@ -1617,6 +1617,45 @@ impl ServiceHub {
         Ok(result)
     }
 
+    /// Sets keyboard LED backlight brightness to an absolute `percent` (`0..=100`), updates
+    /// [`ShellSnapshot::monitor`], and bumps [`ServiceSlice::Monitor`] immediately so reactive
+    /// listeners (e.g. `kylver.osd`) receive `monitor.changed`.
+    ///
+    /// # Errors
+    /// Returns an error message if no keyboard backlight device is available or updating
+    /// brightness fails.
+    pub fn set_kbd_brightness(&self, percent: u32) -> Result<KbdBacklightStatus, String> {
+        let clamped = percent.min(100);
+        let leds_root = self
+            .inner
+            .leds_root
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        let status = if let Some(root) = leds_root {
+            set_kbd_backlight_percent_in(&root, clamped)?
+        } else {
+            let snap = self.snapshot();
+            if snap.monitor.kbd_backlight.available {
+                KbdBacklightStatus {
+                    available: true,
+                    percent: clamped,
+                    device: snap.monitor.kbd_backlight.device,
+                }
+            } else {
+                return Err("no keyboard backlight device available".to_owned());
+            }
+        };
+
+        let result = status.clone();
+        self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+            snap.monitor.kbd_backlight = status;
+            true
+        });
+        Ok(result)
+    }
+
     /// Adjusts keyboard LED backlight brightness relatively by `delta_pct` (`0..=100`), updates
     /// [`ShellSnapshot::monitor`], and bumps [`ServiceSlice::Monitor`] immediately so reactive
     /// listeners (e.g. `kylver.osd`) receive `monitor.changed`.

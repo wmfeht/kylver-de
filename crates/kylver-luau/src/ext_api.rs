@@ -239,7 +239,7 @@ pub(crate) fn required_capability_for_topic(topic: &str) -> Option<ExtensionCapa
                 .strip_prefix(ns)
                 .is_some_and(|rest| rest.starts_with('.'))
     };
-    if matches_ns("compositor") {
+    if matches_ns("compositor") || matches_ns("monitor") {
         Some(ExtensionCapability::Compositor)
     } else if matches_ns("clock") {
         Some(ExtensionCapability::Clock)
@@ -407,6 +407,7 @@ pub(crate) fn register_shell_module_with_runtime(
 
     // Kylver-native desktop & system service domains
     shell.set("compositor", build_compositor_table(lua, &ctx)?)?;
+    shell.set("monitor", build_monitor_table(lua, &ctx)?)?;
     shell.set("clock", build_clock_table(lua, &ctx)?)?;
     shell.set("launcher", build_launcher_table(lua, &ctx)?)?;
     shell.set("notifications", build_notifications_table(lua, &ctx)?)?;
@@ -1814,6 +1815,232 @@ fn parse_lua_strict_u32(val: &Value, api: &str) -> mlua::Result<u32> {
     }
 }
 
+fn parse_kbd_brightness_percent(raw: Value, api: &str) -> mlua::Result<u32> {
+    let pct = match raw {
+        Value::Table(tbl) => {
+            let val: Value = tbl.get("percent")?;
+            parse_lua_strict_u32(&val, api)?
+        }
+        other => parse_lua_strict_u32(&other, api)?,
+    };
+    if pct > 100 {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{api} expects percent in 0..=100, got {pct}"
+        )));
+    }
+    Ok(pct)
+}
+
+fn parse_kbd_brightness_delta(raw: Value, api: &str) -> mlua::Result<i32> {
+    let delta = match raw {
+        Value::Table(tbl) => {
+            let delta_val: Value = tbl.get("delta")?;
+            if !matches!(delta_val, Value::Nil) {
+                parse_lua_strict_i32(&delta_val, api)?
+            } else {
+                let step_val: Value = tbl.get("step")?;
+                parse_lua_strict_i32(&step_val, api)?
+            }
+        }
+        other => parse_lua_strict_i32(&other, api)?,
+    };
+    if !(-100..=100).contains(&delta) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{api} expects delta in -100..=100, got {delta}"
+        )));
+    }
+    Ok(delta)
+}
+
+fn parse_night_light_set_args(
+    first: Value,
+    second: Option<Value>,
+    api: &str,
+) -> mlua::Result<serde_json::Value> {
+    match first {
+        Value::Boolean(enabled) => {
+            let mut map = serde_json::Map::new();
+            map.insert("enabled".to_owned(), serde_json::Value::Bool(enabled));
+            if let Some(kelvin_val) = second
+                && !matches!(kelvin_val, Value::Nil)
+            {
+                let kelvin = parse_lua_strict_u32(&kelvin_val, api)?;
+                map.insert("kelvin".to_owned(), serde_json::json!(kelvin));
+            }
+            Ok(serde_json::Value::Object(map))
+        }
+        Value::Table(tbl) => {
+            let mut map = serde_json::Map::new();
+            let enabled_val: Value = tbl.get("enabled")?;
+            match enabled_val {
+                Value::Nil => {}
+                Value::Boolean(b) => {
+                    map.insert("enabled".to_owned(), serde_json::Value::Bool(b));
+                }
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{api} expects boolean `enabled`, got {}",
+                        other.type_name()
+                    )));
+                }
+            }
+            let mode_val: Value = tbl.get("mode")?;
+            match mode_val {
+                Value::Nil => {}
+                Value::String(s) => {
+                    map.insert(
+                        "mode".to_owned(),
+                        serde_json::Value::String(s.to_str()?.to_owned()),
+                    );
+                }
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{api} expects string `mode`, got {}",
+                        other.type_name()
+                    )));
+                }
+            }
+            for key in [
+                "temperature_k",
+                "temperature",
+                "temp",
+                "kelvin",
+                "target_night_kelvin",
+            ] {
+                let raw_k: Value = tbl.get(key)?;
+                if !matches!(raw_k, Value::Nil) {
+                    let kelvin = parse_lua_strict_u32(&raw_k, api)?;
+                    map.insert(key.to_owned(), serde_json::json!(kelvin));
+                }
+            }
+            Ok(serde_json::Value::Object(map))
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "{api} expects boolean `enabled` or patch table, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn parse_session_action_args(
+    first: Value,
+    second: Option<Value>,
+    api: &str,
+) -> mlua::Result<serde_json::Value> {
+    let (raw_action, skip_val) = match first {
+        Value::String(s) => (s.to_str()?.to_owned(), second.unwrap_or(Value::Nil)),
+        Value::Table(tbl) => {
+            let act_val: Value = tbl.get("action")?;
+            let act = match act_val {
+                Value::String(s) => s.to_str()?.to_owned(),
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{api} expects string `action`, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            let skip: Value = tbl.get("skip_confirm")?;
+            (act, skip)
+        }
+        other => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "{api} expects string `action` or options table, got {}",
+                other.type_name()
+            )));
+        }
+    };
+
+    let canonical = match raw_action.trim().to_ascii_lowercase().as_str() {
+        "lock" => "lock",
+        "logout" => "logout",
+        "suspend" => "suspend",
+        "reboot" => "reboot",
+        "shutdown" | "poweroff" => "shutdown",
+        _ => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "{api} unsupported session action `{raw_action}` (expected lock, logout, suspend, reboot, or shutdown)"
+            )));
+        }
+    };
+
+    let skip_confirm = match skip_val {
+        Value::Nil => false,
+        Value::Boolean(b) => b,
+        other => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "{api} expects optional boolean `skip_confirm`, got {}",
+                other.type_name()
+            )));
+        }
+    };
+
+    Ok(serde_json::json!({
+        "action": canonical,
+        "skip_confirm": skip_confirm,
+    }))
+}
+
+fn attach_monitor_control_methods(
+    lua: &Lua,
+    ctx: &ApiContext,
+    t: &Table,
+    prefix: &'static str,
+) -> mlua::Result<()> {
+    {
+        let c = ctx.clone();
+        let api = format!("{prefix}.kbd_brightness_set");
+        t.set(
+            "kbd_brightness_set",
+            lua.create_function(move |lua, raw: Value| {
+                let pct = parse_kbd_brightness_percent(raw, &api)?;
+                invoke_service(
+                    lua,
+                    &c,
+                    ServiceDomain::Compositor,
+                    "kbd_brightness_set",
+                    serde_json::json!({ "percent": pct }),
+                )
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        let api = format!("{prefix}.kbd_brightness_adjust");
+        t.set(
+            "kbd_brightness_adjust",
+            lua.create_function(move |lua, raw: Value| {
+                let delta = parse_kbd_brightness_delta(raw, &api)?;
+                invoke_service(
+                    lua,
+                    &c,
+                    ServiceDomain::Compositor,
+                    "kbd_brightness_adjust",
+                    serde_json::json!({ "delta": delta }),
+                )
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        let api = format!("{prefix}.night_light_set");
+        t.set(
+            "night_light_set",
+            lua.create_function(move |lua, (first, second): (Value, Option<Value>)| {
+                let params = parse_night_light_set_args(first, second, &api)?;
+                invoke_service(
+                    lua,
+                    &c,
+                    ServiceDomain::Compositor,
+                    "night_light_set",
+                    params,
+                )
+            })?,
+        )?;
+    }
+    Ok(())
+}
+
 fn build_compositor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
     let t = build_service_base(
         lua,
@@ -1822,6 +2049,7 @@ fn build_compositor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         &[
             "snapshot",
             "input_snapshot",
+            "monitor_snapshot",
             "workspaces",
             "outputs",
             "windows",
@@ -1837,11 +2065,13 @@ fn build_compositor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "brightness_get",
             "brightness_set",
             "brightness_adjust",
+            "kbd_brightness_get",
             "night_light_get",
-            "night_light_set",
+            "keybinds",
         ],
         "compositor.changed",
     )?;
+    attach_monitor_control_methods(lua, ctx, &t, "shell.compositor")?;
     {
         let c = ctx.clone();
         t.set(
@@ -1928,6 +2158,57 @@ fn build_compositor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             },
         )?,
     )?;
+    Ok(t)
+}
+
+fn build_monitor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
+    let t = build_service_base(
+        lua,
+        ctx,
+        ServiceDomain::Compositor,
+        &[
+            "brightness_get",
+            "brightness_set",
+            "brightness_adjust",
+            "kbd_brightness_get",
+            "night_light_get",
+        ],
+        "monitor.changed",
+    )?;
+    {
+        let c = ctx.clone();
+        t.set(
+            "call",
+            lua.create_function(move |lua, (method, params): (String, Option<Value>)| {
+                let normalized = if method == "snapshot" {
+                    "monitor_snapshot"
+                } else {
+                    method.as_str()
+                };
+                let json_params = match params {
+                    Some(v) => from_lua_json(lua, v)?,
+                    None => serde_json::Value::Null,
+                };
+                invoke_service(lua, &c, ServiceDomain::Compositor, normalized, json_params)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "snapshot",
+            lua.create_function(move |lua, ()| {
+                invoke_service(
+                    lua,
+                    &c,
+                    ServiceDomain::Compositor,
+                    "monitor_snapshot",
+                    serde_json::Value::Null,
+                )
+            })?,
+        )?;
+    }
+    attach_monitor_control_methods(lua, ctx, &t, "shell.monitor")?;
     Ok(t)
 }
 
@@ -2461,12 +2742,13 @@ fn build_network_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
 }
 
 fn build_power_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
-    build_service_base(
+    let t = build_service_base(
         lua,
         ctx,
         ServiceDomain::Power,
         &[
             "state",
+            "capabilities",
             "set_charge_limit",
             "top_up_once",
             "profiles",
@@ -2474,7 +2756,19 @@ fn build_power_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "set_profile",
         ],
         "power.changed",
-    )
+    )?;
+    {
+        let c = ctx.clone();
+        t.set(
+            "session_action",
+            lua.create_function(move |lua, (first, second): (Value, Option<Value>)| {
+                let params =
+                    parse_session_action_args(first, second, "shell.power.session_action")?;
+                invoke_service(lua, &c, ServiceDomain::Power, "session_action", params)
+            })?,
+        )?;
+    }
+    Ok(t)
 }
 
 fn build_pipewire_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
@@ -2592,4 +2886,283 @@ fn build_lock_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         &["status", "is_locked", "lock"],
         "lock.changed",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use mlua::Lua;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::host_bridge::HostBridge;
+
+    #[derive(Default)]
+    struct RecordingBridge {
+        calls: Mutex<Vec<(String, String, Value)>>,
+    }
+
+    impl RecordingBridge {
+        fn take_calls(&self) -> Vec<(String, String, Value)> {
+            let mut guard = self
+                .calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        }
+    }
+
+    impl HostBridge for RecordingBridge {
+        fn compositor_call(
+            &self,
+            _ext_id: &str,
+            method: &str,
+            params: Value,
+        ) -> crate::HostResult<Value> {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("compositor".to_owned(), method.to_owned(), params));
+            Ok(json!({ "ok": true }))
+        }
+
+        fn power_call(
+            &self,
+            _ext_id: &str,
+            method: &str,
+            params: Value,
+        ) -> crate::HostResult<Value> {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("power".to_owned(), method.to_owned(), params));
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    fn setup_shell(
+        caps: &[ExtensionCapability],
+    ) -> (Lua, Arc<RecordingBridge>, Arc<Mutex<ExtensionBindings>>) {
+        let lua = Lua::new();
+        let bridge = Arc::new(RecordingBridge::default());
+        let bindings = Arc::new(Mutex::new(ExtensionBindings::default()));
+        let shell = register_shell_module(
+            &lua,
+            "test.ext",
+            caps,
+            &serde_json::Map::new(),
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Arc::clone(&bindings),
+        )
+        .expect("register shell module");
+        lua.globals().set("shell", shell).expect("set shell global");
+        (lua, bridge, bindings)
+    }
+
+    #[test]
+    fn monitor_topic_requires_compositor_capability() {
+        assert_eq!(
+            required_capability_for_topic("monitor.changed"),
+            Some(ExtensionCapability::Compositor)
+        );
+        let (lua_denied, _, _) = setup_shell(&[]);
+        assert!(
+            lua_denied
+                .load(r#"shell.on("monitor.changed")"#)
+                .exec()
+                .is_err()
+        );
+
+        let (lua_allowed, _, bindings) = setup_shell(&[ExtensionCapability::Compositor]);
+        lua_allowed
+            .load(r#"shell.on("monitor.changed")"#)
+            .exec()
+            .expect("subscribe monitor.changed");
+        assert!(
+            bindings
+                .lock()
+                .expect("lock bindings")
+                .subscribed_topics
+                .contains("monitor.changed")
+        );
+    }
+
+    #[test]
+    fn kbd_brightness_and_night_light_enforce_strict_finite_integer_validation() {
+        let (lua, bridge, _) = setup_shell(&[ExtensionCapability::Compositor]);
+
+        lua.load(
+            r#"
+            shell.compositor.kbd_brightness_set(0)
+            shell.compositor.kbd_brightness_set(100)
+            shell.monitor.kbd_brightness_set({ percent = 50 })
+            shell.compositor.kbd_brightness_adjust(-25)
+            shell.monitor.kbd_brightness_adjust({ delta = 25 })
+            shell.compositor.night_light_set(true, 3800)
+            shell.monitor.night_light_set(false)
+            shell.compositor.night_light_set({ enabled = true, temperature_k = 4200, mode = "manual" })
+            shell.monitor.snapshot()
+            shell.monitor.call("snapshot")
+            shell.compositor.keybinds()
+            "#,
+        )
+        .exec()
+        .expect("valid monitor/compositor calls");
+
+        let calls = bridge.take_calls();
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    "compositor".to_owned(),
+                    "kbd_brightness_set".to_owned(),
+                    json!({ "percent": 0 })
+                ),
+                (
+                    "compositor".to_owned(),
+                    "kbd_brightness_set".to_owned(),
+                    json!({ "percent": 100 })
+                ),
+                (
+                    "compositor".to_owned(),
+                    "kbd_brightness_set".to_owned(),
+                    json!({ "percent": 50 })
+                ),
+                (
+                    "compositor".to_owned(),
+                    "kbd_brightness_adjust".to_owned(),
+                    json!({ "delta": -25 })
+                ),
+                (
+                    "compositor".to_owned(),
+                    "kbd_brightness_adjust".to_owned(),
+                    json!({ "delta": 25 })
+                ),
+                (
+                    "compositor".to_owned(),
+                    "night_light_set".to_owned(),
+                    json!({ "enabled": true, "kelvin": 3800 })
+                ),
+                (
+                    "compositor".to_owned(),
+                    "night_light_set".to_owned(),
+                    json!({ "enabled": false })
+                ),
+                (
+                    "compositor".to_owned(),
+                    "night_light_set".to_owned(),
+                    json!({ "enabled": true, "mode": "manual", "temperature_k": 4200 })
+                ),
+                (
+                    "compositor".to_owned(),
+                    "monitor_snapshot".to_owned(),
+                    Value::Null
+                ),
+                (
+                    "compositor".to_owned(),
+                    "monitor_snapshot".to_owned(),
+                    Value::Null
+                ),
+                ("compositor".to_owned(), "keybinds".to_owned(), Value::Null),
+            ]
+        );
+
+        // Reject NaN, Inf, fractional, and out-of-range values with zero silent coercion.
+        for bad_script in [
+            "shell.compositor.kbd_brightness_set(0/0)",
+            "shell.compositor.kbd_brightness_set(math.huge)",
+            "shell.compositor.kbd_brightness_set(-1)",
+            "shell.compositor.kbd_brightness_set(101)",
+            "shell.compositor.kbd_brightness_set(12.5)",
+            "shell.compositor.kbd_brightness_adjust(0/0)",
+            "shell.compositor.kbd_brightness_adjust(math.huge)",
+            "shell.compositor.kbd_brightness_adjust(101)",
+            "shell.compositor.kbd_brightness_adjust(-101)",
+            "shell.compositor.kbd_brightness_adjust(5.5)",
+            "shell.compositor.night_light_set(true, 0/0)",
+            "shell.compositor.night_light_set(true, math.huge)",
+            "shell.compositor.night_light_set(true, -3500)",
+            "shell.compositor.night_light_set({ enabled = true, kelvin = 0/0 })",
+            "shell.compositor.night_light_set('manual')",
+        ] {
+            assert!(
+                lua.load(bad_script).exec().is_err(),
+                "expected strict rejection for `{bad_script}`"
+            );
+        }
+        assert!(bridge.take_calls().is_empty());
+    }
+
+    #[test]
+    fn power_session_action_and_capabilities_enforce_validation_and_capability_gating() {
+        let (lua_denied, _, _) = setup_shell(&[]);
+        assert!(
+            lua_denied
+                .load("shell.power.capabilities()")
+                .exec()
+                .is_err()
+        );
+        assert!(
+            lua_denied
+                .load(r#"shell.power.session_action("reboot", false)"#)
+                .exec()
+                .is_err()
+        );
+
+        let (lua, bridge, _) = setup_shell(&[ExtensionCapability::Power]);
+        lua.load(
+            r#"
+            shell.power.capabilities()
+            shell.power.session_action("logout")
+            shell.power.session_action("reboot", true)
+            shell.power.session_action({ action = "shutdown", skip_confirm = false })
+            shell.power.session_action("poweroff", true)
+            "#,
+        )
+        .exec()
+        .expect("valid power calls");
+
+        assert_eq!(
+            bridge.take_calls(),
+            vec![
+                ("power".to_owned(), "capabilities".to_owned(), Value::Null),
+                (
+                    "power".to_owned(),
+                    "session_action".to_owned(),
+                    json!({ "action": "logout", "skip_confirm": false })
+                ),
+                (
+                    "power".to_owned(),
+                    "session_action".to_owned(),
+                    json!({ "action": "reboot", "skip_confirm": true })
+                ),
+                (
+                    "power".to_owned(),
+                    "session_action".to_owned(),
+                    json!({ "action": "shutdown", "skip_confirm": false })
+                ),
+                (
+                    "power".to_owned(),
+                    "session_action".to_owned(),
+                    json!({ "action": "shutdown", "skip_confirm": true })
+                ),
+            ]
+        );
+
+        for bad_script in [
+            r#"shell.power.session_action("hibernate")"#,
+            r#"shell.power.session_action("")"#,
+            r#"shell.power.session_action(123)"#,
+            r#"shell.power.session_action("reboot", 1)"#,
+            r#"shell.power.session_action("reboot", "true")"#,
+            r#"shell.power.session_action({ action = "reboot", skip_confirm = "yes" })"#,
+        ] {
+            assert!(
+                lua.load(bad_script).exec().is_err(),
+                "expected strict rejection for `{bad_script}`"
+            );
+        }
+        assert!(bridge.take_calls().is_empty());
+    }
 }

@@ -1059,6 +1059,35 @@ export type DisplayBrightnessInfo = {
 	backend: BrightnessBackend?,
 }
 
+export type BacklightStatus = {
+	available: boolean,
+	percent: number,
+	device: string?,
+}
+
+export type KbdBacklightStatus = {
+	available: boolean,
+	percent: number,
+	device: string?,
+}
+
+export type MonitorSnapshot = {
+	display_backlight: BacklightStatus,
+	kbd_backlight: KbdBacklightStatus,
+	night_light_enabled: boolean,
+	night_light_kelvin: number,
+}
+
+export type KeybindEntry = {
+	id: string,
+	chord: string,
+	default_chord: string,
+	label: string,
+	description: string,
+	category: string,
+	overridden: boolean,
+}
+
 export type XkbLayoutEntry = {
 	index: number,
 	code: string,
@@ -1115,6 +1144,7 @@ export type CompositorSnapshot = {
 	panels: { PanelSummary },
 	night_light: NightLightSnapshot?,
 	brightness_by_connector: { [string]: DisplayBrightnessInfo }?,
+	monitor: MonitorSnapshot?,
 	locked: boolean?,
 	dpms_on: boolean?,
 	input: InputSnapshot?,
@@ -1124,6 +1154,7 @@ export type ShellCompositorModule = {
 	call: (method: string, params: JsonValue?) -> JsonValue,
 	snapshot: () -> CompositorSnapshot,
 	input_snapshot: () -> InputSnapshot,
+	monitor_snapshot: () -> MonitorSnapshot,
 	workspaces: () -> { WorkspaceSnapshot },
 	outputs: () -> { OutputSummary },
 	windows: () -> { WindowSummary },
@@ -1149,9 +1180,35 @@ export type ShellCompositorModule = {
 		deltaOrParams: number | { delta: number, connector: string?, monitor: string? },
 		connector: string?
 	) -> DisplayBrightnessInfo,
+	kbd_brightness_get: () -> KbdBacklightStatus,
+	kbd_brightness_set: (percentOrParams: number | { percent: number }) -> KbdBacklightStatus,
+	kbd_brightness_adjust: (deltaOrParams: number | { delta: number?, step: number? }) -> KbdBacklightStatus,
 	night_light_get: () -> NightLightSnapshot,
-	night_light_set: (patch: NightLightPatch) -> JsonValue,
+	night_light_set: (patchOrEnabled: NightLightPatch | boolean, kelvin: number?) -> JsonValue,
+	keybinds: () -> { KeybindEntry },
 	on_event: (eventOrCb: string | TopicCallback?, cb: TopicCallback?) -> (),
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellMonitorModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	snapshot: () -> MonitorSnapshot,
+	brightness_get: (
+		connectorOrParams: (string | { connector: string?, monitor: string?, name: string? })?
+	) -> DisplayBrightnessInfo,
+	brightness_set: (
+		percentOrParams: number | { percent: number, connector: string?, monitor: string? },
+		connector: string?
+	) -> DisplayBrightnessInfo,
+	brightness_adjust: (
+		deltaOrParams: number | { delta: number, connector: string?, monitor: string? },
+		connector: string?
+	) -> DisplayBrightnessInfo,
+	kbd_brightness_get: () -> KbdBacklightStatus,
+	kbd_brightness_set: (percentOrParams: number | { percent: number }) -> KbdBacklightStatus,
+	kbd_brightness_adjust: (deltaOrParams: number | { delta: number?, step: number? }) -> KbdBacklightStatus,
+	night_light_get: () -> NightLightSnapshot,
+	night_light_set: (patchOrEnabled: NightLightPatch | boolean, kelvin: number?) -> JsonValue,
 	on_change: (cb: TopicCallback?) -> (),
 }
 
@@ -1448,9 +1505,22 @@ export type PowerSnapshot = {
 	charge_limit_percent: number?,
 }
 
+export type PowerCapabilities = {
+	can_suspend: boolean,
+	can_reboot: boolean,
+	can_poweroff: boolean,
+}
+
+export type SessionPowerAction = "lock" | "logout" | "suspend" | "reboot" | "shutdown"
+
 export type ShellPowerModule = {
 	call: (method: string, params: JsonValue?) -> JsonValue,
 	state: () -> PowerSnapshot,
+	capabilities: () -> PowerCapabilities,
+	session_action: (
+		actionOrParams: SessionPowerAction | { action: SessionPowerAction, skip_confirm: boolean? },
+		skip_confirm: boolean?
+	) -> JsonValue,
 	set_charge_limit: (enabled: boolean, percent: number?) -> JsonValue,
 	top_up_once: () -> JsonValue,
 	profiles: () -> { string },
@@ -1763,6 +1833,7 @@ export type ShellModule = {
 	socket: ShellSocketModule,
 	tz: ShellTzModule,
 	compositor: ShellCompositorModule,
+	monitor: ShellMonitorModule,
 	clock: ShellClockModule,
 	launcher: ShellLauncherModule,
 	notifications: ShellNotificationsModule,

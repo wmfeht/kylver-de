@@ -18,14 +18,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kylver_luau::{
-    ExtensionManager, ExtensionStatus, ExtensionWatcher, HostBridge, HostError, HostResult,
-    HttpRequest, HttpResponse, LuauError, MAX_TIMERS_PER_EXT, ModalCtx, ModalSpec,
-    OverlayInputMode, ProcessRunOutput, ProcessRunRequest, ProcessSpawnRequest, ServiceDomain,
-    TimerSpec, UiCommand, XdgPaths,
+    BUILTIN_KEYBINDS, ExtensionManager, ExtensionStatus, ExtensionWatcher, HostBridge, HostError,
+    HostResult, HttpRequest, HttpResponse, KeybindOverrides, LuauError, MAX_TIMERS_PER_EXT,
+    ModalCtx, ModalSpec, OverlayInputMode, ProcessRunOutput, ProcessRunRequest,
+    ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
 };
 use kylver_protocol::ipc::{
     CaptureAction, CaptureAudioMode, CaptureTarget, ControlRequest, ControlResponse,
-    KeyboardLayoutSnapshot, MonitorCommand, default_socket_path, send_request,
+    KeyboardLayoutSnapshot, MonitorCommand, NightLightSnapshot, default_socket_path, send_request,
     socket_path_for_display,
 };
 use kylver_services::idle::LockStatusSnapshot;
@@ -35,8 +35,8 @@ use kylver_services::io_host::{
 use kylver_services::notifications::{IncomingNotification, InvokeTarget, NotificationUrgency};
 use kylver_services::polkit::SubmitOutcome;
 use kylver_services::{
-    ExtensionsConfig, ServiceError, ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions,
-    ThemeService, tz,
+    ExtensionsConfig, ServiceError, ServiceHub, ServiceSlice, SessionPowerAction, ShellSnapshot,
+    SliceRevisions, ThemeService, tz,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinHandle as TokioJoinHandle;
@@ -315,6 +315,7 @@ pub struct RealHostBridge {
     unix_pool: UnixSocketManager,
     xdg: XdgPaths,
     cache_dir: PathBuf,
+    keybinds_path: Option<PathBuf>,
     offline_io_sandbox: bool,
 }
 
@@ -362,6 +363,7 @@ impl RealHostBridge {
             unix_pool: UnixSocketManager::new(rt_handle),
             xdg,
             cache_dir,
+            keybinds_path: None,
             offline_io_sandbox: false,
         }
     }
@@ -377,6 +379,14 @@ impl RealHostBridge {
     #[must_use]
     pub fn with_bar_anchors(mut self, bar_anchors: Arc<BarAnchorRegistry>) -> Self {
         self.bar_anchors = bar_anchors;
+        self
+    }
+
+    /// Overrides the `keybinds.toml` path read by `shell.compositor.keybinds()` (ideal for
+    /// deterministic unit tests).
+    #[must_use]
+    pub fn with_keybinds_path(mut self, path: PathBuf) -> Self {
+        self.keybinds_path = Some(path);
         self
     }
 
@@ -1053,7 +1063,22 @@ impl RealHostBridge {
                     .raw()
                     .night_light
                     .clone()
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| NightLightSnapshot {
+                        enabled: snap.monitor.night_light_enabled,
+                        active: snap.monitor.night_light_enabled,
+                        mode: if snap.monitor.night_light_enabled {
+                            "manual".to_owned()
+                        } else {
+                            "off".to_owned()
+                        },
+                        effective_kelvin: if snap.monitor.night_light_enabled {
+                            snap.monitor.night_light_kelvin
+                        } else {
+                            NightLightSnapshot::default().effective_kelvin
+                        },
+                        target_night_kelvin: snap.monitor.night_light_kelvin,
+                        ..NightLightSnapshot::default()
+                    });
                 serialize_json(&current)
             }
             "night_light_set" => {
@@ -1062,50 +1087,64 @@ impl RealHostBridge {
                     .raw()
                     .night_light
                     .clone()
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| NightLightSnapshot {
+                        enabled: snap.monitor.night_light_enabled,
+                        active: snap.monitor.night_light_enabled,
+                        mode: if snap.monitor.night_light_enabled {
+                            "manual".to_owned()
+                        } else {
+                            "off".to_owned()
+                        },
+                        effective_kelvin: if snap.monitor.night_light_enabled {
+                            snap.monitor.night_light_kelvin
+                        } else {
+                            NightLightSnapshot::default().effective_kelvin
+                        },
+                        target_night_kelvin: snap.monitor.night_light_kelvin,
+                        ..NightLightSnapshot::default()
+                    });
                 let mode_opt = extract_str(&params, &["mode"])
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let enabled = params.get("enabled").and_then(Value::as_bool).unwrap_or(
+                let enabled = extract_bool_at(&params, &["enabled"], 0).unwrap_or(
                     match mode_opt.as_deref() {
                         Some("off") => false,
                         Some("manual" | "schedule" | "solar" | "auto-solar") => true,
                         _ => current.enabled,
                     },
                 );
-                let temperature_k = extract_u64(
-                    &params,
-                    &[
+                let raw_kelvin_opt = match &params {
+                    Value::Array(arr) => arr.get(1).filter(|v| !v.is_null()),
+                    Value::Object(map) => [
                         "temperature_k",
                         "temperature",
                         "temp",
                         "kelvin",
                         "target_night_kelvin",
-                    ],
-                )
-                .and_then(|v| u32::try_from(v).ok())
-                .or_else(|| {
-                    extract_f64(
-                        &params,
-                        &[
-                            "temperature_k",
-                            "temperature",
-                            "temp",
-                            "kelvin",
-                            "target_night_kelvin",
-                        ],
-                    )
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|v| v.round() as u32)
-                })
-                .map_or(0, |k| k.clamp(1700, 6500));
+                    ]
+                    .iter()
+                    .find_map(|key| map.get(*key).filter(|v| !v.is_null())),
+                    _ => None,
+                };
+                let temperature_k = match raw_kelvin_opt {
+                    None => 0,
+                    Some(raw_k) => {
+                        let parsed = parse_json_strict_u32(raw_k, "night_light_set kelvin")?;
+                        if parsed == 0 {
+                            0
+                        } else {
+                            parsed.clamp(1700, 6500)
+                        }
+                    }
+                };
                 let mode = mode_opt.unwrap_or_default();
                 self.dispatcher.dispatch(ShellAction::SetNightLight {
                     enabled,
                     temperature_k,
                     mode: mode.clone(),
                 });
+                let monitor_snap = self.hub.set_night_light(enabled, temperature_k);
                 let reported_temp = if temperature_k == 0 {
                     current.target_night_kelvin
                 } else {
@@ -1124,6 +1163,7 @@ impl RealHostBridge {
                     "ok": true,
                     "enabled": enabled,
                     "temperature_k": reported_temp,
+                    "kelvin": monitor_snap.night_light_kelvin,
                     "mode": reported_mode,
                 }))
             }
@@ -1325,6 +1365,100 @@ impl RealHostBridge {
                 let status = kylver_services::adjust_backlight_percent(delta)
                     .map_err(HostError::OperationFailed)?;
                 serialize_json(&status)
+            }
+            "monitor_snapshot" => serialize_json(&snap.monitor),
+            "kbd_brightness_get" => {
+                if snap.monitor.kbd_backlight.available
+                    || self.offline_io_sandbox
+                    || self.hub.monitors().is_offline()
+                {
+                    return serialize_json(&snap.monitor.kbd_backlight);
+                }
+                let status = kylver_services::read_kbd_backlight_status();
+                serialize_json(&status)
+            }
+            "kbd_brightness_set" => {
+                let raw_pct = match &params {
+                    Value::Object(map) => ["percent", "value", "brightness"]
+                        .iter()
+                        .find_map(|k| map.get(*k)),
+                    Value::Array(arr) => arr.first(),
+                    other if !other.is_null() => Some(other),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    HostError::InvalidArgument(
+                        "kbd_brightness_set requires percent (0..=100)".to_owned(),
+                    )
+                })?;
+                let pct = parse_json_strict_u32(raw_pct, "kbd_brightness_set percent")?;
+                if pct > 100 {
+                    return Err(HostError::InvalidArgument(format!(
+                        "kbd_brightness_set expects percent in 0..=100, got {pct}"
+                    )));
+                }
+                if self.offline_io_sandbox && !snap.monitor.kbd_backlight.available {
+                    return Err(HostError::OperationFailed(
+                        "keyboard backlight control unavailable in offline sandbox".to_owned(),
+                    ));
+                }
+                let status = self
+                    .hub
+                    .set_kbd_brightness(pct)
+                    .map_err(HostError::OperationFailed)?;
+                serialize_json(&status)
+            }
+            "kbd_brightness_adjust" => {
+                let raw_delta = match &params {
+                    Value::Object(map) => ["delta", "step"].iter().find_map(|k| map.get(*k)),
+                    Value::Array(arr) => arr.first(),
+                    other if !other.is_null() => Some(other),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    HostError::InvalidArgument("kbd_brightness_adjust requires delta".to_owned())
+                })?;
+                let delta = parse_json_strict_i32(raw_delta, "kbd_brightness_adjust delta")?;
+                if !(-100..=100).contains(&delta) {
+                    return Err(HostError::InvalidArgument(format!(
+                        "kbd_brightness_adjust expects delta in -100..=100, got {delta}"
+                    )));
+                }
+                if self.offline_io_sandbox && !snap.monitor.kbd_backlight.available {
+                    return Err(HostError::OperationFailed(
+                        "keyboard backlight control unavailable in offline sandbox".to_owned(),
+                    ));
+                }
+                let status = self
+                    .hub
+                    .adjust_kbd_brightness(delta)
+                    .map_err(HostError::OperationFailed)?;
+                serialize_json(&status)
+            }
+            "keybinds" => {
+                let overrides = if let Some(ref path) = self.keybinds_path {
+                    KeybindOverrides::load_from_path(path).unwrap_or_default()
+                } else if self.offline_io_sandbox {
+                    KeybindOverrides::default()
+                } else {
+                    KeybindOverrides::load_default()
+                };
+                let entries: Vec<Value> = BUILTIN_KEYBINDS
+                    .iter()
+                    .map(|spec| {
+                        let chord = overrides.effective_chord(spec.id, spec.default_chord);
+                        json!({
+                            "id": spec.id,
+                            "chord": chord,
+                            "default_chord": spec.default_chord,
+                            "label": spec.label,
+                            "description": spec.description,
+                            "category": spec.category.label(),
+                            "overridden": chord != spec.default_chord,
+                        })
+                    })
+                    .collect();
+                Ok(Value::Array(entries))
             }
             other => Err(HostError::Unsupported(format!(
                 "service.compositor.{other}"
@@ -1715,6 +1849,48 @@ impl RealHostBridge {
         match method {
             "snapshot" | "status" | "read" | "state" => {
                 snapshot_domain_to_json(&snap, ServiceDomain::Power)
+            }
+            "capabilities" => serialize_json(&self.hub.power().capabilities()),
+            "session_action" => {
+                let raw_action = extract_str_at(&params, &["action", "kind", "name"], 0)
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument(
+                            "power.session_action requires action string".to_owned(),
+                        )
+                    })?;
+                let action = SessionPowerAction::parse(raw_action).ok_or_else(|| {
+                    HostError::InvalidArgument(format!(
+                        "power.session_action unsupported action `{raw_action}` (expected lock, logout, suspend, reboot, or shutdown)"
+                    ))
+                })?;
+                let raw_skip = match &params {
+                    Value::Object(map) => map.get("skip_confirm"),
+                    Value::Array(arr) => arr.get(1),
+                    _ => None,
+                };
+                let skip_confirm = match raw_skip {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(other) => {
+                        return Err(HostError::InvalidArgument(format!(
+                            "power.session_action expects optional boolean `skip_confirm`, got {other}"
+                        )));
+                    }
+                };
+                if skip_confirm {
+                    self.dispatcher
+                        .dispatch(ShellAction::ExecuteSessionAction(action));
+                } else {
+                    self.dispatcher.dispatch(ShellAction::RequestSessionAction {
+                        action,
+                        skip_confirm: false,
+                    });
+                }
+                Ok(json!({
+                    "ok": true,
+                    "action": action.as_str(),
+                    "skip_confirm": skip_confirm,
+                }))
             }
             "profiles" => serialize_json(&snap.power.power_profiles.profiles),
             "active_profile" => Ok(json!(snap.power.power_profiles.active_profile)),
@@ -3832,7 +4008,12 @@ pub fn wire_service_events_to_extensions(
                         }
                         let domain = slice_to_domain(slice);
                         let topic = service_event_topic(slice);
-                        if let Ok(payload) = snapshot_domain_to_json(&snap, domain) {
+                        let payload_res = if slice == ServiceSlice::Monitor {
+                            serialize_json(&snap.monitor)
+                        } else {
+                            snapshot_domain_to_json(&snap, domain)
+                        };
+                        if let Ok(payload) = payload_res {
                             let touched = mgr.deliver_event(topic, payload);
                             if !touched.is_empty() {
                                 delivered = true;
@@ -4135,6 +4316,7 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
             "compositor_cpu_tenths": snap.compositor.compositor_cpu_tenths(),
             "night_light": snap.compositor.raw().night_light,
             "brightness_by_connector": snap.brightness_by_connector,
+            "monitor": snap.monitor,
             "input": snap.compositor.raw().input,
         })),
         ServiceDomain::Theme => Ok(json!({
@@ -7098,6 +7280,515 @@ return M
         );
 
         drop(guard);
+        hub.stop();
+    }
+
+    #[test]
+    fn monitor_slice_fan_out_delivers_monitor_changed_payload_to_subscribed_extensions() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bl_dir = tmp.path().join("backlight/intel_backlight");
+        let kbd_dir = tmp.path().join("leds/tpacpi::kbd_backlight");
+        std::fs::create_dir_all(&bl_dir).expect("mkdir bl");
+        std::fs::create_dir_all(&kbd_dir).expect("mkdir kbd");
+        std::fs::write(bl_dir.join("max_brightness"), "1000\n").expect("write bl max");
+        std::fs::write(bl_dir.join("brightness"), "500\n").expect("write bl cur");
+        std::fs::write(kbd_dir.join("max_brightness"), "2\n").expect("write kbd max");
+        std::fs::write(kbd_dir.join("brightness"), "1\n").expect("write kbd cur");
+
+        let hub = ServiceHub::offline();
+        hub.set_monitor_sysfs_roots(
+            Some(tmp.path().join("backlight")),
+            Some(tmp.path().join("leds")),
+        );
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = Arc::new(
+            RealHostBridge::new(hub.clone(), ShellDispatcher::noop(), popups)
+                .with_offline_io_sandbox(true),
+        );
+
+        let ext_root = TempDir::new().expect("tempdir ext");
+        let ext_dir = ext_root.path().join("test.monitor_osd");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.monitor_osd"
+name = "Monitor OSD Test"
+version = "0.1.0"
+kinds = ["hud"]
+capabilities = ["compositor", "ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init()
+    shell.on("monitor.changed")
+    return { events = 0, last = nil }
+end
+function M.on_event(state, topic, payload)
+    if topic == "monitor.changed" then
+        state.events += 1
+        state.last = payload
+        return true
+    end
+    return false
+end
+function M.on_ipc(state, action, _args)
+    if action == "stats" then
+        return { events = state.events, last = state.last }
+    elseif action == "snapshot" then
+        return shell.monitor.snapshot()
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(ext_root.path().to_path_buf()),
+            None,
+        )));
+        bridge.attach_extensions(&ext_mgr);
+        {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            assert!(mgr.discover_and_load().is_empty());
+        }
+        let guard =
+            wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), ShellDispatcher::noop());
+
+        assert_eq!(
+            slice_to_domain(ServiceSlice::Monitor),
+            ServiceDomain::Compositor
+        );
+        assert_eq!(
+            service_event_topic(ServiceSlice::Monitor),
+            "monitor.changed"
+        );
+
+        let _ = hub.adjust_display_brightness(15).expect("display +15");
+        let _ = hub.adjust_kbd_brightness(50).expect("kbd +50");
+        let _ = hub.set_night_light(true, 3_600);
+
+        let mut received = None;
+        for _ in 0..80 {
+            let stats = {
+                let mut mgr = ext_mgr.lock().expect("ext lock");
+                mgr.on_ipc("test.monitor_osd", "stats", Vec::new())
+                    .expect("stats")
+            };
+            if stats["last"]["display_backlight"]["percent"] == json!(65)
+                && stats["last"]["kbd_backlight"]["percent"] == json!(100)
+                && stats["last"]["night_light_enabled"] == json!(true)
+                && stats["last"]["night_light_kelvin"] == json!(3600)
+            {
+                received = Some(stats);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let stats = received.expect("monitor.changed event must deliver updated MonitorSnapshot");
+        assert!(stats["events"].as_i64().unwrap_or(0) >= 1);
+
+        let mon_snap = {
+            let mut mgr = ext_mgr.lock().expect("ext lock");
+            mgr.on_ipc("test.monitor_osd", "snapshot", Vec::new())
+                .expect("monitor snapshot")
+        };
+        assert_eq!(mon_snap["display_backlight"]["percent"], json!(65));
+        assert_eq!(mon_snap["kbd_backlight"]["percent"], json!(100));
+        assert_eq!(mon_snap["night_light_enabled"], json!(true));
+        assert_eq!(mon_snap["night_light_kelvin"], json!(3600));
+
+        drop(guard);
+        hub.stop();
+    }
+
+    #[test]
+    fn compositor_keybinds_merges_builtin_catalog_with_keybind_overrides() {
+        use std::collections::BTreeMap;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let kb_path = tmp.path().join("keybinds.toml");
+        let overrides = KeybindOverrides {
+            bindings: BTreeMap::from([
+                ("launcher_toggle".to_owned(), "Mod+D".to_owned()),
+                ("keybinds_cheatsheet".to_owned(), "Mod+F1".to_owned()),
+            ]),
+            ..KeybindOverrides::default()
+        };
+        overrides.save_atomic(&kb_path).expect("save keybinds.toml");
+
+        let hub = ServiceHub::offline();
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = Arc::new(
+            RealHostBridge::new(hub.clone(), ShellDispatcher::noop(), popups)
+                .with_offline_io_sandbox(true)
+                .with_keybinds_path(kb_path),
+        );
+
+        let ext_root = TempDir::new().expect("tempdir ext");
+        let ext_dir = ext_root.path().join("test.kb");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.kb"
+name = "Keybinds Test"
+version = "0.1.0"
+kinds = ["service"]
+capabilities = ["compositor", "ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init() return {} end
+function M.on_ipc(_state, action, _args)
+    if action == "keybinds" then
+        return shell.compositor.keybinds()
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(ext_root.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+
+        let result = mgr
+            .on_ipc("test.kb", "keybinds", Vec::new())
+            .expect("shell.compositor.keybinds()");
+        let list = result.as_array().expect("keybinds must be array");
+        assert_eq!(list.len(), BUILTIN_KEYBINDS.len());
+
+        let launcher = list
+            .iter()
+            .find(|row| row["id"] == json!("launcher_toggle"))
+            .expect("launcher_toggle entry");
+        assert_eq!(launcher["chord"], json!("Mod+D"));
+        assert_eq!(launcher["default_chord"], json!("Mod+Space"));
+        assert_eq!(launcher["category"], json!("Shell & Apps"));
+        assert_eq!(launcher["overridden"], json!(true));
+
+        let cheatsheet = list
+            .iter()
+            .find(|row| row["id"] == json!("keybinds_cheatsheet"))
+            .expect("keybinds_cheatsheet entry");
+        assert_eq!(cheatsheet["chord"], json!("Mod+F1"));
+        assert_eq!(cheatsheet["default_chord"], json!("Mod+Slash"));
+        assert_eq!(cheatsheet["category"], json!("System & Overlays"));
+        assert_eq!(cheatsheet["overridden"], json!(true));
+
+        let vol_up = list
+            .iter()
+            .find(|row| row["id"] == json!("audio_volume_up"))
+            .expect("audio_volume_up entry");
+        assert_eq!(vol_up["chord"], vol_up["default_chord"]);
+        assert_eq!(vol_up["category"], json!("Hardware & Media"));
+        assert_eq!(vol_up["overridden"], json!(false));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn compositor_kbd_brightness_and_night_light_bridges_update_monitor_state() {
+        let tmp = TempDir::new().expect("tempdir");
+        let kbd_dir = tmp.path().join("leds/tpacpi::kbd_backlight");
+        std::fs::create_dir_all(&kbd_dir).expect("mkdir kbd");
+        std::fs::write(kbd_dir.join("max_brightness"), "2\n").expect("write kbd max");
+        std::fs::write(kbd_dir.join("brightness"), "1\n").expect("write kbd cur");
+
+        let hub = ServiceHub::offline();
+        hub.set_monitor_sysfs_roots(None, Some(tmp.path().join("leds")));
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = Arc::new(
+            RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true),
+        );
+
+        let kbd_initial = bridge
+            .compositor_call("test.ext", "kbd_brightness_get", Value::Null)
+            .expect("kbd_brightness_get");
+        assert_eq!(kbd_initial["available"], json!(true));
+        assert_eq!(kbd_initial["percent"], json!(50));
+
+        // Regression: absolute kbd_brightness_set(55) on a 2-step backlight currently at raw 1
+        // (50%) must quantize directly to raw 1 (50%) rather than taking a forced +1 relative step
+        // up to 100%.
+        let kbd_set_55 = bridge
+            .compositor_call("test.ext", "kbd_brightness_set", json!({ "percent": 55 }))
+            .expect("kbd_brightness_set 55");
+        assert_eq!(kbd_set_55["percent"], json!(50));
+        assert_eq!(
+            std::fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read sysfs after set 55")
+                .trim(),
+            "1"
+        );
+
+        let kbd_set = bridge
+            .compositor_call("test.ext", "kbd_brightness_set", json!({ "percent": 100 }))
+            .expect("kbd_brightness_set 100");
+        assert_eq!(kbd_set["percent"], json!(100));
+        assert_eq!(
+            std::fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read sysfs")
+                .trim(),
+            "2"
+        );
+
+        let kbd_adj = bridge
+            .compositor_call("test.ext", "kbd_brightness_adjust", json!({ "delta": -50 }))
+            .expect("kbd_brightness_adjust -50");
+        assert_eq!(kbd_adj["percent"], json!(50));
+
+        // Night Light positional (enabled, kelvin) updates MonitorSnapshot AND dispatches SetNightLight.
+        let nl_res = bridge
+            .compositor_call("test.ext", "night_light_set", json!([true, 3400]))
+            .expect("night_light_set");
+        assert_eq!(nl_res["ok"], json!(true));
+        assert_eq!(nl_res["enabled"], json!(true));
+        assert_eq!(nl_res["kelvin"], json!(3400));
+        assert!(hub.snapshot().monitor.night_light_enabled);
+        assert_eq!(hub.snapshot().monitor.night_light_kelvin, 3400);
+
+        let nl_get = bridge
+            .compositor_call("test.ext", "night_light_get", Value::Null)
+            .expect("night_light_get");
+        assert_eq!(nl_get["enabled"], json!(true));
+        assert_eq!(nl_get["effective_kelvin"], json!(3400));
+
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        assert_eq!(
+            actions,
+            vec![ShellAction::SetNightLight {
+                enabled: true,
+                temperature_k: 3400,
+                mode: String::new(),
+            }]
+        );
+
+        // Out-of-bounds keyboard brightness rejected.
+        assert!(
+            bridge
+                .compositor_call("test.ext", "kbd_brightness_set", json!({ "percent": 101 }))
+                .is_err()
+        );
+        assert!(
+            bridge
+                .compositor_call("test.ext", "kbd_brightness_adjust", json!({ "delta": 200 }))
+                .is_err()
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn power_capabilities_and_session_action_enforce_dispatch_and_capability_gating() {
+        let hub = ServiceHub::offline();
+        hub.power()
+            .set_capabilities(kylver_services::PowerCapabilities {
+                can_suspend: true,
+                can_reboot: true,
+                can_poweroff: false,
+            });
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge = Arc::new(
+            RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true),
+        );
+
+        let ext_root = TempDir::new().expect("tempdir ext");
+        // Extension with power capability
+        let allowed_dir = ext_root.path().join("test.power_ok");
+        std::fs::create_dir_all(&allowed_dir).expect("mkdir allowed");
+        std::fs::write(
+            allowed_dir.join("manifest.toml"),
+            r#"
+id = "test.power_ok"
+name = "Power Allowed"
+version = "0.1.0"
+kinds = ["service"]
+capabilities = ["power", "ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            allowed_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init() return {} end
+function M.on_ipc(_state, action, args)
+    if action == "caps" then
+        return shell.power.capabilities()
+    elseif action == "act" then
+        return shell.power.session_action(args[1], args[2])
+    elseif action == "act_try" then
+        local ok, err = pcall(function() return shell.power.session_action(args[1], args[2]) end)
+        return { ok = ok, err = tostring(err) }
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        // Extension without power capability
+        let denied_dir = ext_root.path().join("test.power_denied");
+        std::fs::create_dir_all(&denied_dir).expect("mkdir denied");
+        std::fs::write(
+            denied_dir.join("manifest.toml"),
+            r#"
+id = "test.power_denied"
+name = "Power Denied"
+version = "0.1.0"
+kinds = ["service"]
+capabilities = ["ipc"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            denied_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init() return {} end
+function M.on_ipc(_state, action, _args)
+    if action == "try_caps" then
+        local ok, err = pcall(shell.power.capabilities)
+        return { ok = ok, err = tostring(err) }
+    elseif action == "try_act" then
+        local ok, err = pcall(function() return shell.power.session_action("reboot", false) end)
+        return { ok = ok, err = tostring(err) }
+    end
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::clone(&bridge) as Arc<dyn HostBridge>,
+            Some(ext_root.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+
+        let caps = mgr
+            .on_ipc("test.power_ok", "caps", Vec::new())
+            .expect("power.capabilities()");
+        assert_eq!(
+            caps,
+            json!({
+                "can_suspend": true,
+                "can_reboot": true,
+                "can_poweroff": false,
+            })
+        );
+
+        let _ = mgr
+            .on_ipc("test.power_ok", "act", vec![json!("logout")])
+            .expect("session_action logout default");
+        let _ = mgr
+            .on_ipc("test.power_ok", "act", vec![json!("reboot"), json!(false)])
+            .expect("session_action reboot confirm");
+        let _ = mgr
+            .on_ipc("test.power_ok", "act", vec![json!("shutdown"), json!(true)])
+            .expect("session_action shutdown execute");
+
+        let bad = mgr
+            .on_ipc("test.power_ok", "act_try", vec![json!("hibernate")])
+            .expect("invalid action pcall");
+        assert_eq!(bad["ok"], json!(false));
+
+        let denied_caps = mgr
+            .on_ipc("test.power_denied", "try_caps", Vec::new())
+            .expect("denied caps");
+        assert_eq!(denied_caps["ok"], json!(false));
+        let denied_act = mgr
+            .on_ipc("test.power_denied", "try_act", Vec::new())
+            .expect("denied act");
+        assert_eq!(denied_act["ok"], json!(false));
+
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        assert_eq!(
+            actions,
+            vec![
+                ShellAction::RequestSessionAction {
+                    action: SessionPowerAction::Logout,
+                    skip_confirm: false,
+                },
+                ShellAction::RequestSessionAction {
+                    action: SessionPowerAction::Reboot,
+                    skip_confirm: false,
+                },
+                ShellAction::ExecuteSessionAction(SessionPowerAction::Shutdown),
+            ]
+        );
+
+        hub.stop();
+    }
+
+    #[test]
+    fn ui_command_show_and_hide_tooltip_emit_owner_scoped_shell_actions() {
+        let hub = ServiceHub::offline();
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let bridge =
+            RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true);
+
+        let show_res = bridge
+            .ui_command(
+                "kylver.audio",
+                UiCommand::ShowTooltip {
+                    text: "Volume 75%".to_owned(),
+                },
+            )
+            .expect("ShowTooltip");
+        assert_eq!(show_res["ok"], json!(true));
+
+        let hide_res = bridge
+            .ui_command("kylver.audio", UiCommand::HideTooltip)
+            .expect("HideTooltip");
+        assert_eq!(hide_res["ok"], json!(true));
+
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        assert_eq!(
+            actions,
+            vec![
+                ShellAction::ShowTooltip {
+                    owner: "kylver.audio".to_owned(),
+                    text: "Volume 75%".to_owned(),
+                    anchor_rect: None,
+                    monitor_name: None,
+                    monitor_global_id: None,
+                    is_panel: false,
+                },
+                ShellAction::HideTooltip {
+                    owner: Some("kylver.audio".to_owned()),
+                },
+            ]
+        );
+
         hub.stop();
     }
 }
