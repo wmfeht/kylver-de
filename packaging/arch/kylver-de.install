@@ -1,0 +1,38 @@
+post_install() {
+  cat <<'EOF'
+==> Kylver DE installed.
+  * Start a session from your display manager ("Kylver" Wayland session)
+    or directly from a TTY with: kylver --session
+  * Ensure your user belongs to the required hardware access groups:
+      usermod -aG seat,video,input <user>
+    (Add the optional `i2c` group if using `ddcutil` for external monitor brightness.)
+  * Enable seat management if not relying solely on systemd-logind:
+      systemctl enable --now seatd.service
+  * Reload your user systemd instance after login:
+      systemctl --user daemon-reload
+  * Lock-screen PAM policy is installed at /etc/pam.d/kylver-lock
+    (preserved across upgrades via pacman backup handling).
+  * Inside QEMU VMs, install `vulkan-virtio` (VirtIO-GPU Venus) or
+    `vulkan-swrast` (llvmpipe software Vulkan fallback).
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> Kylver DE upgraded.
+  * Reload your user systemd units and restart active services if needed:
+      systemctl --user daemon-reload
+  * Local modifications to /etc/pam.d/kylver-lock are preserved via pacman
+    backup handling (check for /etc/pam.d/kylver-lock.pacnew if present).
+EOF
+}
+
+post_remove() {
+  cat <<'EOF'
+==> Kylver DE removed.
+  * Per-user configuration in ~/.config/kylver and state in ~/.local/state/kylver
+    were left intact; remove them manually if no longer needed.
+  * Reload your user systemd instance to clear unloaded units:
+      systemctl --user daemon-reload
+EOF
+}

@@ -1307,7 +1307,9 @@ fn arch_pkgbuild_and_mise_tasks_match_packaging_contract() {
             "PKGBUILD missing expected dependency/optdepend `{dep}`"
         );
     }
-    assert!(pkgbuild.contains("cargo run --release --locked -p xtask -- install"));
+    assert!(pkgbuild.contains("-p xtask"));
+    assert!(pkgbuild.contains("release/xtask"));
+    assert!(pkgbuild.contains("verify-staging"));
     assert!(pkgbuild.contains("--destdir \"$pkgdir\""));
     assert!(pkgbuild.contains("--prefix /usr"));
     assert!(pkgbuild.contains("--skip-build"));
@@ -1316,6 +1318,10 @@ fn arch_pkgbuild_and_mise_tasks_match_packaging_contract() {
     assert!(mise.contains("[tasks.install-local]"));
     assert!(mise.contains("[tasks.uninstall-local]"));
     assert!(mise.contains("[tasks.install-destdir]"));
+    assert!(mise.contains("[tasks.\"pkg:arch:stage\"]"));
+    assert!(mise.contains("[tasks.\"pkg:arch\"]"));
+    assert!(mise.contains("[tasks.\"pkg:arch:container\"]"));
+    assert!(mise.contains("[tasks.\"pkg:arch:verify\"]"));
 }
 
 #[test]

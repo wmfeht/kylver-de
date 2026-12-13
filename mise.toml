@@ -279,3 +279,23 @@ run = "cargo run -p xtask -- uninstall --local"
 description = "Install Kylver into a staging root (--destdir <DIR> --prefix <PATH>)"
 raw_args = true
 run = "cargo run -p xtask -- install"
+
+[tasks."pkg:arch:stage"]
+description = "Stage a self-contained Arch Linux PKGBUILD, .SRCINFO, install scriptlet, and deterministic source tarball"
+raw_args = true
+run = "cargo run -p xtask -- pkg-arch --stage-only"
+
+[tasks."pkg:arch"]
+description = "Build and verify a native Arch Linux package and local pacman repository (kylver-local)"
+raw_args = true
+run = "cargo run -p xtask -- pkg-arch --makepkg --repo-name kylver-local"
+
+[tasks."pkg:arch:container"]
+description = "Build and verify the Arch Linux package inside an Arch Linux container (docker/podman)"
+raw_args = true
+run = "./packaging/arch/build-arch-pkg.sh"
+
+[tasks."pkg:arch:verify"]
+description = "Verify a built Arch Linux .pkg.tar.* archive's .PKGINFO, .INSTALL, permissions, and FHS payload"
+raw_args = true
+run = "cargo run -p xtask -- verify-arch-pkg"
