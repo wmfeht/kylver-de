@@ -27,8 +27,8 @@ use kylver_protocol::{
     ipc::{
         CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,
         CompositorSnapshot, CursorSnapshot, InputDeviceSummary, InputSnapshot,
-        KeyboardLayoutSnapshot, NightLightCommand, NightLightSnapshot, OutputSummary,
-        OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
+        KeyboardLayoutSnapshot, KeyboardLockState, NightLightCommand, NightLightSnapshot,
+        OutputSummary, OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
     },
     wayland::server::{
         kylver_rune_surface_manager_v1::KylverRuneSurfaceManagerV1,
@@ -2265,6 +2265,7 @@ impl KylverState {
                     devices: self.device_summaries.clone(),
                 }
             },
+            keyboard_locks: KeyboardLockState::default(),
         }
     }
 
@@ -4639,6 +4640,46 @@ impl KylverState {
                         "failed to apply Effect::SetKeyboardLayoutIndex"
                     );
                 }
+            }
+            Effect::Audio(cmd) => {
+                debug!(
+                    ?cmd,
+                    "received Effect::Audio (shell hardware dispatch wired in WP-07-1)"
+                );
+            }
+            Effect::Media(cmd) => {
+                debug!(
+                    ?cmd,
+                    "received Effect::Media (shell hardware dispatch wired in WP-07-1)"
+                );
+            }
+            Effect::Brightness(cmd) => {
+                debug!(
+                    ?cmd,
+                    "received Effect::Brightness (shell hardware dispatch wired in WP-07-1)"
+                );
+            }
+            Effect::Notifications(cmd) => {
+                debug!(
+                    ?cmd,
+                    "received Effect::Notifications (shell dispatch wired in WP-07-1)"
+                );
+            }
+            Effect::ToggleBar => {
+                debug!("received Effect::ToggleBar (shell bar toggle wired in WP-07-1)");
+            }
+            Effect::OpenPowerMenu => {
+                debug!("received Effect::OpenPowerMenu (shell power menu wired in WP-07-1)");
+            }
+            Effect::OpenShellModal {
+                modal_id,
+                args_json,
+            } => {
+                debug!(
+                    %modal_id,
+                    has_args = args_json.is_some(),
+                    "received Effect::OpenShellModal (shell modal dispatch wired in WP-07-1)"
+                );
             }
         }
     }

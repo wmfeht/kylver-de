@@ -102,11 +102,16 @@ pub use monitor::{
     BacklightStatus, BrightnessBackend, DEFAULT_BRIGHTNESS_CACHE_TTL,
     DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE, DEFAULT_BRIGHTNESS_WRITE_HOLDOFF, DEFAULT_DDCUTIL_TIMEOUT,
     DdcDetectedDisplay, DdcError, DdcFuture, DdcTransport, DdcutilTransport, DisplayBrightnessInfo,
-    I2cDeviceAccess, InMemoryDdcTransport, MonitorBrightnessService, OutputDescriptor,
-    adjust_backlight_percent, discover_connector_i2c_buses, discover_connector_i2c_buses_in,
-    is_internal_connector, match_detected_display_bus, parse_ddcutil_detect_terse,
-    parse_ddcutil_getvcp_terse, probe_i2c_access, probe_i2c_access_in, read_backlight_status,
-    read_backlight_status_in, set_backlight_percent, set_backlight_percent_in,
+    I2cDeviceAccess, InMemoryDdcTransport, KbdBacklightStatus, MonitorBrightnessService,
+    MonitorSnapshot, OutputDescriptor, UPOWER_KBD_BACKLIGHT_BUS_NAME,
+    UPOWER_KBD_BACKLIGHT_INTERFACE, UPOWER_KBD_BACKLIGHT_OBJECT_PATH, adjust_backlight_percent,
+    adjust_backlight_percent_in, adjust_kbd_backlight_percent, adjust_kbd_backlight_percent_in,
+    discover_connector_i2c_buses, discover_connector_i2c_buses_in, is_internal_connector,
+    match_detected_display_bus, parse_ddcutil_detect_terse, parse_ddcutil_getvcp_terse,
+    probe_i2c_access, probe_i2c_access_in, read_backlight_status, read_backlight_status_in,
+    read_kbd_backlight_status, read_kbd_backlight_status_in, set_backlight_percent,
+    set_backlight_percent_in, set_kbd_backlight_percent, set_kbd_backlight_percent_in,
+    set_kbd_backlight_via_upower,
 };
 pub use network::{
     ConnectivityState, NetworkDeviceInfo, NetworkKind, NetworkService, NetworkSnapshot,
@@ -149,7 +154,9 @@ pub use portal_picker::{
 };
 pub use power::{
     BatterySnapshot, BatteryState, BatteryUsageHistory, BatteryUsageSample, HourlyBatteryBucket,
-    PowerProfileSnapshot, PowerService, PowerSnapshot,
+    LOGIND_BUS_NAME, LOGIND_MANAGER_INTERFACE, LOGIND_OBJECT_PATH, PowerCapabilities,
+    PowerProfileSnapshot, PowerService, PowerSnapshot, SessionPowerAction,
+    logind_can_result_is_allowed,
 };
 pub use theme::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_THEME_PATH,
@@ -259,6 +266,8 @@ pub enum ServiceSlice {
     Capture,
     /// Per-connector display brightness (sysfs backlight and external DDC/CI monitors).
     Monitors,
+    /// Reactive display/keyboard backlight and Night Light state (`monitor.changed`).
+    Monitor,
     /// Native PolicyKit1 authentication agent and LUKS drive unlock prompts.
     Polkit,
     /// Session D-Bus XDG Desktop Portal ScreenCast source picker requests.
@@ -267,7 +276,7 @@ pub enum ServiceSlice {
 
 impl ServiceSlice {
     /// All reactive domains in canonical order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Compositor,
         Self::Theme,
         Self::Clock,
@@ -285,6 +294,7 @@ impl ServiceSlice {
         Self::Notifications,
         Self::Capture,
         Self::Monitors,
+        Self::Monitor,
         Self::Polkit,
         Self::PortalPicker,
     ];
@@ -327,6 +337,8 @@ pub struct SliceRevisions {
     pub capture: u64,
     /// Revision counter for [`ServiceSlice::Monitors`].
     pub monitors: u64,
+    /// Revision counter for [`ServiceSlice::Monitor`].
+    pub monitor: u64,
     /// Revision counter for [`ServiceSlice::Polkit`].
     pub polkit: u64,
     /// Revision counter for [`ServiceSlice::PortalPicker`].
@@ -355,6 +367,7 @@ impl SliceRevisions {
             notifications: 1,
             capture: 1,
             monitors: 1,
+            monitor: 1,
             polkit: 1,
             portal_picker: 1,
         }
@@ -380,6 +393,7 @@ impl SliceRevisions {
             ServiceSlice::Notifications => &mut self.notifications,
             ServiceSlice::Capture => &mut self.capture,
             ServiceSlice::Monitors => &mut self.monitors,
+            ServiceSlice::Monitor => &mut self.monitor,
             ServiceSlice::Polkit => &mut self.polkit,
             ServiceSlice::PortalPicker => &mut self.portal_picker,
         };
@@ -407,6 +421,7 @@ impl SliceRevisions {
             ServiceSlice::Notifications => self.notifications,
             ServiceSlice::Capture => self.capture,
             ServiceSlice::Monitors => self.monitors,
+            ServiceSlice::Monitor => self.monitor,
             ServiceSlice::Polkit => self.polkit,
             ServiceSlice::PortalPicker => self.portal_picker,
         }
@@ -500,6 +515,8 @@ pub struct ShellSnapshot {
     pub capture: CaptureServiceSnapshot,
     /// Per-connector display brightness state (sysfs backlights and external DDC/CI displays).
     pub brightness_by_connector: BTreeMap<String, DisplayBrightnessInfo>,
+    /// Reactive display/keyboard backlight and Night Light state.
+    pub monitor: MonitorSnapshot,
     /// Native PolicyKit1 authentication agent registration status and active/queued prompts.
     pub polkit: PolkitSnapshot,
     /// Session D-Bus ScreenCast source picker active request and queue depth.
@@ -719,6 +736,8 @@ struct ServiceHubInner {
     clipboard: ClipboardHistoryService,
     idle: IdleService,
     monitors: MonitorBrightnessService,
+    backlight_root: RwLock<Option<PathBuf>>,
+    leds_root: RwLock<Option<PathBuf>>,
     polkit: PolkitAgent,
     portal_picker: PortalPickerService,
     thumbnails: ThumbnailManager,
@@ -1153,6 +1172,7 @@ impl ServiceHub {
             notifications: notifications.snapshot(),
             capture: CaptureServiceSnapshot::default(),
             brightness_by_connector: monitors.snapshot(),
+            monitor: MonitorSnapshot::default(),
             polkit: polkit.snapshot(),
             portal_picker: portal_picker.snapshot(),
             slices: SliceRevisions::initial(),
@@ -1175,6 +1195,8 @@ impl ServiceHub {
             clipboard,
             idle,
             monitors,
+            backlight_root: RwLock::new(None),
+            leds_root: RwLock::new(None),
             polkit,
             portal_picker,
             thumbnails,
@@ -1460,6 +1482,182 @@ impl ServiceHub {
         }));
     }
 
+    /// Directly replaces the reactive [`MonitorSnapshot`] (useful for deterministic headless tests
+    /// and previews) and bumps [`ServiceSlice::Monitor`] when changed.
+    pub fn set_monitor_snapshot(&self, monitor: MonitorSnapshot) {
+        self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+            if snap.monitor != monitor {
+                snap.monitor = monitor;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Configures explicit sysfs roots for primary display backlight (`/sys/class/backlight`) and
+    /// keyboard LED backlight (`/sys/class/leds`) and immediately refreshes [`ShellSnapshot::monitor`].
+    pub fn set_monitor_sysfs_roots(
+        &self,
+        backlight_root: Option<PathBuf>,
+        leds_root: Option<PathBuf>,
+    ) {
+        let display_backlight = backlight_root
+            .as_deref()
+            .map(read_backlight_status_in)
+            .unwrap_or_default();
+        let kbd_backlight = leds_root
+            .as_deref()
+            .map(read_kbd_backlight_status_in)
+            .unwrap_or_default();
+        *self
+            .inner
+            .backlight_root
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = backlight_root;
+        *self
+            .inner
+            .leds_root
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = leds_root;
+        self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+            let changed = snap.monitor.display_backlight != display_backlight
+                || snap.monitor.kbd_backlight != kbd_backlight;
+            if changed {
+                snap.monitor.display_backlight = display_backlight;
+                snap.monitor.kbd_backlight = kbd_backlight;
+            }
+            changed
+        });
+    }
+
+    /// Adjusts display backlight brightness relatively by `delta_pct` (`1..=100`), updates
+    /// [`ShellSnapshot::monitor`], and bumps [`ServiceSlice::Monitor`] immediately so reactive
+    /// listeners (e.g. `kylver.osd`) receive `monitor.changed`.
+    ///
+    /// # Errors
+    /// Returns an error message if no sysfs backlight or DDC/CI display is available or updating
+    /// brightness fails.
+    pub fn adjust_display_brightness(&self, delta_pct: i32) -> Result<BacklightStatus, String> {
+        let backlight_root = self
+            .inner
+            .backlight_root
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        let status = if let Some(root) = backlight_root {
+            adjust_backlight_percent_in(&root, delta_pct)?
+        } else {
+            let snap = self.snapshot();
+            let preferred_connector = snap
+                .compositor
+                .focused_output()
+                .map(|o| o.name.as_str())
+                .filter(|name| {
+                    snap.brightness_by_connector
+                        .get(*name)
+                        .is_some_and(|info| info.available)
+                })
+                .map(str::to_owned)
+                .or_else(|| {
+                    snap.brightness_by_connector
+                        .iter()
+                        .find_map(|(name, info)| info.available.then(|| name.clone()))
+                });
+
+            if let Some(connector) = preferred_connector {
+                let updated = self
+                    .inner
+                    .monitors
+                    .adjust_brightness(&connector, delta_pct)?;
+                BacklightStatus {
+                    available: updated.available,
+                    percent: updated.percent,
+                    device: Some(updated.connector),
+                }
+            } else if snap.monitor.display_backlight.available {
+                let next = i32::try_from(snap.monitor.display_backlight.percent)
+                    .unwrap_or(100)
+                    .saturating_add(delta_pct)
+                    .clamp(1, 100);
+                BacklightStatus {
+                    available: true,
+                    percent: u32::try_from(next).unwrap_or(1),
+                    device: snap.monitor.display_backlight.device,
+                }
+            } else {
+                return Err("no backlight device available".to_owned());
+            }
+        };
+
+        let result = status.clone();
+        self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+            snap.monitor.display_backlight = status;
+            true
+        });
+        Ok(result)
+    }
+
+    /// Adjusts keyboard LED backlight brightness relatively by `delta_pct` (`0..=100`), updates
+    /// [`ShellSnapshot::monitor`], and bumps [`ServiceSlice::Monitor`] immediately so reactive
+    /// listeners (e.g. `kylver.osd`) receive `monitor.changed`.
+    ///
+    /// # Errors
+    /// Returns an error message if no keyboard backlight device is available or updating
+    /// brightness fails.
+    pub fn adjust_kbd_brightness(&self, delta_pct: i32) -> Result<KbdBacklightStatus, String> {
+        let leds_root = self
+            .inner
+            .leds_root
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        let status = if let Some(root) = leds_root {
+            adjust_kbd_backlight_percent_in(&root, delta_pct)?
+        } else {
+            let snap = self.snapshot();
+            if snap.monitor.kbd_backlight.available {
+                let next = i32::try_from(snap.monitor.kbd_backlight.percent)
+                    .unwrap_or(0)
+                    .saturating_add(delta_pct)
+                    .clamp(0, 100);
+                KbdBacklightStatus {
+                    available: true,
+                    percent: u32::try_from(next).unwrap_or(0),
+                    device: snap.monitor.kbd_backlight.device,
+                }
+            } else {
+                return Err("no keyboard backlight device available".to_owned());
+            }
+        };
+
+        let result = status.clone();
+        self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+            snap.monitor.kbd_backlight = status;
+            true
+        });
+        Ok(result)
+    }
+
+    /// Updates Night Light enabled state and color temperature (`1700..=6500` K; passing `0` keeps
+    /// the current temperature) in [`ShellSnapshot::monitor`] and bumps [`ServiceSlice::Monitor`]
+    /// immediately.
+    #[must_use]
+    pub fn set_night_light(&self, enabled: bool, kelvin: u32) -> MonitorSnapshot {
+        let mut updated = MonitorSnapshot::default();
+        self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+            snap.monitor.night_light_enabled = enabled;
+            if kelvin > 0 {
+                snap.monitor.night_light_kelvin = kylver_core::clamp_kelvin(kelvin);
+            }
+            updated = snap.monitor.clone();
+            true
+        });
+        updated
+    }
+
     /// Returns the bounded async image thumbnail manager handle.
     #[must_use]
     pub fn thumbnails(&self) -> &ThumbnailManager {
@@ -1503,6 +1701,7 @@ impl ServiceHub {
     pub fn update_compositor_snapshot(&self, snapshot: CompositorSnapshot) {
         let next_capture = snapshot.capture.clone();
         let next_outputs = snapshot.outputs.clone();
+        let next_night_light = snapshot.night_light.clone();
         let next = KylverCompositorSnapshot::from_protocol(snapshot);
         let fullscreen_active = next.open_windows().iter().any(|w| w.fullscreen);
         self.inner
@@ -1512,7 +1711,11 @@ impl ServiceHub {
         self.inner.mutate_slices(|snap| {
             let capture_changed = snap.capture.status != next_capture;
             let comp_changed = snap.compositor != next;
-            if !comp_changed && !capture_changed {
+            let monitor_nl_changed = next_night_light.as_ref().is_some_and(|nl| {
+                snap.monitor.night_light_enabled != nl.enabled
+                    || snap.monitor.night_light_kelvin != nl.effective_kelvin
+            });
+            if !comp_changed && !capture_changed && !monitor_nl_changed {
                 return Vec::new();
             }
             let mut changed = Vec::new();
@@ -1536,6 +1739,11 @@ impl ServiceHub {
             if capture_changed {
                 snap.capture.status = next_capture;
                 changed.push(ServiceSlice::Capture);
+            }
+            if monitor_nl_changed && let Some(nl) = next_night_light {
+                snap.monitor.night_light_enabled = nl.enabled;
+                snap.monitor.night_light_kelvin = nl.effective_kelvin;
+                changed.push(ServiceSlice::Monitor);
             }
             changed
         });
@@ -2476,6 +2684,62 @@ impl ServiceHub {
             .portal_picker
             .start(&rt, Arc::clone(&running), |_| {});
         self.record_task(picker_task);
+
+        // 14. Primary sysfs display/keyboard backlight initial snapshot (only when live session
+        //     services are started and no test override was installed).
+        {
+            let mut bl_guard = self
+                .inner
+                .backlight_root
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if bl_guard.is_none() {
+                *bl_guard = Some(PathBuf::from("/sys/class/backlight"));
+            }
+            let bl_root = bl_guard.clone();
+            drop(bl_guard);
+
+            let mut leds_guard = self
+                .inner
+                .leds_root
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if leds_guard.is_none() {
+                *leds_guard = Some(PathBuf::from("/sys/class/leds"));
+            }
+            let leds_root = leds_guard.clone();
+            drop(leds_guard);
+
+            let weak = Arc::downgrade(&self.inner);
+            let task = rt.spawn(async move {
+                let probe = tokio::task::spawn_blocking(move || {
+                    let display = bl_root
+                        .as_deref()
+                        .map(read_backlight_status_in)
+                        .unwrap_or_default();
+                    let kbd = leds_root
+                        .as_deref()
+                        .map(read_kbd_backlight_status_in)
+                        .unwrap_or_default();
+                    (display, kbd)
+                })
+                .await;
+                if let Ok((display, kbd)) = probe
+                    && let Some(inner) = weak.upgrade()
+                {
+                    inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+                        let changed = snap.monitor.display_backlight != display
+                            || snap.monitor.kbd_backlight != kbd;
+                        if changed {
+                            snap.monitor.display_backlight = display;
+                            snap.monitor.kbd_backlight = kbd;
+                        }
+                        changed
+                    });
+                }
+            });
+            self.record_task(task);
+        }
     }
 
     /// Stops all active background watchers, session services, and tasks cleanly without blocking.
@@ -2733,7 +2997,7 @@ mod tests {
 
     #[test]
     fn slice_revisions_covers_all_slice2_domains() {
-        assert_eq!(ServiceSlice::ALL.len(), 19);
+        assert_eq!(ServiceSlice::ALL.len(), 20);
         let initial = SliceRevisions::initial();
         for slice in ServiceSlice::ALL {
             assert_eq!(initial.get(slice), 1);
@@ -2752,13 +3016,14 @@ mod tests {
             ServiceSlice::Notifications,
             ServiceSlice::Capture,
             ServiceSlice::Monitors,
+            ServiceSlice::Monitor,
             ServiceSlice::Polkit,
             ServiceSlice::PortalPicker,
         ] {
             next.bump(slice);
             assert_eq!(next.get(slice), 2);
         }
-        assert_eq!(next.changed_slices(&initial).len(), 14);
+        assert_eq!(next.changed_slices(&initial).len(), 15);
         assert!(!next.any_changed(
             &initial,
             &[
@@ -3138,6 +3403,69 @@ mod tests {
         }
         assert!(!hub.snapshot().brightness_by_connector.contains_key("DP-1"));
         assert!(hub.snapshot().brightness_by_connector.contains_key("eDP-1"));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn service_hub_monitor_slice_bumps_on_brightness_and_night_light_updates() {
+        let dir = tempfile::tempdir().expect("sysfs tempdir");
+        let bl_dir = dir.path().join("backlight/intel_backlight");
+        let leds_dir = dir.path().join("leds/tpacpi::kbd_backlight");
+        std::fs::create_dir_all(&bl_dir).expect("mkdir backlight");
+        std::fs::create_dir_all(&leds_dir).expect("mkdir leds");
+        std::fs::write(bl_dir.join("brightness"), "500\n").expect("write bl cur");
+        std::fs::write(bl_dir.join("max_brightness"), "1000\n").expect("write bl max");
+        std::fs::write(leds_dir.join("brightness"), "1\n").expect("write kbd cur");
+        std::fs::write(leds_dir.join("max_brightness"), "2\n").expect("write kbd max");
+
+        let hub = ServiceHub::offline();
+        let monitor_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let hits = Arc::clone(&monitor_hits);
+            hub.subscribe_slices(&[ServiceSlice::Monitor], move |_| {
+                hits.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+
+        let rev0 = hub.snapshot().slices.monitor;
+        hub.set_monitor_sysfs_roots(
+            Some(dir.path().join("backlight")),
+            Some(dir.path().join("leds")),
+        );
+        let rev1 = hub.snapshot().slices.monitor;
+        assert!(rev1 > rev0, "setting sysfs roots must bump slices.monitor");
+        assert_eq!(hub.snapshot().monitor.display_backlight.percent, 50);
+        assert_eq!(hub.snapshot().monitor.kbd_backlight.percent, 50);
+
+        let disp = hub
+            .adjust_display_brightness(10)
+            .expect("adjust display +10%");
+        assert_eq!(disp.percent, 60);
+        let rev2 = hub.snapshot().slices.monitor;
+        assert!(
+            rev2 > rev1,
+            "adjust_display_brightness must bump slices.monitor"
+        );
+        assert_eq!(hub.snapshot().monitor.display_backlight.percent, 60);
+
+        let kbd = hub.adjust_kbd_brightness(50).expect("adjust kbd +50%");
+        assert_eq!(kbd.percent, 100);
+        let rev3 = hub.snapshot().slices.monitor;
+        assert!(
+            rev3 > rev2,
+            "adjust_kbd_brightness must bump slices.monitor"
+        );
+        assert_eq!(hub.snapshot().monitor.kbd_backlight.percent, 100);
+
+        let nl = hub.set_night_light(true, 3_800);
+        assert!(nl.night_light_enabled);
+        assert_eq!(nl.night_light_kelvin, 3_800);
+        let rev4 = hub.snapshot().slices.monitor;
+        assert!(rev4 > rev3, "set_night_light must bump slices.monitor");
+        assert!(hub.snapshot().monitor.night_light_enabled);
+        assert_eq!(hub.snapshot().monitor.night_light_kelvin, 3_800);
+        assert_eq!(monitor_hits.load(Ordering::Acquire), 4);
 
         hub.stop();
     }

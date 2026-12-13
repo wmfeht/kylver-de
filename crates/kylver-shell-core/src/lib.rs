@@ -60,8 +60,8 @@ pub use surface::{
     BarEdge, CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, ComponentHost,
     DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, DpmsMode, KeyboardMode, OutputChangeEvent,
     OutputInfo, PanelDriver, PanelRole, ShellAction, ShellComponent, ShellDispatcher,
-    SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec, bar_edge_to_protocol,
-    parse_bar_edge,
+    SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec, TOOLTIP_SURFACE_ID,
+    bar_edge_to_protocol, parse_bar_edge,
 };
 pub use wayland::{
     KeyRepeatInfo, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,

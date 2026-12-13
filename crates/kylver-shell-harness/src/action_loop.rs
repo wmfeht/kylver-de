@@ -374,8 +374,8 @@ impl HarnessActionLoop {
             ShellAction::HideLauncher => {
                 self.launcher_visible = false;
             }
-            ShellAction::OpenModal(id_or_alias) => {
-                let _ = self.open_extension_modal(&id_or_alias, extensions, active_modal, popups);
+            ShellAction::OpenModal { modal_id, .. } => {
+                let _ = self.open_extension_modal(&modal_id, extensions, active_modal, popups);
             }
             ShellAction::DismissPopout => {
                 let _ = popups
@@ -384,11 +384,18 @@ impl HarnessActionLoop {
                     .dismiss();
                 self.panel_visible = false;
             }
-            ShellAction::ShowTooltip { owner, text } => {
+            ShellAction::ShowTooltip { owner, text, .. } => {
                 self.active_tooltip = Some((owner, text));
             }
-            ShellAction::HideTooltip => {
-                self.active_tooltip = None;
+            ShellAction::HideTooltip { owner } => {
+                if owner.is_none()
+                    || self
+                        .active_tooltip
+                        .as_ref()
+                        .is_some_and(|(cur, _)| owner.as_deref() == Some(cur.as_str()))
+                {
+                    self.active_tooltip = None;
+                }
             }
             ShellAction::PinItem(item_id) => {
                 let _ = hub.pin_item(&item_id);
@@ -406,6 +413,8 @@ impl HarnessActionLoop {
             | ShellAction::SetNightLight { .. }
             | ShellAction::SetDpms { .. }
             | ShellAction::RequestLock
+            | ShellAction::RequestSessionAction { .. }
+            | ShellAction::ExecuteSessionAction(_)
             | ShellAction::SimulateUserActivity
             | ShellAction::RequestRedraw
             | ShellAction::Quit
@@ -472,12 +481,31 @@ fn action_to_json(action: &ShellAction) -> Value {
         ShellAction::ApplyThemePreset(name) => {
             json!({ "kind": "ApplyThemePreset", "name": name })
         }
-        ShellAction::OpenModal(id) => json!({ "kind": "OpenModal", "id": id }),
-        ShellAction::DismissPopout => json!({ "kind": "DismissPopout" }),
-        ShellAction::ShowTooltip { owner, text } => {
-            json!({ "kind": "ShowTooltip", "owner": owner, "text": text })
+        ShellAction::OpenModal { modal_id, args } => {
+            json!({ "kind": "OpenModal", "id": modal_id, "args": args })
         }
-        ShellAction::HideTooltip => json!({ "kind": "HideTooltip" }),
+        ShellAction::DismissPopout => json!({ "kind": "DismissPopout" }),
+        ShellAction::ShowTooltip {
+            owner,
+            text,
+            anchor_rect,
+            monitor_name,
+            monitor_global_id,
+            is_panel,
+        } => {
+            json!({
+                "kind": "ShowTooltip",
+                "owner": owner,
+                "text": text,
+                "anchor_rect": anchor_rect,
+                "monitor_name": monitor_name,
+                "monitor_global_id": monitor_global_id,
+                "is_panel": is_panel,
+            })
+        }
+        ShellAction::HideTooltip { owner } => {
+            json!({ "kind": "HideTooltip", "owner": owner })
+        }
         ShellAction::OpenCaptureOverlay(mode) => {
             json!({ "kind": "OpenCaptureOverlay", "mode": mode })
         }
@@ -508,6 +536,19 @@ fn action_to_json(action: &ShellAction) -> Value {
             })
         }
         ShellAction::RequestLock => json!({ "kind": "RequestLock" }),
+        ShellAction::RequestSessionAction {
+            action,
+            skip_confirm,
+        } => {
+            json!({
+                "kind": "RequestSessionAction",
+                "action": action,
+                "skip_confirm": skip_confirm,
+            })
+        }
+        ShellAction::ExecuteSessionAction(action) => {
+            json!({ "kind": "ExecuteSessionAction", "action": action })
+        }
         ShellAction::SimulateUserActivity => json!({ "kind": "SimulateUserActivity" }),
         ShellAction::RequestRedraw => json!({ "kind": "RequestRedraw" }),
         ShellAction::Quit => json!({ "kind": "Quit" }),

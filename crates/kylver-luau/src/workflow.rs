@@ -1036,6 +1036,7 @@ mod tests {
         let overrides = KeybindOverrides {
             resize_step_px: None,
             bindings: BTreeMap::from([("session_lock".to_owned(), "Mod+Ctrl+X".to_owned())]),
+            ..KeybindOverrides::default()
         };
         let rebound = LuauWorkflowPlugin::load_dir_with_overrides(&workspace_workflows, &overrides)
             .expect("load bundled workflows/keybinds with override");

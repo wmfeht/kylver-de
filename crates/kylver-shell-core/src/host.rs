@@ -2030,14 +2030,15 @@ impl<T: HostTransport> HostRuntime<T> {
                     tracing::warn!(preset = %preset, error = %err, "failed to apply theme preset");
                 }
             },
-            ShellAction::OpenModal(modal_id) => {
+            ShellAction::OpenModal { modal_id, args } => {
                 if let Some(panel) = self.panels.get_mut(LUAU_MODAL_SURFACE_ID) {
+                    let cmd_args = if args.is_null() {
+                        vec![modal_id.clone()]
+                    } else {
+                        vec![modal_id.clone(), args.to_string()]
+                    };
                     match guard_panel_call(LUAU_MODAL_SURFACE_ID, "on_command(open)", || {
-                        panel.driver.on_command(
-                            "open",
-                            std::slice::from_ref(&modal_id),
-                            &self.dispatcher,
-                        )
+                        panel.driver.on_command("open", &cmd_args, &self.dispatcher)
                     }) {
                         Some(Ok(_)) => {}
                         Some(Err(err)) => {
@@ -2108,20 +2109,31 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.set_panel_visibility(LUAU_PANEL_SURFACE_ID, false);
                 self.refresh_bar_popout_owners();
             }
-            ShellAction::ShowTooltip { owner, text } => {
+            ShellAction::ShowTooltip {
+                owner,
+                text,
+                anchor_rect,
+                monitor_name: _,
+                monitor_global_id,
+                is_panel,
+            } => {
                 let request = TooltipRequest {
                     owner_id: owner,
                     text,
-                    anchor_rect: LogicalRect::from_array([0.0, 0.0, 1.0, 1.0]),
+                    anchor_rect: anchor_rect
+                        .unwrap_or_else(|| LogicalRect::from_array([0.0, 0.0, 1.0, 1.0])),
                     bar_edge: self.latest_snapshot.config.bar.position,
                     monitor_size: (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
-                    monitor_global_id: None,
-                    is_panel: false,
+                    monitor_global_id,
+                    is_panel,
                 };
                 let _ = self.tooltips.hover_enter(request, Instant::now());
             }
-            ShellAction::HideTooltip => {
-                let _ = self.tooltips.dismiss(Instant::now(), false);
+            ShellAction::HideTooltip { owner } => {
+                let _ = match owner {
+                    Some(owner_id) => self.tooltips.hover_leave(&owner_id, Instant::now()),
+                    None => self.tooltips.dismiss(Instant::now(), false),
+                };
             }
             ShellAction::OpenCaptureOverlay(mode) => {
                 let args_json = mode
@@ -2148,6 +2160,41 @@ impl<T: HostTransport> HostRuntime<T> {
             ShellAction::RequestLock => {
                 let _ = self.wayland.request_lock();
             }
+            ShellAction::RequestSessionAction {
+                action,
+                skip_confirm,
+            } => {
+                tracing::debug!(
+                    ?action,
+                    skip_confirm,
+                    "received ShellAction::RequestSessionAction (confirmation modal wired in WP-07-5)"
+                );
+                if matches!(action, kylver_services::SessionPowerAction::Lock) || skip_confirm {
+                    self.handle_action(ShellAction::ExecuteSessionAction(action));
+                }
+            }
+            ShellAction::ExecuteSessionAction(action) => match action {
+                kylver_services::SessionPowerAction::Lock => {
+                    let _ = self.wayland.request_lock();
+                }
+                kylver_services::SessionPowerAction::Logout => {
+                    self.handle_action(ShellAction::QuitSession);
+                }
+                kylver_services::SessionPowerAction::Suspend
+                | kylver_services::SessionPowerAction::Reboot
+                | kylver_services::SessionPowerAction::Shutdown => {
+                    let power = self.hub.power().clone();
+                    drop(self.hub.spawn_task(async move {
+                        if let Err(err) = power.execute_session_action(action).await {
+                            tracing::warn!(
+                                action = action.as_str(),
+                                error = %err,
+                                "failed to execute session power action via logind"
+                            );
+                        }
+                    }));
+                }
+            },
             ShellAction::SimulateUserActivity => {
                 let actions = self.idle_daemon.on_simulate_user_activity();
                 self.execute_idle_actions(&actions);

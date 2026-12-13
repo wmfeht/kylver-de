@@ -1286,6 +1286,18 @@ impl Default for CursorSnapshot {
     }
 }
 
+/// Live Caps Lock and Num Lock keyboard modifier indicator state embedded in
+/// [`CompositorSnapshot`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardLockState {
+    /// Whether Caps Lock is currently active.
+    #[serde(default)]
+    pub caps_lock: bool,
+    /// Whether Num Lock is currently active.
+    #[serde(default)]
+    pub num_lock: bool,
+}
+
 /// Live compositor input, keyboard layout, cursor, and device state embedded in
 /// [`CompositorSnapshot`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1381,6 +1393,9 @@ pub struct CompositorSnapshot {
     /// Live keyboard layout, cursor, and connected input device state.
     #[serde(default)]
     pub input: InputSnapshot,
+    /// Live Caps Lock and Num Lock keyboard modifier indicator state.
+    #[serde(default)]
+    pub keyboard_locks: KeyboardLockState,
 }
 
 impl Default for CompositorSnapshot {
@@ -1411,6 +1426,7 @@ impl Default for CompositorSnapshot {
             locked: false,
             dpms_on: true,
             input: InputSnapshot::default(),
+            keyboard_locks: KeyboardLockState::default(),
         }
     }
 }
@@ -2263,6 +2279,10 @@ mod tests {
                     mapped_output: Some("DP-1".to_owned()),
                 }],
             },
+            keyboard_locks: KeyboardLockState {
+                caps_lock: true,
+                num_lock: false,
+            },
         };
 
         let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");
@@ -2679,5 +2699,30 @@ mod tests {
         sd_notify_to(notify_path.as_os_str(), &status_payload);
         let n = receiver.recv(&mut buf).expect("recv status datagram");
         assert_eq!(&buf[..n], b"STATUS=xwayland ready on :0");
+    }
+
+    #[test]
+    fn compositor_snapshot_keyboard_locks_defaults_and_round_trips() {
+        let legacy: CompositorSnapshot =
+            serde_json::from_str(r#"{"wayland_display":"wayland-1","active_workspace":1}"#)
+                .expect("legacy CompositorSnapshot without keyboard_locks");
+        assert_eq!(legacy.keyboard_locks, KeyboardLockState::default());
+        assert!(!legacy.keyboard_locks.caps_lock);
+        assert!(!legacy.keyboard_locks.num_lock);
+
+        let snap = CompositorSnapshot {
+            wayland_display: "wayland-1".to_owned(),
+            keyboard_locks: KeyboardLockState {
+                caps_lock: true,
+                num_lock: false,
+            },
+            ..CompositorSnapshot::default()
+        };
+        let encoded = serde_json::to_string(&snap).expect("serialize snapshot");
+        let decoded: CompositorSnapshot =
+            serde_json::from_str(&encoded).expect("deserialize snapshot");
+        assert_eq!(decoded.keyboard_locks, snap.keyboard_locks);
+        assert!(decoded.keyboard_locks.caps_lock);
+        assert!(!decoded.keyboard_locks.num_lock);
     }
 }

@@ -11,7 +11,7 @@ use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
     PanelRole as ProtocolPanelRole,
 };
 pub use kylver_services::BarEdge;
-use kylver_services::{ServiceSlice, ShellSnapshot};
+use kylver_services::{ServiceSlice, SessionPowerAction, ShellSnapshot};
 use rune::{Cx, El, KeyEvent, KeyModifierState, Mods, PointerButton, Tx};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,8 @@ use crate::panel_runtime::PanelRuntimeError;
 pub const CAPTURE_OVERLAY_SURFACE_ID: &str = "capture-overlay";
 /// Canonical `panel_id` used for the click-through active-recording border HUD.
 pub const CAPTURE_HUD_SURFACE_ID: &str = "capture-hud";
+/// Canonical `panel_id` used for the click-through floating bar/panel tooltip surface.
+pub const TOOLTIP_SURFACE_ID: &str = "bar-tooltip";
 
 /// Default logical output width used before the first `wl_output` / `configure` event arrives.
 pub const DEFAULT_OUTPUT_WIDTH: f32 = 1440.0;
@@ -527,6 +529,28 @@ impl SurfaceSpec {
         }
     }
 
+    /// Builds a click-through floating bar/panel tooltip surface specification (hidden when idle,
+    /// [`PanelRole::Hud`], [`SurfaceLayer::Overlay`], [`KeyboardMode::None`], zero backdrop blur).
+    #[must_use]
+    pub fn tooltip() -> Self {
+        Self {
+            panel_id: TOOLTIP_SURFACE_ID.to_owned(),
+            role: PanelRole::Hud,
+            layer: SurfaceLayer::Overlay,
+            placement: SurfacePlacement::Rect(LogicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            }),
+            exclusive_zone: None,
+            keyboard_mode: KeyboardMode::None,
+            initially_visible: false,
+            glass_blur_px: 0,
+            glass_opacity_u8: u8::MAX,
+        }
+    }
+
     /// Builds a fixed-rectangle panel specification.
     #[must_use]
     pub fn rect(
@@ -645,7 +669,7 @@ impl SurfaceContext {
 }
 
 /// Typed actions emitted by shell components to drive the compositor, services, or [`crate::ShellHost`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ShellAction {
     /// Activate a 1-based compositor workspace.
     SwitchWorkspace(u32),
@@ -705,22 +729,39 @@ pub enum ShellAction {
     /// Apply a named bundled theme preset locally in `ServiceHub`.
     ApplyThemePreset(String),
     /// Open a standalone Luau modal extension by ID or command alias (e.g.
-    /// `"kylver.wallpaper-picker"`).
-    OpenModal(String),
+    /// `"kylver.wallpaper-picker"` or `"menu.confirm"`) with structured JSON arguments.
+    OpenModal {
+        /// Target modal extension ID or command alias.
+        modal_id: String,
+        /// Structured JSON arguments forwarded to the modal's `on_open` handler.
+        args: serde_json::Value,
+    },
     /// Open or focus the standalone Kylver Desktop Settings window, optionally navigating to a
     /// specific page slug (e.g. `"appearance"`, `"notifications"`).
     OpenSettings(Option<String>),
     /// Dismiss the currently active anchored popup/panel and clear its bar owner highlight.
     DismissPopout,
-    /// Display a shell tooltip for `owner`.
+    /// Display a floating shell tooltip for `owner` anchored to its real output-local widget rect.
     ShowTooltip {
         /// Owning widget or extension identifier.
         owner: String,
         /// Tooltip text to display.
         text: String,
+        /// Output-local logical anchor rect of the hovered widget, if captured directly.
+        anchor_rect: Option<LogicalRect>,
+        /// Optional connector name of the monitor hosting the hovered widget.
+        monitor_name: Option<String>,
+        /// Optional Wayland `wl_output` registry global ID of the monitor hosting the widget.
+        monitor_global_id: Option<u32>,
+        /// Whether this tooltip originated from an anchored popup/panel rather than the status bar.
+        is_panel: bool,
     },
-    /// Hide any active shell tooltip.
-    HideTooltip,
+    /// Hide an active or pending shell tooltip (scoped to `owner` when `Some`, or unconditionally
+    /// when `None`).
+    HideTooltip {
+        /// Optional owning widget identifier whose tooltip should be dismissed.
+        owner: Option<String>,
+    },
     /// Open the interactive Rune capture overlay (`mode`: `"screenshot"` or `"video"`).
     OpenCaptureOverlay(Option<String>),
     /// Close/hide the interactive Rune capture overlay.
@@ -754,6 +795,17 @@ pub enum ShellAction {
     /// Request compositor-supervised session lock via `kylver_shell_manager_v1.request_lock`
     /// (protocol v4).
     RequestLock,
+    /// Request a session or machine power transition, routing destructive actions through the
+    /// unified confirmation modal unless `skip_confirm` is `true` or confirmation is disabled.
+    RequestSessionAction {
+        /// Target session or power transition action.
+        action: SessionPowerAction,
+        /// When `true`, bypass the confirmation modal and execute immediately.
+        skip_confirm: bool,
+    },
+    /// Immediately execute a confirmed session or machine power transition via compositor Wayland
+    /// transport (`Lock` / `Logout`) or native `systemd-logind` (`Suspend` / `Reboot` / `Shutdown`).
+    ExecuteSessionAction(SessionPowerAction),
     /// Wake dimmed backlight and DPMS-off displays in response to
     /// `org.freedesktop.ScreenSaver.SimulateUserActivity()`.
     SimulateUserActivity,
@@ -765,6 +817,26 @@ pub enum ShellAction {
     /// v2 `quit_session`), falling back to exiting `kylver-shell` when connected to a v1
     /// compositor.
     QuitSession,
+}
+
+impl ShellAction {
+    /// Constructs [`ShellAction::OpenModal`] with an empty JSON object (`{}`) as arguments.
+    #[must_use]
+    pub fn open_modal(modal_id: impl Into<String>) -> Self {
+        Self::OpenModal {
+            modal_id: modal_id.into(),
+            args: serde_json::json!({}),
+        }
+    }
+
+    /// Constructs [`ShellAction::OpenModal`] with explicit structured JSON `args`.
+    #[must_use]
+    pub fn open_modal_with_args(modal_id: impl Into<String>, args: serde_json::Value) -> Self {
+        Self::OpenModal {
+            modal_id: modal_id.into(),
+            args,
+        }
+    }
 }
 
 /// Thread-safe handle allowing any component event handler to queue [`ShellAction`]s back to
@@ -1130,6 +1202,38 @@ mod tests {
         assert_eq!(
             calloop_rx.try_recv().expect("calloop action"),
             ShellAction::ToggleLauncher(Some("apps".to_owned()))
+        );
+    }
+
+    #[test]
+    fn tooltip_surface_spec_and_shell_action_helpers_match_contract() {
+        let spec = SurfaceSpec::tooltip();
+        assert_eq!(spec.panel_id, TOOLTIP_SURFACE_ID);
+        assert_eq!(spec.panel_id, "bar-tooltip");
+        assert_eq!(spec.role, PanelRole::Hud);
+        assert_eq!(spec.layer, SurfaceLayer::Overlay);
+        assert_eq!(spec.keyboard_mode, KeyboardMode::None);
+        assert!(!spec.initially_visible);
+        assert_eq!(spec.glass_blur_px, 0);
+        assert_eq!(spec.glass_opacity_u8, 255);
+        assert!(spec.exclusive_zone.is_none());
+
+        assert_eq!(
+            ShellAction::open_modal("kylver.clipboard"),
+            ShellAction::OpenModal {
+                modal_id: "kylver.clipboard".to_owned(),
+                args: serde_json::json!({}),
+            }
+        );
+        assert_eq!(
+            ShellAction::open_modal_with_args(
+                "menu.confirm",
+                serde_json::json!({"action": "reboot"})
+            ),
+            ShellAction::OpenModal {
+                modal_id: "menu.confirm".to_owned(),
+                args: serde_json::json!({"action": "reboot"}),
+            }
         );
     }
 }
