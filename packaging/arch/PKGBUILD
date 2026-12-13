@@ -2,64 +2,150 @@
 pkgname=kylver-de
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Kylver Wayland Desktop Environment (compositor, out-of-process shell, settings, CLI)"
+pkgdesc="Kylver Wayland Desktop Environment (compositor, portal, out-of-process shell, settings, CLI)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/wmfeht/kylver-de"
 license=('MIT')
+install=kylver-de.install
+backup=('etc/pam.d/kylver-lock')
+options=('!lto')
+provides=(
+  'kylver'
+  'kylver-portal'
+  'kylver-shell'
+  'kylver-settings'
+  'kylverctl'
+  'xdg-desktop-portal-impl'
+)
+conflicts=('kylver-de-git')
 depends=(
-  'vulkan-icd-loader'
+  'glibc'
+  'gcc-libs'
   'mesa'
+  'libdrm'
+  'vulkan-icd-loader'
+  'wayland'
   'libinput'
+  'libxkbcommon'
   'seatd'
+  'systemd-libs'
   'systemd'
-  'xorg-xwayland'
+  'pam'
   'pipewire'
   'wireplumber'
+  'xdg-desktop-portal'
+  'xorg-xwayland'
   'wl-clipboard'
   'polkit'
+  'dbus'
 )
 makedepends=(
-  'cargo'
   'rust'
+  'cargo'
+  'clang'
   'pkgconf'
   'wayland-protocols'
+  'vulkan-headers'
+  'systemd'
 )
 optdepends=(
-  'gnome-keyring: secret service and keyring integration'
+  'xdg-desktop-portal-gtk: FileChooser, OpenURI, Access, Background, and Notification portal fallback'
+  'networkmanager: Wi-Fi, Ethernet, and VPN management in shell and settings'
+  'bluez: Bluetooth adapter and device management'
+  'upower: battery telemetry and keyboard backlight control'
+  'power-profiles-daemon: power profile switching (Power Saver / Balanced / Performance)'
+  'ddcutil: external monitor DDC/CI brightness control'
   'ffmpeg: screen recording and video capture'
   'fcitx5: input method editor (IME) support'
+  'gnome-keyring: secret service and keyring integration'
+  'udisks2: encrypted volume unlock via native Polkit agent'
+  'ttf-jetbrains-mono-nerd: Nerd Font glyphs for status bar and shell UI'
+  'foot: lightweight Wayland terminal emulator'
+  'vulkan-virtio: hardware-accelerated Vulkan (virgl/Venus) inside QEMU VMs'
+  'vulkan-swrast: software Vulkan (llvmpipe) fallback for headless or QEMU testing'
 )
-provides=('kylver' 'kylver-shell' 'kylver-settings' 'kylverctl')
-conflicts=('kylver-de-git')
-options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
+  if command -v rustup >/dev/null 2>&1; then
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+  fi
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
   cd "$pkgname-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
-  cargo build --release --locked \
+  if command -v rustup >/dev/null 2>&1; then
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+  fi
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+  cargo build --release --locked --offline \
     -p kylver \
+    -p kylver-portal \
     -p kylver-shell \
     -p kylver-settings \
-    -p kylverctl
+    -p kylverctl \
+    -p xtask
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  if command -v rustup >/dev/null 2>&1; then
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+  fi
+  if [[ -z "${CARGO_HOME:-}" && -n "${HOME:-}" ]]; then
+    export CARGO_HOME="$HOME/.cargo"
+  fi
+  if [[ -z "${RUSTUP_HOME:-}" && -n "${HOME:-}" ]]; then
+    export RUSTUP_HOME="$HOME/.rustup"
+  fi
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+  local tmp_xdg rc=0
+  tmp_xdg="$(mktemp -d)"
+  mkdir -p "$tmp_xdg/home" "$tmp_xdg/runtime"
+  chmod 700 "$tmp_xdg/runtime"
+  env \
+    -u DISPLAY \
+    -u WAYLAND_DISPLAY \
+    -u WAYLAND_SOCKET \
+    -u HYPRLAND_INSTANCE_SIGNATURE \
+    -u SWAYSOCK \
+    -u KYLVER_SOCKET \
+    -u XDG_PICTURES_DIR \
+    -u XDG_VIDEOS_DIR \
+    -u BIN_DIR \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/kylver-check-no-bus \
+    NO_AT_BRIDGE=1 \
+    HOME="$tmp_xdg/home" \
+    XDG_RUNTIME_DIR="$tmp_xdg/runtime" \
+    XDG_CONFIG_HOME="$tmp_xdg/config" \
+    XDG_DATA_HOME="$tmp_xdg/data" \
+    XDG_CACHE_HOME="$tmp_xdg/cache" \
+    XDG_STATE_HOME="$tmp_xdg/state" \
+    cargo test --release --locked --offline \
+      -p xtask \
+      -p kylver-protocol \
+      -p kylver-tokens || rc=$?
+  rm -rf "$tmp_xdg"
+  return "$rc"
 }
 
 package() {
   cd "$pkgname-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
-  cargo run --release --locked -p xtask -- install \
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+  local xtask_bin="$CARGO_TARGET_DIR/release/xtask"
+  "$xtask_bin" install \
     --destdir "$pkgdir" \
     --prefix /usr \
-    --skip-build
+    --skip-build \
+    --source-bin-dir "$CARGO_TARGET_DIR/release" \
+    --repo-root "$PWD"
+  "$xtask_bin" verify-staging \
+    --destdir "$pkgdir" \
+    --prefix /usr \
+    --repo-root "$PWD"
   if [[ -f LICENSE ]]; then
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   fi

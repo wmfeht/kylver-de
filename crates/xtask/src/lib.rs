@@ -10,11 +10,18 @@
 //! - Atomic directory swaps (with backup/rollback) for bundled assets and `# managed-by: kylver`
 //!   protection against overwriting or deleting unmanaged user unit and D-Bus files.
 
+pub mod arch;
 pub mod fs_ops;
 pub mod render;
 pub mod runner;
 pub mod verify;
 
+pub use crate::arch::{
+    ARCH_DEPENDS, ARCH_INSTALL_SCRIPTLET, ARCH_MAKEDEPENDS, ARCH_OPTDEPENDS, ARCH_PROVIDES,
+    ArchPackageSpec, ArchSourceMode, ArchToolRunner, PkgArchArgs, ProcessArchToolRunner, Sha256,
+    derive_arch_pkgver, read_workspace_version, run_pkg_arch, run_pkg_arch_with_runner,
+    sha256_bytes, sha256_file, validate_arch_pkgver, validate_arch_repo_name,
+};
 pub use crate::verify::{
     ARCH_PAM_BACKUP_PATH, ARCH_PKGNAME, REQUIRED_ARCH_DEPENDS, VerifyArchPkgArgs,
     VerifyStagingArgs, run_verify_arch_pkg, run_verify_staging,
@@ -120,6 +127,9 @@ pub enum Command {
     VerifyStaging(VerifyStagingArgs),
     /// Verify a built Arch Linux `.pkg.tar.*` archive's metadata and FHS payload.
     VerifyArchPkg(VerifyArchPkgArgs),
+    /// Stage or build an Arch Linux `kylver-de` package (`PKGBUILD`, `.SRCINFO`, deterministic
+    /// source tarball, optional `makepkg` + `verify-arch-pkg` + `repo-add`).
+    PkgArch(PkgArchArgs),
 }
 
 /// CLI arguments for `xtask install`.
@@ -381,6 +391,7 @@ pub fn run_cli() -> Result<()> {
         Command::Uninstall(args) => run_uninstall(&args, &mut ctx),
         Command::VerifyStaging(args) => run_verify_staging(&args, ctx.stdout),
         Command::VerifyArchPkg(args) => run_verify_arch_pkg(&args, ctx.stdout),
+        Command::PkgArch(args) => run_pkg_arch(&args, ctx.env_paths, ctx.stdout),
     }
 }
 
