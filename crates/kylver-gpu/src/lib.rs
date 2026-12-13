@@ -48,7 +48,7 @@ pub use direct_scanout::{
     DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
     HardwareCursorCandidate, HardwareCursorCaps, MultiPlaneScanoutDecision, OutputScanoutCaps,
     OutputTransform, OverlayBlocker, OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps,
-    OverlayPromotionCandidate, ScanoutCandidateSurface, ScanoutFormatModifier,
+    OverlayPromotionCandidate, ScanoutCandidateSurface, ScanoutFormatModifier, TearingPolicy,
     evaluate_direct_scanout, evaluate_hardware_cursor, evaluate_multi_plane_scanout,
     fullscreen_tolerance_for_scale,
 };

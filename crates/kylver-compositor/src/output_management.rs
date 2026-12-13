@@ -1072,6 +1072,14 @@ fn handle_config_commit(
                 if let Some(managed) = state.outputs.get_mut(item.output_id) {
                     managed.pending_change = Some(item.pending_change.clone());
                 }
+                let existing_tearing = state
+                    .monitor_store
+                    .get_for_output(
+                        &item.next_summary.name,
+                        (!item.next_summary.serial.trim().is_empty())
+                            .then_some(item.next_summary.serial.as_str()),
+                    )
+                    .map_or(crate::monitors::TearingPolicy::Off, |cfg| cfg.tearing);
                 let saved = SavedMonitorConfig {
                     name: item.next_summary.name.clone(),
                     width: Some(item.next_summary.width),
@@ -1085,6 +1093,7 @@ fn handle_config_commit(
                     enabled: Some(item.next_summary.enabled),
                     serial: (!item.next_summary.serial.trim().is_empty())
                         .then(|| item.next_summary.serial.clone()),
+                    tearing: existing_tearing,
                 };
                 if let Err(err) = state.monitor_store.upsert_and_save(saved) {
                     warn!(error = %err, "failed to persist monitors.toml during zwlr_output_management apply");

@@ -2374,6 +2374,8 @@ mod tests {
                 supports_explicit_sync: false,
                 has_hardware_cursor: true,
                 has_ctm_color_override: false,
+                supports_async_flip: false,
+                tearing_policy: kylver_gpu::TearingPolicy::Off,
             };
             assert_eq!(
                 scene.evaluate_output_scanout(&state, &scanout_caps),

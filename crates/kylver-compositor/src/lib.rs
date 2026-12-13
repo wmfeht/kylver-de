@@ -22,6 +22,7 @@ pub mod night_light;
 pub mod output_management;
 pub mod output_registry;
 pub mod perf;
+pub mod presentation;
 pub mod rune_surface;
 pub mod session;
 pub mod session_lock;

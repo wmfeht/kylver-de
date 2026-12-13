@@ -36,9 +36,9 @@ use kylver_gpu::{
     OutputTransform, OverlayBlocker, OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps,
     OverlayPromotionCandidate, PanelId, PanelTargetMode, ScanoutCandidateSurface,
     ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutFormatModifier, ScanoutSwapchain,
-    SceneTextureKey, VulkanHostContext, copy_packed_pixels_to_strided, encode_scanout_acquire,
-    encode_scanout_release, evaluate_hardware_cursor, evaluate_multi_plane_scanout,
-    fourcc_to_client_format,
+    SceneTextureKey, TearingPolicy, VulkanHostContext, copy_packed_pixels_to_strided,
+    encode_scanout_acquire, encode_scanout_release, evaluate_hardware_cursor,
+    evaluate_multi_plane_scanout, fourcc_to_client_format,
 };
 use kylver_protocol::{
     ipc::{OutputModeSummary, OutputSummary},
@@ -131,6 +131,12 @@ use crate::{
     },
     night_light::apply_output_color_plan,
     poll_shell_supervisor,
+    presentation::{
+        DrmAsyncFlipCaps, DrmContentTypeController, DrmPrimaryPlaneAsyncProps, LastVBlankSample,
+        PendingPresentationFeedbacks, compute_presentation_refresh,
+        drm_event_metadata_to_timestamp, mode_frame_interval, probe_drm_presentation_clock_id,
+        submit_drm_async_page_flip, surface_wants_async_flip,
+    },
     session::SessionEnvSync,
     shell_protocol::{ExternalShellTrustConfig, ShellPanelRecord, classify_accepted_client},
     signals::ShutdownSignalWatcher,
@@ -1641,6 +1647,10 @@ impl DrmHardwareCursor {
         }
     }
 
+    const fn has_pending_atomic_attach_transition(&self) -> bool {
+        !self.is_legacy && self.tracker.plane_attached != self.tracker.is_active()
+    }
+
     /// Handles an atomic commit failure while the hardware cursor plane was active.
     ///
     /// When the failing commit used a non-`Normal` hardware plane rotation, downgrades
@@ -1693,7 +1703,7 @@ struct CachedOverlayFb {
 }
 
 /// Active frame buffer ownership held while queued for or scanning out on the DRM CRTC.
-enum PresentedFrame {
+enum PresentedBuffer {
     CompositedGbm {
         _slot: Slot<GbmBuffer>,
     },
@@ -1707,17 +1717,28 @@ enum PresentedFrame {
     },
 }
 
+/// Active or pending DRM CRTC frame bundling framebuffer lifetime ownership with its drained
+/// `wp_presentation_feedback` callbacks.
+struct PresentedFrame {
+    buffer: PresentedBuffer,
+    feedbacks: PendingPresentationFeedbacks,
+}
+
 impl PresentedFrame {
+    const fn new(buffer: PresentedBuffer, feedbacks: PendingPresentationFeedbacks) -> Self {
+        Self { buffer, feedbacks }
+    }
+
     const fn dumb_slot_index(&self) -> Option<usize> {
-        match self {
-            Self::CompositedDumb { slot_index } => Some(*slot_index),
-            Self::CompositedGbm { .. } | Self::DirectScanout { .. } => None,
+        match &self.buffer {
+            PresentedBuffer::CompositedDumb { slot_index } => Some(*slot_index),
+            PresentedBuffer::CompositedGbm { .. } | PresentedBuffer::DirectScanout { .. } => None,
         }
     }
 }
 
 /// Per-output DRM/KMS presentation slot owning an independent CRTC, KMS surface, swapchain,
-/// hardware cursor, CTM/gamma color controllers, backdrop blur cache, and VBlank pacing state.
+/// hardware cursor, CTM/gamma/content-type controllers, backdrop blur cache, and VBlank pacing state.
 struct DrmOutputSlot {
     output_id: OutputId,
     name: String,
@@ -1733,6 +1754,7 @@ struct DrmOutputSlot {
     enabled: bool,
     primary_plane_formats: Vec<ScanoutFormatModifier>,
     primary_plane_supported_transforms: Vec<OutputTransform>,
+    primary_async_props: DrmPrimaryPlaneAsyncProps,
     overlay_plane_handles: Vec<plane::Handle>,
     overlay_plane_caps: Vec<OverlayPlaneCaps>,
     overlay_plane_supported_transforms: Vec<Vec<OutputTransform>>,
@@ -1740,8 +1762,10 @@ struct DrmOutputSlot {
     hw_cursor: DrmHardwareCursor,
     ctm: DrmCtmController,
     gamma: DrmGammaController,
+    content_type: DrmContentTypeController,
     dpms_prop: DrmConnectorDpms,
     supports_in_fence: bool,
+    tearing_policy: TearingPolicy,
     scanout_config: ScanoutFormatSelection,
     gbm_swapchain: Swapchain<GbmAllocator<DrmDeviceFd>>,
     scanout_swapchain: ScanoutSwapchain,
@@ -1750,6 +1774,7 @@ struct DrmOutputSlot {
     backdrop_blur: BackdropBlurPipeline,
     current_frame: Option<PresentedFrame>,
     pending_frame: Option<PresentedFrame>,
+    last_vblank: Option<LastVBlankSample>,
     vblank_pending: bool,
     dpms_off: bool,
     locked_frame_pending: bool,
@@ -1771,6 +1796,14 @@ impl DrmOutputSlot {
     /// in DPMS off).
     const fn is_active(&self) -> bool {
         self.enabled && !self.dpms_off
+    }
+
+    /// Discards any `wp_presentation_feedback` callbacks queued on the pending frame without
+    /// releasing the pending framebuffer handle prematurely.
+    fn discard_pending_feedbacks(&mut self) {
+        if let Some(frame) = self.pending_frame.as_mut() {
+            let _ = frame.feedbacks.discard_in_place();
+        }
     }
 
     fn physical_size_u32(&self) -> (u32, u32) {
@@ -1809,6 +1842,7 @@ struct DrmRuntime {
     libinput_context: Libinput,
     primary_node: DrmNode,
     render_node: DrmNode,
+    async_flip_caps: DrmAsyncFlipCaps,
     crtc_to_output: HashMap<crtc::Handle, OutputId>,
     overflow_connectors: BTreeMap<OutputId, DiscoveredConnector>,
 
@@ -1903,6 +1937,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let (mut drm, drm_notifier) =
         DrmDevice::new(drm_fd.clone(), true).context("failed to initialize Smithay DRM device")?;
     let gbm = GbmDevice::new(drm_fd.clone()).context("failed to initialize GBM device")?;
+    let async_flip_caps = DrmAsyncFlipCaps::probe(&drm);
+    let presentation_clk_id = probe_drm_presentation_clock_id(&drm);
+    info!(
+        presentation_clk_id,
+        atomic_async_flip = async_flip_caps.atomic_async_flip,
+        legacy_async_flip = async_flip_caps.legacy_async_flip,
+        "probed DRM presentation clock and async page-flip capabilities"
+    );
 
     let saved_monitors = MonitorConfigStore::load_default();
     let discovered = discover_connected_outputs(&drm, true)?;
@@ -1991,6 +2033,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         config.keybinds_path.clone(),
         config.settings_socket_path.clone(),
     )?;
+    state.set_presentation_clock_id(presentation_clk_id);
 
     let mut outputs: BTreeMap<OutputId, DrmOutputSlot> = BTreeMap::new();
     let mut crtc_to_output: HashMap<crtc::Handle, OutputId> = HashMap::new();
@@ -2009,6 +2052,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             None => state.outputs.auto_place_origin(),
         };
         let mirror_name = saved_cfg.as_ref().and_then(|c| c.mirror_of.clone());
+        let tearing_policy = saved_cfg.as_ref().map_or(TearingPolicy::Off, |c| c.tearing);
 
         if let Some(&crtc_handle) = allocated_map.get(&disc.connector) {
             let summary = build_output_summary_for_connector(
@@ -2044,6 +2088,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 scale_120,
                 transform,
                 state.outputs.get(output_id).and_then(|m| m.mirror_of),
+                tearing_policy,
             ) {
                 Ok(slot) => {
                     state.set_output_gamma_size(output_id, slot.gamma.gamma_size());
@@ -2061,6 +2106,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         overlay_planes = slot.overlay_plane_caps.len(),
                         hw_cursor = slot.hw_cursor.is_available(),
                         hw_ctm = slot.ctm.supported(),
+                        hw_content_type = slot.content_type.supported(),
+                        tearing = ?slot.tearing_policy,
                         gamma_size = slot.gamma.gamma_size(),
                         edid_make = %disc.make,
                         edid_model = %disc.model,
@@ -2243,6 +2290,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.hw_cursor.release();
                     slot.ctm.reset(&rt.drm, slot.crtc);
                     slot.gamma.reset(&rt.drm, slot.crtc);
+                    slot.content_type.reset(&rt.drm, slot.connector);
                     slot.shader_ctm = None;
                     slot.has_ctm_color_override = false;
                     slot.last_night_light_sync = None;
@@ -2320,10 +2368,11 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             "failed to reset DRM surface state on VT resume"
                         );
                     }
-                    // Invalidate cached hardware CTM state even when waking from S3/suspend
-                    // without a prior `PauseSession` so `sync_drm_gamma_and_night_light` always
-                    // re-programs the CRTC CTM blob after resume.
+                    // Invalidate cached hardware CTM and connector content-type state even when
+                    // waking from S3/suspend without a prior `PauseSession` so the next frame
+                    // re-programs hardware cleanly.
                     slot.ctm.reset(&rt.drm, slot.crtc);
+                    slot.content_type.reset(&rt.drm, slot.connector);
                     slot.shader_ctm = None;
                     slot.has_ctm_color_override = false;
                     slot.pending_frame = None;
@@ -2376,7 +2425,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         .map_err(|err| anyhow::anyhow!("failed to register libseat notifier: {err}"))?;
 
     handle
-        .insert_source(drm_notifier, |event, _meta, rt| match event {
+        .insert_source(drm_notifier, |event, meta, rt| match event {
             DrmEvent::VBlank(crtc) => {
                 if let Some(&output_id) = rt.crtc_to_output.get(&crtc)
                     && let Some(slot) = rt.outputs.get_mut(&output_id)
@@ -2384,16 +2433,50 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     // Promote ONLY this output's queued framebuffer to active scanout, releasing
                     // its previous on-screen buffer back to its `Swapchain` (or releasing its
                     // direct-scanout client `wl_buffer`) strictly after VBlank swap.
-                    slot.current_frame = slot.pending_frame.take();
+                    let mut promoted = slot.pending_frame.take();
+                    let pending_feedbacks = promoted
+                        .as_mut()
+                        .map(|frame| std::mem::take(&mut frame.feedbacks));
+                    slot.current_frame = promoted;
                     slot.vblank_pending = false;
                     promote_locked_frame_on_vblank(
                         &mut slot.locked_frame_pending,
                         &mut slot.locked_frame_presented,
                     );
                     slot.last_client_frame_cb = Instant::now();
+                    let (vblank_ts, vblank_seq) =
+                        drm_event_metadata_to_timestamp(*meta, rt.state.presentation_clock_id());
+                    slot.last_vblank = Some(LastVBlankSample {
+                        timestamp: vblank_ts,
+                        sequence: vblank_seq,
+                    });
+                    let refresh_mhz =
+                        u32::try_from(mode_refresh_mhz(&slot.current_mode).max(1_000))
+                            .unwrap_or(60_000);
+                    let refresh = compute_presentation_refresh(
+                        mode_frame_interval(refresh_mhz),
+                        slot.drm_surface.vrr_enabled(),
+                    );
                     let overlay_dones = std::mem::take(&mut slot.pending_overlay_frame_dones);
                     let mirror_source = slot.mirror_of;
                     rt.state.record_presented_frame();
+                    rt.state
+                        .record_output_vblank(output_id, vblank_ts, vblank_seq);
+                    if let Some(feedbacks) = pending_feedbacks {
+                        if let Some(wl_output) =
+                            rt.state.outputs.get(output_id).map(|m| m.wl_output.clone())
+                        {
+                            let _ = feedbacks.deliver(
+                                &wl_output,
+                                vblank_ts,
+                                refresh,
+                                vblank_seq,
+                                meta.is_some(),
+                            );
+                        } else {
+                            let _ = feedbacks.discard();
+                        }
+                    }
                     send_visible_frame_callbacks_for_output(&rt.state, output_id, mirror_source);
                     flush_overlay_frame_dones(&rt.state, overlay_dones);
                     flush_panel_frame_dones_for_output(&mut rt.state, output_id);
@@ -2613,6 +2696,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         libinput_context,
         primary_node,
         render_node,
+        async_flip_caps,
         crtc_to_output,
         overflow_connectors,
         outputs,
@@ -3131,6 +3215,7 @@ fn create_drm_output_slot(
     scale_120: u32,
     transform: u8,
     mirror_of: Option<OutputId>,
+    tearing_policy: TearingPolicy,
 ) -> anyhow::Result<DrmOutputSlot> {
     let (mode_w, mode_h) = mode.size();
     let physical_size = Size::new(i32::from(mode_w), i32::from(mode_h));
@@ -3145,6 +3230,11 @@ fn create_drm_output_slot(
     let primary_plane_formats = collect_primary_plane_formats(drm_surface.plane_info());
     let primary_plane_supported_transforms =
         query_plane_supported_transforms(&drm_surface, drm_surface.plane());
+    let primary_async_props = if drm_surface.is_legacy() {
+        DrmPrimaryPlaneAsyncProps::default()
+    } else {
+        DrmPrimaryPlaneAsyncProps::probe(&drm_surface, drm_surface.plane())
+    };
     let (overlay_plane_handles, overlay_plane_caps, overlay_plane_supported_transforms) =
         if drm_surface.is_legacy() {
             (Vec::new(), Vec::new(), Vec::new())
@@ -3173,6 +3263,7 @@ fn create_drm_output_slot(
     );
     let ctm = DrmCtmController::probe(drm, crtc_handle);
     let gamma = DrmGammaController::probe(drm, crtc_handle);
+    let content_type = DrmContentTypeController::probe(drm, disc.connector);
     let dpms_prop = DrmConnectorDpms::probe(drm, disc.connector);
     let supports_in_fence = query_primary_plane_in_fence_support(&drm_surface);
     let scanout_config = negotiate_scanout_format(
@@ -3207,6 +3298,7 @@ fn create_drm_output_slot(
         enabled: true,
         primary_plane_formats,
         primary_plane_supported_transforms,
+        primary_async_props,
         overlay_plane_handles,
         overlay_plane_caps,
         overlay_plane_supported_transforms,
@@ -3214,8 +3306,10 @@ fn create_drm_output_slot(
         hw_cursor,
         ctm,
         gamma,
+        content_type,
         dpms_prop,
         supports_in_fence,
+        tearing_policy,
         scanout_config,
         gbm_swapchain,
         scanout_swapchain: ScanoutSwapchain::new(),
@@ -3224,6 +3318,7 @@ fn create_drm_output_slot(
         backdrop_blur: BackdropBlurPipeline::new(),
         current_frame: None,
         pending_frame: None,
+        last_vblank: None,
         vblank_pending: false,
         dpms_off: false,
         locked_frame_pending: false,
@@ -3335,9 +3430,11 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 "DRM output disconnected; tearing down slot and migrating windows"
             );
             let overlay_dones = std::mem::take(&mut slot.pending_overlay_frame_dones);
+            slot.discard_pending_feedbacks();
             slot.hw_cursor.release();
             slot.ctm.reset(&rt.drm, slot.crtc);
             slot.gamma.reset(&rt.drm, slot.crtc);
+            slot.content_type.reset(&rt.drm, slot.connector);
             rt.dpms.unregister_output(&slot.name);
             rt.crtc_to_output.remove(&slot.crtc);
             drop(slot);
@@ -3554,6 +3651,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             .and_then(|c| c.x.zip(c.y))
             .unwrap_or_else(|| rt.state.outputs.auto_place_origin());
         let mirror_name = saved_cfg.as_ref().and_then(|c| c.mirror_of.clone());
+        let tearing_policy = saved_cfg.as_ref().map_or(TearingPolicy::Off, |c| c.tearing);
         let summary = build_output_summary_for_connector(
             &disc,
             mode,
@@ -3577,6 +3675,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             scale_120,
             transform,
             None,
+            tearing_policy,
         ) {
             Ok(mut slot) => {
                 rt.overflow_connectors.remove(&output_id);
@@ -3631,6 +3730,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             .and_then(|c| c.x.zip(c.y))
             .unwrap_or_else(|| rt.state.outputs.auto_place_origin());
         let mirror_name = saved_cfg.as_ref().and_then(|c| c.mirror_of.clone());
+        let tearing_policy = saved_cfg.as_ref().map_or(TearingPolicy::Off, |c| c.tearing);
 
         if let Some(&crtc_handle) = allocated_map.get(&disc.connector) {
             let summary = build_output_summary_for_connector(
@@ -3657,6 +3757,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 scale_120,
                 transform,
                 rt.state.outputs.get(output_id).and_then(|m| m.mirror_of),
+                tearing_policy,
             ) {
                 Ok(slot) => {
                     rt.state
@@ -4776,6 +4877,23 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
     let pointer_on_this_output =
         slot.mirror_of.is_none() && pointer_belongs_to_output(&rt.state, output_id);
 
+    // Sync DRM connector "content type" InfoFrame property (deduplicated: 0 ioctls on steady
+    // frames; degrades cleanly to a no-op when unsupported).
+    let content_type_output = slot.mirror_of.unwrap_or(output_id);
+    let active_content_type = rt.state.active_output_content_type(content_type_output);
+    if let Err(err) = slot
+        .content_type
+        .apply(&rt.drm, slot.connector, active_content_type)
+    {
+        debug!(
+            ?output_id,
+            connector = %slot.name,
+            ?active_content_type,
+            error = %err,
+            "failed to update DRM connector content type property"
+        );
+    }
+
     // 1. Evaluate zero-copy Direct Scanout & multi-plane KMS overlay eligibility (independent
     //    non-mirrored outputs only). NEVER engage direct scanout while the session is locked.
     let decision = if rt.state.core.is_locked() {
@@ -4793,6 +4911,10 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
             supports_explicit_sync: slot.supports_in_fence && rt.explicit_sync.is_explicit(),
             has_hardware_cursor: slot.hw_cursor.is_active(),
             has_ctm_color_override: slot.has_ctm_color_override,
+            supports_async_flip: rt
+                .async_flip_caps
+                .supports_for_surface(slot.drm_surface.is_legacy()),
+            tearing_policy: slot.tearing_policy,
         };
         evaluate_drm_multi_plane_scanout(
             &rt.state,
@@ -4819,6 +4941,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
             buffer_id,
             format,
             overlays,
+            allow_async_flip,
         } = decision
     {
         match try_direct_scanout_frame_for_slot(
@@ -4828,6 +4951,8 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
             ClientBufferId(buffer_id),
             format,
             &overlays,
+            allow_async_flip,
+            pointer_on_this_output,
         ) {
             Ok(()) => {
                 slot.last_frame_direct_scanout = true;
@@ -4918,6 +5043,10 @@ enum CompositedFrameError {
     RetryLater(String),
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Direct Scanout submission forwards runtime, output slot, candidate buffer, overlays, async-flip flag, and pointer membership"
+)]
 fn try_direct_scanout_frame_for_slot(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
@@ -4925,6 +5054,8 @@ fn try_direct_scanout_frame_for_slot(
     buffer_id: ClientBufferId,
     format: ScanoutFormatModifier,
     overlays: &[OverlayPlaneAssignment],
+    allow_async_flip: bool,
+    pointer_on_this_output: bool,
 ) -> Result<(), DirectScanoutFallbackReason> {
     if !overlays.is_empty() && slot.drm_surface.is_legacy() {
         return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
@@ -5190,18 +5321,67 @@ fn try_direct_scanout_frame_for_slot(
 
     let fb_handle: framebuffer::Handle = *fb.as_ref().as_ref();
     let cursor_was_active = slot.hw_cursor.is_active();
-    let queue_res = queue_direct_scanout_planes(
-        &slot.drm_surface,
-        slot.physical_size_u32(),
-        fb_handle,
-        primary_transform_plan.kms_transform,
-        acquire_fence.as_ref().map(AsFd::as_fd),
-        overlay_plane_configs,
-        &slot.active_overlay_planes,
-        &assigned_overlay_handles,
-        slot.hw_cursor.atomic_plane_state(),
-        slot.first_frame,
-    );
+    let can_attempt_async_flip = allow_async_flip
+        && !slot.first_frame
+        && !slot.drm_surface.commit_pending()
+        && overlays.is_empty()
+        && slot.active_overlay_planes.is_empty()
+        && !slot.hw_cursor.has_pending_atomic_attach_transition()
+        && rt
+            .async_flip_caps
+            .supports_for_surface(slot.drm_surface.is_legacy());
+
+    let mut was_async_flip = false;
+    let queue_res = if can_attempt_async_flip {
+        match submit_drm_async_page_flip(
+            &rt.drm,
+            slot.drm_surface.is_legacy(),
+            slot.crtc,
+            slot.drm_surface.plane(),
+            slot.primary_async_props,
+            fb_handle,
+            acquire_fence.as_ref().map(AsFd::as_fd),
+        ) {
+            Ok(()) => {
+                was_async_flip = true;
+                Ok(())
+            }
+            Err(err) => {
+                debug!(
+                    ?window_id,
+                    connector = %slot.name,
+                    fb = ?fb_handle,
+                    error = %err,
+                    "DRM async page flip rejected; retrying synchronized page flip on same frame"
+                );
+                queue_direct_scanout_planes(
+                    &slot.drm_surface,
+                    slot.physical_size_u32(),
+                    fb_handle,
+                    primary_transform_plan.kms_transform,
+                    acquire_fence.as_ref().map(AsFd::as_fd),
+                    overlay_plane_configs,
+                    &slot.active_overlay_planes,
+                    &assigned_overlay_handles,
+                    slot.hw_cursor.atomic_plane_state(),
+                    slot.first_frame,
+                )
+            }
+        }
+    } else {
+        queue_direct_scanout_planes(
+            &slot.drm_surface,
+            slot.physical_size_u32(),
+            fb_handle,
+            primary_transform_plan.kms_transform,
+            acquire_fence.as_ref().map(AsFd::as_fd),
+            overlay_plane_configs,
+            &slot.active_overlay_planes,
+            &assigned_overlay_handles,
+            slot.hw_cursor.atomic_plane_state(),
+            slot.first_frame,
+        )
+    };
     if let Err(err) = queue_res {
         debug!(
             ?window_id,
@@ -5256,15 +5436,29 @@ fn try_direct_scanout_frame_for_slot(
     // re-waited on a future composited frame.
     let _ = take_surface_sync_points(&wl_surface);
 
+    let feedbacks = PendingPresentationFeedbacks::collect_for_output(
+        &rt.state,
+        slot.output_id,
+        slot.mirror_of,
+        pointer_on_this_output,
+        true,
+        was_async_flip,
+    );
+
     slot.pending_overlay_frame_dones
         .extend(queued_overlay_dones);
     slot.active_overlay_planes = assigned_overlay_handles;
-    slot.hw_cursor.mark_atomic_commit_applied();
-    slot.pending_frame = Some(PresentedFrame::DirectScanout {
-        _fb: fb,
-        _overlay_fbs: held_overlay_fbs,
-        _held_buffer: held_buffer,
-    });
+    if !was_async_flip {
+        slot.hw_cursor.mark_atomic_commit_applied();
+    }
+    slot.pending_frame = Some(PresentedFrame::new(
+        PresentedBuffer::DirectScanout {
+            _fb: fb,
+            _overlay_fbs: held_overlay_fbs,
+            _held_buffer: held_buffer,
+        },
+        feedbacks,
+    ));
     slot.vblank_pending = true;
     slot.first_frame = false;
     slot.locked_frame_pending = false;
@@ -5507,6 +5701,14 @@ fn render_composited_dmabuf_frame_for_slot(
         output_transform,
         &slot.primary_plane_supported_transforms,
     );
+    let feedbacks = PendingPresentationFeedbacks::collect_for_output(
+        &rt.state,
+        slot.output_id,
+        slot.mirror_of,
+        pointer_on_this_output,
+        false,
+        false,
+    );
     let cursor_failed = queue_composited_planes(
         &slot.drm_surface,
         output_u32,
@@ -5525,7 +5727,10 @@ fn render_composited_dmabuf_frame_for_slot(
 
     slot.active_overlay_planes.clear();
     slot.gbm_swapchain.submitted(&gbm_slot);
-    slot.pending_frame = Some(PresentedFrame::CompositedGbm { _slot: gbm_slot });
+    slot.pending_frame = Some(PresentedFrame::new(
+        PresentedBuffer::CompositedGbm { _slot: gbm_slot },
+        feedbacks,
+    ));
     slot.vblank_pending = true;
     slot.first_frame = false;
     slot.locked_frame_pending = rt.state.is_session_lock_secure();
@@ -5684,6 +5889,14 @@ fn render_composited_cpu_fallback_frame_for_slot(
         output_transform,
         &slot.primary_plane_supported_transforms,
     );
+    let feedbacks = PendingPresentationFeedbacks::collect_for_output(
+        &rt.state,
+        slot.output_id,
+        slot.mirror_of,
+        pointer_on_this_output,
+        false,
+        false,
+    );
     let cursor_failed = queue_composited_planes(
         &slot.drm_surface,
         (out_w, out_h),
@@ -5701,7 +5914,10 @@ fn render_composited_cpu_fallback_frame_for_slot(
     })?;
 
     slot.active_overlay_planes.clear();
-    slot.pending_frame = Some(PresentedFrame::CompositedDumb { slot_index });
+    slot.pending_frame = Some(PresentedFrame::new(
+        PresentedBuffer::CompositedDumb { slot_index },
+        feedbacks,
+    ));
     slot.vblank_pending = true;
     slot.first_frame = false;
     slot.locked_frame_pending = rt.state.is_session_lock_secure();
@@ -5722,6 +5938,7 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     rt.client_fb_cache.clear();
     rt.overlay_fb_cache.clear();
     for slot in rt.outputs.values_mut() {
+        slot.discard_pending_feedbacks();
         slot.scanout_swapchain.clear();
         slot.cpu_fallback.clear();
         slot.backdrop_blur.invalidate();
@@ -7015,6 +7232,7 @@ fn evaluate_drm_multi_plane_scanout(
             has_subsurfaces_or_popups: has_popups || has_subsurfaces,
             has_active_animation_or_crossfade: has_animation,
             requires_explicit_sync,
+            wants_async_flip: surface_wants_async_flip(&wl_surface),
         });
     }
 
@@ -10023,6 +10241,8 @@ mod tests {
             supports_explicit_sync: false,
             has_hardware_cursor: true,
             has_ctm_color_override: false,
+            supports_async_flip: false,
+            tearing_policy: kylver_gpu::TearingPolicy::Off,
         };
         let decision = super::evaluate_drm_multi_plane_scanout(
             &state,
