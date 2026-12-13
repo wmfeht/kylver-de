@@ -1586,6 +1586,15 @@ impl StageBSceneHost {
         ctx: &VulkanHostContext,
         state: &mut KylverState,
     ) -> SyncedSurfaceBuffers {
+        self.sync_surface_buffers_with_extra(ctx, state, None)
+    }
+
+    fn sync_surface_buffers_with_extra(
+        &mut self,
+        ctx: &VulkanHostContext,
+        state: &mut KylverState,
+        extra_window: Option<WindowId>,
+    ) -> SyncedSurfaceBuffers {
         let mut synced = SyncedSurfaceBuffers::default();
         let mut active_dmabuf_set = std::mem::take(&mut self.active_dmabuf_set_scratch);
         let mut visited_surfaces = std::mem::take(&mut self.visited_surfaces_scratch);
@@ -1608,6 +1617,19 @@ impl StageBSceneHost {
                     for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
                         root_surfaces.push(popup.wl_surface().clone());
                     }
+                }
+            }
+        }
+
+        if let Some(extra_id) = extra_window
+            && let Some(managed) = state.windows.get(&extra_id)
+        {
+            if let Some(surface) = managed.wl_surface() {
+                root_surfaces.push(surface);
+            }
+            if let ManagedWindow::Wayland(toplevel) = managed {
+                for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                    root_surfaces.push(popup.wl_surface().clone());
                 }
             }
         }
@@ -1753,7 +1775,10 @@ impl StageBSceneHost {
         let origin_y = logical_rect.y;
 
         // 1. Capture & global interactive drag/crossfade blockers.
-        if state.capture.has_work_due() || state.capture.is_recording() {
+        if state.capture.has_work_due()
+            || state.capture.is_recording()
+            || state.has_active_image_copy_captures()
+        {
             self.scanout_blockers_scratch.push(OverlayBlocker {
                 kind: OverlayBlockerKind::CaptureInProgress,
                 rect: caps.output_rect(),
@@ -2286,7 +2311,7 @@ impl StageBSceneHost {
         };
 
         // 2. Sync live client buffers (DMA-BUF, wl_shm, single-pixel).
-        let mut synced = self.sync_surface_buffers(ctx, state);
+        let mut synced = self.sync_surface_buffers_with_extra(ctx, state, options.only_window);
 
         // Update zero-copy resize crossfade snapshots for all active-workspace windows.
         self.update_window_snapshots(state, &synced, now);
@@ -5354,6 +5379,24 @@ fn collect_visible_windows_for_output_into(
                 in_overview,
             });
         }
+    }
+    if out.is_empty()
+        && let Some(target) = only_window
+        && let Some(win) = state.core.window(target)
+        && win.desired_pose.rect.width > 0.0
+        && win.desired_pose.rect.height > 0.0
+    {
+        let mut pose = win.desired_pose.clone();
+        pose.hidden = false;
+        pose.opacity = 1.0;
+        out.push(OrderedVisibleWindow {
+            id: win.id,
+            pose: translate_pose_by_origin(pose, logical_origin),
+            committed_size: win.committed_size,
+            fullscreen: win.fullscreen,
+            outgoing: false,
+            in_overview: false,
+        });
     }
     if !state.modal_windows.is_empty() || !sliding_this_output {
         out.sort_by_key(|w| {

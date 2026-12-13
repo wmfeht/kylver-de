@@ -168,6 +168,7 @@ use crate::{
     foreign_toplevel::ForeignToplevelRegistry,
     gamma_control::{ColorControlArbiter, GammaControlState, OutputColorPlan, PendingGammaUpdate},
     idle::IdleTracker,
+    image_capture::ImageCopyCaptureManager,
     monitors::{MonitorConfigStore, PendingOutputChange, SavedMonitorConfig, TearingPolicy},
     night_light::NightLightManager,
     output_management::{self, OutputManagementState},
@@ -610,6 +611,8 @@ pub struct KylverState {
     pub rune_surfaces: RuneSurfaceState,
     /// Native compositor screen/video capture engine and `zwlr_screencopy_manager_v1` state.
     pub capture: CaptureManager,
+    /// Modern `ext-image-capture-source-v1` + `ext-image-copy-capture-v1` server state.
+    pub image_capture: ImageCopyCaptureManager,
     /// Live presented FPS and compositor process CPU% sampler.
     pub perf: PerfMonitor,
     /// Persisted `~/.config/kylver/monitors.toml` display configuration store.
@@ -677,6 +680,9 @@ pub struct KylverState {
     /// Renderable 8-bit Linux DRM `(fourcc, modifiers)` formats supported for zero-copy
     /// GPU-to-DMA-BUF screen capture (empty on software Vulkan / headless fallback).
     capture_dmabuf_formats: Vec<CaptureDmabufFormat>,
+    /// DRM render/primary node `dev_t` advertised via
+    /// `ext_image_copy_capture_session_v1::dmabuf_device` when DMA-BUF capture is available.
+    capture_dmabuf_dev_t: Option<u64>,
     /// `wp_linux_drm_syncobj_manager_v1` explicit synchronization state (enabled when both Vulkan
     /// explicit sync and DRM kernel `syncobj_eventfd` are available).
     pub drm_syncobj_state: Option<DrmSyncobjState>,
@@ -984,7 +990,13 @@ impl KylverState {
                 !client_is_sandboxed(client)
             });
         let foreign_toplevels = ForeignToplevelRegistry::new();
-        let shm_state = ShmState::new::<Self>(&display_handle, Vec::new());
+        let shm_state = ShmState::new::<Self>(
+            &display_handle,
+            vec![
+                smithay::reexports::wayland_server::protocol::wl_shm::Format::Abgr8888,
+                smithay::reexports::wayland_server::protocol::wl_shm::Format::Xbgr8888,
+            ],
+        );
         let dmabuf_state = DmabufState::new();
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
         let mut seat_state = SeatState::new();
@@ -1028,6 +1040,7 @@ impl KylverState {
             display_handle.create_global::<Self, KylverRuneSurfaceManagerV1, ()>(1, ());
         let _screencopy_global =
             display_handle.create_global::<Self, ZwlrScreencopyManagerV1, ()>(3, ());
+        crate::image_capture::register_image_capture_globals(&display_handle);
         let _output_management_global =
             display_handle.create_global::<Self, ZwlrOutputManagerV1, ()>(4, ());
         let _gamma_control_global =
@@ -1036,6 +1049,7 @@ impl KylverState {
         let shell = ShellProtocolState::new();
         let rune_surfaces = RuneSurfaceState::new();
         let capture = CaptureManager::new();
+        let image_capture = ImageCopyCaptureManager::new();
 
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat-0");
         let keyboard = seat
@@ -1127,6 +1141,7 @@ impl KylverState {
             pending_shell_restart: false,
             rune_surfaces,
             capture,
+            image_capture,
             perf: PerfMonitor::new(),
             monitor_store: MonitorConfigStore::load_default(),
             outputs,
@@ -1159,6 +1174,7 @@ impl KylverState {
             dmabuf_state,
             dmabuf_global: None,
             capture_dmabuf_formats: Vec::new(),
+            capture_dmabuf_dev_t: None,
             drm_syncobj_state: None,
             pending_syncobj_sources: Vec::new(),
             output_manager_state,
@@ -1368,6 +1384,7 @@ impl KylverState {
             capture_dmabuf_formats_from_modifiers(modifiers, !modifiers.is_empty());
         if formats.is_empty() {
             self.capture_dmabuf_formats.clear();
+            self.capture_dmabuf_dev_t = None;
             if let Some(prev) = self.dmabuf_global.take() {
                 self.dmabuf_state
                     .destroy_global::<Self>(&self.display_handle, prev);
@@ -1375,6 +1392,7 @@ impl KylverState {
             debug!("skipping zwp_linux_dmabuf_v1 advertisement: no sampleable Vulkan formats");
             return false;
         }
+        self.capture_dmabuf_dev_t = main_device_rdev;
         info!(
             format_count = formats.len(),
             capture_dmabuf_format_count = self.capture_dmabuf_formats.len(),
@@ -1405,6 +1423,20 @@ impl KylverState {
     /// from [`kylver_gpu::VulkanHostContext::capture_dmabuf_formats`]).
     pub fn set_capture_dmabuf_formats(&mut self, formats: Vec<CaptureDmabufFormat>) {
         self.capture_dmabuf_formats = formats;
+    }
+
+    /// Returns the DRM primary/render node `dev_t` advertised via
+    /// `ext_image_copy_capture_session_v1::dmabuf_device` when zero-copy DMA-BUF capture is
+    /// available.
+    #[must_use]
+    pub const fn capture_dmabuf_dev_t(&self) -> Option<u64> {
+        self.capture_dmabuf_dev_t
+    }
+
+    /// Sets the DRM primary/render node `dev_t` advertised via
+    /// `ext_image_copy_capture_session_v1::dmabuf_device`.
+    pub const fn set_capture_dmabuf_dev_t(&mut self, dev_t: Option<u64>) {
+        self.capture_dmabuf_dev_t = dev_t;
     }
 
     /// Advertises `wp_linux_drm_syncobj_manager_v1` when both the Vulkan device supports explicit
@@ -1771,6 +1803,10 @@ impl KylverState {
                     ..
                 }
         );
+        let removed_window_id = match action {
+            Action::WindowRemoved { id } => Some(id),
+            _ => None,
+        };
         let effects = kylver_core::reduce_with_layout(
             &mut self.core,
             action,
@@ -1778,6 +1814,13 @@ impl KylverState {
         );
         for effect in effects {
             self.execute_effect(effect);
+        }
+        if let Some(removed_id) = removed_window_id {
+            self.image_capture.handle_window_removed(removed_id);
+        }
+        if self.image_capture.has_active_sessions() {
+            self.image_capture.mark_all_content_dirty();
+            self.sync_image_copy_constraints();
         }
         if !self.core.is_locked()
             && !self.core.is_overview_active()
@@ -4246,6 +4289,7 @@ impl KylverState {
         let (removed, unmirrored) = self.outputs.remove_output(&self.display_handle, id)?;
         let _ = self.gamma_control.handle_output_removed(id);
         self.clear_output_vblank(id);
+        self.image_capture.handle_output_removed(&removed.info.name);
 
         for other_id in unmirrored {
             self.sync_output_to_core(other_id);
@@ -4307,6 +4351,11 @@ impl KylverState {
 
         if !enabled {
             let _ = self.gamma_control.handle_output_disabled(id);
+            if let Some(ref prev_name) = old_name {
+                self.image_capture.handle_output_removed(prev_name);
+            }
+        } else if name_changed && let Some(ref prev_name) = old_name {
+            self.image_capture.handle_output_removed(prev_name);
         }
         let gamma_active = enabled && self.gamma_control.has_active_lut(id);
         if let Some(managed) = self.outputs.get_mut(id) {
@@ -4379,6 +4428,11 @@ impl KylverState {
         }
         let time_ms = self.elapsed_ms();
         self.refresh_pointer_focus(time_ms);
+        if enabled {
+            self.image_capture.mark_output_dirty(&updated_summary.name);
+            self.sync_image_copy_constraints();
+        }
+        self.sync_image_copy_cursors();
         self.push_shell_state_snapshot();
         self.needs_redraw = true;
 
@@ -5534,6 +5588,7 @@ impl KylverState {
         let next = self.clamp_pointer(self.pointer_location + delta);
         self.pointer_location = next;
         self.sync_pointer_output_focus(next);
+        self.sync_image_copy_cursors();
         let under_hit = self.surface_under_pointer_with_window();
         let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
         let under = under_hit.map(|(target, origin, _)| (target, origin));
@@ -5575,6 +5630,7 @@ impl KylverState {
 
         if self.core.active_grab().is_some() {
             self.pointer_location = pos;
+            self.sync_image_copy_cursors();
             self.dispatch(Action::UpdateGrab {
                 pointer: (pos.x as f32, pos.y as f32),
             });
@@ -5590,6 +5646,7 @@ impl KylverState {
 
         self.pointer_location = pos;
         self.sync_pointer_output_focus(pos);
+        self.sync_image_copy_cursors();
         let serial = SERIAL_COUNTER.next_serial();
         let under_hit = self.surface_under_pointer_with_window();
         let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
@@ -7110,6 +7167,31 @@ impl CompositorHandler for KylverState {
         } else if commit_buffer_kind == PendingBufferCommitKind::NewBuffer {
             self.inactive_sync_commit = true;
         }
+        if commit_info.visual_dirty && self.image_capture.has_active_sessions() {
+            if let Some(win_id) = owning_window {
+                self.image_capture.mark_window_dirty(win_id);
+                if let Some(out_name) = self
+                    .core
+                    .output_for_window(win_id)
+                    .and_then(|oid| self.outputs.get(oid))
+                    .map(|out| out.info.name.clone())
+                {
+                    self.image_capture.mark_output_dirty(&out_name);
+                } else {
+                    self.image_capture.mark_all_outputs_dirty();
+                }
+            } else {
+                let is_cursor_surf = matches!(
+                    self.cursor_status,
+                    CursorImageStatus::Surface(ref cs) if cs == surface
+                );
+                if is_cursor_surf {
+                    self.image_capture.mark_cursor_dirty(true);
+                } else {
+                    self.image_capture.mark_all_outputs_dirty();
+                }
+            }
+        }
 
         match commit_buffer_kind {
             PendingBufferCommitKind::NewBuffer => {
@@ -7721,6 +7803,7 @@ impl SeatHandler for KylverState {
             }
         }
         self.cursor_status = image;
+        self.sync_image_copy_cursors();
         self.needs_redraw = true;
     }
 }

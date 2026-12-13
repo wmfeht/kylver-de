@@ -2790,6 +2790,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 || rt.scene.has_active_wallpaper_animation()
                 || rt.state.rune_surfaces.has_pending_commits()
                 || rt.state.capture.has_work_due()
+                || rt.state.has_due_image_copy_captures()
                 || rt.scene.capture_readback.in_flight_count() > 0;
             let shell_has_commits = rt.state.shell.has_pending_commits();
             let mut any_active_output = false;
@@ -3055,6 +3056,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     // or multi-output VBlank skew (O(1) no-op when composited slots already
                     // fulfilled all due captures).
                     if rt.state.capture.has_work_due()
+                        || rt.state.has_due_image_copy_captures()
                         || rt.scene.capture_readback.in_flight_count() > 0
                     {
                         let any_hw_cursor_active = rt
@@ -5667,10 +5669,14 @@ fn render_composited_dmabuf_frame_for_slot(
     let has_slot_screencopy = rt
         .state
         .capture
-        .has_pending_screencopy_for_output(slot.output_id);
+        .has_pending_screencopy_for_output(slot.output_id)
+        || rt
+            .state
+            .has_due_image_copy_captures_for_output(slot.output_id);
     let had_capture_work = has_slot_screencopy
         || (is_primary_capture_slot
             && (rt.state.capture.has_work_due()
+                || rt.state.has_due_image_copy_captures()
                 || rt.scene.capture_readback.in_flight_count() > 0));
     let acquire_cmd = encode_scanout_acquire(rt.panel_host.context(), scanout_slot);
     let release_cmd = if !had_capture_work {
@@ -5966,10 +5972,15 @@ fn render_composited_cpu_fallback_frame_for_slot(
     let has_slot_screencopy = rt
         .state
         .capture
-        .has_pending_screencopy_for_output(slot.output_id);
+        .has_pending_screencopy_for_output(slot.output_id)
+        || rt
+            .state
+            .has_due_image_copy_captures_for_output(slot.output_id);
     if has_slot_screencopy
         || (is_primary_capture_slot
-            && (rt.state.capture.has_work_due() || rt.scene.capture_readback.in_flight_count() > 0))
+            && (rt.state.capture.has_work_due()
+                || rt.state.has_due_image_copy_captures()
+                || rt.scene.capture_readback.in_flight_count() > 0))
     {
         rt.state.process_wgpu_captures_for_output(
             &mut rt.scene,
@@ -7172,7 +7183,10 @@ fn evaluate_drm_multi_plane_scanout(
     let origin_x = logical_rect.x;
     let origin_y = logical_rect.y;
 
-    if state.capture.has_work_due() || state.capture.is_recording() {
+    if state.capture.has_work_due()
+        || state.capture.is_recording()
+        || state.has_active_image_copy_captures()
+    {
         blockers.push(OverlayBlocker {
             kind: OverlayBlockerKind::CaptureInProgress,
             rect: caps.output_rect(),
