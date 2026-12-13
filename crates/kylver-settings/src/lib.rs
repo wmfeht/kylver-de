@@ -26,11 +26,13 @@ pub const MIN_WIDTH: f32 = 760.0;
 pub const MIN_HEIGHT: f32 = 520.0;
 
 pub use host::{
-    BASE_FONT_SIZE_STOPS, DecorationPackSummary, ExtensionHealth, ExtensionSettingsDescriptor,
-    InMemorySettingsHost, KeybindEntry, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry,
-    NotificationsRuntimeStatus, PinnedItemSummary, SettingsDiagnostics, ThemeCatalogEntry,
-    copy_theme_file_on_edit, default_bar_layout, format_theme_display_name,
-    parse_shell_extensions_payload, resolve_keybind_entries,
+    BASE_FONT_SIZE_STOPS, DecorationPackSummary, DisplaysSnapshot, ExtensionHealth,
+    ExtensionSettingsDescriptor, InMemorySettingsHost, InputConfigSnapshot, KeybindEntry,
+    KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot,
+    NightLightSettings, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
+    SavedNetworkProfile, SettingsDiagnostics, ThemeCatalogEntry, copy_theme_file_on_edit,
+    default_bar_layout, discover_cursor_themes, discover_cursor_themes_in,
+    format_theme_display_name, parse_shell_extensions_payload, resolve_keybind_entries,
 };
 pub use instance::{
     FocusRequest, SOCKET_NAME, SingleInstanceServer, default_socket_path, try_focus_existing,

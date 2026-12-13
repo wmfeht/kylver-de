@@ -994,12 +994,11 @@ impl ServiceHubInner {
     fn refresh_launcher(&self) {
         let max_recent = self.snapshot().config.launcher.max_recent;
         let theme_names = self.theme.available_themes();
-        let command_history = self
+        let disk_command_history = self
             .paths
             .command_history
             .as_deref()
-            .map(CommandHistoryStore::load_from_path)
-            .unwrap_or_default();
+            .map(CommandHistoryStore::load_from_path);
         let path_executables = scan_path_executables_from(&self.paths.path_dirs);
         let mut next = LauncherSnapshot::load_from_with_themes(
             &self.paths.app_dirs,
@@ -1010,7 +1009,10 @@ impl ServiceHubInner {
             Some(&self.icon_cache),
             &theme_names,
         )
-        .with_command_runner_data(command_history, path_executables);
+        .with_command_runner_data(
+            disk_command_history.clone().unwrap_or_default(),
+            path_executables,
+        );
         self.mutate_slice(ServiceSlice::Launcher, |snap| {
             // Sync open_windows from the live compositor snapshot under the write lock so
             // concurrent compositor updates during disk scanning are never clobbered.
@@ -1020,6 +1022,9 @@ impl ServiceHubInner {
                 .iter()
                 .map(OpenWindowEntry::from)
                 .collect();
+            if disk_command_history.is_none() {
+                next.command_history = snap.launcher.command_history.clone();
+            }
             if snap.launcher != next {
                 snap.launcher = next;
                 true
@@ -2469,6 +2474,79 @@ impl ServiceHub {
         Ok(now_pinned)
     }
 
+    /// Returns `true` when background session services (D-Bus, PipeWire, NetworkManager, BlueZ,
+    /// UPower) have been started via [`Self::start_session_services`].
+    #[must_use]
+    pub fn is_session_services_running(&self) -> bool {
+        self.inner.session_running.load(Ordering::Acquire)
+    }
+
+    /// Records a command executed via the `>` command runner into
+    /// [`LauncherSnapshot::command_history`], wakes [`ServiceSlice::Launcher`] subscribers, and
+    /// persists `command-history.json` atomically when a path is configured (remaining purely
+    /// in-memory in [`ServiceHub::offline`] mode).
+    ///
+    /// Returns `Ok(false)` without mutating or writing when `command` is empty after trimming.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if persisting `command-history.json` fails.
+    pub fn record_command_history(
+        &self,
+        command: &str,
+        terminal: bool,
+    ) -> Result<bool, ServiceError> {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut recorded = false;
+        let mut store_to_save = None;
+        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
+            if snap
+                .launcher
+                .command_history
+                .record(command, terminal, now_unix)
+            {
+                recorded = true;
+                store_to_save = Some(snap.launcher.command_history.clone());
+                true
+            } else {
+                false
+            }
+        });
+        if let (Some(store), Some(path)) =
+            (store_to_save, self.inner.paths.command_history.as_deref())
+        {
+            store.save_to_path(path)?;
+        }
+        Ok(recorded)
+    }
+
+    /// Clears all entries from [`LauncherSnapshot::command_history`], wakes
+    /// [`ServiceSlice::Launcher`] subscribers if any entries were removed, and persists the empty
+    /// store to `command-history.json` when a path is configured (remaining purely in-memory in
+    /// [`ServiceHub::offline`] mode).
+    ///
+    /// Returns the number of cleared entries.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if persisting `command-history.json` fails.
+    pub fn clear_command_history(&self) -> Result<usize, ServiceError> {
+        let mut removed = 0;
+        let mut store_to_save = None;
+        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
+            removed = snap.launcher.command_history.len();
+            snap.launcher.command_history.clear();
+            store_to_save = Some(snap.launcher.command_history.clone());
+            removed > 0
+        });
+        if let (Some(store), Some(path)) =
+            (store_to_save, self.inner.paths.command_history.as_deref())
+        {
+            store.save_to_path(path)?;
+        }
+        Ok(removed)
+    }
+
     /// Starts background service workers:
     /// - Second-aligned wall-clock ticker (`ServiceSlice::Clock`)
     /// - `notify` watcher on `shell.toml` (`ServiceSlice::Config`)
@@ -3745,5 +3823,52 @@ mod tests {
         assert_eq!(transport.brightness_for_bus(7), Some(70));
 
         hub.stop();
+    }
+
+    #[test]
+    fn service_hub_command_history_records_and_clears_offline_and_persisted() {
+        // 1. Offline mode updates in-memory only and survives refresh_launcher().
+        let offline = ServiceHub::offline();
+        assert!(!offline.is_session_services_running());
+        assert!(!offline.record_command_history("   ", false).expect("blank"));
+        let rev0 = offline.snapshot().slices.launcher;
+        assert!(
+            offline
+                .record_command_history("htop", true)
+                .expect("record offline")
+        );
+        let snap1 = offline.snapshot();
+        assert!(snap1.slices.launcher > rev0);
+        assert_eq!(snap1.launcher.command_history.entries.len(), 1);
+        assert_eq!(snap1.launcher.command_history.entries[0].command, "htop");
+        assert!(snap1.launcher.command_history.entries[0].terminal);
+
+        offline.refresh_launcher();
+        assert_eq!(offline.snapshot().launcher.command_history.entries.len(), 1);
+
+        let cleared = offline.clear_command_history().expect("clear offline");
+        assert_eq!(cleared, 1);
+        assert!(offline.snapshot().launcher.command_history.is_empty());
+
+        // 2. in_dir mode persists to state/command-history.json atomically.
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+        let hist_path = paths
+            .command_history
+            .clone()
+            .expect("in_dir command_history path");
+        let hub = ServiceHub::with_paths(paths);
+        assert!(
+            hub.record_command_history("foot --title test", false)
+                .expect("record persisted")
+        );
+        assert!(hist_path.is_file());
+        let reloaded = CommandHistoryStore::load_from_path(&hist_path);
+        assert_eq!(reloaded.entries.len(), 1);
+        assert_eq!(reloaded.entries[0].command, "foot --title test");
+
+        let cleared_disk = hub.clear_command_history().expect("clear persisted");
+        assert_eq!(cleared_disk, 1);
+        assert!(CommandHistoryStore::load_from_path(&hist_path).is_empty());
     }
 }
