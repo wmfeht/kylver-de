@@ -971,25 +971,25 @@ impl XwmHandler for KylverState {
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let _ = window.set_maximized(true);
         if let Some(&id) = self.x11_to_window.get(&window.window_id()) {
             self.dispatch(Action::SetMaximized {
                 id,
                 maximized: true,
             });
         } else {
+            let _ = window.set_maximized(true);
             self.sync_x11_geometries();
         }
     }
 
     fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let _ = window.set_maximized(false);
         if let Some(&id) = self.x11_to_window.get(&window.window_id()) {
             self.dispatch(Action::SetMaximized {
                 id,
                 maximized: false,
             });
         } else {
+            let _ = window.set_maximized(false);
             self.sync_x11_geometries();
         }
     }

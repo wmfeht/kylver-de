@@ -1850,6 +1850,16 @@ impl StageBSceneHost {
             });
         }
 
+        if state.last_visual_bell().is_some() && state.visual_bell_alpha(Instant::now()) > 0.0 {
+            self.scanout_blockers_scratch.push(OverlayBlocker {
+                kind: OverlayBlockerKind::BackdropScrim,
+                rect: caps.output_rect(),
+                visible: true,
+                blur_px: 0,
+                opacity_u8: u8::MAX,
+            });
+        }
+
         // 5. Managed client window candidates on `output_id`'s active workspace in back-to-front
         //    stacking order.
         let output_windows = if core_output.is_some() {
@@ -1867,7 +1877,20 @@ impl StageBSceneHost {
         self.scanout_ordered_scratch
             .sort_by_key(|(id, pose)| (state.effective_modal_z_index(*id, pose.z_index), *id));
 
+        let mut pushed_modal_blocker = false;
         for &(win_id, ref pose) in &self.scanout_ordered_scratch {
+            if !pushed_modal_blocker
+                && (state.has_active_modal_child(win_id) || state.modal_windows.contains(&win_id))
+            {
+                self.scanout_blockers_scratch.push(OverlayBlocker {
+                    kind: OverlayBlockerKind::BackdropScrim,
+                    rect: caps.output_rect(),
+                    visible: true,
+                    blur_px: 0,
+                    opacity_u8: u8::MAX,
+                });
+                pushed_modal_blocker = true;
+            }
             let Some(managed) = state.windows.get(&win_id) else {
                 continue;
             };
@@ -2940,9 +2963,14 @@ impl StageBSceneHost {
                 && !item.in_overview
                 && !isolating_window
                 && state.has_active_modal_child(win_id)
+                && let Some(scrim_rect) = match content_viewport_clip {
+                    Some(vp) => clip_rect_with_uv(pose.rect, Rect::new(0.0, 0.0, 1.0, 1.0), vp)
+                        .map(|(r, _)| r),
+                    None => Some(pose.rect),
+                }
             {
                 pending_items.push(SceneItem::SolidRect {
-                    pose: screen_pose(visual_rect, pose.opacity),
+                    pose: child_pose_sharing_pivot(pose, scrim_rect),
                     corner_radius_px: content_radius_px,
                     color: MODAL_PARENT_SCRIM_COLOR,
                 });

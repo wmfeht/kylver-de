@@ -6945,6 +6945,16 @@ fn evaluate_drm_multi_plane_scanout(
         }
     }
 
+    if state.last_visual_bell().is_some() && state.visual_bell_alpha(Instant::now()) > 0.0 {
+        blockers.push(OverlayBlocker {
+            kind: OverlayBlockerKind::BackdropScrim,
+            rect: caps.output_rect(),
+            visible: true,
+            blur_px: 0,
+            opacity_u8: u8::MAX,
+        });
+    }
+
     let mut ordered: Vec<(WindowId, WindowPose)> = state
         .core
         .windows_back_to_front_on_output(output_id)
@@ -6956,9 +6966,22 @@ fn evaluate_drm_multi_plane_scanout(
             (win.id, pose)
         })
         .collect();
-    ordered.sort_by_key(|(id, pose)| (pose.z_index, *id));
+    ordered.sort_by_key(|(id, pose)| (state.effective_modal_z_index(*id, pose.z_index), *id));
 
+    let mut pushed_modal_blocker = false;
     for (win_id, pose) in ordered {
+        if !pushed_modal_blocker
+            && (state.has_active_modal_child(win_id) || state.modal_windows.contains(&win_id))
+        {
+            blockers.push(OverlayBlocker {
+                kind: OverlayBlockerKind::BackdropScrim,
+                rect: caps.output_rect(),
+                visible: true,
+                blur_px: 0,
+                opacity_u8: u8::MAX,
+            });
+            pushed_modal_blocker = true;
+        }
         let Some(managed) = state.windows.get(&win_id) else {
             continue;
         };
