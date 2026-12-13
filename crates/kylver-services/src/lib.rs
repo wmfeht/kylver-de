@@ -1578,15 +1578,20 @@ impl ServiceHub {
         self.inner.monitors.refresh_all(force).await
     }
 
-    /// Schedules a non-blocking background refresh of all tracked monitors on the hub's Tokio
-    /// runtime (no-op in offline mode).
+    /// Schedules a non-blocking background refresh of tracked monitors on the hub's Tokio
+    /// runtime (no-op in offline mode; when `force` is `false`, only refreshes connectors whose
+    /// cache is stale and not already refreshing).
     pub fn request_monitor_brightness_refresh(&self, force: bool) {
         if self.inner.monitors.is_offline() {
             return;
         }
+        if !force {
+            let _ = self.inner.monitors.request_refresh_if_stale();
+            return;
+        }
         let monitors = self.inner.monitors.clone();
         drop(self.inner.runtime_handle.spawn(async move {
-            let _ = monitors.refresh_all(force).await;
+            let _ = monitors.refresh_all(true).await;
         }));
     }
 
@@ -1707,6 +1712,79 @@ impl ServiceHub {
             true
         });
         Ok(result)
+    }
+
+    /// Asynchronously adjusts display brightness relatively by `delta_pct` (`1..=100`).
+    ///
+    /// When falling back to an external DDC/CI monitor (no sysfs backlight), lazily refreshes
+    /// that connector first if its cache is older than [`DEFAULT_BRIGHTNESS_CACHE_TTL`] (and
+    /// outside the post-write holdoff window) so brightness keys stay accurate after external
+    /// monitor OSD changes without background polling.
+    ///
+    /// # Errors
+    /// Returns an error message if no sysfs backlight or DDC/CI display is available or updating
+    /// brightness fails.
+    pub async fn adjust_display_brightness_async(
+        &self,
+        delta_pct: i32,
+    ) -> Result<BacklightStatus, String> {
+        let backlight_root = self
+            .inner
+            .backlight_root
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        if let Some(root) = backlight_root
+            && read_backlight_status_in(&root).available
+        {
+            let hub = self.clone();
+            return tokio::task::spawn_blocking(move || hub.adjust_display_brightness(delta_pct))
+                .await
+                .map_err(|err| format!("display brightness worker failed: {err}"))?;
+        }
+
+        let snap = self.snapshot();
+        let preferred_connector = snap
+            .compositor
+            .focused_output()
+            .map(|o| o.name.as_str())
+            .filter(|name| {
+                snap.brightness_by_connector
+                    .get(*name)
+                    .is_some_and(|info| info.available)
+            })
+            .map(str::to_owned)
+            .or_else(|| {
+                snap.brightness_by_connector
+                    .iter()
+                    .find_map(|(name, info)| info.available.then(|| name.clone()))
+            });
+
+        if let Some(connector) = preferred_connector {
+            let _ = self
+                .inner
+                .monitors
+                .refresh_connector(&connector, false)
+                .await;
+            let updated = self
+                .inner
+                .monitors
+                .adjust_brightness(&connector, delta_pct)?;
+            let status = BacklightStatus {
+                available: updated.available,
+                percent: updated.percent,
+                device: Some(updated.connector),
+            };
+            let result = status.clone();
+            self.inner.mutate_slice(ServiceSlice::Monitor, |snap| {
+                snap.monitor.display_backlight = status;
+                true
+            });
+            return Ok(result);
+        }
+
+        self.adjust_display_brightness(delta_pct)
     }
 
     /// Sets keyboard LED backlight brightness to an absolute `percent` (`0..=100`), updates
@@ -3870,5 +3948,76 @@ mod tests {
         let cleared_disk = hub.clear_command_history().expect("clear persisted");
         assert_eq!(cleared_disk, 1);
         assert!(CommandHistoryStore::load_from_path(&hist_path).is_empty());
+    }
+
+    #[test]
+    fn service_hub_adjust_display_brightness_async_lazily_refreshes_stale_ddc_before_stepping() {
+        let dir = tempfile::tempdir().expect("desktop tempdir");
+        let empty_bl_dir = dir.path().join("empty_backlight");
+        let drm_dir = dir.path().join("drm");
+        std::fs::create_dir_all(&empty_bl_dir).expect("mkdir empty backlight");
+        std::fs::create_dir_all(drm_dir.join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+
+        let transport = Arc::new(InMemoryDdcTransport::new().with_bus(7, 60));
+        let ttl = Duration::from_millis(45);
+        let monitors = MonitorBrightnessService::with_deps(
+            drm_dir,
+            empty_bl_dir.clone(),
+            Arc::clone(&transport) as Arc<dyn DdcTransport>,
+            ttl,
+            Duration::from_millis(200),
+            Duration::from_millis(15),
+            None,
+        );
+        let hub = ServiceHub::offline_with_monitors(monitors);
+        hub.set_monitor_sysfs_roots(Some(empty_bl_dir), None);
+
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            outputs: vec![kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 144_000,
+                scale_120: 120,
+                focused: true,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            }],
+            ..CompositorSnapshot::default()
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while hub
+            .snapshot()
+            .brightness_by_connector
+            .get("DP-1")
+            .is_none_or(|b| !b.available || b.percent != 60)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // Stay idle well past TTL: no background polling occurs.
+        std::thread::sleep(ttl * 3);
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // Simulate external monitor OSD change to 85% before pressing brightness-down (-5%).
+        transport.set_bus_value(7, 85);
+        let stepped = hub
+            .runtime_handle()
+            .block_on(hub.adjust_display_brightness_async(-5))
+            .expect("async step -5");
+        assert_eq!(stepped.percent, 80);
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        // Immediate second press stays inside TTL + write holdoff -> no redundant get_brightness.
+        let stepped_again = hub
+            .runtime_handle()
+            .block_on(hub.adjust_display_brightness_async(-5))
+            .expect("second async step -5");
+        assert_eq!(stepped_again.percent, 75);
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        hub.stop();
     }
 }
