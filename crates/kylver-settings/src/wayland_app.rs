@@ -73,10 +73,61 @@ const MAX_TRACKED_OFFERS: usize = 64;
 const ACTIVE_TICK: Duration = Duration::from_millis(16);
 /// Idle poll interval when checking background font discovery / focus blur commits.
 const IDLE_POLL_TICK: Duration = Duration::from_millis(120);
+/// Standby interval for the adaptive hardware-polling timer when no hardware poll is active
+/// (performs zero host/IPC queries while idle).
+const HARDWARE_POLL_STANDBY: Duration = Duration::from_millis(500);
 
 /// Error message surfaced when launching `kylver-settings` outside the `kylver` compositor.
 pub const MISSING_COMPOSITOR_ERROR: &str =
     "kylver-settings requires the kylver compositor (kylver_rune_surface_v1)";
+
+/// Selects the adaptive hardware-polling cadence for the active Settings page and focus state.
+///
+/// - When `display_revert_pending` is `true`, always returns `Some(1s)` even if the window is
+///   unfocused so the 15-second display revert countdown always ticks and auto-reverts at `0s`.
+/// - When `!focused` (and no display revert is pending), returns `None` (`0` hardware polls).
+/// - On [`SettingsPage::Audio`], returns `Some(100ms)` to drive the live microphone peak meter.
+/// - On [`SettingsPage::Bluetooth`], returns `Some(1s)` while actively discovering, else `None`.
+/// - On [`SettingsPage::Network`], [`SettingsPage::PowerLock`], and [`SettingsPage::Displays`],
+///   returns `Some(1500ms)`.
+/// - On all other pages, returns `None` (`0` hardware polls).
+#[must_use]
+pub(crate) const fn adaptive_poll_interval(
+    page: SettingsPage,
+    focused: bool,
+    bluetooth_discovering: bool,
+    display_revert_pending: bool,
+) -> Option<Duration> {
+    if display_revert_pending {
+        return Some(Duration::from_secs(1));
+    }
+    if !focused {
+        return None;
+    }
+    match page {
+        SettingsPage::Audio => Some(Duration::from_millis(100)),
+        SettingsPage::Bluetooth => {
+            if bluetooth_discovering {
+                Some(Duration::from_secs(1))
+            } else {
+                None
+            }
+        }
+        SettingsPage::Network | SettingsPage::PowerLock | SettingsPage::Displays => {
+            Some(Duration::from_millis(1500))
+        }
+        SettingsPage::Appearance
+        | SettingsPage::Bar
+        | SettingsPage::Launcher
+        | SettingsPage::Notifications
+        | SettingsPage::Keybinds
+        | SettingsPage::Extensions
+        | SettingsPage::Input
+        | SettingsPage::Startup
+        | SettingsPage::System
+        | SettingsPage::About => None,
+    }
+}
 
 #[derive(Debug)]
 enum WindowEvent {
@@ -420,6 +471,7 @@ struct LoopData {
     repeat_info: KeyRepeatInfo,
     held_key: Option<HeldKey>,
     last_frame_at: Instant,
+    last_hardware_poll: Option<Instant>,
     loop_signal: LoopSignal,
 }
 
@@ -685,10 +737,9 @@ impl LoopData {
         self.poll_and_render();
     }
 
-    fn handle_config_change(&mut self, _change: ConfigChange) {
+    fn handle_config_change(&mut self, change: ConfigChange) {
         let _ = self.runtime.update_state(|state, tx| {
-            state.refresh_unfocused_editors();
-            state.refresh_from_host();
+            state.reload_for_change(change);
             if state.pending_font_sync {
                 state.pending_font_sync = false;
                 state.sync_font_families(tx);
@@ -696,6 +747,39 @@ impl LoopData {
             true
         });
         self.poll_and_render();
+    }
+
+    fn tick_hardware_poll(&mut self) -> Option<Duration> {
+        let (page, focused, bt_discovering, revert_pending) = self.runtime.inspect_state(|s| {
+            let discovering = s.bluetooth.default_adapter().is_some_and(|a| a.discovering);
+            (
+                s.page,
+                s.window_active,
+                discovering,
+                s.display_revert_pending.is_some(),
+            )
+        });
+        let Some(interval) = adaptive_poll_interval(page, focused, bt_discovering, revert_pending)
+        else {
+            self.last_hardware_poll = None;
+            return None;
+        };
+        let now = Instant::now();
+        let due = self
+            .last_hardware_poll
+            .is_none_or(|last| now.saturating_duration_since(last) >= interval);
+        if due {
+            self.last_hardware_poll = Some(now);
+            let _ = self.runtime.update_state(|state, _| {
+                let mut changed = state.tick_display_revert_countdown(now);
+                if state.window_active {
+                    changed |= state.refresh_active_hardware_page();
+                }
+                changed
+            });
+            self.poll_and_render();
+        }
+        Some(interval)
     }
 }
 
@@ -913,6 +997,19 @@ pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
         )
         .map_err(|err| anyhow::anyhow!("failed to insert frame timer: {err}"))?;
 
+    // Adaptive hardware-polling timer driven by `adaptive_poll_interval`: refreshes only the
+    // active hardware page's slice (and ticks any 15s display-revert countdown even if unfocused),
+    // performing zero hardware polls when idle/unfocused or on non-hardware pages.
+    loop_handle
+        .insert_source(
+            Timer::from_duration(HARDWARE_POLL_STANDBY),
+            |_, _, data: &mut LoopData| {
+                let next = data.tick_hardware_poll().unwrap_or(HARDWARE_POLL_STANDBY);
+                TimeoutAction::ToDuration(next)
+            },
+        )
+        .map_err(|err| anyhow::anyhow!("failed to insert hardware poll timer: {err}"))?;
+
     let mut data = LoopData {
         conn,
         wayland,
@@ -926,6 +1023,7 @@ pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
         repeat_info: KeyRepeatInfo::default(),
         held_key: None,
         last_frame_at: Instant::now(),
+        last_hardware_poll: None,
         loop_signal,
     };
 
@@ -2022,5 +2120,80 @@ mod tests {
         let _ = rt
             .step_frame(0.016, PanelGlassSpec::default())
             .expect("touch end");
+    }
+
+    #[test]
+    fn adaptive_poll_interval_respects_page_focus_discovery_and_display_revert() {
+        // Pending 15s display revert ALWAYS polls at 1s even when unfocused or on another page.
+        for page in SettingsPage::ALL {
+            assert_eq!(
+                adaptive_poll_interval(page, false, false, true),
+                Some(Duration::from_secs(1)),
+                "unfocused page {page:?} with pending display revert must tick at 1s"
+            );
+            assert_eq!(
+                adaptive_poll_interval(page, true, false, true),
+                Some(Duration::from_secs(1)),
+                "focused page {page:?} with pending display revert must tick at 1s"
+            );
+        }
+
+        // Unfocused window without display revert performs ZERO hardware polls on every page.
+        for page in SettingsPage::ALL {
+            assert_eq!(
+                adaptive_poll_interval(page, false, true, false),
+                None,
+                "unfocused page {page:?} must perform 0 hardware polls"
+            );
+        }
+
+        // Audio focused -> 100ms for live mic peak meter.
+        assert_eq!(
+            adaptive_poll_interval(SettingsPage::Audio, true, false, false),
+            Some(Duration::from_millis(100))
+        );
+
+        // Bluetooth focused -> 1s only while discovering, None when idle.
+        assert_eq!(
+            adaptive_poll_interval(SettingsPage::Bluetooth, true, true, false),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            adaptive_poll_interval(SettingsPage::Bluetooth, true, false, false),
+            None
+        );
+
+        // Network, PowerLock, Displays focused -> 1500ms telemetry refresh.
+        for page in [
+            SettingsPage::Network,
+            SettingsPage::PowerLock,
+            SettingsPage::Displays,
+        ] {
+            assert_eq!(
+                adaptive_poll_interval(page, true, false, false),
+                Some(Duration::from_millis(1500)),
+                "focused {page:?} must poll at 1500ms"
+            );
+        }
+
+        // Non-hardware pages -> 0 hardware polls even when focused.
+        for page in [
+            SettingsPage::Appearance,
+            SettingsPage::Bar,
+            SettingsPage::Launcher,
+            SettingsPage::Notifications,
+            SettingsPage::Keybinds,
+            SettingsPage::Extensions,
+            SettingsPage::Input,
+            SettingsPage::Startup,
+            SettingsPage::System,
+            SettingsPage::About,
+        ] {
+            assert_eq!(
+                adaptive_poll_interval(page, true, true, false),
+                None,
+                "non-hardware page {page:?} must perform 0 hardware polls"
+            );
+        }
     }
 }

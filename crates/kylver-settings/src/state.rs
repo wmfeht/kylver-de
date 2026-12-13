@@ -4,31 +4,79 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use kylver_kit::{IconName, KylverLook, ScrollBar};
 use kylver_luau::{
     LockscreenKeybindPolicy, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, format_key_chord,
     validate_chord,
 };
+use kylver_protocol::ipc::OutputSummary;
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
-    BarBackgroundMode, BarLayoutConfig, BarPosition, BarZone, EditorTarget, LauncherLayout,
-    LidCloseAction, NotificationsConfig, PinnedLayout, PowerButtonAction, ShellConfig,
+    AutostartEntry, BarBackgroundMode, BarLayoutConfig, BarPosition, BarZone, BluetoothSnapshot,
+    EditorTarget, LauncherLayout, LidCloseAction, NewAutostartSpec, NotificationsConfig,
+    PinnedLayout, PipeWireSnapshot, PowerButtonAction, ShellConfig,
 };
 use kylver_tokens::{
-    MotionOverride, SurfaceEffectsOverride, ThemeOverride, ThemeSnapshot, TransparencyOverride,
-    TypeOverride, WallpaperFit,
+    InputConfig, MotionOverride, SurfaceEffectsOverride, ThemeOverride, ThemeSnapshot,
+    TransparencyOverride, TypeOverride, WallpaperFit,
 };
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use serde_json::Value;
 
-use crate::controls::{NumberFieldState, Range, SliderFieldState, settings_bar};
+use crate::controls::{
+    MonitorCanvasState, NumberFieldState, Range, SliderFieldState, settings_bar,
+};
 use crate::font_picker::{self, FontPickerState, FontSlot};
 use crate::host::{
-    DecorationPackSummary, ExtensionSettingsDescriptor, KeybindEntry, KylverSettingsHost,
-    LuauConfigEntry, PinnedItemSummary, SettingsDiagnostics, ThemeCatalogEntry, default_bar_layout,
+    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, InputConfigSnapshot,
+    KeybindEntry, KylverSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot, NightLightSettings,
+    PinnedItemSummary, PowerLockSnapshot, SettingsDiagnostics, ThemeCatalogEntry,
+    default_bar_layout,
 };
 use crate::pages;
+use crate::watcher::ConfigChange;
+
+/// Duration in seconds before unconfirmed display configuration changes automatically revert.
+pub const DISPLAY_REVERT_TIMEOUT_SECS: u8 = 15;
+
+/// Logical left-rail navigation section grouping related [`SettingsPage`]s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NavSection {
+    /// Theme, bar, launcher, and notification personalization.
+    Personalization,
+    /// Keyboard shortcuts and Luau extensions/scripts.
+    Workspace,
+    /// Displays, input hardware, audio, network, and Bluetooth.
+    Devices,
+    /// Power/lock, startup apps, system integrations, and about/diagnostics.
+    System,
+}
+
+impl NavSection {
+    /// Uppercase left-rail section heading label.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Personalization => "PERSONALIZATION",
+            Self::Workspace => "WORKSPACE",
+            Self::Devices => "DEVICES & CONNECTIVITY",
+            Self::System => "SYSTEM",
+        }
+    }
+
+    /// Stable lowercase key used for Rune element keys.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Personalization => "personalization",
+            Self::Workspace => "workspace",
+            Self::Devices => "devices",
+            Self::System => "system",
+        }
+    }
+}
 
 /// Active page inside the Kylver Settings window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -47,21 +95,42 @@ pub enum SettingsPage {
     Keybinds,
     /// Programmatic Luau scripts (layouts, decorations) + installed shell extensions & settings.
     Extensions,
-    /// Idle & power timeouts, stay-awake, preferred editor, IPC socket & portal diagnostics.
+    /// Multi-monitor arrangement, mode/scale/rotation, backlight/DDC brightness, and Night Light.
+    Displays,
+    /// Keyboard XKB layouts & repeat, mouse pointer profile, touchpad gestures, and cursor theme.
+    Input,
+    /// PipeWire output/input selection, live mic level meter, per-app mixer, and system sounds.
+    Audio,
+    /// Active Ethernet/Wi-Fi telemetry, available networks, saved profiles, and VPN toggles.
+    Network,
+    /// BlueZ adapter controls, discovery scanning, paired devices, and nearby pairing.
+    Bluetooth,
+    /// Power profiles, battery telemetry & charge limit, lid/button actions, idle & lock screen.
+    PowerLock,
+    /// XDG autostart `.desktop` applications launched at session login.
+    Startup,
+    /// Preferred editor, compositor IPC socket, XDG Desktop Portal & session integrations.
     System,
     /// Identity card, extension health summary, configuration paths, reload & reset maintenance.
     About,
 }
 
 impl SettingsPage {
-    /// All eight settings pages in left-rail declaration order.
-    pub const ALL: [Self; 8] = [
+    /// All fifteen settings pages in left-rail declaration order.
+    pub const ALL: [Self; 15] = [
         Self::Appearance,
         Self::Bar,
         Self::Launcher,
         Self::Notifications,
         Self::Keybinds,
         Self::Extensions,
+        Self::Displays,
+        Self::Input,
+        Self::Audio,
+        Self::Network,
+        Self::Bluetooth,
+        Self::PowerLock,
+        Self::Startup,
         Self::System,
         Self::About,
     ];
@@ -81,9 +150,34 @@ impl SettingsPage {
             "extensions" | "extension" | "widgets" | "plugins" | "scripts" | "luau" => {
                 Some(Self::Extensions)
             }
-            "system" | "integrations" | "idle" | "power" | "editor" | "ipc" => Some(Self::System),
+            "displays" | "display" | "monitors" | "monitor" | "night-light" | "nightlight"
+            | "color" => Some(Self::Displays),
+            "input" | "keyboard" | "mouse" | "touchpad" | "cursor" => Some(Self::Input),
+            "audio" | "sound" | "volume" | "mic" | "pipewire" => Some(Self::Audio),
+            "network" | "wifi" | "wi-fi" | "ethernet" | "vpn" => Some(Self::Network),
+            "bluetooth" | "bt" => Some(Self::Bluetooth),
+            "power-lock" | "powerlock" | "power" | "battery" | "idle" | "lock" | "lockscreen" => {
+                Some(Self::PowerLock)
+            }
+            "startup" | "autostart" | "startup-apps" => Some(Self::Startup),
+            "system" | "integrations" | "editor" | "ipc" => Some(Self::System),
             "about" | "diagnostics" | "info" => Some(Self::About),
             _ => None,
+        }
+    }
+
+    /// Logical left-rail [`NavSection`] containing this page.
+    #[must_use]
+    pub const fn section(self) -> NavSection {
+        match self {
+            Self::Appearance | Self::Bar | Self::Launcher | Self::Notifications => {
+                NavSection::Personalization
+            }
+            Self::Keybinds | Self::Extensions => NavSection::Workspace,
+            Self::Displays | Self::Input | Self::Audio | Self::Network | Self::Bluetooth => {
+                NavSection::Devices
+            }
+            Self::PowerLock | Self::Startup | Self::System | Self::About => NavSection::System,
         }
     }
 
@@ -97,6 +191,13 @@ impl SettingsPage {
             Self::Notifications => "Notifications",
             Self::Keybinds => "Keybinds",
             Self::Extensions => "Extensions & Scripts",
+            Self::Displays => "Displays & Color",
+            Self::Input => "Input",
+            Self::Audio => "Audio",
+            Self::Network => "Network",
+            Self::Bluetooth => "Bluetooth",
+            Self::PowerLock => "Power & Lock",
+            Self::Startup => "Startup Apps",
             Self::System => "System & Integrations",
             Self::About => "About & Diagnostics",
         }
@@ -112,6 +213,13 @@ impl SettingsPage {
             Self::Notifications => "notifications",
             Self::Keybinds => "keybinds",
             Self::Extensions => "extensions",
+            Self::Displays => "displays",
+            Self::Input => "input",
+            Self::Audio => "audio",
+            Self::Network => "network",
+            Self::Bluetooth => "bluetooth",
+            Self::PowerLock => "power-lock",
+            Self::Startup => "startup",
             Self::System => "system",
             Self::About => "about",
         }
@@ -131,8 +239,18 @@ pub struct NavEntry {
     pub icon: IconName,
 }
 
-/// Canonical left-rail navigation entries for all 8 pages.
-pub const NAV_ENTRIES: [NavEntry; 8] = [
+/// Grouped section of left-rail navigation entries.
+#[derive(Clone, Copy, Debug)]
+pub struct NavGroup {
+    /// Logical section category.
+    pub section: NavSection,
+    /// Uppercase section header title.
+    pub title: &'static str,
+    /// Ordered navigation entries within this section.
+    pub entries: &'static [NavEntry],
+}
+
+const PERSONALIZATION_ENTRIES: [NavEntry; 4] = [
     NavEntry {
         page: SettingsPage::Appearance,
         label: "Appearance",
@@ -157,6 +275,9 @@ pub const NAV_ENTRIES: [NavEntry; 8] = [
         subtitle: "Anchor, decks, timeouts, rules",
         icon: IconName::Bell,
     },
+];
+
+const WORKSPACE_ENTRIES: [NavEntry; 2] = [
     NavEntry {
         page: SettingsPage::Keybinds,
         label: "Keybinds",
@@ -169,10 +290,58 @@ pub const NAV_ENTRIES: [NavEntry; 8] = [
         subtitle: "Luau plugins, layouts, chrome",
         icon: IconName::Code,
     },
+];
+
+const DEVICES_ENTRIES: [NavEntry; 5] = [
+    NavEntry {
+        page: SettingsPage::Displays,
+        label: "Displays & Color",
+        subtitle: "Arrangement, scale, Night Light",
+        icon: IconName::Monitor,
+    },
+    NavEntry {
+        page: SettingsPage::Input,
+        label: "Input",
+        subtitle: "Keyboard, mouse, touchpad, cursor",
+        icon: IconName::Keyboard,
+    },
+    NavEntry {
+        page: SettingsPage::Audio,
+        label: "Audio",
+        subtitle: "Output, mic meter, app mixer",
+        icon: IconName::Volume,
+    },
+    NavEntry {
+        page: SettingsPage::Network,
+        label: "Network",
+        subtitle: "Ethernet, Wi-Fi, saved, VPN",
+        icon: IconName::Wifi,
+    },
+    NavEntry {
+        page: SettingsPage::Bluetooth,
+        label: "Bluetooth",
+        subtitle: "Adapter, paired & nearby devices",
+        icon: IconName::Bluetooth,
+    },
+];
+
+const SYSTEM_ENTRIES: [NavEntry; 4] = [
+    NavEntry {
+        page: SettingsPage::PowerLock,
+        label: "Power & Lock",
+        subtitle: "Profiles, battery, idle, locker",
+        icon: IconName::Lock,
+    },
+    NavEntry {
+        page: SettingsPage::Startup,
+        label: "Startup Apps",
+        subtitle: "XDG autostart applications",
+        icon: IconName::Rocket,
+    },
     NavEntry {
         page: SettingsPage::System,
         label: "System",
-        subtitle: "Idle, power, editor, IPC",
+        subtitle: "Editor, IPC socket, portal",
         icon: IconName::Sliders,
     },
     NavEntry {
@@ -182,6 +351,61 @@ pub const NAV_ENTRIES: [NavEntry; 8] = [
         icon: IconName::Info,
     },
 ];
+
+/// Grouped left-rail navigation sections for all 15 Settings pages.
+pub const NAV_GROUPS: &[NavGroup] = &[
+    NavGroup {
+        section: NavSection::Personalization,
+        title: NavSection::Personalization.title(),
+        entries: &PERSONALIZATION_ENTRIES,
+    },
+    NavGroup {
+        section: NavSection::Workspace,
+        title: NavSection::Workspace.title(),
+        entries: &WORKSPACE_ENTRIES,
+    },
+    NavGroup {
+        section: NavSection::Devices,
+        title: NavSection::Devices.title(),
+        entries: &DEVICES_ENTRIES,
+    },
+    NavGroup {
+        section: NavSection::System,
+        title: NavSection::System.title(),
+        entries: &SYSTEM_ENTRIES,
+    },
+];
+
+/// Flat canonical left-rail navigation entries for all 15 pages.
+pub const NAV_ENTRIES: [NavEntry; 15] = [
+    PERSONALIZATION_ENTRIES[0],
+    PERSONALIZATION_ENTRIES[1],
+    PERSONALIZATION_ENTRIES[2],
+    PERSONALIZATION_ENTRIES[3],
+    WORKSPACE_ENTRIES[0],
+    WORKSPACE_ENTRIES[1],
+    DEVICES_ENTRIES[0],
+    DEVICES_ENTRIES[1],
+    DEVICES_ENTRIES[2],
+    DEVICES_ENTRIES[3],
+    DEVICES_ENTRIES[4],
+    SYSTEM_ENTRIES[0],
+    SYSTEM_ENTRIES[1],
+    SYSTEM_ENTRIES[2],
+    SYSTEM_ENTRIES[3],
+];
+
+/// Active 15-second safety countdown after applying display changes so an unsupported mode or
+/// layout automatically reverts if unconfirmed.
+#[derive(Clone, Debug)]
+pub struct DisplayRevertPending {
+    /// Output layout snapshot captured immediately before applying the staged draft.
+    pub previous_outputs: Vec<OutputSummary>,
+    /// Whole seconds remaining before automatic revert triggers (`0..=15`).
+    pub remaining_secs: u8,
+    /// Timestamp of the last countdown tick (or initial apply).
+    pub last_tick: Instant,
+}
 
 /// Polarity filter for the Appearance Theme Library.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -223,6 +447,20 @@ pub struct SettingsState {
     pub luau_configs: Vec<LuauConfigEntry>,
     /// Cached runtime and filesystem diagnostics.
     pub diagnostics: SettingsDiagnostics,
+    /// Cached `input.toml` config, discovered cursor themes, and live compositor input devices.
+    pub input_config: InputConfigSnapshot,
+    /// Cached display outputs, Night Light settings, backlight, and DDC/CI brightness.
+    pub displays: DisplaysSnapshot,
+    /// Cached NetworkManager devices, Wi-Fi networks, saved profiles, VPNs, and link metadata.
+    pub network: NetworkSettingsSnapshot,
+    /// Cached BlueZ adapter and paired/nearby Bluetooth devices.
+    pub bluetooth: BluetoothSnapshot,
+    /// Cached PipeWire sinks, sources, application streams, and live microphone peak meter.
+    pub audio: PipeWireSnapshot,
+    /// Cached UPower battery, power profiles, charge-limit, stay-awake, and idle monitor state.
+    pub power_lock: PowerLockSnapshot,
+    /// Cached XDG autostart `.desktop` applications.
+    pub autostart_entries: Vec<AutostartEntry>,
 
     /// Whether the `xdg_toplevel` window currently has compositor activation.
     pub window_active: bool,
@@ -250,6 +488,33 @@ pub struct SettingsState {
     pub expanded_tracebacks: BTreeSet<String>,
     /// Two-step reset-all confirmation state (used by Page 8).
     pub confirm_reset_all: bool,
+
+    /// Connector name currently selected on the Displays & Color page.
+    pub selected_display_connector: Option<String>,
+    /// Staged multi-monitor layout & mode draft edited before clicking `"Apply Display Changes"`.
+    pub display_draft_outputs: Vec<OutputSummary>,
+    /// Active 15-second revert countdown after applying display changes.
+    pub display_revert_pending: Option<DisplayRevertPending>,
+    /// Transient layout and drag state for the Displays arrangement canvas.
+    pub display_canvas_state: MonitorCanvasState,
+    /// Selected XKB layout code staged in the Input page's layout-picker menu.
+    pub selected_xkb_layout_add: Option<String>,
+    /// Secured Wi-Fi SSID whose inline passphrase prompt is currently expanded.
+    pub wifi_passphrase_target_ssid: Option<String>,
+    /// Draft passphrase string for [`Self::wifi_passphrase_target_ssid`].
+    pub wifi_passphrase_draft: String,
+    /// Paired Bluetooth device MAC address awaiting two-step removal confirmation.
+    pub bluetooth_remove_confirm_addr: Option<String>,
+    /// Whether the inline `"+ Add Startup App"` creation form is expanded.
+    pub startup_add_open: bool,
+    /// Draft application display name for the Startup Apps creation form.
+    pub startup_draft_name: String,
+    /// Draft `Exec=` command line for the Startup Apps creation form.
+    pub startup_draft_exec: String,
+    /// Draft optional comment for the Startup Apps creation form.
+    pub startup_draft_comment: String,
+    /// Draft `Terminal=` flag for the Startup Apps creation form.
+    pub startup_draft_terminal: bool,
 
     /// Searchable Interface (`sans`) font picker state.
     pub font_picker_sans: FontPickerState,
@@ -287,6 +552,8 @@ pub struct SettingsState {
     /// Bar height scale (`0.50–2.00×`) slider + field.
     pub bar_height_scale: SliderFieldState,
 
+    /// Left-rail navigation viewport scrollbar.
+    pub rail_bar: ScrollBar,
     /// Main page viewport scrollbar.
     pub page_bar: ScrollBar,
     /// Theme Library inner viewport scrollbar.
@@ -325,7 +592,16 @@ impl SettingsState {
         let extensions = host.list_extensions();
         let luau_configs = host.luau_configs();
         let diagnostics = host.diagnostics();
+        let input_config = host.load_input_config();
+        let displays = host.load_displays();
+        let network = host.load_network();
+        let bluetooth = host.load_bluetooth();
+        let audio = host.load_audio();
+        let power_lock = host.load_power_lock();
+        let autostart_entries = host.list_autostart();
         let selected_extension_id = extensions.first().map(|e| e.id.clone());
+        let selected_display_connector = default_selected_display(&displays.outputs);
+        let display_draft_outputs = displays.outputs.clone();
 
         let look = build_look(&theme_snapshot, &shell_config, true);
         let t = &theme_snapshot.tokens;
@@ -423,6 +699,13 @@ impl SettingsState {
             extensions,
             luau_configs,
             diagnostics,
+            input_config,
+            displays,
+            network,
+            bluetooth,
+            audio,
+            power_lock,
+            autostart_entries,
             window_active: true,
             page: initial_page,
             search_query: TextEdit::new(""),
@@ -435,8 +718,22 @@ impl SettingsState {
             selected_extension_id,
             expanded_tracebacks: BTreeSet::new(),
             confirm_reset_all: false,
+            selected_display_connector,
+            display_draft_outputs,
+            display_revert_pending: None,
+            display_canvas_state: MonitorCanvasState::default(),
+            selected_xkb_layout_add: None,
+            wifi_passphrase_target_ssid: None,
+            wifi_passphrase_draft: String::new(),
+            bluetooth_remove_confirm_addr: None,
+            startup_add_open: false,
+            startup_draft_name: String::new(),
+            startup_draft_exec: String::new(),
+            startup_draft_comment: String::new(),
+            startup_draft_terminal: false,
             font_picker_sans: FontPickerState::new(FontSlot::Sans),
             font_picker_mono: FontPickerState::new(FontSlot::Mono),
+            rail_bar: settings_bar(),
             page_bar: settings_bar(),
             theme_bar: settings_bar(),
             text_edits: HashMap::new(),
@@ -475,12 +772,16 @@ impl SettingsState {
         self.font_picker_mono.close();
     }
 
-    /// Switches active page and dismisses open popovers / keybind recording.
+    /// Switches active page and dismisses open popovers, inline forms, and keybind recording.
     pub fn navigate_to(&mut self, page: SettingsPage) {
         self.page = page;
         self.open_choice = None;
         self.recording_keybind = None;
         self.confirm_reset_all = false;
+        self.wifi_passphrase_target_ssid = None;
+        self.wifi_passphrase_draft.clear();
+        self.bluetooth_remove_confirm_addr = None;
+        self.startup_add_open = false;
         self.close_font_pickers();
         self.page_bar.release();
         self.theme_bar.release();
@@ -531,6 +832,13 @@ impl SettingsState {
         self.extensions = self.host.list_extensions();
         self.luau_configs = self.host.luau_configs();
         self.diagnostics = self.host.diagnostics();
+        self.refresh_input();
+        self.refresh_displays();
+        self.refresh_network();
+        self.refresh_bluetooth();
+        self.refresh_audio();
+        self.refresh_power_lock();
+        self.refresh_autostart();
 
         if self
             .selected_extension_id
@@ -545,6 +853,20 @@ impl SettingsState {
             self.pending_font_sync = true;
         }
         self.sync_controls();
+    }
+
+    /// Selectively reloads state affected by a filesystem watcher [`ConfigChange`].
+    pub fn reload_for_change(&mut self, change: ConfigChange) {
+        self.refresh_unfocused_editors();
+        match change {
+            ConfigChange::Input => self.refresh_input(),
+            ConfigChange::Monitors => self.refresh_displays(),
+            ConfigChange::Autostart => self.refresh_autostart(),
+            ConfigChange::Theme
+            | ConfigChange::ShellConfig
+            | ConfigChange::Keybinds
+            | ConfigChange::Pins => self.refresh_from_host(),
+        }
     }
 
     /// Rebuilds [`Self::look`] from [`Self::theme_snapshot`], [`Self::shell_config`], and
@@ -641,6 +963,13 @@ impl SettingsState {
             SettingsPage::Notifications => pages::notifications::matches_search(self, &needle),
             SettingsPage::Keybinds => pages::keybinds::matches_search(self, &needle),
             SettingsPage::Extensions => pages::extensions::matches_search(self, &needle),
+            SettingsPage::Displays => pages::displays::matches_search(self, &needle),
+            SettingsPage::Input => pages::input::matches_search(self, &needle),
+            SettingsPage::Audio => pages::audio::matches_search(self, &needle),
+            SettingsPage::Network => pages::network::matches_search(self, &needle),
+            SettingsPage::Bluetooth => pages::bluetooth::matches_search(self, &needle),
+            SettingsPage::PowerLock => pages::power_lock::matches_search(self, &needle),
+            SettingsPage::Startup => pages::startup::matches_search(self, &needle),
             SettingsPage::System => pages::system::matches_search(self, &needle),
             SettingsPage::About => pages::about::matches_search(self, &needle),
         }
@@ -674,10 +1003,14 @@ impl SettingsState {
         tx.quit();
     }
 
-    /// Commits numeric inputs when they lose focus, drains async font discovery, and pushes
-    /// pending font-family updates.
+    /// Commits numeric inputs when they lose focus, ticks any active display-revert countdown,
+    /// drains async font discovery, and pushes pending font-family updates.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let mut changed = font_picker::drain_loaded(self, tx);
+
+        if self.tick_display_revert_countdown(Instant::now()) {
+            changed = true;
+        }
 
         if self.recording_keybind.is_some() && self.has_focused_text_input() {
             self.recording_keybind = None;
@@ -798,8 +1131,8 @@ impl SettingsState {
     }
 
     /// Window-level fallback keyboard handler (`Esc` cancels recording, dismisses popovers, disarms
-    /// reset confirmation, or closes the Settings window; when keybind recording is active, captures
-    /// the next non-modifier key chord cleanly).
+    /// confirmations / inline forms, or closes the Settings window; when keybind recording is
+    /// active, captures the next non-modifier key chord cleanly).
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if let Some(active_id) = self.recording_keybind.clone() {
             if self.has_focused_text_input() {
@@ -843,6 +1176,18 @@ impl SettingsState {
             }
             if self.confirm_reset_all {
                 self.confirm_reset_all = false;
+                return true;
+            }
+            if self.wifi_passphrase_target_ssid.is_some() {
+                self.cancel_wifi_passphrase();
+                return true;
+            }
+            if self.bluetooth_remove_confirm_addr.is_some() {
+                self.cancel_bluetooth_remove();
+                return true;
+            }
+            if self.startup_add_open {
+                self.cancel_startup_add_form();
                 return true;
             }
             self.close(tx);
@@ -1509,6 +1854,620 @@ impl SettingsState {
         self.clear_cached_editors();
         self.refresh_from_host();
     }
+
+    // ── Hardware & Autostart Domain Refresh Helpers ───────────────────────────
+
+    /// Refreshes [`Self::input_config`] from [`Self::host`].
+    pub fn refresh_input(&mut self) {
+        self.input_config = self.host.load_input_config();
+    }
+
+    /// Refreshes [`Self::displays`] from [`Self::host`], preserving staged draft edits if the user
+    /// has unapplied changes in [`Self::display_draft_outputs`].
+    pub fn refresh_displays(&mut self) {
+        let had_unsaved_draft = self.display_draft_has_changes();
+        self.displays = self.host.load_displays();
+        if !had_unsaved_draft || self.display_draft_outputs.is_empty() {
+            self.display_draft_outputs = self.displays.outputs.clone();
+        }
+        if self
+            .selected_display_connector
+            .as_deref()
+            .is_none_or(|name| !self.displays.outputs.iter().any(|o| o.name == name))
+        {
+            self.selected_display_connector = default_selected_display(&self.displays.outputs);
+        }
+    }
+
+    /// Refreshes [`Self::network`] from [`Self::host`].
+    pub fn refresh_network(&mut self) {
+        self.network = self.host.load_network();
+    }
+
+    /// Refreshes [`Self::bluetooth`] from [`Self::host`].
+    pub fn refresh_bluetooth(&mut self) {
+        self.bluetooth = self.host.load_bluetooth();
+    }
+
+    /// Refreshes [`Self::audio`] from [`Self::host`].
+    pub fn refresh_audio(&mut self) {
+        self.audio = self.host.load_audio();
+    }
+
+    /// Refreshes [`Self::power_lock`] from [`Self::host`] and mirrors `stay_awake` into
+    /// [`Self::diagnostics`].
+    pub fn refresh_power_lock(&mut self) {
+        self.power_lock = self.host.load_power_lock();
+        self.diagnostics.stay_awake = self.power_lock.stay_awake;
+    }
+
+    /// Refreshes [`Self::autostart_entries`] from [`Self::host`].
+    pub fn refresh_autostart(&mut self) {
+        self.autostart_entries = self.host.list_autostart();
+    }
+
+    /// Refreshes only the live hardware snapshot backing the currently active [`Self::page`],
+    /// returning `true` when the cached snapshot actually changed (for adaptive polling).
+    pub fn refresh_active_hardware_page(&mut self) -> bool {
+        match self.page {
+            SettingsPage::Audio => {
+                let next = self.host.load_audio();
+                if next != self.audio {
+                    self.audio = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            SettingsPage::Bluetooth => {
+                let next = self.host.load_bluetooth();
+                if next != self.bluetooth {
+                    self.bluetooth = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            SettingsPage::Network => {
+                let next = self.host.load_network();
+                if next != self.network {
+                    self.network = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            SettingsPage::PowerLock => {
+                let next = self.host.load_power_lock();
+                if next != self.power_lock {
+                    self.diagnostics.stay_awake = next.stay_awake;
+                    self.power_lock = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            SettingsPage::Displays => {
+                let next = self.host.load_displays();
+                if next != self.displays {
+                    let had_unsaved_draft = self.display_draft_has_changes();
+                    self.displays = next;
+                    if !had_unsaved_draft || self.display_draft_outputs.is_empty() {
+                        self.display_draft_outputs = self.displays.outputs.clone();
+                    }
+                    if self
+                        .selected_display_connector
+                        .as_deref()
+                        .is_none_or(|name| !self.displays.outputs.iter().any(|o| o.name == name))
+                    {
+                        self.selected_display_connector =
+                            default_selected_display(&self.displays.outputs);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            SettingsPage::Appearance
+            | SettingsPage::Bar
+            | SettingsPage::Launcher
+            | SettingsPage::Notifications
+            | SettingsPage::Keybinds
+            | SettingsPage::Extensions
+            | SettingsPage::Input
+            | SettingsPage::Startup
+            | SettingsPage::System
+            | SettingsPage::About => false,
+        }
+    }
+
+    // ── Input Page Mutations ──────────────────────────────────────────────────
+
+    /// Persists an updated [`InputConfig`] to `input.toml`, notifies the compositor, and refreshes
+    /// [`Self::input_config`].
+    pub fn save_input_config(&mut self, config: InputConfig) {
+        let normalized = config.normalized();
+        self.record_host_result(self.host.save_input_config(&normalized), None);
+        self.refresh_input();
+    }
+
+    /// Clones the cached [`InputConfig`], applies `mutate`, and persists it via
+    /// [`Self::save_input_config`].
+    pub fn update_input_config(&mut self, mutate: impl FnOnce(&mut InputConfig)) {
+        let mut next = self.input_config.config.clone();
+        mutate(&mut next);
+        self.save_input_config(next);
+    }
+
+    /// Resets `input.toml` back to [`InputConfig::default`] and refreshes [`Self::input_config`].
+    pub fn reset_input_defaults(&mut self) {
+        self.record_host_result(
+            self.host.save_input_config(&InputConfig::default()),
+            Some("Reset input settings to defaults".to_owned()),
+        );
+        self.refresh_input();
+    }
+
+    /// Opens `~/.config/kylver/input.toml` in the resolved text editor.
+    pub fn open_input_config_in_editor(&mut self) {
+        let path = self.diagnostics.config_dir.join("input.toml");
+        self.open_in_editor(&EditorTarget::File(path));
+    }
+
+    // ── Displays & Color Page Mutations ───────────────────────────────────────
+
+    /// Selects display `connector` for editing on the Displays & Color page.
+    pub fn select_display(&mut self, connector: &str) {
+        if self
+            .display_draft_outputs
+            .iter()
+            .any(|o| o.name == connector)
+            || self.displays.outputs.iter().any(|o| o.name == connector)
+        {
+            self.selected_display_connector = Some(connector.to_owned());
+        }
+    }
+
+    /// Returns the currently selected display from [`Self::display_draft_outputs`].
+    #[must_use]
+    pub fn selected_display_draft(&self) -> Option<&OutputSummary> {
+        let target = self.selected_display_connector.as_deref()?;
+        self.display_draft_outputs
+            .iter()
+            .find(|o| o.name == target)
+            .or_else(|| self.display_draft_outputs.first())
+    }
+
+    /// Returns the currently selected display from the live [`Self::displays`] snapshot.
+    #[must_use]
+    pub fn selected_display_live(&self) -> Option<&OutputSummary> {
+        let target = self.selected_display_connector.as_deref()?;
+        self.displays
+            .outputs
+            .iter()
+            .find(|o| o.name == target)
+            .or_else(|| self.displays.outputs.first())
+    }
+
+    /// Returns `true` when [`Self::display_draft_outputs`] differs from live
+    /// [`Self::displays`]` outputs`.
+    #[must_use]
+    pub fn display_draft_has_changes(&self) -> bool {
+        self.display_draft_outputs != self.displays.outputs
+    }
+
+    /// Discards unapplied display draft edits, resetting [`Self::display_draft_outputs`] back to
+    /// the live outputs snapshot.
+    pub fn reset_display_draft(&mut self) {
+        self.display_draft_outputs = self.displays.outputs.clone();
+    }
+
+    /// Mutates the staged [`OutputSummary`] draft for `connector` in place.
+    pub fn update_display_draft(
+        &mut self,
+        connector: &str,
+        mutate: impl FnOnce(&mut OutputSummary),
+    ) {
+        if let Some(output) = self
+            .display_draft_outputs
+            .iter_mut()
+            .find(|o| o.name == connector)
+        {
+            mutate(output);
+        }
+    }
+
+    /// Applies [`Self::display_draft_outputs`] via [`Self::host`] and arms a 15-second
+    /// [`DisplayRevertPending`] safety countdown so unconfirmed display changes auto-revert.
+    pub fn apply_display_draft(&mut self) {
+        let previous = self.displays.outputs.clone();
+        match self.host.save_display_layout(&self.display_draft_outputs) {
+            Ok(()) => {
+                self.save_error = None;
+                self.status_banner = None;
+                self.display_revert_pending = Some(DisplayRevertPending {
+                    previous_outputs: previous,
+                    remaining_secs: DISPLAY_REVERT_TIMEOUT_SECS,
+                    last_tick: Instant::now(),
+                });
+                self.displays = self.host.load_displays();
+                self.display_draft_outputs = self.displays.outputs.clone();
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "kylver-settings display layout apply failed");
+                self.save_error = Some(err);
+                self.status_banner = None;
+            }
+        }
+    }
+
+    /// Confirms the applied display layout and cancels any active revert countdown.
+    pub fn keep_display_changes(&mut self) {
+        self.display_revert_pending = None;
+        self.save_error = None;
+        self.status_banner = Some("Display changes kept".to_owned());
+    }
+
+    /// Reverts the active display layout back to the snapshot captured before
+    /// [`Self::apply_display_draft`].
+    pub fn revert_display_changes(&mut self) {
+        let Some(pending) = self.display_revert_pending.take() else {
+            return;
+        };
+        self.record_host_result(
+            self.host.save_display_layout(&pending.previous_outputs),
+            Some("Reverted display settings to previous configuration".to_owned()),
+        );
+        self.displays = self.host.load_displays();
+        self.display_draft_outputs = self.displays.outputs.clone();
+    }
+
+    /// Advances any active [`Self::display_revert_pending`] countdown using `now`, automatically
+    /// reverting unconfirmed display changes when remaining seconds reach `0`.
+    ///
+    /// Returns `true` when countdown state changed and the UI should redraw.
+    pub fn tick_display_revert_countdown(&mut self, now: Instant) -> bool {
+        let Some(pending) = self.display_revert_pending.as_mut() else {
+            return false;
+        };
+        let elapsed_secs = now.saturating_duration_since(pending.last_tick).as_secs();
+        if elapsed_secs == 0 {
+            return false;
+        }
+        let step = elapsed_secs.min(u64::from(u8::MAX)) as u8;
+        pending.last_tick = now;
+        pending.remaining_secs = pending.remaining_secs.saturating_sub(step);
+        if pending.remaining_secs == 0 {
+            self.revert_display_changes();
+        }
+        true
+    }
+
+    /// Sets internal panel sysfs backlight brightness (`1..=100%`).
+    pub fn set_display_backlight(&mut self, percent: u32) {
+        match self.host.set_backlight_percent(percent.clamp(1, 100)) {
+            Ok(status) => {
+                self.displays.backlight = status;
+                self.save_error = None;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "kylver-settings backlight update failed");
+                self.save_error = Some(err);
+                self.status_banner = None;
+            }
+        }
+    }
+
+    /// Sets external monitor DDC/CI brightness (`0..=100%`) for `connector`.
+    pub fn set_display_ddc_brightness(&mut self, connector: &str, percent: u32) {
+        match self.host.set_ddc_brightness(connector, percent.min(100)) {
+            Ok(updated) => {
+                self.displays
+                    .ddc_brightness
+                    .insert(connector.to_owned(), updated);
+                self.save_error = None;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, connector, "kylver-settings DDC brightness update failed");
+                self.save_error = Some(err);
+                self.status_banner = None;
+            }
+        }
+    }
+
+    /// Applies and persists updated [`NightLightSettings`] via [`Self::host`].
+    pub fn set_night_light(&mut self, settings: NightLightSettings) {
+        match self.host.set_night_light(&settings) {
+            Ok(updated) => {
+                self.displays.night_light = updated;
+                self.save_error = None;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "kylver-settings Night Light update failed");
+                self.save_error = Some(err);
+                self.status_banner = None;
+            }
+        }
+    }
+
+    // ── Network & VPN Page Mutations ──────────────────────────────────────────
+
+    /// Expands the inline Wi-Fi passphrase prompt for `ssid`.
+    pub fn open_wifi_passphrase(&mut self, ssid: &str) {
+        self.wifi_passphrase_target_ssid = Some(ssid.to_owned());
+        self.wifi_passphrase_draft.clear();
+        self.draft_edits.remove(&format!("wifi-passphrase-{ssid}"));
+    }
+
+    /// Dismisses the inline Wi-Fi passphrase prompt and clears any staged passphrase text.
+    pub fn cancel_wifi_passphrase(&mut self) {
+        if let Some(ssid) = self.wifi_passphrase_target_ssid.take() {
+            self.draft_edits.remove(&format!("wifi-passphrase-{ssid}"));
+        }
+        self.wifi_passphrase_draft.clear();
+    }
+
+    /// Enables or disables the Wi-Fi radio and refreshes [`Self::network`].
+    pub fn network_set_wifi(&mut self, enabled: bool) {
+        self.record_host_result(self.host.network_set_wifi(enabled), None);
+        self.refresh_network();
+    }
+
+    /// Requests a fresh Wi-Fi access point scan and refreshes [`Self::network`].
+    pub fn network_scan(&mut self) {
+        self.record_host_result(
+            self.host.network_scan(),
+            Some("Scanning for Wi-Fi networks\u{2026}".to_owned()),
+        );
+        self.refresh_network();
+    }
+
+    /// Connects to Wi-Fi network `ssid` with an optional `passphrase`, clearing the passphrase
+    /// prompt on success and refreshing [`Self::network`].
+    pub fn network_connect(&mut self, ssid: &str, passphrase: Option<&str>) {
+        self.record_host_result(self.host.network_connect(ssid, passphrase), None);
+        if self.save_error.is_none() {
+            self.cancel_wifi_passphrase();
+        }
+        self.refresh_network();
+    }
+
+    /// Disconnects `iface` (or the active primary network interface when `None`).
+    pub fn network_disconnect(&mut self, iface: Option<&str>) {
+        self.record_host_result(self.host.network_disconnect(iface), None);
+        self.refresh_network();
+    }
+
+    /// Forgets the saved Wi-Fi connection profile matching `ssid`.
+    pub fn network_forget(&mut self, ssid: &str) {
+        self.record_host_result(
+            self.host.network_forget(ssid),
+            Some(format!("Forgot saved network `{ssid}`")),
+        );
+        self.refresh_network();
+    }
+
+    /// Updates `connection.autoconnect` for saved NetworkManager profile `uuid`.
+    pub fn network_set_autoconnect(&mut self, uuid: &str, autoconnect: bool) {
+        self.record_host_result(self.host.network_set_autoconnect(uuid, autoconnect), None);
+        self.refresh_network();
+    }
+
+    /// Connects (`active == true`) or disconnects (`active == false`) VPN profile `uuid`.
+    pub fn network_vpn_toggle(&mut self, uuid: &str, active: bool) {
+        self.record_host_result(self.host.network_vpn_toggle(uuid, active), None);
+        self.refresh_network();
+    }
+
+    // ── Bluetooth Page Mutations ──────────────────────────────────────────────
+
+    /// Arms two-step removal confirmation for paired Bluetooth device `addr`.
+    pub fn arm_bluetooth_remove(&mut self, addr: &str) {
+        self.bluetooth_remove_confirm_addr = Some(addr.to_owned());
+    }
+
+    /// Disarms any pending Bluetooth device removal confirmation.
+    pub fn cancel_bluetooth_remove(&mut self) {
+        self.bluetooth_remove_confirm_addr = None;
+    }
+
+    /// Powers the default Bluetooth adapter on or off and refreshes [`Self::bluetooth`].
+    pub fn bluetooth_set_powered(&mut self, powered: bool) {
+        self.record_host_result(self.host.bluetooth_set_powered(powered), None);
+        self.refresh_bluetooth();
+    }
+
+    /// Sets whether the default Bluetooth adapter is discoverable by nearby peers.
+    pub fn bluetooth_set_discoverable(&mut self, discoverable: bool) {
+        self.record_host_result(self.host.bluetooth_set_discoverable(discoverable), None);
+        self.refresh_bluetooth();
+    }
+
+    /// Starts or stops active Bluetooth device discovery scanning.
+    pub fn bluetooth_set_discovery(&mut self, discovering: bool) {
+        self.record_host_result(self.host.bluetooth_set_discovery(discovering), None);
+        self.refresh_bluetooth();
+    }
+
+    /// Connects to paired Bluetooth device `address`.
+    pub fn bluetooth_connect(&mut self, address: &str) {
+        self.record_host_result(self.host.bluetooth_connect(address), None);
+        self.refresh_bluetooth();
+    }
+
+    /// Disconnects Bluetooth device `address`.
+    pub fn bluetooth_disconnect(&mut self, address: &str) {
+        self.record_host_result(self.host.bluetooth_disconnect(address), None);
+        self.refresh_bluetooth();
+    }
+
+    /// Initiates pairing with nearby Bluetooth device `address`.
+    pub fn bluetooth_pair(&mut self, address: &str) {
+        self.record_host_result(self.host.bluetooth_pair(address), None);
+        self.refresh_bluetooth();
+    }
+
+    /// Marks Bluetooth device `address` as trusted or untrusted.
+    pub fn bluetooth_set_trusted(&mut self, address: &str, trusted: bool) {
+        self.record_host_result(self.host.bluetooth_set_trusted(address, trusted), None);
+        self.refresh_bluetooth();
+    }
+
+    /// Removes (forgets) Bluetooth device `address` and clears removal confirmation.
+    pub fn bluetooth_remove(&mut self, address: &str) {
+        self.bluetooth_remove_confirm_addr = None;
+        self.record_host_result(
+            self.host.bluetooth_remove(address),
+            Some(format!("Removed Bluetooth device `{address}`")),
+        );
+        self.refresh_bluetooth();
+    }
+
+    // ── Audio Page Mutations ──────────────────────────────────────────────────
+
+    /// Switches the default audio output sink to PipeWire node `id`.
+    pub fn audio_set_default_sink(&mut self, id: u32) {
+        self.record_host_result(self.host.audio_set_default_sink(id), None);
+        self.refresh_audio();
+    }
+
+    /// Switches the default audio input source to PipeWire node `id`.
+    pub fn audio_set_default_source(&mut self, id: u32) {
+        self.record_host_result(self.host.audio_set_default_source(id), None);
+        self.refresh_audio();
+    }
+
+    /// Sets linear volume (`0.0..=1.5`) for audio sink or source `id`.
+    pub fn audio_set_volume(&mut self, id: u32, volume: f64) {
+        self.record_host_result(self.host.audio_set_volume(id, volume), None);
+        self.refresh_audio();
+    }
+
+    /// Sets mute state for audio sink or source `id`.
+    pub fn audio_set_muted(&mut self, id: u32, muted: bool) {
+        self.record_host_result(self.host.audio_set_muted(id, muted), None);
+        self.refresh_audio();
+    }
+
+    /// Sets linear volume (`0.0..=1.5`) for application audio stream `id`.
+    pub fn audio_set_stream_volume(&mut self, id: u32, volume: f64) {
+        self.record_host_result(self.host.audio_set_stream_volume(id, volume), None);
+        self.refresh_audio();
+    }
+
+    /// Sets mute state for application audio stream `id`.
+    pub fn audio_set_stream_muted(&mut self, id: u32, muted: bool) {
+        self.record_host_result(self.host.audio_set_stream_muted(id, muted), None);
+        self.refresh_audio();
+    }
+
+    /// Plays a brief test chime on the default audio output sink.
+    pub fn audio_test_sound(&mut self) {
+        self.record_host_result(
+            self.host.audio_test_sound(),
+            Some("Played test sound on default output".to_owned()),
+        );
+    }
+
+    // ── Power & Lock Page Mutations ───────────────────────────────────────────
+
+    /// Switches the active `power-profiles-daemon` profile (`"power-saver"`, `"balanced"`,
+    /// `"performance"`).
+    pub fn power_set_profile(&mut self, profile: &str) {
+        self.record_host_result(self.host.power_set_profile(profile), None);
+        self.refresh_power_lock();
+    }
+
+    /// Enables or disables the sysfs battery charge-threshold limit (`pct` clamped to `50..=95`).
+    pub fn power_set_charge_limit(&mut self, enabled: bool, pct: u8) {
+        self.record_host_result(self.host.power_set_charge_limit(enabled, pct), None);
+        self.refresh_power_lock();
+    }
+
+    /// Enables or disables persistent stay-awake idle inhibition and refreshes
+    /// [`Self::power_lock`].
+    pub fn power_set_stay_awake(&mut self, enabled: bool) {
+        self.record_host_result(self.host.power_set_stay_awake(enabled), None);
+        self.refresh_power_lock();
+    }
+
+    // ── Startup Apps & Launcher Command History Mutations ─────────────────────
+
+    /// Expands the inline `"+ Add Startup App"` creation form with clean draft fields.
+    pub fn open_startup_add_form(&mut self) {
+        self.startup_add_open = true;
+        self.startup_draft_name.clear();
+        self.startup_draft_exec.clear();
+        self.startup_draft_comment.clear();
+        self.startup_draft_terminal = false;
+        self.draft_edits.remove("startup-name");
+        self.draft_edits.remove("startup-exec");
+        self.draft_edits.remove("startup-comment");
+    }
+
+    /// Closes the inline `"+ Add Startup App"` creation form and clears draft inputs.
+    pub fn cancel_startup_add_form(&mut self) {
+        self.startup_add_open = false;
+        self.startup_draft_name.clear();
+        self.startup_draft_exec.clear();
+        self.startup_draft_comment.clear();
+        self.startup_draft_terminal = false;
+        self.draft_edits.remove("startup-name");
+        self.draft_edits.remove("startup-exec");
+        self.draft_edits.remove("startup-comment");
+    }
+
+    /// Enables or disables XDG autostart application `id`.
+    pub fn set_autostart_enabled(&mut self, id: &str, enabled: bool) {
+        let res = self.host.set_autostart_enabled(id, enabled).map(|_| ());
+        self.record_host_result(res, None);
+        self.refresh_autostart();
+    }
+
+    /// Creates a new user-owned XDG autostart application from `spec`, closing the creation form
+    /// and refreshing [`Self::autostart_entries`] on success. Returns `true` when created.
+    pub fn create_autostart(&mut self, spec: &NewAutostartSpec) -> bool {
+        match self.host.create_autostart(spec) {
+            Ok(entry) => {
+                self.save_error = None;
+                self.status_banner = Some(format!("Added startup app `{}`", entry.name));
+                self.cancel_startup_add_form();
+                self.refresh_autostart();
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "kylver-settings create_autostart failed");
+                self.save_error = Some(err);
+                self.status_banner = None;
+                false
+            }
+        }
+    }
+
+    /// Deletes a user-owned XDG autostart application by `id`.
+    pub fn remove_autostart(&mut self, id: &str) {
+        self.record_host_result(
+            self.host.remove_autostart(id),
+            Some("Removed startup application".to_owned()),
+        );
+        self.refresh_autostart();
+    }
+
+    /// Clears persisted `>` launcher command runner history.
+    pub fn clear_command_history(&mut self) {
+        self.record_host_result(
+            self.host.clear_command_history(),
+            Some("Cleared launcher command history".to_owned()),
+        );
+    }
+}
+
+fn default_selected_display(outputs: &[OutputSummary]) -> Option<String> {
+    outputs
+        .iter()
+        .find(|o| o.focused)
+        .or_else(|| outputs.first())
+        .map(|o| o.name.clone())
 }
 
 fn build_look(snapshot: &ThemeSnapshot, shell: &ShellConfig, window_active: bool) -> KylverLook {
@@ -1833,5 +2792,245 @@ mod tests {
                 "Keybinds page filtered build for `{needle}` must render matching controls"
             );
         }
+    }
+
+    #[test]
+    fn settings_page_parse_covers_all_fifteen_pages_and_aliases() {
+        use crate::state::{NAV_ENTRIES, NAV_GROUPS, NavSection};
+
+        let cases: &[(&str, SettingsPage)] = &[
+            ("appearance", SettingsPage::Appearance),
+            ("THEME", SettingsPage::Appearance),
+            ("style", SettingsPage::Appearance),
+            ("themes", SettingsPage::Appearance),
+            ("bar", SettingsPage::Bar),
+            ("panel", SettingsPage::Bar),
+            ("zones", SettingsPage::Bar),
+            ("launcher", SettingsPage::Launcher),
+            ("startmenu", SettingsPage::Launcher),
+            ("menu", SettingsPage::Launcher),
+            ("pins", SettingsPage::Launcher),
+            ("notifications", SettingsPage::Notifications),
+            ("notif", SettingsPage::Notifications),
+            ("toasts", SettingsPage::Notifications),
+            ("dnd", SettingsPage::Notifications),
+            ("keybinds", SettingsPage::Keybinds),
+            ("shortcuts", SettingsPage::Keybinds),
+            ("hotkeys", SettingsPage::Keybinds),
+            ("extensions", SettingsPage::Extensions),
+            ("widgets", SettingsPage::Extensions),
+            ("luau", SettingsPage::Extensions),
+            ("displays", SettingsPage::Displays),
+            ("display", SettingsPage::Displays),
+            ("monitors", SettingsPage::Displays),
+            ("monitor", SettingsPage::Displays),
+            ("night-light", SettingsPage::Displays),
+            ("input", SettingsPage::Input),
+            ("keyboard", SettingsPage::Input),
+            ("mouse", SettingsPage::Input),
+            ("touchpad", SettingsPage::Input),
+            ("cursor", SettingsPage::Input),
+            ("audio", SettingsPage::Audio),
+            ("sound", SettingsPage::Audio),
+            ("volume", SettingsPage::Audio),
+            ("mic", SettingsPage::Audio),
+            ("pipewire", SettingsPage::Audio),
+            ("network", SettingsPage::Network),
+            ("wifi", SettingsPage::Network),
+            ("ethernet", SettingsPage::Network),
+            ("vpn", SettingsPage::Network),
+            ("bluetooth", SettingsPage::Bluetooth),
+            ("bt", SettingsPage::Bluetooth),
+            ("power-lock", SettingsPage::PowerLock),
+            ("power", SettingsPage::PowerLock),
+            ("battery", SettingsPage::PowerLock),
+            ("idle", SettingsPage::PowerLock),
+            ("lock", SettingsPage::PowerLock),
+            ("lockscreen", SettingsPage::PowerLock),
+            ("startup", SettingsPage::Startup),
+            ("autostart", SettingsPage::Startup),
+            ("system", SettingsPage::System),
+            ("integrations", SettingsPage::System),
+            ("editor", SettingsPage::System),
+            ("ipc", SettingsPage::System),
+            ("about", SettingsPage::About),
+            ("diagnostics", SettingsPage::About),
+            ("info", SettingsPage::About),
+        ];
+
+        for &(slug, expected) in cases {
+            assert_eq!(
+                SettingsPage::parse(slug),
+                Some(expected),
+                "slug `{slug}` must parse to {expected:?}"
+            );
+            assert_eq!(
+                SettingsPage::parse(&format!("  {slug}  ")),
+                Some(expected),
+                "padded slug `{slug}` must parse cleanly"
+            );
+        }
+
+        // Every canonical key round-trips cleanly.
+        for page in SettingsPage::ALL {
+            assert_eq!(SettingsPage::parse(page.key()), Some(page));
+        }
+        assert_eq!(SettingsPage::parse("nonexistent-page"), None);
+
+        // NAV_GROUPS, NAV_ENTRIES, and SettingsPage::ALL stay 1:1 synchronized across all 15 pages.
+        assert_eq!(SettingsPage::ALL.len(), 15);
+        assert_eq!(NAV_ENTRIES.len(), 15);
+        assert_eq!(NAV_GROUPS.len(), 4);
+        assert_eq!(NAV_GROUPS[0].section, NavSection::Personalization);
+        assert_eq!(NAV_GROUPS[1].section, NavSection::Workspace);
+        assert_eq!(NAV_GROUPS[2].section, NavSection::Devices);
+        assert_eq!(NAV_GROUPS[3].section, NavSection::System);
+
+        let grouped_pages: Vec<SettingsPage> = NAV_GROUPS
+            .iter()
+            .flat_map(|g| g.entries.iter().map(|e| e.page))
+            .collect();
+        assert_eq!(grouped_pages, SettingsPage::ALL.to_vec());
+        let flat_pages: Vec<SettingsPage> = NAV_ENTRIES.iter().map(|e| e.page).collect();
+        assert_eq!(flat_pages, SettingsPage::ALL.to_vec());
+    }
+
+    #[test]
+    fn display_revert_countdown_auto_reverts_at_zero_and_supports_keep() {
+        use std::time::{Duration, Instant};
+
+        use crate::state::DISPLAY_REVERT_TIMEOUT_SECS;
+
+        let host = Arc::new(InMemorySettingsHost::new());
+        let trait_host: Arc<dyn KylverSettingsHost> = host;
+        let mut state = SettingsState::new(trait_host, SettingsPage::Displays);
+
+        let connector = state
+            .selected_display_connector
+            .clone()
+            .expect("fixture must have at least one display");
+        let original_scale = state
+            .displays
+            .outputs
+            .iter()
+            .find(|o| o.name == connector)
+            .expect("original display")
+            .scale_120;
+        let new_scale = if original_scale == 180 { 150 } else { 180 };
+
+        state.update_display_draft(&connector, |out| out.scale_120 = new_scale);
+        assert!(state.display_draft_has_changes());
+        state.apply_display_draft();
+
+        assert!(state.display_revert_pending.is_some());
+        assert_eq!(
+            state
+                .display_revert_pending
+                .as_ref()
+                .expect("pending")
+                .remaining_secs,
+            DISPLAY_REVERT_TIMEOUT_SECS
+        );
+        assert_eq!(
+            state
+                .displays
+                .outputs
+                .iter()
+                .find(|o| o.name == connector)
+                .expect("applied display")
+                .scale_120,
+            new_scale
+        );
+
+        // Advance 5 seconds -> 10 seconds remaining, not yet reverted.
+        let t0 = state
+            .display_revert_pending
+            .as_ref()
+            .expect("pending")
+            .last_tick;
+        assert!(state.tick_display_revert_countdown(t0 + Duration::from_secs(5)));
+        assert_eq!(
+            state
+                .display_revert_pending
+                .as_ref()
+                .expect("pending")
+                .remaining_secs,
+            10
+        );
+
+        // Advance remaining 10 seconds -> reaches 0s and auto-reverts back to original_scale.
+        assert!(state.tick_display_revert_countdown(t0 + Duration::from_secs(15)));
+        assert!(state.display_revert_pending.is_none());
+        assert_eq!(
+            state
+                .displays
+                .outputs
+                .iter()
+                .find(|o| o.name == connector)
+                .expect("reverted display")
+                .scale_120,
+            original_scale
+        );
+
+        // Apply again and explicitly keep changes -> clears pending without reverting.
+        state.update_display_draft(&connector, |out| out.scale_120 = new_scale);
+        state.apply_display_draft();
+        assert!(state.display_revert_pending.is_some());
+        state.keep_display_changes();
+        assert!(state.display_revert_pending.is_none());
+        assert!(!state.tick_display_revert_countdown(Instant::now() + Duration::from_secs(30)));
+        assert_eq!(
+            state
+                .displays
+                .outputs
+                .iter()
+                .find(|o| o.name == connector)
+                .expect("kept display")
+                .scale_120,
+            new_scale
+        );
+    }
+
+    #[test]
+    fn reload_for_change_handles_input_monitors_and_autostart() {
+        use crate::watcher::ConfigChange;
+
+        let host = Arc::new(InMemorySettingsHost::new());
+        let trait_host: Arc<dyn KylverSettingsHost> =
+            Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
+        let mut state = SettingsState::new(trait_host, SettingsPage::Input);
+
+        // Mutate host directly and verify selective reload updates cached snapshots.
+        let mut cfg = host.load_input_config().config;
+        cfg.keyboard.layout = "us,de".to_owned();
+        host.save_input_config(&cfg).expect("save input");
+        state.reload_for_change(ConfigChange::Input);
+        assert_eq!(state.input_config.config.keyboard.layout, "us,de");
+
+        let mut nl = host.load_displays().night_light;
+        nl.enabled = true;
+        nl.mode = "manual".to_owned();
+        nl.target_night_kelvin = 3600;
+        let _ = host.set_night_light(&nl).expect("set night light");
+        state.reload_for_change(ConfigChange::Monitors);
+        assert!(state.displays.night_light.enabled);
+        assert_eq!(state.displays.night_light.target_night_kelvin, 3600);
+
+        let created = host
+            .create_autostart(&kylver_services::NewAutostartSpec {
+                name: "Test Watcher App".to_owned(),
+                exec: "/usr/bin/true".to_owned(),
+                comment: "Test".to_owned(),
+                icon: String::new(),
+                terminal: false,
+            })
+            .expect("create autostart");
+        state.reload_for_change(ConfigChange::Autostart);
+        assert!(
+            state
+                .autostart_entries
+                .iter()
+                .any(|e| e.id == created.id && e.name == "Test Watcher App")
+        );
     }
 }

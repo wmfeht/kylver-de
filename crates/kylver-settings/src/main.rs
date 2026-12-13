@@ -8,8 +8,13 @@ use tracing_subscriber::EnvFilter;
 #[command(name = "kylver-settings", version, about)]
 struct Cli {
     /// Optional settings page to open (`appearance`, `bar`, `launcher`, `notifications`,
-    /// `keybinds`, `extensions`, `system`, `about`).
+    /// `keybinds`, `extensions`, `displays`, `input`, `audio`, `network`, `bluetooth`,
+    /// `power-lock`, `startup`, `system`, `about`).
     page: Option<String>,
+
+    /// Optional settings page specified via `--page <PAGE>` flag (overrides positional `page`).
+    #[arg(long = "page", value_name = "PAGE")]
+    page_flag: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -19,10 +24,11 @@ fn main() -> anyhow::Result<()> {
         .try_init();
 
     let cli = Cli::parse();
+    let target_page = cli.page_flag.as_deref().or(cli.page.as_deref());
 
-    if kylver_settings::try_focus_existing(cli.page.as_deref()) {
+    if kylver_settings::try_focus_existing(target_page) {
         return Ok(());
     }
 
-    kylver_settings::run_settings(cli.page.as_deref())
+    kylver_settings::run_settings(target_page)
 }
