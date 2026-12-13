@@ -4,6 +4,7 @@
 
 export type ConfirmFocus = "confirm" | "cancel"
 export type ConfirmKeyOutcome = "handled" | "confirm" | "cancel" | "unhandled"
+export type ConfirmSessionAction = "" | "lock" | "logout" | "suspend" | "reboot" | "shutdown"
 
 export type ConfirmActionMeta = {
 	icon: string,
@@ -13,7 +14,7 @@ export type ConfirmActionMeta = {
 }
 
 export type ConfirmState = {
-	session_action: string,
+	session_action: ConfirmSessionAction,
 	icon: string,
 	title: string,
 	detail: string,
@@ -39,7 +40,7 @@ local function resolve_radius(corner_radius: number, max_radius: number): number
 	return math.min(corner_radius, max_radius)
 end
 
-local function normalize_session_action(raw: any): string
+local function normalize_session_action(raw: any): ConfirmSessionAction
 	if type(raw) ~= "string" then
 		return ""
 	end
@@ -58,7 +59,7 @@ local function normalize_session_action(raw: any): string
 	return ""
 end
 
-function Confirm.metadata_for_action(action: string): ConfirmActionMeta
+function Confirm.metadata_for_action(action: ConfirmSessionAction): ConfirmActionMeta
 	if action == "shutdown" then
 		return {
 			icon = "󰐥",

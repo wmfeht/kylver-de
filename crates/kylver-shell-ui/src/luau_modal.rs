@@ -188,12 +188,6 @@ impl LuauModalSurface {
         }
     }
 
-    /// Records the latest output geometry, scale, and theme/motion flags from `ctx` so
-    /// subsequent modal openings pass live monitor and theme metrics into `on_modal_open`.
-    pub fn on_context(&mut self, ctx: &SurfaceContext) {
-        self.record_context(ctx);
-    }
-
     fn record_context(&self, ctx: &SurfaceContext) {
         let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
@@ -284,6 +278,10 @@ impl ShellComponent for LuauModalSurface {
 
     fn on_hide(&mut self) {
         self.image_pool.clear();
+    }
+
+    fn on_context(&mut self, ctx: &SurfaceContext) {
+        self.record_context(ctx);
     }
 
     fn on_command(
@@ -877,10 +875,23 @@ return M
         let active_modal = ActiveModalState::new();
         let (tx, _rx) = mpsc::channel();
         let dispatcher = ShellDispatcher::from_mpsc(tx);
-        let mut surface =
+        let surface =
             LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
 
         let hub = ServiceHub::offline();
+        let initial_ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::new(hub.snapshot()),
+            None,
+            (1280.0, 720.0),
+            1.0,
+            false,
+        );
+        let mut driver =
+            ComponentPanelDriver::new(Box::new(surface), initial_ctx, dispatcher.clone())
+                .expect("create modal driver");
+
+        // Push updated output/theme/motion context via PanelDriver::on_context BEFORE any step_frame/view.
         let mut snap = hub.snapshot();
         snap.theme.tokens.is_light = true;
         snap.theme.tokens.motion.animations_enabled = false;
@@ -893,14 +904,14 @@ return M
             1.5,
             false,
         );
-        surface.on_context(&ctx);
+        driver.on_context(&ctx);
 
         let open_args = vec![
             "menu.confirm".to_owned(),
             r#"{"session_action":"reboot","countdown_secs":12,"default_focus":"cancel"}"#
                 .to_owned(),
         ];
-        let res = surface
+        let res = driver
             .on_command("open", &open_args, &dispatcher)
             .expect("open menu.confirm");
         assert_eq!(res["modal_id"], json!("test.menu-dialog"));
@@ -933,7 +944,7 @@ return M
             "menu.power".to_owned(),
             r#"{"countdown_secs":5}"#.to_owned(),
         ];
-        let res_power = surface
+        let res_power = driver
             .on_command("toggle", &toggle_power_args, &dispatcher)
             .expect("toggle menu.power");
         assert_eq!(res_power["visible"], json!(true));
@@ -947,19 +958,47 @@ return M
         assert_eq!(state_power["last_args"]["countdown_secs"], json!(5));
 
         // Repeat toggle on the same alias ("menu.power") dismisses cleanly.
-        let res_close = surface
+        let res_close = driver
             .on_command("toggle", &toggle_power_args, &dispatcher)
             .expect("toggle close menu.power");
         assert_eq!(res_close["visible"], json!(false));
         assert!(!active_modal.is_open());
 
-        // Invalid JSON falls back cleanly to `{ "_command": "menu.power" }` without panicking.
+        // Updating context while hidden refreshes live metrics for the next open (still zero step_frame).
+        let mut snap2 = hub.snapshot();
+        snap2.theme.tokens.is_light = false;
+        snap2.theme.tokens.motion.animations_enabled = true;
+        let output2 =
+            kylver_shell_core::OutputInfo::new(9, "HDMI-A-1", 3840.0, 2160.0, 2.0, 60_000);
+        let ctx2 = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::new(snap2),
+            Some(output2),
+            (3840.0, 2160.0),
+            2.0,
+            false,
+        );
+        driver.on_context(&ctx2);
+
+        // Invalid JSON falls back cleanly to `{ "_command": "menu.power" }` without panicking
+        // and delivers the updated hidden-time context metrics.
         let invalid_args = vec!["menu.power".to_owned(), "{not-valid-json".to_owned()];
-        let res_invalid = surface
+        let res_invalid = driver
             .on_command("toggle", &invalid_args, &dispatcher)
             .expect("toggle invalid json fallback");
         assert_eq!(res_invalid["visible"], json!(true));
         let active_invalid = active_modal.get().expect("active modal after fallback");
         assert_eq!(active_invalid.args, json!({ "_command": "menu.power" }));
+        let state_reopen = exts
+            .lock()
+            .expect("lock")
+            .on_ipc("test.menu-dialog", "state", Vec::new())
+            .expect("ipc state reopen");
+        assert_eq!(state_reopen["last_ctx"]["monitor_name"], json!("HDMI-A-1"));
+        assert_eq!(state_reopen["last_ctx"]["monitor_width"], json!(3840));
+        assert_eq!(state_reopen["last_ctx"]["monitor_height"], json!(2160));
+        assert_eq!(state_reopen["last_ctx"]["scale"].as_f64(), Some(2.0));
+        assert_eq!(state_reopen["last_ctx"]["is_light"], json!(false));
+        assert_eq!(state_reopen["last_ctx"]["reduce_motion"], json!(false));
     }
 }

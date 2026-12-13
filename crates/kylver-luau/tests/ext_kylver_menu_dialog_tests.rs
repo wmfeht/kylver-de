@@ -347,20 +347,33 @@ fn menu_dialog_command_aliases_and_select_input_file_settlement_never_hang() {
             &ctx,
         )
         .expect("open input");
-    for ch in ["a", "b", "é", "z"] {
+    for ch in ["a", "b", "é", "🚀", "z"] {
         assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "a", "text": ch })));
     }
+    // Pop ASCII 'z', then 4-byte UTF-8 '🚀', then 2-byte UTF-8 'é' to exercise continuation-byte loop.
     assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Backspace" })));
-    let tree = mgr
+    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Backspace" })));
+    let tree_after_emoji_pop = mgr
         .render_modal("kylver.menu-dialog", &ctx)
-        .expect("render masked input");
-    let mut texts = Vec::new();
-    collect_all_strings(&tree, &mut texts);
+        .expect("render masked input after popping 4-byte emoji");
+    let mut texts_mid = Vec::new();
+    collect_all_strings(&tree_after_emoji_pop, &mut texts_mid);
     assert!(
-        texts.contains(&"•••".to_owned()),
-        "password input must render 3 bullets for 'abé': {texts:?}"
+        texts_mid.contains(&"•••".to_owned()),
+        "password input must render 3 bullets for 'abé' after popping 4-byte emoji: {texts_mid:?}"
     );
-    assert!(texts.iter().all(|t| !t.contains("abé")));
+    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Backspace" })));
+    let tree_after_accent_pop = mgr
+        .render_modal("kylver.menu-dialog", &ctx)
+        .expect("render masked input after popping 2-byte char");
+    let mut texts = Vec::new();
+    collect_all_strings(&tree_after_accent_pop, &mut texts);
+    assert!(
+        texts.contains(&"••".to_owned()),
+        "password input must render 2 bullets for 'ab' after popping 'é': {texts:?}"
+    );
+    assert!(texts.iter().all(|t| !t.contains("ab")));
+    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "e", "text": "é" })));
     assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Enter" })));
     assert_eq!(bridge.file_text("/tmp/sel-in").as_deref(), Some("abé\n"));
     assert_eq!(bridge.file_text("/tmp/done-in").as_deref(), Some(""));
@@ -619,7 +632,45 @@ fn menu_dialog_confirm_focus_navigation_virtual_countdown_and_escape_cancellatio
     let mut mgr = load_manager(Arc::clone(&bridge));
     let ctx = default_modal_ctx(false);
 
-    // 1. Open confirm with default_focus = "cancel" and countdown_secs = 3.
+    // 1. Open confirm with default_focus = "cancel" -> immediate Enter cancels with ZERO session_action calls!
+    bridge.clear_records();
+    let _ = mgr
+        .on_modal_open(
+            "kylver.menu-dialog",
+            json!({
+                "_command": "menu.confirm",
+                "action": "logout",
+                "default_focus": "cancel",
+                "countdown_secs": 3,
+                "doneFile": "/tmp/done-confirm-enter-cancel"
+            }),
+            &ctx,
+        )
+        .expect("open confirm cancel-default immediate enter");
+    assert_eq!(
+        mgr.on_ipc("kylver.menu-dialog", "state", Vec::new())
+            .expect("initial cancel-default state")["confirm_focus"],
+        json!("cancel")
+    );
+    assert!(mgr.on_modal_key("kylver.menu-dialog", json!({ "key": "Enter" })));
+    let st_enter_cancel = mgr
+        .on_ipc("kylver.menu-dialog", "state", Vec::new())
+        .expect("state after Enter on cancel focus");
+    assert_eq!(st_enter_cancel["opened"], json!(false));
+    assert_eq!(st_enter_cancel["confirm_timer_active"], json!(false));
+    assert_eq!(
+        bridge
+            .file_text("/tmp/done-confirm-enter-cancel")
+            .as_deref(),
+        Some("")
+    );
+    assert!(
+        bridge.lock_state().service_calls.is_empty(),
+        "Enter on default_focus=cancel must issue ZERO session_action calls; calls={:?}",
+        bridge.lock_state().service_calls
+    );
+
+    // 2. Open confirm with default_focus = "cancel" and countdown_secs = 3 for focus navigation & Escape.
     let _ = mgr
         .on_modal_open(
             "kylver.menu-dialog",

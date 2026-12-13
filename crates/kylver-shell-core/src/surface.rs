@@ -1117,6 +1117,10 @@ pub trait ShellComponent: 'static {
     /// Optional lifecycle hook invoked when this panel is hidden.
     fn on_hide(&mut self) {}
 
+    /// Optional lifecycle hook invoked whenever the host pushes an initial or updated
+    /// [`SurfaceContext`] to this component (even while hidden).
+    fn on_context(&mut self, _ctx: &SurfaceContext) {}
+
     /// Optional keyboard handler for focusable panels (`KeyboardMode::OnDemand` / `Exclusive`).
     fn on_key(
         &mut self,
