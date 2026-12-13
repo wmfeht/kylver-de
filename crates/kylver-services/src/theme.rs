@@ -44,21 +44,32 @@ pub fn format_theme_display_name(slug: &str) -> String {
 }
 
 /// Validates a raw theme slug, rejecting empty strings, path separators, traversal sequences,
-/// null bytes, leading dots/dashes, and control characters.
+/// null bytes, leading dots/dashes/underscores, and control characters.
 ///
 /// # Errors
 /// Returns [`ServiceError::InvalidArgs`] if `slug` fails validation.
 pub fn validate_theme_slug(slug: &str) -> Result<&str, ServiceError> {
+    if slug.chars().any(char::is_control) {
+        return Err(ServiceError::InvalidArgs(format!(
+            "invalid theme slug: {slug:?}"
+        )));
+    }
     let trimmed = slug.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('.')
         || trimmed.starts_with('-')
+        || trimmed.starts_with('_')
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains('\0')
         || trimmed.contains("..")
-        || trimmed.chars().any(char::is_control)
     {
+        return Err(ServiceError::InvalidArgs(format!(
+            "invalid theme slug: {slug:?}"
+        )));
+    }
+    let normalized = normalize_theme_slug(trimmed);
+    if normalized.is_empty() || normalized.starts_with('-') {
         return Err(ServiceError::InvalidArgs(format!(
             "invalid theme slug: {slug:?}"
         )));
@@ -223,8 +234,9 @@ pub struct ThemeCurrentInfo {
     pub name: String,
     /// `true` when the active persisted theme is authored for light surfaces.
     pub is_light: bool,
-    /// Active wallpaper path for the persisted theme, or empty string when none is configured.
-    pub background: String,
+    /// Active wallpaper path for the persisted theme, or `None` when none is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
 }
 
 /// Rich wallpaper catalog entry returned to the shell and Luau wallpaper picker.
@@ -426,18 +438,15 @@ impl ThemeService {
     /// previewing, or the committed theme otherwise).
     #[must_use]
     pub fn snapshot(&self) -> ThemeSnapshot {
-        let (preview, last_revision) = {
-            let guard = self
-                .preview_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (guard.active_preview.clone(), guard.last_revision)
-        };
-        if let Some(snap) = preview {
-            return snap;
+        let guard = self
+            .preview_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref snap) = guard.active_preview {
+            return snap.clone();
         }
         let mut snap = (*self.store.snapshot()).clone();
-        snap.revision = snap.revision.max(last_revision);
+        snap.revision = snap.revision.max(guard.last_revision);
         snap
     }
 
@@ -542,11 +551,11 @@ impl ThemeService {
                         "unknown theme preset `{raw_slug}`"
                     )));
                 };
-                let store_rev = self.store.revision();
                 let mut guard = self
                     .preview_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let store_rev = self.store.revision();
                 let revision = guard.next_revision(store_rev);
                 let preview = ThemeSnapshot {
                     tokens,
@@ -557,11 +566,11 @@ impl ThemeService {
                 Ok(preview)
             }
             None => {
-                let mut committed = (*self.store.snapshot()).clone();
                 let mut guard = self
                     .preview_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut committed = (*self.store.snapshot()).clone();
                 let was_previewing = guard.active_preview.take().is_some();
                 if was_previewing {
                     committed.revision = guard.next_revision(committed.revision);
@@ -625,20 +634,74 @@ impl ThemeService {
     }
 
     fn theme_matched_wallpaper_paths(&self, info: &ThemeCatalogInfo) -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> =
-            discover_wallpapers_in_dirs(self.store.wallpaper_dirs(), Some(&info.slug), false)
-                .into_iter()
-                .filter(|entry| entry.theme_slug == info.slug)
-                .map(|entry| entry.path)
-                .collect();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut paths: Vec<PathBuf> = Vec::new();
+
+        if validate_theme_slug(&info.slug).is_ok() {
+            for root in self.store.wallpaper_dirs() {
+                let Ok(canon_root) = std::fs::canonicalize(root) else {
+                    continue;
+                };
+                if !canon_root.is_dir() {
+                    continue;
+                }
+                let themed_dir = root.join(&info.slug);
+                let Ok(canon_themed_dir) = std::fs::canonicalize(&themed_dir) else {
+                    continue;
+                };
+                if !canon_themed_dir.starts_with(&canon_root)
+                    || canon_themed_dir == canon_root
+                    || !canon_themed_dir.is_dir()
+                {
+                    continue;
+                }
+                let Ok(entries) = std::fs::read_dir(&canon_themed_dir) else {
+                    continue;
+                };
+                let mut candidates: Vec<(String, PathBuf)> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        let name = path.file_name()?.to_str()?.to_owned();
+                        if name.starts_with('.') {
+                            return None;
+                        }
+                        Some((name, path))
+                    })
+                    .collect();
+                candidates.sort_by(|(a_name, _), (b_name, _)| {
+                    a_name
+                        .to_ascii_lowercase()
+                        .cmp(&b_name.to_ascii_lowercase())
+                        .then_with(|| a_name.cmp(b_name))
+                });
+                for (_, candidate) in candidates {
+                    let Ok(canon_file) = std::fs::canonicalize(&candidate) else {
+                        continue;
+                    };
+                    if !canon_file.starts_with(&canon_root)
+                        || canon_file == canon_root
+                        || !canon_file.is_file()
+                        || !is_supported_wallpaper_path(&canon_file)
+                    {
+                        continue;
+                    }
+                    if seen.insert(canon_file.clone()) {
+                        paths.push(canon_file);
+                    }
+                }
+            }
+        }
 
         if let Some(explicit) = info.tokens.wallpaper.as_deref() {
             let raw = Path::new(explicit.trim());
-            if raw.is_file() && is_supported_wallpaper_path(raw) {
-                let canonical = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
-                if !paths.contains(&canonical) {
-                    paths.insert(0, canonical);
-                }
+            if raw.is_absolute()
+                && let Ok(canonical) = std::fs::canonicalize(raw)
+                && canonical.is_file()
+                && is_supported_wallpaper_path(&canonical)
+                && seen.insert(canonical.clone())
+            {
+                paths.insert(0, canonical);
             }
         }
 
@@ -677,11 +740,19 @@ impl ThemeService {
                     (Some(path), Some(dir)) => path_is_inside_dir(path, dir),
                     _ => false,
                 };
+                let is_regular_user_file = info.path.as_deref().is_some_and(|p| {
+                    std::fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_file())
+                });
                 let is_stock = BUNDLED_PRESET_NAMES.contains(&info.slug.as_str())
                     || stock_file_slugs.contains(&info.slug);
                 let is_active = info.slug == committed_slug;
                 let is_previewed = preview_slug.as_deref() == Some(info.slug.as_str());
-                let deletable = is_user && !is_stock && !is_active && !is_previewed;
+                let deletable = is_user
+                    && is_regular_user_file
+                    && validate_theme_slug(&info.slug).is_ok()
+                    && !is_stock
+                    && !is_active
+                    && !is_previewed;
 
                 let dir = info
                     .path
@@ -730,11 +801,15 @@ impl ThemeService {
     pub fn current_theme_info(&self) -> ThemeCurrentInfo {
         let committed = self.committed_snapshot();
         let name = display_name_for_theme(&committed.active_preset, &committed.tokens.name);
+        let background = committed
+            .tokens
+            .wallpaper
+            .filter(|bg| !bg.trim().is_empty());
         ThemeCurrentInfo {
             slug: committed.active_preset,
             name,
             is_light: committed.tokens.is_light,
-            background: committed.tokens.wallpaper.unwrap_or_default(),
+            background,
         }
     }
 
@@ -742,7 +817,10 @@ impl ThemeService {
     ///
     /// Refuses invalid or traversal slugs, all bundled/stock themes, the currently active
     /// persisted theme, any theme currently under transient preview, symlinks, non-`.toml` files,
-    /// and any target whose canonical path escapes [`Self::user_themes_dir`].
+    /// and any target whose canonical path escapes [`Self::user_themes_dir`]. When multiple regular
+    /// `.toml` files in [`Self::user_themes_dir`] normalize to the same slug (e.g.
+    /// `sunset-glow.toml` and `sunset_glow.toml`), validates and removes all of them so the slug is
+    /// completely gone on `Ok(())`.
     ///
     /// # Errors
     /// Returns [`ServiceError::InvalidArgs`] on invalid slugs or path-containment violations,
@@ -791,49 +869,67 @@ impl ThemeService {
             )));
         }
 
-        let candidate = find_user_theme_file(&user_dir, &normalized)
-            .ok_or_else(|| ServiceError::Config(format!("user theme `{normalized}` not found")))?;
-
-        let link_meta = std::fs::symlink_metadata(&candidate)
-            .map_err(|_| ServiceError::Config(format!("user theme `{normalized}` not found")))?;
-        if link_meta.file_type().is_symlink() {
-            return Err(ServiceError::InvalidArgs(format!(
-                "refusing to remove symlinked theme `{normalized}`"
-            )));
-        }
-        if !link_meta.file_type().is_file() {
-            return Err(ServiceError::InvalidArgs(format!(
-                "theme `{normalized}` target is not a regular file"
+        let candidates = find_user_theme_files(&canonical_user_dir, &normalized);
+        if candidates.is_empty() {
+            return Err(ServiceError::Config(format!(
+                "user theme `{normalized}` not found"
             )));
         }
 
-        let canonical_target = std::fs::canonicalize(&candidate).map_err(|_| {
-            ServiceError::InvalidArgs(format!("theme `{normalized}` target cannot be resolved"))
-        })?;
-        if !canonical_target.starts_with(&canonical_user_dir)
-            || canonical_target.parent() != Some(canonical_user_dir.as_path())
-        {
-            return Err(ServiceError::InvalidArgs(format!(
-                "theme `{normalized}` escapes user themes directory"
-            )));
-        }
-        if canonical_target
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_none_or(|ext| !ext.eq_ignore_ascii_case("toml"))
-        {
-            return Err(ServiceError::InvalidArgs(format!(
-                "theme `{normalized}` target is not a .toml file"
-            )));
+        let mut unlink_targets = Vec::with_capacity(candidates.len());
+        for candidate in &candidates {
+            let Some(file_name) = candidate.file_name() else {
+                return Err(ServiceError::InvalidArgs(format!(
+                    "theme `{normalized}` has invalid filename"
+                )));
+            };
+            let link_meta = std::fs::symlink_metadata(candidate).map_err(|_| {
+                ServiceError::Config(format!("user theme `{normalized}` not found"))
+            })?;
+            if link_meta.file_type().is_symlink() {
+                return Err(ServiceError::InvalidArgs(format!(
+                    "refusing to remove symlinked theme `{normalized}`"
+                )));
+            }
+            if !link_meta.file_type().is_file() {
+                return Err(ServiceError::InvalidArgs(format!(
+                    "theme `{normalized}` target is not a regular file"
+                )));
+            }
+
+            let canonical_target = std::fs::canonicalize(candidate).map_err(|_| {
+                ServiceError::InvalidArgs(format!("theme `{normalized}` target cannot be resolved"))
+            })?;
+            if !canonical_target.starts_with(&canonical_user_dir)
+                || canonical_target.parent() != Some(canonical_user_dir.as_path())
+                || canonical_target.file_name() != Some(file_name)
+            {
+                return Err(ServiceError::InvalidArgs(format!(
+                    "theme `{normalized}` escapes user themes directory"
+                )));
+            }
+            if canonical_target
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("toml"))
+            {
+                return Err(ServiceError::InvalidArgs(format!(
+                    "theme `{normalized}` target is not a .toml file"
+                )));
+            }
+
+            unlink_targets.push(canonical_user_dir.join(file_name));
         }
 
-        std::fs::remove_file(&canonical_target)?;
+        for target in unlink_targets {
+            std::fs::remove_file(&target)?;
+        }
 
-        let store_rev = self.store.revision();
         let mut guard = self
             .preview_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store_rev = self.store.revision();
         let rev = guard.next_revision(store_rev);
         if let Some(ref mut preview) = guard.active_preview {
             preview.revision = rev;
@@ -1033,25 +1129,27 @@ impl ThemeService {
     }
 }
 
-fn find_user_theme_file(user_dir: &Path, normalized_slug: &str) -> Option<PathBuf> {
-    let direct = user_dir.join(format!("{normalized_slug}.toml"));
-    if std::fs::symlink_metadata(&direct).is_ok() {
-        return Some(direct);
-    }
-    let entries = std::fs::read_dir(user_dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if normalize_theme_slug(stem) == normalized_slug {
-            return Some(path);
-        }
-    }
-    None
+fn find_user_theme_files(canonical_user_dir: &Path, normalized_slug: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(canonical_user_dir) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let is_toml = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+            let stem_matches = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| normalize_theme_slug(stem) == normalized_slug);
+            is_toml && stem_matches
+        })
+        .collect();
+    matches.sort();
+    matches
 }
 
 #[cfg(test)]
@@ -1364,12 +1462,29 @@ mod tests {
             );
         }
 
-        // Current theme info reflects persisted active theme.
+        // Current theme info reflects persisted active theme and omits `background` when unset.
         let current = hub.current_theme_info();
         assert_eq!(current.slug, "everforest");
         assert_eq!(current.name, "Everforest");
         assert!(!current.is_light);
-        assert_eq!(current.background, "");
+        assert_eq!(current.background, None);
+        let current_json = serde_json::to_value(&current).expect("serialize ThemeCurrentInfo");
+        assert!(current_json.get("background").is_none());
+
+        // Setting a wallpaper populates `ThemeCurrentInfo.background` with `Some(canonical_path)`.
+        let _ = hub
+            .set_wallpaper(&wp_a.to_string_lossy(), None)
+            .expect("set wallpaper");
+        let current_with_bg = hub.current_theme_info();
+        assert_eq!(
+            current_with_bg.background.as_deref(),
+            Some(
+                fs::canonicalize(&wp_a)
+                    .expect("canon wp_a")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
     }
 
     #[test]
@@ -1412,6 +1527,14 @@ mod tests {
             hits_cb.fetch_add(1, Ordering::AcqRel);
         });
         let rev0 = hub.snapshot().slices.theme;
+
+        // Clearing preview when NO preview is active is an idempotent no-op.
+        let noop = hub
+            .preview_theme_preset(None)
+            .expect("noop revert without active preview");
+        assert_eq!(noop, original);
+        assert_eq!(hub.snapshot().slices.theme, rev0);
+        assert_eq!(slice_hits.load(Ordering::Acquire), 0);
 
         // Preview A: `tokyo-night`.
         let prev_a = hub
@@ -1481,6 +1604,14 @@ mod tests {
         assert_eq!(hub.snapshot().slices.theme, rev0 + 3);
         assert_eq!(slice_hits.load(Ordering::Acquire), 3);
 
+        // Second consecutive `preview_theme_preset(None)` is also a clean idempotent no-op.
+        let second_noop = hub
+            .preview_theme_preset(None)
+            .expect("second revert is noop");
+        assert_eq!(second_noop, restored);
+        assert_eq!(hub.snapshot().slices.theme, rev0 + 3);
+        assert_eq!(slice_hits.load(Ordering::Acquire), 3);
+
         // `theme.toml` on disk was NEVER modified.
         assert_eq!(
             fs::read_to_string(&user_theme_file).expect("read theme.toml"),
@@ -1497,12 +1628,14 @@ mod tests {
     fn commit_and_reload_clear_preview_state_so_stale_revert_never_overwrites() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = crate::ServicePaths::in_dir(dir.path());
-        fs::create_dir_all(dir.path().join("config")).expect("mkdir config");
+        fs::create_dir_all(dir.path().join("config/wallpapers")).expect("mkdir wallpapers");
         fs::write(
             dir.path().join("config/theme.toml"),
             "preset = \"kylver-dark\"\n",
         )
         .expect("write initial theme.toml");
+        let wallpaper_file = dir.path().join("config/wallpapers/calm.png");
+        fs::write(&wallpaper_file, b"png-bytes").expect("write wallpaper");
 
         let hub = crate::ServiceHub::with_paths(paths);
         assert_eq!(hub.snapshot().theme.active_preset, "kylver-dark");
@@ -1541,6 +1674,43 @@ mod tests {
             .preview_theme_preset(None)
             .expect("stale revert after reload");
         assert_eq!(after_reload_revert.active_preset, "catppuccin-mocha");
+
+        // Preview A -> set_wallpaper -> stale Revert(None) MUST keep committed theme + wallpaper.
+        let _ = hub
+            .preview_theme_preset(Some("tokyo-night"))
+            .expect("preview before set_wallpaper");
+        let after_wp = hub
+            .set_wallpaper(&wallpaper_file.to_string_lossy(), None)
+            .expect("set wallpaper");
+        assert_eq!(after_wp.active_preset, "catppuccin-mocha");
+        assert_eq!(hub.preview_theme_slug(), None);
+        let canon_wp = fs::canonicalize(&wallpaper_file)
+            .expect("canon wp")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            after_wp.tokens.wallpaper.as_deref(),
+            Some(canon_wp.as_str())
+        );
+        let after_wp_revert = hub
+            .preview_theme_preset(None)
+            .expect("stale revert after set_wallpaper");
+        assert_eq!(
+            after_wp_revert.tokens.wallpaper.as_deref(),
+            Some(canon_wp.as_str())
+        );
+
+        // Preview A -> set_text_size -> stale Revert(None) MUST keep updated text size.
+        let _ = hub
+            .preview_theme_preset(Some("nord"))
+            .expect("preview before set_text_size");
+        let after_text = hub.set_text_size(16.0).expect("set text size");
+        assert!((after_text.tokens.typography.base_size - 16.0).abs() < 1e-6);
+        assert_eq!(hub.preview_theme_slug(), None);
+        let after_text_revert = hub
+            .preview_theme_preset(None)
+            .expect("stale revert after set_text_size");
+        assert!((after_text_revert.tokens.typography.base_size - 16.0).abs() < 1e-6);
 
         // Preview A -> apply_theme_toml -> stale Revert(None) MUST keep applied TOML tokens.
         let _ = hub
@@ -1609,7 +1779,7 @@ mod tests {
 
         let hub = crate::ServiceHub::with_paths(paths);
 
-        // Reject invalid / traversal slugs.
+        // Reject invalid / traversal slugs (including control chars before trim and leading `_`).
         for bad in [
             "",
             "   ",
@@ -1619,6 +1789,8 @@ mod tests {
             "foo\0bar",
             ".hidden",
             "-leading-dash",
+            "_leading",
+            "\nfoo\r",
         ] {
             assert!(
                 hub.remove_user_theme(bad).is_err(),
@@ -1626,15 +1798,19 @@ mod tests {
             );
         }
 
-        // Reject bundled stock presets, user override of stock preset, and system stock themes.
+        // Reject bundled stock presets (including uppercase variants), user override of stock
+        // preset, and system stock themes.
         assert!(hub.remove_user_theme("tokyo-night").is_err());
         assert!(hub.remove_user_theme("nord").is_err());
+        assert!(hub.remove_user_theme("NORD").is_err());
         assert!(user_themes.join("nord.toml").exists());
         assert!(hub.remove_user_theme("distro-stock").is_err());
         assert!(sys_themes.join("distro-stock.toml").exists());
 
-        // Reject active persisted user theme (both normally and while previewing another theme).
+        // Reject active persisted user theme (including mixed-case/underscore variants, both
+        // normally and while previewing another theme).
         assert!(hub.remove_user_theme("active-custom").is_err());
+        assert!(hub.remove_user_theme("Active_Custom").is_err());
         let _ = hub
             .preview_theme_preset(Some("removable-custom"))
             .expect("preview removable-custom");
@@ -1669,5 +1845,134 @@ mod tests {
             !hub.available_themes()
                 .contains(&"removable-custom".to_owned())
         );
+    }
+
+    #[test]
+    fn security_edge_cases_symlink_spoofing_traversal_and_duplicate_slugs() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = crate::ServicePaths::in_dir(dir.path());
+        let user_themes = dir.path().join("config/themes");
+        let wallpapers_root = dir.path().join("config/wallpapers");
+        fs::create_dir_all(&user_themes).expect("mkdir user themes");
+        fs::create_dir_all(&wallpapers_root).expect("mkdir wallpapers");
+
+        // 1. Internal symlink inside `user_themes_dir`: `alias.toml -> real.toml` must report
+        // `deletable == false` and be rejected by `remove_user_theme`.
+        let real_theme = user_themes.join("real-theme.toml");
+        let alias_theme = user_themes.join("alias-theme.toml");
+        fs::write(&real_theme, "[surface]\naccent = \"#11aa77\"\n").expect("write real");
+        symlink(&real_theme, &alias_theme).expect("symlink alias -> real");
+
+        // 2. Traversal filename `...toml` (stem `..`) + decoy `.png` in parent `config/` dir.
+        fs::write(
+            dir.path().join("config/decoy.png"),
+            b"not-a-theme-wallpaper",
+        )
+        .expect("write parent decoy");
+        fs::write(
+            user_themes.join("...toml"),
+            "[surface]\naccent = \"#ff0000\"\n",
+        )
+        .expect("write dotdot toml");
+
+        // 3. Symlinked explicit wallpaper spoofing `.png` extension -> non-image secret file, plus
+        // relative explicit wallpaper path.
+        let secret_txt = dir.path().join("secret.txt");
+        fs::write(&secret_txt, b"top-secret-contents").expect("write secret");
+        let spoof_png = dir.path().join("evil.png");
+        symlink(&secret_txt, &spoof_png).expect("symlink evil.png -> secret.txt");
+        fs::write(
+            user_themes.join("spoof-explicit.toml"),
+            format!(
+                "wallpaper = \"{}\"\n[surface]\naccent = \"#223344\"\n",
+                spoof_png.display()
+            ),
+        )
+        .expect("write spoof-explicit");
+        fs::write(
+            user_themes.join("relative-explicit.toml"),
+            "wallpaper = \"relative/pic.png\"\n[surface]\naccent = \"#334455\"\n",
+        )
+        .expect("write relative-explicit");
+
+        // 4. Symlink inside `<wallpapers_root>/<slug>/` spoofing extension or escaping root.
+        let spoof_dir = wallpapers_root.join("spoof-dir");
+        fs::create_dir_all(&spoof_dir).expect("mkdir spoof-dir");
+        symlink(&secret_txt, spoof_dir.join("01-spoof.png")).expect("symlink 01-spoof.png");
+        let outside_png = dir.path().join("outside.png");
+        fs::write(&outside_png, b"outside-image").expect("write outside.png");
+        symlink(&outside_png, spoof_dir.join("02-escape.png")).expect("symlink 02-escape.png");
+        fs::write(
+            user_themes.join("spoof-dir.toml"),
+            "[surface]\naccent = \"#445566\"\n",
+        )
+        .expect("write spoof-dir");
+
+        // 5. Duplicate normalized user theme files (`sunset-glow.toml` + `sunset_glow.toml`).
+        let dup_hyphen = user_themes.join("sunset-glow.toml");
+        let dup_underscore = user_themes.join("sunset_glow.toml");
+        fs::write(&dup_hyphen, "[surface]\naccent = \"#ff9944\"\n").expect("write hyphen");
+        fs::write(&dup_underscore, "[surface]\naccent = \"#ffaa55\"\n").expect("write underscore");
+
+        let hub = crate::ServiceHub::with_paths(paths);
+        let entries = hub.list_theme_entries();
+
+        // Internal symlink is NOT deletable and is rejected by `remove_user_theme`.
+        let alias_entry = entries
+            .iter()
+            .find(|e| e.slug == "alias-theme")
+            .expect("alias-theme entry");
+        assert!(!alias_entry.deletable);
+        assert!(hub.remove_user_theme("alias-theme").is_err());
+        assert!(alias_theme.symlink_metadata().is_ok());
+        assert!(real_theme.exists());
+
+        // `...toml` (`slug == ".."`) cannot traverse into parent wallpaper dir and is not deletable.
+        if let Some(dotdot) = entries.iter().find(|e| e.slug == "..") {
+            assert!(!dotdot.deletable);
+            assert_eq!(dotdot.background_count, 0);
+            assert!(dotdot.preview_path.is_none());
+            assert!(dotdot.preview_file_size.is_none());
+        }
+
+        // Spoofed/relative explicit wallpapers and escaping themed-dir symlinks are all ignored.
+        for slug in ["spoof-explicit", "relative-explicit", "spoof-dir"] {
+            let entry = entries
+                .iter()
+                .find(|e| e.slug == slug)
+                .expect("spoof test entry");
+            assert_eq!(
+                entry.background_count, 0,
+                "expected 0 wallpapers for {slug}"
+            );
+            assert!(
+                entry.preview_path.is_none(),
+                "expected no preview_path for {slug}"
+            );
+            assert!(
+                entry.preview_file_size.is_none(),
+                "expected no preview_file_size for {slug}"
+            );
+        }
+
+        // Slug validation rejects leading underscore and embedded/leading control characters.
+        assert!(validate_theme_slug("_leading").is_err());
+        assert!(validate_theme_slug("\nfoo\r").is_err());
+        assert!(hub.preview_theme_preset(Some("_leading")).is_err());
+        assert!(hub.preview_theme_preset(Some("\nfoo\r")).is_err());
+
+        // Removing a duplicate normalized user theme removes ALL matching `.toml` files cleanly.
+        hub.remove_user_theme("sunset-glow")
+            .expect("remove duplicate normalized user theme");
+        assert!(!dup_hyphen.exists());
+        assert!(!dup_underscore.exists());
+        assert!(
+            !hub.list_theme_entries()
+                .iter()
+                .any(|e| e.slug == "sunset-glow")
+        );
+        assert!(!hub.available_themes().contains(&"sunset-glow".to_owned()));
     }
 }
