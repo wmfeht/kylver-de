@@ -3188,7 +3188,16 @@ pub fn monitor_arrangement_canvas(
             (card_surface(look), 1.0, control_border(look))
         };
 
-        let res_label = format!("{}×{}", output.width, output.height);
+        let res_label = if output.refresh_mhz > 0 {
+            format!(
+                "{}×{} · {}",
+                output.width,
+                output.height,
+                crate::pages::displays::format_refresh_label(output.refresh_mhz)
+            )
+        } else {
+            format!("{}×{}", output.width, output.height)
+        };
         let name_drag = output.name.clone();
         let name_click = output.name.clone();
         let name_key = output.name.clone();

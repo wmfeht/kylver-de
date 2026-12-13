@@ -3593,7 +3593,7 @@ fn default_fixture_displays() -> DisplaysSnapshot {
         name: "DP-1".to_owned(),
         width: 3840,
         height: 2160,
-        refresh_mhz: 144_000,
+        refresh_mhz: 240_000,
         scale_120: 180,
         focused: false,
         x: 1707,
@@ -3611,7 +3611,17 @@ fn default_fixture_displays() -> DisplaysSnapshot {
             OutputModeSummary {
                 width: 3840,
                 height: 2160,
+                refresh_mhz: 240_000,
+            },
+            OutputModeSummary {
+                width: 3840,
+                height: 2160,
                 refresh_mhz: 144_000,
+            },
+            OutputModeSummary {
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 120_000,
             },
             OutputModeSummary {
                 width: 3840,
@@ -3622,6 +3632,11 @@ fn default_fixture_displays() -> DisplaysSnapshot {
                 width: 2560,
                 height: 1440,
                 refresh_mhz: 144_000,
+            },
+            OutputModeSummary {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 60_000,
             },
         ],
         enabled: true,

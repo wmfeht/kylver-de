@@ -77,7 +77,7 @@ use smithay::{
             Device as BasicDrmDevice, DriverCapability,
             buffer::Buffer as DrmBuffer,
             control::{
-                Device as ControlDevice, Mode, ModeTypeFlags, connector, crtc,
+                Device as ControlDevice, Mode, ModeFlags, ModeTypeFlags, connector, crtc,
                 dumbbuffer::DumbBuffer, framebuffer, plane, property,
             },
         },
@@ -220,17 +220,13 @@ impl DiscoveredConnector {
     }
 
     fn mode_summaries(&self) -> Vec<OutputModeSummary> {
-        self.available_modes
+        let candidates: Vec<DrmModeCandidate> = self
+            .available_modes
             .iter()
-            .map(|m| {
-                let (w, h) = m.size();
-                OutputModeSummary {
-                    width: u32::from(w),
-                    height: u32::from(h),
-                    refresh_mhz: u32::try_from(mode_refresh_mhz(m).max(1_000)).unwrap_or(60_000),
-                }
-            })
-            .collect()
+            .map(DrmModeCandidate::from_drm_mode)
+            .collect();
+        let preferred = DrmModeCandidate::from_drm_mode(&self.preferred_mode);
+        build_mode_summaries(&candidates, preferred)
     }
 }
 
@@ -3382,12 +3378,34 @@ fn resolve_connector_mode_and_scale(
     disc: &DiscoveredConnector,
     saved_cfg: Option<&SavedMonitorConfig>,
 ) -> (Mode, u32, u8) {
-    let mode = saved_cfg
-        .and_then(|saved| {
-            let (sw, sh) = saved.width.zip(saved.height)?;
-            find_matching_drm_mode(&disc.available_modes, sw, sh, saved.refresh_mhz)
-        })
-        .unwrap_or(disc.preferred_mode);
+    let candidates: Vec<DrmModeCandidate> = disc
+        .available_modes
+        .iter()
+        .map(DrmModeCandidate::from_drm_mode)
+        .collect();
+    let mode = if let Some(preferred_idx) = disc
+        .available_modes
+        .iter()
+        .position(|m| *m == disc.preferred_mode)
+    {
+        let resolved_idx = resolve_mode_index_with_saved(&candidates, preferred_idx, saved_cfg);
+        disc.available_modes
+            .get(resolved_idx)
+            .copied()
+            .unwrap_or(disc.preferred_mode)
+    } else {
+        saved_cfg
+            .and_then(|saved| {
+                let (sw, sh) = saved.width.zip(saved.height).or_else(|| {
+                    saved.refresh_mhz.map(|_| {
+                        let (pw, ph) = disc.preferred_mode.size();
+                        (u32::from(pw), u32::from(ph))
+                    })
+                })?;
+                find_matching_drm_mode(&disc.available_modes, sw, sh, saved.refresh_mhz)
+            })
+            .unwrap_or(disc.preferred_mode)
+    };
     let scale_120 = saved_cfg
         .and_then(|c| c.scale_120)
         .filter(|&s| (60..=480).contains(&s))
@@ -8476,29 +8494,266 @@ fn discover_connected_outputs(
     Ok(discovered)
 }
 
-fn select_best_mode(modes: &[Mode]) -> Option<Mode> {
-    if let Some(preferred) = modes
-        .iter()
-        .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-    {
-        return Some(*preferred);
+/// Pure DRM display mode descriptor consumed by default mode selection, `monitors.toml`
+/// matching, and deduplicated `OutputModeSummary` generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrmModeCandidate {
+    width: u16,
+    height: u16,
+    refresh_mhz: i32,
+    preferred: bool,
+    interlaced: bool,
+}
+
+impl DrmModeCandidate {
+    fn from_drm_mode(mode: &Mode) -> Self {
+        let (width, height) = mode.size();
+        Self {
+            width,
+            height,
+            refresh_mhz: mode_refresh_mhz(mode),
+            preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
+            interlaced: mode.flags().contains(ModeFlags::INTERLACE),
+        }
+    }
+}
+
+fn compute_mode_refresh_mhz(
+    clock_khz: u32,
+    htotal: u16,
+    vtotal: u16,
+    vscan: u16,
+    vrefresh: u32,
+    interlaced: bool,
+    doublescan: bool,
+) -> i32 {
+    let htotal = u64::from(htotal);
+    let vtotal = u64::from(vtotal);
+    let clock_khz = u64::from(clock_khz);
+    if htotal > 0 && vtotal > 0 && clock_khz > 0 {
+        let denom = htotal * vtotal;
+        let mut refresh = (clock_khz * 1_000_000 + denom / 2) / denom;
+        if interlaced {
+            refresh = refresh.saturating_mul(2);
+        }
+        if doublescan {
+            refresh /= 2;
+        }
+        if vscan > 1 {
+            refresh /= u64::from(vscan);
+        }
+        refresh.clamp(1_000, i32::MAX as u64) as i32
+    } else {
+        i32::try_from(vrefresh)
+            .unwrap_or(60)
+            .max(1)
+            .saturating_mul(1_000)
+    }
+}
+
+fn select_best_mode_index(modes: &[DrmModeCandidate]) -> Option<usize> {
+    if modes.is_empty() {
+        return None;
     }
 
-    modes.iter().copied().max_by_key(|m| {
-        let (w, h) = m.size();
-        (u32::from(w) * u32::from(h), m.vrefresh())
-    })
+    let has_non_zero = modes.iter().any(|m| m.width > 0 && m.height > 0);
+    let valid = |m: &&DrmModeCandidate| !has_non_zero || (m.width > 0 && m.height > 0);
+
+    // 1. Determine the connector's native resolution:
+    //    - Prefer the resolution of an EDID `PREFERRED` mode (preferring progressive over
+    //      interlaced, then largest pixel area if multiple PREFERRED entries exist).
+    //    - Fall back to the highest-resolution progressive mode (or highest-resolution mode
+    //      overall when only interlaced modes exist) if EDID flags no PREFERRED mode.
+    let native_size = modes
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| valid(m) && m.preferred)
+        .max_by_key(|&(idx, m)| {
+            (
+                !m.interlaced,
+                u64::from(m.width) * u64::from(m.height),
+                m.width,
+                m.height,
+                m.refresh_mhz,
+                std::cmp::Reverse(idx),
+            )
+        })
+        .or_else(|| {
+            modes
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| valid(m))
+                .max_by_key(|&(idx, m)| {
+                    (
+                        !m.interlaced,
+                        u64::from(m.width) * u64::from(m.height),
+                        m.width,
+                        m.height,
+                        m.refresh_mhz,
+                        std::cmp::Reverse(idx),
+                    )
+                })
+        })
+        .map(|(_, m)| (m.width, m.height))?;
+
+    // 2. Among all modes at the native resolution, prefer progressive scanout and the highest
+    //    vertical refresh rate (e.g. 240 Hz > 144 Hz > 120 Hz > 60 Hz), breaking exact ties by
+    //    EDID PREFERRED flag and original DRM mode order.
+    modes
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| (m.width, m.height) == native_size)
+        .max_by_key(|&(idx, m)| {
+            (
+                !m.interlaced,
+                m.refresh_mhz,
+                m.preferred,
+                std::cmp::Reverse(idx),
+            )
+        })
+        .map(|(idx, _)| idx)
+}
+
+fn select_matching_mode_index(
+    modes: &[DrmModeCandidate],
+    width: u32,
+    height: u32,
+    refresh_mhz: Option<u32>,
+) -> Option<usize> {
+    let matching: Vec<(usize, &DrmModeCandidate)> = modes
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| u32::from(m.width) == width && u32::from(m.height) == height)
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+
+    // Prefer progressive scanout whenever any progressive mode exists at the requested resolution.
+    let has_progressive = matching.iter().any(|(_, m)| !m.interlaced);
+    let eligible = matching
+        .into_iter()
+        .filter(|(_, m)| !has_progressive || !m.interlaced);
+
+    if let Some(target_mhz) = refresh_mhz {
+        let target = i64::from(target_mhz);
+        eligible
+            .min_by_key(|&(idx, m)| ((i64::from(m.refresh_mhz) - target).abs(), !m.preferred, idx))
+            .map(|(idx, _)| idx)
+    } else {
+        eligible
+            .max_by_key(|&(idx, m)| (m.refresh_mhz, m.preferred, std::cmp::Reverse(idx)))
+            .map(|(idx, _)| idx)
+    }
+}
+
+fn resolve_mode_index_with_saved(
+    modes: &[DrmModeCandidate],
+    preferred_idx: usize,
+    saved_cfg: Option<&SavedMonitorConfig>,
+) -> usize {
+    let Some(saved) = saved_cfg else {
+        return preferred_idx;
+    };
+
+    if let Some((sw, sh)) = saved.width.zip(saved.height)
+        && let Some(idx) = select_matching_mode_index(modes, sw, sh, saved.refresh_mhz)
+    {
+        return idx;
+    }
+
+    if saved.width.is_none()
+        && saved.height.is_none()
+        && let Some(target_refresh) = saved.refresh_mhz
+        && let Some(pref) = modes.get(preferred_idx)
+        && let Some(idx) = select_matching_mode_index(
+            modes,
+            u32::from(pref.width),
+            u32::from(pref.height),
+            Some(target_refresh),
+        )
+    {
+        return idx;
+    }
+
+    preferred_idx
+}
+
+fn build_mode_summaries(
+    candidates: &[DrmModeCandidate],
+    preferred: DrmModeCandidate,
+) -> Vec<OutputModeSummary> {
+    let progressive_resolutions: HashSet<(u16, u16)> = candidates
+        .iter()
+        .filter(|m| m.width > 0 && m.height > 0 && !m.interlaced)
+        .map(|m| (m.width, m.height))
+        .collect();
+
+    let mut seen: HashSet<(u32, u32, u32)> = HashSet::with_capacity(candidates.len());
+    let mut summaries = Vec::with_capacity(candidates.len());
+
+    for candidate in candidates {
+        if candidate.width == 0 || candidate.height == 0 {
+            continue;
+        }
+        if candidate.interlaced
+            && progressive_resolutions.contains(&(candidate.width, candidate.height))
+        {
+            continue;
+        }
+        let width = u32::from(candidate.width);
+        let height = u32::from(candidate.height);
+        let refresh_mhz = u32::try_from(candidate.refresh_mhz.max(1_000)).unwrap_or(60_000);
+        if seen.insert((width, height, refresh_mhz)) {
+            summaries.push(OutputModeSummary {
+                width,
+                height,
+                refresh_mhz,
+            });
+        }
+    }
+
+    let native_w = u32::from(preferred.width);
+    let native_h = u32::from(preferred.height);
+    let preferred_refresh = u32::try_from(preferred.refresh_mhz.max(1_000)).unwrap_or(60_000);
+
+    summaries.sort_by(|a, b| {
+        let a_native = a.width == native_w && a.height == native_h;
+        let b_native = b.width == native_w && b.height == native_h;
+        let a_pref = a_native && a.refresh_mhz == preferred_refresh;
+        let b_pref = b_native && b.refresh_mhz == preferred_refresh;
+        let area_a = u64::from(a.width) * u64::from(a.height);
+        let area_b = u64::from(b.width) * u64::from(b.height);
+
+        b_native
+            .cmp(&a_native)
+            .then_with(|| b_pref.cmp(&a_pref))
+            .then_with(|| area_b.cmp(&area_a))
+            .then_with(|| b.width.cmp(&a.width))
+            .then_with(|| b.height.cmp(&a.height))
+            .then_with(|| b.refresh_mhz.cmp(&a.refresh_mhz))
+    });
+
+    summaries
+}
+
+fn select_best_mode(modes: &[Mode]) -> Option<Mode> {
+    let candidates: Vec<DrmModeCandidate> =
+        modes.iter().map(DrmModeCandidate::from_drm_mode).collect();
+    select_best_mode_index(&candidates).and_then(|idx| modes.get(idx).copied())
 }
 
 fn mode_refresh_mhz(mode: &Mode) -> i32 {
-    let htotal = u64::from(mode.hsync().2);
-    let vtotal = u64::from(mode.vsync().2);
-    let clock_khz = u64::from(mode.clock());
-    if htotal > 0 && vtotal > 0 && clock_khz > 0 {
-        ((clock_khz * 1_000_000) / (htotal * vtotal)).clamp(1_000, i32::MAX as u64) as i32
-    } else {
-        i32::try_from(mode.vrefresh()).unwrap_or(60).max(1) * 1_000
-    }
+    let flags = mode.flags();
+    compute_mode_refresh_mhz(
+        mode.clock(),
+        mode.hsync().2,
+        mode.vsync().2,
+        mode.vscan(),
+        mode.vrefresh(),
+        flags.contains(ModeFlags::INTERLACE),
+        flags.contains(ModeFlags::DBLSCAN),
+    )
 }
 
 fn find_matching_drm_mode(
@@ -8507,25 +8762,10 @@ fn find_matching_drm_mode(
     height: u32,
     refresh_mhz: Option<u32>,
 ) -> Option<Mode> {
-    let matching: Vec<Mode> = modes
-        .iter()
-        .copied()
-        .filter(|m| {
-            let (w, h) = m.size();
-            u32::from(w) == width && u32::from(h) == height
-        })
-        .collect();
-    if matching.is_empty() {
-        return None;
-    }
-    if let Some(target_mhz) = refresh_mhz {
-        let target = i64::from(target_mhz);
-        matching
-            .into_iter()
-            .min_by_key(|m| (i64::from(mode_refresh_mhz(m)) - target).abs())
-    } else {
-        matching.into_iter().max_by_key(mode_refresh_mhz)
-    }
+    let candidates: Vec<DrmModeCandidate> =
+        modes.iter().map(DrmModeCandidate::from_drm_mode).collect();
+    select_matching_mode_index(&candidates, width, height, refresh_mhz)
+        .and_then(|idx| modes.get(idx).copied())
 }
 
 /// Pure snapshot of a managed output slot inspected by [`plan_drm_output_change_dispatch`].
@@ -11921,6 +12161,287 @@ mod tests {
         assert!(
             surface_tree_has_frame_callbacks(popup_surface.wl_surface()),
             "locked send_visible_frame_callbacks_for_output must NOT signal IME popup frame callbacks"
+        );
+    }
+
+    fn mode_cand(
+        width: u16,
+        height: u16,
+        refresh_mhz: i32,
+        preferred: bool,
+        interlaced: bool,
+    ) -> super::DrmModeCandidate {
+        super::DrmModeCandidate {
+            width,
+            height,
+            refresh_mhz,
+            preferred,
+            interlaced,
+        }
+    }
+
+    #[test]
+    fn select_best_mode_prefers_highest_refresh_at_native_resolution() {
+        use super::select_best_mode_index;
+
+        // Monitor advertises 4K@60Hz as EDID PREFERRED alongside 4K@144Hz, 4K@240Hz,
+        // and a lower-res 1080p@360Hz mode: must pick native 4K@240Hz.
+        let modes = vec![
+            mode_cand(3840, 2160, 60_000, true, false),
+            mode_cand(3840, 2160, 120_000, false, false),
+            mode_cand(3840, 2160, 144_000, false, false),
+            mode_cand(3840, 2160, 240_000, false, false),
+            mode_cand(2560, 1440, 300_000, false, false),
+            mode_cand(1920, 1080, 360_000, false, false),
+        ];
+        assert_eq!(select_best_mode_index(&modes), Some(3));
+
+        // Native 1440p monitor whose EDID also exposes a downscaled 4K@30Hz HDMI mode:
+        // must stick to native EDID PREFERRED resolution (2560x1440) and pick 240Hz there.
+        let native_1440p = vec![
+            mode_cand(3840, 2160, 30_000, false, false),
+            mode_cand(2560, 1440, 60_000, true, false),
+            mode_cand(2560, 1440, 144_000, false, false),
+            mode_cand(2560, 1440, 240_000, false, false),
+            mode_cand(1920, 1080, 360_000, false, false),
+        ];
+        assert_eq!(select_best_mode_index(&native_1440p), Some(3));
+
+        assert_eq!(select_best_mode_index(&[]), None);
+    }
+
+    #[test]
+    fn select_best_mode_prefers_progressive_over_interlaced_and_handles_missing_preferred() {
+        use super::select_best_mode_index;
+
+        // Interlaced 120Hz must NOT override progressive 60Hz at native resolution.
+        let interlaced_high = vec![
+            mode_cand(1920, 1080, 60_000, true, false),
+            mode_cand(1920, 1080, 120_000, false, true),
+        ];
+        assert_eq!(select_best_mode_index(&interlaced_high), Some(0));
+
+        // Even if EDID flagged an interlaced mode PREFERRED, progressive at native resolution wins.
+        let preferred_interlaced = vec![
+            mode_cand(1920, 1080, 60_000, true, true),
+            mode_cand(1920, 1080, 144_000, false, false),
+        ];
+        assert_eq!(select_best_mode_index(&preferred_interlaced), Some(1));
+
+        // No PREFERRED flag at all: pick highest progressive resolution, then highest refresh.
+        // An interlaced 4K mode must not beat progressive 1440p, and lower-res 1080p@240Hz
+        // must not override 1440p@165Hz.
+        let no_preferred = vec![
+            mode_cand(1920, 1080, 240_000, false, false),
+            mode_cand(2560, 1440, 60_000, false, false),
+            mode_cand(2560, 1440, 165_000, false, false),
+            mode_cand(3840, 2160, 60_000, false, true),
+        ];
+        assert_eq!(select_best_mode_index(&no_preferred), Some(2));
+
+        // Interlaced-only connector still selects highest resolution + refresh cleanly.
+        let interlaced_only = vec![
+            mode_cand(1280, 720, 60_000, false, true),
+            mode_cand(1920, 1080, 50_000, false, true),
+            mode_cand(1920, 1080, 60_000, false, true),
+        ];
+        assert_eq!(select_best_mode_index(&interlaced_only), Some(2));
+
+        // Exact tie at native resolution + refresh prefers the EDID PREFERRED timing.
+        let tie_prefers_preferred = vec![
+            mode_cand(3840, 2160, 144_000, false, false),
+            mode_cand(3840, 2160, 144_000, true, false),
+        ];
+        assert_eq!(select_best_mode_index(&tie_prefers_preferred), Some(1));
+    }
+
+    #[test]
+    fn resolve_mode_with_saved_respects_monitors_toml_override_and_defaults_to_high_refresh() {
+        use super::{resolve_mode_index_with_saved, select_best_mode_index};
+        use crate::monitors::SavedMonitorConfig;
+
+        let modes = vec![
+            mode_cand(3840, 2160, 60_000, true, false),   // 0
+            mode_cand(3840, 2160, 120_000, false, false), // 1
+            mode_cand(3840, 2160, 144_000, false, false), // 2
+            mode_cand(3840, 2160, 240_000, false, false), // 3 (default preferred)
+            mode_cand(2560, 1440, 60_000, false, false),  // 4
+            mode_cand(2560, 1440, 144_000, false, false), // 5
+            mode_cand(2560, 1440, 240_000, false, true),  // 6 (interlaced)
+        ];
+        let preferred_idx = select_best_mode_index(&modes).expect("preferred mode");
+        assert_eq!(preferred_idx, 3);
+
+        // No monitors.toml entry -> native 4K@240Hz.
+        assert_eq!(
+            resolve_mode_index_with_saved(&modes, preferred_idx, None),
+            3
+        );
+
+        // monitors.toml entry with only scale/position -> still defaults to native 4K@240Hz.
+        let layout_only = SavedMonitorConfig {
+            name: "DP-1".to_owned(),
+            scale_120: Some(180),
+            x: Some(0),
+            y: Some(0),
+            ..SavedMonitorConfig::default()
+        };
+        assert_eq!(
+            resolve_mode_index_with_saved(&modes, preferred_idx, Some(&layout_only)),
+            3
+        );
+
+        // Explicit monitors.toml override to 4K@60Hz MUST win over 4K@240Hz default.
+        let explicit_60hz = SavedMonitorConfig {
+            name: "DP-1".to_owned(),
+            width: Some(3840),
+            height: Some(2160),
+            refresh_mhz: Some(60_000),
+            ..SavedMonitorConfig::default()
+        };
+        assert_eq!(
+            resolve_mode_index_with_saved(&modes, preferred_idx, Some(&explicit_60hz)),
+            0
+        );
+
+        // Explicit monitors.toml override to 1440p without refresh picks highest progressive (144Hz,
+        // NOT interlaced 240Hz).
+        let explicit_1440p = SavedMonitorConfig {
+            name: "DP-1".to_owned(),
+            width: Some(2560),
+            height: Some(1440),
+            refresh_mhz: None,
+            ..SavedMonitorConfig::default()
+        };
+        assert_eq!(
+            resolve_mode_index_with_saved(&modes, preferred_idx, Some(&explicit_1440p)),
+            5
+        );
+
+        // Explicit monitors.toml refresh-only override applies at native resolution.
+        let explicit_refresh_only = SavedMonitorConfig {
+            name: "DP-1".to_owned(),
+            refresh_mhz: Some(120_000),
+            ..SavedMonitorConfig::default()
+        };
+        assert_eq!(
+            resolve_mode_index_with_saved(&modes, preferred_idx, Some(&explicit_refresh_only)),
+            1
+        );
+
+        // Unavailable saved resolution gracefully falls back to native 4K@240Hz.
+        let stale_mode = SavedMonitorConfig {
+            name: "DP-1".to_owned(),
+            width: Some(5120),
+            height: Some(2880),
+            refresh_mhz: Some(60_000),
+            ..SavedMonitorConfig::default()
+        };
+        assert_eq!(
+            resolve_mode_index_with_saved(&modes, preferred_idx, Some(&stale_mode)),
+            3
+        );
+    }
+
+    #[test]
+    fn build_mode_summaries_deduplicates_drops_shadowed_interlaced_and_orders_native_first() {
+        use kylver_protocol::ipc::OutputModeSummary;
+
+        use super::{build_mode_summaries, select_best_mode_index};
+
+        let modes = vec![
+            mode_cand(3840, 2160, 60_000, true, false),
+            mode_cand(3840, 2160, 144_000, false, false),
+            mode_cand(3840, 2160, 240_000, false, false),
+            mode_cand(3840, 2160, 144_000, false, false), // exact duplicate
+            mode_cand(3840, 2160, 120_000, false, false),
+            mode_cand(1920, 1080, 60_000, false, true), // shadowed by progressive 1080p
+            mode_cand(1920, 1080, 120_000, false, true), // shadowed by progressive 1080p
+            mode_cand(1920, 1080, 60_000, false, false),
+            mode_cand(1920, 1080, 240_000, false, false),
+            mode_cand(720, 480, 60_000, false, true), // interlaced-only resolution retained
+        ];
+        let best = modes[select_best_mode_index(&modes).expect("best mode")];
+        let summaries = build_mode_summaries(&modes, best);
+
+        assert_eq!(
+            summaries,
+            vec![
+                OutputModeSummary {
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz: 240_000,
+                },
+                OutputModeSummary {
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz: 144_000,
+                },
+                OutputModeSummary {
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz: 120_000,
+                },
+                OutputModeSummary {
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz: 60_000,
+                },
+                OutputModeSummary {
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 240_000,
+                },
+                OutputModeSummary {
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                },
+                OutputModeSummary {
+                    width: 720,
+                    height: 480,
+                    refresh_mhz: 60_000,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn compute_mode_refresh_mhz_handles_exact_ntsc_high_refresh_interlace_and_fallback() {
+        use super::compute_mode_refresh_mhz;
+
+        // 1920x1080 @ 60.000 Hz CEA-861 timing.
+        assert_eq!(
+            compute_mode_refresh_mhz(148_500, 2200, 1125, 0, 60, false, false),
+            60_000
+        );
+        // 1920x1080 @ 59.940 Hz NTSC timing.
+        assert_eq!(
+            compute_mode_refresh_mhz(148_352, 2200, 1125, 0, 60, false, false),
+            59_940
+        );
+        // 3840x2160 @ 240.000 Hz timing.
+        assert_eq!(
+            compute_mode_refresh_mhz(2_112_000, 4000, 2200, 0, 240, false, false),
+            240_000
+        );
+        // Interlaced timing doubles field rate; doublescan halves; vscan divides.
+        assert_eq!(
+            compute_mode_refresh_mhz(74_250, 2200, 1125, 0, 60, true, false),
+            60_000
+        );
+        assert_eq!(
+            compute_mode_refresh_mhz(148_500, 2200, 1125, 0, 30, false, true),
+            30_000
+        );
+        assert_eq!(
+            compute_mode_refresh_mhz(148_500, 2200, 1125, 2, 30, false, false),
+            30_000
+        );
+        // Zero clock falls back to vrefresh * 1000.
+        assert_eq!(
+            compute_mode_refresh_mhz(0, 0, 0, 0, 144, false, false),
+            144_000
         );
     }
 }

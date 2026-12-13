@@ -22,7 +22,7 @@ use crate::host::NightLightSettings;
 use crate::state::{DisplayRevertPending, SettingsState};
 
 /// Searchable keywords for global settings search across the Displays & Color page.
-pub const SEARCH_KEYWORDS: &str = "displays display monitors monitor arrangement position align snap left right top center resolution refresh rate hz scale scaling rotation transform orientation mirror duplicate brightness backlight ddc internal external night light color temperature kelvin warm amber schedule sunset sunrise custom manual ctm";
+pub const SEARCH_KEYWORDS: &str = "displays display monitors monitor arrangement position align snap left right top center resolution refresh rate hz high refresh 120hz 144hz 240hz scale scaling rotation transform orientation mirror duplicate brightness backlight ddc internal external night light color temperature kelvin warm amber schedule sunset sunrise custom manual ctm";
 
 /// Quick-pick fractional scale presets (`scale_120`, label) shown above the fine-grained scale
 /// slider.
@@ -39,6 +39,8 @@ const SCALE_MAX_120: u32 = 360;
 const NIGHT_LIGHT_MIN_KELVIN: u32 = 2500;
 const NIGHT_LIGHT_MAX_KELVIN: u32 = 6500;
 const SLIDER_PREVIEW_WIDTH: f32 = 176.0;
+const HIGH_REFRESH_BADGE_THRESHOLD_MHZ: u32 = 119_500;
+const MAX_INLINE_REFRESH_PILLS: usize = 5;
 
 /// Quick alignment action relative to the primary/reference display on the arrangement canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +132,26 @@ fn outputs_match_needle(outputs: &[OutputSummary], needle: &str) -> bool {
     })
 }
 
+/// Formats a refresh rate in millihertz cleanly for display pills and selectors
+/// (e.g. `240_000` → `"240 Hz"`, `144_000` → `"144 Hz"`, `59_940` → `"59.94 Hz"`,
+/// `59_500` → `"59.5 Hz"`, returning `""` when `refresh_mhz == 0`).
+#[must_use]
+pub fn format_refresh_label(refresh_mhz: u32) -> String {
+    if refresh_mhz == 0 {
+        return String::new();
+    }
+    let centi_hz = (u64::from(refresh_mhz) + 5) / 10;
+    let whole = centi_hz / 100;
+    let frac = centi_hz % 100;
+    if frac == 0 {
+        format!("{whole} Hz")
+    } else if frac % 10 == 0 {
+        format!("{whole}.{} Hz", frac / 10)
+    } else {
+        format!("{whole}.{frac:02} Hz")
+    }
+}
+
 /// Formats a physical display mode as `"2560 × 1440 @ 144.0 Hz"` (omitting refresh when `0`).
 #[must_use]
 pub fn format_mode_label(width: u32, height: u32, refresh_mhz: u32) -> String {
@@ -179,6 +201,21 @@ pub fn collect_sorted_modes(output: &OutputSummary) -> Vec<OutputModeSummary> {
     });
 
     modes
+}
+
+/// Collects deduplicated non-zero refresh rates (in millihertz) supported by `output` at the
+/// requested physical resolution `(width, height)`, sorted descending (highest Hz first).
+#[must_use]
+pub fn collect_refresh_rates_for_resolution(
+    output: &OutputSummary,
+    width: u32,
+    height: u32,
+) -> Vec<u32> {
+    collect_sorted_modes(output)
+        .into_iter()
+        .filter(|m| m.width == width && m.height == height && m.refresh_mhz > 0)
+        .map(|m| m.refresh_mhz)
+        .collect()
 }
 
 /// Converts a 1/120th fractional scale numerator (e.g. `150` → `1.25×`) to a floating-point
@@ -833,6 +870,18 @@ fn selected_display_section(
         if selected.focused {
             badges = badges.child(badge_pill(look, "Focused", BadgeTone::Accent));
         }
+        if selected.enabled && selected.refresh_mhz > 0 {
+            let hz_tone = if selected.refresh_mhz >= HIGH_REFRESH_BADGE_THRESHOLD_MHZ {
+                BadgeTone::Accent
+            } else {
+                BadgeTone::Muted
+            };
+            badges = badges.child(badge_pill(
+                look,
+                format_refresh_label(selected.refresh_mhz),
+                hz_tone,
+            ));
+        }
         if !selected.enabled {
             badges = badges.child(badge_pill(look, "Disabled", BadgeTone::Danger));
         } else if let Some(target) = selected
@@ -949,7 +998,9 @@ fn selected_display_section(
         )));
     }
 
-    if matches("displays display monitor resolution refresh rate hz mode") {
+    if matches(
+        "displays display monitor resolution refresh rate hz mode high refresh 120hz 144hz 240hz",
+    ) {
         let modes = collect_sorted_modes(selected);
         let current_label =
             format_mode_label(selected.width, selected.height, selected.refresh_mhz);
@@ -997,6 +1048,93 @@ fn selected_display_section(
             .disabled(!selected.enabled),
             picker,
         )));
+
+        let refresh_rates =
+            collect_refresh_rates_for_resolution(selected, selected.width, selected.height);
+        if !refresh_rates.is_empty() {
+            let disabled_refresh = !selected.enabled;
+            let refresh_control = if refresh_rates.len() == 1 {
+                badge_pill(
+                    look,
+                    format_refresh_label(refresh_rates[0]),
+                    BadgeTone::Muted,
+                )
+            } else if refresh_rates.len() <= MAX_INLINE_REFRESH_PILLS {
+                if disabled_refresh {
+                    let labels: Vec<String> = refresh_rates
+                        .iter()
+                        .map(|&r| format_refresh_label(r))
+                        .collect();
+                    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                    let active_idx = refresh_rates
+                        .iter()
+                        .position(|&r| r == selected.refresh_mhz);
+                    disabled_segmented_preview(look, &label_refs, active_idx)
+                } else {
+                    let choices: Vec<OwnedSegmentChoice> = refresh_rates
+                        .iter()
+                        .map(|&r| {
+                            let target_conn = selected.name.clone();
+                            (
+                                format_refresh_label(r),
+                                selected.refresh_mhz == r,
+                                Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                                    s.update_display_draft(&target_conn, |out| {
+                                        out.refresh_mhz = r;
+                                    });
+                                }) as PickHandler,
+                            )
+                        })
+                        .collect();
+                    segmented_toggles_owned(
+                        look,
+                        &format!("displays-refresh-rate-{}", selected.name),
+                        choices,
+                    )
+                }
+            } else {
+                let current_hz = format_refresh_label(selected.refresh_mhz);
+                let rate_options: Vec<ChoiceOption> = refresh_rates
+                    .iter()
+                    .map(|&r| {
+                        let target_conn = selected.name.clone();
+                        ChoiceOption::new(
+                            format_refresh_label(r),
+                            selected.refresh_mhz == r,
+                            move |s, _| {
+                                s.update_display_draft(&target_conn, |out| {
+                                    out.refresh_mhz = r;
+                                });
+                            },
+                        )
+                    })
+                    .collect();
+                choice_menu(
+                    state,
+                    look,
+                    ChoiceSpec {
+                        id: Cow::Owned(format!("displays-refresh-rate-{}", selected.name)),
+                        title: Cow::Borrowed("Refresh rate"),
+                        current: current_hz,
+                        disabled: disabled_refresh,
+                        options: rate_options,
+                    },
+                    menu_layer,
+                )
+            };
+
+            let desc = format!(
+                "Native refresh rates available at {} \u{00D7} {} (highest refresh rate preferred by default).",
+                selected.width, selected.height
+            );
+            rows.push(Some(option_row(
+                look,
+                RowSpec::new("displays-refresh-rate", "Refresh rate", &desc)
+                    .indented()
+                    .disabled(disabled_refresh),
+                refresh_control,
+            )));
+        }
     }
 
     if matches("displays display monitor scale scaling hidpi dpi fractional percent") {
@@ -2177,5 +2315,182 @@ mod tests {
             .expect("render dirty search page")
             .expect("dirty search frame commits");
         assert!(dirty_meta.instance_count > 20);
+    }
+
+    #[test]
+    fn high_refresh_mode_sorting_deduplication_and_formatting() {
+        assert_eq!(format_refresh_label(240_000), "240 Hz");
+        assert_eq!(format_refresh_label(144_000), "144 Hz");
+        assert_eq!(format_refresh_label(120_000), "120 Hz");
+        assert_eq!(format_refresh_label(60_000), "60 Hz");
+        assert_eq!(format_refresh_label(143_998), "144 Hz");
+        assert_eq!(format_refresh_label(59_500), "59.5 Hz");
+        assert_eq!(format_refresh_label(59_940), "59.94 Hz");
+        assert_eq!(format_refresh_label(239_760), "239.76 Hz");
+        assert_eq!(format_refresh_label(0), "");
+
+        let mut output = make_output("DP-1", 0, 0, 3840, 2160, 180, true);
+        output.refresh_mhz = 240_000;
+        output.available_modes = vec![
+            OutputModeSummary {
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 60_000,
+            },
+            OutputModeSummary {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 360_000,
+            },
+            OutputModeSummary {
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 144_000,
+            },
+            OutputModeSummary {
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 240_000,
+            },
+            OutputModeSummary {
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 144_000, // duplicate
+            },
+            OutputModeSummary {
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 120_000,
+            },
+            OutputModeSummary {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 144_000,
+            },
+            OutputModeSummary {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 240_000,
+            },
+        ];
+
+        let sorted = collect_sorted_modes(&output);
+        let tuples: Vec<(u32, u32, u32)> = sorted
+            .iter()
+            .map(|m| (m.width, m.height, m.refresh_mhz))
+            .collect();
+        assert_eq!(
+            tuples,
+            vec![
+                (3840, 2160, 240_000),
+                (3840, 2160, 144_000),
+                (3840, 2160, 120_000),
+                (3840, 2160, 60_000),
+                (2560, 1440, 240_000),
+                (2560, 1440, 144_000),
+                (1920, 1080, 360_000),
+            ]
+        );
+
+        assert_eq!(
+            collect_refresh_rates_for_resolution(&output, 3840, 2160),
+            vec![240_000, 144_000, 120_000, 60_000]
+        );
+        assert_eq!(
+            collect_refresh_rates_for_resolution(&output, 2560, 1440),
+            vec![240_000, 144_000]
+        );
+        assert_eq!(
+            collect_refresh_rates_for_resolution(&output, 1920, 1080),
+            vec![360_000]
+        );
+    }
+
+    #[test]
+    fn headless_cpu_runtime_surfaces_and_applies_high_refresh_rate_controls() {
+        // 1. Default DP-1 fixture (4 native rates: 240, 144, 120, 60 Hz) renders inline segmented
+        //    refresh pills and applies high-refresh transitions cleanly.
+        let host = Arc::new(InMemorySettingsHost::new());
+        let host_dyn: Arc<dyn KylverSettingsHost> =
+            Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
+        let mut state = SettingsState::new(host_dyn, SettingsPage::Displays);
+        state.select_display("DP-1");
+        assert_eq!(
+            state.selected_display_draft().map(|o| o.refresh_mhz),
+            Some(240_000)
+        );
+
+        let mut rt =
+            CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+                .expect("create high-refresh displays runtime");
+        assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
+        let meta = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("render high-refresh displays page")
+            .expect("initial high-refresh frame commits");
+        assert!(meta.instance_count > 20);
+        assert!(
+            rt.runtime()
+                .find("settings-row-displays-refresh-rate")
+                .is_some()
+        );
+        for idx in 0..4 {
+            assert!(
+                rt.runtime()
+                    .find(&format!("displays-refresh-rate-DP-1-{idx}"))
+                    .is_some(),
+                "expected segmented refresh button {idx} for DP-1 (240/144/120/60 Hz)"
+            );
+        }
+
+        // Stage switch from 240 Hz -> 144 Hz and apply cleanly.
+        let _ = rt.update_state(|s, _| {
+            s.update_display_draft("DP-1", |out| out.refresh_mhz = 144_000);
+            assert!(s.display_draft_has_changes());
+            s.apply_display_draft();
+            s.keep_display_changes();
+            true
+        });
+        let applied = host
+            .load_displays()
+            .outputs
+            .into_iter()
+            .find(|o| o.name == "DP-1")
+            .expect("DP-1 after applying 144 Hz");
+        assert_eq!(applied.refresh_mhz, 144_000);
+
+        // 2. Output with > 5 refresh rates at native resolution switches cleanly to a choice menu.
+        let many_host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut many_state = SettingsState::new(many_host, SettingsPage::Displays);
+        many_state.select_display("DP-1");
+        many_state.update_display_draft("DP-1", |out| {
+            out.available_modes = [240_000, 165_000, 144_000, 120_000, 100_000, 60_000]
+                .into_iter()
+                .map(|refresh_mhz| OutputModeSummary {
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz,
+                })
+                .collect();
+        });
+        let mut rt_many = CpuPanelRuntime::new(
+            APP_ID,
+            many_state,
+            view,
+            (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+            1.0,
+        )
+        .expect("create many-refresh displays runtime");
+        let many_meta = rt_many
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("render many-refresh displays page")
+            .expect("many-refresh frame commits");
+        assert!(many_meta.instance_count > 20);
+        assert!(
+            rt_many
+                .runtime()
+                .find("settings-choice-displays-refresh-rate-DP-1-toggle")
+                .is_some()
+        );
     }
 }
