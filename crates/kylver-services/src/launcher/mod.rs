@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use kylver_protocol::ipc::WindowSummary;
 
+use crate::config::LauncherConfig;
 use crate::icon_lookup::XdgIconCache;
 use crate::theme::bundled_preset_names;
 
@@ -52,8 +53,11 @@ pub use recent::{
 };
 pub use routes::{ResolvedRoute, build_kylver_menu_tree, parse_route_input, resolve_route};
 pub use search::{
-    build_display_rows, fuzzy_subsequence_score, leaf_id_for, matches_query, name_search_text,
-    search_launcher, search_score, searchable_token,
+    MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuTreeProvider, OPEN_WINDOW_PROVIDER_ID,
+    OPEN_WINDOW_PROVIDER_PRIORITY, OpenWindowProvider, RECENT_FILE_PROVIDER_ID,
+    RECENT_FILE_PROVIDER_PRIORITY, RecentFileProvider, build_display_rows, built_in_registry,
+    fuzzy_subsequence_score, leaf_id_for, matches_query, name_search_text, search_launcher,
+    search_score, searchable_token,
 };
 
 /// Immutable reactive snapshot of launcher data maintained inside [`crate::ShellSnapshot`].
@@ -69,6 +73,10 @@ pub struct LauncherSnapshot {
     pub pins: PinStore,
     /// Built-in Kylver menu tree populated with apps and bundled theme presets.
     pub menu_tree: MenuTree,
+    /// Persistent MRU history for the `>` command runner (`command-history.json`).
+    pub command_history: CommandHistoryStore,
+    /// Cached deduplicated sorted `$PATH` executable basenames for `>` command completion.
+    pub path_executables: Vec<String>,
 }
 
 impl Default for LauncherSnapshot {
@@ -88,6 +96,8 @@ impl LauncherSnapshot {
             recent_files: Vec::new(),
             pins: PinStore::default(),
             menu_tree,
+            command_history: CommandHistoryStore::default(),
+            path_executables: Vec::new(),
         }
     }
 
@@ -140,7 +150,21 @@ impl LauncherSnapshot {
             recent_files,
             pins,
             menu_tree,
+            command_history: CommandHistoryStore::default(),
+            path_executables: Vec::new(),
         }
+    }
+
+    /// Attaches command-runner history and cached `$PATH` executable basenames to this snapshot.
+    #[must_use]
+    pub fn with_command_runner_data(
+        mut self,
+        command_history: CommandHistoryStore,
+        path_executables: Vec<String>,
+    ) -> Self {
+        self.command_history = command_history;
+        self.path_executables = path_executables;
+        self
     }
 
     /// Searches and builds ordered [`DisplayRow`] results for `active_menu` and `query`.
@@ -152,6 +176,40 @@ impl LauncherSnapshot {
         show_open_windows: bool,
     ) -> Vec<DisplayRow> {
         search_launcher(self, active_menu, query, show_open_windows)
+    }
+
+    /// Searches this snapshot through `registry` using the feature flags in `cfg`.
+    ///
+    /// When `query` is empty after trimming, returns clean browse rows for `active_menu`
+    /// (matching [`Self::search`]).
+    #[must_use]
+    pub fn search_with_registry(
+        &self,
+        registry: &ProviderRegistry,
+        active_menu: &str,
+        query: &str,
+        cfg: &LauncherConfig,
+    ) -> Vec<DisplayRow> {
+        if query.trim().is_empty() {
+            return build_display_rows(
+                &self.menu_tree,
+                &self.pins,
+                &self.open_windows,
+                &self.recent_files,
+                active_menu,
+                "",
+                cfg.show_open_windows,
+            );
+        }
+        let ctx = SearchContext::new(
+            self,
+            active_menu,
+            query,
+            cfg.show_open_windows,
+            cfg.enable_calculator,
+            cfg.enable_command_runner,
+        );
+        registry.search(&ctx)
     }
 
     /// Resolves a route string or JSON payload against [`Self::menu_tree`].

@@ -618,6 +618,7 @@ pub fn build_command_runner_rows(
 pub struct CommandRunnerProvider {
     history: Arc<RwLock<CommandHistoryStore>>,
     executables: Arc<RwLock<PathExecutableIndex>>,
+    read_from_snapshot: bool,
 }
 
 impl CommandRunnerProvider {
@@ -627,6 +628,7 @@ impl CommandRunnerProvider {
         Self {
             history: Arc::new(RwLock::new(history)),
             executables: Arc::new(RwLock::new(executables)),
+            read_from_snapshot: false,
         }
     }
 
@@ -643,6 +645,18 @@ impl CommandRunnerProvider {
         Self::new(CommandHistoryStore::load(), PathExecutableIndex::scan_env())
     }
 
+    /// Creates a [`CommandRunnerProvider`] that dynamically reads
+    /// [`crate::launcher::LauncherSnapshot::command_history`] and
+    /// [`crate::launcher::LauncherSnapshot::path_executables`] from each [`SearchContext`].
+    #[must_use]
+    pub fn from_snapshot() -> Self {
+        Self {
+            history: Arc::new(RwLock::new(CommandHistoryStore::default())),
+            executables: Arc::new(RwLock::new(PathExecutableIndex::default())),
+            read_from_snapshot: true,
+        }
+    }
+
     /// Creates a [`CommandRunnerProvider`] sharing external synchronized history and `$PATH`
     /// index handles.
     #[must_use]
@@ -653,6 +667,7 @@ impl CommandRunnerProvider {
         Self {
             history,
             executables,
+            read_from_snapshot: false,
         }
     }
 
@@ -717,6 +732,13 @@ impl SearchProvider for CommandRunnerProvider {
         let Some(body) = parse_command_runner_query(ctx.trimmed_query) else {
             return Vec::new();
         };
+        if self.read_from_snapshot {
+            return build_command_runner_rows(
+                body,
+                &ctx.snapshot.command_history,
+                &ctx.snapshot.path_executables,
+            );
+        }
         let history = self
             .history
             .read()

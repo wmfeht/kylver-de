@@ -1843,6 +1843,7 @@ fn build_launcher_snapshot(comp: &CompositorSnapshot) -> LauncherSnapshot {
         recent_files,
         pins,
         menu_tree,
+        ..LauncherSnapshot::default()
     }
 }
 

@@ -25,6 +25,14 @@ pub enum ResolvedRoute {
         /// Typed action to invoke.
         action_kind: LauncherActionKind,
     },
+    /// Direct redirect to a standalone shell modal (e.g. clipboard history, emoji picker,
+    /// theme picker, wallpaper picker) with optional JSON arguments.
+    ModalRedirect {
+        /// Target modal extension identifier (e.g. `"kylver.clipboard"`).
+        modal_id: String,
+        /// Optional JSON arguments forwarded to the modal (defaults to `{}`).
+        args: Value,
+    },
 }
 
 impl ResolvedRoute {
@@ -38,6 +46,7 @@ impl ResolvedRoute {
                 .last()
                 .map_or_else(|| "builtin:root".to_owned(), |id| format!("submenu:{id}")),
             Self::Action { item_id, .. } => format!("action:{item_id}"),
+            Self::ModalRedirect { modal_id, .. } => format!("modal:{modal_id}"),
         }
     }
 
@@ -46,6 +55,15 @@ impl ResolvedRoute {
     pub fn submenu_id(&self) -> Option<&str> {
         match self {
             Self::Submenu(path) => path.last().map(String::as_str),
+            _ => None,
+        }
+    }
+
+    /// Target modal ID if this resolved route is a [`Self::ModalRedirect`].
+    #[must_use]
+    pub fn modal_id(&self) -> Option<&str> {
+        match self {
+            Self::ModalRedirect { modal_id, .. } => Some(modal_id.as_str()),
             _ => None,
         }
     }
@@ -161,6 +179,27 @@ pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: 
             "wallpapers".to_owned(),
             "background".to_owned(),
             "backgrounds".to_owned(),
+            "kylver.wallpaper-picker".to_owned(),
+        ],
+        order: next_order(),
+        ..MenuItem::default()
+    });
+
+    tree.insert(MenuItem {
+        id: "appearance.theme-picker".to_owned(),
+        parent: "appearance".to_owned(),
+        kind: MenuKind::Action,
+        icon: "palette".to_owned(),
+        label: "Theme Picker".to_owned(),
+        title: "Theme Picker".to_owned(),
+        description: "Browse and preview Kylver color themes".to_owned(),
+        action_kind: LauncherActionKind::OpenModal {
+            modal_id: "kylver.theme-picker".to_owned(),
+        },
+        aliases: vec![
+            "theme-picker".to_owned(),
+            "themes-carousel".to_owned(),
+            "kylver.theme-picker".to_owned(),
         ],
         order: next_order(),
         ..MenuItem::default()
@@ -200,6 +239,65 @@ pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: 
             ..MenuItem::default()
         });
     }
+
+    // Top-level: Utilities -> Clipboard History & Emoji Picker
+    tree.insert(MenuItem {
+        id: "utilities".to_owned(),
+        parent: "root".to_owned(),
+        kind: MenuKind::Menu,
+        icon: "sliders".to_owned(),
+        label: "Utilities".to_owned(),
+        title: "Utilities".to_owned(),
+        description: "Clipboard history, emoji picker, and desktop tools".to_owned(),
+        action_kind: LauncherActionKind::Submenu {
+            target: "utilities".to_owned(),
+        },
+        aliases: vec!["tools".to_owned(), "utils".to_owned()],
+        order: next_order(),
+        ..MenuItem::default()
+    });
+
+    tree.insert(MenuItem {
+        id: "utilities.clipboard".to_owned(),
+        parent: "utilities".to_owned(),
+        kind: MenuKind::Action,
+        icon: "clipboard".to_owned(),
+        label: "Clipboard History".to_owned(),
+        title: "Clipboard History".to_owned(),
+        description: "Browse, pin, and paste recent clipboard items".to_owned(),
+        action_kind: LauncherActionKind::OpenModal {
+            modal_id: "kylver.clipboard".to_owned(),
+        },
+        aliases: vec![
+            "clipboard".to_owned(),
+            "clipboard-history".to_owned(),
+            "clip".to_owned(),
+            "kylver.clipboard".to_owned(),
+        ],
+        order: next_order(),
+        ..MenuItem::default()
+    });
+
+    tree.insert(MenuItem {
+        id: "utilities.emojis".to_owned(),
+        parent: "utilities".to_owned(),
+        kind: MenuKind::Action,
+        icon: "smile".to_owned(),
+        label: "Emoji Picker".to_owned(),
+        title: "Emoji Picker".to_owned(),
+        description: "Search and copy emojis and symbols".to_owned(),
+        action_kind: LauncherActionKind::OpenModal {
+            modal_id: "kylver.emojis".to_owned(),
+        },
+        aliases: vec![
+            "emoji".to_owned(),
+            "emojis".to_owned(),
+            "symbols".to_owned(),
+            "kylver.emojis".to_owned(),
+        ],
+        order: next_order(),
+        ..MenuItem::default()
+    });
 
     // Top-level: Settings
     tree.insert(MenuItem {
@@ -369,12 +467,15 @@ pub fn parse_route_input(raw: &str) -> Option<String> {
 ///
 /// Resolution order:
 /// 1. Built-in top-level routes (`root`, `apps`, `windows`, `recent`, `themes`, `power`).
-/// 2. Exact non-app item ID in `tree` (e.g. `"appearance.themes"`, `"session.lock"`).
-/// 3. Explicit alias match on non-app items.
-/// 4. Dotted submenu traversal (`"appearance.themes"`, `"style.themes"`, `"power.reboot"`).
-/// 5. Short leaf-ID or label match across non-app items (preferring containers and shallower
+/// 2. Direct modal redirects (`clipboard`, `clipboard-history`, `kylver.clipboard`, `emoji`,
+///    `emojis`, `kylver.emojis`, `theme-picker`, `kylver.theme-picker`, `wallpaper`, `wallpapers`,
+///    `kylver.wallpaper-picker`).
+/// 3. Exact non-app item ID in `tree` (e.g. `"appearance.themes"`, `"session.lock"`).
+/// 4. Explicit alias match on non-app items.
+/// 5. Dotted submenu traversal (`"appearance.themes"`, `"style.themes"`, `"power.reboot"`).
+/// 6. Short leaf-ID or label match across non-app items (preferring containers and shallower
 ///    depth).
-/// 6. Safe fallback to [`ResolvedRoute::BuiltInRoute`]`(`[`BuiltInMenuRoute::Root`]`)`.
+/// 7. Safe fallback to [`ResolvedRoute::BuiltInRoute`]`(`[`BuiltInMenuRoute::Root`]`)`.
 #[must_use]
 pub fn resolve_route(tree: &MenuTree, route: &str) -> ResolvedRoute {
     let Some(extracted) = parse_route_input(route) else {
@@ -389,6 +490,13 @@ pub fn resolve_route(tree: &MenuTree, route: &str) -> ResolvedRoute {
         return ResolvedRoute::BuiltInRoute(builtin);
     }
 
+    if let Some(modal_id) = modal_redirect_for_token(&normalized) {
+        return ResolvedRoute::ModalRedirect {
+            modal_id: modal_id.to_owned(),
+            args: parse_route_args(route),
+        };
+    }
+
     let matched = resolve_exact_id(tree, &normalized)
         .or_else(|| resolve_explicit_alias(tree, &normalized))
         .or_else(|| resolve_dotted_path(tree, &normalized))
@@ -397,6 +505,27 @@ pub fn resolve_route(tree: &MenuTree, route: &str) -> ResolvedRoute {
     match matched {
         Some(entry) => classify_matched_item(tree, entry),
         None => ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root),
+    }
+}
+
+fn parse_route_args(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{')
+        && let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(trimmed)
+        && let Some(args) = obj.remove("args")
+    {
+        return args;
+    }
+    serde_json::json!({})
+}
+
+fn modal_redirect_for_token(token: &str) -> Option<&'static str> {
+    match token {
+        "clipboard" | "clipboard-history" | "kylver.clipboard" => Some("kylver.clipboard"),
+        "emoji" | "emojis" | "kylver.emojis" => Some("kylver.emojis"),
+        "theme-picker" | "kylver.theme-picker" => Some("kylver.theme-picker"),
+        "wallpaper" | "wallpapers" | "kylver.wallpaper-picker" => Some("kylver.wallpaper-picker"),
+        _ => None,
     }
 }
 
@@ -671,6 +800,123 @@ mod tests {
         assert_eq!(
             resolve_route(&tree, "unknown.route"),
             ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root)
+        );
+    }
+
+    #[test]
+    fn resolves_unified_modal_redirect_routes_and_preserves_inline_themes() {
+        let tree = build_kylver_menu_tree(&[], kylver_tokens::bundled_preset_names());
+
+        for (token, expected_modal) in [
+            ("clipboard", "kylver.clipboard"),
+            ("clipboard-history", "kylver.clipboard"),
+            ("clipboard_history", "kylver.clipboard"),
+            ("kylver.clipboard", "kylver.clipboard"),
+            ("emoji", "kylver.emojis"),
+            ("emojis", "kylver.emojis"),
+            ("kylver.emojis", "kylver.emojis"),
+            ("theme-picker", "kylver.theme-picker"),
+            ("kylver.theme-picker", "kylver.theme-picker"),
+            ("wallpaper", "kylver.wallpaper-picker"),
+            ("wallpapers", "kylver.wallpaper-picker"),
+            ("kylver.wallpaper-picker", "kylver.wallpaper-picker"),
+        ] {
+            let resolved = resolve_route(&tree, token);
+            assert_eq!(
+                resolved,
+                ResolvedRoute::ModalRedirect {
+                    modal_id: expected_modal.to_owned(),
+                    args: serde_json::json!({}),
+                },
+                "token `{token}` should redirect to `{expected_modal}`"
+            );
+            assert_eq!(
+                resolved.canonical_route_key(),
+                format!("modal:{expected_modal}")
+            );
+            assert_eq!(resolved.modal_id(), Some(expected_modal));
+            assert_eq!(resolved.submenu_id(), None);
+        }
+
+        // JSON payload forwards optional `args` for modal redirects.
+        let with_args = resolve_route(&tree, r#"{"route":"clipboard","args":{"filter":"pinned"}}"#);
+        assert_eq!(
+            with_args,
+            ResolvedRoute::ModalRedirect {
+                modal_id: "kylver.clipboard".to_owned(),
+                args: serde_json::json!({"filter": "pinned"}),
+            }
+        );
+
+        // Inline themes submenu & power submenu stay 100% backwards-compatible.
+        assert_eq!(
+            resolve_route(&tree, "themes"),
+            ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Themes)
+        );
+        assert_eq!(
+            resolve_route(&tree, "appearance.themes"),
+            ResolvedRoute::Submenu(vec![
+                "appearance".to_owned(),
+                "appearance.themes".to_owned(),
+            ])
+        );
+        assert_eq!(
+            resolve_route(&tree, "power"),
+            ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Power)
+        );
+    }
+
+    #[test]
+    fn menu_tree_includes_theme_picker_and_utilities_modal_entries() {
+        let tree = build_kylver_menu_tree(&[], kylver_tokens::bundled_preset_names());
+
+        let theme_picker = tree
+            .get("appearance.theme-picker")
+            .expect("appearance.theme-picker entry present");
+        assert_eq!(theme_picker.parent, "appearance");
+        assert_eq!(theme_picker.label, "Theme Picker");
+        assert_eq!(theme_picker.icon, "palette");
+        assert_eq!(
+            theme_picker.action_kind,
+            LauncherActionKind::OpenModal {
+                modal_id: "kylver.theme-picker".to_owned(),
+            }
+        );
+
+        let utilities = tree.get("utilities").expect("utilities submenu present");
+        assert_eq!(utilities.parent, "root");
+        assert!(utilities.is_container());
+
+        let clipboard = tree
+            .get("utilities.clipboard")
+            .expect("utilities.clipboard entry present");
+        assert_eq!(clipboard.parent, "utilities");
+        assert_eq!(clipboard.label, "Clipboard History");
+        assert_eq!(clipboard.icon, "clipboard");
+        assert_eq!(
+            clipboard.action_kind,
+            LauncherActionKind::OpenModal {
+                modal_id: "kylver.clipboard".to_owned(),
+            }
+        );
+
+        let emojis = tree
+            .get("utilities.emojis")
+            .expect("utilities.emojis entry present");
+        assert_eq!(emojis.parent, "utilities");
+        assert_eq!(emojis.label, "Emoji Picker");
+        assert_eq!(emojis.icon, "smile");
+        assert_eq!(
+            emojis.action_kind,
+            LauncherActionKind::OpenModal {
+                modal_id: "kylver.emojis".to_owned(),
+            }
+        );
+
+        // Browsing utilities submenu resolves cleanly.
+        assert_eq!(
+            resolve_route(&tree, "utilities"),
+            ResolvedRoute::Submenu(vec!["utilities".to_owned()])
         );
     }
 }
