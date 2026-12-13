@@ -2961,9 +2961,22 @@ impl DdcBrightnessProvider for MonitorBrightnessService {
     }
 
     fn write_external(&self, output_name: &str, percent: u32) -> Result<u32, String> {
-        let updated = self.set_brightness(output_name, percent.clamp(1, 100))?;
-        match updated.backend {
-            BrightnessBackend::DdcCi { bus } => Ok(bus),
+        let info = self.get_cached(output_name).ok_or_else(|| {
+            format!("DDC/CI brightness unavailable for unknown connector `{output_name}`")
+        })?;
+        match info.backend {
+            BrightnessBackend::DdcCi { .. } => {
+                let updated = self.set_brightness(output_name, percent.clamp(1, 100))?;
+                match updated.backend {
+                    BrightnessBackend::DdcCi { bus } => Ok(bus),
+                    BrightnessBackend::Sysfs { .. } => Err(format!(
+                        "connector `{output_name}` is bound to sysfs backlight, not DDC/CI"
+                    )),
+                    BrightnessBackend::Unavailable => Err(format!(
+                        "DDC/CI brightness unavailable for connector `{output_name}`"
+                    )),
+                }
+            }
             BrightnessBackend::Sysfs { .. } => Err(format!(
                 "connector `{output_name}` is bound to sysfs backlight, not DDC/CI"
             )),
@@ -4418,5 +4431,55 @@ Display 2
             Some(100)
         );
         assert_eq!(debouncer.pending_value("DP-1"), None);
+    }
+
+    #[tokio::test]
+    async fn write_external_rejects_sysfs_connector_without_mutating_backlight() {
+        let drm_dir = TempDir::new().expect("drm tempdir");
+        let bl_dir = TempDir::new().expect("bl tempdir");
+        let intel = bl_dir.path().join("intel_backlight");
+        fs::create_dir_all(&intel).expect("mkdir intel");
+        let brightness_file = intel.join("brightness");
+        fs::write(&brightness_file, "800\n").expect("write cur");
+        fs::write(intel.join("max_brightness"), "1000\n").expect("write max");
+
+        let transport = Arc::new(InMemoryDdcTransport::new());
+        let service = MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            transport,
+            DEFAULT_BRIGHTNESS_CACHE_TTL,
+            DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(5),
+            Some(tokio::runtime::Handle::current()),
+        );
+
+        let _ = service
+            .discover_and_refresh(&[sample_output("eDP-1", true)])
+            .await;
+
+        let err = service
+            .write_external("eDP-1", 25)
+            .expect_err("write_external on Sysfs connector must fail");
+        assert!(
+            err.contains("sysfs"),
+            "expected sysfs backend error, got: {err}"
+        );
+        // Sysfs brightness file and cached percentage must remain untouched.
+        assert_eq!(
+            fs::read_to_string(&brightness_file)
+                .expect("read brightness")
+                .trim(),
+            "800"
+        );
+        assert_eq!(
+            service.get_cached("eDP-1").expect("cached eDP-1").percent,
+            80
+        );
+
+        // Unknown connector must also fail cleanly.
+        assert!(service.write_external("DP-99", 50).is_err());
+
+        service.stop();
     }
 }

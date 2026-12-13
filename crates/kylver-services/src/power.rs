@@ -592,7 +592,8 @@ fn write_sysfs_threshold_value(
                 ServiceError::Io(err)
             }
         })?;
-    writeln!(file, "{raw_value}").map_err(|err| {
+    let payload = format!("{raw_value}\n");
+    file.write_all(payload.as_bytes()).map_err(|err| {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
             ServiceError::PermissionDenied(format!(
                 "{} requires udev rule or pkexec helper",
@@ -748,6 +749,7 @@ struct ChargeLimitController {
     power_supply_root: Option<PathBuf>,
     state_path: Option<PathBuf>,
     state: PersistedChargeLimitState,
+    awaiting_state_exit: Option<BatteryState>,
 }
 
 impl ChargeLimitController {
@@ -770,6 +772,7 @@ impl ChargeLimitController {
             power_supply_root,
             state_path,
             state,
+            awaiting_state_exit: None,
         }
     }
 
@@ -778,6 +781,7 @@ impl ChargeLimitController {
         let snap = read_charge_limit_with_state(root, &self.state);
         if snap.supported && snap.enabled && !snap.top_up_active && self.state.top_up_active {
             self.state.top_up_active = false;
+            self.awaiting_state_exit = None;
         }
         Some(snap)
     }
@@ -994,6 +998,7 @@ impl PowerService {
                 guard.state.saved_limit_percent = written.percent;
             }
             guard.state.top_up_active = false;
+            guard.awaiting_state_exit = None;
             guard.persist_if_configured()?;
             written
         };
@@ -1010,6 +1015,7 @@ impl PowerService {
     /// [`ServiceError::Config`] when charge limiting is unsupported or offline, or
     /// [`ServiceError::Io`] / [`ServiceError::Json`] on persistence failure.
     pub fn top_up_once(&self) -> Result<ChargeLimitSnapshot, ServiceError> {
+        let current_state = self.snapshot().battery.state;
         let updated = {
             let mut guard = self
                 .inner
@@ -1021,6 +1027,11 @@ impl PowerService {
             let written = write_charge_limit_in(&root, false, saved)?;
             guard.state.saved_limit_percent = saved;
             guard.state.top_up_active = true;
+            guard.awaiting_state_exit = matches!(
+                current_state,
+                BatteryState::FullyCharged | BatteryState::Discharging
+            )
+            .then_some(current_state);
             guard.persist_if_configured()?;
             ChargeLimitSnapshot {
                 supported: true,
@@ -1056,6 +1067,7 @@ impl PowerService {
             let written = write_charge_limit_in(&root, true, saved)?;
             guard.state.saved_limit_percent = saved;
             guard.state.top_up_active = false;
+            guard.awaiting_state_exit = None;
             guard.persist_if_configured()?;
             written
         };
@@ -1068,7 +1080,9 @@ impl PowerService {
     /// [`BatteryState::FullyCharged`] or [`BatteryState::Discharging`].
     ///
     /// Does not prematurely re-arm while [`BatteryState::Charging`],
-    /// [`BatteryState::PendingCharge`], or [`BatteryState::Unknown`].
+    /// [`BatteryState::PendingCharge`], or [`BatteryState::Unknown`], nor while the EC has not yet
+    /// exited the initial [`BatteryState::FullyCharged`] or [`BatteryState::Discharging`] state
+    /// that was already present when [`Self::top_up_once`] was triggered.
     ///
     /// Returns `Ok(Some(snapshot))` when auto-rearm fired, or `Ok(None)` when no transition was
     /// required.
@@ -1079,12 +1093,6 @@ impl PowerService {
         &self,
         state: BatteryState,
     ) -> Result<Option<ChargeLimitSnapshot>, ServiceError> {
-        if !matches!(
-            state,
-            BatteryState::FullyCharged | BatteryState::Discharging
-        ) {
-            return Ok(None);
-        }
         let rearmed = {
             let mut guard = self
                 .inner
@@ -1092,6 +1100,17 @@ impl PowerService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !guard.state.top_up_active {
+                guard.awaiting_state_exit = None;
+                return Ok(None);
+            }
+            if guard.awaiting_state_exit == Some(state) {
+                return Ok(None);
+            }
+            guard.awaiting_state_exit = None;
+            if !matches!(
+                state,
+                BatteryState::FullyCharged | BatteryState::Discharging
+            ) {
                 return Ok(None);
             }
             let root = self.resolve_power_supply_root_locked(&guard)?;
@@ -1359,22 +1378,31 @@ impl PowerService {
             .on_change
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&on_change));
-        {
-            let mut cl = service
-                .inner
-                .charge_limit
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cl.power_supply_root.is_none() {
-                let state_path = cl.state_path.clone();
-                *cl = ChargeLimitController::new(
-                    Some(PathBuf::from(SYSFS_POWER_SUPPLY_ROOT)),
-                    state_path,
-                );
-            }
-        }
         service.inner.offline_mode.store(false, Ordering::Release);
         rt.spawn(async move {
+            let init_svc = service.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let limit = {
+                    let mut cl = init_svc
+                        .inner
+                        .charge_limit
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cl.power_supply_root.is_none() {
+                        let state_path = cl.state_path.clone();
+                        *cl = ChargeLimitController::new(
+                            Some(PathBuf::from(SYSFS_POWER_SUPPLY_ROOT)),
+                            state_path,
+                        );
+                    }
+                    cl.read_snapshot()
+                };
+                if let Some(limit) = limit {
+                    init_svc.update_snapshot_charge_limit(limit);
+                }
+            })
+            .await;
+
             let conn = match Connection::system().await {
                 Ok(c) => c,
                 Err(err) => {
@@ -2361,5 +2389,166 @@ mod tests {
         assert!(!parsed.charge_limit_enabled);
         assert_eq!(parsed.charge_limit_percent, 0);
         assert!(!parsed.top_up_active);
+    }
+
+    #[test]
+    fn top_up_once_while_already_fully_charged_or_discharging_waits_for_state_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ps_root = dir.path().join("power_supply");
+        let bat0 = ps_root.join("BAT0");
+        fs::create_dir_all(&bat0).expect("mkdir BAT0");
+        let threshold_path = bat0.join("charge_control_end_threshold");
+        fs::write(&threshold_path, "80\n").expect("write initial 80");
+        let state_path = dir.path().join("state/battery/charge-limit.json");
+
+        let svc = PowerService::with_charge_limit_paths(None, ps_root.clone(), Some(state_path));
+
+        // Seed snapshot as FullyCharged (EC halted at 80% cap).
+        svc.apply_snapshot(PowerSnapshot {
+            available: true,
+            on_battery: false,
+            battery: BatterySnapshot {
+                is_present: true,
+                percentage: 80.0,
+                state: BatteryState::FullyCharged,
+                ..BatterySnapshot::default()
+            },
+            ..PowerSnapshot::default()
+        });
+
+        // 1. Trigger top_up_once while already FullyCharged.
+        let top = svc.top_up_once().expect("top_up_once while FullyCharged");
+        assert!(top.top_up_active);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "100"
+        );
+
+        // Repeated FullyCharged updates before EC begins charging must NOT prematurely re-arm.
+        assert!(
+            svc.on_battery_state_update(BatteryState::FullyCharged)
+                .expect("repeated FullyCharged")
+                .is_none()
+        );
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "100"
+        );
+        assert!(svc.snapshot().top_up_active);
+
+        // Transition FullyCharged -> Charging clears awaiting_state_exit without re-arming.
+        assert!(
+            svc.on_battery_state_update(BatteryState::Charging)
+                .expect("Charging after top_up")
+                .is_none()
+        );
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "100"
+        );
+        assert!(svc.snapshot().top_up_active);
+
+        // Subsequent Charging -> FullyCharged re-arms 80%.
+        let rearmed = svc
+            .on_battery_state_update(BatteryState::FullyCharged)
+            .expect("FullyCharged after Charging")
+            .expect("should re-arm");
+        assert!(!rearmed.top_up_active);
+        assert_eq!(rearmed.percent, 80);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "80"
+        );
+
+        // 2. Trigger top_up_once while FullyCharged, then directly unplug (FullyCharged -> Discharging) -> re-arms!
+        svc.apply_snapshot(PowerSnapshot {
+            available: true,
+            on_battery: false,
+            battery: BatterySnapshot {
+                is_present: true,
+                percentage: 80.0,
+                state: BatteryState::FullyCharged,
+                ..BatterySnapshot::default()
+            },
+            ..PowerSnapshot::default()
+        });
+        svc.top_up_once().expect("top_up_once before unplug");
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "100"
+        );
+        let rearmed_unplug = svc
+            .on_battery_state_update(BatteryState::Discharging)
+            .expect("Discharging from FullyCharged")
+            .expect("should re-arm on unplug");
+        assert!(!rearmed_unplug.top_up_active);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "80"
+        );
+
+        // 3. Trigger top_up_once while already Discharging: repeated Discharging ignored; Charging -> Discharging re-arms.
+        svc.apply_snapshot(PowerSnapshot {
+            available: true,
+            on_battery: true,
+            battery: BatterySnapshot {
+                is_present: true,
+                percentage: 70.0,
+                state: BatteryState::Discharging,
+                ..BatterySnapshot::default()
+            },
+            ..PowerSnapshot::default()
+        });
+        svc.top_up_once().expect("top_up_once while Discharging");
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "100"
+        );
+        assert!(
+            svc.on_battery_state_update(BatteryState::Discharging)
+                .expect("repeated Discharging")
+                .is_none()
+        );
+        assert!(svc.snapshot().top_up_active);
+        assert!(
+            svc.on_battery_state_update(BatteryState::Charging)
+                .expect("plugged in Charging")
+                .is_none()
+        );
+        assert!(svc.snapshot().top_up_active);
+        let rearmed_after_charge = svc
+            .on_battery_state_update(BatteryState::Discharging)
+            .expect("Discharging after Charging")
+            .expect("should re-arm after Charging -> Discharging");
+        assert!(!rearmed_after_charge.top_up_active);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "80"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepts_in_root_symlinked_battery_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("root tempdir");
+        let target_dir = root.path().join("_devices/BAT0");
+        fs::create_dir_all(&target_dir).expect("mkdir _devices/BAT0");
+        let threshold = target_dir.join("charge_control_end_threshold");
+        fs::write(&threshold, "80\n").expect("write 80");
+        symlink("_devices/BAT0", root.path().join("BAT0")).expect("symlink in-root BAT0");
+
+        let snap = read_charge_limit_in(root.path(), None);
+        assert!(snap.supported);
+        assert!(snap.writable);
+        assert!(snap.enabled);
+        assert_eq!(snap.percent, 80);
+        assert_eq!(snap.device.as_deref(), Some("BAT0"));
+
+        let written = write_charge_limit_in(root.path(), true, 75).expect("write in-root BAT0");
+        assert!(written.enabled);
+        assert_eq!(written.percent, 75);
+        assert_eq!(fs::read_to_string(&threshold).expect("read").trim(), "75");
     }
 }
