@@ -1633,6 +1633,96 @@ fn displays_page_arrangement_snap_apply_revert_keep_night_light_and_backlight() 
 }
 
 #[test]
+fn displays_page_surfaces_and_applies_high_refresh_modes() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Displays);
+    let _ = step_expect_frame(&mut rt, "displays high-refresh initial");
+
+    // Select DP-1 (4K native with 240, 144, 120, 60 Hz modes).
+    let _ = rt.update_state(|state, _| {
+        state.select_display("DP-1");
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "displays high-refresh DP-1 selected");
+
+    assert_eq!(
+        rt.inspect_state(|s| s.selected_display_draft().map(|o| o.refresh_mhz)),
+        Some(240_000)
+    );
+    assert!(rt.runtime().find("settings-row-displays-mode").is_some());
+    assert!(
+        rt.runtime()
+            .find("settings-row-displays-refresh-rate")
+            .is_some()
+    );
+    for idx in 0..4 {
+        assert!(
+            rt.runtime()
+                .find(&format!("displays-refresh-rate-DP-1-{idx}"))
+                .is_some(),
+            "expected native refresh pill {idx} on DP-1"
+        );
+    }
+
+    // Switch DP-1 from 240 Hz -> 144 Hz, apply, verify revert banner, then revert back to 240 Hz.
+    let _ = rt.update_state(|state, _| {
+        state.update_display_draft("DP-1", |out| out.refresh_mhz = 144_000);
+        assert!(state.display_draft_has_changes());
+        state.apply_display_draft();
+        true
+    });
+    let applied_144 = host
+        .load_displays()
+        .outputs
+        .into_iter()
+        .find(|o| o.name == "DP-1")
+        .expect("DP-1 at 144 Hz");
+    assert_eq!(applied_144.refresh_mhz, 144_000);
+    let _ = step_expect_frame(&mut rt, "displays DP-1 applied 144 Hz");
+    assert!(rt.runtime().find("displays-revert-safety-banner").is_some());
+
+    let _ = rt.update_state(|state, _| {
+        state.revert_display_changes();
+        true
+    });
+    let reverted_240 = host
+        .load_displays()
+        .outputs
+        .into_iter()
+        .find(|o| o.name == "DP-1")
+        .expect("DP-1 reverted to 240 Hz");
+    assert_eq!(reverted_240.refresh_mhz, 240_000);
+
+    // Switch resolution to 2560x1440 @ 144 Hz, confirm only the 2 refresh pills for 1440p appear,
+    // apply and keep changes cleanly.
+    let _ = rt.update_state(|state, _| {
+        state.update_display_draft("DP-1", |out| {
+            out.width = 2560;
+            out.height = 1440;
+            out.refresh_mhz = 144_000;
+        });
+        state.apply_display_draft();
+        state.keep_display_changes();
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "displays DP-1 switched to 1440p@144Hz");
+    assert!(rt.runtime().find("displays-refresh-rate-DP-1-0").is_some());
+    assert!(rt.runtime().find("displays-refresh-rate-DP-1-1").is_some());
+    assert!(rt.runtime().find("displays-refresh-rate-DP-1-2").is_none());
+
+    let kept_1440p = host
+        .load_displays()
+        .outputs
+        .into_iter()
+        .find(|o| o.name == "DP-1")
+        .expect("DP-1 kept at 1440p@144Hz");
+    assert_eq!(
+        (kept_1440p.width, kept_1440p.height, kept_1440p.refresh_mhz),
+        (2560, 1440, 144_000)
+    );
+}
+
+#[test]
 fn network_page_wifi_toggle_secured_connect_forget_and_wireguard_vpn() {
     let host = Arc::new(InMemorySettingsHost::new());
     let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Network);
