@@ -1040,7 +1040,8 @@ fn create_shm_texture(
 }
 
 /// Uploads a sub-rectangle `(x, y, width, height)` of `pixels` into `texture` via
-/// `wgpu::Queue::write_texture`, preserving arbitrary row strides directly.
+/// `wgpu::Queue::write_texture`, slicing only the damaged byte span and preserving arbitrary row
+/// strides directly.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper bundling queue, texture, source layout, and destination subrect"
@@ -1056,7 +1057,14 @@ fn write_shm_subrect(
     width: u32,
     height: u32,
 ) {
-    let offset = u64::from(y) * u64::from(stride) + u64::from(x) * u64::from(bytes_per_pixel);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let stride_usize = stride as usize;
+    let bpp_usize = bytes_per_pixel as usize;
+    let start = (y as usize) * stride_usize + (x as usize) * bpp_usize;
+    let subrect_bytes = ((height - 1) as usize) * stride_usize + (width as usize) * bpp_usize;
+    let subrect = &pixels[start..start + subrect_bytes];
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -1064,10 +1072,10 @@ fn write_shm_subrect(
             origin: wgpu::Origin3d { x, y, z: 0 },
             aspect: wgpu::TextureAspect::All,
         },
-        pixels,
+        subrect,
         wgpu::TexelCopyBufferLayout {
-            offset,
-            bytes_per_row: Some(stride),
+            offset: 0,
+            bytes_per_row: (height > 1).then_some(stride),
             rows_per_image: None,
         },
         wgpu::Extent3d {
@@ -2146,6 +2154,71 @@ mod tests {
             cache.upload_full(&ctx, buf_id, 2, 2, 8, ShmPixelFormat::Argb8888, &[0; 16]),
             Err(GpuError::DeviceLost)
         ));
+    }
+
+    #[test]
+    fn shm_texture_cache_damage_upload_supports_single_row_and_tight_last_row_slice() {
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut cache = ShmTextureCache::new();
+
+        // Tightly-sized slice: (height - 1) * stride + width * 4 with no trailing padding on the
+        // last row, exercising single-row (height == 1) and bottom-right corner damage rects.
+        let width = 6_u32;
+        let height = 4_u32;
+        let stride = 32_u32; // padded beyond 6 * 4 = 24
+        let tight_len = ((height - 1) * stride + width * 4) as usize;
+        let mut pixels = vec![0xAA_u8; tight_len];
+        for y in 0..height {
+            for x in 0..width {
+                let off = (y * stride + x * 4) as usize;
+                pixels[off..off + 4].copy_from_slice(&[10, 20, 30, 255]);
+            }
+        }
+
+        let buf_id = ClientBufferId(77);
+        let _ = cache
+            .upload_full(
+                &ctx,
+                buf_id,
+                width,
+                height,
+                stride,
+                ShmPixelFormat::Abgr8888,
+                &pixels,
+            )
+            .expect("full upload on tight slice");
+
+        // Mutate a single-row interior strip (x=2..5, y=1, h=1) and the bottom-right pixel
+        // (x=5, y=3, w=1, h=1), plus an undamaged pixel (0, 0) that must stay unchanged.
+        pixels[0..4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        for x in 2..5_u32 {
+            let off = (stride + x * 4) as usize;
+            pixels[off..off + 4].copy_from_slice(&[100, 150, 200, 255]);
+        }
+        let br_off = (3 * stride + 5 * 4) as usize;
+        pixels[br_off..br_off + 4].copy_from_slice(&[250, 50, 25, 255]);
+
+        let entry = cache
+            .upload_damage(
+                &ctx,
+                buf_id,
+                width,
+                height,
+                stride,
+                ShmPixelFormat::Abgr8888,
+                &pixels,
+                &[(2, 1, 3, 1), (5, 3, 1, 1)],
+            )
+            .expect("single-row and bottom-right damage upload");
+        let readback = readback_texture_bytes(&ctx, entry.texture(), width, height);
+
+        assert_eq!(&readback[0..4], &[10, 20, 30, 255]);
+        for x in 2..5_u32 {
+            let idx = ((width + x) * 4) as usize;
+            assert_eq!(&readback[idx..idx + 4], &[100, 150, 200, 255]);
+        }
+        let br_idx = ((3 * width + 5) * 4) as usize;
+        assert_eq!(&readback[br_idx..br_idx + 4], &[250, 50, 25, 255]);
     }
 
     #[test]
