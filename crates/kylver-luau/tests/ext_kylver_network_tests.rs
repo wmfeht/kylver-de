@@ -57,6 +57,8 @@ struct NetworkMockState {
     gateway: Option<String>,
     vpns: Vec<MockVpn>,
     fail_vpn_calls: bool,
+    omit_vpns_in_status: bool,
+    fail_status: bool,
     toggle_panel_visible: Option<bool>,
     service_calls: Vec<(ServiceDomain, String, Value)>,
     ui_commands: Vec<UiCommand>,
@@ -78,6 +80,8 @@ impl Default for NetworkMockState {
             gateway: Some("192.168.1.1".to_owned()),
             vpns: Vec::new(),
             fail_vpn_calls: false,
+            omit_vpns_in_status: false,
+            fail_status: false,
             toggle_panel_visible: None,
             service_calls: Vec::new(),
             ui_commands: Vec::new(),
@@ -92,6 +96,42 @@ impl NetworkMockState {
             .iter()
             .find(|v| v.active || v.state == 2)
             .map(|v| v.name.clone())
+    }
+
+    fn resolve_vpn_index(&self, target: &str) -> Result<usize, HostError> {
+        if let Some(idx) = self.vpns.iter().position(|v| v.uuid == target) {
+            return Ok(idx);
+        }
+        let exact: Vec<usize> = self
+            .vpns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (v.name == target).then_some(i))
+            .collect();
+        match exact.as_slice() {
+            [single] => return Ok(*single),
+            [] => {}
+            _ => {
+                return Err(HostError::InvalidArgument(format!(
+                    "ambiguous VPN name `{target}`; specify UUID instead"
+                )));
+            }
+        }
+        let ci: Vec<usize> = self
+            .vpns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.name.eq_ignore_ascii_case(target).then_some(i))
+            .collect();
+        match ci.as_slice() {
+            [single] => Ok(*single),
+            [] => Err(HostError::InvalidArgument(format!(
+                "unknown VPN connection `{target}`"
+            ))),
+            _ => Err(HostError::InvalidArgument(format!(
+                "ambiguous VPN name `{target}`; specify UUID instead"
+            ))),
+        }
     }
 
     fn snapshot_json(&self) -> Value {
@@ -174,12 +214,14 @@ impl NetworkMockState {
                 }
             ]),
         );
-        obj.insert(
-            "vpns".to_owned(),
-            Value::Array(self.vpns.iter().map(MockVpn::to_json).collect()),
-        );
-        if let Some(active_vpn) = self.active_vpn_name() {
-            obj.insert("active_vpn".to_owned(), Value::String(active_vpn));
+        if !self.omit_vpns_in_status {
+            obj.insert(
+                "vpns".to_owned(),
+                Value::Array(self.vpns.iter().map(MockVpn::to_json).collect()),
+            );
+            if let Some(active_vpn) = self.active_vpn_name() {
+                obj.insert("active_vpn".to_owned(), Value::String(active_vpn));
+            }
         }
         obj.insert(
             "stats".to_owned(),
@@ -296,9 +338,16 @@ impl HostBridge for NetworkMockBridge {
         }
 
         match method {
-            "status" => Ok(s.snapshot_json()),
+            "status" => {
+                if s.fail_status {
+                    return Err(HostError::OperationFailed(
+                        "network.status temporarily unavailable".to_owned(),
+                    ));
+                }
+                Ok(s.snapshot_json())
+            }
             "wifi_list" => Ok(s.snapshot_json()["access_points"].clone()),
-            "vpn_list" => Ok(s.snapshot_json()["vpns"].clone()),
+            "vpn_list" => Ok(Value::Array(s.vpns.iter().map(MockVpn::to_json).collect())),
             "stats" => Ok(s.snapshot_json()["stats"].clone()),
             "set_radio" => {
                 if let Some(enabled) = params.as_bool() {
@@ -327,21 +376,14 @@ impl HostBridge for NetworkMockBridge {
                     .or_else(|| params.as_str())
                     .unwrap_or_default()
                     .to_owned();
-                if let Some(vpn) = s
-                    .vpns
-                    .iter_mut()
-                    .find(|v| v.uuid == target || v.name.eq_ignore_ascii_case(&target))
-                {
-                    vpn.active = true;
-                    vpn.state = 2;
-                    vpn.active_path =
-                        Some("/org/freedesktop/NetworkManager/ActiveConnection/9".to_owned());
-                    let uuid = vpn.uuid.clone();
-                    return Ok(json!({ "ok": true, "uuid": uuid, "pending": true }));
-                }
-                Err(HostError::InvalidArgument(format!(
-                    "unknown VPN connection `{target}`"
-                )))
+                let idx = s.resolve_vpn_index(&target)?;
+                let vpn = &mut s.vpns[idx];
+                vpn.active = true;
+                vpn.state = 2;
+                vpn.active_path =
+                    Some("/org/freedesktop/NetworkManager/ActiveConnection/9".to_owned());
+                let uuid = vpn.uuid.clone();
+                Ok(json!({ "ok": true, "uuid": uuid, "pending": true }))
             }
             "vpn_disconnect" => {
                 if s.fail_vpn_calls {
@@ -355,20 +397,13 @@ impl HostBridge for NetworkMockBridge {
                     .or_else(|| params.as_str())
                     .unwrap_or_default()
                     .to_owned();
-                if let Some(vpn) = s
-                    .vpns
-                    .iter_mut()
-                    .find(|v| v.uuid == target || v.name.eq_ignore_ascii_case(&target))
-                {
-                    vpn.active = false;
-                    vpn.state = 0;
-                    vpn.active_path = None;
-                    let uuid = vpn.uuid.clone();
-                    return Ok(json!({ "ok": true, "uuid": uuid, "pending": true }));
-                }
-                Err(HostError::InvalidArgument(format!(
-                    "unknown VPN connection `{target}`"
-                )))
+                let idx = s.resolve_vpn_index(&target)?;
+                let vpn = &mut s.vpns[idx];
+                vpn.active = false;
+                vpn.state = 0;
+                vpn.active_path = None;
+                let uuid = vpn.uuid.clone();
+                Ok(json!({ "ok": true, "uuid": uuid, "pending": true }))
             }
             "scan" | "connect" | "disconnect" | "forget" => Ok(json!({ "ok": true })),
             _ => Ok(json!({ "ok": true })),
@@ -1212,6 +1247,315 @@ fn toggle_panel_syncs_visible_and_preserves_existing_wifi_flows() {
         "toggle_radio off",
     );
     assert!(!bridge.lock_state().wireless_enabled);
+
+    bridge.assert_zero_subprocesses();
+}
+
+#[test]
+fn ambiguous_vpn_names_are_not_rewritten_to_uuid() {
+    let bridge = Arc::new(NetworkMockBridge::with_vpns(vec![
+        MockVpn {
+            uuid: "dup-exact-1".to_owned(),
+            name: "Corp VPN".to_owned(),
+            vpn_type: "wireguard".to_owned(),
+            active: false,
+            state: 0,
+            settings_path: None,
+            active_path: None,
+        },
+        MockVpn {
+            uuid: "dup-exact-2".to_owned(),
+            name: "Corp VPN".to_owned(),
+            vpn_type: "vpn".to_owned(),
+            active: false,
+            state: 0,
+            settings_path: None,
+            active_path: None,
+        },
+        MockVpn {
+            uuid: "dup-ci-1".to_owned(),
+            name: "WorkVPN".to_owned(),
+            vpn_type: "wireguard".to_owned(),
+            active: false,
+            state: 0,
+            settings_path: None,
+            active_path: None,
+        },
+        MockVpn {
+            uuid: "dup-ci-2".to_owned(),
+            name: "workvpn".to_owned(),
+            vpn_type: "vpn".to_owned(),
+            active: false,
+            state: 0,
+            settings_path: None,
+            active_path: None,
+        },
+    ]));
+    let mut mgr = load_manager(bridge.clone());
+
+    // 1. Duplicate exact name ("Corp VPN") must NOT be rewritten to "dup-exact-1"
+    bridge.clear_records();
+    let res_exact = must_ok(
+        mgr.on_ipc(EXT_ID, "vpn_connect", vec![json!("Corp VPN")]),
+        "ipc vpn_connect duplicate exact name",
+    );
+    assert_eq!(res_exact["ok"], json!(false));
+    let exact_calls = bridge.network_calls();
+    assert!(
+        exact_calls
+            .iter()
+            .any(|(m, p)| m == "vpn_connect" && *p == json!({ "uuid": "Corp VPN" })),
+        "duplicate exact VPN name must be forwarded raw without UUID rewrite, got: {exact_calls:?}"
+    );
+    assert!(
+        !exact_calls
+            .iter()
+            .any(|(m, p)| m == "vpn_connect" && *p == json!({ "uuid": "dup-exact-1" })),
+        "duplicate exact VPN name must never silently rewrite to first UUID"
+    );
+
+    // 2. Duplicate case-insensitive name ("WORKVPN") must NOT be rewritten to "dup-ci-1"
+    bridge.clear_records();
+    let res_ci = must_ok(
+        mgr.on_ipc(EXT_ID, "vpn_connect", vec![json!("WORKVPN")]),
+        "ipc vpn_connect duplicate case-insensitive name",
+    );
+    assert_eq!(res_ci["ok"], json!(false));
+    let ci_calls = bridge.network_calls();
+    assert!(
+        ci_calls
+            .iter()
+            .any(|(m, p)| m == "vpn_connect" && *p == json!({ "uuid": "WORKVPN" })),
+        "duplicate case-insensitive VPN name must be forwarded raw, got: {ci_calls:?}"
+    );
+    assert!(
+        !ci_calls
+            .iter()
+            .any(|(m, p)| m == "vpn_connect" && *p == json!({ "uuid": "dup-ci-1" })),
+        "duplicate case-insensitive VPN name must never silently rewrite to first UUID"
+    );
+
+    // 3. Unique exact match ("WorkVPN") resolves unambiguously to "dup-ci-1"
+    bridge.clear_records();
+    let res_unique = must_ok(
+        mgr.on_ipc(EXT_ID, "vpn_connect", vec![json!("WorkVPN")]),
+        "ipc vpn_connect unique exact name",
+    );
+    assert_eq!(res_unique["ok"], json!(true));
+    let unique_calls = bridge.network_calls();
+    assert!(
+        unique_calls
+            .iter()
+            .any(|(m, p)| m == "vpn_connect" && *p == json!({ "uuid": "dup-ci-1" })),
+        "unique exact VPN name should resolve to its UUID, got: {unique_calls:?}"
+    );
+
+    // 4. Duplicate exact name on vpn_disconnect also forwards raw target
+    {
+        let mut s = bridge.lock_state();
+        s.vpns[0].active = true;
+        s.vpns[0].state = 2;
+        s.vpns[1].active = true;
+        s.vpns[1].state = 2;
+    }
+    let snap = bridge.lock_state().snapshot_json();
+    let _ = mgr.deliver_event("network.changed", snap);
+    bridge.clear_records();
+    let res_disc = must_ok(
+        mgr.on_ipc(EXT_ID, "vpn_disconnect", vec![json!("Corp VPN")]),
+        "ipc vpn_disconnect duplicate exact name",
+    );
+    assert_eq!(res_disc["ok"], json!(false));
+    let disc_calls = bridge.network_calls();
+    assert!(
+        disc_calls
+            .iter()
+            .any(|(m, p)| m == "vpn_disconnect" && *p == json!({ "uuid": "Corp VPN" })),
+        "duplicate exact VPN name on disconnect must be forwarded raw, got: {disc_calls:?}"
+    );
+
+    bridge.assert_zero_subprocesses();
+}
+
+#[test]
+fn refresh_status_vpn_list_fallback_clears_stale_active_vpn() {
+    let bridge = Arc::new(NetworkMockBridge::with_vpns(vec![MockVpn {
+        uuid: "wg-uuid-1".to_owned(),
+        name: "Work WireGuard".to_owned(),
+        vpn_type: "wireguard".to_owned(),
+        active: true,
+        state: 2,
+        settings_path: None,
+        active_path: Some("/org/freedesktop/NetworkManager/ActiveConnection/1".to_owned()),
+    }]));
+    let mut mgr = load_manager(bridge.clone());
+
+    let h_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        vertical: false,
+        bar_thickness: 32.0,
+        ..MonitorCtx::default()
+    };
+    let bar_initial = must_some(mgr.render_bar(EXT_ID, &h_ctx), "initial bar with VPN");
+    assert!(find_by_key(&bar_initial, "network_vpn_badge").is_some());
+
+    // Simulate status() failing while vpn_list() returns disconnected VPNs -> must clear stale active_vpn!
+    {
+        let mut s = bridge.lock_state();
+        s.fail_status = true;
+        s.vpns[0].active = false;
+        s.vpns[0].state = 0;
+        s.vpns[0].active_path = None;
+    }
+    let dirty = mgr.deliver_event("network.changed", json!({ "reason": "vpn_fallback" }));
+    assert!(
+        dirty.iter().any(|id| id == EXT_ID),
+        "fallback vpn_list clearing active_vpn must trigger redraw"
+    );
+    let status = must_ok(
+        mgr.on_ipc(EXT_ID, "status", Vec::new()),
+        "ipc status after fallback",
+    );
+    assert!(
+        status.get("active_vpn").is_none() || status["active_vpn"].is_null(),
+        "stale active_vpn must be cleared by vpn_list fallback, got: {status:?}"
+    );
+    let bar_after = must_some(
+        mgr.render_bar(EXT_ID, &h_ctx),
+        "bar after fallback disconnect",
+    );
+    assert!(find_by_key(&bar_after, "network_vpn_badge").is_none());
+
+    // Re-activate via vpn_list fallback when status() omits vpns/active_vpn, then clear with empty vpn_list
+    {
+        let mut s = bridge.lock_state();
+        s.fail_status = false;
+        s.omit_vpns_in_status = true;
+        s.vpns[0].active = true;
+        s.vpns[0].state = 2;
+    }
+    let _ = mgr.deliver_event("network.changed", json!({ "reason": "vpn_up" }));
+    let status_up = must_ok(
+        mgr.on_ipc(EXT_ID, "status", Vec::new()),
+        "ipc status after fallback up",
+    );
+    assert_eq!(status_up["active_vpn"], json!("Work WireGuard"));
+
+    bridge.lock_state().vpns.clear();
+    let _ = mgr.deliver_event("network.changed", json!({ "reason": "vpn_empty" }));
+    let status_empty = must_ok(
+        mgr.on_ipc(EXT_ID, "status", Vec::new()),
+        "ipc status after fallback empty",
+    );
+    assert!(
+        status_empty.get("active_vpn").is_none() || status_empty["active_vpn"].is_null(),
+        "empty vpn_list fallback must clear stale active_vpn, got: {status_empty:?}"
+    );
+
+    bridge.assert_zero_subprocesses();
+}
+
+#[test]
+fn transient_status_message_clears_on_network_event_and_panel_close() {
+    let bridge = Arc::new(NetworkMockBridge::with_vpns(vec![MockVpn {
+        uuid: "wg-uuid-1".to_owned(),
+        name: "Work WireGuard".to_owned(),
+        vpn_type: "wireguard".to_owned(),
+        active: false,
+        state: 0,
+        settings_path: None,
+        active_path: None,
+    }]));
+    let mut mgr = load_manager(bridge.clone());
+    let panel_ctx = PanelCtx {
+        monitor_name: "DP-1".to_owned(),
+        width: 356.0,
+        max_height: 600.0,
+        ..PanelCtx::default()
+    };
+
+    // 1. Trigger vpn_connect -> sets transient status_message in hero subtitle
+    must_ok(
+        mgr.dispatch_action(EXT_ID, "vpn_connect", json!({ "uuid": "wg-uuid-1" })),
+        "vpn_connect sets status_message",
+    );
+    let panel_connecting = must_some(
+        mgr.render_panel(EXT_ID, &panel_ctx),
+        "panel showing transient status_message",
+    );
+    let sub_connecting = must_some(
+        find_by_key(&panel_connecting, "network_hero_subtitle"),
+        "hero subtitle during connect",
+    );
+    let mut sub_texts = Vec::new();
+    collect_texts(sub_connecting, &mut sub_texts);
+    assert_eq!(sub_texts, vec!["Connecting to Work WireGuard"]);
+
+    // 2. Delivering a network.changed event that changes state clears status_message
+    {
+        let mut s = bridge.lock_state();
+        s.vpns[0].active = false;
+        s.vpns[0].state = 0;
+        s.vpns[0].active_path = None;
+    }
+    let changed_snap = bridge.lock_state().snapshot_json();
+    let dirty = mgr.deliver_event("network.changed", changed_snap);
+    assert!(dirty.iter().any(|id| id == EXT_ID));
+
+    let panel_after_event = must_some(
+        mgr.render_panel(EXT_ID, &panel_ctx),
+        "panel after network.changed",
+    );
+    let sub_after = must_some(
+        find_by_key(&panel_after_event, "network_hero_subtitle"),
+        "hero subtitle after event",
+    );
+    let mut sub_after_texts = Vec::new();
+    collect_texts(sub_after, &mut sub_after_texts);
+    assert_ne!(
+        sub_after_texts,
+        vec!["Connecting to Work WireGuard"],
+        "transient status_message must clear once network.changed reports state update"
+    );
+
+    // 3. Closing the panel via toggle_panel (visible = false) also clears status_message
+    bridge.lock_state().fail_vpn_calls = true;
+    must_ok(
+        mgr.dispatch_action(EXT_ID, "vpn_connect", json!({ "uuid": "wg-uuid-1" })),
+        "failed vpn_connect sets error status_message",
+    );
+    let panel_err = must_some(
+        mgr.render_panel(EXT_ID, &panel_ctx),
+        "panel with failed status_message",
+    );
+    let sub_err = must_some(
+        find_by_key(&panel_err, "network_hero_subtitle"),
+        "hero subtitle with error",
+    );
+    let mut sub_err_texts = Vec::new();
+    collect_texts(sub_err, &mut sub_err_texts);
+    assert_eq!(sub_err_texts, vec!["Failed to connect to Work WireGuard"]);
+
+    bridge.lock_state().toggle_panel_visible = Some(false);
+    must_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_panel", json!({ "monitor": "DP-1" })),
+        "close panel clears status_message",
+    );
+    let panel_after_close = must_some(
+        mgr.render_panel(EXT_ID, &panel_ctx),
+        "panel after close_panel_state",
+    );
+    let sub_closed = must_some(
+        find_by_key(&panel_after_close, "network_hero_subtitle"),
+        "hero subtitle after close",
+    );
+    let mut sub_closed_texts = Vec::new();
+    collect_texts(sub_closed, &mut sub_closed_texts);
+    assert_ne!(
+        sub_closed_texts,
+        vec!["Failed to connect to Work WireGuard"],
+        "closing panel must clear transient status_message"
+    );
 
     bridge.assert_zero_subprocesses();
 }

@@ -259,9 +259,11 @@ end
 local function refresh_status(state: NetworkState): boolean
 	local prev_fp = state.fingerprint
 	local had_vpns_in_snap = false
+	local had_active_vpn_in_snap = false
 	local ok, snap: any = pcall(shell.network.status)
 	if ok and type(snap) == "table" then
 		had_vpns_in_snap = type(snap.vpns) == "table"
+		had_active_vpn_in_snap = type(snap.active_vpn) == "string" and snap.active_vpn ~= ""
 		apply_network_snapshot(state, snap)
 	end
 	if #state.access_points == 0 then
@@ -274,7 +276,7 @@ local function refresh_status(state: NetworkState): boolean
 		local ok_vpn, vpns: any = pcall(shell.network.vpn_list)
 		if ok_vpn and type(vpns) == "table" and (#vpns > 0 or vpns.ok == nil) then
 			apply_vpns(state, vpns)
-			if state.active_vpn == nil then
+			if not had_active_vpn_in_snap then
 				state.active_vpn = derive_active_vpn(state.vpns)
 			end
 		end
@@ -322,6 +324,7 @@ end
 local function close_panel_state(state: NetworkState)
 	state.panel_open = false
 	state.panel_open_by_monitor = {}
+	state.status_message = nil
 	stop_stats_timer(state)
 end
 
@@ -401,16 +404,28 @@ local function find_vpn(state: NetworkState, target: string): VpnConnection?
 			return vpn
 		end
 	end
+
+	local exact: { VpnConnection } = {}
 	for _, vpn in ipairs(state.vpns) do
 		if vpn.name == target then
-			return vpn
+			table.insert(exact, vpn)
 		end
 	end
+	if #exact == 1 then
+		return exact[1]
+	elseif #exact > 1 then
+		return nil
+	end
+
 	local lower = string.lower(target)
+	local ci: { VpnConnection } = {}
 	for _, vpn in ipairs(state.vpns) do
 		if string.lower(vpn.name) == lower then
-			return vpn
+			table.insert(ci, vpn)
 		end
+	end
+	if #ci == 1 then
+		return ci[1]
 	end
 	return nil
 end
@@ -859,21 +874,31 @@ function M.on_event(state: NetworkState, topic: string, payload: JsonValue): boo
 		state.copied_field = nil
 		return true
 	elseif topic == "network.connectivity" then
+		local changed: boolean
 		if type(payload) == "string" then
 			state.connectivity = string.lower(payload)
-			return update_fingerprint(state)
+			changed = update_fingerprint(state)
 		elseif type(payload) == "table" and type((payload :: any).connectivity) == "string" then
 			state.connectivity = string.lower((payload :: any).connectivity)
-			return update_fingerprint(state)
+			changed = update_fingerprint(state)
 		else
-			return refresh_status(state)
+			changed = refresh_status(state)
 		end
+		if changed then
+			state.status_message = nil
+		end
+		return changed
 	elseif string.sub(topic, 1, 7) == "network" then
+		local changed: boolean
 		if is_network_snapshot(payload) then
-			return apply_network_snapshot(state, payload)
+			changed = apply_network_snapshot(state, payload)
 		else
-			return refresh_status(state)
+			changed = refresh_status(state)
 		end
+		if changed then
+			state.status_message = nil
+		end
+		return changed
 	end
 	return false
 end
