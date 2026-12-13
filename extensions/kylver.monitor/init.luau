@@ -9,11 +9,15 @@ local Panel = require("panel")
 type MonitorInfo = LayoutMap.MonitorInfo
 type MonitorMode = LayoutMap.MonitorMode
 type MonitorState = Panel.MonitorState
+type OutputBrightness = Panel.OutputBrightness
 type ConnectorBrightness = Panel.ConnectorBrightness
 type NightLightState = Panel.NightLightState
 
 local EXT_ID = "kylver.monitor"
-local DEFAULT_WARM_KELVIN = 4000
+local NIGHT_LIGHT_MIN_K = Panel.NIGHT_LIGHT_MIN_K
+local NIGHT_LIGHT_MAX_K = Panel.NIGHT_LIGHT_MAX_K
+local NIGHT_LIGHT_STEP_K = Panel.NIGHT_LIGHT_STEP_K
+local DEFAULT_WARM_KELVIN = Panel.NIGHT_LIGHT_DEFAULT_K
 local DEFAULT_DAY_KELVIN = 6500
 
 local M = {}
@@ -26,9 +30,34 @@ local function format_rate_str(rate: number): string
 	return s
 end
 
-local function extract_backend_kind(raw: any): string?
+local function clamp_percent(raw: number): number
+	if raw ~= raw or raw == math.huge or raw == -math.huge then
+		return 100
+	end
+	return math.clamp(math.floor(raw + 0.5), 0, 100)
+end
+
+local function clamp_kelvin(raw: number): number
+	if raw ~= raw or raw == math.huge or raw == -math.huge then
+		return DEFAULT_WARM_KELVIN
+	end
+	return math.clamp(math.floor(raw + 0.5), NIGHT_LIGHT_MIN_K, NIGHT_LIGHT_MAX_K)
+end
+
+local function clamp_kelvin_step(raw: number): number
+	if raw ~= raw or raw == math.huge or raw == -math.huge then
+		return DEFAULT_WARM_KELVIN
+	end
+	local stepped = math.floor((raw + NIGHT_LIGHT_STEP_K / 2) / NIGHT_LIGHT_STEP_K) * NIGHT_LIGHT_STEP_K
+	return math.clamp(stepped, NIGHT_LIGHT_MIN_K, NIGHT_LIGHT_MAX_K)
+end
+
+local function extract_backend_kind(raw: any): string
 	if type(raw) ~= "table" then
-		return nil
+		return "unavailable"
+	end
+	if type(raw.backend) == "string" and raw.backend ~= "" then
+		return raw.backend
 	end
 	if type(raw.backend) == "table" and type(raw.backend.kind) == "string" and raw.backend.kind ~= "" then
 		return raw.backend.kind
@@ -36,21 +65,48 @@ local function extract_backend_kind(raw: any): string?
 	if type(raw.device) == "string" and raw.device ~= "" then
 		return "sysfs"
 	end
-	return nil
+	if raw.available == true then
+		return "sysfs"
+	end
+	return "unavailable"
 end
 
-local function parse_connector_brightness(raw: any): ConnectorBrightness?
+local function extract_device(raw: any): string?
 	if type(raw) ~= "table" then
 		return nil
 	end
+	if type(raw.device) == "string" and raw.device ~= "" then
+		return raw.device
+	end
+	if type(raw.backend) == "table" then
+		if type(raw.backend.device) == "string" and raw.backend.device ~= "" then
+			return raw.backend.device
+		end
+		if type(raw.backend.bus) == "number" then
+			return "i2c-" .. tostring(math.floor(raw.backend.bus))
+		end
+	end
+	return nil
+end
+
+local function parse_output_brightness(raw: any): OutputBrightness?
+	if type(raw) ~= "table" then
+		return nil
+	end
+	if type(raw.available) ~= "boolean" and type(raw.percent) ~= "number" and raw.backend == nil then
+		return nil
+	end
 	local available = raw.available == true
-	local pct = if type(raw.percent) == "number"
-		then math.clamp(math.floor(raw.percent + 0.5), 1, 100)
-		else 100
+	local pct = if type(raw.percent) == "number" then clamp_percent(raw.percent) else 100
+	local backend = extract_backend_kind(raw)
+	if not available and backend == "sysfs" and raw.backend == nil and raw.device == nil then
+		backend = "unavailable"
+	end
 	return {
 		available = available,
 		percent = pct,
-		backend_kind = extract_backend_kind(raw),
+		backend = backend,
+		device = extract_device(raw),
 	}
 end
 
@@ -80,7 +136,7 @@ end
 
 local function normalize_outputs(
 	raw_outputs: any,
-	brightness_by_connector: { [string]: ConnectorBrightness },
+	brightness_by_output: { [string]: OutputBrightness },
 	fallback_available: boolean,
 	fallback_pct: number
 ): { MonitorInfo }
@@ -103,10 +159,12 @@ local function normalize_outputs(
 				then o.mirror_of
 				else nil
 			local enabled = if type(o.enabled) == "boolean" then o.enabled else true
-			local conn_bright = brightness_by_connector[o.name]
-			local mon_bright_avail = if conn_bright ~= nil then conn_bright.available else fallback_available
-			local mon_bright_pct = if conn_bright ~= nil then conn_bright.percent else fallback_pct
-			local mon_bright_backend = if conn_bright ~= nil then conn_bright.backend_kind else nil
+			local entry = brightness_by_output[o.name]
+			local mon_bright_avail = if entry ~= nil then entry.available else fallback_available
+			local mon_bright_pct = if entry ~= nil then entry.percent else fallback_pct
+			local mon_bright_backend: string? = if entry ~= nil and entry.backend ~= "unavailable"
+				then entry.backend
+				else nil
 
 			table.insert(out, {
 				id = idx,
@@ -150,44 +208,114 @@ local function selected_monitor(state: MonitorState): MonitorInfo?
 	return state.monitors[state.selected_index] or state.monitors[1]
 end
 
+local function find_monitor_by_name(state: MonitorState, name: string?): MonitorInfo?
+	if name == nil or name == "" then
+		return nil
+	end
+	for _, mon in ipairs(state.monitors) do
+		if mon.name == name then
+			return mon
+		end
+	end
+	return nil
+end
+
+local function store_output_brightness(state: MonitorState, output_name: string, entry: OutputBrightness)
+	state.brightness_by_output[output_name] = entry
+	local backend_kind: string? = if entry.backend ~= "unavailable" then entry.backend else nil
+	state.brightness_by_connector[output_name] = {
+		available = entry.available,
+		percent = entry.percent,
+		backend_kind = backend_kind,
+		device = entry.device,
+	}
+	for _, mon in ipairs(state.monitors) do
+		if mon.name == output_name then
+			mon.brightness_available = entry.available
+			mon.brightness = entry.percent
+			mon.brightness_backend = backend_kind
+		end
+	end
+end
+
 local function sync_selected_brightness(state: MonitorState)
 	local mon = selected_monitor(state)
 	if mon ~= nil then
-		local entry = state.brightness_by_connector[mon.name]
+		local entry = state.brightness_by_output[mon.name]
 		if entry ~= nil then
 			mon.brightness_available = entry.available
 			mon.brightness = entry.percent
-			mon.brightness_backend = entry.backend_kind
+			mon.brightness_backend = if entry.backend ~= "unavailable" then entry.backend else nil
 		end
 		state.brightness_available = (mon.brightness_available == true)
-		state.brightness_percent = math.clamp(math.floor((mon.brightness or 100) + 0.5), 1, 100)
+		state.brightness_percent = clamp_percent(mon.brightness or 100)
 	end
+end
+
+local function apply_brightness_list(state: MonitorState, raw_list: any): boolean
+	if type(raw_list) ~= "table" then
+		return false
+	end
+	local applied = false
+	for _, item in ipairs(raw_list) do
+		if type(item) == "table" then
+			local out_name = if type(item.output_name) == "string" and item.output_name ~= ""
+				then item.output_name
+				elseif type(item.connector) == "string" and item.connector ~= "" then item.connector
+				elseif type(item.name) == "string" and item.name ~= "" then item.name
+				else nil
+			if out_name ~= nil then
+				local parsed = parse_output_brightness(item)
+				if parsed ~= nil then
+					store_output_brightness(state, out_name, parsed)
+					applied = true
+				end
+			end
+		end
+	end
+	return applied
+end
+
+local function apply_brightness_map(state: MonitorState, raw_map: any): boolean
+	if type(raw_map) ~= "table" then
+		return false
+	end
+	local applied = false
+	for conn, raw_info in pairs(raw_map) do
+		if type(conn) == "string" and conn ~= "" then
+			local parsed = parse_output_brightness(raw_info)
+			if parsed ~= nil then
+				store_output_brightness(state, conn, parsed)
+				applied = true
+			end
+		end
+	end
+	return applied
 end
 
 local function refresh_connector_brightness(state: MonitorState, connector: string)
-	local ok, status = pcall(shell.compositor.brightness_get, connector)
+	local ok, status: any = pcall(shell.compositor.brightness_get, connector)
 	if ok then
-		local parsed = parse_connector_brightness(status)
+		local parsed = parse_output_brightness(status)
 		if parsed ~= nil then
-			state.brightness_by_connector[connector] = parsed
-			for _, mon in ipairs(state.monitors) do
-				if mon.name == connector then
-					mon.brightness_available = parsed.available
-					mon.brightness = parsed.percent
-					mon.brightness_backend = parsed.backend_kind
-				end
-			end
+			store_output_brightness(state, connector, parsed)
 			return
 		end
 	end
-	state.brightness_by_connector[connector] = {
+	store_output_brightness(state, connector, {
 		available = false,
 		percent = 100,
-		backend_kind = nil,
-	}
+		backend = "unavailable",
+		device = nil,
+	})
 end
 
 local function refresh_brightness(state: MonitorState)
+	local ok_list, list: any = pcall(shell.compositor.brightness_list)
+	if ok_list and apply_brightness_list(state, list) then
+		sync_selected_brightness(state)
+		return
+	end
 	if #state.monitors > 0 then
 		for _, mon in ipairs(state.monitors) do
 			refresh_connector_brightness(state, mon.name)
@@ -195,14 +323,20 @@ local function refresh_brightness(state: MonitorState)
 		sync_selected_brightness(state)
 		return
 	end
-	local ok, status = pcall(shell.compositor.brightness_get)
+	local ok, status: any = pcall(shell.compositor.brightness_get)
 	if ok then
-		local parsed = parse_connector_brightness(status)
+		local parsed = parse_output_brightness(status)
 		if parsed ~= nil then
 			state.brightness_available = parsed.available
 			state.brightness_percent = parsed.percent
-			if type(status) == "table" and type(status.connector) == "string" and status.connector ~= "" then
-				state.brightness_by_connector[status.connector] = parsed
+			if type(status) == "table" then
+				local out_name = if type(status.output_name) == "string" and status.output_name ~= ""
+					then status.output_name
+					elseif type(status.connector) == "string" and status.connector ~= "" then status.connector
+					else nil
+				if out_name ~= nil then
+					store_output_brightness(state, out_name, parsed)
+				end
 			end
 			return
 		end
@@ -210,25 +344,57 @@ local function refresh_brightness(state: MonitorState)
 	state.brightness_available = false
 end
 
-local function apply_night_light(state: MonitorState, raw: any)
+local function apply_night_light(state: MonitorState, raw: any): boolean
 	if type(raw) ~= "table" then
-		return
+		return false
 	end
+	local has_nl_field = type(raw.available) == "boolean"
+		or type(raw.enabled) == "boolean"
+		or type(raw.active) == "boolean"
+		or type(raw.mode) == "string"
+		or type(raw.effective_kelvin) == "number"
+		or type(raw.target_night_kelvin) == "number"
+		or type(raw.temperature_k) == "number"
+		or type(raw.kelvin) == "number"
+	if not has_nl_field then
+		return false
+	end
+
+	if type(raw.available) == "boolean" then
+		state.night_light_available = raw.available
+	else
+		state.night_light_available = true
+	end
+
 	local nl = state.night_light
 	if type(raw.enabled) == "boolean" then
 		nl.enabled = raw.enabled
+		state.night_light_enabled = raw.enabled
 	end
 	if type(raw.active) == "boolean" then
 		nl.active = raw.active
+	elseif type(raw.enabled) == "boolean" then
+		nl.active = raw.enabled
 	end
 	if type(raw.mode) == "string" and raw.mode ~= "" then
 		nl.mode = raw.mode
 	end
-	if type(raw.effective_kelvin) == "number" and raw.effective_kelvin > 0 then
-		nl.effective_kelvin = math.clamp(math.floor(raw.effective_kelvin + 0.5), 1700, 6500)
+	local raw_target_k: number? = if type(raw.target_night_kelvin) == "number" and raw.target_night_kelvin > 0
+		then raw.target_night_kelvin
+		elseif type(raw.temperature_k) == "number" and raw.temperature_k > 0 then raw.temperature_k
+		elseif type(raw.kelvin) == "number" and raw.kelvin > 0 then raw.kelvin
+		else nil
+	if raw_target_k ~= nil then
+		local clamped = clamp_kelvin(raw_target_k)
+		nl.target_night_kelvin = clamped
+		state.night_light_temp_k = clamped
 	end
-	if type(raw.target_night_kelvin) == "number" and raw.target_night_kelvin > 0 then
-		nl.target_night_kelvin = math.clamp(math.floor(raw.target_night_kelvin + 0.5), 1700, 6500)
+	if type(raw.effective_kelvin) == "number" and raw.effective_kelvin > 0 then
+		nl.effective_kelvin = clamp_kelvin(raw.effective_kelvin)
+	elseif nl.active and raw_target_k ~= nil then
+		nl.effective_kelvin = state.night_light_temp_k
+	elseif not nl.enabled then
+		nl.effective_kelvin = DEFAULT_DAY_KELVIN
 	end
 	if type(raw.hardware_ctm_active) == "boolean" then
 		nl.hardware_ctm_active = raw.hardware_ctm_active
@@ -242,12 +408,15 @@ local function apply_night_light(state: MonitorState, raw: any)
 		end
 		nl.yielded_outputs = yielded
 	end
+	return true
 end
 
 local function refresh_night_light(state: MonitorState)
-	local ok, nl = pcall(shell.compositor.night_light_get)
+	local ok, nl: any = pcall(shell.compositor.night_light_status)
 	if ok and type(nl) == "table" then
 		apply_night_light(state, nl)
+	elseif not ok then
+		state.night_light_available = false
 	end
 end
 
@@ -262,7 +431,7 @@ local function apply_outputs(state: MonitorState, raw_outputs: any)
 	local prev_name = if state.monitors[state.selected_index] then state.monitors[state.selected_index].name else nil
 	local monitors = normalize_outputs(
 		raw_outputs,
-		state.brightness_by_connector,
+		state.brightness_by_output,
 		state.brightness_available,
 		state.brightness_percent
 	)
@@ -295,19 +464,104 @@ local function apply_outputs(state: MonitorState, raw_outputs: any)
 	sync_selected_brightness(state)
 end
 
+local function apply_monitor_snapshot(state: MonitorState, raw: any)
+	if type(raw) ~= "table" then
+		return
+	end
+	if type(raw.brightness_list) == "table" then
+		apply_brightness_list(state, raw.brightness_list)
+	end
+	if type(raw.brightness_by_output) == "table" then
+		apply_brightness_map(state, raw.brightness_by_output)
+	end
+	if type(raw.brightness_by_connector) == "table" then
+		apply_brightness_map(state, raw.brightness_by_connector)
+	end
+	if type(raw.display_backlight) == "table" then
+		local bl = parse_output_brightness(raw.display_backlight)
+		if bl ~= nil then
+			if bl.available and bl.backend == "unavailable" then
+				bl.backend = "sysfs"
+			end
+			local matched_internal = false
+			for _, mon in ipairs(state.monitors) do
+				local existing = state.brightness_by_output[mon.name]
+				if mon.internal or (existing ~= nil and existing.backend == "sysfs") then
+					store_output_brightness(state, mon.name, {
+						available = bl.available,
+						percent = bl.percent,
+						backend = if bl.available then "sysfs" else "unavailable",
+						device = bl.device,
+					})
+					matched_internal = true
+				end
+			end
+			if not matched_internal and #state.monitors == 1 then
+				local only = state.monitors[1]
+				local existing = state.brightness_by_output[only.name]
+				if existing == nil or existing.backend ~= "ddc-ci" then
+					store_output_brightness(state, only.name, {
+						available = bl.available,
+						percent = bl.percent,
+						backend = if bl.available then "sysfs" else "unavailable",
+						device = bl.device,
+					})
+				end
+			end
+		end
+	end
+
+	if type(raw.night_light) == "table" then
+		apply_night_light(state, raw.night_light)
+	else
+		if type(raw.night_light_available) == "boolean" then
+			state.night_light_available = raw.night_light_available
+		end
+		if type(raw.night_light_enabled) == "boolean" then
+			if raw.night_light_available == nil and raw.night_light_enabled == true then
+				state.night_light_available = true
+			end
+			local enabled = raw.night_light_enabled
+			state.night_light_enabled = enabled
+			state.night_light.enabled = enabled
+			state.night_light.active = enabled
+			if enabled and (state.night_light.mode == "off" or state.night_light.mode == "") then
+				state.night_light.mode = "manual"
+			elseif not enabled and state.night_light.mode == "manual" then
+				state.night_light.mode = "off"
+			end
+			if not enabled then
+				state.night_light.effective_kelvin = DEFAULT_DAY_KELVIN
+			end
+		end
+		if type(raw.night_light_kelvin) == "number" and raw.night_light_kelvin > 0 then
+			local k = clamp_kelvin(raw.night_light_kelvin)
+			state.night_light_temp_k = k
+			state.night_light.target_night_kelvin = k
+			if state.night_light.active then
+				state.night_light.effective_kelvin = k
+			end
+		end
+	end
+
+	sync_selected_brightness(state)
+end
+
 local function apply_compositor_snapshot(state: MonitorState, snap: any)
 	if type(snap) ~= "table" then
 		return
 	end
+	if type(snap.monitor) == "table" then
+		apply_monitor_snapshot(state, snap.monitor)
+	end
+	if type(snap.brightness_list) == "table" then
+		apply_brightness_list(state, snap.brightness_list)
+	end
+	if type(snap.brightness_by_output) == "table" then
+		apply_brightness_map(state, snap.brightness_by_output)
+	end
 	if type(snap.brightness_by_connector) == "table" then
-		for conn, raw_info in pairs(snap.brightness_by_connector) do
-			if type(conn) == "string" and conn ~= "" then
-				local parsed = parse_connector_brightness(raw_info)
-				if parsed ~= nil then
-					state.brightness_by_connector[conn] = parsed
-				end
-			end
-		end
+		apply_brightness_map(state, snap.brightness_by_connector)
 	end
 	if type(snap.night_light) == "table" then
 		apply_night_light(state, snap.night_light)
@@ -315,20 +569,20 @@ local function apply_compositor_snapshot(state: MonitorState, snap: any)
 	if type(snap.outputs) == "table" then
 		apply_outputs(state, snap.outputs)
 	else
-		-- Reactive brightness-only snapshot events update connector entries on existing monitors.
+		-- Reactive brightness-only snapshot events update output entries on existing monitors.
 		for _, mon in ipairs(state.monitors) do
-			local entry = state.brightness_by_connector[mon.name]
+			local entry = state.brightness_by_output[mon.name]
 			if entry ~= nil then
 				mon.brightness_available = entry.available
 				mon.brightness = entry.percent
-				mon.brightness_backend = entry.backend_kind
+				mon.brightness_backend = if entry.backend ~= "unavailable" then entry.backend else nil
 			end
 		end
 		sync_selected_brightness(state)
 	end
 end
 
-local function apply_monitor_update(state: MonitorState, patch: { [string]: any })
+local function apply_monitor_update(state: MonitorState, patch: MonitorSetPatch)
 	local ok, res = pcall(shell.compositor.set_monitor, patch)
 	if not ok then
 		shell.log.warn("set_monitor failed: " .. tostring(res))
@@ -342,13 +596,36 @@ end
 local function apply_layout_positions(state: MonitorState)
 	for _, mon in ipairs(state.monitors) do
 		if mon.enabled ~= false then
-			pcall(shell.compositor.set_monitor, {
+			local patch: MonitorSetPatch = {
 				name = mon.name,
 				x = math.floor(mon.x or 0),
 				y = math.floor(mon.y or 0),
-			})
+			}
+			pcall(shell.compositor.set_monitor, patch)
 		end
 	end
+end
+
+local function sync_toggle_panel(state: MonitorState, monitor: string?): boolean
+	local ok_t, res: any = pcall(shell.ui.toggle_panel, EXT_ID, monitor)
+	local next_open = not state.panel_open
+	if ok_t and type(res) == "table" and type(res.visible) == "boolean" then
+		next_open = res.visible
+	end
+	state.panel_open = next_open
+	if next_open then
+		local ok_out, outputs = pcall(shell.compositor.outputs)
+		if ok_out and type(outputs) == "table" then
+			apply_outputs(state, outputs)
+		end
+		refresh_brightness(state)
+		refresh_night_light(state)
+		refresh_text_size(state)
+	else
+		state.rotate_menu_open = false
+		state.drag_session = nil
+	end
+	return next_open
 end
 
 function M.init(): MonitorState
@@ -360,7 +637,11 @@ function M.init(): MonitorState
 		text_size_px = 13,
 		brightness_available = false,
 		brightness_percent = 100,
+		brightness_by_output = {},
 		brightness_by_connector = {},
+		night_light_available = false,
+		night_light_enabled = false,
+		night_light_temp_k = DEFAULT_WARM_KELVIN,
 		night_light = {
 			enabled = false,
 			active = false,
@@ -391,16 +672,46 @@ function M.init(): MonitorState
 		apply_compositor_snapshot(state, payload)
 	end)
 
+	pcall(shell.on, "compositor.brightness", function(payload: any)
+		apply_compositor_snapshot(state, payload)
+	end)
+
+	pcall(shell.on, "monitor.changed", function(payload: any)
+		apply_monitor_snapshot(state, payload)
+	end)
+
 	shell.theme.on_change(function(_payload: any)
 		refresh_text_size(state)
 	end)
 
 	shell.ipc.register("toggle", function()
-		shell.ui.toggle_panel(EXT_ID)
-		return { ok = true }
+		local visible = sync_toggle_panel(state, nil)
+		return { ok = true, open = visible, visible = visible }
 	end)
 
 	return state
+end
+
+function M.on_ipc(state: MonitorState, action: string, args: any): any
+	if action == "toggle" then
+		local monitor: string? = nil
+		if type(args) == "table" then
+			local first = args[1]
+			if type(first) == "string" and first ~= "" then
+				monitor = first
+			elseif type(first) == "table" then
+				local f: any = first
+				if type(f.monitor) == "string" and f.monitor ~= "" then
+					monitor = f.monitor
+				elseif type(f.output) == "string" and f.output ~= "" then
+					monitor = f.output
+				end
+			end
+		end
+		local visible = sync_toggle_panel(state, monitor)
+		return { ok = true, open = visible, visible = visible }
+	end
+	return { ok = false, error = "unknown ipc action" }
 end
 
 function M.on_config_change(state: MonitorState, cfg: any)
@@ -412,13 +723,20 @@ end
 function M.on_event(state: MonitorState, topic: string, payload: any)
 	if topic == "compositor.changed" or string.sub(topic, 1, 11) == "compositor." then
 		apply_compositor_snapshot(state, payload)
+	elseif topic == "monitor.changed" then
+		apply_monitor_snapshot(state, payload)
 	elseif topic == "theme.changed" then
 		refresh_text_size(state)
 	end
 end
 
 function M.render_bar(state: MonitorState, ctx: any): any
-	local mon = selected_monitor(state)
+	local bar_monitor: string? = if type(ctx) == "table"
+			and type(ctx.monitor_name) == "string"
+			and ctx.monitor_name ~= ""
+		then ctx.monitor_name
+		else nil
+	local mon = find_monitor_by_name(state, bar_monitor) or selected_monitor(state)
 	local glyph = if mon and mon.internal then "󰌢" else "󰍹"
 	local tooltip = if mon
 		then string.format(
@@ -430,14 +748,26 @@ function M.render_bar(state: MonitorState, ctx: any): any
 			mon.scale or 1
 		)
 		else "Display & Monitor settings"
-	if mon ~= nil and mon.brightness_available == true then
-		tooltip = tooltip .. string.format(" · %d%%", math.clamp(math.floor((mon.brightness or 100) + 0.5), 1, 100))
+	if mon ~= nil then
+		local entry = state.brightness_by_output[mon.name]
+		if entry ~= nil and entry.available then
+			tooltip = tooltip .. string.format(" · %d%%", clamp_percent(entry.percent))
+		elseif mon.brightness_available == true then
+			tooltip = tooltip .. string.format(" · %d%%", clamp_percent(mon.brightness or 100))
+		end
 	elseif state.brightness_available then
 		tooltip = tooltip .. string.format(" · %d%%", state.brightness_percent)
 	end
-	if state.night_light.active then
+	if state.night_light_available and state.night_light_enabled and state.night_light.active then
 		tooltip = tooltip .. string.format(" · Night Light %dK", state.night_light.effective_kelvin)
 	end
+
+	local on_press: ActionRef = if bar_monitor ~= nil
+		then ui.action("toggle_panel", { monitor = bar_monitor })
+		else "toggle_panel"
+	local on_wheel: ActionRef = if bar_monitor ~= nil
+		then ui.action("bar_wheel", { output = bar_monitor })
+		else "bar_wheel"
 
 	return ui.bar_icon_button({
 		key = "kylver_monitor_bar_btn",
@@ -445,8 +775,8 @@ function M.render_bar(state: MonitorState, ctx: any): any
 		slot = "icon",
 		active = if ctx and ctx.panel_open then true else false,
 		tooltip = tooltip,
-		on_press = "toggle_panel",
-		on_wheel = "bar_wheel",
+		on_press = on_press,
+		on_wheel = on_wheel,
 	})
 end
 
@@ -457,23 +787,43 @@ end
 
 function M.on_action(state: MonitorState, action_id: string, payload: any)
 	if action_id == "toggle_panel" then
-		local ok, outputs = pcall(shell.compositor.outputs)
-		if ok then
-			apply_outputs(state, outputs)
+		local monitor: string? = nil
+		if type(payload) == "table" then
+			if type(payload.monitor) == "string" and payload.monitor ~= "" then
+				monitor = payload.monitor
+			elseif type(payload.output) == "string" and payload.output ~= "" then
+				monitor = payload.output
+			end
 		end
-		refresh_brightness(state)
-		refresh_night_light(state)
-		refresh_text_size(state)
-		shell.ui.toggle_panel(EXT_ID)
+		sync_toggle_panel(state, monitor)
 		return
 	end
 
 	if action_id == "bar_wheel" then
-		local mon = selected_monitor(state)
-		local avail = if mon ~= nil then (mon.brightness_available == true) else state.brightness_available
+		local payload_output: string? = nil
+		if type(payload) == "table" then
+			if type(payload.output) == "string" and payload.output ~= "" then
+				payload_output = payload.output
+			elseif type(payload.monitor) == "string" and payload.monitor ~= "" then
+				payload_output = payload.monitor
+			elseif type(payload.connector) == "string" and payload.connector ~= "" then
+				payload_output = payload.connector
+			end
+		end
+		local mon = find_monitor_by_name(state, payload_output) or selected_monitor(state)
+		local target_output: string? = payload_output or (if mon ~= nil then mon.name else nil)
+
+		local target_entry: OutputBrightness? = if target_output ~= nil
+			then state.brightness_by_output[target_output]
+			else nil
+		local avail = if target_entry ~= nil
+			then target_entry.available
+			elseif mon ~= nil then (mon.brightness_available == true)
+			else state.brightness_available
 		if not avail then
 			return
 		end
+
 		local step = if type(state.config.brightness_step) == "number"
 			then math.clamp(math.floor(state.config.brightness_step + 0.5), 1, 25)
 			else 5
@@ -503,25 +853,31 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				end
 			end
 		end
-		local delta = steps * step
+		local delta = math.clamp(math.floor(steps * step), -100, 100)
 		if delta ~= 0 then
-			local req: { [string]: any } = { delta = delta }
-			if mon ~= nil then
-				req.connector = mon.name
-			end
-			local ok, status = pcall(shell.compositor.brightness_adjust, req)
+			local req: { delta: number, connector: string?, monitor: string?, output: string? } = {
+				delta = delta,
+				output = if target_output ~= nil and target_output ~= "" then target_output else nil,
+			}
+			local ok, status: any = pcall(shell.compositor.brightness_adjust, req)
 			if ok and type(status) == "table" and type(status.percent) == "number" then
-				local pct = math.clamp(math.floor(status.percent + 0.5), 1, 100)
-				state.brightness_percent = pct
-				if mon ~= nil then
-					mon.brightness = pct
-					local prev = state.brightness_by_connector[mon.name]
-					state.brightness_by_connector[mon.name] = {
+				local pct = clamp_percent(status.percent)
+				if target_output ~= nil and target_output ~= "" then
+					local prev = state.brightness_by_output[target_output]
+					local parsed_backend = extract_backend_kind(status)
+					local backend = if parsed_backend ~= "unavailable"
+						then parsed_backend
+						elseif prev ~= nil then prev.backend
+						else "sysfs"
+					local device = extract_device(status) or (if prev ~= nil then prev.device else nil)
+					store_output_brightness(state, target_output, {
 						available = true,
 						percent = pct,
-						backend_kind = extract_backend_kind(status) or (if prev then prev.backend_kind else nil),
-					}
+						backend = backend,
+						device = device,
+					})
 				end
+				sync_selected_brightness(state)
 			end
 		end
 		return
@@ -532,7 +888,10 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 		state.rotate_menu_open = false
 		local mon = selected_monitor(state)
 		if mon ~= nil then
-			refresh_connector_brightness(state, mon.name)
+			local ok_list, list: any = pcall(shell.compositor.brightness_list)
+			if not (ok_list and apply_brightness_list(state, list)) then
+				refresh_connector_brightness(state, mon.name)
+			end
 			sync_selected_brightness(state)
 		end
 		return
@@ -606,82 +965,204 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 		return
 	end
 
-	if action_id == "brightness_change" or action_id == "brightness_commit" then
-		local val = if type(payload) == "table" and type(payload.value) == "number"
+	if
+		action_id == "brightness_change"
+		or action_id == "brightness_commit"
+		or action_id == "output_brightness_change"
+		or action_id == "output_brightness_commit"
+	then
+		local val: number? = if type(payload) == "table" and type(payload.value) == "number"
 			then payload.value
 			elseif type(payload) == "number" then payload
 			else nil
 		if val ~= nil then
-			local pct = math.clamp(math.floor(val + 0.5), 1, 100)
-			local mon = selected_monitor(state)
-			state.brightness_percent = pct
-			if mon ~= nil then
-				mon.brightness = pct
-				local prev = state.brightness_by_connector[mon.name]
-				state.brightness_by_connector[mon.name] = {
-					available = if prev ~= nil then prev.available else (mon.brightness_available == true),
-					percent = pct,
-					backend_kind = if prev ~= nil then prev.backend_kind else mon.brightness_backend,
-				}
-				if action_id == "brightness_commit" or mon.brightness_available == true then
-					pcall(shell.compositor.brightness_set, pct, mon.name)
+			local pct = clamp_percent(val)
+			local explicit_output: string? = nil
+			if type(payload) == "table" then
+				if type(payload.output) == "string" and payload.output ~= "" then
+					explicit_output = payload.output
+				elseif type(payload.connector) == "string" and payload.connector ~= "" then
+					explicit_output = payload.connector
+				elseif type(payload.monitor) == "string" and payload.monitor ~= "" then
+					explicit_output = payload.monitor
+				elseif type(payload.name) == "string" and payload.name ~= "" then
+					explicit_output = payload.name
 				end
-			elseif action_id == "brightness_commit" or state.brightness_available then
-				pcall(shell.compositor.brightness_set, pct)
+			end
+
+			local is_output_action = (action_id == "output_brightness_change" or action_id == "output_brightness_commit")
+			if is_output_action or explicit_output ~= nil then
+				local sel_mon = selected_monitor(state)
+				local target_name = explicit_output or (if sel_mon ~= nil then sel_mon.name else nil)
+				if target_name ~= nil and target_name ~= "" then
+					local prev = state.brightness_by_output[target_name]
+					local target_mon = find_monitor_by_name(state, target_name)
+					local is_avail = if prev ~= nil
+						then prev.available
+						elseif target_mon ~= nil then (target_mon.brightness_available == true)
+						else state.brightness_available
+					local backend = if prev ~= nil
+						then prev.backend
+						elseif target_mon ~= nil and type(target_mon.brightness_backend) == "string" then target_mon.brightness_backend
+						elseif target_mon ~= nil and target_mon.internal then "sysfs"
+						else "ddc-ci"
+					store_output_brightness(state, target_name, {
+						available = is_avail,
+						percent = pct,
+						backend = backend,
+						device = if prev ~= nil then prev.device else nil,
+					})
+					sync_selected_brightness(state)
+					if action_id == "output_brightness_commit" or action_id == "brightness_commit" or is_avail then
+						local req: { percent: number, connector: string?, monitor: string?, output: string? } = {
+							output = target_name,
+							percent = pct,
+						}
+						pcall(shell.compositor.brightness_set, req)
+					end
+				end
+			else
+				local mon = selected_monitor(state)
+				state.brightness_percent = pct
+				if mon ~= nil then
+					local prev = state.brightness_by_output[mon.name]
+					local is_avail = if prev ~= nil then prev.available else (mon.brightness_available == true)
+					local backend = if prev ~= nil
+						then prev.backend
+						elseif type(mon.brightness_backend) == "string" then mon.brightness_backend
+						elseif mon.internal then "sysfs"
+						else "ddc-ci"
+					store_output_brightness(state, mon.name, {
+						available = is_avail,
+						percent = pct,
+						backend = backend,
+						device = if prev ~= nil then prev.device else nil,
+					})
+					sync_selected_brightness(state)
+					if action_id == "brightness_commit" or is_avail then
+						pcall(shell.compositor.brightness_set, pct, mon.name)
+					end
+				elseif action_id == "brightness_commit" or state.brightness_available then
+					pcall(shell.compositor.brightness_set, pct)
+				end
 			end
 		end
 		return
 	end
 
-	if action_id == "night_light_toggle" then
+	if action_id == "toggle_night_light" or action_id == "night_light_toggle" then
 		local nl = state.night_light
+		local has_explicit = (type(payload) == "table" and type(payload.checked) == "boolean")
+			or type(payload) == "boolean"
 		local next_enabled = if type(payload) == "table" and type(payload.checked) == "boolean"
 			then payload.checked
 			elseif type(payload) == "boolean" then payload
-			else not nl.enabled
-		local target_k = math.clamp(math.floor((nl.target_night_kelvin or DEFAULT_WARM_KELVIN) + 0.5), 1700, 6500)
-		local patch: { [string]: any } = {
-			enabled = next_enabled,
-			temperature_k = target_k,
-		}
-		if next_enabled and (nl.mode == "off" or nl.mode == "") then
-			patch.mode = "manual"
-			nl.mode = "manual"
-		end
-		nl.enabled = next_enabled
-		nl.active = next_enabled and (nl.mode == "manual" or nl.active)
-		if nl.active then
-			nl.effective_kelvin = target_k
-		elseif not next_enabled then
-			nl.effective_kelvin = DEFAULT_DAY_KELVIN
-		end
-		local ok, err = pcall(shell.compositor.night_light_set, patch)
-		if not ok then
-			shell.log.warn("night_light_set failed: " .. tostring(err))
+			else not state.night_light_enabled
+		local target_k = clamp_kelvin_step(state.night_light_temp_k or nl.target_night_kelvin or DEFAULT_WARM_KELVIN)
+
+		if not has_explicit or next_enabled ~= state.night_light_enabled then
+			local ok, res: any = pcall(shell.compositor.toggle_night_light)
+			if not ok then
+				shell.log.warn("toggle_night_light failed: " .. tostring(res))
+			end
+			if ok and type(res) == "table" and type(res.enabled) == "boolean" then
+				apply_night_light(state, res)
+				if type(res.active) ~= "boolean" then
+					nl.active = res.enabled
+				end
+			else
+				state.night_light_enabled = next_enabled
+				nl.enabled = next_enabled
+				if next_enabled and (nl.mode == "off" or nl.mode == "") then
+					nl.mode = "manual"
+				elseif not next_enabled and nl.mode == "manual" then
+					nl.mode = "off"
+				end
+				nl.active = next_enabled and (nl.mode == "manual" or nl.active)
+				if nl.active then
+					nl.effective_kelvin = target_k
+				elseif not next_enabled then
+					nl.effective_kelvin = DEFAULT_DAY_KELVIN
+				end
+			end
+		else
+			local patch: NightLightPatch = {
+				enabled = next_enabled,
+				temperature_k = target_k,
+			}
+			if next_enabled and (nl.mode == "off" or nl.mode == "") then
+				patch.mode = "manual"
+				nl.mode = "manual"
+			end
+			state.night_light_enabled = next_enabled
+			nl.enabled = next_enabled
+			nl.active = next_enabled and (nl.mode == "manual" or nl.active)
+			if nl.active then
+				nl.effective_kelvin = target_k
+			elseif not next_enabled then
+				nl.effective_kelvin = DEFAULT_DAY_KELVIN
+			end
+			local ok, err = pcall(shell.compositor.set_night_light, patch)
+			if not ok then
+				shell.log.warn("set_night_light failed: " .. tostring(err))
+			end
 		end
 		return
 	end
 
 	if action_id == "night_light_temp_change" or action_id == "night_light_temp_commit" then
-		local val = if type(payload) == "table" and type(payload.value) == "number"
+		local val: number? = if type(payload) == "table" and type(payload.value) == "number"
 			then payload.value
 			elseif type(payload) == "number" then payload
 			else nil
 		if val ~= nil then
-			local temp = math.clamp(math.floor((val + 50) / 100) * 100, 1700, 6500)
+			local temp = clamp_kelvin_step(val)
 			local nl = state.night_light
+			state.night_light_temp_k = temp
 			nl.target_night_kelvin = temp
 			if nl.active then
 				nl.effective_kelvin = temp
 			end
-			if action_id == "night_light_temp_commit" or nl.enabled then
-				local ok, err = pcall(shell.compositor.night_light_set, {
-					enabled = nl.enabled,
+			if action_id == "night_light_temp_commit" or state.night_light_enabled then
+				local patch: NightLightPatch = {
+					enabled = state.night_light_enabled,
 					temperature_k = temp,
-				})
+				}
+				local ok, err = pcall(shell.compositor.set_night_light, patch)
 				if not ok then
-					shell.log.warn("night_light_set failed: " .. tostring(err))
+					shell.log.warn("set_night_light failed: " .. tostring(err))
 				end
+			end
+		end
+		return
+	end
+
+	if action_id == "set_night_light_preset" then
+		local raw_k: number? = if type(payload) == "table" and type(payload.temperature_k) == "number"
+			then payload.temperature_k
+			elseif type(payload) == "table" and type(payload.kelvin) == "number" then payload.kelvin
+			elseif type(payload) == "table" and type(payload.value) == "number" then payload.value
+			elseif type(payload) == "number" then payload
+			else nil
+		if raw_k ~= nil then
+			local temp = clamp_kelvin_step(raw_k)
+			local nl = state.night_light
+			state.night_light_enabled = true
+			state.night_light_temp_k = temp
+			nl.enabled = true
+			nl.active = true
+			if nl.mode == "off" or nl.mode == "" then
+				nl.mode = "manual"
+			end
+			nl.target_night_kelvin = temp
+			nl.effective_kelvin = temp
+			local patch: NightLightPatch = {
+				enabled = true,
+				temperature_k = temp,
+			}
+			local ok, err = pcall(shell.compositor.set_night_light, patch)
+			if not ok then
+				shell.log.warn("set_night_light failed: " .. tostring(err))
 			end
 		end
 		return
@@ -775,7 +1256,10 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				state.selected_index = hit
 				local mon = selected_monitor(state)
 				if mon ~= nil then
-					refresh_connector_brightness(state, mon.name)
+					local ok_list, list: any = pcall(shell.compositor.brightness_list)
+					if not (ok_list and apply_brightness_list(state, list)) then
+						refresh_connector_brightness(state, mon.name)
+					end
 					sync_selected_brightness(state)
 				end
 			end
@@ -828,7 +1312,8 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 			if state.rotate_menu_open then
 				state.rotate_menu_open = false
 			else
-				shell.ui.close_panel(EXT_ID)
+				state.panel_open = false
+				pcall(shell.ui.close_panel, EXT_ID)
 			end
 		elseif key == "r" then
 			state.rotate_menu_open = not state.rotate_menu_open
