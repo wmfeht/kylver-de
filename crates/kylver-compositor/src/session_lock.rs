@@ -1273,6 +1273,7 @@ impl KylverState {
 
         set_data_device_focus(&self.display_handle, &self.seat, None);
         set_primary_focus(&self.display_handle, &self.seat, None);
+        crate::ime::clear_ime_for_session_lock(self);
         self.suspend_selections_for_session_lock();
     }
 

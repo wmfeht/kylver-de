@@ -21,7 +21,7 @@ use smithay::{
             UpEvent,
         },
     },
-    reexports::wayland_server::{backend::ObjectId, protocol::wl_surface::WlSurface},
+    reexports::wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
     utils::{IsAlive, Serial},
     wayland::seat::WaylandFocus,
     xwayland::X11Surface,
@@ -101,8 +101,24 @@ impl KeyboardTarget<KylverState> for FocusTarget {
         serial: Serial,
     ) {
         match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
+            Self::Wayland(s) | Self::ShellPanel(s) => {
                 KeyboardTarget::enter(s, seat, data, keys, serial);
+            }
+            Self::LockSurface(s) => {
+                // Deliver `wl_keyboard::enter` directly to the lock client without delegating to
+                // `<WlSurface as KeyboardTarget>::enter`, which unconditionally binds
+                // `zwp_text_input_v3` focus and emits `zwp_text_input_v3::enter`.
+                if let Some(keyboard) = seat.get_keyboard()
+                    && let Some(client) = s.client()
+                {
+                    let pressed: Vec<u8> = keys
+                        .iter()
+                        .flat_map(|h| h.raw_code().raw().saturating_sub(8).to_ne_bytes())
+                        .collect();
+                    for kbd in keyboard.client_keyboards(&client) {
+                        kbd.enter(serial.into(), s, pressed.clone());
+                    }
+                }
             }
             Self::X11(x) => KeyboardTarget::enter(x, seat, data, keys, serial),
         }
@@ -110,8 +126,19 @@ impl KeyboardTarget<KylverState> for FocusTarget {
 
     fn leave(&self, seat: &Seat<KylverState>, data: &mut KylverState, serial: Serial) {
         match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
+            Self::Wayland(s) | Self::ShellPanel(s) => {
                 KeyboardTarget::leave(s, seat, data, serial);
+            }
+            Self::LockSurface(s) => {
+                // Deliver `wl_keyboard::leave` directly without touching `zwp_text_input_v3` or
+                // `zwp_input_method_v2`.
+                if let Some(keyboard) = seat.get_keyboard()
+                    && let Some(client) = s.client()
+                {
+                    for kbd in keyboard.client_keyboards(&client) {
+                        kbd.leave(serial.into(), s);
+                    }
+                }
             }
             Self::X11(x) => KeyboardTarget::leave(x, seat, data, serial),
         }

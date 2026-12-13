@@ -168,6 +168,7 @@ use crate::{
     foreign_toplevel::ForeignToplevelRegistry,
     gamma_control::{ColorControlArbiter, GammaControlState, OutputColorPlan, PendingGammaUpdate},
     idle::IdleTracker,
+    ime::ImeState,
     monitors::{MonitorConfigStore, PendingOutputChange, SavedMonitorConfig, TearingPolicy},
     night_light::NightLightManager,
     output_management::{self, OutputManagementState},
@@ -741,6 +742,9 @@ pub struct KylverState {
     /// Runtime `ext-session-lock-v1` session tracker, per-output lock surfaces, and locked key
     /// policy.
     pub session_lock: SessionLockRuntime,
+    /// Server-side Wayland IME stack state (`zwp_text_input_v3`, `zwp_input_method_v2`,
+    /// `zwp_virtual_keyboard_manager_v1`) and tracked candidate popups.
+    pub ime: ImeState,
     /// Optional connector name captured from `kylver_shell_manager_v1.set_dpms` while dispatching
     /// `Action::SetDpms`.
     pending_dpms_target_output: Option<String>,
@@ -1020,6 +1024,7 @@ impl KylverState {
         let idle_tracker = IdleTracker::new();
         crate::session_lock::register_session_lock_global(&display_handle);
         let session_lock = SessionLockRuntime::new();
+        let ime = ImeState::new_with_globals(&display_handle);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<Self>(&display_handle);
         let _shell_manager_global =
@@ -1187,6 +1192,7 @@ impl KylverState {
             last_output_vblanks: HashMap::new(),
             idle_tracker,
             session_lock,
+            ime,
             pending_dpms_target_output: None,
             pending_dpms_apply: None,
             last_broadcast_lock_state: (false, false),
@@ -7150,6 +7156,7 @@ impl CompositorHandler for KylverState {
 
         // Notify PopupManager of popup surface commits and ensure initial configure is sent.
         self.popups.commit(surface);
+        let _ = crate::ime::on_ime_popup_commit(self, surface, fallback_size);
         if let Some(PopupKind::Xdg(ref popup)) = self.popups.find_popup(surface)
             && !popup.is_initial_configure_sent()
             && let Err(err) = popup.send_configure()
@@ -7700,6 +7707,7 @@ impl SeatHandler for KylverState {
         if self.core.is_locked() {
             set_data_device_focus(&self.display_handle, seat, None);
             set_primary_focus(&self.display_handle, seat, None);
+            crate::ime::sync_text_input_focus(self, None);
             return;
         }
         let client = focused
@@ -7707,6 +7715,7 @@ impl SeatHandler for KylverState {
             .and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client.clone());
         set_primary_focus(&self.display_handle, seat, client);
+        crate::ime::sync_text_input_focus(self, focused);
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
