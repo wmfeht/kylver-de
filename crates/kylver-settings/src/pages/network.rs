@@ -16,9 +16,8 @@ use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, row, text, text_input};
 
 use crate::controls::{
     BadgeTone, RowSpec, action_button, badge_pill, card_surface, compact_font, control_border,
-    group_card, icon_button, mono_font, option_row, panel_border, readable_accent_ink,
-    row_desc_font, row_title_font, section_heading, signal_badge, small_medium_font,
-    switch_control, switch_row,
+    icon_button, mono_font, option_row, panel_border, readable_accent_ink, row_desc_font,
+    row_title_font, section_heading, signal_badge, small_medium_font, switch_control, switch_row,
 };
 use crate::host::SavedNetworkProfile;
 use crate::state::SettingsState;
@@ -38,12 +37,14 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     let contains = |s: &str| s.to_ascii_lowercase().contains(needle);
     let opt_contains = |opt: &Option<String>| opt.as_deref().is_some_and(contains);
 
-    snap.access_points
+    snap.access_points.iter().any(|ap| {
+        contains(&ap.ssid)
+            || contains(&ap.band)
+            || format_band_label(ap.frequency_mhz, &ap.band).is_some_and(contains)
+    }) || snap
+        .devices
         .iter()
-        .any(|ap| contains(&ap.ssid) || contains(&ap.band))
-        || snap.devices.iter().any(|d| {
-            contains(&d.iface) || opt_contains(&d.ipv4_address) || opt_contains(&d.gateway)
-        })
+        .any(|d| contains(&d.iface) || opt_contains(&d.ipv4_address) || opt_contains(&d.gateway))
         || snap
             .vpns
             .iter()
@@ -75,7 +76,7 @@ pub fn build(state: &SettingsState, _menu_layer: &mut Vec<El>) -> Vec<El> {
     if !state.network.snapshot.available {
         let mut out = Vec::new();
         if let Some(card) = unavailable_card(look) {
-            out.push(section_heading(look, "NETWORK", true));
+            out.push(section_heading(look, "NETWORK", true).key("network-heading-unavailable"));
             out.push(card);
         }
         return out;
@@ -85,33 +86,57 @@ pub fn build(state: &SettingsState, _menu_layer: &mut Vec<El>) -> Vec<El> {
     let mut first = true;
 
     if let Some(card) = active_connection_section(state, look, &needle, &matches) {
-        out.push(section_heading(
-            look,
-            "ACTIVE CONNECTION & LINK DETAILS",
-            first,
-        ));
+        out.push(
+            section_heading(look, "ACTIVE CONNECTION & LINK DETAILS", first)
+                .key("network-heading-active"),
+        );
         first = false;
         out.push(card);
     }
 
     if let Some(card) = wifi_section(state, look, &needle, &matches) {
-        out.push(section_heading(look, "WI-FI", first));
+        out.push(section_heading(look, "WI-FI", first).key("network-heading-wifi"));
         first = false;
         out.push(card);
     }
 
     if let Some(card) = saved_networks_section(state, look, &needle, &matches) {
-        out.push(section_heading(look, "SAVED NETWORKS", first));
+        out.push(section_heading(look, "SAVED NETWORKS", first).key("network-heading-saved"));
         first = false;
         out.push(card);
     }
 
     if let Some(card) = vpn_section(state, look, &needle, &matches) {
-        out.push(section_heading(look, "VPN CONNECTIONS", first));
+        out.push(section_heading(look, "VPN CONNECTIONS", first).key("network-heading-vpn"));
         out.push(card);
     }
 
     out
+}
+
+fn keyed_group_card(look: &KylverLook, card_key: &str, rows: Vec<(String, El)>) -> Option<El> {
+    if rows.is_empty() {
+        return None;
+    }
+    let border = panel_border(look);
+    let mut card = col()
+        .key(card_key.to_owned())
+        .w_full()
+        .min_w(0.0)
+        .radius(look.round(10.0))
+        .fill(card_surface(look))
+        .border(1.0, border);
+    for (idx, (row_key, item)) in rows.into_iter().enumerate() {
+        let mut slot = col()
+            .key(format!("{card_key}-slot-{row_key}"))
+            .w_full()
+            .min_w(0.0);
+        if idx > 0 {
+            slot = slot.border_sides([1.0, 0.0, 0.0, 0.0], border);
+        }
+        card = card.child(slot.child(item));
+    }
+    Some(card)
 }
 
 fn unavailable_card(look: &KylverLook) -> Option<El> {
@@ -166,7 +191,11 @@ fn unavailable_card(look: &KylverLook) -> Option<El> {
             |s, _| s.refresh_network(),
         ));
 
-    group_card(look, vec![Some(body)])
+    keyed_group_card(
+        look,
+        "network-card-unavailable",
+        vec![("unavailable".to_owned(), body)],
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,9 +327,6 @@ fn sort_and_dedup_access_points(
         }
         let mut candidate = ap.clone();
         candidate.ssid = trimmed.to_owned();
-        if active_ssid.is_some_and(|active| active == trimmed) {
-            candidate.active = true;
-        }
 
         let replace = match by_ssid.get(trimmed) {
             None => true,
@@ -323,6 +349,13 @@ fn sort_and_dedup_access_points(
         }
     }
 
+    if let Some(active_name) = active_ssid.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(entry) = by_ssid.get_mut(active_name)
+        && !entry.active
+    {
+        entry.active = true;
+    }
+
     let mut sorted: Vec<WifiAccessPoint> = by_ssid.into_values().collect();
     sorted.sort_by(|a, b| {
         b.active
@@ -342,13 +375,6 @@ fn is_wifi_profile_kind(kind: &str) -> bool {
     matches!(
         kind.trim().to_ascii_lowercase().as_str(),
         "802-11-wireless" | "wifi" | "wi-fi" | "wireless"
-    )
-}
-
-fn is_ethernet_profile_kind(kind: &str) -> bool {
-    matches!(
-        kind.trim().to_ascii_lowercase().as_str(),
-        "802-3-ethernet" | "ethernet" | "wired"
     )
 }
 
@@ -403,16 +429,31 @@ fn resolve_vpn_active_ip(vpn: &VpnConnection, devices: &[NetworkDeviceInfo]) -> 
         return None;
     }
     let name_lower = vpn.name.trim().to_ascii_lowercase();
-    let is_wg = vpn.vpn_type.eq_ignore_ascii_case("wireguard");
+    let has_ip = |d: &&NetworkDeviceInfo| d.connected && d.ipv4_address.is_some();
+
+    if let Some(ip) = devices
+        .iter()
+        .filter(has_ip)
+        .find(|d| d.iface.eq_ignore_ascii_case(&name_lower))
+        .and_then(|d| d.ipv4_address.clone())
+    {
+        return Some(ip);
+    }
+
+    let is_wg = matches!(
+        vpn.vpn_type.trim().to_ascii_lowercase().as_str(),
+        "wireguard" | "wg"
+    );
     devices
         .iter()
+        .filter(has_ip)
         .find(|d| {
-            d.connected
-                && d.ipv4_address.is_some()
-                && (d.iface.eq_ignore_ascii_case(&name_lower)
-                    || (is_wg && d.iface.to_ascii_lowercase().starts_with("wg"))
-                    || d.iface.to_ascii_lowercase().starts_with("tun")
-                    || d.iface.to_ascii_lowercase().starts_with("tap"))
+            let iface = d.iface.to_ascii_lowercase();
+            if is_wg {
+                iface.starts_with("wg")
+            } else {
+                iface.starts_with("tun") || iface.starts_with("tap")
+            }
         })
         .and_then(|d| d.ipv4_address.clone())
 }
@@ -435,12 +476,10 @@ fn resolve_active_link_detail(snap: &NetworkSnapshot) -> Option<String> {
                 .map(|mbps| format!("{mbps} Mbps"))
         }
         NetworkKind::Wifi => {
-            let active_ap = snap.access_points.iter().find(|ap| {
-                ap.active
-                    || snap
-                        .active_ssid
-                        .as_deref()
-                        .is_some_and(|ssid| ssid == ap.ssid)
+            let active_ap = snap.access_points.iter().find(|ap| ap.active).or_else(|| {
+                snap.active_ssid
+                    .as_deref()
+                    .and_then(|ssid| snap.access_points.iter().find(|ap| ap.ssid == ssid))
             });
             active_ap.and_then(|ap| {
                 let band = format_band_label(ap.frequency_mhz, &ap.band);
@@ -464,25 +503,54 @@ fn wifi_device_iface(snap: &NetworkSnapshot) -> Option<String> {
         .map(|d| d.iface.clone())
 }
 
-fn ethernet_connect_target(saved_profiles: &[SavedNetworkProfile], iface: &str) -> String {
-    saved_profiles
-        .iter()
-        .find(|p| is_ethernet_profile_kind(&p.kind))
-        .map_or_else(|| iface.to_owned(), |p| p.name.clone())
-}
-
 fn wifi_passphrase_draft_key(ssid: &str) -> String {
     format!("wifi-passphrase-{ssid}")
 }
 
 fn extract_wifi_passphrase(state: &SettingsState, ssid: &str) -> String {
     let key = wifi_passphrase_draft_key(ssid);
-    state
-        .draft_edits
-        .get(&key)
-        .map(|ed| ed.text.clone())
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| state.wifi_passphrase_draft.clone())
+    if let Some(edit) = state.draft_edits.get(&key) {
+        edit.text.clone()
+    } else {
+        state.wifi_passphrase_draft.clone()
+    }
+}
+
+fn submit_wifi_passphrase(state: &mut SettingsState, ssid: &str) {
+    let secret = extract_wifi_passphrase(state, ssid);
+    if secret.is_empty() {
+        state.save_error = Some(format!(
+            "Enter a Wi-Fi passphrase for `{ssid}` before connecting."
+        ));
+        return;
+    }
+    state.network_connect(ssid, Some(&secret));
+}
+
+fn connect_wifi_network(state: &mut SettingsState, ssid: &str) {
+    let saved = is_saved_ssid(&state.network.saved_profiles, ssid);
+    let secured = state
+        .network
+        .snapshot
+        .access_points
+        .iter()
+        .filter(|ap| ap.ssid.trim() == ssid)
+        .any(|ap| ap.secured);
+    if secured && !saved {
+        if state.wifi_passphrase_target_ssid.as_deref() != Some(ssid) {
+            state.open_wifi_passphrase(ssid);
+        }
+    } else {
+        state.network_connect(ssid, None);
+    }
+}
+
+fn disconnect_wifi_network(state: &mut SettingsState) {
+    if let Some(iface) = wifi_device_iface(&state.network.snapshot) {
+        state.network_disconnect(Some(&iface));
+    } else if state.network.snapshot.active_kind == NetworkKind::Wifi {
+        state.network_disconnect(None);
+    }
 }
 
 fn detail_cell(look: &KylverLook, key: &str, label: &str, value: String) -> El {
@@ -510,7 +578,7 @@ fn active_connection_section(
     let kit = &look.kit;
     let c = &kit.c;
 
-    let mut rows: Vec<Option<El>> = Vec::new();
+    let mut rows: Vec<(String, El)> = Vec::new();
 
     let hero_dynamic_match = !needle.is_empty()
         && (snap
@@ -544,7 +612,7 @@ fn active_connection_section(
     {
         let (transport_icon, connected) = match snap.active_kind {
             NetworkKind::Wifi => (IconName::Wifi, true),
-            NetworkKind::Ethernet => (IconName::Network, true),
+            NetworkKind::Ethernet => (IconName::Ethernet, true),
             NetworkKind::Disconnected => (IconName::Network, false),
         };
 
@@ -668,7 +736,7 @@ fn active_connection_section(
             )
             .child(right_cluster);
 
-        rows.push(Some(hero_row));
+        rows.push(("hero".to_owned(), hero_row));
 
         let active_dev = snap
             .active_iface
@@ -711,7 +779,7 @@ fn active_connection_section(
             .child(detail_cell(look, "mac", "MAC", mac))
             .child(detail_cell(look, "link", "Link", link));
 
-        rows.push(Some(details_row));
+        rows.push(("details".to_owned(), details_row));
     }
 
     let eth_section_match =
@@ -732,10 +800,16 @@ fn active_connection_section(
             continue;
         }
 
-        let mut controls = row().gap(8.0).items_center();
+        let mut controls = row()
+            .key(format!("network-eth-controls-{idx}-{}", dev.iface))
+            .gap(8.0)
+            .items_center();
 
         if let Some(mbps) = dev.speed_mbps.filter(|&speed| speed > 0) {
-            controls = controls.child(badge_pill(look, format!("{mbps} Mbps"), BadgeTone::Muted));
+            controls = controls.child(
+                badge_pill(look, format!("{mbps} Mbps"), BadgeTone::Muted)
+                    .key(format!("network-eth-speed-{idx}-{}", dev.iface)),
+            );
         }
 
         if let Some(ip) = dev.ipv4_address.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -750,7 +824,10 @@ fn active_connection_section(
         if dev.connected {
             let iface = dev.iface.clone();
             controls = controls
-                .child(badge_pill(look, "Connected", BadgeTone::Accent))
+                .child(
+                    badge_pill(look, "Connected", BadgeTone::Accent)
+                        .key(format!("network-eth-status-{idx}-{}", dev.iface)),
+                )
                 .child(action_button(
                     look,
                     format!("network-eth-disconnect-{idx}-{}", dev.iface),
@@ -761,16 +838,20 @@ fn active_connection_section(
                     move |s, _| s.network_disconnect(Some(&iface)),
                 ));
         } else {
-            let target = ethernet_connect_target(&net.saved_profiles, &dev.iface);
-            controls = controls.child(action_button(
-                look,
-                format!("network-eth-connect-{idx}-{}", dev.iface),
-                "Connect",
-                None,
-                true,
-                false,
-                move |s, _| s.network_connect(&target, None),
-            ));
+            controls = controls
+                .child(
+                    badge_pill(look, "Disconnected", BadgeTone::Muted)
+                        .key(format!("network-eth-status-{idx}-{}", dev.iface)),
+                )
+                .child(action_button(
+                    look,
+                    format!("network-eth-connect-{idx}-{}", dev.iface),
+                    "Connect",
+                    None,
+                    false,
+                    true,
+                    |_, _| {},
+                ));
         }
 
         let desc = if dev.connected {
@@ -817,10 +898,10 @@ fn active_connection_section(
             )
             .child(controls);
 
-        rows.push(Some(eth_row));
+        rows.push((format!("eth-{idx}-{}", dev.iface), eth_row));
     }
 
-    group_card(look, rows)
+    keyed_group_card(look, "network-card-active", rows)
 }
 
 fn wifi_passphrase_field(state: &SettingsState, look: &KylverLook, ssid: &str) -> El {
@@ -853,8 +934,7 @@ fn wifi_passphrase_field(state: &SettingsState, look: &KylverLook, ssid: &str) -
         .on_input_key(
             move |s: &mut SettingsState, ev: &KeyEvent, _tx: &mut Tx| match ev.key {
                 Key::Enter => {
-                    let secret = extract_wifi_passphrase(s, &ssid_submit);
-                    s.network_connect(&ssid_submit, Some(&secret));
+                    submit_wifi_passphrase(s, &ssid_submit);
                     true
                 }
                 Key::Escape => {
@@ -904,6 +984,8 @@ fn wifi_section(
             static_wifi_match
                 || ap.ssid.to_ascii_lowercase().contains(needle)
                 || ap.band.to_ascii_lowercase().contains(needle)
+                || format_band_label(ap.frequency_mhz, &ap.band)
+                    .is_some_and(|b| b.to_ascii_lowercase().contains(needle))
         })
         .collect();
 
@@ -911,19 +993,27 @@ fn wifi_section(
         return None;
     }
 
-    let mut rows: Vec<Option<El>> = Vec::new();
+    let mut rows: Vec<(String, El)> = Vec::new();
 
     if static_wifi_match {
-        rows.push(Some(switch_row(
-            look,
-            RowSpec::new(
-                "network-wifi-radio",
-                "Wi-Fi",
-                "Turn the wireless radio on or off.",
+        rows.push((
+            "radio".to_owned(),
+            switch_row(
+                look,
+                RowSpec::new(
+                    "network-wifi-radio",
+                    "Wi-Fi",
+                    "Turn the wireless radio on or off.",
+                ),
+                snap.wireless_enabled,
+                |s, enabled, _| {
+                    if !enabled {
+                        s.cancel_wifi_passphrase();
+                    }
+                    s.network_set_wifi(enabled);
+                },
             ),
-            snap.wireless_enabled,
-            |s, enabled, _| s.network_set_wifi(enabled),
-        )));
+        ));
 
         let count_desc = if !snap.wireless_enabled {
             "Radio is turned off".to_owned()
@@ -935,34 +1025,36 @@ fn wifi_section(
             format!("{} networks in range", sorted_aps.len())
         };
 
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new("network-wifi-scan-row", "Available networks", &count_desc),
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(
-                    text("Scan")
-                        .font(small_medium_font(look))
-                        .color(if snap.wireless_enabled {
+        rows.push((
+            "scan".to_owned(),
+            option_row(
+                look,
+                RowSpec::new("network-wifi-scan-row", "Available networks", &count_desc),
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(text("Scan").font(small_medium_font(look)).color(
+                        if snap.wireless_enabled {
                             c.text_muted
                         } else {
                             c.text_weak
-                        }),
-                )
-                .child(icon_button(
-                    look,
-                    "network-wifi-scan-btn".to_owned(),
-                    "Scan for Wi-Fi networks",
-                    IconName::Refresh,
-                    !snap.wireless_enabled,
-                    |s, _| s.network_scan(),
-                )),
-        )));
+                        },
+                    ))
+                    .child(icon_button(
+                        look,
+                        "network-wifi-scan-btn".to_owned(),
+                        "Scan for Wi-Fi networks",
+                        IconName::Refresh,
+                        !snap.wireless_enabled,
+                        |s, _| s.network_scan(),
+                    )),
+            ),
+        ));
     }
 
     if !snap.wireless_enabled {
-        rows.push(Some(
+        rows.push((
+            "radio-off".to_owned(),
             row()
                 .key("network-wifi-radio-off")
                 .w_full()
@@ -991,11 +1083,12 @@ fn wifi_section(
                         ),
                 ),
         ));
-        return group_card(look, rows);
+        return keyed_group_card(look, "network-card-wifi", rows);
     }
 
     if matching_aps.is_empty() {
-        rows.push(Some(
+        rows.push((
+            "empty".to_owned(),
             row()
                 .key("network-wifi-empty")
                 .w_full()
@@ -1022,10 +1115,8 @@ fn wifi_section(
                         ),
                 ),
         ));
-        return group_card(look, rows);
+        return keyed_group_card(look, "network-card-wifi", rows);
     }
-
-    let wifi_iface = wifi_device_iface(snap);
 
     for ap in matching_aps {
         let saved = is_saved_ssid(&net.saved_profiles, &ap.ssid);
@@ -1033,17 +1124,29 @@ fn wifi_section(
         let passphrase_open =
             state.wifi_passphrase_target_ssid.as_deref() == Some(ap.ssid.as_str());
 
-        let mut title_line = row().gap(8.0).items_center().min_w(0.0).child(
-            text(ap.ssid.clone())
-                .font(row_title_font(look))
-                .color(c.text_base)
-                .truncate(),
-        );
+        let mut title_line = row()
+            .key(format!("network-wifi-title-{}", ap.ssid))
+            .gap(8.0)
+            .items_center()
+            .min_w(0.0)
+            .child(
+                text(ap.ssid.clone())
+                    .key(format!("network-wifi-ssid-{}", ap.ssid))
+                    .font(row_title_font(look))
+                    .color(c.text_base)
+                    .truncate(),
+            );
         if let Some(band_label) = band {
-            title_line = title_line.child(badge_pill(look, band_label, BadgeTone::Muted));
+            title_line = title_line.child(
+                badge_pill(look, band_label, BadgeTone::Muted)
+                    .key(format!("network-wifi-band-{}", ap.ssid)),
+            );
         }
         if saved && !ap.active {
-            title_line = title_line.child(badge_pill(look, "Saved", BadgeTone::Muted));
+            title_line = title_line.child(
+                badge_pill(look, "Saved", BadgeTone::Muted)
+                    .key(format!("network-wifi-saved-{}", ap.ssid)),
+            );
         }
 
         let subtitle = if ap.active {
@@ -1056,16 +1159,21 @@ fn wifi_section(
             "Secured network"
         };
 
-        let mut controls =
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(signal_badge(look, ap.strength, ap.secured));
+        let mut controls = row()
+            .key(format!("network-wifi-controls-{}", ap.ssid))
+            .gap(8.0)
+            .items_center()
+            .child(
+                signal_badge(look, ap.strength, ap.secured)
+                    .key(format!("network-wifi-signal-{}", ap.ssid)),
+            );
 
         if ap.active {
-            let iface = wifi_iface.clone();
             controls = controls
-                .child(badge_pill(look, "Connected", BadgeTone::Accent))
+                .child(
+                    badge_pill(look, "Connected", BadgeTone::Accent)
+                        .key(format!("network-wifi-connected-{}", ap.ssid)),
+                )
                 .child(action_button(
                     look,
                     format!("network-wifi-disconnect-{}", ap.ssid),
@@ -1073,11 +1181,10 @@ fn wifi_section(
                     None,
                     false,
                     false,
-                    move |s, _| s.network_disconnect(iface.as_deref()),
+                    |s, _| disconnect_wifi_network(s),
                 ));
         } else {
             let ssid_connect = ap.ssid.clone();
-            let needs_passphrase = ap.secured && !saved;
             controls = controls.child(action_button(
                 look,
                 format!("network-wifi-connect-{}", ap.ssid),
@@ -1085,13 +1192,7 @@ fn wifi_section(
                 None,
                 passphrase_open,
                 false,
-                move |s, _| {
-                    if needs_passphrase {
-                        s.open_wifi_passphrase(&ssid_connect);
-                    } else {
-                        s.network_connect(&ssid_connect, None);
-                    }
-                },
+                move |s, _| connect_wifi_network(s, &ssid_connect),
             ));
         }
 
@@ -1119,10 +1220,11 @@ fn wifi_section(
             )
             .child(controls);
 
-        rows.push(Some(ap_row));
+        rows.push((format!("ap-{}", ap.ssid), ap_row));
 
         if passphrase_open {
             let ssid_submit = ap.ssid.clone();
+            let passphrase_empty = extract_wifi_passphrase(state, &ap.ssid).is_empty();
             let pass_row = row()
                 .key(format!("network-wifi-passphrase-row-{}", ap.ssid))
                 .w_full()
@@ -1145,11 +1247,8 @@ fn wifi_section(
                     "Connect",
                     None,
                     true,
-                    false,
-                    move |s, _| {
-                        let secret = extract_wifi_passphrase(s, &ssid_submit);
-                        s.network_connect(&ssid_submit, Some(&secret));
-                    },
+                    passphrase_empty,
+                    move |s, _| submit_wifi_passphrase(s, &ssid_submit),
                 ))
                 .child(action_button(
                     look,
@@ -1161,11 +1260,11 @@ fn wifi_section(
                     |s, _| s.cancel_wifi_passphrase(),
                 ));
 
-            rows.push(Some(pass_row));
+            rows.push((format!("passphrase-{}", ap.ssid), pass_row));
         }
     }
 
-    group_card(look, rows)
+    keyed_group_card(look, "network-card-wifi", rows)
 }
 
 fn saved_networks_section(
@@ -1197,9 +1296,11 @@ fn saved_networks_section(
     }
 
     if profiles.is_empty() {
-        return group_card(
+        return keyed_group_card(
             look,
-            vec![Some(
+            "network-card-saved",
+            vec![(
+                "empty".to_owned(),
                 row()
                     .key("network-saved-empty")
                     .w_full()
@@ -1215,7 +1316,7 @@ fn saved_networks_section(
         );
     }
 
-    let mut rows: Vec<Option<El>> = Vec::new();
+    let mut rows: Vec<(String, El)> = Vec::new();
     for (idx, profile) in matching_profiles {
         let uuid_toggle = profile.uuid.clone();
         let name_forget = profile.name.clone();
@@ -1292,10 +1393,10 @@ fn saved_networks_section(
             )
             .child(controls);
 
-        rows.push(Some(profile_row));
+        rows.push((format!("saved-{idx}-{}", profile.uuid), profile_row));
     }
 
-    group_card(look, rows)
+    keyed_group_card(look, "network-card-saved", rows)
 }
 
 fn vpn_section(
@@ -1327,9 +1428,11 @@ fn vpn_section(
     }
 
     if vpns.is_empty() {
-        return group_card(
+        return keyed_group_card(
             look,
-            vec![Some(
+            "network-card-vpn",
+            vec![(
+                "empty".to_owned(),
                 row()
                     .key("network-vpn-empty")
                     .w_full()
@@ -1359,7 +1462,7 @@ fn vpn_section(
         );
     }
 
-    let mut rows: Vec<Option<El>> = Vec::new();
+    let mut rows: Vec<(String, El)> = Vec::new();
     for (idx, vpn) in matching_vpns {
         let uuid_toggle = vpn.uuid.clone();
         let protocol = format_vpn_protocol(&vpn.vpn_type);
@@ -1388,7 +1491,10 @@ fn vpn_section(
             )
             .child(badge_pill(look, protocol, BadgeTone::Muted));
 
-        let mut controls = row().gap(8.0).items_center();
+        let mut controls = row()
+            .key(format!("network-vpn-controls-{idx}-{}", vpn.uuid))
+            .gap(8.0)
+            .items_center();
 
         if vpn.active {
             if let Some(ip) = active_ip {
@@ -1399,11 +1505,20 @@ fn vpn_section(
                     true,
                 ));
             }
-            controls = controls.child(badge_pill(look, "Connected", BadgeTone::Accent));
+            controls = controls.child(
+                badge_pill(look, "Connected", BadgeTone::Accent)
+                    .key(format!("network-vpn-status-{idx}-{}", vpn.uuid)),
+            );
         } else if vpn.state == NM_ACTIVE_CONNECTION_STATE_ACTIVATING {
-            controls = controls.child(badge_pill(look, "Connecting\u{2026}", BadgeTone::Accent));
+            controls = controls.child(
+                badge_pill(look, "Connecting\u{2026}", BadgeTone::Accent)
+                    .key(format!("network-vpn-status-{idx}-{}", vpn.uuid)),
+            );
         } else if vpn.state == NM_ACTIVE_CONNECTION_STATE_DEACTIVATING {
-            controls = controls.child(badge_pill(look, "Disconnecting\u{2026}", BadgeTone::Muted));
+            controls = controls.child(
+                badge_pill(look, "Disconnecting\u{2026}", BadgeTone::Muted)
+                    .key(format!("network-vpn-status-{idx}-{}", vpn.uuid)),
+            );
         }
 
         controls = controls.child(switch_control(
@@ -1448,10 +1563,10 @@ fn vpn_section(
             )
             .child(controls);
 
-        rows.push(Some(vpn_row));
+        rows.push((format!("vpn-{idx}-{}", vpn.uuid), vpn_row));
     }
 
-    group_card(look, rows)
+    keyed_group_card(look, "network-card-vpn", rows)
 }
 
 #[cfg(test)]
@@ -1747,6 +1862,8 @@ mod tests {
             "scan",
             "kylver-5g",
             "studio-guest",
+            "5 ghz",
+            "2.4 ghz",
             "enp4s0",
             "wlan0",
             "wired connection 1",
@@ -1768,6 +1885,191 @@ mod tests {
     }
 
     #[test]
+    fn active_bssid_beats_stronger_inactive_duplicate_in_dedup_and_link_detail() {
+        let aps = vec![
+            WifiAccessPoint {
+                ssid: "DualBand".to_owned(),
+                bssid: "AA:BB:CC:00:00:05".to_owned(),
+                strength: 88,
+                frequency_mhz: 5180,
+                band: "5ghz".to_owned(),
+                secured: true,
+                active: false,
+            },
+            WifiAccessPoint {
+                ssid: "DualBand".to_owned(),
+                bssid: "AA:BB:CC:00:00:02".to_owned(),
+                strength: 54,
+                frequency_mhz: 2437,
+                band: "2.4ghz".to_owned(),
+                secured: true,
+                active: true,
+            },
+        ];
+
+        let deduped = sort_and_dedup_access_points(&aps, Some("DualBand"));
+        assert_eq!(deduped.len(), 1);
+        assert!(deduped[0].active);
+        assert_eq!(deduped[0].bssid, "AA:BB:CC:00:00:02");
+        assert_eq!(deduped[0].strength, 54);
+        assert_eq!(deduped[0].frequency_mhz, 2437);
+
+        let snap = NetworkSnapshot {
+            available: true,
+            wireless_enabled: true,
+            active_kind: NetworkKind::Wifi,
+            active_ssid: Some("DualBand".to_owned()),
+            access_points: aps,
+            ..NetworkSnapshot::default()
+        };
+        assert_eq!(
+            resolve_active_link_detail(&snap).as_deref(),
+            Some("2.4 GHz (2437 MHz)")
+        );
+    }
+
+    #[test]
+    fn passphrase_guards_and_live_wifi_callbacks_behave_safely() {
+        let (_host, mut state) = make_state();
+
+        // Authoritative empty draft_edits entry must not fall back to stale wifi_passphrase_draft.
+        state.open_wifi_passphrase("Studio-Guest");
+        state.wifi_passphrase_draft = "stale-secret".to_owned();
+        state.draft_edits.insert(
+            wifi_passphrase_draft_key("Studio-Guest"),
+            TextEdit::new("").secure(),
+        );
+        assert_eq!(extract_wifi_passphrase(&state, "Studio-Guest"), "");
+
+        // Empty passphrase submission must record validation error and NOT connect.
+        let prev_ssid = state.network.snapshot.active_ssid.clone();
+        submit_wifi_passphrase(&mut state, "Studio-Guest");
+        assert!(state.save_error.is_some());
+        assert_eq!(state.network.snapshot.active_ssid, prev_ssid);
+        assert_eq!(
+            state.wifi_passphrase_target_ssid.as_deref(),
+            Some("Studio-Guest")
+        );
+
+        // Typing a passphrase and clicking Connect on the AP row again must NOT wipe it.
+        state.save_error = None;
+        state.draft_edits.insert(
+            wifi_passphrase_draft_key("Studio-Guest"),
+            TextEdit::new("my-typed-pass").secure(),
+        );
+        connect_wifi_network(&mut state, "Studio-Guest");
+        assert_eq!(
+            extract_wifi_passphrase(&state, "Studio-Guest"),
+            "my-typed-pass"
+        );
+
+        // Submitting non-empty passphrase connects cleanly and clears prompt.
+        submit_wifi_passphrase(&mut state, "Studio-Guest");
+        assert!(state.save_error.is_none());
+        assert!(state.wifi_passphrase_target_ssid.is_none());
+        assert_eq!(
+            state.network.snapshot.active_ssid.as_deref(),
+            Some("Studio-Guest")
+        );
+
+        // Disconnecting Wi-Fi when no Wi-Fi device is present must NOT disconnect active Ethernet.
+        state
+            .network
+            .snapshot
+            .devices
+            .retain(|d| d.kind != NetworkKind::Wifi);
+        assert_eq!(state.network.snapshot.active_kind, NetworkKind::Ethernet);
+        assert_eq!(
+            state.network.snapshot.active_iface.as_deref(),
+            Some("enp4s0")
+        );
+        disconnect_wifi_network(&mut state);
+        assert_eq!(state.network.snapshot.active_kind, NetworkKind::Ethernet);
+        assert_eq!(
+            state.network.snapshot.active_iface.as_deref(),
+            Some("enp4s0")
+        );
+    }
+
+    #[test]
+    fn vpn_active_ip_prefers_exact_iface_and_separates_wireguard_from_tun_tap() {
+        let devices = vec![
+            NetworkDeviceInfo {
+                object_path: "/dev/tun0".to_owned(),
+                iface: "tun0".to_owned(),
+                kind: NetworkKind::Disconnected,
+                state: 100,
+                connected: true,
+                ipv4_address: Some("10.9.0.5".to_owned()),
+                gateway: None,
+                speed_mbps: None,
+            },
+            NetworkDeviceInfo {
+                object_path: "/dev/wg0".to_owned(),
+                iface: "wg0".to_owned(),
+                kind: NetworkKind::Disconnected,
+                state: 100,
+                connected: true,
+                ipv4_address: Some("10.200.0.2".to_owned()),
+                gateway: None,
+                speed_mbps: None,
+            },
+            NetworkDeviceInfo {
+                object_path: "/dev/corp".to_owned(),
+                iface: "corp-wg".to_owned(),
+                kind: NetworkKind::Disconnected,
+                state: 100,
+                connected: true,
+                ipv4_address: Some("10.201.0.9".to_owned()),
+                gateway: None,
+                speed_mbps: None,
+            },
+        ];
+
+        let exact_vpn = VpnConnection {
+            uuid: "wg-exact".to_owned(),
+            name: "corp-wg".to_owned(),
+            vpn_type: "wireguard".to_owned(),
+            active: true,
+            state: NM_ACTIVE_CONNECTION_STATE_ACTIVATED,
+            settings_path: None,
+            active_path: None,
+        };
+        assert_eq!(
+            resolve_vpn_active_ip(&exact_vpn, &devices).as_deref(),
+            Some("10.201.0.9")
+        );
+
+        let generic_wg = VpnConnection {
+            uuid: "wg-generic".to_owned(),
+            name: "Home WireGuard".to_owned(),
+            vpn_type: "wireguard".to_owned(),
+            active: true,
+            state: NM_ACTIVE_CONNECTION_STATE_ACTIVATED,
+            settings_path: None,
+            active_path: None,
+        };
+        assert_eq!(
+            resolve_vpn_active_ip(&generic_wg, &devices).as_deref(),
+            Some("10.200.0.2")
+        );
+
+        let ovpn = VpnConnection {
+            uuid: "ovpn-1".to_owned(),
+            name: "Office OpenVPN".to_owned(),
+            vpn_type: "openvpn".to_owned(),
+            active: true,
+            state: NM_ACTIVE_CONNECTION_STATE_ACTIVATED,
+            settings_path: None,
+            active_path: None,
+        };
+        assert_eq!(
+            resolve_vpn_active_ip(&ovpn, &devices).as_deref(),
+            Some("10.9.0.5")
+        );
+    }
+
+    #[test]
     fn headless_rune_renders_connected_passphrase_and_unavailable_states() {
         let (_host, mut state) = make_state();
         state.network.snapshot.stats = Some(NetworkStats {
@@ -1776,6 +2078,16 @@ mod tests {
             tx_bytes: 2_345_678,
             rx_bytes_per_sec: 1_572_864.0,
             tx_bytes_per_sec: 262_144.0,
+        });
+        state.network.snapshot.devices.push(NetworkDeviceInfo {
+            object_path: "/org/freedesktop/NetworkManager/Devices/3".to_owned(),
+            iface: "enp5s0".to_owned(),
+            kind: NetworkKind::Ethernet,
+            state: 30,
+            connected: false,
+            ipv4_address: None,
+            gateway: None,
+            speed_mbps: None,
         });
         state.network.snapshot.vpns.push(VpnConnection {
             uuid: "ovpn-lab-0002".to_owned(),
