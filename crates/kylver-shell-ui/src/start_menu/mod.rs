@@ -2249,4 +2249,220 @@ mod tests {
             "primary command row must be laid out"
         );
     }
+
+    #[test]
+    fn calculator_ctrl_c_ignores_non_calculator_selection_and_respects_query_text_selection() {
+        use kylver_services::launcher::MenuKind;
+
+        // Include an app matching "2+2" so both a Calculator row (index 0) and a non-calculator
+        // row (index 1) appear simultaneously for the same query.
+        let mut launcher = fixture_launcher();
+        launcher.apps.push(sample_app(
+            "math-notes",
+            "2+2 Scratchpad",
+            "math-notes",
+            false,
+            AppBadge::None,
+            &["2+2", "math"],
+        ));
+        launcher.menu_tree =
+            build_kylver_menu_tree(&launcher.apps, kylver_services::bundled_preset_names());
+
+        let state = StartMenuState::new(KylverLook::default(), launcher, LauncherConfig::default());
+        let mut panel = StartMenu::from_state(state)
+            .into_rune_panel()
+            .expect("create start menu panel");
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        panel.set_viewport((1440.0, 900.0), 1.0);
+        panel.set_visible(true);
+        let _ = panel.step_frame(0.0, &dispatcher).expect("initial frame");
+        panel.on_keyboard_enter();
+
+        for ch in ["2", "+", "2"] {
+            send_key(&mut panel, key_text(ch, Mods::default()), &dispatcher);
+        }
+        {
+            let s = &panel.cpu_runtime().runtime().state;
+            assert!(
+                s.search_rows.len() >= 2,
+                "expected calculator row plus matching app row; got {:?}",
+                s.search_rows
+            );
+            assert_eq!(s.search_rows[0].row.kind, MenuKind::Calculator);
+            assert_ne!(s.search_rows[1].row.kind, MenuKind::Calculator);
+            assert_eq!(s.search_selected, 0);
+        }
+
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+
+        // 1. Move selection down onto the non-calculator row -> Ctrl+C must be a no-op (must NOT
+        //    silently copy search_rows[0]).
+        send_key(
+            &mut panel,
+            key_code(Key::Down, Mods::default()),
+            &dispatcher,
+        );
+        assert_eq!(panel.cpu_runtime().runtime().state.search_selected, 1);
+        send_key(&mut panel, key_text("c", ctrl), &dispatcher);
+        assert!(
+            drain_rx(&rx).is_empty(),
+            "Ctrl+C must not copy calculator result when a non-calculator row is selected"
+        );
+        assert!(panel.cpu_runtime().runtime().state.status_hint.is_none());
+        assert!(panel.cpu_runtime().runtime().state.visible);
+
+        // 2. Move back to the calculator row (index 0) and select text inside `query`
+        //    (`anchor != focus`) -> Ctrl+C must fall through to `text_input` rather than emitting
+        //    `ShellAction::CopyToClipboard` for the calculator answer.
+        send_key(&mut panel, key_code(Key::Up, Mods::default()), &dispatcher);
+        assert_eq!(panel.cpu_runtime().runtime().state.search_selected, 0);
+        panel.cpu_runtime_mut().update_state(|s, _tx| {
+            s.query.anchor = 0;
+            s.query.focus = s.query.text.len();
+            true
+        });
+        send_key(&mut panel, key_text("c", ctrl), &dispatcher);
+        assert!(
+            drain_rx(&rx).is_empty(),
+            "Ctrl+C with active query selection must fall through to text_input"
+        );
+        assert!(panel.cpu_runtime().runtime().state.status_hint.is_none());
+
+        // 3. Collapse the query selection -> Ctrl+C copies the highlighted calculator row.
+        panel.cpu_runtime_mut().update_state(|s, _tx| {
+            let end = s.query.text.len();
+            s.query.anchor = end;
+            s.query.focus = end;
+            true
+        });
+        send_key(&mut panel, key_text("c", ctrl), &dispatcher);
+        assert_eq!(
+            drain_rx(&rx),
+            vec![ShellAction::CopyToClipboard {
+                text: "4".to_owned(),
+                feedback: "Copied 4".to_owned(),
+            }]
+        );
+        assert!(panel.cpu_runtime().runtime().state.visible);
+        assert_eq!(
+            panel.cpu_runtime().runtime().state.status_hint.as_deref(),
+            Some("Copied 4")
+        );
+    }
+
+    #[test]
+    fn command_runner_and_calculator_edge_cases_and_browse_submenu_preservation() {
+        use kylver_services::launcher::CommandHistoryStore;
+
+        // 1. Empty history: `> ` + Enter is a clean no-op (no empty RunCommand, stays visible),
+        //    and `> zzznonexistent` + Tab leaves query.text untouched.
+        let (mut panel, dispatcher, rx) = fixture_panel(LauncherLayout::StartMenu);
+        panel.on_keyboard_enter();
+
+        for ch in [">", " "] {
+            send_key(&mut panel, key_text(ch, Mods::default()), &dispatcher);
+        }
+        assert!(panel.cpu_runtime().runtime().state.is_command_mode());
+        assert!(panel.cpu_runtime().runtime().state.search_rows.is_empty());
+        send_key(
+            &mut panel,
+            key_code(Key::Enter, Mods::default()),
+            &dispatcher,
+        );
+        assert!(
+            drain_rx(&rx).is_empty(),
+            "`> ` + Enter with empty history must not emit an empty RunCommand"
+        );
+        assert!(panel.cpu_runtime().runtime().state.visible);
+
+        for ch in [
+            "z", "z", "z", "n", "o", "n", "e", "x", "i", "s", "t", "e", "n", "t",
+        ] {
+            send_key(&mut panel, key_text(ch, Mods::default()), &dispatcher);
+        }
+        assert_eq!(
+            panel.cpu_runtime().runtime().state.query.text,
+            "> zzznonexistent"
+        );
+        send_key(&mut panel, key_code(Key::Tab, Mods::default()), &dispatcher);
+        assert_eq!(
+            panel.cpu_runtime().runtime().state.query.text,
+            "> zzznonexistent",
+            "`> zzznonexistent` + Tab must leave query.text untouched when no completions exist"
+        );
+
+        // 2. Non-empty history: `> ` + Tab completes the highlighted history item.
+        let mut history = CommandHistoryStore::default();
+        history.record("btop --utf-force", true, 1_700_000_000);
+        history.record("htop", true, 1_700_000_001);
+        let hist_launcher = fixture_launcher().with_command_runner_data(history, Vec::new());
+        let hist_state = StartMenuState::new(
+            KylverLook::default(),
+            hist_launcher,
+            LauncherConfig::default(),
+        );
+        let mut hist_panel = StartMenu::from_state(hist_state)
+            .into_rune_panel()
+            .expect("create history panel");
+        let (htx, _hrx) = mpsc::channel();
+        let hdisp = ShellDispatcher::from_mpsc(htx);
+        hist_panel.set_viewport((1440.0, 900.0), 1.0);
+        hist_panel.set_visible(true);
+        let _ = hist_panel.step_frame(0.0, &hdisp).expect("frame");
+        hist_panel.on_keyboard_enter();
+
+        for ch in [">", " "] {
+            send_key(&mut hist_panel, key_text(ch, Mods::default()), &hdisp);
+        }
+        assert_eq!(
+            hist_panel.cpu_runtime().runtime().state.search_rows[0]
+                .row
+                .label,
+            "htop"
+        );
+        send_key(&mut hist_panel, key_code(Key::Tab, Mods::default()), &hdisp);
+        assert_eq!(
+            hist_panel.cpu_runtime().runtime().state.query.text,
+            "> htop "
+        );
+
+        // 3. Typing `"2+2"` and `"> foot"` inside a Browse submenu (`appearance.themes`) and
+        //    pressing Escape clears the query while preserving Browse mode & `nav_stack`.
+        let (mut browse_panel, bdisp, brx) = fixture_panel(LauncherLayout::StartMenu);
+        let _ = browse_panel
+            .on_command("show", &["appearance.themes".to_owned()], &bdisp)
+            .expect("show appearance.themes");
+        let _ = drain_rx(&brx);
+        let _ = browse_panel.step_frame(0.0, &bdisp).expect("frame");
+        browse_panel.on_keyboard_enter();
+
+        let expected_mode = browse_panel.cpu_runtime().runtime().state.mode.clone();
+        let expected_nav = browse_panel.cpu_runtime().runtime().state.nav_stack.clone();
+        assert_eq!(
+            expected_nav,
+            vec!["root".to_owned(), "appearance".to_owned()]
+        );
+
+        for query_chars in [vec!["2", "+", "2"], vec![">", " ", "f", "o", "o", "t"]] {
+            for ch in query_chars {
+                send_key(&mut browse_panel, key_text(ch, Mods::default()), &bdisp);
+            }
+            assert!(browse_panel.cpu_runtime().runtime().state.is_searching());
+            send_key(
+                &mut browse_panel,
+                key_code(Key::Escape, Mods::default()),
+                &bdisp,
+            );
+            let s = &browse_panel.cpu_runtime().runtime().state;
+            assert!(s.visible);
+            assert!(s.query.text.is_empty());
+            assert_eq!(s.mode, expected_mode);
+            assert_eq!(s.nav_stack, expected_nav);
+            assert!(drain_rx(&brx).is_empty());
+        }
+    }
 }

@@ -2038,20 +2038,11 @@ impl StartMenuState {
     }
 
     fn try_copy_calculator_row(&mut self, tx: &Tx) -> bool {
-        if !self.is_searching() {
-            return false;
-        }
-        let calc_row = self
-            .search_rows
-            .get(self.search_selected)
+        let Some(entry) = self
+            .selected_search_row()
             .filter(|entry| entry.row.kind == MenuKind::Calculator)
-            .or_else(|| {
-                self.search_rows
-                    .first()
-                    .filter(|entry| entry.row.kind == MenuKind::Calculator)
-            })
-            .cloned();
-        let Some(entry) = calc_row else {
+            .cloned()
+        else {
             return false;
         };
         if !tx.key_repeat() {
