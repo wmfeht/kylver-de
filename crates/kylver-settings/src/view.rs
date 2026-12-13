@@ -342,6 +342,7 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
             .child(text(hint).font(body_font(look)).color(c.text_muted).wrap())
     } else {
         col()
+            .key(format!("settings-page-body-{}", state.page.key()))
             .w_full()
             .min_w(0.0)
             .px(32.0)

@@ -2,6 +2,7 @@
 //! [`InMemorySettingsHost`] and GPU-free [`CpuPanelRuntime`].
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use kylver_luau::{
     DEFAULT_RESIZE_STEP_PX, KeybindCategory, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX,
@@ -9,66 +10,112 @@ use kylver_luau::{
 };
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
-    BarBackgroundMode, BarPosition, BarZone, EditorTarget, LauncherLayout, NotificationAnchor,
-    NotificationsConfig, PinnedLayout,
+    AutostartSource, BarBackgroundMode, BarPosition, BarZone, EditorTarget, LauncherLayout,
+    MicPeakSnapshot, NewAutostartSpec, NotificationAnchor, NotificationsConfig, PinnedLayout,
 };
 use kylver_settings::{
-    ExtensionHealth, ExtensionSettingsDescriptor, InMemorySettingsHost, KylverSettingsHost,
-    SETTINGS_HEIGHT, SETTINGS_WIDTH, SettingsPage, SettingsState, SingleInstanceServer,
-    dispatch_pointer_button, key_event_to_chord, pages, reconcile_post_frame_recording,
-    try_focus_existing_at, view,
+    DISPLAY_REVERT_TIMEOUT_SECS, ExtensionHealth, ExtensionSettingsDescriptor,
+    InMemorySettingsHost, KylverSettingsHost, LogicalMonitorRect, MIN_HEIGHT, MIN_WIDTH,
+    NAV_GROUPS, NightLightSettings, SETTINGS_HEIGHT, SETTINGS_WIDTH, SettingsPage, SettingsState,
+    SingleInstanceServer, dispatch_pointer_button, key_event_to_chord, pages,
+    reconcile_post_frame_recording, snap_monitor_position, try_focus_existing_at, view,
 };
 use kylver_shell_core::CpuPanelRuntime;
-use kylver_tokens::{ThemeOverride, TypeOverride, WallpaperFit};
+use kylver_tokens::{AccelProfile, ThemeOverride, TypeOverride, WallpaperFit};
 use rune::{FontSmoothing, Key, KeyEvent, Mods, PointerButton};
 use serde_json::json;
+
+fn make_runtime_with_size(
+    host: Arc<InMemorySettingsHost>,
+    page: SettingsPage,
+    size: (f32, f32),
+) -> CpuPanelRuntime<SettingsState> {
+    let trait_host: Arc<dyn KylverSettingsHost> = host;
+    let state = SettingsState::new(trait_host, page);
+    CpuPanelRuntime::new("org.kylver.Settings.test", state, view, size, 1.0)
+        .expect("create GPU-free CpuPanelRuntime")
+}
 
 fn make_runtime(
     host: Arc<InMemorySettingsHost>,
     page: SettingsPage,
 ) -> CpuPanelRuntime<SettingsState> {
-    let trait_host: Arc<dyn KylverSettingsHost> = host;
-    let state = SettingsState::new(trait_host, page);
-    CpuPanelRuntime::new(
-        "org.kylver.Settings.test",
-        state,
-        view,
-        (SETTINGS_WIDTH, SETTINGS_HEIGHT),
-        1.0,
-    )
-    .expect("create GPU-free CpuPanelRuntime")
+    make_runtime_with_size(host, page, (SETTINGS_WIDTH, SETTINGS_HEIGHT))
+}
+
+fn step_expect_frame(rt: &mut CpuPanelRuntime<SettingsState>, context: &str) -> u32 {
+    let glass = rt.inspect_state(|s| s.glass_spec());
+    let commit = rt
+        .step_frame(0.016, glass)
+        .unwrap_or_else(|err| panic!("{context}: step_frame failed: {err}"))
+        .unwrap_or_else(|| panic!("{context}: dirty state must emit FrameCommitMeta"));
+    assert!(
+        commit.instance_count > 10,
+        "{context}: expected > 10 Rune instances, got {}",
+        commit.instance_count
+    );
+    assert!(
+        rt.max_seen_atlas_row() > 0,
+        "{context}: must populate R8 CPU glyph atlas rows"
+    );
+    rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    commit.instance_count
 }
 
 #[test]
-fn renders_pages_one_through_four_cpu_only_with_instances_and_r8_atlas() {
-    let host = Arc::new(InMemorySettingsHost::new());
-    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Appearance);
-    assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
+fn renders_all_fifteen_pages_cpu_only_with_instances_and_r8_atlas() {
+    assert_eq!(SettingsPage::ALL.len(), 15);
+    assert_eq!(NAV_GROUPS.len(), 4);
 
-    for page in SettingsPage::ALL {
-        let _ = rt.update_state(|state, _| {
-            state.navigate_to(page);
-            true
-        });
-        let glass = rt.inspect_state(|s| s.glass_spec());
-        let commit = rt
-            .step_frame(0.016, glass)
-            .expect("step_frame must succeed")
-            .expect("dirty page must emit FrameCommitMeta");
+    let viewports = [
+        ("standard-960x720", (SETTINGS_WIDTH, SETTINGS_HEIGHT)),
+        ("compact-760x520", (MIN_WIDTH, MIN_HEIGHT)),
+    ];
+    let presets = ["kylver-dark", "kylver-light"];
+    let roundness_values = [0.0_f32, 1.0_f32];
 
-        assert!(
-            commit.instance_count > 10,
-            "page {page:?} must render non-empty Rune instances, got {}",
-            commit.instance_count
-        );
-        assert!(
-            rt.max_seen_atlas_row() > 0,
-            "page {page:?} must populate R8 CPU glyph atlas rows"
-        );
-        rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    for (vp_label, size) in viewports {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut rt = make_runtime_with_size(Arc::clone(&host), SettingsPage::Appearance, size);
+        assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
+
+        for preset in presets {
+            for roundness in roundness_values {
+                let _ = rt.update_state(|state, tx| {
+                    state.set_theme_preset(preset, tx);
+                    state.patch_theme(ThemeOverride {
+                        roundness: Some(roundness),
+                        ..ThemeOverride::default()
+                    });
+                    true
+                });
+
+                for page in SettingsPage::ALL {
+                    let _ = rt.update_state(|state, _| {
+                        state.navigate_to(page);
+                        true
+                    });
+                    let ctx = format!("{vp_label}/{preset}/round={roundness}/{page:?}");
+                    let _ = step_expect_frame(&mut rt, &ctx);
+
+                    assert!(
+                        rt.runtime().find("settings-rail-scroll").is_some(),
+                        "{ctx}: scrollable left rail must be mounted"
+                    );
+                    assert!(
+                        rt.runtime()
+                            .find(&format!("settings-nav-{}", page.key()))
+                            .is_some(),
+                        "{ctx}: nav entry for {page:?} must remain reachable in left rail"
+                    );
+                }
+            }
+        }
     }
 
     // Verify PanelGlassSpec reflects transparency settings cleanly.
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Appearance);
     let glass_active = rt.inspect_state(|s| s.glass_spec());
     assert!(glass_active.blur_px > 0);
     assert!(glass_active.opacity_u8 < 255);
@@ -1331,4 +1378,756 @@ fn pointer_click_toggles_switches_and_cancels_keybind_recording() {
     );
     dispatch_pointer_button(&mut rt, 125.0, 68.0, PointerButton::Primary, false);
     step(&mut rt);
+}
+
+#[test]
+fn cross_page_search_matches_and_renders_all_seven_new_pages() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Appearance);
+
+    let cases: &[(&str, SettingsPage)] = &[
+        ("touchpad", SettingsPage::Input),
+        ("night light", SettingsPage::Displays),
+        ("wireguard", SettingsPage::Network),
+        ("headset", SettingsPage::Bluetooth),
+        ("microphone", SettingsPage::Audio),
+        ("charge limit", SettingsPage::PowerLock),
+        ("dpms", SettingsPage::PowerLock),
+        ("autostart", SettingsPage::Startup),
+    ];
+
+    for &(query, expected_page) in cases {
+        let _ = rt.update_state(|state, _| {
+            state.search_query.replace_text(query);
+            state.navigate_to(expected_page);
+            true
+        });
+
+        let (matched, matching_pages) =
+            rt.inspect_state(|s| (s.page_matches_search(expected_page), s.matching_pages()));
+        assert!(
+            matched,
+            "query `{query}` must match expected page {expected_page:?}"
+        );
+        assert!(
+            matching_pages.contains(&expected_page),
+            "matching_pages() for `{query}` must include {expected_page:?}, got {matching_pages:?}"
+        );
+
+        let ctx = format!("search `{query}` on {expected_page:?}");
+        let _ = step_expect_frame(&mut rt, &ctx);
+        assert!(
+            rt.runtime().find("settings-empty-search").is_none(),
+            "{ctx}: matching page must render actual controls rather than empty search hint"
+        );
+    }
+}
+
+#[test]
+fn input_page_xkb_layouts_pointer_profile_touchpad_dwt_and_cursor_size() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Input);
+    let _ = step_expect_frame(&mut rt, "input initial");
+
+    // 1. Add XKB layout `fr` to default `us,de` -> `us,de,fr`.
+    let _ = rt.update_state(|state, _| {
+        state.update_input_config(|cfg| {
+            cfg.keyboard.layout = "us,de,fr".to_owned();
+            cfg.keyboard.variant = ",,".to_owned();
+        });
+        true
+    });
+    assert_eq!(host.load_input_config().config.keyboard.layout, "us,de,fr");
+    let _ = step_expect_frame(&mut rt, "input after add layout");
+
+    // 2. Reorder XKB layouts (`us,de,fr` -> `us,fr,de`).
+    let _ = rt.update_state(|state, _| {
+        state.update_input_config(|cfg| {
+            cfg.keyboard.layout = "us,fr,de".to_owned();
+        });
+        true
+    });
+    assert_eq!(host.load_input_config().config.keyboard.layout, "us,fr,de");
+    let _ = step_expect_frame(&mut rt, "input after reorder layout");
+
+    // 3. Remove XKB layout `de` -> `us,fr`.
+    let _ = rt.update_state(|state, _| {
+        state.update_input_config(|cfg| {
+            cfg.keyboard.layout = "us,fr".to_owned();
+            cfg.keyboard.variant = ",".to_owned();
+        });
+        true
+    });
+    assert_eq!(host.load_input_config().config.keyboard.layout, "us,fr");
+    let _ = step_expect_frame(&mut rt, "input after remove layout");
+
+    // 4. Toggle flat mouse profile, toggle touchpad DWT off -> on, and change cursor size.
+    let initial_dwt = rt.inspect_state(|s| s.input_config.config.touchpad.dwt);
+    let _ = rt.update_state(|state, _| {
+        state.update_input_config(|cfg| {
+            cfg.pointer.accel_profile = AccelProfile::Flat;
+            cfg.touchpad.dwt = !initial_dwt;
+            cfg.cursor.size = Some(32);
+        });
+        true
+    });
+    let persisted = host.load_input_config().config;
+    assert_eq!(persisted.pointer.accel_profile, AccelProfile::Flat);
+    assert_eq!(persisted.touchpad.dwt, !initial_dwt);
+    assert_eq!(persisted.cursor.size, Some(32));
+    let _ = step_expect_frame(&mut rt, "input after pointer/touchpad/cursor updates");
+
+    // Toggle touchpad DWT back to verify bidirectional persistence & clean redraw.
+    let _ = rt.update_state(|state, _| {
+        state.update_input_config(|cfg| {
+            cfg.touchpad.dwt = initial_dwt;
+        });
+        true
+    });
+    assert_eq!(host.load_input_config().config.touchpad.dwt, initial_dwt);
+    let _ = step_expect_frame(&mut rt, "input after restoring touchpad dwt");
+}
+
+#[test]
+fn displays_page_arrangement_snap_apply_revert_keep_night_light_and_backlight() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Displays);
+    let _ = step_expect_frame(&mut rt, "displays initial");
+
+    // Establish a 100% scale (scale_120 = 120) baseline on DP-1 so staging 150% (scale_120 = 180)
+    // plus 90-degree rotation exercises a real scale + rotation delta through apply/revert/keep.
+    let _ = rt.update_state(|state, _| {
+        state.select_display("DP-1");
+        state.update_display_draft("DP-1", |out| {
+            out.scale_120 = 120;
+            out.transform = 0;
+        });
+        state.apply_display_draft();
+        state.keep_display_changes();
+        true
+    });
+    assert_eq!(
+        rt.inspect_state(|s| s.selected_display_draft().map(|o| o.name.clone())),
+        Some("DP-1".to_owned())
+    );
+    let _ = step_expect_frame(&mut rt, "displays baseline");
+
+    // 1. Snap DP-1 position cleanly against eDP-1's bottom-left edge using snap_monitor_position.
+    let (snapped_x, snapped_y, expected_y) = rt.inspect_state(|s| {
+        let edp = s
+            .display_draft_outputs
+            .iter()
+            .find(|o| o.name == "eDP-1")
+            .expect("eDP-1 output");
+        let dp = s
+            .display_draft_outputs
+            .iter()
+            .find(|o| o.name == "DP-1")
+            .expect("DP-1 output");
+        let edp_rect = LogicalMonitorRect::from_output(edp);
+        let mut dragged = LogicalMonitorRect::from_output(dp);
+        dragged.x = 10;
+        dragged.y = edp_rect.height + 12;
+        let (sx, sy) = snap_monitor_position(&dragged, std::slice::from_ref(&edp_rect));
+        (sx, sy, edp_rect.height)
+    });
+    assert_eq!((snapped_x, snapped_y), (0, expected_y));
+
+    // 2. Stage snapped position + scale 150% (scale_120 = 180) + rotation 90° (transform = 1).
+    let _ = rt.update_state(|state, _| {
+        state.update_display_draft("DP-1", |out| {
+            out.x = snapped_x;
+            out.y = snapped_y;
+            out.scale_120 = 180;
+            out.transform = 1;
+        });
+        assert!(state.display_draft_has_changes());
+        state.apply_display_draft();
+        true
+    });
+
+    // Verify 15s revert safety banner is active and mounted in Rune tree.
+    assert_eq!(
+        rt.inspect_state(|s| s.display_revert_pending.as_ref().map(|p| p.remaining_secs)),
+        Some(DISPLAY_REVERT_TIMEOUT_SECS)
+    );
+    let _ = step_expect_frame(&mut rt, "displays with 15s revert banner");
+    assert!(rt.runtime().find("displays-revert-safety-banner").is_some());
+    assert!(rt.runtime().find("displays-revert-keep").is_some());
+    assert!(rt.runtime().find("displays-revert-now").is_some());
+
+    // 3. Flow A — "Revert Now" restores previous DP-1 baseline (scale 100%, transform 0) and hides banner.
+    let _ = rt.update_state(|state, _| {
+        state.revert_display_changes();
+        true
+    });
+    assert!(rt.inspect_state(|s| s.display_revert_pending.is_none()));
+    let reverted_dp = host
+        .load_displays()
+        .outputs
+        .into_iter()
+        .find(|o| o.name == "DP-1")
+        .expect("DP-1 after revert");
+    assert_eq!(reverted_dp.scale_120, 120);
+    assert_eq!(reverted_dp.transform, 0);
+    let _ = step_expect_frame(&mut rt, "displays after revert now");
+    assert!(rt.runtime().find("displays-revert-safety-banner").is_none());
+
+    // 4. Flow B — Re-stage scale 150% + rotation 90° + snapped position, apply, tick countdown,
+    //    then confirm "Keep Changes".
+    let _ = rt.update_state(|state, _| {
+        state.update_display_draft("DP-1", |out| {
+            out.x = snapped_x;
+            out.y = snapped_y;
+            out.scale_120 = 180;
+            out.transform = 1;
+        });
+        state.apply_display_draft();
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "displays re-armed revert banner");
+    let _ = rt.update_state(|state, _| {
+        let future = Instant::now() + Duration::from_secs(3);
+        assert!(state.tick_display_revert_countdown(future));
+        true
+    });
+    assert_eq!(
+        rt.inspect_state(|s| s.display_revert_pending.as_ref().map(|p| p.remaining_secs)),
+        Some(DISPLAY_REVERT_TIMEOUT_SECS - 3)
+    );
+    let _ = step_expect_frame(&mut rt, "displays countdown ticked");
+
+    let _ = rt.update_state(|state, _| {
+        state.keep_display_changes();
+        true
+    });
+    assert!(rt.inspect_state(|s| s.display_revert_pending.is_none()));
+    let kept_dp = host
+        .load_displays()
+        .outputs
+        .into_iter()
+        .find(|o| o.name == "DP-1")
+        .expect("DP-1 after keep");
+    assert_eq!(kept_dp.x, snapped_x);
+    assert_eq!(kept_dp.y, snapped_y);
+    assert_eq!(kept_dp.scale_120, 180);
+    assert_eq!(kept_dp.transform, 1);
+    let _ = step_expect_frame(&mut rt, "displays after keep changes");
+    assert!(rt.runtime().find("displays-revert-safety-banner").is_none());
+
+    // 5. Adjust Night Light Kelvin (3800 K) and backlight brightness (65%).
+    let _ = rt.update_state(|state, _| {
+        let mut nl: NightLightSettings = state.displays.night_light.clone();
+        nl.enabled = true;
+        nl.mode = "manual".to_owned();
+        nl.target_night_kelvin = 3800;
+        state.set_night_light(nl);
+        state.set_display_backlight(65);
+        true
+    });
+    let disp = host.load_displays();
+    assert_eq!(disp.night_light.target_night_kelvin, 3800);
+    assert_eq!(disp.night_light.effective_kelvin, 3800);
+    assert_eq!(disp.backlight.percent, 65);
+    let _ = step_expect_frame(&mut rt, "displays after night light and backlight");
+}
+
+#[test]
+fn network_page_wifi_toggle_secured_connect_forget_and_wireguard_vpn() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Network);
+    let _ = step_expect_frame(&mut rt, "network initial");
+
+    // 1. Toggle Wi-Fi radio off -> clears active SSID and renders cleanly.
+    let _ = rt.update_state(|state, _| {
+        state.network_set_wifi(false);
+        true
+    });
+    let net_off = host.load_network();
+    assert!(!net_off.snapshot.wireless_enabled);
+    assert!(net_off.snapshot.active_ssid.is_none());
+    let _ = step_expect_frame(&mut rt, "network wifi off");
+
+    // 2. Toggle Wi-Fi radio back on, scan, open inline passphrase prompt, and connect to secured AP.
+    let _ = rt.update_state(|state, _| {
+        state.network_set_wifi(true);
+        state.network_scan();
+        state.open_wifi_passphrase("Studio-Guest");
+        true
+    });
+    assert_eq!(host.network_scans(), 1);
+    assert_eq!(
+        rt.inspect_state(|s| s.wifi_passphrase_target_ssid.clone()),
+        Some("Studio-Guest".to_owned())
+    );
+    let _ = step_expect_frame(&mut rt, "network passphrase prompt open");
+
+    let _ = rt.update_state(|state, _| {
+        state.network_connect("Studio-Guest", Some("kylver-secret-pass"));
+        true
+    });
+    assert!(rt.inspect_state(|s| s.wifi_passphrase_target_ssid.is_none()));
+    let net_connected = host.load_network();
+    assert!(net_connected.snapshot.wireless_enabled);
+    assert_eq!(
+        net_connected.snapshot.active_ssid.as_deref(),
+        Some("Studio-Guest")
+    );
+    assert!(
+        net_connected
+            .saved_profiles
+            .iter()
+            .any(|p| p.name == "Studio-Guest")
+    );
+    let _ = step_expect_frame(&mut rt, "network connected to Studio-Guest");
+
+    // 3. Forget saved network `Studio-Guest`.
+    let _ = rt.update_state(|state, _| {
+        state.network_forget("Studio-Guest");
+        true
+    });
+    let net_forgotten = host.load_network();
+    assert!(
+        !net_forgotten
+            .saved_profiles
+            .iter()
+            .any(|p| p.name == "Studio-Guest")
+    );
+    assert!(net_forgotten.snapshot.active_ssid.is_none());
+    let _ = step_expect_frame(&mut rt, "network after forget");
+
+    // 4. Toggle WireGuard VPN on and off.
+    let _ = rt.update_state(|state, _| {
+        state.network_vpn_toggle("wg-work-0001", true);
+        true
+    });
+    let net_vpn_on = host.load_network();
+    assert_eq!(
+        net_vpn_on.snapshot.active_vpn.as_deref(),
+        Some("Work WireGuard")
+    );
+    assert!(
+        net_vpn_on
+            .snapshot
+            .vpns
+            .iter()
+            .any(|v| v.uuid == "wg-work-0001" && v.active)
+    );
+    let _ = step_expect_frame(&mut rt, "network wireguard vpn active");
+
+    let _ = rt.update_state(|state, _| {
+        state.network_vpn_toggle("wg-work-0001", false);
+        true
+    });
+    assert!(host.load_network().snapshot.active_vpn.is_none());
+    let _ = step_expect_frame(&mut rt, "network wireguard vpn inactive");
+}
+
+#[test]
+fn bluetooth_page_adapter_scan_connect_trust_two_step_remove_and_pair() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Bluetooth);
+    let _ = step_expect_frame(&mut rt, "bluetooth initial");
+
+    // 1. Toggle adapter power off -> on, enable discoverable, and start scan.
+    let _ = rt.update_state(|state, _| {
+        state.bluetooth_set_powered(false);
+        true
+    });
+    assert!(!host.load_bluetooth().adapters[0].powered);
+    let _ = step_expect_frame(&mut rt, "bluetooth powered off");
+
+    let _ = rt.update_state(|state, _| {
+        state.bluetooth_set_powered(true);
+        state.bluetooth_set_discoverable(true);
+        state.bluetooth_set_discovery(true);
+        true
+    });
+    let bt_adapter = host.load_bluetooth().adapters[0].clone();
+    assert!(bt_adapter.powered);
+    assert!(bt_adapter.discoverable);
+    assert!(bt_adapter.discovering);
+    let _ = step_expect_frame(&mut rt, "bluetooth discoverable and scanning");
+
+    // 2. Connect & trust paired device (`MX Master 3S`, `11:22:33:44:55:02`).
+    let _ = rt.update_state(|state, _| {
+        state.bluetooth_connect("11:22:33:44:55:02");
+        state.bluetooth_set_trusted("11:22:33:44:55:02", false);
+        true
+    });
+    let mx = host
+        .load_bluetooth()
+        .devices
+        .into_iter()
+        .find(|d| d.address == "11:22:33:44:55:02")
+        .expect("MX Master 3S");
+    assert!(mx.connected);
+    assert!(!mx.trusted);
+    let _ = step_expect_frame(&mut rt, "bluetooth connected and untrusted");
+
+    let _ = rt.update_state(|state, _| {
+        state.bluetooth_set_trusted("11:22:33:44:55:02", true);
+        true
+    });
+    assert!(
+        host.load_bluetooth()
+            .devices
+            .iter()
+            .any(|d| d.address == "11:22:33:44:55:02" && d.trusted)
+    );
+    let _ = step_expect_frame(&mut rt, "bluetooth trusted");
+
+    // 3. Two-step remove: arm -> render confirm -> cancel -> re-arm -> confirm removal.
+    let _ = rt.update_state(|state, _| {
+        state.arm_bluetooth_remove("11:22:33:44:55:02");
+        true
+    });
+    assert_eq!(
+        rt.inspect_state(|s| s.bluetooth_remove_confirm_addr.clone()),
+        Some("11:22:33:44:55:02".to_owned())
+    );
+    let _ = step_expect_frame(&mut rt, "bluetooth two-step remove armed");
+
+    let _ = rt.update_state(|state, _| {
+        state.cancel_bluetooth_remove();
+        true
+    });
+    assert!(rt.inspect_state(|s| s.bluetooth_remove_confirm_addr.is_none()));
+    assert!(
+        host.load_bluetooth()
+            .devices
+            .iter()
+            .any(|d| d.address == "11:22:33:44:55:02")
+    );
+    let _ = step_expect_frame(&mut rt, "bluetooth two-step remove cancelled");
+
+    let _ = rt.update_state(|state, _| {
+        state.arm_bluetooth_remove("11:22:33:44:55:02");
+        state.bluetooth_remove("11:22:33:44:55:02");
+        true
+    });
+    assert!(rt.inspect_state(|s| s.bluetooth_remove_confirm_addr.is_none()));
+    assert!(
+        !host
+            .load_bluetooth()
+            .devices
+            .iter()
+            .any(|d| d.address == "11:22:33:44:55:02")
+    );
+    let _ = step_expect_frame(&mut rt, "bluetooth after remove");
+
+    // 4. Pair nearby device (`Keychron Q1 Pro`, `11:22:33:44:55:03`).
+    let _ = rt.update_state(|state, _| {
+        state.bluetooth_pair("11:22:33:44:55:03");
+        true
+    });
+    assert!(
+        host.load_bluetooth()
+            .devices
+            .iter()
+            .any(|d| d.address == "11:22:33:44:55:03" && d.paired)
+    );
+    let _ = step_expect_frame(&mut rt, "bluetooth after pairing nearby device");
+}
+
+#[test]
+fn audio_page_sinks_sources_overboost_mute_streams_and_live_mic_peak_meter() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Audio);
+    let _ = step_expect_frame(&mut rt, "audio initial");
+
+    // 1. Switch default sink (42 -> 43) and default source (52 -> 53).
+    let _ = rt.update_state(|state, _| {
+        state.audio_set_default_sink(43);
+        state.audio_set_default_source(53);
+        true
+    });
+    let audio = host.load_audio();
+    assert_eq!(audio.default_sink_id, Some(43));
+    assert_eq!(audio.default_source_id, Some(53));
+    let _ = step_expect_frame(&mut rt, "audio after sink/source switch");
+
+    // 2. Set output volume to 125% (1.25 over-boost) and toggle mute.
+    let _ = rt.update_state(|state, _| {
+        state.audio_set_volume(43, 1.25);
+        state.audio_set_muted(43, true);
+        true
+    });
+    let sink43 = host
+        .load_audio()
+        .sinks
+        .into_iter()
+        .find(|s| s.id == 43)
+        .expect("sink 43");
+    assert_eq!(sink43.volume_pct, 125);
+    assert!(sink43.muted);
+    let _ = step_expect_frame(&mut rt, "audio 125% muted");
+
+    let _ = rt.update_state(|state, _| {
+        state.audio_set_muted(43, false);
+        true
+    });
+    assert!(
+        !host
+            .load_audio()
+            .sinks
+            .iter()
+            .find(|s| s.id == 43)
+            .expect("sink 43")
+            .muted
+    );
+
+    // 3. Adjust per-app stream volume & mute and trigger test sound.
+    let _ = rt.update_state(|state, _| {
+        state.audio_set_stream_volume(61, 0.45);
+        state.audio_set_stream_muted(62, true);
+        state.audio_test_sound();
+        true
+    });
+    let audio_streams = host.load_audio().streams;
+    assert_eq!(
+        audio_streams
+            .iter()
+            .find(|s| s.id == 61)
+            .expect("stream 61")
+            .volume_pct,
+        45
+    );
+    assert!(
+        audio_streams
+            .iter()
+            .find(|s| s.id == 62)
+            .expect("stream 62")
+            .muted
+    );
+    assert_eq!(host.audio_test_sounds(), 1);
+    let _ = step_expect_frame(&mut rt, "audio after per-app streams");
+
+    // 4. Update live MicPeakSnapshot (clipping -> nominal -> idle) and verify laid-out meter geometry.
+    let find_layout_width = |rt: &CpuPanelRuntime<SettingsState>, key: &str| -> Option<f32> {
+        rt.runtime()
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.target[2])
+    };
+
+    let _ = rt.update_state(|state, _| {
+        state.audio.mic_peak = MicPeakSnapshot {
+            active: true,
+            dbfs: -3.0,
+            normalized: 0.95,
+            node_id: Some(71),
+            recorder_app: Some("OBS Studio".to_owned()),
+        };
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "audio mic peak clipping");
+    let clipping_track_w = find_layout_width(&rt, "audio-mic-meter")
+        .expect("clipping audio-mic-meter track must be laid out");
+    assert!(
+        clipping_track_w > 100.0,
+        "expected clipping audio-mic-meter track width > 100.0, got {clipping_track_w}"
+    );
+    let clipping_fill_w = find_layout_width(&rt, "audio-mic-meter-fill")
+        .expect("clipping audio-mic-meter-fill bar must be laid out");
+
+    let _ = rt.update_state(|state, _| {
+        state.audio.mic_peak = MicPeakSnapshot {
+            active: true,
+            dbfs: -30.0,
+            normalized: 0.50,
+            node_id: Some(71),
+            recorder_app: Some("OBS Studio".to_owned()),
+        };
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "audio mic peak nominal");
+    let nominal_track_w = find_layout_width(&rt, "audio-mic-meter")
+        .expect("nominal audio-mic-meter track must be laid out");
+    assert!(
+        nominal_track_w > 100.0,
+        "expected nominal audio-mic-meter track width > 100.0, got {nominal_track_w}"
+    );
+    let nominal_fill_w = find_layout_width(&rt, "audio-mic-meter-fill")
+        .expect("nominal audio-mic-meter-fill bar must be laid out");
+    assert!(
+        clipping_fill_w > nominal_fill_w && nominal_fill_w > 0.0,
+        "expected clipping fill width ({clipping_fill_w}) > nominal fill width ({nominal_fill_w}) > 0.0"
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.audio.mic_peak = MicPeakSnapshot::default();
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "audio mic peak idle");
+    let idle_track_w = find_layout_width(&rt, "audio-mic-meter")
+        .expect("idle audio-mic-meter track must remain laid out");
+    assert!(
+        idle_track_w > 100.0,
+        "expected idle audio-mic-meter track width > 100.0, got {idle_track_w}"
+    );
+    assert!(
+        find_layout_width(&rt, "audio-mic-meter-fill").is_none()
+            && rt.runtime().find("audio-mic-meter-fill").is_none(),
+        "idle MicPeakSnapshot must omit live audio-mic-meter-fill"
+    );
+}
+
+#[test]
+fn power_lock_page_profiles_charge_limit_four_stage_idle_and_lock_appearance() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::PowerLock);
+    let _ = step_expect_frame(&mut rt, "power_lock initial");
+
+    // 1. Switch power profile to `performance` and set charge limit to 80%.
+    let _ = rt.update_state(|state, _| {
+        state.power_set_profile("performance");
+        state.power_set_charge_limit(false, 75);
+        state.power_set_charge_limit(true, 80);
+        true
+    });
+    let power = host.load_power_lock();
+    assert_eq!(power.power.power_profiles.active_profile, "performance");
+    assert!(power.charge_limit_enabled);
+    assert_eq!(power.charge_limit_pct, 80);
+    let _ = step_expect_frame(&mut rt, "power_lock after profile and charge limit");
+
+    // 2. Update 4-stage idle pipeline (`dim=120`, `dpms=180`, `lock=240`, `suspend=600`).
+    let _ = rt.update_state(|state, _| {
+        state.set_screensaver_timeout_secs(120);
+        state.set_dpms_timeout_secs(180);
+        state.set_lock_timeout_secs(240);
+        state.set_suspend_timeout_secs(600);
+        true
+    });
+    let idle = host.shell_config().idle;
+    assert_eq!(idle.screensaver_secs, 120);
+    assert_eq!(idle.dpms_secs, 180);
+    assert_eq!(idle.lock_secs, 240);
+    assert_eq!(idle.suspend_secs, 600);
+    let _ = step_expect_frame(&mut rt, "power_lock after 4-stage idle update");
+
+    // 3. Toggle lock screen appearance flags (`show_clock`, `show_media_widget`, `blur_wallpaper`)
+    //    plus stay-awake inhibitor.
+    let (init_clock, init_media, init_blur) = rt.inspect_state(|s| {
+        (
+            s.shell_config.lock.show_clock,
+            s.shell_config.lock.show_media_widget,
+            s.shell_config.lock.blur_wallpaper,
+        )
+    });
+    let _ = rt.update_state(|state, _| {
+        state.update_shell_config(|cfg| {
+            cfg.lock.show_clock = !init_clock;
+            cfg.lock.show_media_widget = !init_media;
+            cfg.lock.blur_wallpaper = !init_blur;
+        });
+        state.power_set_stay_awake(true);
+        true
+    });
+    let lock_cfg = host.shell_config().lock;
+    assert_eq!(lock_cfg.show_clock, !init_clock);
+    assert_eq!(lock_cfg.show_media_widget, !init_media);
+    assert_eq!(lock_cfg.blur_wallpaper, !init_blur);
+    assert!(host.load_power_lock().stay_awake);
+    let _ = step_expect_frame(&mut rt, "power_lock after lock appearance flags");
+}
+
+#[test]
+fn startup_page_system_override_reenable_add_custom_and_delete_user_app() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Startup);
+    let _ = step_expect_frame(&mut rt, "startup initial");
+
+    // 1. Toggle System autostart (`polkit-agent`) off -> becomes SystemOverridden, enabled == false.
+    let _ = rt.update_state(|state, _| {
+        state.set_autostart_enabled("polkit-agent", false);
+        true
+    });
+    let disabled_polkit = host
+        .list_autostart()
+        .into_iter()
+        .find(|e| e.id == "polkit-agent")
+        .expect("polkit-agent entry");
+    assert_eq!(disabled_polkit.source, AutostartSource::SystemOverridden);
+    assert!(!disabled_polkit.enabled);
+    let _ = step_expect_frame(&mut rt, "startup after system override disable");
+
+    // 2. Re-enable `polkit-agent` -> enabled == true.
+    let _ = rt.update_state(|state, _| {
+        state.set_autostart_enabled("polkit-agent", true);
+        true
+    });
+    let reenabled_polkit = host
+        .list_autostart()
+        .into_iter()
+        .find(|e| e.id == "polkit-agent")
+        .expect("polkit-agent entry");
+    assert_eq!(reenabled_polkit.source, AutostartSource::System);
+    assert!(reenabled_polkit.enabled);
+    let _ = step_expect_frame(&mut rt, "startup after system re-enable");
+
+    // 3. Open inline Add form, render it, and create a custom User startup application.
+    let _ = rt.update_state(|state, _| {
+        state.open_startup_add_form();
+        true
+    });
+    assert!(rt.inspect_state(|s| s.startup_add_open));
+    let _ = step_expect_frame(&mut rt, "startup add form open");
+
+    let mut created = false;
+    let _ = rt.update_state(|state, _| {
+        created = state.create_autostart(&NewAutostartSpec {
+            name: "Kylver Notes".to_owned(),
+            exec: "kylver-notes --tray".to_owned(),
+            comment: "Launch notes in background".to_owned(),
+            icon: String::new(),
+            terminal: false,
+        });
+        true
+    });
+    assert!(created);
+    assert!(!rt.inspect_state(|s| s.startup_add_open));
+    let user_entry = host
+        .list_autostart()
+        .into_iter()
+        .find(|e| e.name == "Kylver Notes")
+        .expect("created user startup app");
+    assert_eq!(user_entry.source, AutostartSource::User);
+    assert!(user_entry.enabled);
+    let created_id = user_entry.id;
+    let _ = step_expect_frame(&mut rt, "startup after adding custom app");
+
+    // 4. Delete the user startup app and verify removal & clean redraw.
+    let _ = rt.update_state(|state, _| {
+        state.remove_autostart(&created_id);
+        true
+    });
+    assert!(!host.list_autostart().iter().any(|e| e.id == created_id));
+    let _ = step_expect_frame(&mut rt, "startup after deleting user app");
+}
+
+#[test]
+fn launcher_page_enhanced_providers_safety_and_clear_command_history() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Launcher);
+    let _ = step_expect_frame(&mut rt, "launcher initial");
+
+    let _ = rt.update_state(|state, _| {
+        state.update_shell_config(|cfg| {
+            cfg.launcher.enable_calculator = false;
+            cfg.launcher.enable_command_runner = false;
+            cfg.launcher.confirm_power_actions = false;
+        });
+        state.clear_command_history();
+        true
+    });
+
+    let cfg = host.shell_config().launcher;
+    assert!(!cfg.enable_calculator);
+    assert!(!cfg.enable_command_runner);
+    assert!(!cfg.confirm_power_actions);
+    assert_eq!(host.command_history_clears(), 1);
+    let _ = step_expect_frame(&mut rt, "launcher after enhanced provider updates");
 }

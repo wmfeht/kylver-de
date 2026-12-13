@@ -719,12 +719,18 @@ pub fn group_card(look: &KylverLook, rows: Vec<Option<El>>) -> Option<El> {
         .fill(card_surface(look))
         .border(1.0, border);
     for (idx, item) in visible.into_iter().enumerate() {
+        let row_key = item.key_ref().map(|k| format!("card-row-{k}"));
         let wrapped = if idx > 0 {
-            col()
+            let mut slot = col()
                 .w_full()
                 .min_w(0.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], border)
-                .child(item)
+                .border_sides([1.0, 0.0, 0.0, 0.0], border);
+            if let Some(key) = row_key {
+                slot = slot.key(key);
+            }
+            slot.child(item)
+        } else if let Some(key) = row_key {
+            col().key(key).w_full().min_w(0.0).child(item)
         } else {
             item
         };
