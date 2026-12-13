@@ -24,8 +24,8 @@ use wayland_client::{
     backend::ObjectId,
     protocol::{
         wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-        wl_data_source, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-        wl_subcompositor, wl_subsurface, wl_surface,
+        wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::{
@@ -110,6 +110,11 @@ struct TestClient {
     seat: Option<wl_seat::WlSeat>,
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    keyboard_entered: bool,
+    keyboard_enter_keys: Vec<Vec<u32>>,
+    keyboard_events: Vec<(u32, wl_keyboard::KeyState)>,
+    keyboard_modifiers: Vec<(u32, u32, u32, u32)>,
     data_device: Option<wl_data_device::WlDataDevice>,
     last_button_press_serial: Option<u32>,
     pointer_motion_count: usize,
@@ -403,6 +408,53 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
             }
             wl_pointer::Event::Motion { .. } => {
                 state.pointer_motion_count += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { keys, .. } => {
+                state.keyboard_entered = true;
+                let parsed: Vec<u32> = keys
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
+                    .collect();
+                state.keyboard_enter_keys.push(parsed);
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                state.keyboard_entered = false;
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(key_state),
+                ..
+            } => {
+                state.keyboard_events.push((key, key_state));
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                state
+                    .keyboard_modifiers
+                    .push((mods_depressed, mods_latched, mods_locked, group));
             }
             _ => {}
         }
@@ -3436,6 +3488,475 @@ fn stalled_client_survives_pointer_motion_burst_without_disconnect() {
     );
 
     win.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn bound_key_release_without_press() {
+    const EV_LEFTMETA: u32 = 125;
+    const EV_RIGHT: u32 = 106;
+    const EV_A: u32 = 30;
+
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    state.keyboard = Some(
+        state
+            .seat
+            .as_ref()
+            .expect("wl_seat bound")
+            .get_keyboard(&qh, ()),
+    );
+    queue
+        .roundtrip(&mut state)
+        .expect("wl_keyboard bind roundtrip");
+
+    let w1 = ManagedTestWindow::create(1, &mut state, &qh);
+    let w2 = ManagedTestWindow::create(2, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| w.last_size == Some((531, 576)))
+            && s.windows
+                .get(&2)
+                .is_some_and(|w| w.last_size == Some((435, 576)) && w.activated)
+    });
+    w1.ack_and_attach(&mut state);
+    w2.ack_and_attach(&mut state);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.keyboard_entered
+    });
+
+    state.keyboard_events.clear();
+    state.keyboard_modifiers.clear();
+
+    // Mod+Right triggers ResizeFocused(+64, 0) without changing focus.
+    // Right's press is swallowed by the compositor, so its release must NOT leak to the client.
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, true)
+        .expect("press Mod");
+    harness
+        .handle
+        .send_key(EV_RIGHT, true)
+        .expect("press Right");
+    harness
+        .handle
+        .send_key(EV_RIGHT, false)
+        .expect("release Right");
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, false)
+        .expect("release Mod");
+
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&1)
+            .is_some_and(|w| w.last_size == Some((595, 576)))
+            && s.windows
+                .get(&2)
+                .is_some_and(|w| w.last_size == Some((371, 576)))
+    });
+    let _ = harness
+        .handle
+        .compositor_snapshot()
+        .expect("barrier after Mod+Right");
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after Mod+Right");
+
+    let right_presses = state
+        .keyboard_events
+        .iter()
+        .filter(|&&(k, st)| k == EV_RIGHT && st == wl_keyboard::KeyState::Pressed)
+        .count();
+    let right_releases = state
+        .keyboard_events
+        .iter()
+        .filter(|&&(k, st)| k == EV_RIGHT && st == wl_keyboard::KeyState::Released)
+        .count();
+    assert_eq!(
+        (right_presses, right_releases),
+        (0, 0),
+        "intercepted Mod+Right must deliver neither press nor release of key {EV_RIGHT}, got {:?}",
+        state.keyboard_events
+    );
+
+    // Modifier key (Mod) WAS forwarded on press, so its release MUST still be forwarded.
+    let mod_presses = state
+        .keyboard_events
+        .iter()
+        .filter(|&&(k, st)| k == EV_LEFTMETA && st == wl_keyboard::KeyState::Pressed)
+        .count();
+    let mod_releases = state
+        .keyboard_events
+        .iter()
+        .filter(|&&(k, st)| k == EV_LEFTMETA && st == wl_keyboard::KeyState::Released)
+        .count();
+    assert_eq!(
+        (mod_presses, mod_releases),
+        (1, 1),
+        "forwarded modifier key must deliver both press and release, got {:?}",
+        state.keyboard_events
+    );
+    assert_eq!(
+        state.keyboard_modifiers.last().map(|m| m.0),
+        Some(0),
+        "depressed modifiers must return to 0 after releasing Mod"
+    );
+
+    // Normal unbound key still delivers both press and release cleanly.
+    state.keyboard_events.clear();
+    harness.handle.send_key(EV_A, true).expect("press A");
+    harness.handle.send_key(EV_A, false).expect("release A");
+    let _ = harness
+        .handle
+        .compositor_snapshot()
+        .expect("barrier after A");
+    queue.roundtrip(&mut state).expect("roundtrip after A");
+    assert_eq!(
+        state.keyboard_events,
+        vec![
+            (EV_A, wl_keyboard::KeyState::Pressed),
+            (EV_A, wl_keyboard::KeyState::Released),
+        ],
+        "normal unbound key must deliver press and release"
+    );
+
+    w2.destroy();
+    w1.destroy();
+    let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn bound_key_release_after_focus_change() {
+    const EV_LEFTMETA: u32 = 125;
+    const EV_TAB: u32 = 15;
+    const EV_A: u32 = 30;
+
+    let harness = TestHarness::start(Size::new(1000, 600));
+
+    let (_conn_a, mut queue_a, mut client_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    client_a.keyboard = Some(
+        client_a
+            .seat
+            .as_ref()
+            .expect("client A wl_seat bound")
+            .get_keyboard(&qh_a, ()),
+    );
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("client A keyboard bind");
+
+    let (_conn_b, mut queue_b, mut client_b) = harness.connect();
+    let qh_b = queue_b.handle();
+    client_b.keyboard = Some(
+        client_b
+            .seat
+            .as_ref()
+            .expect("client B wl_seat bound")
+            .get_keyboard(&qh_b, ()),
+    );
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("client B keyboard bind");
+
+    let win_a = ManagedTestWindow::create(1, &mut client_a, &qh_a);
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut client_a);
+    queue_a.roundtrip(&mut client_a).expect("map window A");
+
+    let win_b = ManagedTestWindow::create(2, &mut client_b, &qh_b);
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |s| {
+        s.windows
+            .get(&2)
+            .is_some_and(|w| w.last_size.is_some() && w.activated)
+    });
+    win_b.ack_and_attach(&mut client_b);
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |s| {
+        s.keyboard_entered
+    });
+    queue_a.roundtrip(&mut client_a).expect("sync client A");
+
+    client_a.keyboard_events.clear();
+    client_a.keyboard_enter_keys.clear();
+    client_a.keyboard_modifiers.clear();
+    client_b.keyboard_events.clear();
+    client_b.keyboard_enter_keys.clear();
+    client_b.keyboard_modifiers.clear();
+
+    // Mod+Tab switches focus from B -> A.
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, true)
+        .expect("press Mod");
+    harness.handle.send_key(EV_TAB, true).expect("press Tab");
+
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.windows.get(&1).is_some_and(|w| w.activated)
+    });
+    assert_eq!(
+        client_a.keyboard_enter_keys.last().map(Vec::as_slice),
+        Some(&[EV_LEFTMETA][..]),
+        "client A wl_keyboard.enter keys must contain only forwarded Mod ({EV_LEFTMETA}), not intercepted Tab"
+    );
+
+    // Release Tab while A has focus, then release Mod.
+    harness.handle.send_key(EV_TAB, false).expect("release Tab");
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, false)
+        .expect("release Mod");
+    let _ = harness
+        .handle
+        .compositor_snapshot()
+        .expect("barrier after Mod+Tab");
+    queue_a.roundtrip(&mut client_a).expect("roundtrip A");
+    queue_b.roundtrip(&mut client_b).expect("roundtrip B");
+
+    let tab_events_a: Vec<_> = client_a
+        .keyboard_events
+        .iter()
+        .copied()
+        .filter(|&(k, _)| k == EV_TAB)
+        .collect();
+    let tab_events_b: Vec<_> = client_b
+        .keyboard_events
+        .iter()
+        .copied()
+        .filter(|&(k, _)| k == EV_TAB)
+        .collect();
+    assert!(
+        tab_events_a.is_empty() && tab_events_b.is_empty(),
+        "stray Tab key event leaked after Mod+Tab focus change: client_a={tab_events_a:?}, client_b={tab_events_b:?}"
+    );
+    assert!(
+        client_a
+            .keyboard_events
+            .contains(&(EV_LEFTMETA, wl_keyboard::KeyState::Released)),
+        "client A must receive Mod release since Mod was held on enter: {:?}",
+        client_a.keyboard_events
+    );
+    assert_eq!(
+        client_a.keyboard_modifiers.last().map(|m| m.0),
+        Some(0),
+        "client A depressed modifiers must clear after Mod release"
+    );
+
+    // Now test releasing Mod BEFORE releasing Tab (Mod+Tab A -> B, release Mod, then release Tab).
+    client_a.keyboard_events.clear();
+    client_b.keyboard_events.clear();
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, true)
+        .expect("press Mod");
+    harness.handle.send_key(EV_TAB, true).expect("press Tab");
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.windows.get(&2).is_some_and(|w| w.activated)
+    });
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, false)
+        .expect("release Mod first");
+    harness
+        .handle
+        .send_key(EV_TAB, false)
+        .expect("release Tab second");
+    let _ = harness
+        .handle
+        .compositor_snapshot()
+        .expect("barrier after reverse release order");
+    queue_a.roundtrip(&mut client_a).expect("roundtrip A");
+    queue_b.roundtrip(&mut client_b).expect("roundtrip B");
+
+    assert!(
+        client_a.keyboard_events.iter().all(|&(k, _)| k != EV_TAB)
+            && client_b.keyboard_events.iter().all(|&(k, _)| k != EV_TAB),
+        "releasing Mod before Tab must still suppress Tab release: a={:?}, b={:?}",
+        client_a.keyboard_events,
+        client_b.keyboard_events
+    );
+
+    // Verify normal unbound key still works on newly focused client B.
+    client_b.keyboard_events.clear();
+    harness.handle.send_key(EV_A, true).expect("press A");
+    harness.handle.send_key(EV_A, false).expect("release A");
+    let _ = harness
+        .handle
+        .compositor_snapshot()
+        .expect("barrier after A");
+    queue_b.roundtrip(&mut client_b).expect("roundtrip B");
+    assert_eq!(
+        client_b.keyboard_events,
+        vec![
+            (EV_A, wl_keyboard::KeyState::Pressed),
+            (EV_A, wl_keyboard::KeyState::Released),
+        ],
+        "normal unbound key must still deliver press+release to focused client B"
+    );
+
+    win_b.destroy();
+    win_a.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut client_b);
+    let _ = w1_cleanup_noop(&mut queue_a, &mut client_a);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn overview_key_release_does_not_leak_to_clients() {
+    const EV_LEFTMETA: u32 = 125;
+    const EV_O: u32 = 24;
+    const EV_ESC: u32 = 1;
+
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn, mut queue, mut state) = harness.connect();
+    let qh = queue.handle();
+
+    state.keyboard = Some(
+        state
+            .seat
+            .as_ref()
+            .expect("wl_seat bound")
+            .get_keyboard(&qh, ()),
+    );
+    queue
+        .roundtrip(&mut state)
+        .expect("wl_keyboard bind roundtrip");
+
+    let w1 = ManagedTestWindow::create(1, &mut state, &qh);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    w1.ack_and_attach(&mut state);
+    pump_until(&mut queue, &mut state, Duration::from_secs(2), |s| {
+        s.keyboard_entered
+    });
+
+    state.keyboard_events.clear();
+
+    // Open overview with Mod+O, then close with Escape.
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, true)
+        .expect("press Mod");
+    harness.handle.send_key(EV_O, true).expect("press O");
+    harness.handle.send_key(EV_O, false).expect("release O");
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, false)
+        .expect("release Mod");
+    let snap = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot while in overview");
+    assert!(snap.overview.is_some(), "Mod+O must enter overview");
+
+    harness.handle.send_key(EV_ESC, true).expect("press Esc");
+    harness.handle.send_key(EV_ESC, false).expect("release Esc");
+    let snap = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after exiting overview");
+    assert!(snap.overview.is_none(), "Escape must exit overview");
+
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after overview exit");
+
+    let leaked: Vec<_> = state
+        .keyboard_events
+        .iter()
+        .copied()
+        .filter(|&(k, _)| k == EV_O || k == EV_ESC)
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "overview toggle/exit keys must not leak press or release to client: {leaked:?}"
+    );
+
+    // Also verify entering overview and exiting via Mod+O (where Mod is pressed while overview
+    // is active, held across exit, and released afterwards): neither Mod nor O leaks a stray
+    // key release, and the client's depressed modifiers still return to 0.
+    state.keyboard_events.clear();
+    state.keyboard_modifiers.clear();
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, true)
+        .expect("press Mod to enter overview");
+    harness
+        .handle
+        .send_key(EV_O, true)
+        .expect("press O to enter overview");
+    harness
+        .handle
+        .send_key(EV_O, false)
+        .expect("release O after enter");
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, false)
+        .expect("release Mod after enter");
+    assert!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snapshot in overview")
+            .overview
+            .is_some()
+    );
+    queue
+        .roundtrip(&mut state)
+        .expect("flush before Mod+O exit");
+    state.keyboard_events.clear();
+    state.keyboard_modifiers.clear();
+
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, true)
+        .expect("press Mod inside overview");
+    harness
+        .handle
+        .send_key(EV_O, true)
+        .expect("press O to exit overview");
+    harness
+        .handle
+        .send_key(EV_O, false)
+        .expect("release O after exit");
+    harness
+        .handle
+        .send_key(EV_LEFTMETA, false)
+        .expect("release Mod after exit");
+    assert!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snapshot after Mod+O exit")
+            .overview
+            .is_none(),
+        "Mod+O inside overview must exit overview"
+    );
+    queue
+        .roundtrip(&mut state)
+        .expect("roundtrip after Mod+O exit");
+
+    assert!(
+        state.keyboard_events.is_empty(),
+        "keys pressed inside overview must not leak press or release after exit: {:?}",
+        state.keyboard_events
+    );
+    if let Some(&(depressed, _, _, _)) = state.keyboard_modifiers.last() {
+        assert_eq!(
+            depressed, 0,
+            "depressed modifiers must return to 0 after releasing suppressed Mod"
+        );
+    }
+
+    w1.destroy();
     let _ = w1_cleanup_noop(&mut queue, &mut state);
     harness.handle.stop().expect("clean headless shutdown");
 }

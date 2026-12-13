@@ -799,7 +799,8 @@ impl XkbRuntimeState {
                 time_ms,
                 |state, modifiers, _| {
                     state.modifiers = *modifiers;
-                    if allow_focus_delivery {
+                    let was_suppressed = state.take_suppressed_key(code);
+                    if allow_focus_delivery && !was_suppressed {
                         FilterResult::Forward
                     } else {
                         FilterResult::Intercept(())
@@ -807,6 +808,7 @@ impl XkbRuntimeState {
                 },
             );
         }
+        state.clear_suppressed_keys();
 
         let current_mods = keyboard.modifier_state();
         let forced_mod_clear = current_mods.serialized.depressed != 0
@@ -2174,6 +2176,187 @@ mod tests {
         assert_eq!(
             key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
             Some('z')
+        );
+    }
+
+    #[test]
+    fn pause_session_does_not_leak_suppressed_vt_switch_key_release_to_client() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use wayland_client::{
+            Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+            protocol::{wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_surface},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        const EV_LEFTCTRL: u32 = 29;
+        const EV_LEFTALT: u32 = 56;
+        const EV_F2: u32 = 60;
+
+        #[derive(Default)]
+        struct PauseKbdClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            keyboard: Option<wl_keyboard::WlKeyboard>,
+            key_events: Vec<(u32, wl_keyboard::KeyState)>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for PauseKbdClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(5), qh, ()));
+                        }
+                        "wl_seat" => {
+                            let seat: wl_seat::WlSeat = registry.bind(name, version.min(7), qh, ());
+                            state.keyboard = Some(seat.get_keyboard(qh, ()));
+                            state.seat = Some(seat);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        impl Dispatch<wl_keyboard::WlKeyboard, ()> for PauseKbdClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_keyboard::WlKeyboard,
+                event: wl_keyboard::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_keyboard::Event::Key {
+                    key,
+                    state: WEnum::Value(key_state),
+                    ..
+                } = event
+                {
+                    state.key_events.push((key, key_state));
+                }
+            }
+        }
+
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for PauseKbdClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+
+        impl Dispatch<xdg_surface::XdgSurface, ()> for PauseKbdClient {
+            fn event(
+                _: &mut Self,
+                xdg_surface: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg_surface.ack_configure(serial);
+                }
+            }
+        }
+
+        wayland_client::delegate_noop!(PauseKbdClient: ignore wl_compositor::WlCompositor);
+        wayland_client::delegate_noop!(PauseKbdClient: ignore wl_surface::WlSurface);
+        wayland_client::delegate_noop!(PauseKbdClient: ignore wl_seat::WlSeat);
+        wayland_client::delegate_noop!(PauseKbdClient: ignore xdg_toplevel::XdgToplevel);
+
+        let (mut display, mut state) = new_test_state();
+        let (srv, cli) = UnixStream::pair().expect("UnixStream pair");
+        let _server_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(cli).expect("client connection");
+        let mut queue: EventQueue<PauseKbdClient> = conn.new_event_queue();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = PauseKbdClient::default();
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut EventQueue<PauseKbdClient>,
+                    client: &mut PauseKbdClient| {
+            for _ in 0..8 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = queue.dispatch_pending(client);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.keyboard.current_focus().is_some());
+        client.key_events.clear();
+
+        // Trigger Ctrl+Alt+F2 VT switch: Ctrl and Alt are forwarded, F2 is intercepted.
+        state.handle_key_event(Keycode::new(EV_LEFTCTRL + 8), KeyState::Pressed, 100);
+        state.handle_key_event(Keycode::new(EV_LEFTALT + 8), KeyState::Pressed, 101);
+        state.handle_key_event(Keycode::new(EV_F2 + 8), KeyState::Pressed, 102);
+        assert_eq!(state.take_pending_vt_switch(), Some(2));
+
+        // Session pause synthesizes releases for all held keys.
+        state.reset_input_state_for_session_pause();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(
+            client
+                .key_events
+                .contains(&(EV_LEFTCTRL, wl_keyboard::KeyState::Released)),
+            "Ctrl synthetic release must be forwarded on session pause: {:?}",
+            client.key_events
+        );
+        assert!(
+            client
+                .key_events
+                .contains(&(EV_LEFTALT, wl_keyboard::KeyState::Released)),
+            "Alt synthetic release must be forwarded on session pause: {:?}",
+            client.key_events
+        );
+        assert!(
+            client.key_events.iter().all(|&(k, _)| k != EV_F2),
+            "suppressed VT-switch key F2 must NEVER leak press or release on session pause: {:?}",
+            client.key_events
         );
     }
 }

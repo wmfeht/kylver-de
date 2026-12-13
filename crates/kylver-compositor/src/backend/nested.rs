@@ -1481,6 +1481,7 @@ pub fn apply_nested_event_with_dpms(
         NestedEvent::FocusChanged(focused) => {
             if !focused {
                 state.handle_pinch_end(true, state.elapsed_ms());
+                state.clear_suppressed_keys();
                 ssd_buttons.clear();
                 dpms.clear_wake_key_swallow();
                 if ssd_hover.clear() {
