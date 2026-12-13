@@ -73,8 +73,9 @@ impl HostBridge for OsdMockBridge {
                     Ok(json!({ "available": false, "percent": 0 }))
                 }
                 (ServiceDomain::Compositor, "night_light_get") => Ok(json!({
-                    "available": false,
                     "enabled": false,
+                    "active": false,
+                    "mode": "off",
                     "effective_kelvin": 6500,
                     "target_night_kelvin": 4000,
                 })),
@@ -1103,6 +1104,206 @@ fn osd_imperative_topics_ipc_and_rapid_update_timer_rescheduling() {
             .any(|id| id == "kylver.osd")
     );
     assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
+
+    assert_osd_healthy(&mgr);
+}
+
+#[test]
+fn osd_empty_default_keyboard_layout_and_offline_night_light_do_not_flash_on_startup() {
+    let bridge = Arc::new(OsdMockBridge::with_offline_startup());
+    let mut mgr = load_manager(bridge);
+    let ctx = default_overlay_ctx();
+
+    assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
+
+    // 1. Offline startup followed by first monitor.changed with Night Light ALREADY enabled
+    //    must hydrate silently with ZERO startup OSD flash (even though night_light_get()
+    //    returns default NightLightSnapshot { enabled: false, ... } with no `available` field).
+    assert!(
+        !mgr.deliver_event(
+            "monitor.changed",
+            sample_monitor(true, 70, true, 50, true, 3600)
+        )
+        .iter()
+        .any(|id| id == "kylver.osd")
+    );
+    assert!(
+        mgr.render_hud("kylver.osd", &ctx).is_none(),
+        "first monitor.changed with night_light_enabled=true after offline init must not flash"
+    );
+
+    // Next real Night Light change DOES render cleanly.
+    assert!(
+        mgr.deliver_event(
+            "monitor.changed",
+            sample_monitor(true, 70, true, 50, true, 3200)
+        )
+        .iter()
+        .any(|id| id == "kylver.osd")
+    );
+    let Some(nl_tree) = mgr.render_hud("kylver.osd", &ctx) else {
+        panic!("expected Night Light 3200K pill after real temperature change");
+    };
+    assert_pill_parts(
+        &nl_tree,
+        "󰖔",
+        "Night Light",
+        "accent",
+        Some("3200K"),
+        Some("accent"),
+    );
+    assert_auto_dismisses(&mut mgr, &ctx);
+
+    // 2. Empty default KeyboardLayoutSnapshot (active_index: 0, active_name: "",
+    //    active_short_code: "", layouts: []) must NOT hydrate "0||", so the first real
+    //    layout ("US" / "English (US)") hydrates silently with ZERO startup flash.
+    assert!(
+        !mgr.deliver_event(
+            "compositor.changed",
+            json!({
+                "connected": true,
+                "shell_connected": true,
+                "input": {
+                    "keyboard": {
+                        "active_index": 0,
+                        "active_name": "",
+                        "active_short_code": "",
+                        "layouts": []
+                    }
+                }
+            })
+        )
+        .iter()
+        .any(|id| id == "kylver.osd")
+    );
+    assert!(mgr.render_hud("kylver.osd", &ctx).is_none());
+
+    assert!(
+        !mgr.deliver_event(
+            "compositor.changed",
+            sample_compositor(0, "US", "English (US)", false, false)
+        )
+        .iter()
+        .any(|id| id == "kylver.osd")
+    );
+    assert!(
+        mgr.render_hud("kylver.osd", &ctx).is_none(),
+        "first real keyboard layout after empty default must hydrate silently"
+    );
+
+    // Subsequent layout switch to German DOES render cleanly.
+    assert!(
+        mgr.deliver_event(
+            "compositor.changed",
+            sample_compositor(1, "DE", "German", false, false)
+        )
+        .iter()
+        .any(|id| id == "kylver.osd")
+    );
+    let Some(kb_tree) = mgr.render_hud("kylver.osd", &ctx) else {
+        panic!("expected DE · German pill after real layout switch");
+    };
+    assert_pill_parts(&kb_tree, "󰌌", "DE · German", "accent", None, None);
+    assert_auto_dismisses(&mut mgr, &ctx);
+
+    // 3. Display backlight percent clamps cleanly to 1..=100 (matching BacklightStatus).
+    assert!(
+        mgr.deliver_event(
+            "monitor.changed",
+            sample_monitor(true, 0, true, 50, true, 3200)
+        )
+        .iter()
+        .any(|id| id == "kylver.osd")
+    );
+    let Some(bri_tree) = mgr.render_hud("kylver.osd", &ctx) else {
+        panic!("expected clamped 1% display brightness pill");
+    };
+    assert_pill_parts(
+        &bri_tree,
+        "󰃞",
+        "Brightness",
+        "accent",
+        Some("1%"),
+        Some("accent"),
+    );
+
+    assert_osd_healthy(&mgr);
+}
+
+#[test]
+fn osd_multi_monitor_startup_seeds_from_compositor_monitor_snapshot_before_brightness_get() {
+    struct MultiMonitorBridge;
+
+    impl HostBridge for MultiMonitorBridge {
+        fn service_call(
+            &self,
+            _ext_id: &str,
+            domain: ServiceDomain,
+            method: &str,
+            _params: Value,
+        ) -> HostResult<Value> {
+            match (domain, method) {
+                (ServiceDomain::Compositor, "snapshot") => Ok(json!({
+                    "connected": true,
+                    "shell_connected": true,
+                    "monitor": sample_monitor(true, 70, true, 50, true, 3800),
+                    "input": {
+                        "keyboard": {
+                            "active_index": 0,
+                            "active_name": "English (US)",
+                            "active_short_code": "US",
+                            "layouts": []
+                        }
+                    },
+                    "keyboard_locks": {
+                        "caps_lock": false,
+                        "num_lock": false
+                    }
+                })),
+                // Simulate focused external DDC/CI display returning a different percent than
+                // MonitorSnapshot.display_backlight (internal sysfs panel).
+                (ServiceDomain::Compositor, "brightness_get") => Ok(json!({
+                    "connector": "DP-1",
+                    "available": true,
+                    "percent": 40,
+                    "backend": { "kind": "ddc-ci", "bus": 7 }
+                })),
+                (ServiceDomain::Compositor, "kbd_brightness_get") => Ok(json!({
+                    "available": true,
+                    "percent": 50
+                })),
+                (ServiceDomain::PipeWire, "audio_status" | "snapshot" | "state") => {
+                    Ok(sample_pipewire(65, false, 75, false))
+                }
+                (ServiceDomain::Power, "state") => Ok(sample_power("balanced")),
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+    }
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(MultiMonitorBridge) as Arc<dyn HostBridge>,
+        Some(bundled_extensions_dir()),
+        None,
+    );
+    let errs = mgr.discover_and_load();
+    assert!(errs.is_empty(), "load errors: {errs:?}");
+    let ctx = default_overlay_ctx();
+
+    // First monitor.changed carrying the same display_backlight (70%) must NOT flash
+    // even though brightness_get() returned 40% for an external DDC/CI monitor.
+    assert!(
+        !mgr.deliver_event(
+            "monitor.changed",
+            sample_monitor(true, 70, true, 50, true, 3800)
+        )
+        .iter()
+        .any(|id| id == "kylver.osd")
+    );
+    assert!(
+        mgr.render_hud("kylver.osd", &ctx).is_none(),
+        "monitor.changed matching comp_snap.monitor baseline must not flash"
+    );
 
     assert_osd_healthy(&mgr);
 }

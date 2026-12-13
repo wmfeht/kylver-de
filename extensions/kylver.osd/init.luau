@@ -496,7 +496,7 @@ local function handle_monitor_snapshot(state: OsdState, raw_snap: any, emit: boo
 		local db = snap.display_backlight :: { [string]: any }
 		local pct_num = parse_number(db.percent)
 		if db.available == true and pct_num ~= nil then
-			local pct = math.clamp(math.floor(pct_num + 0.5), 0, 100)
+			local pct = math.clamp(math.floor(pct_num + 0.5), 1, 100)
 			if update_domain(state.trackers.brightness, true, tostring(pct)) and emit and state.config.show_brightness then
 				show_osd(state, {
 					icon = "brightness",
@@ -596,7 +596,8 @@ local function handle_kbd_layout(state: OsdState, raw_kb: any, available: boolea
 		end
 	end
 
-	if short == "" and name == "" and idx == nil then
+	if short == "" and name == "" then
+		update_domain(state.trackers.kbd_layout, false, "")
 		return false
 	end
 
@@ -607,10 +608,8 @@ local function handle_kbd_layout(state: OsdState, raw_kb: any, available: boolea
 			label = short .. " · " .. name
 		elseif name ~= "" then
 			label = name
-		elseif short ~= "" then
-			label = short
 		else
-			label = "Layout " .. tostring(if idx ~= nil then math.floor(idx) + 1 else 1)
+			label = short
 		end
 		show_osd(state, {
 			icon = "keyboard",
@@ -764,6 +763,58 @@ local function handle_power_snapshot(state: OsdState, raw_snap: any, emit: boole
 	return false
 end
 
+local function seed_display_brightness(state: OsdState, raw_info: any)
+	if state.trackers.brightness.hydrated or type(raw_info) ~= "table" then
+		return
+	end
+	local info = raw_info :: { [string]: any }
+	local pct_num = parse_number(info.percent)
+	if info.available == true and pct_num ~= nil then
+		local pct = math.clamp(math.floor(pct_num + 0.5), 1, 100)
+		update_domain(state.trackers.brightness, true, tostring(pct))
+	end
+end
+
+local function seed_kbd_brightness(state: OsdState, raw_info: any)
+	if state.trackers.kbd_brightness.hydrated or type(raw_info) ~= "table" then
+		return
+	end
+	local info = raw_info :: { [string]: any }
+	local pct_num = parse_number(info.percent)
+	if info.available == true and pct_num ~= nil then
+		local pct = math.clamp(math.floor(pct_num + 0.5), 0, 100)
+		update_domain(state.trackers.kbd_brightness, true, tostring(pct))
+	end
+end
+
+local function seed_night_light_info(state: OsdState, raw_info: any)
+	if state.trackers.night_light.hydrated or type(raw_info) ~= "table" then
+		return
+	end
+	local info = raw_info :: { [string]: any }
+	if type(info.enabled) == "boolean" and info.available ~= false then
+		local nl_kelvin: any = if info.enabled
+			then (info.effective_kelvin or info.target_night_kelvin or info.kelvin)
+			else (info.target_night_kelvin or info.effective_kelvin or info.kelvin)
+		handle_night_light_reading(state, true, info.enabled, nl_kelvin, false)
+	end
+end
+
+local function seed_compositor_and_monitor(state: OsdState, raw_comp: any): boolean
+	if type(raw_comp) ~= "table" then
+		return false
+	end
+	local cs = raw_comp :: { [string]: any }
+	if cs.connected == false or cs.shell_connected == false then
+		return false
+	end
+	if type(cs.monitor) == "table" then
+		handle_monitor_snapshot(state, cs.monitor, false)
+	end
+	handle_compositor_snapshot(state, cs, false)
+	return true
+end
+
 function M.init(ctx: InitCtx): OsdState
 	pcall(shell.on, "osd.*")
 	pcall(shell.pipewire.on_change)
@@ -806,65 +857,41 @@ function M.init(ctx: InitCtx): OsdState
 		handle_pipewire_snapshot(state, pw_snap, false)
 	end
 
-	local ok_bri, bri_info = pcall(shell.compositor.brightness_get)
-	if ok_bri and type(bri_info) == "table" then
-		local info = bri_info :: { [string]: any }
-		local pct_num = parse_number(info.percent)
-		if info.available == true and pct_num ~= nil then
-			local pct = math.clamp(math.floor(pct_num + 0.5), 0, 100)
-			update_domain(state.trackers.brightness, true, tostring(pct))
-		end
-	end
-
-	local ok_kbd, kbd_info = pcall(shell.compositor.kbd_brightness_get)
-	if ok_kbd and type(kbd_info) == "table" then
-		local info = kbd_info :: { [string]: any }
-		local pct_num = parse_number(info.percent)
-		if info.available == true and pct_num ~= nil then
-			local pct = math.clamp(math.floor(pct_num + 0.5), 0, 100)
-			update_domain(state.trackers.kbd_brightness, true, tostring(pct))
-		end
-	end
-
-	local ok_nl, nl_info = pcall(shell.compositor.night_light_get)
-	if ok_nl and type(nl_info) == "table" then
-		local info = nl_info :: { [string]: any }
-		if type(info.enabled) == "boolean" and info.available ~= false then
-			local nl_kelvin: any = if info.enabled
-				then (info.effective_kelvin or info.target_night_kelvin or info.kelvin)
-				else (info.target_night_kelvin or info.effective_kelvin or info.kelvin)
-			handle_night_light_reading(state, true, info.enabled, nl_kelvin, false)
-		end
-	end
-
 	local ok_comp, comp_snap = pcall(shell.compositor.snapshot)
-	if ok_comp and type(comp_snap) == "table" then
-		handle_compositor_snapshot(state, comp_snap, false)
-		local cs = comp_snap :: { [string]: any }
-		if type(cs.monitor) == "table" then
-			local mon = cs.monitor :: { [string]: any }
-			if not state.trackers.brightness.hydrated and type(mon.display_backlight) == "table" then
-				local db = mon.display_backlight :: { [string]: any }
-				local pct_num = parse_number(db.percent)
-				if db.available == true and pct_num ~= nil then
-					update_domain(
-						state.trackers.brightness,
-						true,
-						tostring(math.clamp(math.floor(pct_num + 0.5), 0, 100))
-					)
-				end
-			end
-			if not state.trackers.kbd_brightness.hydrated and type(mon.kbd_backlight) == "table" then
-				local kb = mon.kbd_backlight :: { [string]: any }
-				local pct_num = parse_number(kb.percent)
-				if kb.available == true and pct_num ~= nil then
-					update_domain(
-						state.trackers.kbd_brightness,
-						true,
-						tostring(math.clamp(math.floor(pct_num + 0.5), 0, 100))
-					)
-				end
-			end
+	local comp_connected = if ok_comp then seed_compositor_and_monitor(state, comp_snap) else false
+
+	if
+		comp_connected
+		and (
+			not state.trackers.brightness.hydrated
+			or not state.trackers.kbd_brightness.hydrated
+			or not state.trackers.night_light.hydrated
+		)
+	then
+		local ok_mon, mon_snap = pcall(shell.monitor.snapshot)
+		if ok_mon then
+			handle_monitor_snapshot(state, mon_snap, false)
+		end
+	end
+
+	if not state.trackers.brightness.hydrated then
+		local ok_bri, bri_info = pcall(shell.compositor.brightness_get)
+		if ok_bri then
+			seed_display_brightness(state, bri_info)
+		end
+	end
+
+	if not state.trackers.kbd_brightness.hydrated then
+		local ok_kbd, kbd_info = pcall(shell.compositor.kbd_brightness_get)
+		if ok_kbd then
+			seed_kbd_brightness(state, kbd_info)
+		end
+	end
+
+	if comp_connected and not state.trackers.night_light.hydrated then
+		local ok_nl, nl_info = pcall(shell.compositor.night_light_get)
+		if ok_nl then
+			seed_night_light_info(state, nl_info)
 		end
 	end
 
