@@ -14,6 +14,8 @@ pub mod spring;
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 pub use astronomy::{
     DaylightKind, DaylightTimes, SolarPosition, daylight_times, solar_position, subsolar_point,
 };
@@ -1361,8 +1363,99 @@ fn canonicalize_key_name(raw: &str) -> String {
         "space" | "spacebar" => "space".to_owned(),
         "iso_left_tab" | "tab" => "tab".to_owned(),
         "print" | "printscreen" | "prtsc" | "sys_req" => "print".to_owned(),
+        // XF86 Audio keysyms and ergonomic aliases
+        "xf86audioraisevolume" | "volumeup" => "xf86audioraisevolume".to_owned(),
+        "xf86audiolowervolume" | "volumedown" => "xf86audiolowervolume".to_owned(),
+        "xf86audiomute" | "mute" => "xf86audiomute".to_owned(),
+        "xf86audiomicmute" | "micmute" => "xf86audiomicmute".to_owned(),
+        // XF86 Media transport keysyms
+        "xf86audioplay" => "xf86audioplay".to_owned(),
+        "xf86audiopause" => "xf86audiopause".to_owned(),
+        "xf86audionext" => "xf86audionext".to_owned(),
+        "xf86audioprev" => "xf86audioprev".to_owned(),
+        "xf86audiostop" => "xf86audiostop".to_owned(),
+        // XF86 Display & keyboard brightness keysyms
+        "xf86monbrightnessup" => "xf86monbrightnessup".to_owned(),
+        "xf86monbrightnessdown" => "xf86monbrightnessdown".to_owned(),
+        "xf86kbdbrightnessup" => "xf86kbdbrightnessup".to_owned(),
+        "xf86kbdbrightnessdown" => "xf86kbdbrightnessdown".to_owned(),
+        // XF86 Session & power keysyms
+        "xf86screensaver" => "xf86screensaver".to_owned(),
+        "xf86sleep" => "xf86sleep".to_owned(),
+        "xf86poweroff" => "xf86poweroff".to_owned(),
         other => other.to_owned(),
     }
+}
+
+/// Pure declarative audio control action dispatched from compositor keybinds to `kylver-shell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum AudioAction {
+    /// Adjust default output volume by a signed percentage step (e.g. `+5` or `-5`).
+    VolumeStep {
+        /// Signed percentage delta applied to the default sink volume.
+        delta_pct: i8,
+    },
+    /// Toggle mute state on the default audio output sink.
+    ToggleMute,
+    /// Toggle mute state on the default microphone input source.
+    ToggleMicMute,
+}
+
+/// Pure declarative MPRIS2 media transport action dispatched from compositor keybinds to
+/// `kylver-shell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaAction {
+    /// Toggle play/pause on the active MPRIS2 player.
+    PlayPause,
+    /// Start or resume playback on the active MPRIS2 player.
+    Play,
+    /// Pause playback on the active MPRIS2 player.
+    Pause,
+    /// Skip to the next track on the active MPRIS2 player.
+    Next,
+    /// Return to the previous track on the active MPRIS2 player.
+    Previous,
+    /// Stop playback on the active MPRIS2 player.
+    Stop,
+}
+
+/// Hardware backlight target for [`BrightnessAction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrightnessTarget {
+    /// Primary display panel or external DDC/CI monitor backlight.
+    Display,
+    /// Integrated keyboard LED backlight.
+    Keyboard,
+}
+
+/// Pure declarative backlight brightness adjustment action dispatched from compositor keybinds to
+/// `kylver-shell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum BrightnessAction {
+    /// Adjust backlight brightness on `target` by a signed percentage step (e.g. `+5` or `-5`).
+    Step {
+        /// Backlight hardware target (display or keyboard).
+        target: BrightnessTarget,
+        /// Signed percentage delta applied to the target backlight.
+        delta_pct: i8,
+    },
+}
+
+/// Pure declarative desktop notification action dispatched from compositor keybinds to
+/// `kylver-shell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationAction {
+    /// Toggle Do Not Disturb mode in the notification daemon.
+    ToggleDnd,
+    /// Dismiss the most recent active notification toast.
+    DismissLatest,
+    /// Dismiss all active notification toasts.
+    DismissAll,
 }
 
 /// Input actions processed by the pure compositor reducer.
@@ -1673,6 +1766,26 @@ pub enum Action {
     },
     /// Activate a specific zero-based XKB keyboard layout group index.
     SetKeyboardLayoutIndex(u32),
+    /// Dispatch a native audio volume or mute control action to `kylver-shell`.
+    Audio(AudioAction),
+    /// Dispatch a native MPRIS2 media transport control action to `kylver-shell`.
+    Media(MediaAction),
+    /// Dispatch a native display or keyboard backlight brightness step to `kylver-shell`.
+    Brightness(BrightnessAction),
+    /// Dispatch a desktop notification control action (DND toggle or toast dismissal) to
+    /// `kylver-shell`.
+    Notifications(NotificationAction),
+    /// Toggle status bar visibility in `kylver-shell` (`Mod+Shift+B`).
+    ToggleBar,
+    /// Open the unified session power menu modal in `kylver-shell` (`Mod+Shift+P`).
+    OpenPowerMenu,
+    /// Toggle or open a named Luau modal surface in `kylver-shell` with optional JSON arguments.
+    OpenShellModal {
+        /// Target modal extension ID or command alias (e.g. `"kylver.clipboard"`, `"menu.keybindings"`).
+        modal_id: String,
+        /// Optional JSON-encoded structured argument object forwarded to the modal.
+        args_json: Option<String>,
+    },
 }
 
 /// Side effects emitted by [`reduce`] / [`reduce_with_layout`] for the host compositor to execute.
@@ -1762,6 +1875,26 @@ pub enum Effect {
     },
     /// Activate a specific zero-based XKB keyboard layout group index.
     SetKeyboardLayoutIndex(u32),
+    /// Relay a native audio control action to `kylver-shell` over `kylver_shell_v1`.
+    Audio(AudioAction),
+    /// Relay a native MPRIS2 media transport action to `kylver-shell` over `kylver_shell_v1`.
+    Media(MediaAction),
+    /// Relay a native display or keyboard brightness step to `kylver-shell` over
+    /// `kylver_shell_v1`.
+    Brightness(BrightnessAction),
+    /// Relay a desktop notification control action to `kylver-shell` over `kylver_shell_v1`.
+    Notifications(NotificationAction),
+    /// Relay a status bar visibility toggle to `kylver-shell` over `kylver_shell_v1`.
+    ToggleBar,
+    /// Relay a request to open the unified session power menu modal to `kylver-shell`.
+    OpenPowerMenu,
+    /// Relay a request to toggle or open a named Luau modal surface in `kylver-shell`.
+    OpenShellModal {
+        /// Target modal extension ID or command alias.
+        modal_id: String,
+        /// Optional JSON-encoded structured argument object forwarded to the modal.
+        args_json: Option<String>,
+    },
 }
 
 /// Returns `true` when `action` must be suppressed as a strict no-op while
@@ -1820,7 +1953,11 @@ const fn is_blocked_while_locked(action: &Action) -> bool {
         | Action::OpenWallpaperPicker
         | Action::NextWallpaper
         | Action::OpenCaptureOverlay { .. }
-        | Action::ToggleScreenRecording => true,
+        | Action::ToggleScreenRecording
+        | Action::Notifications(_)
+        | Action::ToggleBar
+        | Action::OpenPowerMenu
+        | Action::OpenShellModal { .. } => true,
         Action::OutputResized(_)
         | Action::SetTopInset(_)
         | Action::OutputAdded(_)
@@ -1844,7 +1981,10 @@ const fn is_blocked_while_locked(action: &Action) -> bool {
         | Action::SessionUnlocked
         | Action::SetDpms(_)
         | Action::CycleKeyboardLayout { .. }
-        | Action::SetKeyboardLayoutIndex(_) => false,
+        | Action::SetKeyboardLayoutIndex(_)
+        | Action::Audio(_)
+        | Action::Media(_)
+        | Action::Brightness(_) => false,
     }
 }
 
@@ -3275,6 +3415,33 @@ pub fn reduce_with_layout(
         }
         Action::SetKeyboardLayoutIndex(index) => {
             effects.push(Effect::SetKeyboardLayoutIndex(index));
+        }
+        Action::Audio(cmd) => {
+            effects.push(Effect::Audio(cmd));
+        }
+        Action::Media(cmd) => {
+            effects.push(Effect::Media(cmd));
+        }
+        Action::Brightness(cmd) => {
+            effects.push(Effect::Brightness(cmd));
+        }
+        Action::Notifications(cmd) => {
+            effects.push(Effect::Notifications(cmd));
+        }
+        Action::ToggleBar => {
+            effects.push(Effect::ToggleBar);
+        }
+        Action::OpenPowerMenu => {
+            effects.push(Effect::OpenPowerMenu);
+        }
+        Action::OpenShellModal {
+            modal_id,
+            args_json,
+        } => {
+            effects.push(Effect::OpenShellModal {
+                modal_id,
+                args_json,
+            });
         }
     }
 
@@ -7791,5 +7958,193 @@ mod tests {
         );
         // Meanwhile, unrelated desktop mutations stay blocked while locked.
         assert!(reduce(&mut state, Action::ToggleLauncher).is_empty());
+    }
+
+    #[test]
+    fn key_chord_normalizes_xf86_hardware_keysyms_and_aliases() {
+        let cases = [
+            ("XF86AudioRaiseVolume", "xf86audioraisevolume"),
+            ("VolumeUp", "xf86audioraisevolume"),
+            ("volumeup", "xf86audioraisevolume"),
+            ("XF86AudioLowerVolume", "xf86audiolowervolume"),
+            ("VolumeDown", "xf86audiolowervolume"),
+            ("XF86AudioMute", "xf86audiomute"),
+            ("Mute", "xf86audiomute"),
+            ("XF86AudioMicMute", "xf86audiomicmute"),
+            ("MicMute", "xf86audiomicmute"),
+            ("XF86AudioPlay", "xf86audioplay"),
+            ("XF86AudioPause", "xf86audiopause"),
+            ("XF86AudioNext", "xf86audionext"),
+            ("XF86AudioPrev", "xf86audioprev"),
+            ("XF86AudioStop", "xf86audiostop"),
+            ("XF86MonBrightnessUp", "xf86monbrightnessup"),
+            ("XF86MonBrightnessDown", "xf86monbrightnessdown"),
+            ("XF86KbdBrightnessUp", "xf86kbdbrightnessup"),
+            ("XF86KbdBrightnessDown", "xf86kbdbrightnessdown"),
+            ("XF86ScreenSaver", "xf86screensaver"),
+            ("XF86Sleep", "xf86sleep"),
+            ("XF86PowerOff", "xf86poweroff"),
+        ];
+
+        for (raw, expected) in cases {
+            let parsed =
+                KeyChord::parse(raw).unwrap_or_else(|err| panic!("failed to parse `{raw}`: {err}"));
+            assert_eq!(parsed.key, expected, "unexpected canonical key for `{raw}`");
+            assert_eq!(parsed.modifiers, KeyModifiers::default());
+        }
+
+        // Alias chords must compare equal to their canonical XKB names.
+        assert_eq!(
+            KeyChord::parse("VolumeUp"),
+            KeyChord::parse("XF86AudioRaiseVolume")
+        );
+        assert_eq!(
+            KeyChord::parse("VolumeDown"),
+            KeyChord::parse("XF86AudioLowerVolume")
+        );
+        assert_eq!(KeyChord::parse("Mute"), KeyChord::parse("XF86AudioMute"));
+        assert_eq!(
+            KeyChord::parse("MicMute"),
+            KeyChord::parse("XF86AudioMicMute")
+        );
+        // Pause key remains distinct from XF86AudioPause.
+        assert_eq!(KeyChord::parse("Pause").expect("Pause").key, "pause");
+    }
+
+    #[test]
+    fn hardware_and_shell_actions_emit_effects_and_respect_lock_policy() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+
+        // Unlocked session emits all hardware and shell utility effects.
+        assert_eq!(
+            reduce(
+                &mut state,
+                Action::Audio(AudioAction::VolumeStep { delta_pct: 5 })
+            ),
+            vec![Effect::Audio(AudioAction::VolumeStep { delta_pct: 5 })]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::Audio(AudioAction::ToggleMute)),
+            vec![Effect::Audio(AudioAction::ToggleMute)]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::Audio(AudioAction::ToggleMicMute)),
+            vec![Effect::Audio(AudioAction::ToggleMicMute)]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::Media(MediaAction::PlayPause)),
+            vec![Effect::Media(MediaAction::PlayPause)]
+        );
+        assert_eq!(
+            reduce(
+                &mut state,
+                Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Display,
+                    delta_pct: 5,
+                })
+            ),
+            vec![Effect::Brightness(BrightnessAction::Step {
+                target: BrightnessTarget::Display,
+                delta_pct: 5,
+            })]
+        );
+        assert_eq!(
+            reduce(
+                &mut state,
+                Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Keyboard,
+                    delta_pct: -10,
+                })
+            ),
+            vec![Effect::Brightness(BrightnessAction::Step {
+                target: BrightnessTarget::Keyboard,
+                delta_pct: -10,
+            })]
+        );
+        assert_eq!(
+            reduce(
+                &mut state,
+                Action::Notifications(NotificationAction::ToggleDnd)
+            ),
+            vec![Effect::Notifications(NotificationAction::ToggleDnd)]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::ToggleBar),
+            vec![Effect::ToggleBar]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::OpenPowerMenu),
+            vec![Effect::OpenPowerMenu]
+        );
+        assert_eq!(
+            reduce(
+                &mut state,
+                Action::OpenShellModal {
+                    modal_id: "kylver.clipboard".to_owned(),
+                    args_json: Some(r#"{"mode":"history"}"#.to_owned()),
+                }
+            ),
+            vec![Effect::OpenShellModal {
+                modal_id: "kylver.clipboard".to_owned(),
+                args_json: Some(r#"{"mode":"history"}"#.to_owned()),
+            }]
+        );
+
+        // Engage session lock.
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::SessionLockConfirmed);
+        assert!(state.is_locked());
+
+        // Shell modals, bar toggle, power menu, and notifications are strictly blocked while locked.
+        assert!(reduce(&mut state, Action::ToggleBar).is_empty());
+        assert!(reduce(&mut state, Action::OpenPowerMenu).is_empty());
+        assert!(
+            reduce(
+                &mut state,
+                Action::OpenShellModal {
+                    modal_id: "kylver.clipboard".to_owned(),
+                    args_json: None,
+                }
+            )
+            .is_empty()
+        );
+        assert!(
+            reduce(
+                &mut state,
+                Action::Notifications(NotificationAction::ToggleDnd)
+            )
+            .is_empty()
+        );
+        assert!(
+            reduce(
+                &mut state,
+                Action::Notifications(NotificationAction::DismissLatest)
+            )
+            .is_empty()
+        );
+
+        // Hardware audio/media/brightness actions remain permitted by the pure reducer
+        // (compositor-level [lockscreen] policy gates them in WP-07-1).
+        assert_eq!(
+            reduce(&mut state, Action::Audio(AudioAction::ToggleMute)),
+            vec![Effect::Audio(AudioAction::ToggleMute)]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::Media(MediaAction::Next)),
+            vec![Effect::Media(MediaAction::Next)]
+        );
+        assert_eq!(
+            reduce(
+                &mut state,
+                Action::Brightness(BrightnessAction::Step {
+                    target: BrightnessTarget::Display,
+                    delta_pct: -5,
+                })
+            ),
+            vec![Effect::Brightness(BrightnessAction::Step {
+                target: BrightnessTarget::Display,
+                delta_pct: -5,
+            })]
+        );
     }
 }

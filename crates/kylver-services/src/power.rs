@@ -37,10 +37,97 @@ pub const POWER_PROFILES_OBJECT_PATH: &str = "/net/hadess/PowerProfiles";
 /// PowerProfilesDaemon D-Bus interface name.
 pub const POWER_PROFILES_INTERFACE: &str = "net.hadess.PowerProfiles";
 
+/// `systemd-logind` well-known D-Bus service name.
+pub const LOGIND_BUS_NAME: &str = "org.freedesktop.login1";
+/// `systemd-logind` manager object path.
+pub const LOGIND_OBJECT_PATH: &str = "/org/freedesktop/login1";
+/// `systemd-logind` manager interface name.
+pub const LOGIND_MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
+
+const LOGIND_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
 const SECONDS_PER_HOUR: u64 = 3_600;
 const SECONDS_PER_DAY: u64 = 86_400;
 const USAGE_PERSIST_MIN_INTERVAL_SECS: u64 = 60;
 const USAGE_PERSIST_MIN_PCT_DELTA: f64 = 1.0;
+
+/// User-initiated session or machine power transition action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionPowerAction {
+    /// Lock the active Wayland desktop session.
+    Lock,
+    /// End the active compositor session and return to the login greeter.
+    Logout,
+    /// Suspend the machine to RAM via `org.freedesktop.login1.Manager.Suspend`.
+    Suspend,
+    /// Reboot the machine via `org.freedesktop.login1.Manager.Reboot`.
+    Reboot,
+    /// Power off the machine via `org.freedesktop.login1.Manager.PowerOff`.
+    Shutdown,
+}
+
+impl SessionPowerAction {
+    /// Returns the canonical lowercase kebab-case wire/UI identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lock => "lock",
+            Self::Logout => "logout",
+            Self::Suspend => "suspend",
+            Self::Reboot => "reboot",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    /// Parses a session or power action name case-insensitively (accepting common aliases such as
+    /// `"poweroff"` / `"power-off"` for [`Self::Shutdown`]).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lock" => Some(Self::Lock),
+            "logout" | "log-out" | "log_out" | "signout" => Some(Self::Logout),
+            "suspend" | "sleep" => Some(Self::Suspend),
+            "reboot" | "restart" => Some(Self::Reboot),
+            "shutdown" | "shut-down" | "poweroff" | "power-off" | "power_off" => {
+                Some(Self::Shutdown)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Machine power-transition capabilities reported by `org.freedesktop.login1.Manager`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerCapabilities {
+    /// Whether `CanSuspend()` permits suspending (`"yes"` or `"challenge"`).
+    pub can_suspend: bool,
+    /// Whether `CanReboot()` permits rebooting (`"yes"` or `"challenge"`).
+    pub can_reboot: bool,
+    /// Whether `CanPowerOff()` permits shutting down (`"yes"` or `"challenge"`).
+    pub can_poweroff: bool,
+}
+
+impl PowerCapabilities {
+    /// Returns a [`PowerCapabilities`] value with suspend, reboot, and poweroff all enabled.
+    #[must_use]
+    pub const fn all_allowed() -> Self {
+        Self {
+            can_suspend: true,
+            can_reboot: true,
+            can_poweroff: true,
+        }
+    }
+}
+
+/// Interprets a `systemd-logind` `Can*()` string reply (`"yes"`, `"challenge"`, `"no"`, `"na"`).
+#[must_use]
+pub fn logind_can_result_is_allowed(reply: &str) -> bool {
+    matches!(
+        reply.trim().to_ascii_lowercase().as_str(),
+        "yes" | "challenge"
+    )
+}
 
 /// UPower battery charge state (`UpDeviceState`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,16 +389,21 @@ struct PowerServiceInner {
     usage_path: Option<PathBuf>,
     usage_history: Mutex<BatteryUsageHistory>,
     last_persisted_sample: Mutex<Option<(u64, f64, bool)>>,
+    offline_mode: AtomicBool,
+    capabilities: RwLock<PowerCapabilities>,
+    recorded_session_actions: Mutex<Vec<SessionPowerAction>>,
 }
 
-/// Reactive UPower + `net.hadess.PowerProfiles` service with 24h usage persistence.
+/// Reactive UPower + `net.hadess.PowerProfiles` + `systemd-logind` power service with 24h usage
+/// persistence.
 #[derive(Clone)]
 pub struct PowerService {
     inner: Arc<PowerServiceInner>,
 }
 
 impl PowerService {
-    /// Creates an offline [`PowerService`] using an explicit `usage_path` (no D-Bus calls).
+    /// Creates an offline [`PowerService`] using an explicit `usage_path` (no D-Bus calls until
+    /// [`Self::start`] connects to the system bus).
     #[must_use]
     pub fn with_usage_path(usage_path: PathBuf) -> Self {
         let history = BatteryUsageHistory::load(&usage_path);
@@ -331,12 +423,15 @@ impl PowerService {
                 usage_path: Some(usage_path),
                 usage_history: Mutex::new(history),
                 last_persisted_sample: Mutex::new(last_persisted),
+                offline_mode: AtomicBool::new(true),
+                capabilities: RwLock::new(PowerCapabilities::default()),
+                recorded_session_actions: Mutex::new(Vec::new()),
             }),
         }
     }
 
     /// Creates an isolated in-memory offline [`PowerService`] that never reads or writes host
-    /// files or D-Bus.
+    /// files or D-Bus and deterministically records [`SessionPowerAction`] invocations.
     #[must_use]
     pub fn offline() -> Self {
         Self {
@@ -346,6 +441,9 @@ impl PowerService {
                 usage_path: None,
                 usage_history: Mutex::new(BatteryUsageHistory::default()),
                 last_persisted_sample: Mutex::new(None),
+                offline_mode: AtomicBool::new(true),
+                capabilities: RwLock::new(PowerCapabilities::all_allowed()),
+                recorded_session_actions: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -374,6 +472,48 @@ impl PowerService {
             .snapshot
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+    }
+
+    /// Returns the most recently probed (or configured) [`PowerCapabilities`].
+    #[must_use]
+    pub fn capabilities(&self) -> PowerCapabilities {
+        *self
+            .inner
+            .capabilities
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Replaces cached [`PowerCapabilities`] directly (useful for headless tests).
+    pub fn set_capabilities(&self, capabilities: PowerCapabilities) {
+        *self
+            .inner
+            .capabilities
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = capabilities;
+    }
+
+    /// Returns all [`SessionPowerAction`]s recorded while running in [`Self::offline`] mode.
+    #[must_use]
+    pub fn recorded_session_actions(&self) -> Vec<SessionPowerAction> {
+        self.inner
+            .recorded_session_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Drains and returns all [`SessionPowerAction`]s recorded while running in [`Self::offline`]
+    /// mode.
+    #[must_use]
+    pub fn take_recorded_session_actions(&self) -> Vec<SessionPowerAction> {
+        std::mem::take(
+            &mut *self
+                .inner
+                .recorded_session_actions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Records a battery usage sample, updates 24h hourly buckets, and saves atomically to disk
@@ -472,6 +612,7 @@ impl PowerService {
     ) -> tokio::task::JoinHandle<()> {
         let service = self.clone();
         let on_change = Arc::new(on_change);
+        service.inner.offline_mode.store(false, Ordering::Release);
         rt.spawn(async move {
             let conn = match Connection::system().await {
                 Ok(c) => c,
@@ -482,6 +623,7 @@ impl PowerService {
             };
             *service.inner.connection.lock().await = Some(conn.clone());
 
+            let _ = service.probe_capabilities_with_conn(&conn).await;
             service.refresh_from_dbus(&conn, &on_change).await;
 
             let built_upower = match PropertiesProxy::builder(&conn)
@@ -726,6 +868,169 @@ impl PowerService {
             .active_profile = trimmed.to_owned();
         Ok(())
     }
+
+    /// Probes `org.freedesktop.login1.Manager` for `CanSuspend()`, `CanReboot()`, and
+    /// `CanPowerOff()`, updating and returning the cached [`PowerCapabilities`].
+    ///
+    /// In [`Self::offline`] mode this returns the in-memory capabilities without touching D-Bus.
+    pub async fn probe_capabilities(&self) -> PowerCapabilities {
+        if self.inner.offline_mode.load(Ordering::Acquire) {
+            return self.capabilities();
+        }
+        let conn = match self.system_connection().await {
+            Ok(conn) => conn,
+            Err(err) => {
+                tracing::debug!(error = %err, "logind capability probe skipped: system D-Bus unavailable");
+                return self.capabilities();
+            }
+        };
+        self.probe_capabilities_with_conn(&conn).await
+    }
+
+    async fn probe_capabilities_with_conn(&self, conn: &Connection) -> PowerCapabilities {
+        let probed = tokio::time::timeout(LOGIND_CALL_TIMEOUT, async {
+            let proxy = Proxy::new(
+                conn,
+                LOGIND_BUS_NAME,
+                LOGIND_OBJECT_PATH,
+                LOGIND_MANAGER_INTERFACE,
+            )
+            .await
+            .ok()?;
+            let can_suspend = proxy
+                .call::<_, _, String>("CanSuspend", &())
+                .await
+                .map(|reply| logind_can_result_is_allowed(&reply))
+                .unwrap_or(false);
+            let can_reboot = proxy
+                .call::<_, _, String>("CanReboot", &())
+                .await
+                .map(|reply| logind_can_result_is_allowed(&reply))
+                .unwrap_or(false);
+            let can_poweroff = proxy
+                .call::<_, _, String>("CanPowerOff", &())
+                .await
+                .map(|reply| logind_can_result_is_allowed(&reply))
+                .unwrap_or(false);
+            Some(PowerCapabilities {
+                can_suspend,
+                can_reboot,
+                can_poweroff,
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(caps) = probed {
+            self.set_capabilities(caps);
+            caps
+        } else {
+            self.capabilities()
+        }
+    }
+
+    /// Executes a machine power transition (`Suspend`, `Reboot`, or `Shutdown`) natively over
+    /// system D-Bus (`org.freedesktop.login1.Manager.{Suspend,Reboot,PowerOff}(true)`).
+    ///
+    /// When created via [`Self::offline`], deterministically records `action` in memory and
+    /// returns `Ok(())` without touching D-Bus.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::InvalidArgs`] if `Lock` or `Logout` is invoked in live mode (those
+    /// transitions must be dispatched through the compositor Wayland protocol), or
+    /// [`ServiceError::Dbus`] if `logind` rejects or times out.
+    pub async fn execute_session_action(
+        &self,
+        action: SessionPowerAction,
+    ) -> Result<(), ServiceError> {
+        if self.inner.offline_mode.load(Ordering::Acquire) {
+            self.inner
+                .recorded_session_actions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(action);
+            return Ok(());
+        }
+
+        let method = match action {
+            SessionPowerAction::Suspend => "Suspend",
+            SessionPowerAction::Reboot => "Reboot",
+            SessionPowerAction::Shutdown => "PowerOff",
+            SessionPowerAction::Lock | SessionPowerAction::Logout => {
+                return Err(ServiceError::InvalidArgs(format!(
+                    "session action `{}` must be executed via compositor Wayland transport, not logind",
+                    action.as_str()
+                )));
+            }
+        };
+
+        let conn = self.system_connection().await?;
+        tokio::time::timeout(LOGIND_CALL_TIMEOUT, async {
+            let proxy = Proxy::new(
+                &conn,
+                LOGIND_BUS_NAME,
+                LOGIND_OBJECT_PATH,
+                LOGIND_MANAGER_INTERFACE,
+            )
+            .await
+            .map_err(|err| {
+                ServiceError::Dbus(format!("failed to create logind Manager proxy: {err}"))
+            })?;
+            proxy.call_method(method, &(true,)).await.map_err(|err| {
+                ServiceError::Dbus(format!("logind Manager.{method}(true) failed: {err}"))
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            ServiceError::Dbus(format!(
+                "logind Manager.{method}(true) timed out after {}s",
+                LOGIND_CALL_TIMEOUT.as_secs()
+            ))
+        })?
+    }
+
+    /// Suspends the machine via `org.freedesktop.login1.Manager.Suspend(true)` (or records
+    /// [`SessionPowerAction::Suspend`] in offline mode).
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if `logind` rejects or times out.
+    pub async fn suspend(&self) -> Result<(), ServiceError> {
+        self.execute_session_action(SessionPowerAction::Suspend)
+            .await
+    }
+
+    /// Reboots the machine via `org.freedesktop.login1.Manager.Reboot(true)` (or records
+    /// [`SessionPowerAction::Reboot`] in offline mode).
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if `logind` rejects or times out.
+    pub async fn reboot(&self) -> Result<(), ServiceError> {
+        self.execute_session_action(SessionPowerAction::Reboot)
+            .await
+    }
+
+    /// Powers off the machine via `org.freedesktop.login1.Manager.PowerOff(true)` (or records
+    /// [`SessionPowerAction::Shutdown`] in offline mode).
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if `logind` rejects or times out.
+    pub async fn power_off(&self) -> Result<(), ServiceError> {
+        self.execute_session_action(SessionPowerAction::Shutdown)
+            .await
+    }
+
+    async fn system_connection(&self) -> Result<Connection, ServiceError> {
+        if let Some(existing) = self.inner.connection.lock().await.clone() {
+            return Ok(existing);
+        }
+        let conn = Connection::system().await.map_err(|err| {
+            ServiceError::Dbus(format!("failed to connect to system D-Bus: {err}"))
+        })?;
+        *self.inner.connection.lock().await = Some(conn.clone());
+        Ok(conn)
+    }
 }
 
 async fn fetch_display_device(conn: &Connection) -> Option<BatterySnapshot> {
@@ -872,5 +1177,111 @@ mod tests {
         // Reloading from disk preserves persisted samples.
         let reloaded = BatteryUsageHistory::load(&usage_path);
         assert_eq!(reloaded.samples.len(), 2);
+    }
+
+    #[test]
+    fn session_power_action_parsing_and_logind_can_replies() {
+        for (action, tag) in [
+            (SessionPowerAction::Lock, "lock"),
+            (SessionPowerAction::Logout, "logout"),
+            (SessionPowerAction::Suspend, "suspend"),
+            (SessionPowerAction::Reboot, "reboot"),
+            (SessionPowerAction::Shutdown, "shutdown"),
+        ] {
+            assert_eq!(action.as_str(), tag);
+            assert_eq!(SessionPowerAction::parse(tag), Some(action));
+            assert_eq!(
+                SessionPowerAction::parse(&tag.to_ascii_uppercase()),
+                Some(action)
+            );
+        }
+        assert_eq!(
+            SessionPowerAction::parse("poweroff"),
+            Some(SessionPowerAction::Shutdown)
+        );
+        assert_eq!(
+            SessionPowerAction::parse("power-off"),
+            Some(SessionPowerAction::Shutdown)
+        );
+        assert_eq!(
+            SessionPowerAction::parse("restart"),
+            Some(SessionPowerAction::Reboot)
+        );
+        assert_eq!(SessionPowerAction::parse("unknown"), None);
+
+        assert!(logind_can_result_is_allowed("yes"));
+        assert!(logind_can_result_is_allowed("challenge"));
+        assert!(logind_can_result_is_allowed("  YES "));
+        assert!(!logind_can_result_is_allowed("no"));
+        assert!(!logind_can_result_is_allowed("na"));
+        assert!(!logind_can_result_is_allowed(""));
+    }
+
+    #[tokio::test]
+    async fn offline_power_service_records_session_actions_and_capabilities() {
+        let svc = PowerService::offline();
+        assert_eq!(svc.capabilities(), PowerCapabilities::all_allowed());
+        assert_eq!(
+            svc.probe_capabilities().await,
+            PowerCapabilities::all_allowed()
+        );
+
+        let custom_caps = PowerCapabilities {
+            can_suspend: true,
+            can_reboot: false,
+            can_poweroff: true,
+        };
+        svc.set_capabilities(custom_caps);
+        assert_eq!(svc.capabilities(), custom_caps);
+        assert_eq!(svc.probe_capabilities().await, custom_caps);
+
+        svc.suspend().await.expect("offline suspend");
+        svc.reboot().await.expect("offline reboot");
+        svc.power_off().await.expect("offline shutdown");
+        svc.execute_session_action(SessionPowerAction::Logout)
+            .await
+            .expect("offline logout");
+
+        assert_eq!(
+            svc.recorded_session_actions(),
+            vec![
+                SessionPowerAction::Suspend,
+                SessionPowerAction::Reboot,
+                SessionPowerAction::Shutdown,
+                SessionPowerAction::Logout,
+            ]
+        );
+        let drained = svc.take_recorded_session_actions();
+        assert_eq!(drained.len(), 4);
+        assert!(svc.recorded_session_actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn with_usage_path_stays_offline_and_records_session_actions_before_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usage_path = dir.path().join("battery/usage.json");
+        let svc = PowerService::with_usage_path(usage_path);
+
+        // Before `start()` is invoked, `with_usage_path` must stay offline and never touch
+        // the host system D-Bus for Suspend/Reboot/PowerOff or capability probing.
+        assert_eq!(svc.probe_capabilities().await, PowerCapabilities::default());
+        svc.suspend()
+            .await
+            .expect("pre-start suspend records offline");
+        svc.reboot()
+            .await
+            .expect("pre-start reboot records offline");
+        svc.power_off()
+            .await
+            .expect("pre-start shutdown records offline");
+
+        assert_eq!(
+            svc.recorded_session_actions(),
+            vec![
+                SessionPowerAction::Suspend,
+                SessionPowerAction::Reboot,
+                SessionPowerAction::Shutdown,
+            ]
+        );
     }
 }

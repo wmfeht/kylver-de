@@ -1837,7 +1837,7 @@ impl StartMenuState {
                 self.queue_action(ShellAction::ApplyThemePreset(preset.clone()));
             }
             LauncherActionKind::OpenModal { modal_id } => {
-                self.queue_action(ShellAction::OpenModal(modal_id.clone()));
+                self.queue_action(ShellAction::open_modal(modal_id.clone()));
                 self.dismiss(tx);
             }
             LauncherActionKind::OpenSettings { page } => {

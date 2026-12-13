@@ -2388,6 +2388,7 @@ impl KylverSettingsHost for InMemorySettingsHost {
         g.keybinds = KeybindOverrides {
             resize_step_px: Some(DEFAULT_RESIZE_STEP_PX),
             bindings: BTreeMap::new(),
+            ..KeybindOverrides::default()
         };
         Ok(())
     }

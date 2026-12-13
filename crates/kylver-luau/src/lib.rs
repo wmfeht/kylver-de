@@ -38,8 +38,8 @@ pub use host_bridge::{
 };
 pub use keybinds::{
     BUILTIN_KEYBINDS, DEFAULT_RESIZE_STEP_PX, KeybindCategory, KeybindOverrides, KeybindSpec,
-    MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, builtin_keybind_by_id, default_keybinds_path,
-    detect_conflicts, format_key_chord, validate_chord,
+    LockscreenKeybindPolicy, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, builtin_keybind_by_id,
+    default_keybinds_path, detect_conflicts, format_key_chord, validate_chord,
 };
 pub use layout::{
     DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_FLOATING_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID,
@@ -390,6 +390,7 @@ return {
                 // Invalid chord override is ignored gracefully and keeps default Mod+W.
                 ("window_close".to_owned(), "Mod+".to_owned()),
             ]),
+            ..KeybindOverrides::default()
         };
         overrides
             .save_atomic(&keybinds_path)

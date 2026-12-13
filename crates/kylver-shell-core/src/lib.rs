@@ -61,6 +61,7 @@ pub use surface::{
     DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, DpmsMode, KeyboardMode, OutputChangeEvent,
     OutputInfo, PanelDriver, PanelImeState, PanelRole, ShellAction, ShellComponent,
     ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
+    TOOLTIP_SURFACE_ID,
     bar_edge_to_protocol, parse_bar_edge,
 };
 pub use wayland::{

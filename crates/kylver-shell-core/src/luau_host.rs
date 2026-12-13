@@ -2875,11 +2875,17 @@ impl HostBridge for RealHostBridge {
                 self.dispatcher.dispatch(ShellAction::ShowTooltip {
                     owner: ext_id.to_owned(),
                     text,
+                    anchor_rect: None,
+                    monitor_name: None,
+                    monitor_global_id: None,
+                    is_panel: false,
                 });
                 Ok(json!({ "ok": true }))
             }
             UiCommand::HideTooltip => {
-                self.dispatcher.dispatch(ShellAction::HideTooltip);
+                self.dispatcher.dispatch(ShellAction::HideTooltip {
+                    owner: Some(ext_id.to_owned()),
+                });
                 Ok(json!({ "ok": true }))
             }
             UiCommand::Custom { name, payload } => match name.as_str() {
@@ -4018,6 +4024,7 @@ pub const fn slice_to_domain(slice: ServiceSlice) -> ServiceDomain {
         ServiceSlice::Notifications => ServiceDomain::Notifications,
         ServiceSlice::Capture => ServiceDomain::Capture,
         ServiceSlice::Monitors => ServiceDomain::Compositor,
+        ServiceSlice::Monitor => ServiceDomain::Compositor,
         ServiceSlice::Polkit => ServiceDomain::Polkit,
         ServiceSlice::PortalPicker => ServiceDomain::Portal,
     }
@@ -4044,6 +4051,7 @@ pub const fn service_event_topic(slice: ServiceSlice) -> &'static str {
         ServiceSlice::Notifications => "notifications.changed",
         ServiceSlice::Capture => "capture.changed",
         ServiceSlice::Monitors => "compositor.brightness",
+        ServiceSlice::Monitor => "monitor.changed",
         ServiceSlice::Polkit => "polkit.changed",
         ServiceSlice::PortalPicker => "portal.changed",
     }

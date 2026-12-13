@@ -50,6 +50,23 @@ export type KylverActions = {
 	layout_command: (command: string, args: { [string]: LayoutValue }?) -> ActionSpec,
 	cycle_keyboard_layout: (delta: number?) -> ActionSpec,
 	set_keyboard_layout: (index: number) -> ActionSpec,
+	audio_volume_step: (delta_pct: number) -> ActionSpec,
+	audio_toggle_mute: () -> ActionSpec,
+	audio_toggle_mic_mute: () -> ActionSpec,
+	media_play_pause: () -> ActionSpec,
+	media_play: () -> ActionSpec,
+	media_pause: () -> ActionSpec,
+	media_next: () -> ActionSpec,
+	media_prev: () -> ActionSpec,
+	media_stop: () -> ActionSpec,
+	brightness_step: (delta_pct: number) -> ActionSpec,
+	kbd_brightness_step: (delta_pct: number) -> ActionSpec,
+	notifications_toggle_dnd: () -> ActionSpec,
+	notifications_dismiss: () -> ActionSpec,
+	notifications_dismiss_all: () -> ActionSpec,
+	toggle_bar: () -> ActionSpec,
+	open_power_menu: () -> ActionSpec,
+	open_shell_modal: (modal_id: string, args: { [string]: any }?) -> ActionSpec,
 }
 
 export type KylverApi = {

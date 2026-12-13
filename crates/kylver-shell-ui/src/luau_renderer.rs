@@ -2918,9 +2918,15 @@ fn apply_events<S: LuauHostTarget>(
                     s.emit_shell_action(ShellAction::ShowTooltip {
                         owner: ext_id.clone(),
                         text: tip.clone(),
+                        anchor_rect: None,
+                        monitor_name: None,
+                        monitor_global_id: None,
+                        is_panel: false,
                     });
                 } else {
-                    s.emit_shell_action(ShellAction::HideTooltip);
+                    s.emit_shell_action(ShellAction::HideTooltip {
+                        owner: Some(ext_id.clone()),
+                    });
                 }
             }
             let payload =
@@ -2934,9 +2940,15 @@ fn apply_events<S: LuauHostTarget>(
                 s.emit_shell_action(ShellAction::ShowTooltip {
                     owner: ext_id.clone(),
                     text: tip.clone(),
+                    anchor_rect: None,
+                    monitor_name: None,
+                    monitor_global_id: None,
+                    is_panel: false,
                 });
             } else {
-                s.emit_shell_action(ShellAction::HideTooltip);
+                s.emit_shell_action(ShellAction::HideTooltip {
+                    owner: Some(ext_id.clone()),
+                });
             }
         });
     }

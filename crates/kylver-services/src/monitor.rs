@@ -32,11 +32,21 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
 const SYSFS_BACKLIGHT_ROOT: &str = "/sys/class/backlight";
+const SYSFS_LEDS_ROOT: &str = "/sys/class/leds";
 const SYSFS_DRM_ROOT: &str = "/sys/class/drm";
 const DEV_ROOT: &str = "/dev";
 const DDCUTIL_PROGRAM: &str = "ddcutil";
 const DDCUTIL_SLEEP_MULTIPLIER: &str = "0.4";
 const DDC_VCP_BRIGHTNESS: &str = "10";
+
+/// UPower well-known D-Bus service name used for keyboard backlight control fallback.
+pub const UPOWER_KBD_BACKLIGHT_BUS_NAME: &str = "org.freedesktop.UPower";
+/// UPower keyboard backlight D-Bus object path.
+pub const UPOWER_KBD_BACKLIGHT_OBJECT_PATH: &str = "/org/freedesktop/UPower/KbdBacklight";
+/// UPower keyboard backlight D-Bus interface name.
+pub const UPOWER_KBD_BACKLIGHT_INTERFACE: &str = "org.freedesktop.UPower.KbdBacklight";
+
+const UPOWER_KBD_BACKLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Default refresh TTL for cached per-connector brightness readbacks (30 seconds).
 pub const DEFAULT_BRIGHTNESS_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -61,6 +71,42 @@ pub struct BacklightStatus {
     /// Sysfs device directory name (e.g. `"intel_backlight"`, `"amdgpu_bl0"`), if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+}
+
+/// Snapshot of keyboard LED backlight availability and current percentage (`0..=100`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbdBacklightStatus {
+    /// Whether a Linux `/sys/class/leds/*kbd_backlight` device is present on this machine.
+    pub available: bool,
+    /// Current keyboard backlight percentage (`0..=100`, or `0` when unavailable).
+    pub percent: u32,
+    /// Sysfs LED device directory name (e.g. `"tpacpi::kbd_backlight"`), if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+/// Reactive monitor brightness and Night Light snapshot exposed on [`crate::ShellSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorSnapshot {
+    /// Primary display backlight availability and brightness percentage (`1..=100`).
+    pub display_backlight: BacklightStatus,
+    /// Keyboard LED backlight availability and brightness percentage (`0..=100`).
+    pub kbd_backlight: KbdBacklightStatus,
+    /// Whether Night Light display warming is currently enabled.
+    pub night_light_enabled: bool,
+    /// Active or target Night Light color temperature in Kelvin (`1700..=6500`).
+    pub night_light_kelvin: u32,
+}
+
+impl Default for MonitorSnapshot {
+    fn default() -> Self {
+        Self {
+            display_backlight: BacklightStatus::default(),
+            kbd_backlight: KbdBacklightStatus::default(),
+            night_light_enabled: false,
+            night_light_kelvin: kylver_core::DEFAULT_DAY_TEMP_K,
+        }
+    }
 }
 
 /// Brightness control backend bound to a specific display connector.
@@ -247,7 +293,19 @@ fn set_backlight_device_percent_in(
 /// # Errors
 /// Returns an error if no backlight device is available or updating brightness fails.
 pub fn adjust_backlight_percent(delta_percent: i32) -> Result<BacklightStatus, String> {
-    let current = read_backlight_status();
+    adjust_backlight_percent_in(Path::new(SYSFS_BACKLIGHT_ROOT), delta_percent)
+}
+
+/// Deterministic helper adjusting the primary backlight inside `root` relatively by
+/// `delta_percent` (clamped to `1..=100`).
+///
+/// # Errors
+/// Returns an error if no backlight device is available in `root` or updating brightness fails.
+pub fn adjust_backlight_percent_in(
+    root: &Path,
+    delta_percent: i32,
+) -> Result<BacklightStatus, String> {
+    let current = read_backlight_status_in(root);
     if !current.available {
         return Err("no backlight device available".to_owned());
     }
@@ -255,7 +313,223 @@ pub fn adjust_backlight_percent(delta_percent: i32) -> Result<BacklightStatus, S
         .unwrap_or(100)
         .saturating_add(delta_percent)
         .clamp(1, 100);
-    set_backlight_percent(u32::try_from(next).unwrap_or(1))
+    set_backlight_percent_in(root, u32::try_from(next).unwrap_or(1))
+}
+
+/// Reads the current keyboard LED backlight status from `/sys/class/leds/*kbd_backlight`.
+#[must_use]
+pub fn read_kbd_backlight_status() -> KbdBacklightStatus {
+    read_kbd_backlight_status_in(Path::new(SYSFS_LEDS_ROOT))
+}
+
+/// Deterministic helper reading keyboard LED backlight status from `root`
+/// (`<root>/*kbd_backlight/{brightness,max_brightness}`).
+#[must_use]
+pub fn read_kbd_backlight_status_in(root: &Path) -> KbdBacklightStatus {
+    let Some((name, dev_dir)) = find_primary_kbd_backlight_device(root) else {
+        return KbdBacklightStatus {
+            available: false,
+            percent: 0,
+            device: None,
+        };
+    };
+
+    let Some((cur, max)) = read_raw_brightness(&dev_dir) else {
+        return KbdBacklightStatus {
+            available: false,
+            percent: 0,
+            device: Some(name),
+        };
+    };
+
+    KbdBacklightStatus {
+        available: true,
+        percent: kbd_raw_to_percent(cur, max),
+        device: Some(name),
+    }
+}
+
+/// Sets keyboard LED backlight brightness to `percent` (clamped to `0..=100`).
+///
+/// Writes directly to `/sys/class/leds/*kbd_backlight/brightness` first; if sysfs denies access
+/// (`EACCES`/`EPERM`), falls back to native `zbus` `org.freedesktop.UPower.KbdBacklight` D-Bus
+/// calls without spawning external binaries.
+///
+/// # Errors
+/// Returns an error message if no keyboard backlight device exists or both sysfs and UPower D-Bus
+/// writes fail.
+pub fn set_kbd_backlight_percent(percent: u32) -> Result<KbdBacklightStatus, String> {
+    set_kbd_backlight_percent_in(Path::new(SYSFS_LEDS_ROOT), percent)
+}
+
+/// Deterministic helper setting the primary keyboard LED backlight inside `root` to `percent`
+/// (`0..=100`).
+///
+/// Falls back to `org.freedesktop.UPower.KbdBacklight` over system D-Bus only when `root` is the
+/// live `/sys/class/leds` directory and the sysfs write fails with `PermissionDenied`.
+///
+/// # Errors
+/// Returns an error message if no `*kbd_backlight` device exists in `root` or writing fails.
+pub fn set_kbd_backlight_percent_in(
+    root: &Path,
+    percent: u32,
+) -> Result<KbdBacklightStatus, String> {
+    let clamped = percent.min(100);
+    let Some((name, dev_dir)) = find_primary_kbd_backlight_device(root) else {
+        return Err("no keyboard backlight device available".to_owned());
+    };
+    let (_, max) = read_raw_brightness(&dev_dir)
+        .ok_or_else(|| format!("failed to read max_brightness for `{name}`"))?;
+    let raw_target = kbd_percent_to_raw(clamped, max);
+    write_kbd_backlight_raw_in(root, &name, &dev_dir, raw_target, max)
+}
+
+fn write_kbd_backlight_raw_in(
+    root: &Path,
+    name: &str,
+    dev_dir: &Path,
+    raw_target: u64,
+    max: u64,
+) -> Result<KbdBacklightStatus, String> {
+    let clamped_raw = raw_target.min(max);
+    let quantized_pct = kbd_raw_to_percent(clamped_raw, max);
+
+    match fs::write(dev_dir.join("brightness"), format!("{clamped_raw}\n")) {
+        Ok(()) => Ok(KbdBacklightStatus {
+            available: true,
+            percent: quantized_pct,
+            device: Some(name.to_owned()),
+        }),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                && root == Path::new(SYSFS_LEDS_ROOT) =>
+        {
+            set_kbd_backlight_via_upower_sync(quantized_pct)?;
+            Ok(KbdBacklightStatus {
+                available: true,
+                percent: quantized_pct,
+                device: Some(name.to_owned()),
+            })
+        }
+        Err(err) => Err(format!(
+            "failed to write sysfs keyboard brightness for `{name}` in `{}`: {err}",
+            root.display()
+        )),
+    }
+}
+
+/// Adjusts keyboard LED backlight brightness relatively by `delta_percent` (clamped to `0..=100`).
+///
+/// # Errors
+/// Returns an error if no keyboard backlight device is available or updating brightness fails.
+pub fn adjust_kbd_backlight_percent(delta_percent: i32) -> Result<KbdBacklightStatus, String> {
+    adjust_kbd_backlight_percent_in(Path::new(SYSFS_LEDS_ROOT), delta_percent)
+}
+
+/// Deterministic helper adjusting the primary keyboard LED backlight inside `root` relatively by
+/// `delta_percent` (clamped to `0..=100`).
+///
+/// Guarantees at least one discrete hardware step when `delta_percent` is non-zero and the device
+/// is not already at `0` or `max_brightness` (preventing stalls on 2-step or 3-step laptop
+/// keyboard backlights).
+///
+/// # Errors
+/// Returns an error if no `*kbd_backlight` device is available in `root` or updating brightness
+/// fails.
+pub fn adjust_kbd_backlight_percent_in(
+    root: &Path,
+    delta_percent: i32,
+) -> Result<KbdBacklightStatus, String> {
+    let Some((name, dev_dir)) = find_primary_kbd_backlight_device(root) else {
+        return Err("no keyboard backlight device available".to_owned());
+    };
+    let (cur_raw, max) = read_raw_brightness(&dev_dir)
+        .ok_or_else(|| format!("failed to read max_brightness for `{name}`"))?;
+    let cur = cur_raw.min(max);
+    let current_pct = kbd_raw_to_percent(cur, max);
+    let next_pct = i32::try_from(current_pct)
+        .unwrap_or(0)
+        .saturating_add(delta_percent)
+        .clamp(0, 100);
+    let mut raw_target = kbd_percent_to_raw(u32::try_from(next_pct).unwrap_or(0), max);
+
+    if delta_percent > 0 && cur < max && raw_target <= cur {
+        raw_target = cur.saturating_add(1).min(max);
+    } else if delta_percent < 0 && cur > 0 && raw_target >= cur {
+        raw_target = cur.saturating_sub(1);
+    }
+
+    write_kbd_backlight_raw_in(root, &name, &dev_dir, raw_target, max)
+}
+
+/// Sets keyboard backlight brightness (`0..=100`) natively over system D-Bus via
+/// `org.freedesktop.UPower.KbdBacklight`.
+///
+/// # Errors
+/// Returns an error string if system D-Bus or UPower is unreachable, `GetMaxBrightness()` returns
+/// a non-positive value, or `SetBrightness()` fails/times out.
+pub async fn set_kbd_backlight_via_upower(percent: u32) -> Result<(), String> {
+    let clamped = percent.min(100);
+    tokio::time::timeout(UPOWER_KBD_BACKLIGHT_TIMEOUT, async {
+        let conn = zbus::Connection::system()
+            .await
+            .map_err(|err| format!("failed to connect to system D-Bus: {err}"))?;
+        let proxy = zbus::Proxy::new(
+            &conn,
+            UPOWER_KBD_BACKLIGHT_BUS_NAME,
+            UPOWER_KBD_BACKLIGHT_OBJECT_PATH,
+            UPOWER_KBD_BACKLIGHT_INTERFACE,
+        )
+        .await
+        .map_err(|err| format!("failed to create UPower KbdBacklight proxy: {err}"))?;
+        let max_raw: i32 = proxy
+            .call("GetMaxBrightness", &())
+            .await
+            .map_err(|err| format!("UPower KbdBacklight.GetMaxBrightness failed: {err}"))?;
+        if max_raw <= 0 {
+            return Err(format!(
+                "UPower KbdBacklight reported non-positive max brightness ({max_raw})"
+            ));
+        }
+        let target_raw = kbd_percent_to_raw(clamped, u64::try_from(max_raw).unwrap_or(0));
+        let target_i32 = i32::try_from(target_raw)
+            .unwrap_or(max_raw)
+            .clamp(0, max_raw);
+        let _: () = proxy
+            .call("SetBrightness", &(target_i32,))
+            .await
+            .map_err(|err| {
+                format!("UPower KbdBacklight.SetBrightness({target_i32}) failed: {err}")
+            })?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "UPower KbdBacklight.SetBrightness timed out after {}s",
+            UPOWER_KBD_BACKLIGHT_TIMEOUT.as_secs()
+        )
+    })?
+}
+
+fn set_kbd_backlight_via_upower_sync(percent: u32) -> Result<(), String> {
+    // Run on a dedicated single-thread Tokio runtime inside a short-lived worker thread so this
+    // fallback works safely whether called from synchronous code, `spawn_blocking`, or inside an
+    // existing Tokio runtime without panicking on nested `block_on`.
+    let handle = std::thread::Builder::new()
+        .name("kylver-upower-kbd".to_owned())
+        .spawn(move || -> Result<(), String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| format!("failed to initialize UPower D-Bus runtime: {err}"))?;
+            rt.block_on(set_kbd_backlight_via_upower(percent))
+        })
+        .map_err(|err| format!("failed to spawn UPower keyboard backlight thread: {err}"))?;
+
+    handle
+        .join()
+        .map_err(|_| "UPower keyboard backlight worker thread panicked".to_owned())?
 }
 
 fn find_primary_backlight_device(root: &Path) -> Option<(String, PathBuf)> {
@@ -266,6 +540,31 @@ fn find_primary_backlight_device(root: &Path) -> Option<(String, PathBuf)> {
             let name = e.file_name().to_str()?.to_owned();
             let path = e.path();
             if path.join("brightness").exists() && path.join("max_brightness").exists() {
+                Some((name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.into_iter().next()
+}
+
+fn find_primary_kbd_backlight_device(root: &Path) -> Option<(String, PathBuf)> {
+    let mut entries: Vec<(String, PathBuf)> = fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_owned();
+            if !name.to_ascii_lowercase().ends_with("kbd_backlight") {
+                return None;
+            }
+            let path = e.path();
+            let has_brightness = fs::symlink_metadata(path.join("brightness"))
+                .is_ok_and(|m| m.file_type().is_file());
+            let has_max = fs::symlink_metadata(path.join("max_brightness"))
+                .is_ok_and(|m| m.file_type().is_file());
+            if has_brightness && has_max {
                 Some((name, path))
             } else {
                 None
@@ -297,13 +596,38 @@ fn raw_to_percent(cur: u64, max: u64) -> u32 {
     if max == 0 {
         return 100;
     }
-    let pct = ((cur as f64 / max as f64) * 100.0).round();
-    (pct.clamp(1.0, 100.0)) as u32
+    let cur128 = u128::from(cur.min(max));
+    let max128 = u128::from(max);
+    let pct = (cur128 * 100 + max128 / 2) / max128;
+    pct.clamp(1, 100) as u32
 }
 
 fn percent_to_raw(percent: u32, max: u64) -> u64 {
-    let raw = ((f64::from(percent.clamp(1, 100)) / 100.0) * max as f64).round();
-    (raw.clamp(1.0, max as f64)) as u64
+    if max == 0 {
+        return 0;
+    }
+    let max128 = u128::from(max);
+    let raw = (max128 * u128::from(percent.clamp(1, 100)) + 50) / 100;
+    raw.clamp(1, max128) as u64
+}
+
+fn kbd_raw_to_percent(cur: u64, max: u64) -> u32 {
+    if max == 0 {
+        return 0;
+    }
+    let cur128 = u128::from(cur.min(max));
+    let max128 = u128::from(max);
+    let pct = (cur128 * 100 + max128 / 2) / max128;
+    pct.min(100) as u32
+}
+
+fn kbd_percent_to_raw(percent: u32, max: u64) -> u64 {
+    if percent == 0 || max == 0 {
+        return 0;
+    }
+    let max128 = u128::from(max);
+    let raw = (max128 * u128::from(percent.min(100)) + 50) / 100;
+    raw.min(max128) as u64
 }
 
 /// Scans `/sys/class/drm` to map display connector names (e.g. `"DP-1"`) to Linux I2C bus indices
@@ -3077,5 +3401,196 @@ Display 2
             .expect("background refresh loop must exit promptly on stop()")
             .expect("loop task join");
         assert!(stop_started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn kbd_backlight_sysfs_read_write_adjust_and_filtering() {
+        let dir = TempDir::new().expect("leds tempdir");
+
+        // Empty leds dir reports unavailable cleanly.
+        assert_eq!(
+            read_kbd_backlight_status_in(dir.path()),
+            KbdBacklightStatus {
+                available: false,
+                percent: 0,
+                device: None,
+            }
+        );
+        assert!(set_kbd_backlight_percent_in(dir.path(), 50).is_err());
+        assert!(adjust_kbd_backlight_percent_in(dir.path(), 10).is_err());
+
+        // Non-keyboard LEDs (e.g. capslock) are ignored.
+        let caps_dir = dir.path().join("input0::capslock");
+        fs::create_dir_all(&caps_dir).expect("mkdir capslock");
+        fs::write(caps_dir.join("brightness"), "1\n").expect("write capslock brightness");
+        fs::write(caps_dir.join("max_brightness"), "1\n").expect("write capslock max");
+        assert!(!read_kbd_backlight_status_in(dir.path()).available);
+
+        // Add a realistic `*kbd_backlight` sysfs device (max_brightness = 255).
+        let kbd_dir = dir.path().join("tpacpi::kbd_backlight");
+        fs::create_dir_all(&kbd_dir).expect("mkdir kbd_backlight");
+        fs::write(kbd_dir.join("brightness"), "128\n").expect("write brightness");
+        fs::write(kbd_dir.join("max_brightness"), "255\n").expect("write max_brightness");
+
+        let initial = read_kbd_backlight_status_in(dir.path());
+        assert_eq!(
+            initial,
+            KbdBacklightStatus {
+                available: true,
+                percent: 50,
+                device: Some("tpacpi::kbd_backlight".to_owned()),
+            }
+        );
+
+        // Adjust up by +25% -> 75%.
+        let raised = adjust_kbd_backlight_percent_in(dir.path(), 25).expect("adjust +25");
+        assert_eq!(raised.percent, 75);
+        assert_eq!(read_kbd_backlight_status_in(dir.path()).percent, 75);
+
+        // Adjust down below 0 clamps cleanly to 0% (keyboard backlight can turn off).
+        let off = adjust_kbd_backlight_percent_in(dir.path(), -100).expect("adjust -100");
+        assert_eq!(off.percent, 0);
+        assert_eq!(
+            fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read off raw")
+                .trim(),
+            "0"
+        );
+        assert_eq!(read_kbd_backlight_status_in(dir.path()).percent, 0);
+
+        // Setting above 100 clamps to 100% (max_brightness).
+        let full = set_kbd_backlight_percent_in(dir.path(), 150).expect("set 150");
+        assert_eq!(full.percent, 100);
+        assert_eq!(
+            fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read full raw")
+                .trim(),
+            "255"
+        );
+
+        // MonitorSnapshot defaults to neutral 6500K with Night Light disabled.
+        let snap = MonitorSnapshot::default();
+        assert!(!snap.display_backlight.available);
+        assert!(!snap.kbd_backlight.available);
+        assert!(!snap.night_light_enabled);
+        assert_eq!(snap.night_light_kelvin, kylver_core::DEFAULT_DAY_TEMP_K);
+    }
+
+    #[test]
+    fn kbd_backlight_steps_cleanly_on_small_max_brightness_and_quantizes_percent() {
+        let dir = TempDir::new().expect("small max_brightness tempdir");
+        let kbd_dir = dir.path().join("tpacpi::kbd_backlight");
+        fs::create_dir_all(&kbd_dir).expect("mkdir tpacpi");
+        fs::write(kbd_dir.join("brightness"), "0\n").expect("write initial 0");
+        fs::write(kbd_dir.join("max_brightness"), "2\n").expect("write max 2");
+
+        // Stepping with ±10% on max_brightness=2 must advance through 0% -> 50% -> 100% -> 50% -> 0%
+        // without stalling.
+        let s1 = adjust_kbd_backlight_percent_in(dir.path(), 10).expect("step 0 -> 1");
+        assert_eq!(s1.percent, 50);
+        assert_eq!(
+            fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read raw 1")
+                .trim(),
+            "1"
+        );
+
+        let s2 = adjust_kbd_backlight_percent_in(dir.path(), 10).expect("step 1 -> 2");
+        assert_eq!(s2.percent, 100);
+        assert_eq!(
+            fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read raw 2")
+                .trim(),
+            "2"
+        );
+
+        // At upper boundary stays at 100%.
+        let s_top = adjust_kbd_backlight_percent_in(dir.path(), 10).expect("clamp top");
+        assert_eq!(s_top.percent, 100);
+
+        let s3 = adjust_kbd_backlight_percent_in(dir.path(), -10).expect("step 2 -> 1");
+        assert_eq!(s3.percent, 50);
+        assert_eq!(
+            fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read raw 1 down")
+                .trim(),
+            "1"
+        );
+
+        let s4 = adjust_kbd_backlight_percent_in(dir.path(), -10).expect("step 1 -> 0");
+        assert_eq!(s4.percent, 0);
+        assert_eq!(
+            fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read raw 0 down")
+                .trim(),
+            "0"
+        );
+
+        // At lower boundary stays at 0%.
+        let s_bot = adjust_kbd_backlight_percent_in(dir.path(), -10).expect("clamp bottom");
+        assert_eq!(s_bot.percent, 0);
+
+        // set_kbd_backlight_percent_in reports the actual quantized hardware percentage.
+        let quantized = set_kbd_backlight_percent_in(dir.path(), 40).expect("set 40% on max=2");
+        assert_eq!(quantized.percent, 50);
+        assert_eq!(
+            fs::read_to_string(kbd_dir.join("brightness"))
+                .expect("read quantized raw")
+                .trim(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn kbd_backlight_handles_zero_max_overflow_bounds_and_rejects_symlink_attributes() {
+        // max_brightness == 0 must degrade gracefully as unavailable/error.
+        let zero_dir = TempDir::new().expect("zero max tempdir");
+        let zero_dev = zero_dir.path().join("broken::kbd_backlight");
+        fs::create_dir_all(&zero_dev).expect("mkdir broken");
+        fs::write(zero_dev.join("brightness"), "0\n").expect("write cur");
+        fs::write(zero_dev.join("max_brightness"), "0\n").expect("write max 0");
+        assert!(!read_kbd_backlight_status_in(zero_dir.path()).available);
+        assert!(set_kbd_backlight_percent_in(zero_dir.path(), 50).is_err());
+        assert!(adjust_kbd_backlight_percent_in(zero_dir.path(), 10).is_err());
+
+        // Exact u128 scaling must not overflow or lose precision near u64::MAX.
+        let huge = u64::MAX - 10;
+        assert_eq!(kbd_percent_to_raw(0, huge), 0);
+        assert_eq!(kbd_percent_to_raw(100, huge), huge);
+        assert_eq!(kbd_raw_to_percent(huge, huge), 100);
+        assert_eq!(kbd_raw_to_percent(0, huge), 0);
+        let half_raw = kbd_percent_to_raw(50, huge);
+        assert_eq!(kbd_raw_to_percent(half_raw, huge), 50);
+        assert_eq!(percent_to_raw(100, huge), huge);
+        assert_eq!(raw_to_percent(huge, huge), 100);
+        assert_eq!(kbd_percent_to_raw(50, 0), 0);
+        assert_eq!(kbd_raw_to_percent(10, 0), 0);
+        assert_eq!(percent_to_raw(50, 0), 0);
+
+        // Symlinked `brightness` / `max_brightness` attributes must be ignored during discovery so
+        // spoofed entries cannot shadow real `*kbd_backlight` LEDs.
+        let sym_dir = TempDir::new().expect("symlink tempdir");
+        let fake_dev = sym_dir.path().join("aaa::kbd_backlight");
+        let real_dev = sym_dir.path().join("zzz::kbd_backlight");
+        fs::create_dir_all(&fake_dev).expect("mkdir fake");
+        fs::create_dir_all(&real_dev).expect("mkdir real");
+        let target_file = sym_dir.path().join("target.txt");
+        fs::write(&target_file, "100\n").expect("write target");
+        std::os::unix::fs::symlink(&target_file, fake_dev.join("brightness"))
+            .expect("symlink brightness");
+        std::os::unix::fs::symlink(&target_file, fake_dev.join("max_brightness"))
+            .expect("symlink max_brightness");
+        fs::write(real_dev.join("brightness"), "1\n").expect("write real cur");
+        fs::write(real_dev.join("max_brightness"), "2\n").expect("write real max");
+
+        let status = read_kbd_backlight_status_in(sym_dir.path());
+        assert_eq!(
+            status,
+            KbdBacklightStatus {
+                available: true,
+                percent: 50,
+                device: Some("zzz::kbd_backlight".to_owned()),
+            }
+        );
     }
 }
