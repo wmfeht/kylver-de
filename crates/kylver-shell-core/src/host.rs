@@ -2926,11 +2926,12 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.refresh_visible_panels();
             }
             ShellAction::CopyToClipboard { text, feedback } => {
+                let hub = self.hub.clone();
                 let comp = self.latest_snapshot.compositor.raw();
                 let wayland_display =
                     (!comp.wayland_display.is_empty()).then(|| comp.wayland_display.clone());
                 drop(self.hub.spawn_blocking(move || {
-                    if let Err(err) = copy_text_to_clipboard(&text, wayland_display.as_deref()) {
+                    if let Err(err) = hub.clipboard().copy_text(&text, wayland_display.as_deref()) {
                         tracing::warn!(
                             feedback = %feedback,
                             error = %err,
@@ -4266,40 +4267,6 @@ fn spawn_detached_app(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.retain_mut(|existing| matches!(existing.try_wait(), Ok(None)));
     guard.push(child);
-    Ok(())
-}
-
-fn copy_text_to_clipboard(text: &str, wayland_display: Option<&str>) -> Result<(), String> {
-    let mut cmd = Command::new("wl-copy");
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env_remove("WAYLAND_SOCKET");
-    if let Some(wd) = wayland_display.filter(|s| !s.is_empty()) {
-        cmd.env("WAYLAND_DISPLAY", wd);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("failed to spawn `wl-copy`: {err}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let write_result = stdin
-            .write_all(text.as_bytes())
-            .and_then(|()| stdin.flush());
-        drop(stdin);
-        if let Err(err) = write_result {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "failed to write clipboard text to `wl-copy`: {err}"
-            ));
-        }
-    }
-    let status = child
-        .wait()
-        .map_err(|err| format!("failed waiting on `wl-copy`: {err}"))?;
-    if !status.success() {
-        return Err(format!("`wl-copy` exited with {status}"));
-    }
     Ok(())
 }
 
@@ -7441,6 +7408,98 @@ return M
         assert!(
             fallback_runtime.should_quit,
             "ExecuteSessionAction(Logout) must set should_quit=true when quit_session() returns false"
+        );
+    }
+
+    #[test]
+    fn copy_to_clipboard_action_records_in_offline_clipboard_history() {
+        let (mut runtime, _records) = new_test_host(DisplayCutouts::empty());
+        assert!(runtime.hub.clipboard().list().is_empty());
+
+        runtime.handle_action(ShellAction::CopyToClipboard {
+            text: "42".to_owned(),
+            feedback: "Copied 42".to_owned(),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.hub.clipboard().list().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let entries = runtime.hub.clipboard().list();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn launcher_confirm_power_actions_false_bypasses_modal_without_extension_override() {
+        let (mut runtime, _records) = new_test_host(DisplayCutouts::empty());
+        type ModalCommandRecord = (String, Vec<String>);
+        let modal_calls: Arc<Mutex<Vec<ModalCommandRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let modal_calls_cb = Arc::clone(&modal_calls);
+        let modal_spec = SurfaceSpec::rect(
+            LUAU_MODAL_SURFACE_ID,
+            PanelRole::Modal,
+            SurfaceLayer::Overlay,
+            LogicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: 420.0,
+                height: 280.0,
+            },
+        );
+        let modal_driver = RunePanelComponent::new(
+            modal_spec,
+            MockPanelState {
+                label: "modal".to_owned(),
+                commands: Vec::new(),
+                key_hits: 0,
+            },
+            mock_panel_view,
+        )
+        .expect("build modal")
+        .with_on_command(move |_s, action, args, _disp| {
+            modal_calls_cb
+                .lock()
+                .expect("modal_calls")
+                .push((action.to_owned(), args.to_vec()));
+            Ok(serde_json::json!({ "visible": true }))
+        });
+        runtime
+            .mount_panel(Box::new(modal_driver), None)
+            .expect("mount luau-modal");
+
+        // With default `launcher.confirm_power_actions = true` and no extension override,
+        // destructive actions open `menu.confirm`.
+        runtime.handle_action(ShellAction::RequestSessionAction {
+            action: SessionPowerAction::Reboot,
+            skip_confirm: false,
+        });
+        assert_eq!(modal_calls.lock().expect("modal_calls").len(), 1);
+
+        // Setting `[launcher] confirm_power_actions = false` with no extension override must
+        // bypass the confirmation modal and execute directly.
+        let mut cfg_snap = (*runtime.latest_snapshot).clone();
+        cfg_snap.config.launcher.confirm_power_actions = false;
+        cfg_snap.slices.config += 1;
+        runtime.apply_service_snapshot(Arc::new(cfg_snap));
+
+        runtime.handle_action(ShellAction::RequestSessionAction {
+            action: SessionPowerAction::Reboot,
+            skip_confirm: false,
+        });
+        assert_eq!(
+            modal_calls.lock().expect("modal_calls").len(),
+            1,
+            "launcher.confirm_power_actions=false must bypass confirmation modal"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.hub.power().recorded_session_actions().is_empty() && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            runtime.hub.power().take_recorded_session_actions(),
+            vec![SessionPowerAction::Reboot]
         );
     }
 }

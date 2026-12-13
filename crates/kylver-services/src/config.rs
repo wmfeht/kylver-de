@@ -1084,7 +1084,7 @@ impl ShellConfig {
                     continue;
                 }
             };
-            let table = match toml::from_str::<toml::Table>(&raw) {
+            let mut table = match toml::from_str::<toml::Table>(&raw) {
                 Ok(table) => table,
                 Err(err) => {
                     tracing::warn!(
@@ -1095,6 +1095,7 @@ impl ShellConfig {
                     continue;
                 }
             };
+            canonicalize_shell_toml_aliases(&mut table);
             let mut candidate = merged.clone();
             merge_toml_tables(&mut candidate, table);
             match toml::Value::Table(candidate.clone()).try_into::<Self>() {
@@ -1193,6 +1194,25 @@ pub fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
                 base.insert(key, other);
             }
         }
+    }
+}
+
+fn canonicalize_shell_toml_aliases(table: &mut toml::Table) {
+    if let Some(toml::Value::Table(idle)) = table.get_mut("idle") {
+        rename_alias_key(idle, "dim_secs", "screensaver_secs");
+        rename_alias_key(idle, "dpms_off_secs", "dpms_secs");
+    }
+    if let Some(toml::Value::Table(lock)) = table.get_mut("lock") {
+        rename_alias_key(lock, "show_media", "show_media_widget");
+        rename_alias_key(lock, "lock_before_suspend", "lock_on_sleep");
+    }
+}
+
+fn rename_alias_key(section: &mut toml::Table, alias: &str, canonical: &str) {
+    if !section.contains_key(canonical)
+        && let Some(val) = section.remove(alias)
+    {
+        section.insert(canonical.to_owned(), val);
     }
 }
 
@@ -2071,5 +2091,53 @@ system_bell_mode = "both"
         let reparsed =
             ShellConfig::from_toml_str(&serialized).expect("reparse component 09 shell.toml");
         assert_eq!(reparsed, low_clamped);
+    }
+
+    #[test]
+    fn load_layered_canonicalizes_idle_and_lock_alias_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sys_path = dir.path().join("system/shell.toml");
+        let user_path = dir.path().join("user/shell.toml");
+        fs::create_dir_all(sys_path.parent().expect("sys parent")).expect("mkdir sys");
+        fs::create_dir_all(user_path.parent().expect("user parent")).expect("mkdir user");
+
+        fs::write(
+            &sys_path,
+            r#"
+[idle]
+screensaver_secs = 150
+dpms_secs = 300
+
+[lock]
+show_media_widget = true
+lock_on_sleep = true
+"#,
+        )
+        .expect("write sys shell.toml");
+
+        fs::write(
+            &user_path,
+            r#"
+[idle]
+dim_secs = 75
+dpms_off_secs = 180
+
+[lock]
+show_media = false
+lock_before_suspend = false
+"#,
+        )
+        .expect("write user shell.toml");
+
+        let merged = ShellConfig::load_layered(&[sys_path, user_path])
+            .expect("user alias layer cleanly overrides system canonical keys");
+        assert_eq!(merged.idle.screensaver_secs, 75);
+        assert_eq!(merged.idle.dim_secs(), 75);
+        assert_eq!(merged.idle.dpms_secs, 180);
+        assert_eq!(merged.idle.dpms_off_secs(), 180);
+        assert!(!merged.lock.show_media_widget);
+        assert!(!merged.lock.show_media());
+        assert!(!merged.lock.lock_on_sleep);
+        assert!(!merged.lock.lock_before_suspend());
     }
 }
