@@ -1586,6 +1586,15 @@ impl StageBSceneHost {
         ctx: &VulkanHostContext,
         state: &mut KylverState,
     ) -> SyncedSurfaceBuffers {
+        self.sync_surface_buffers_with_extra(ctx, state, None)
+    }
+
+    fn sync_surface_buffers_with_extra(
+        &mut self,
+        ctx: &VulkanHostContext,
+        state: &mut KylverState,
+        extra_window: Option<WindowId>,
+    ) -> SyncedSurfaceBuffers {
         let mut synced = SyncedSurfaceBuffers::default();
         let mut active_dmabuf_set = std::mem::take(&mut self.active_dmabuf_set_scratch);
         let mut visited_surfaces = std::mem::take(&mut self.visited_surfaces_scratch);
@@ -1608,6 +1617,19 @@ impl StageBSceneHost {
                     for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
                         root_surfaces.push(popup.wl_surface().clone());
                     }
+                }
+            }
+        }
+
+        if let Some(extra_id) = extra_window
+            && let Some(managed) = state.windows.get(&extra_id)
+        {
+            if let Some(surface) = managed.wl_surface() {
+                root_surfaces.push(surface);
+            }
+            if let ManagedWindow::Wayland(toplevel) = managed {
+                for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                    root_surfaces.push(popup.wl_surface().clone());
                 }
             }
         }
@@ -1753,7 +1775,11 @@ impl StageBSceneHost {
         let origin_y = logical_rect.y;
 
         // 1. Capture & global interactive drag/crossfade blockers.
-        if state.capture.has_work_due() || state.capture.is_recording() {
+        if state.capture.has_work_due()
+            || state.capture.is_recording()
+            || state.has_active_image_copy_captures()
+            || state.image_capture.has_in_flight_frames()
+        {
             self.scanout_blockers_scratch.push(OverlayBlocker {
                 kind: OverlayBlockerKind::CaptureInProgress,
                 rect: caps.output_rect(),
@@ -2286,7 +2312,7 @@ impl StageBSceneHost {
         };
 
         // 2. Sync live client buffers (DMA-BUF, wl_shm, single-pixel).
-        let mut synced = self.sync_surface_buffers(ctx, state);
+        let mut synced = self.sync_surface_buffers_with_extra(ctx, state, options.only_window);
 
         // Update zero-copy resize crossfade snapshots for all active-workspace windows.
         self.update_window_snapshots(state, &synced, now);
@@ -3155,7 +3181,8 @@ impl StageBSceneHost {
                 && local_pointer.y <= f64::from(src_logical_h) + 64.0);
 
         // Layer 9: Drag-and-drop preview icon beneath pointer cursor.
-        if pointer_on_output
+        if !isolating_window
+            && pointer_on_output
             && let Some(ref dnd_icon) = state.dnd_icon
             && dnd_icon.surface.alive()
         {
@@ -5282,6 +5309,61 @@ fn translate_pose_by_origin(mut pose: WindowPose, origin: (f32, f32)) -> WindowP
     pose
 }
 
+/// Resolves the canonical compositor-global logical [`WindowPose`] used for isolated single-window
+/// capture (`only_window: Some(win_id)`).
+///
+/// Shared by both `ext-image-copy-capture-v1` geometry resolution and Stage B scene rendering so
+/// off-workspace, overview-scaled, sliding, or hidden windows always capture at their full
+/// unscaled `desired_pose` with zero geometry divergence.
+#[must_use]
+pub(crate) fn resolve_isolated_window_pose(
+    state: &KylverState,
+    win_id: WindowId,
+    output_id: OutputId,
+) -> Option<WindowPose> {
+    let win = state.core.window(win_id)?;
+    let target_workspace = state
+        .core
+        .output(output_id)
+        .map_or_else(|| state.core.active_workspace(), |o| o.active_workspace);
+    let multi_output = state.core.outputs().len() > 1;
+    let overview_active = state.core.is_overview_active()
+        && (!multi_output || state.core.overview().workspace == target_workspace);
+    let sliding = state.reconciler.is_workspace_sliding()
+        && (!multi_output || state.core.focused_output() == output_id);
+
+    let use_desired = win.workspace != target_workspace || overview_active || sliding;
+    if !use_desired
+        && let Some(vis) = state.visual_pose(win_id)
+        && !vis.hidden
+        && vis.opacity > 0.01
+        && (vis.scale - 1.0).abs() <= 1e-3
+        && vis.rect.width > 0.0
+        && vis.rect.height > 0.0
+    {
+        return Some(vis);
+    }
+
+    let mut pose = win.desired_pose.clone();
+    pose.hidden = false;
+    pose.opacity = 1.0;
+    pose.scale = 1.0;
+    if (pose.rect.width <= 0.0 || pose.rect.height <= 0.0)
+        && let Some(managed) = state
+            .outputs
+            .get(output_id)
+            .or_else(|| state.primary_output())
+    {
+        pose.rect = Rect::new(
+            managed.logical_rect.x,
+            managed.logical_rect.y,
+            win.committed_size.width.max(1) as f32,
+            win.committed_size.height.max(1) as f32,
+        );
+    }
+    Some(pose)
+}
+
 fn collect_visible_windows_for_output_into(
     state: &KylverState,
     output_id: OutputId,
@@ -5293,11 +5375,26 @@ fn collect_visible_windows_for_output_into(
 ) {
     out.clear();
     seen.clear();
+    if let Some(target) = only_window {
+        if let Some(win) = state.core.window(target)
+            && let Some(pose) = resolve_isolated_window_pose(state, target, output_id)
+            && pose.rect.width > 0.0
+            && pose.rect.height > 0.0
+        {
+            out.push(OrderedVisibleWindow {
+                id: win.id,
+                pose: translate_pose_by_origin(pose, logical_origin),
+                committed_size: win.committed_size,
+                fullscreen: win.fullscreen,
+                outgoing: false,
+                in_overview: false,
+            });
+        }
+        return;
+    }
+
     let multi_output = state.core.outputs().len() > 1;
     for entry in state.reconciler.visible_windows(&state.core) {
-        if only_window.is_some_and(|target| entry.id != target) {
-            continue;
-        }
         if entry.pose.hidden || entry.pose.opacity <= 0.01 {
             continue;
         }
@@ -5336,7 +5433,7 @@ fn collect_visible_windows_for_output_into(
             state.core.windows_back_to_front()
         };
         for win in fallback_windows {
-            if seen.contains(&win.id) || only_window.is_some_and(|target| win.id != target) {
+            if seen.contains(&win.id) {
                 continue;
             }
             let pose = state

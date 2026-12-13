@@ -869,22 +869,25 @@ impl KylverState {
     }
 
     /// Executes pending headless screenshots, `zwlr_screencopy` frames (validating active
-    /// `wl_output` liveness), and recording ticks in `--backend headless`.
+    /// `wl_output` liveness), `ext-image-copy-capture-v1` frames, and recording ticks in
+    /// `--backend headless`.
     pub fn process_headless_captures(&mut self) {
         if self.core.is_locked() {
             if let Some(ev) = self.capture.abort_all_for_session_lock() {
                 self.shell.send_capture_event(&ev);
             }
+            self.image_capture.abort_all_for_session_lock();
             return;
         }
         let mut capture = std::mem::take(&mut self.capture);
         capture.process_headless_captures_with_outputs(Some(&self.outputs));
         self.capture = capture;
+        self.process_headless_image_copy_captures();
     }
 
-    /// Executes any due Stage B `wgpu` captures (screenshots, `zwlr_screencopy_v1`, and active
-    /// screen recording frames) using [`StageBSceneHost`], [`kylver_gpu::DmabufCaptureBlitter`],
-    /// and [`kylver_gpu::AsyncCaptureReadback`].
+    /// Executes any due Stage B `wgpu` captures (screenshots, `zwlr_screencopy_v1`,
+    /// `ext-image-copy-capture-v1`, and active screen recording frames) using [`StageBSceneHost`],
+    /// [`kylver_gpu::DmabufCaptureBlitter`], and [`kylver_gpu::AsyncCaptureReadback`].
     ///
     /// - Reuses `rendered_output` directly (zero redundant full-scene re-render) whenever no
     ///   capture UI (`capture-overlay`, `capture-hud`) is visible, `rendered_output` matches the
@@ -892,8 +895,8 @@ impl KylverState {
     ///   isolated, and cursor inclusion matches `include_software_cursor`.
     /// - Otherwise renders a capture-filtered frame (`exclude_capture_ui: true`) into a pooled
     ///   offscreen `Rgba8Unorm` capture texture on `scene`.
-    /// - Fulfills client DMA-BUF `zwlr_screencopy_v1` buffers via zero-copy
-    ///   [`kylver_gpu::DmabufCaptureBlitter`] (zero CPU readback), falls back cleanly to
+    /// - Fulfills client DMA-BUF `zwlr_screencopy_v1` / `ext-image-copy-capture-v1` buffers via
+    ///   zero-copy [`kylver_gpu::DmabufCaptureBlitter`] (zero CPU readback), falls back cleanly to
     ///   [`kylver_gpu::AsyncCaptureReadback::read_region_sync`] for `wl_shm` and PNG screenshots,
     ///   and uses non-blocking async staging copies for active recordings so VSync never stalls.
     pub fn process_wgpu_captures(
@@ -920,11 +923,11 @@ impl KylverState {
     /// Multi-output aware Stage B `wgpu` capture execution entrypoint.
     ///
     /// When `process_primary_work` is `true`, drains screenshots, active recording frames, and
-    /// all ready `zwlr_screencopy_v1` frames (reusing `rendered_output` when `rendered_output_id`
-    /// matches each frame's `target_output_id`). When `process_primary_work` is `false` (for
-    /// secondary DRM output slots), fulfills only ready `zwlr_screencopy_v1` frames targeting
-    /// `rendered_output_id` so they reuse that output's rendered scanout texture with zero
-    /// re-render.
+    /// all ready `zwlr_screencopy_v1` / `ext-image-copy-capture-v1` frames (reusing
+    /// `rendered_output` when `rendered_output_id` matches each frame's target output). When
+    /// `process_primary_work` is `false` (for secondary DRM output slots), fulfills only ready
+    /// frames targeting `rendered_output_id` so they reuse that output's rendered scanout texture
+    /// with zero re-render.
     pub fn process_wgpu_captures_for_output(
         &mut self,
         scene: &mut StageBSceneHost,
@@ -942,15 +945,24 @@ impl KylverState {
             rendered_output_id
                 .is_some_and(|oid| self.capture.has_pending_screencopy_for_output(oid))
         };
-        if !has_due && !has_in_flight_async {
-            return;
+        if has_due || has_in_flight_async {
+            // Move `CaptureManager` out temporarily to avoid simultaneous `&mut self` and
+            // `&mut self.capture` borrows while calling
+            // `StageBSceneHost::render_output_frame_into_view`.
+            let mut capture = std::mem::take(&mut self.capture);
+            capture.process_wgpu_captures_inner(
+                self,
+                scene,
+                panel_host,
+                rendered_output_id,
+                rendered_output,
+                include_software_cursor,
+                process_primary_work,
+            );
+            self.capture = capture;
         }
 
-        // Move `CaptureManager` out temporarily to avoid simultaneous `&mut self` and
-        // `&mut self.capture` borrows while calling `StageBSceneHost::render_output_frame_into_view`.
-        let mut capture = std::mem::take(&mut self.capture);
-        capture.process_wgpu_captures_inner(
-            self,
+        self.process_image_copy_captures_for_output(
             scene,
             panel_host,
             rendered_output_id,
@@ -958,7 +970,6 @@ impl KylverState {
             include_software_cursor,
             process_primary_work,
         );
-        self.capture = capture;
     }
 }
 
@@ -1393,7 +1404,7 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn synthetic_rgba_frame(width: u32, height: u32) -> Vec<u8> {
+pub(crate) fn synthetic_rgba_frame(width: u32, height: u32) -> Vec<u8> {
     // Dark slate background matching `kylver-tokens` `surface.base` defaults.
     const HEADLESS_BG_RGB: [u8; 3] = [15, 18, 26];
     let mut rgba = vec![0_u8; (width as usize) * (height as usize) * 4];
@@ -1663,7 +1674,7 @@ fn run_ffmpeg_writer_thread(
     });
 }
 
-fn output_render_target_spec(managed: &ManagedOutput) -> OutputRenderTargetSpec {
+pub(crate) fn output_render_target_spec(managed: &ManagedOutput) -> OutputRenderTargetSpec {
     let scale =
         f32::from(u16::try_from(managed.info.scale_120.clamp(60, 480)).unwrap_or(120)) / 120.0;
     OutputRenderTargetSpec {
@@ -1767,7 +1778,9 @@ fn emit_screencopy_ready(
 /// [`kylver_gpu::DmabufCaptureBlitter`] writes top-down frames and signals
 /// `ScreencopyFlags::empty()`, Y-inverted destination buffers are rejected cleanly.
 #[must_use]
-fn screencopy_dmabuf_flags_supported(dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf) -> bool {
+pub(crate) fn screencopy_dmabuf_flags_supported(
+    dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf,
+) -> bool {
     !dmabuf.y_inverted()
 }
 
@@ -1899,7 +1912,7 @@ fn fulfill_screencopy_frame(
     unsafe_code,
     reason = "Smithay's wl_shm::with_buffer_contents_mut provides a raw *mut u8 pointer into client shared memory; raw copy_nonoverlapping avoids UB from aliasing &mut slices"
 )]
-fn write_rgba_to_shm_argb8888(
+pub(crate) fn write_rgba_to_shm_argb8888(
     buffer: &WlBuffer,
     rgba: &[u8],
     width: u32,
@@ -1908,7 +1921,20 @@ fn write_rgba_to_shm_argb8888(
     let expected_w = i32::try_from(width).map_err(|_| "capture width overflow".to_owned())?;
     let expected_h = i32::try_from(height).map_err(|_| "capture height overflow".to_owned())?;
 
-    let mut row_bgra = vec![0_u8; (width as usize) * 4];
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "capture row bytes overflow".to_owned())?;
+    let expected_rgba_len = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| "capture byte size overflow".to_owned())?;
+    if rgba.len() < expected_rgba_len {
+        return Err(format!(
+            "source RGBA slice too small: got {} bytes, need {expected_rgba_len}",
+            rgba.len()
+        ));
+    }
+
+    let mut row_scratch = vec![0_u8; row_bytes];
     with_buffer_contents_mut(buffer, |ptr, pool_len, data| {
         if data.width != expected_w || data.height != expected_h {
             return Err(format!(
@@ -1918,7 +1944,6 @@ fn write_rgba_to_shm_argb8888(
         }
         let offset = usize::try_from(data.offset).map_err(|_| "negative shm offset".to_owned())?;
         let stride = usize::try_from(data.stride).map_err(|_| "negative shm stride".to_owned())?;
-        let row_bytes = (width as usize) * 4;
         if stride < row_bytes {
             return Err("shm buffer stride smaller than row bytes".to_owned());
         }
@@ -1933,9 +1958,11 @@ fn write_rgba_to_shm_argb8888(
             return Err("shm pool smaller than declared buffer geometry".to_owned());
         }
 
-        let is_abgr = matches!(
+        let is_abgr = data.format == wl_shm::Format::Abgr8888;
+        let is_xbgr = data.format == wl_shm::Format::Xbgr8888;
+        let force_opaque = matches!(
             data.format,
-            wl_shm::Format::Abgr8888 | wl_shm::Format::Xbgr8888
+            wl_shm::Format::Xrgb8888 | wl_shm::Format::Xbgr8888
         );
         for y in 0..(height as usize) {
             let src_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
@@ -1943,7 +1970,7 @@ fn write_rgba_to_shm_argb8888(
             let dst_ptr = ptr.wrapping_add(dst_offset);
             if is_abgr {
                 // SAFETY: `dst_offset + row_bytes <= required <= pool_len`, and `src_row` is a
-                // disjoint Rust Vec. Writing through raw pointer avoids creating `&mut [u8]` over
+                // disjoint Rust slice. Writing through raw pointer avoids creating `&mut [u8]` over
                 // client-mapped shared memory.
                 unsafe {
                     std::ptr::copy_nonoverlapping(src_row.as_ptr(), dst_ptr, row_bytes);
@@ -1953,17 +1980,24 @@ fn write_rgba_to_shm_argb8888(
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .zip(row_bgra.as_chunks_mut::<4>().0.iter_mut())
+                    .zip(row_scratch.as_chunks_mut::<4>().0.iter_mut())
                 {
-                    dst_px[0] = src_px[2]; // B
-                    dst_px[1] = src_px[1]; // G
-                    dst_px[2] = src_px[0]; // R
-                    dst_px[3] = src_px[3]; // A
+                    if is_xbgr {
+                        dst_px[0] = src_px[0]; // R
+                        dst_px[1] = src_px[1]; // G
+                        dst_px[2] = src_px[2]; // B
+                        dst_px[3] = 0xff; // X
+                    } else {
+                        dst_px[0] = src_px[2]; // B
+                        dst_px[1] = src_px[1]; // G
+                        dst_px[2] = src_px[0]; // R
+                        dst_px[3] = if force_opaque { 0xff } else { src_px[3] }; // A/X
+                    }
                 }
-                // SAFETY: `dst_offset + row_bytes <= required <= pool_len`, and `row_bgra` is a
+                // SAFETY: `dst_offset + row_bytes <= required <= pool_len`, and `row_scratch` is a
                 // disjoint local scratch buffer.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(row_bgra.as_ptr(), dst_ptr, row_bytes);
+                    std::ptr::copy_nonoverlapping(row_scratch.as_ptr(), dst_ptr, row_bytes);
                 }
             }
         }

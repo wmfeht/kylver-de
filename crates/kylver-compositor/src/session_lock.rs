@@ -1235,11 +1235,13 @@ impl KylverState {
         // 4. Clear keyboard, pointer, cursor bitmap, clipboard, and primary selection focus.
         self.clear_seat_focus_for_lock();
 
-        // 5. Abort pending `zwlr_screencopy` frames, drop queued screenshots, and stop any active
-        //    screen recording immediately so locked credentials can never be captured.
+        // 5. Abort pending `zwlr_screencopy` and `ext-image-copy-capture-v1` frames, drop queued
+        //    screenshots, and stop any active screen recording immediately so locked credentials
+        //    can never be captured.
         if let Some(stop_event) = self.capture.abort_all_for_session_lock() {
             self.shell.send_capture_event(&stop_event);
         }
+        self.image_capture.abort_all_for_session_lock();
 
         self.needs_redraw = true;
     }

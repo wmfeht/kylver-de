@@ -1556,11 +1556,17 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
             kylver_shell_panel_v1::Request::SetVisible { visible } => {
                 let visible = visible != 0;
                 let mut changed = false;
+                let mut dirty_panel_output: Option<(Option<OutputId>, Option<String>, bool)> = None;
                 if let Some(panel) = state.shell.panel_mut(*panel_id)
                     && panel.visible != visible
                 {
                     panel.visible = visible;
                     changed = true;
+                    let is_capture_ui = panel.panel_key
+                        == crate::capture::CAPTURE_OVERLAY_PANEL_KEY
+                        || panel.panel_key == crate::capture::CAPTURE_HUD_PANEL_KEY;
+                    dirty_panel_output =
+                        Some((panel.output_id, panel.output_name.clone(), is_capture_ui));
                 }
                 if changed {
                     state.sync_shell_exclusive_zone();
@@ -1569,6 +1575,20 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                         u32::try_from(state.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
                     state.refresh_pointer_focus(time_ms);
                     state.recompute_idle_inhibition(Instant::now());
+                    if !state.core.is_locked()
+                        && state.image_capture.has_damage_tracking_sessions()
+                        && let Some((out_id, out_name, false)) = dirty_panel_output
+                    {
+                        if let Some(name) = out_id
+                            .and_then(|oid| state.outputs.get(oid))
+                            .map(|o| o.info.name.clone())
+                            .or(out_name)
+                        {
+                            state.image_capture.mark_output_dirty(&name);
+                        } else {
+                            state.image_capture.mark_all_outputs_dirty();
+                        }
+                    }
                     state.push_shell_state_snapshot();
                     state.needs_redraw = true;
                 }
@@ -1601,6 +1621,7 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                 };
 
                 let headless_ack = !state.track_renderer_buffers;
+                let mut capture_dirty_target: Option<(Option<OutputId>, Option<String>)> = None;
                 if let Some(panel) = state.shell.panel_mut(*panel_id) {
                     if let Some(ref layout) = panel.ring_layout
                         && let Err(err) = layout.validate_commit(&meta)
@@ -1615,6 +1636,12 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                     }
                     panel.last_glass = meta.glass;
                     panel.wants_next_frame = meta.wants_next_frame;
+                    if panel.visible
+                        && panel.panel_key != crate::capture::CAPTURE_OVERLAY_PANEL_KEY
+                        && panel.panel_key != crate::capture::CAPTURE_HUD_PANEL_KEY
+                    {
+                        capture_dirty_target = Some((panel.output_id, panel.output_name.clone()));
+                    }
                     if headless_ack {
                         if let Some(prev) = panel.pending_commit.take()
                             && resource.is_alive()
@@ -1630,6 +1657,20 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                             resource.frame_done(prev.slot_idx, prev.frame_seq);
                         }
                         state.needs_redraw = true;
+                    }
+                }
+                if !state.core.is_locked()
+                    && state.image_capture.has_damage_tracking_sessions()
+                    && let Some((out_id, out_name)) = capture_dirty_target
+                {
+                    if let Some(name) = out_id
+                        .and_then(|oid| state.outputs.get(oid))
+                        .map(|o| o.info.name.clone())
+                        .or(out_name)
+                    {
+                        state.image_capture.mark_output_dirty(&name);
+                    } else {
+                        state.image_capture.mark_all_outputs_dirty();
                     }
                 }
             }
