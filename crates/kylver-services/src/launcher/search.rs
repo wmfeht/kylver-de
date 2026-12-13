@@ -969,6 +969,14 @@ mod tests {
         assert!(cmd_rows.iter().any(|r| r.label == "htop"));
         assert!(cmd_rows.iter().any(|r| r.item_id == "cmd.path.htop-custom"));
 
+        let mut no_cmd_cfg = cfg.clone();
+        no_cmd_cfg.enable_command_runner = false;
+        let no_cmd_rows = snapshot.search_with_registry(&registry, "root", "> ht", &no_cmd_cfg);
+        assert!(
+            !no_cmd_rows.iter().any(|r| r.section == RowSection::Command),
+            "command runner rows must be suppressed when enable_command_runner is false"
+        );
+
         // 5. Modal menu tree items are discoverable via search.
         let clip_rows = snapshot.search_with_registry(&registry, "root", "clipboard", &cfg);
         assert!(clip_rows.iter().any(|r| r.item_id == "utilities.clipboard"

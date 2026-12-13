@@ -135,16 +135,20 @@ fn resolve_system_autostart_dirs(xdg_config_dirs: Option<&OsStr>) -> Vec<PathBuf
 /// Validates an autostart entry ID (`.desktop` filename stem) to ensure it cannot escape the
 /// target autostart directory.
 ///
-/// Rejects empty strings, leading/trailing whitespace, `.` / `..`, path separators (`/` or `\`),
-/// `..` substrings, NUL bytes, and ASCII/Unicode control characters.
+/// Rejects empty strings, leading/trailing whitespace, leading dots (`.`, `..`, `.hidden`),
+/// `.desktop` suffixes (case-insensitive), path separators (`/` or `\`), `..` substrings, NUL
+/// bytes, and ASCII/Unicode control characters.
 ///
 /// # Errors
 /// Returns [`ServiceError::InvalidArgs`] if `id` is not a safe single filename stem.
 pub fn validate_autostart_id(id: &str) -> Result<&str, ServiceError> {
+    let has_desktop_suffix = id.len() >= 8
+        && id.is_char_boundary(id.len() - 8)
+        && id[id.len() - 8..].eq_ignore_ascii_case(".desktop");
     if id.is_empty()
         || id.trim() != id
-        || id == "."
-        || id == ".."
+        || id.starts_with('.')
+        || has_desktop_suffix
         || id.contains("..")
         || id.contains('/')
         || id.contains('\\')
@@ -309,21 +313,25 @@ pub fn set_autostart_enabled_in(
                 && sys_parsed.effective_enabled()
                 && user_is_toggle_only_shadow(&user_parsed, sys_parsed)
             {
+                let entry =
+                    build_standalone_entry(id, sys_path, sys_parsed, AutostartSource::System)
+                        .ok_or_else(|| {
+                            ServiceError::Config(format!(
+                                "system autostart entry `{id}` is not valid for Kylver"
+                            ))
+                        })?;
                 fs::remove_file(&user_path)?;
-                return build_standalone_entry(id, sys_path, sys_parsed, AutostartSource::System)
-                    .ok_or_else(|| {
-                        ServiceError::Config(format!(
-                            "system autostart entry `{id}` is not valid for Kylver"
-                        ))
-                    });
+                return Ok(entry);
             }
 
             let updated = update_desktop_enabled_keys(&raw, enabled);
-            write_file_atomic(&user_path, updated.as_bytes())?;
             let reparsed = parse_desktop_content(&updated);
-            build_overridden_entry(id, &user_path, &reparsed, sys_parsed).ok_or_else(|| {
-                ServiceError::Config(format!("failed to reload autostart entry `{id}`"))
-            })
+            let entry =
+                build_overridden_entry(id, &user_path, &reparsed, sys_parsed).ok_or_else(|| {
+                    ServiceError::Config(format!("autostart entry `{id}` is not valid for Kylver"))
+                })?;
+            write_file_atomic(&user_path, updated.as_bytes())?;
+            Ok(entry)
         }
         (Some(raw), None) => {
             let user_parsed = parse_desktop_content(&raw);
@@ -333,11 +341,15 @@ pub fn set_autostart_enabled_in(
                 )));
             }
             let updated = update_desktop_enabled_keys(&raw, enabled);
-            write_file_atomic(&user_path, updated.as_bytes())?;
             let reparsed = parse_desktop_content(&updated);
-            build_standalone_entry(id, &user_path, &reparsed, AutostartSource::User).ok_or_else(
-                || ServiceError::Config(format!("autostart entry `{id}` is missing Name or Exec")),
-            )
+            let entry = build_standalone_entry(id, &user_path, &reparsed, AutostartSource::User)
+                .ok_or_else(|| {
+                    ServiceError::Config(format!(
+                        "autostart entry `{id}` is missing Name/Exec or is not valid for Kylver"
+                    ))
+                })?;
+            write_file_atomic(&user_path, updated.as_bytes())?;
+            Ok(entry)
         }
         (None, Some((sys_path, sys_parsed))) => {
             if enabled && sys_parsed.effective_enabled() {
@@ -350,11 +362,15 @@ pub fn set_autostart_enabled_in(
             }
 
             let shadow_content = render_system_shadow_desktop(sys_parsed, enabled);
-            write_file_atomic(&user_path, shadow_content.as_bytes())?;
             let reparsed = parse_desktop_content(&shadow_content);
-            build_overridden_entry(id, &user_path, &reparsed, sys_parsed).ok_or_else(|| {
-                ServiceError::Config(format!("failed to create autostart override for `{id}`"))
-            })
+            let entry =
+                build_overridden_entry(id, &user_path, &reparsed, sys_parsed).ok_or_else(|| {
+                    ServiceError::Config(format!(
+                        "system autostart entry `{id}` is not valid for Kylver"
+                    ))
+                })?;
+            write_file_atomic(&user_path, shadow_content.as_bytes())?;
+            Ok(entry)
         }
         (None, None) => Err(ServiceError::Config(format!(
             "autostart entry `{id}` not found"
@@ -731,6 +747,13 @@ fn user_is_toggle_only_shadow(user: &ParsedDesktopEntry, system: &ParsedDesktopE
         return false;
     }
     if user
+        .entry_type
+        .as_deref()
+        .is_some_and(|v| v != system.entry_type.as_deref().unwrap_or("Application"))
+    {
+        return false;
+    }
+    if user
         .name
         .as_deref()
         .is_some_and(|v| Some(v) != system.name.as_deref())
@@ -781,30 +804,59 @@ fn user_is_toggle_only_shadow(user: &ParsedDesktopEntry, system: &ParsedDesktopE
     true
 }
 
+fn sanitize_desktop_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !matches!(ch, '\r' | '\n' | '\0') && !ch.is_control())
+        .collect()
+}
+
 fn render_system_shadow_desktop(system: &ParsedDesktopEntry, enabled: bool) -> String {
     let mut out = String::new();
     out.push_str("[Desktop Entry]\n");
     out.push_str("Type=Application\n");
-    if let Some(name) = system.name.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(name) = system.name.as_deref().map(sanitize_desktop_value)
+        && !name.is_empty()
+    {
         out.push_str(&format!("Name={name}\n"));
     }
-    if let Some(comment) = system.comment.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(comment) = system.comment.as_deref().map(sanitize_desktop_value)
+        && !comment.is_empty()
+    {
         out.push_str(&format!("Comment={comment}\n"));
     }
-    if let Some(exec) = system.exec.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(exec) = system.exec.as_deref().map(sanitize_desktop_value)
+        && !exec.is_empty()
+    {
         out.push_str(&format!("Exec={exec}\n"));
     }
-    if let Some(icon) = system.icon.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(icon) = system.icon.as_deref().map(sanitize_desktop_value)
+        && !icon.is_empty()
+    {
         out.push_str(&format!("Icon={icon}\n"));
     }
     if system.terminal.unwrap_or(false) {
         out.push_str("Terminal=true\n");
     }
-    if let Some(only) = system.only_show_in.as_deref().filter(|v| !v.is_empty()) {
-        out.push_str(&format!("OnlyShowIn={};\n", only.join(";")));
+    if let Some(only) = system.only_show_in.as_deref() {
+        let cleaned: Vec<String> = only
+            .iter()
+            .map(|item| sanitize_desktop_value(item))
+            .filter(|item| !item.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            out.push_str(&format!("OnlyShowIn={};\n", cleaned.join(";")));
+        }
     }
-    if let Some(not_in) = system.not_show_in.as_deref().filter(|v| !v.is_empty()) {
-        out.push_str(&format!("NotShowIn={};\n", not_in.join(";")));
+    if let Some(not_in) = system.not_show_in.as_deref() {
+        let cleaned: Vec<String> = not_in
+            .iter()
+            .map(|item| sanitize_desktop_value(item))
+            .filter(|item| !item.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            out.push_str(&format!("NotShowIn={};\n", cleaned.join(";")));
+        }
     }
     out.push_str(&format!(
         "Hidden={}\n",
@@ -815,6 +867,14 @@ fn render_system_shadow_desktop(system: &ParsedDesktopEntry, enabled: bool) -> S
         if enabled { "true" } else { "false" }
     ));
     out
+}
+
+fn insert_before_trailing_blanks(out: &mut Vec<String>, line: String) {
+    let mut insert_at = out.len();
+    while insert_at > 0 && out[insert_at - 1].trim().is_empty() {
+        insert_at -= 1;
+    }
+    out.insert(insert_at, line);
 }
 
 fn update_desktop_enabled_keys(raw: &str, enabled: bool) -> String {
@@ -834,11 +894,11 @@ fn update_desktop_enabled_keys(raw: &str, enabled: bool) -> String {
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             if in_entry {
                 if !wrote_hidden {
-                    out.push(hidden_line.clone());
+                    insert_before_trailing_blanks(&mut out, hidden_line.clone());
                     wrote_hidden = true;
                 }
                 if !wrote_gnome {
-                    out.push(gnome_line.clone());
+                    insert_before_trailing_blanks(&mut out, gnome_line.clone());
                     wrote_gnome = true;
                 }
             }
@@ -876,10 +936,10 @@ fn update_desktop_enabled_keys(raw: &str, enabled: bool) -> String {
 
     if in_entry {
         if !wrote_hidden {
-            out.push(hidden_line);
+            insert_before_trailing_blanks(&mut out, hidden_line);
         }
         if !wrote_gnome {
-            out.push(gnome_line);
+            insert_before_trailing_blanks(&mut out, gnome_line);
         }
     }
 
@@ -974,8 +1034,21 @@ mod tests {
         );
 
         for bad in [
-            "", "   ", " lead", "trail ", ".", "..", "../evil", "a/b", "a\\b", "foo..bar",
-            "foo\0bar", "foo\nbar",
+            "",
+            "   ",
+            " lead",
+            "trail ",
+            ".",
+            "..",
+            ".hidden",
+            "foo.desktop",
+            "FOO.DESKTOP",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "foo..bar",
+            "foo\0bar",
+            "foo\nbar",
         ] {
             assert!(
                 validate_autostart_id(bad).is_err(),
@@ -1199,5 +1272,116 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn set_autostart_enabled_validates_before_mutating_disk_and_preserves_custom_type_overrides() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sys_dir = tmp.path().join("etc-xdg-autostart");
+        let user_dir = tmp.path().join("user-autostart");
+        let system_dirs = vec![sys_dir.clone()];
+
+        // 1. Disabling NotShowIn=Kylver or OnlyShowIn=GNOME system entries must fail WITHOUT
+        //    creating user_dir or writing any shadow files.
+        write_file(
+            &sys_dir.join("not-kylver.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Not Kylver\nExec=not-kylver\nNotShowIn=Kylver;\n",
+        );
+        write_file(
+            &sys_dir.join("gnome-only.desktop"),
+            "[Desktop Entry]\nType=Application\nName=GNOME Only\nExec=gnome-only\nOnlyShowIn=GNOME;\n",
+        );
+
+        assert!(set_autostart_enabled_in(&user_dir, &system_dirs, "not-kylver", false).is_err());
+        assert!(set_autostart_enabled_in(&user_dir, &system_dirs, "gnome-only", false).is_err());
+        assert!(
+            !user_dir.exists(),
+            "failed toggles on non-Kylver entries must not create or mutate user_dir"
+        );
+
+        // 2. A custom user override with Type=Link must NOT be treated as a toggle-only shadow or
+        //    deleted/mutated on re-enable.
+        write_file(
+            &sys_dir.join("nm-applet.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Network Manager\nExec=nm-applet\n",
+        );
+        let custom_link_content =
+            "[Desktop Entry]\nType=Link\nName=Network Manager\nExec=nm-applet\nHidden=true\n";
+        let user_override = user_dir.join("nm-applet.desktop");
+        write_file(&user_override, custom_link_content);
+
+        assert!(set_autostart_enabled_in(&user_dir, &system_dirs, "nm-applet", true).is_err());
+        assert!(
+            user_override.exists(),
+            "Type=Link custom user override must not be deleted on re-enable"
+        );
+        assert_eq!(
+            fs::read_to_string(&user_override).expect("read unchanged override"),
+            custom_link_content
+        );
+
+        // 3. Toggling a malformed user-only entry missing Exec must fail without mutating the file.
+        let malformed_content = "[Desktop Entry]\nType=Application\nName=Missing Exec\n";
+        let malformed_path = user_dir.join("broken.desktop");
+        write_file(&malformed_path, malformed_content);
+        assert!(set_autostart_enabled_in(&user_dir, &system_dirs, "broken", false).is_err());
+        assert_eq!(
+            fs::read_to_string(&malformed_path).expect("read unchanged malformed"),
+            malformed_content
+        );
+    }
+
+    #[test]
+    fn update_desktop_enabled_keys_preserves_action_sections_and_handles_missing_trailing_newline()
+    {
+        // Input deliberately has NO trailing newline and a [Desktop Action] with its own
+        // `Hidden=true` key plus duplicate `Hidden=` inside `[Desktop Entry]`.
+        let raw = concat!(
+            "[Desktop Entry]\n",
+            "Type=Application\n",
+            "Name=Example App\n",
+            "Exec=example-app\n",
+            "Hidden=true\n",
+            "Hidden=true\n",
+            "X-Keep=1\n",
+            "\n",
+            "[Desktop Action Secondary]\n",
+            "Name=Secondary\n",
+            "Exec=example-app --secondary\n",
+            "Hidden=true"
+        );
+
+        let updated = update_desktop_enabled_keys(raw, true);
+        assert!(updated.ends_with('\n'));
+
+        let expected = concat!(
+            "[Desktop Entry]\n",
+            "Type=Application\n",
+            "Name=Example App\n",
+            "Exec=example-app\n",
+            "Hidden=false\n",
+            "X-Keep=1\n",
+            "X-GNOME-Autostart-enabled=true\n",
+            "\n",
+            "[Desktop Action Secondary]\n",
+            "Name=Secondary\n",
+            "Exec=example-app --secondary\n",
+            "Hidden=true\n"
+        );
+        assert_eq!(updated, expected);
+
+        // Also ensure render_system_shadow_desktop strips control characters safely.
+        let dirty = ParsedDesktopEntry {
+            has_desktop_entry: true,
+            entry_type: Some("Application".to_owned()),
+            name: Some("App\r\nInjected=1\0".to_owned()),
+            exec: Some("app-bin\nExec=evil".to_owned()),
+            ..ParsedDesktopEntry::default()
+        };
+        let rendered = render_system_shadow_desktop(&dirty, false);
+        assert!(rendered.contains("Name=AppInjected=1\n"));
+        assert!(rendered.contains("Exec=app-binExec=evil\n"));
+        assert!(!rendered.contains('\0'));
+        assert!(!rendered.contains('\r'));
     }
 }

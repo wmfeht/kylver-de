@@ -1647,4 +1647,141 @@ mod tests {
             .step_frame(1.0 / 60.0, &dispatcher)
             .expect("touch end");
     }
+
+    #[test]
+    fn modal_redirect_commands_open_modal_without_flashing_start_menu() {
+        let (mut panel, dispatcher, rx) = fixture_panel(LauncherLayout::StartMenu);
+        panel.set_visible(false);
+        let _ = drain_rx(&rx);
+
+        // 1. From hidden state: `toggle clipboard` opens the modal without showing StartMenu,
+        //    and repeated `toggle clipboard` behaves identically without stale route_key state.
+        for _ in 0..2 {
+            let reply = panel
+                .on_command("toggle", &["clipboard".to_owned()], &dispatcher)
+                .expect("toggle clipboard");
+            assert_eq!(reply["visible"], false);
+            assert_eq!(reply["action"], "modal_redirect");
+            assert_eq!(reply["modal_id"], "kylver.clipboard");
+            assert_eq!(reply["route_key"], "modal:kylver.clipboard");
+            assert!(!panel.cpu_runtime().runtime().state.visible);
+            assert_eq!(
+                panel
+                    .cpu_runtime()
+                    .runtime()
+                    .state
+                    .active_route_key
+                    .as_deref(),
+                Some("builtin:root")
+            );
+            assert_eq!(
+                drain_rx(&rx),
+                vec![ShellAction::open_modal_with_args(
+                    "kylver.clipboard",
+                    serde_json::json!({})
+                )]
+            );
+        }
+
+        // 2. From hidden state: `show theme-picker` redirects directly with visible=false.
+        let show_reply = panel
+            .on_command("show", &["theme-picker".to_owned()], &dispatcher)
+            .expect("show theme-picker");
+        assert_eq!(show_reply["visible"], false);
+        assert_eq!(show_reply["action"], "modal_redirect");
+        assert_eq!(show_reply["modal_id"], "kylver.theme-picker");
+        assert!(!panel.cpu_runtime().runtime().state.visible);
+        assert_eq!(
+            drain_rx(&rx),
+            vec![ShellAction::open_modal_with_args(
+                "kylver.theme-picker",
+                serde_json::json!({})
+            )]
+        );
+
+        // 3. From visible state: open StartMenu first, then `toggle emojis` hides StartMenu
+        //    cleanly and opens `kylver.emojis` without emitting ShowPanel.
+        let opened = panel
+            .on_command("show", &["apps".to_owned()], &dispatcher)
+            .expect("open apps");
+        assert_eq!(opened["visible"], true);
+        assert_eq!(
+            drain_rx(&rx),
+            vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())]
+        );
+
+        let emoji_reply = panel
+            .on_command("toggle", &["emojis".to_owned()], &dispatcher)
+            .expect("toggle emojis from visible");
+        assert_eq!(emoji_reply["visible"], false);
+        assert_eq!(emoji_reply["action"], "modal_redirect");
+        assert_eq!(emoji_reply["modal_id"], "kylver.emojis");
+        assert!(!panel.cpu_runtime().runtime().state.visible);
+        assert_eq!(
+            panel
+                .cpu_runtime()
+                .runtime()
+                .state
+                .active_route_key
+                .as_deref(),
+            Some("builtin:root")
+        );
+        assert_eq!(
+            drain_rx(&rx),
+            vec![
+                ShellAction::HidePanel(START_MENU_ID.to_owned()),
+                ShellAction::open_modal_with_args("kylver.emojis", serde_json::json!({})),
+            ]
+        );
+
+        // 4. From visible state: `show clipboard` with JSON args forwards args and hides StartMenu.
+        let _ = panel
+            .on_command("show", &["root".to_owned()], &dispatcher)
+            .expect("open root");
+        let _ = drain_rx(&rx);
+        let clip_args = r#"{"route":"clipboard","args":{"filter":"pinned"}}"#.to_owned();
+        let clip_reply = panel
+            .on_command("show", &[clip_args], &dispatcher)
+            .expect("show clipboard with args");
+        assert_eq!(clip_reply["visible"], false);
+        assert_eq!(clip_reply["modal_id"], "kylver.clipboard");
+        assert!(!panel.cpu_runtime().runtime().state.visible);
+        assert_eq!(
+            drain_rx(&rx),
+            vec![
+                ShellAction::HidePanel(START_MENU_ID.to_owned()),
+                ShellAction::open_modal_with_args(
+                    "kylver.clipboard",
+                    serde_json::json!({"filter": "pinned"})
+                ),
+            ]
+        );
+
+        // 5. Direct `StartMenuState::open_route` guards `dismiss` on `self.visible`.
+        let mut state = StartMenuState::new(
+            KylverLook::default(),
+            fixture_launcher(),
+            LauncherConfig::default(),
+        );
+        state.open_route("clipboard", None);
+        assert!(!state.visible);
+        assert_eq!(
+            state.take_actions(),
+            vec![ShellAction::open_modal_with_args(
+                "kylver.clipboard",
+                serde_json::json!({})
+            )]
+        );
+
+        state.visible = true;
+        state.open_route("emojis", None);
+        assert!(!state.visible);
+        assert_eq!(
+            state.take_actions(),
+            vec![
+                ShellAction::open_modal_with_args("kylver.emojis", serde_json::json!({})),
+                ShellAction::HideLauncher,
+            ]
+        );
+    }
 }

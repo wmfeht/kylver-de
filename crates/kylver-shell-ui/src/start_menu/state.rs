@@ -893,10 +893,13 @@ impl StartMenuState {
             ResolvedRoute::ModalRedirect { modal_id, args } => {
                 self.active_menu = "root".to_owned();
                 self.mode = ViewMode::Home;
-                self.active_route_key = Some(canonical_key);
-                self.rebuild_all();
+                self.active_route_key = Some(canonical_key_for_route("root"));
                 self.queue_action(ShellAction::open_modal_with_args(modal_id, args));
-                self.dismiss(tx);
+                if self.visible {
+                    self.dismiss(tx);
+                } else {
+                    self.rebuild_all();
+                }
                 return;
             }
         }
@@ -1084,6 +1087,29 @@ impl StartMenuState {
         true
     }
 
+    fn redirect_to_modal(
+        &mut self,
+        modal_id: String,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
+        let target_key = format!("modal:{modal_id}");
+        if self.visible {
+            self.on_hide();
+            self.queue_action(ShellAction::HidePanel(START_MENU_ID.to_owned()));
+        }
+        self.active_menu = "root".to_owned();
+        self.mode = ViewMode::Home;
+        self.active_route_key = Some(canonical_key_for_route("root"));
+        self.queue_action(ShellAction::open_modal_with_args(modal_id.clone(), args));
+        serde_json::json!({
+            "panel_id": START_MENU_ID,
+            "visible": false,
+            "action": "modal_redirect",
+            "modal_id": modal_id,
+            "route_key": target_key,
+        })
+    }
+
     /// Handles a relayed `launcher_command` (`toggle`, `show`, `summon`, `close`, `hide`,
     /// `refresh`, `pin`, `unpin`, `status`).
     ///
@@ -1102,57 +1128,66 @@ impl StartMenuState {
             "toggle" => {
                 let target_route = route_arg.unwrap_or("root");
                 let resolved = self.launcher.resolve_route(target_route);
-                let target_key = canonical_key_for_resolved(&resolved);
-                let same_route = route_arg.is_none()
-                    || self.active_route_key.as_deref() == Some(target_key.as_str())
-                    || self.current_route_key() == target_key;
-
-                if self.visible && same_route {
-                    self.on_hide();
-                    self.queue_action(ShellAction::HidePanel(START_MENU_ID.to_owned()));
-                    Ok(serde_json::json!({
-                        "panel_id": START_MENU_ID,
-                        "visible": false,
-                        "action": "closed",
-                        "route_key": target_key,
-                    }))
-                } else if self.visible {
-                    self.apply_resolved_route(resolved, None);
-                    self.visible = true;
-                    Ok(serde_json::json!({
-                        "panel_id": START_MENU_ID,
-                        "visible": true,
-                        "action": "switched",
-                        "route": self.active_menu,
-                        "route_key": self.active_route_key,
-                    }))
+                if let ResolvedRoute::ModalRedirect { modal_id, args } = resolved {
+                    Ok(self.redirect_to_modal(modal_id, args))
                 } else {
-                    self.apply_resolved_route(resolved, None);
-                    self.visible = true;
-                    self.queue_action(ShellAction::ShowPanel(START_MENU_ID.to_owned()));
-                    Ok(serde_json::json!({
-                        "panel_id": START_MENU_ID,
-                        "visible": true,
-                        "action": "opened",
-                        "route": self.active_menu,
-                        "route_key": self.active_route_key,
-                    }))
+                    let target_key = canonical_key_for_resolved(&resolved);
+                    let same_route = route_arg.is_none()
+                        || self.active_route_key.as_deref() == Some(target_key.as_str())
+                        || self.current_route_key() == target_key;
+
+                    if self.visible && same_route {
+                        self.on_hide();
+                        self.queue_action(ShellAction::HidePanel(START_MENU_ID.to_owned()));
+                        Ok(serde_json::json!({
+                            "panel_id": START_MENU_ID,
+                            "visible": false,
+                            "action": "closed",
+                            "route_key": target_key,
+                        }))
+                    } else if self.visible {
+                        self.apply_resolved_route(resolved, None);
+                        self.visible = true;
+                        Ok(serde_json::json!({
+                            "panel_id": START_MENU_ID,
+                            "visible": true,
+                            "action": "switched",
+                            "route": self.active_menu,
+                            "route_key": self.active_route_key,
+                        }))
+                    } else {
+                        self.apply_resolved_route(resolved, None);
+                        self.visible = true;
+                        self.queue_action(ShellAction::ShowPanel(START_MENU_ID.to_owned()));
+                        Ok(serde_json::json!({
+                            "panel_id": START_MENU_ID,
+                            "visible": true,
+                            "action": "opened",
+                            "route": self.active_menu,
+                            "route_key": self.active_route_key,
+                        }))
+                    }
                 }
             }
             "show" | "summon" => {
                 let target_route = route_arg.unwrap_or("root");
-                let was_visible = self.visible;
-                self.open_route(target_route, None);
-                self.visible = true;
-                if !was_visible {
-                    self.queue_action(ShellAction::ShowPanel(START_MENU_ID.to_owned()));
+                let resolved = self.launcher.resolve_route(target_route);
+                if let ResolvedRoute::ModalRedirect { modal_id, args } = resolved {
+                    Ok(self.redirect_to_modal(modal_id, args))
+                } else {
+                    let was_visible = self.visible;
+                    self.apply_resolved_route(resolved, None);
+                    self.visible = true;
+                    if !was_visible {
+                        self.queue_action(ShellAction::ShowPanel(START_MENU_ID.to_owned()));
+                    }
+                    Ok(serde_json::json!({
+                        "panel_id": START_MENU_ID,
+                        "visible": true,
+                        "route": self.active_menu,
+                        "route_key": self.active_route_key,
+                    }))
                 }
-                Ok(serde_json::json!({
-                    "panel_id": START_MENU_ID,
-                    "visible": true,
-                    "route": self.active_menu,
-                    "route_key": self.active_route_key,
-                }))
             }
             "close" | "hide" => {
                 let was_visible = self.visible;
