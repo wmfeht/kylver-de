@@ -11,6 +11,51 @@ local PROFILE_ORDER = { "power-saver", "balanced", "performance" }
 
 local M = {}
 
+local function apply_capabilities(state: PowerState, caps: any)
+	if type(caps) ~= "table" then
+		return
+	end
+	if type(caps.can_suspend) == "boolean" then
+		state.capabilities.can_suspend = caps.can_suspend
+	end
+	if type(caps.can_reboot) == "boolean" then
+		state.capabilities.can_reboot = caps.can_reboot
+	end
+	if type(caps.can_poweroff) == "boolean" then
+		state.capabilities.can_poweroff = caps.can_poweroff
+	end
+end
+
+local function normalize_session_action(raw: any): SessionPowerAction?
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local lower = string.lower(raw)
+	if lower == "lock" then
+		return "lock"
+	elseif lower == "suspend" then
+		return "suspend"
+	elseif lower == "logout" then
+		return "logout"
+	elseif lower == "reboot" then
+		return "reboot"
+	elseif lower == "shutdown" then
+		return "shutdown"
+	end
+	return nil
+end
+
+local function is_session_action_allowed(state: PowerState, action: SessionPowerAction): boolean
+	if action == "suspend" then
+		return state.capabilities.can_suspend == true
+	elseif action == "reboot" then
+		return state.capabilities.can_reboot == true
+	elseif action == "shutdown" then
+		return state.capabilities.can_poweroff == true
+	end
+	return true
+end
+
 local function apply_power_snapshot(state: PowerState, snap: any)
 	if type(snap) ~= "table" then
 		return
@@ -82,6 +127,9 @@ local function apply_power_snapshot(state: PowerState, snap: any)
 			state.profiles = snap.power_profiles.profiles
 		end
 	end
+	if type(snap.capabilities) == "table" then
+		apply_capabilities(state, snap.capabilities)
+	end
 end
 
 local function refresh_power(state: PowerState)
@@ -100,6 +148,11 @@ local function refresh_power(state: PowerState)
 	if ok_list and type(list) == "table" and #list > 0 then
 		state.profiles = list
 		state.profiles_available = true
+	end
+
+	local ok_caps, caps = pcall(shell.power.capabilities)
+	if ok_caps and type(caps) == "table" then
+		apply_capabilities(state, caps)
 	end
 end
 
@@ -138,6 +191,11 @@ function M.init(ctx: InitCtx): PowerState
 		top_up_once = false,
 		usage_24h = {},
 		hovered_bucket_idx = nil,
+		capabilities = {
+			can_suspend = true,
+			can_reboot = true,
+			can_poweroff = true,
+		},
 		panel_open = false,
 		panel_open_by_monitor = {},
 	}
@@ -292,6 +350,15 @@ function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
 		local prof = if type(payload) == "table" then (p.value or p.selected or p.profile) else payload
 		if type(prof) == "string" and prof ~= "" then
 			set_profile(state, prof)
+		end
+	elseif action_id == "session_action" then
+		local raw_action: any = if type(payload) == "table" then (p.action or p.value) else payload
+		local action = normalize_session_action(raw_action)
+		if action ~= nil and is_session_action_allowed(state, action) then
+			state.panel_open = false
+			state.panel_open_by_monitor = {}
+			pcall(shell.ui.close_panel, EXT_ID)
+			pcall(shell.power.session_action, action, false)
 		end
 	elseif action_id == "chart_hover" then
 		if type(p.index) == "number" then

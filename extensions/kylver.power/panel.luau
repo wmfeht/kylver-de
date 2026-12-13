@@ -24,6 +24,12 @@ export type HourlyBucket = {
 	sample_count: number,
 }
 
+export type SessionCapabilities = {
+	can_suspend: boolean,
+	can_reboot: boolean,
+	can_poweroff: boolean,
+}
+
 export type PowerState = {
 	config: { [string]: any },
 	show_percentage: boolean,
@@ -38,6 +44,7 @@ export type PowerState = {
 	top_up_once: boolean,
 	usage_24h: { HourlyBucket },
 	hovered_bucket_idx: number?,
+	capabilities: SessionCapabilities,
 	panel_open: boolean,
 	panel_open_by_monitor: { [string]: boolean },
 }
@@ -52,6 +59,32 @@ local PROFILE_META: { [string]: { label: string, icon: string } } = {
 	["balanced"] = { label = "Balanced", icon = "󰊚" },
 	["performance"] = { label = "Performance", icon = "󰓅" },
 }
+
+type SessionActionSpec = {
+	action: SessionPowerAction,
+	glyph: string,
+	label: string,
+	danger: boolean,
+}
+
+local SESSION_ACTIONS: { SessionActionSpec } = {
+	{ action = "lock", glyph = "󰌾", label = "Lock", danger = false },
+	{ action = "suspend", glyph = "󰤄", label = "Suspend", danger = false },
+	{ action = "logout", glyph = "󰍃", label = "Log Out", danger = false },
+	{ action = "reboot", glyph = "󰜉", label = "Reboot", danger = false },
+	{ action = "shutdown", glyph = "󰐥", label = "Shut Down", danger = true },
+}
+
+local function is_session_action_enabled(caps: SessionCapabilities, action: SessionPowerAction): boolean
+	if action == "suspend" then
+		return caps.can_suspend == true
+	elseif action == "reboot" then
+		return caps.can_reboot == true
+	elseif action == "shutdown" then
+		return caps.can_poweroff == true
+	end
+	return true
+end
 
 function Panel.is_charging(batt_state: string): boolean
 	return batt_state == "charging" or batt_state == "pending-charge"
@@ -320,6 +353,45 @@ function Panel.build_usage_chart(state: PowerState, width: number, height: numbe
 	})
 end
 
+function Panel.build_session_footer(state: PowerState, panel_width: number): ViewNode
+	local btn_gap = 6
+	local btn_count = #SESSION_ACTIONS
+	local btn_w = math.max(36, math.floor((panel_width - btn_gap * (btn_count - 1)) / btn_count))
+	local buttons: { ViewNode } = {}
+
+	for _, item in ipairs(SESSION_ACTIONS) do
+		local enabled = is_session_action_enabled(state.capabilities, item.action)
+		local tip = if enabled then item.label else (item.label .. " unavailable")
+		local variant: ButtonVariant = if item.danger and enabled then "danger" else "default"
+		local action_payload: JsonObject = { action = item.action }
+		local on_press: ActionRef? = if enabled then ui.action("session_action", action_payload) else nil
+
+		table.insert(
+			buttons,
+			ui.button({
+				key = "power_session_" .. item.action,
+				label = "",
+				icon = item.glyph,
+				variant = variant,
+				disabled = not enabled,
+				width = btn_w,
+				height = 32,
+				justify = "center",
+				tooltip = tip,
+				on_press = on_press,
+			})
+		)
+	end
+
+	return ui.row({
+		key = "power_session_strip",
+		width = panel_width,
+		gap = btn_gap,
+		align = "center",
+		justify = "space-between",
+	}, buttons)
+end
+
 function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 330
 	local panel_width = math.max(220, raw_width)
@@ -449,6 +521,10 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 			on_change = "set_power_profile",
 		})
 	)
+
+	table.insert(children, ui.separator({ width = panel_width }))
+	table.insert(children, ui.section_header({ key = "power_session_header", width = panel_width, title = "Session" }))
+	table.insert(children, Panel.build_session_footer(state, panel_width))
 
 	return ui.col({
 		key = "power_panel_root",

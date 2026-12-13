@@ -17,7 +17,7 @@ use crate::start_menu::state::{
     ContextMenuOrigin, FOOTER_POWER_ACTIONS, HomeFocus, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY,
     PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY, SearchRow, SearchSection, StartMenuState,
     TreeRow, TreeRowKind, ViewMode, monogram_for, panel_size, pinned_tile_key, row_element_key,
-    tree_row_key,
+    session_power_action_for, tree_row_key,
 };
 
 const MENU_COL_WIDTH: f32 = 347.0;
@@ -634,6 +634,8 @@ fn component_footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
         } else {
             (kit.c.icon_muted, kit.c.hover)
         };
+        let session_action = session_power_action_for(action.kind);
+        let default_skip = matches!(action.kind, PowerActionKind::Lock);
         let btn = row()
             .key(format!("startmenu-power-{idx}"))
             .role("button")
@@ -644,6 +646,13 @@ fn component_footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
             .radius(look.round(4.0))
             .hover(hover_bg)
             .cursor(Cursor::Pointer)
+            .on_press_tx(move |host: &mut ComponentHost, tx: &mut Tx| {
+                host.dispatch(ShellAction::HideLauncher);
+                host.dispatch(ShellAction::RequestSessionAction {
+                    action: session_action,
+                    skip_confirm: default_skip || tx.mods().shift,
+                });
+            })
             .child(look.icon_el(icon_name, 15.0, icon_color));
         actions_row = actions_row.child(btn);
     }
@@ -1272,9 +1281,10 @@ fn tree_row(
             },
         )
         .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            let skip_confirm = tx.mods().shift;
             s.home_focus = HomeFocus::Menu;
             s.tree_selected = idx;
-            s.activate_tree_row(idx, Some(tx));
+            s.activate_tree_row_with_confirm(idx, skip_confirm, Some(tx));
         });
 
     if matches!(item.row_kind, TreeRowKind::Menu) {
@@ -1542,9 +1552,10 @@ fn pinned_list_row(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverL
             },
         )
         .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            let skip_confirm = tx.mods().shift;
             s.home_focus = HomeFocus::Pinned;
             s.pinned_selected = idx;
-            s.activate_pinned_tile(idx, Some(tx));
+            s.activate_pinned_tile_with_confirm(idx, skip_confirm, Some(tx));
         })
         .on_secondary_press(
             move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
@@ -1714,9 +1725,10 @@ fn pinned_tile(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverLook)
             },
         )
         .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            let skip_confirm = tx.mods().shift;
             s.home_focus = HomeFocus::Pinned;
             s.pinned_selected = idx;
-            s.activate_pinned_tile(idx, Some(tx));
+            s.activate_pinned_tile_with_confirm(idx, skip_confirm, Some(tx));
         })
         .on_secondary_press(
             move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
@@ -2125,14 +2137,17 @@ fn display_list_row(
                 }
             },
         )
-        .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| match target {
-            ListRowTarget::Search => {
-                s.search_selected = idx;
-                s.activate_search_index(idx, Some(tx));
-            }
-            ListRowTarget::Browse => {
-                s.browse_selected = idx;
-                s.activate_browse_index(idx, Some(tx));
+        .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            let skip_confirm = tx.mods().shift;
+            match target {
+                ListRowTarget::Search => {
+                    s.search_selected = idx;
+                    s.activate_search_index_with_confirm(idx, skip_confirm, Some(tx));
+                }
+                ListRowTarget::Browse => {
+                    s.browse_selected = idx;
+                    s.activate_browse_index_with_confirm(idx, skip_confirm, Some(tx));
+                }
             }
         });
 
@@ -2278,7 +2293,8 @@ fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
             .hover(hover_bg)
             .cursor(Cursor::Pointer)
             .on_press_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
-                s.trigger_power_action(kind, Some(tx));
+                let skip_confirm = tx.mods().shift;
+                s.trigger_power_action_with_confirm(kind, skip_confirm, Some(tx));
             })
             .child(look.icon_el(icon_name, 15.0, icon_color));
         actions_row = actions_row.child(btn);
