@@ -6,7 +6,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use kylver_kit::{IconName, KylverLook, ScrollBar};
-use kylver_luau::{MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, format_key_chord, validate_chord};
+use kylver_luau::{
+    LockscreenKeybindPolicy, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, format_key_chord,
+    validate_chord,
+};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
     BarBackgroundMode, BarLayoutConfig, BarPosition, BarZone, EditorTarget, LauncherLayout,
@@ -212,6 +215,8 @@ pub struct SettingsState {
     pub keybinds: Vec<KeybindEntry>,
     /// Cached window resize step in logical pixels.
     pub resize_step_px: i32,
+    /// Cached lock-screen hardware keybind allowlist policy (`[lockscreen]` in `keybinds.toml`).
+    pub lockscreen_keybind_policy: LockscreenKeybindPolicy,
     /// Cached shell extension descriptors.
     pub extensions: Vec<ExtensionSettingsDescriptor>,
     /// Cached programmatic `.luau` config entries.
@@ -316,6 +321,7 @@ impl SettingsState {
         let decorations = host.list_decorations();
         let keybinds = host.keybinds();
         let resize_step_px = host.resize_step_px();
+        let lockscreen_keybind_policy = host.lockscreen_keybind_policy();
         let extensions = host.list_extensions();
         let luau_configs = host.luau_configs();
         let diagnostics = host.diagnostics();
@@ -413,6 +419,7 @@ impl SettingsState {
             decorations,
             keybinds,
             resize_step_px,
+            lockscreen_keybind_policy,
             extensions,
             luau_configs,
             diagnostics,
@@ -520,6 +527,7 @@ impl SettingsState {
         self.decorations = self.host.list_decorations();
         self.keybinds = self.host.keybinds();
         self.resize_step_px = self.host.resize_step_px();
+        self.lockscreen_keybind_policy = self.host.lockscreen_keybind_policy();
         self.extensions = self.host.list_extensions();
         self.luau_configs = self.host.luau_configs();
         self.diagnostics = self.host.diagnostics();
@@ -1223,6 +1231,22 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
+    /// Updates the `[lockscreen]` hardware keybind allowlist policy in `keybinds.toml`.
+    pub fn set_lockscreen_keybind_policy(&mut self, policy: LockscreenKeybindPolicy) {
+        self.record_host_result(self.host.set_lockscreen_keybind_policy(policy), None);
+        self.refresh_from_host();
+    }
+
+    /// Toggles all lock-screen hardware keybind groups (audio, media, and brightness) together in
+    /// `keybinds.toml`.
+    pub fn set_lockscreen_hardware_keys_allowed(&mut self, allowed: bool) {
+        self.set_lockscreen_keybind_policy(LockscreenKeybindPolicy {
+            allow_audio_keys: allowed,
+            allow_media_keys: allowed,
+            allow_brightness_keys: allowed,
+        });
+    }
+
     /// Resets all keybinds and resize step back to built-in defaults.
     pub fn reset_all_keybinds(&mut self) {
         self.recording_keybind = None;
@@ -1722,6 +1746,91 @@ mod tests {
             assert!(
                 !filtered.is_empty(),
                 "System page filtered build for `{needle}` must produce visible controls"
+            );
+        }
+    }
+
+    #[test]
+    fn keybinds_page_renders_hardware_overlays_and_persists_lockscreen_policy() {
+        use kylver_luau::{KeybindCategory, KeybindOverrides, LockscreenKeybindPolicy};
+
+        let host = Arc::new(InMemorySettingsHost::new());
+        let trait_host: Arc<dyn KylverSettingsHost> = host;
+        let mut state = SettingsState::new(trait_host, SettingsPage::Keybinds);
+
+        // Defaults allow hardware keys on lock screen and expose all 5 categories.
+        assert!(state.lockscreen_keybind_policy.is_default());
+        for category in KeybindCategory::ALL {
+            assert!(
+                state.keybinds.iter().any(|kb| kb.category == category),
+                "Keybinds state must include entries for {category:?}"
+            );
+        }
+
+        // Toggle off lock-screen hardware keys -> updates all 3 flags and resets back to default.
+        state.set_lockscreen_hardware_keys_allowed(false);
+        assert_eq!(
+            state.lockscreen_keybind_policy,
+            LockscreenKeybindPolicy {
+                allow_audio_keys: false,
+                allow_media_keys: false,
+                allow_brightness_keys: false,
+            }
+        );
+
+        // Verify keybinds.toml atomic persistence round-trip via LiveSettingsHost.
+        let tmp = TempDir::new().expect("tempdir");
+        let kb_path = tmp.path().join("config/keybinds.toml");
+        let live_host = crate::host::LiveSettingsHost::with_service_paths(
+            kylver_services::ServicePaths::in_dir(tmp.path()),
+            Some(kb_path.clone()),
+            tmp.path().join("missing.sock"),
+            None,
+        );
+        live_host
+            .set_lockscreen_keybind_policy(LockscreenKeybindPolicy {
+                allow_audio_keys: false,
+                allow_media_keys: false,
+                allow_brightness_keys: false,
+            })
+            .expect("persist lockscreen policy");
+        let reloaded = KeybindOverrides::load_from_path(&kb_path).expect("reload keybinds.toml");
+        assert!(!reloaded.lockscreen.allow_audio_keys);
+        assert!(!reloaded.lockscreen.allow_media_keys);
+        assert!(!reloaded.lockscreen.allow_brightness_keys);
+
+        // Reset restores defaults.
+        state.reset_all_keybinds();
+        assert!(state.lockscreen_keybind_policy.is_default());
+
+        // Keybinds page renders cleanly both unfiltered and for hardware/overlay search queries.
+        let full = pages::keybinds::build(&state);
+        assert!(
+            full.len() >= 10,
+            "expected all 5 categories + advanced workflows + reset action"
+        );
+        for needle in [
+            "volume",
+            "brightness",
+            "media",
+            "mute",
+            "lock",
+            "clipboard",
+            "emoji",
+            "theme",
+            "power",
+            "dnd",
+            "cheatsheet",
+        ] {
+            assert!(
+                pages::keybinds::matches_search(&state, needle),
+                "Keybinds page search must match `{needle}`"
+            );
+            state.search_query = rune::TextEdit::new(needle.to_owned());
+            let filtered = pages::keybinds::build(&state);
+            assert!(
+                !filtered.is_empty(),
+                "Keybinds page filtered build for `{needle}` must render matching controls"
             );
         }
     }

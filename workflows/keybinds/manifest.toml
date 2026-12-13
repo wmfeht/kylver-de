@@ -9,7 +9,10 @@ capabilities = [
     "window.resize",
     "process.spawn",
     "session.control",
+    "hardware.control",
+    "shell.control",
 ]
 
 [defaults]
 resize_step_px = 64
+confirm_session_quit = true

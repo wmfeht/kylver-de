@@ -11,9 +11,10 @@ use std::{
 };
 
 use kylver_core::{
-    Action, CompositorState as CoreState, DEFAULT_OVERVIEW_LABEL_GAP, DpmsMode, Effect,
-    GesturePhase, KeyChord, KeyModifiers, OutputId, OutputInsets, Rect, ResizeEdges, Size,
-    SpringConfig, SpringReconciler, WindowDecorationContext, WindowId, WindowPose,
+    Action, AudioAction, BrightnessAction, BrightnessTarget, CompositorState as CoreState,
+    DEFAULT_OVERVIEW_LABEL_GAP, DpmsMode, Effect, GesturePhase, KeyChord, KeyModifiers,
+    MediaAction, NotificationAction, OutputId, OutputInsets, Rect, ResizeEdges, Size, SpringConfig,
+    SpringReconciler, WindowDecorationContext, WindowId, WindowPose,
 };
 use kylver_gpu::{
     CaptureDmabufFormat, ClientBufferId, DrmFormatModifier, PanelId, ScanoutFormatModifier,
@@ -626,6 +627,20 @@ impl ClientData for ClientState {
     }
 }
 
+/// Upper bound on catch-up key-repeat dispatches executed within a single event-loop poll so a
+/// transient stall or suspend/resume gap cannot flood `kylver-shell` with a burst of steps.
+const MAX_KEY_REPEAT_TICKS_PER_POLL: usize = 8;
+
+/// Active compositor-side auto-repeat schedule for a held repeatable hardware or compositor key
+/// (e.g. `XF86AudioRaiseVolume`, `XF86MonBrightnessUp`, `XF86KbdBrightnessUp`, `ResizeFocused`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveKeyRepeat {
+    keycode: Keycode,
+    chord: KeyChord,
+    next_fire: Instant,
+    interval: Duration,
+}
+
 /// Unified Smithay + [`kylver_core`] compositor state shared by nested and headless backends.
 pub struct KylverState {
     /// Pure Elm compositor model.
@@ -736,6 +751,11 @@ pub struct KylverState {
     pub last_output_refresh_mhz: i32,
     /// Latest keyboard modifier state (used for `Mod+LeftClick` / `Mod+RightClick` grabs).
     pub modifiers: ModifiersState,
+    /// Latest XKB locked modifier flags (`Caps Lock`, `Num Lock`) mirrored into
+    /// [`CompositorSnapshot::keyboard_locks`].
+    pub keyboard_locks: KeyboardLockState,
+    /// Active compositor-side key-repeat timer for a held repeatable hardware/compositor shortcut.
+    active_key_repeat: Option<ActiveKeyRepeat>,
     /// Wayland display handle for flushing and globals.
     pub display_handle: DisplayHandle,
     /// Socket name (`WAYLAND_DISPLAY`) bound by this compositor instance.
@@ -1351,6 +1371,8 @@ impl KylverState {
             default_top_inset: 0,
             last_output_refresh_mhz: 60_000,
             modifiers: ModifiersState::default(),
+            keyboard_locks: KeyboardLockState::default(),
+            active_key_repeat: None,
             display_handle,
             socket_name,
             compositor_state,
@@ -2265,8 +2287,15 @@ impl KylverState {
                     devices: self.device_summaries.clone(),
                 }
             },
-            keyboard_locks: KeyboardLockState::default(),
+            keyboard_locks: self.keyboard_locks,
         }
+    }
+
+    /// Returns `true` while the compositor session is in any locked phase (`Locking`, `Locked`, or
+    /// `LockedCrashed`).
+    #[must_use]
+    pub const fn is_session_locked(&self) -> bool {
+        self.core.is_locked()
     }
 
     /// Builds a security-redacted [`CompositorSnapshot`] suitable for external control IPC and
@@ -4089,8 +4118,21 @@ impl KylverState {
     /// while overview mode is active) and dispatches any emitted [`Action`]s through the pure Elm
     /// reducer. Returns `true` if the chord was intercepted.
     pub fn trigger_key_chord(&mut self, chord: &KeyChord) -> bool {
-        if self.core.is_locked() {
-            return false;
+        if self.is_session_locked() {
+            if !self.session_lock.policy.allow_media_keys {
+                return false;
+            }
+            let ctx = self.workflow_context();
+            let Some(actions) = self
+                .workflow_registry
+                .dispatch_key_with_policy(chord, &ctx, true, false)
+            else {
+                return false;
+            };
+            for action in actions {
+                self.dispatch(action);
+            }
+            return true;
         }
         if self.core.is_overview_active() {
             let typed_char = if !chord.modifiers.ctrl && !chord.modifiers.mod_key {
@@ -4122,7 +4164,10 @@ impl KylverState {
             return true;
         }
         let ctx = self.workflow_context();
-        let Some(actions) = self.workflow_registry.dispatch_key(chord, &ctx) else {
+        let Some(actions) = self
+            .workflow_registry
+            .dispatch_key_with_policy(chord, &ctx, false, false)
+        else {
             return false;
         };
         for action in actions {
@@ -4642,44 +4687,119 @@ impl KylverState {
                 }
             }
             Effect::Audio(cmd) => {
-                debug!(
-                    ?cmd,
-                    "received Effect::Audio (shell hardware dispatch wired in WP-07-1)"
-                );
+                if !self.shell.is_connected() {
+                    debug!(
+                        ?cmd,
+                        "ignoring Effect::Audio while kylver-shell is not connected"
+                    );
+                    return;
+                }
+                match cmd {
+                    AudioAction::VolumeStep { delta_pct } => {
+                        let args_json = serde_json::json!([delta_pct]).to_string();
+                        self.shell
+                            .send_hardware_command("audio", "volume-step", &args_json);
+                    }
+                    AudioAction::ToggleMute => {
+                        self.shell
+                            .send_hardware_command("audio", "toggle-mute", "[]");
+                    }
+                    AudioAction::ToggleMicMute => {
+                        self.shell
+                            .send_hardware_command("audio", "toggle-mic-mute", "[]");
+                    }
+                }
             }
             Effect::Media(cmd) => {
-                debug!(
-                    ?cmd,
-                    "received Effect::Media (shell hardware dispatch wired in WP-07-1)"
-                );
+                if !self.shell.is_connected() {
+                    debug!(
+                        ?cmd,
+                        "ignoring Effect::Media while kylver-shell is not connected"
+                    );
+                    return;
+                }
+                let action_tag = match cmd {
+                    MediaAction::PlayPause => "play-pause",
+                    MediaAction::Play => "play",
+                    MediaAction::Pause => "pause",
+                    MediaAction::Next => "next",
+                    MediaAction::Previous => "previous",
+                    MediaAction::Stop => "stop",
+                };
+                self.shell.send_hardware_command("media", action_tag, "[]");
             }
             Effect::Brightness(cmd) => {
-                debug!(
-                    ?cmd,
-                    "received Effect::Brightness (shell hardware dispatch wired in WP-07-1)"
-                );
+                if !self.shell.is_connected() {
+                    debug!(
+                        ?cmd,
+                        "ignoring Effect::Brightness while kylver-shell is not connected"
+                    );
+                    return;
+                }
+                match cmd {
+                    BrightnessAction::Step { target, delta_pct } => {
+                        let action_tag = match target {
+                            BrightnessTarget::Display => "display-step",
+                            BrightnessTarget::Keyboard => "kbd-step",
+                        };
+                        let args_json = serde_json::json!([delta_pct]).to_string();
+                        self.shell
+                            .send_hardware_command("brightness", action_tag, &args_json);
+                    }
+                }
             }
             Effect::Notifications(cmd) => {
-                debug!(
-                    ?cmd,
-                    "received Effect::Notifications (shell dispatch wired in WP-07-1)"
-                );
+                if !self.shell.is_connected() {
+                    debug!(
+                        ?cmd,
+                        "ignoring Effect::Notifications while kylver-shell is not connected"
+                    );
+                    return;
+                }
+                let action_tag = match cmd {
+                    NotificationAction::ToggleDnd => "toggle-dnd",
+                    NotificationAction::DismissLatest => "dismiss-latest",
+                    NotificationAction::DismissAll => "dismiss-all",
+                };
+                self.shell
+                    .send_hardware_command("notifications", action_tag, "[]");
             }
             Effect::ToggleBar => {
-                debug!("received Effect::ToggleBar (shell bar toggle wired in WP-07-1)");
+                if self.shell.is_connected() {
+                    self.shell.send_bar_command("toggle");
+                } else {
+                    debug!("ignoring ToggleBar effect while kylver-shell is not connected");
+                }
             }
             Effect::OpenPowerMenu => {
-                debug!("received Effect::OpenPowerMenu (shell power menu wired in WP-07-1)");
+                if self.shell.is_connected() {
+                    self.shell
+                        .send_hardware_command("luau-modal", "open", r#"["menu.power",{}]"#);
+                } else {
+                    debug!("ignoring OpenPowerMenu effect while kylver-shell is not connected");
+                }
             }
             Effect::OpenShellModal {
                 modal_id,
                 args_json,
             } => {
-                debug!(
-                    %modal_id,
-                    has_args = args_json.is_some(),
-                    "received Effect::OpenShellModal (shell modal dispatch wired in WP-07-1)"
-                );
+                if !self.shell.is_connected() {
+                    debug!(
+                        %modal_id,
+                        "ignoring OpenShellModal effect while kylver-shell is not connected"
+                    );
+                    return;
+                }
+                let payload_json = match args_json {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        let parsed = serde_json::from_str::<serde_json::Value>(&raw)
+                            .unwrap_or(serde_json::Value::String(raw));
+                        serde_json::json!([modal_id, parsed]).to_string()
+                    }
+                    _ => serde_json::json!([modal_id]).to_string(),
+                };
+                self.shell
+                    .send_hardware_command("luau-modal", "toggle", &payload_json);
             }
         }
     }
@@ -5710,6 +5830,7 @@ impl KylverState {
     /// depressed/latched modifier state while preserving locked CapsLock/NumLock and the active
     /// XKB layout group.
     pub fn reset_keyboard_modifiers(&mut self) {
+        self.active_key_repeat = None;
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.elapsed_ms();
         let mut xkb_runtime = std::mem::take(&mut self.xkb_runtime);
@@ -5889,6 +6010,7 @@ impl KylverState {
     /// - Emits `proximity_out` for any in-proximity tablet tools.
     /// - Cancels active drag-and-drop and unsets active pointer/keyboard/touch grabs.
     pub fn reset_input_state_for_session_pause(&mut self) {
+        self.active_key_repeat = None;
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.elapsed_ms();
 
@@ -5946,6 +6068,7 @@ impl KylverState {
     }
 
     pub(crate) fn clear_lock_transient_input_state(&mut self) {
+        self.active_key_repeat = None;
         let serial = SERIAL_COUNTER.next_serial();
         let time_ms = self.elapsed_ms();
         self.cancel_active_touches();
@@ -6916,10 +7039,172 @@ impl KylverState {
             )
     }
 
+    /// Returns `true` if an XKB keysym name belongs to the hardware `XF86*` family.
+    #[must_use]
+    fn is_xf86_hardware_key_name(key_name: &str) -> bool {
+        key_name
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"xf86"))
+    }
+
+    /// Builds a canonical [`KeyChord`] from live XKB modifier flags and a resolved keysym name.
+    ///
+    /// Keeps `Super` (`Logo`) active everywhere, stops stealing `Alt` chords while a fullscreen
+    /// client is active, and bypasses `allow_alt_mod` interference for `XF86*` hardware keys.
+    #[must_use]
+    fn build_key_chord_from_xkb(
+        modifiers: &ModifiersState,
+        key_name: &str,
+        has_active_fullscreen: bool,
+    ) -> KeyChord {
+        let allow_alt_mod = !has_active_fullscreen && !Self::is_xf86_hardware_key_name(key_name);
+        KeyChord::new(
+            KeyModifiers {
+                mod_key: modifiers.logo || (allow_alt_mod && modifiers.alt),
+                shift: modifiers.shift,
+                ctrl: modifiers.ctrl,
+            },
+            key_name,
+        )
+    }
+
+    /// Arms the compositor-side auto-repeat timer for a held repeatable shortcut or hardware key
+    /// using the live XKB `repeat_delay` / `repeat_rate` configuration (no-op when
+    /// `repeat_rate <= 0`).
+    fn arm_key_repeat(&mut self, keycode: Keycode, chord: KeyChord, now: Instant) {
+        let kb = self.xkb_runtime.snapshot();
+        let Ok(rate) = u32::try_from(kb.repeat_rate) else {
+            self.active_key_repeat = None;
+            return;
+        };
+        if rate == 0 {
+            self.active_key_repeat = None;
+            return;
+        }
+        let delay_ms = u64::try_from(kb.repeat_delay).unwrap_or(0);
+        let interval_us = (1_000_000_u64 / u64::from(rate)).max(1_000);
+        self.active_key_repeat = Some(ActiveKeyRepeat {
+            keycode,
+            chord,
+            next_fire: now + Duration::from_millis(delay_ms),
+            interval: Duration::from_micros(interval_us),
+        });
+    }
+
+    /// Returns the remaining duration until the next scheduled compositor-side key repeat tick,
+    /// or `None` when no repeatable hardware/compositor key is currently held.
+    #[must_use]
+    pub fn next_key_repeat_deadline(&self, now: Instant) -> Option<Duration> {
+        let repeat = self.active_key_repeat.as_ref()?;
+        Some(repeat.next_fire.saturating_duration_since(now))
+    }
+
+    /// Advances the compositor-side key-repeat timer at `now`, dispatching repeatable actions for
+    /// any due ticks while re-evaluating live session-lock and workflow keybind policies on every
+    /// tick. Returns `true` if at least one repeat tick fired.
+    pub fn poll_key_repeat(&mut self, now: Instant) -> bool {
+        let mut fired_any = false;
+        let mut ticks = 0_usize;
+
+        while ticks < MAX_KEY_REPEAT_TICKS_PER_POLL {
+            let Some(repeat) = self.active_key_repeat.clone() else {
+                break;
+            };
+            if now < repeat.next_fire {
+                break;
+            }
+            if !self
+                .xkb_runtime
+                .pressed_keycodes()
+                .contains(&repeat.keycode)
+            {
+                self.active_key_repeat = None;
+                break;
+            }
+
+            let locked = self.is_session_locked();
+            if locked && !self.session_lock.policy.allow_media_keys {
+                self.active_key_repeat = None;
+                break;
+            }
+
+            let ctx = self.workflow_context();
+            let Some(actions) =
+                self.workflow_registry
+                    .dispatch_key_with_policy(&repeat.chord, &ctx, locked, true)
+            else {
+                self.active_key_repeat = None;
+                break;
+            };
+            if actions.is_empty() {
+                self.active_key_repeat = None;
+                break;
+            }
+
+            for action in actions {
+                self.dispatch(action);
+            }
+            self.notify_user_activity(now);
+            fired_any = true;
+            ticks += 1;
+
+            if let Some(active) = self.active_key_repeat.as_mut() {
+                if active.keycode == repeat.keycode {
+                    active.next_fire = repeat.next_fire + repeat.interval;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        // If the host stalled past `MAX_KEY_REPEAT_TICKS_PER_POLL`, snap the schedule forward
+        // instead of carrying stale catch-up debt into subsequent frames.
+        if ticks == MAX_KEY_REPEAT_TICKS_PER_POLL
+            && let Some(active) = self.active_key_repeat.as_mut()
+            && active.next_fire <= now
+        {
+            active.next_fire = now + active.interval;
+        }
+
+        fired_any
+    }
+
     /// Processes a raw XKB keycode press or release through held-key tracking, the Wayland IME
     /// grab arbitration layer, VT switcher, overview keyboard interceptor, and Luau workflow
     /// keybind registry.
     pub fn handle_key_event(&mut self, keycode: Keycode, key_state: KeyState, time: u32) {
+        self.handle_key_event_at(keycode, key_state, time, Instant::now());
+    }
+
+    /// Clock-injected implementation of [`Self::handle_key_event`] used by production input
+    /// dispatch and deterministic key-repeat unit tests.
+    pub fn handle_key_event_at(
+        &mut self,
+        keycode: Keycode,
+        key_state: KeyState,
+        time: u32,
+        now: Instant,
+    ) {
+        let is_repeat = key_state == KeyState::Pressed
+            && self.xkb_runtime.pressed_keycodes().contains(&keycode);
+        match key_state {
+            KeyState::Released => {
+                if self
+                    .active_key_repeat
+                    .as_ref()
+                    .is_some_and(|repeat| repeat.keycode == keycode)
+                {
+                    self.active_key_repeat = None;
+                }
+            }
+            KeyState::Pressed if !is_repeat => {
+                self.active_key_repeat = None;
+            }
+            KeyState::Pressed => {}
+        }
         self.xkb_runtime.record_key_transition(keycode, key_state);
         if self.core.is_locked() {
             let _ = self.poll_session_lock();
@@ -6928,6 +7213,7 @@ impl KylverState {
         let serial = SERIAL_COUNTER.next_serial();
         let mut cancel_dnd = false;
         let mut overview_close_window: Option<WindowId> = None;
+        let mut matched_chord: Option<KeyChord> = None;
         let mut suppress_idle_wake = matches!(keycode.raw(), 124 | 150 | 213);
 
         let routing = crate::ime::route_hardware_key_with_ime::<Vec<Action>, _>(
@@ -6953,7 +7239,7 @@ impl KylverState {
                         suppress_idle_wake = true;
                     }
                 }
-                if state.core.is_locked() {
+                if state.is_session_locked() {
                     if key_state == KeyState::Pressed {
                         if state.session_lock.policy.allow_vt_switch_while_locked
                             && let Some(vt) = vt_switch_target(keysym_handle.modified_sym().raw())
@@ -6967,16 +7253,42 @@ impl KylverState {
                                 .first()
                                 .copied()
                                 .unwrap_or_else(|| keysym_handle.modified_sym());
-                            let media_key =
-                                crate::session_lock::classify_locked_media_key(raw_sym.raw())
-                                    .or_else(|| {
-                                        crate::session_lock::classify_locked_media_key(
-                                            keysym_handle.modified_sym().raw(),
-                                        )
-                                    });
-                            if let Some(key) = media_key {
-                                state.session_lock.record_media_key(key);
-                                return FilterResult::Intercept(Vec::new());
+                            let mod_sym = keysym_handle.modified_sym();
+                            let key_name = {
+                                let raw_name = xkb::keysym_get_name(raw_sym);
+                                if raw_name.is_empty() {
+                                    xkb::keysym_get_name(mod_sym)
+                                } else {
+                                    raw_name
+                                }
+                            };
+                            if !key_name.is_empty() {
+                                let chord =
+                                    Self::build_key_chord_from_xkb(modifiers, &key_name, false);
+                                let ctx = state.workflow_context();
+                                if let Some(actions) = state
+                                    .workflow_registry
+                                    .dispatch_key_with_policy(&chord, &ctx, true, is_repeat)
+                                {
+                                    if !actions.is_empty() {
+                                        let media_key =
+                                            crate::session_lock::classify_locked_media_key(
+                                                raw_sym.raw(),
+                                            )
+                                            .or_else(
+                                                || {
+                                                    crate::session_lock::classify_locked_media_key(
+                                                        mod_sym.raw(),
+                                                    )
+                                                },
+                                            );
+                                        if let Some(key) = media_key {
+                                            state.session_lock.record_media_key(key);
+                                        }
+                                    }
+                                    matched_chord = Some(chord);
+                                    return FilterResult::Intercept(actions);
+                                }
                             }
                         }
                     }
@@ -7028,22 +7340,26 @@ impl KylverState {
                         cancel_dnd = true;
                         return FilterResult::Intercept(Vec::new());
                     }
-                    let key_name = xkb::keysym_get_name(sym);
+                    let key_name = {
+                        let raw_name = xkb::keysym_get_name(sym);
+                        if raw_name.is_empty() {
+                            xkb::keysym_get_name(mod_sym)
+                        } else {
+                            raw_name
+                        }
+                    };
                     if !key_name.is_empty() {
-                        // Keep `Super` (`Logo`) active everywhere, but stop stealing `Alt`
-                        // chords while a fullscreen app/game is active so in-game `Alt+*`
-                        // hotkeys pass through cleanly.
-                        let allow_alt_mod = !state.core.has_active_fullscreen();
-                        let chord = KeyChord::new(
-                            KeyModifiers {
-                                mod_key: modifiers.logo || (allow_alt_mod && modifiers.alt),
-                                shift: modifiers.shift,
-                                ctrl: modifiers.ctrl,
-                            },
-                            key_name,
+                        let chord = Self::build_key_chord_from_xkb(
+                            modifiers,
+                            &key_name,
+                            state.core.has_active_fullscreen(),
                         );
                         let ctx = state.workflow_context();
-                        if let Some(actions) = state.workflow_registry.dispatch_key(&chord, &ctx) {
+                        if let Some(actions) = state
+                            .workflow_registry
+                            .dispatch_key_with_policy(&chord, &ctx, false, is_repeat)
+                        {
+                            matched_chord = Some(chord);
                             return FilterResult::Intercept(actions);
                         }
                     }
@@ -7052,15 +7368,39 @@ impl KylverState {
             },
         );
 
-        // Keep cached XKB layout snapshot in sync when native XKB options (e.g.
-        // `grp:win_space_toggle`) switch the active layout group directly.
-        let active_group = Layout(self.keyboard.modifier_state().serialized.layout_effective);
-        if self.xkb_runtime.sync_active_layout_from_xkb(active_group) {
+        // If a modifier required by an armed key-repeat chord was released (e.g. releasing `Mod`
+        // while holding `H` during `Mod+Shift+H` resize), disarm the repeat immediately.
+        if key_state == KeyState::Released
+            && let Some(ref repeat) = self.active_key_repeat
+        {
+            let mods = self.keyboard.modifier_state();
+            let req = repeat.chord.modifiers;
+            if (req.mod_key && !mods.logo && !mods.alt)
+                || (req.shift && !mods.shift)
+                || (req.ctrl && !mods.ctrl)
+            {
+                self.active_key_repeat = None;
+            }
+        }
+
+        // Keep cached XKB layout and locked modifier flags (`Caps Lock`, `Num Lock`) in sync so
+        // `kylver.osd` and `kylver-shell` immediately receive `compositor.changed`.
+        let mod_state = self.keyboard.modifier_state();
+        let next_locks = KeyboardLockState {
+            caps_lock: mod_state.caps_lock,
+            num_lock: mod_state.num_lock,
+        };
+        let locks_changed = self.keyboard_locks != next_locks;
+        if locks_changed {
+            self.keyboard_locks = next_locks;
+        }
+        let active_group = Layout(mod_state.serialized.layout_effective);
+        if self.xkb_runtime.sync_active_layout_from_xkb(active_group) || locks_changed {
             self.push_shell_state_snapshot();
         }
 
         if key_state == KeyState::Pressed && !suppress_idle_wake {
-            self.notify_user_activity(Instant::now());
+            self.notify_user_activity(now);
         }
 
         let intercepted_actions = match routing {
@@ -7078,7 +7418,7 @@ impl KylverState {
                 .current_focus()
                 .and_then(|f| f.wl_surface().and_then(|s| s.client()).map(|c| c.id()))
         {
-            self.record_input_serial(serial, client_id, Instant::now());
+            self.record_input_serial(serial, client_id, now);
         }
 
         if cancel_dnd {
@@ -7086,6 +7426,13 @@ impl KylverState {
         } else if let Some(win_id) = overview_close_window {
             let _ = self.close_window(win_id);
         } else if let Some(actions) = intercepted_actions {
+            if key_state == KeyState::Pressed
+                && !is_repeat
+                && let Some(chord) = matched_chord
+                && actions.iter().any(kylver_luau::action_is_repeatable)
+            {
+                self.arm_key_repeat(keycode, chord, now);
+            }
             for action in actions {
                 self.dispatch(action);
             }

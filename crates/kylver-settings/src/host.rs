@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use kylver_kit::ShellFonts;
 use kylver_luau::{
     BUILTIN_KEYBINDS, DEFAULT_RESIZE_STEP_PX, EnumOption, KeybindCategory, KeybindOverrides,
-    SettingFieldKind, SettingFieldSchema, default_keybinds_path, detect_conflicts,
-    format_key_chord, validate_chord,
+    LockscreenKeybindPolicy, SettingFieldKind, SettingFieldSchema, default_keybinds_path,
+    detect_conflicts, format_key_chord, validate_chord,
 };
 use kylver_protocol::ipc::{
     BarAction, CompositorSnapshot, ControlRequest, ControlResponse, DecorationCommand,
@@ -381,6 +381,9 @@ pub trait KylverSettingsHost: Send + Sync {
     /// Returns the active window resize step in logical pixels (`16..=160`).
     fn resize_step_px(&self) -> i32;
 
+    /// Returns the active lock-screen hardware keybind allowlist policy (`[lockscreen]`).
+    fn lockscreen_keybind_policy(&self) -> LockscreenKeybindPolicy;
+
     /// Validates and persists a chord override for `id` in `keybinds.toml`.
     ///
     /// # Errors
@@ -398,6 +401,12 @@ pub trait KylverSettingsHost: Send + Sync {
     /// # Errors
     /// Returns a human-readable error string if persistence fails.
     fn set_resize_step_px(&self, px: i32) -> Result<(), String>;
+
+    /// Persists the `[lockscreen]` hardware keybind allowlist policy in `keybinds.toml`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if persistence fails.
+    fn set_lockscreen_keybind_policy(&self, policy: LockscreenKeybindPolicy) -> Result<(), String>;
 
     /// Clears all overrides in `keybinds.toml`.
     ///
@@ -1242,6 +1251,10 @@ impl KylverSettingsHost for LiveSettingsHost {
             .unwrap_or(DEFAULT_RESIZE_STEP_PX)
     }
 
+    fn lockscreen_keybind_policy(&self) -> LockscreenKeybindPolicy {
+        self.load_keybind_overrides().lockscreen
+    }
+
     fn set_keybind(&self, id: &str, chord: &str) -> Result<(), String> {
         let parsed = validate_chord(chord).map_err(|err| err.to_string())?;
         let canonical = format_key_chord(&parsed);
@@ -1263,6 +1276,14 @@ impl KylverSettingsHost for LiveSettingsHost {
     fn set_resize_step_px(&self, px: i32) -> Result<(), String> {
         let mut overrides = self.load_keybind_overrides();
         overrides.resize_step_px = Some(px);
+        self.save_keybind_overrides(&overrides)?;
+        let _ = self.reload_workflows();
+        Ok(())
+    }
+
+    fn set_lockscreen_keybind_policy(&self, policy: LockscreenKeybindPolicy) -> Result<(), String> {
+        let mut overrides = self.load_keybind_overrides();
+        overrides.lockscreen = policy;
         self.save_keybind_overrides(&overrides)?;
         let _ = self.reload_workflows();
         Ok(())
@@ -2351,6 +2372,14 @@ impl KylverSettingsHost for InMemorySettingsHost {
         g.keybinds.resize_step_px.unwrap_or(DEFAULT_RESIZE_STEP_PX)
     }
 
+    fn lockscreen_keybind_policy(&self) -> LockscreenKeybindPolicy {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.keybinds.lockscreen
+    }
+
     fn set_keybind(&self, id: &str, chord: &str) -> Result<(), String> {
         let parsed = validate_chord(chord).map_err(|err| err.to_string())?;
         let canonical = format_key_chord(&parsed);
@@ -2377,6 +2406,15 @@ impl KylverSettingsHost for InMemorySettingsHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.keybinds.resize_step_px = Some(px);
+        Ok(())
+    }
+
+    fn set_lockscreen_keybind_policy(&self, policy: LockscreenKeybindPolicy) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.keybinds.lockscreen = policy;
         Ok(())
     }
 
