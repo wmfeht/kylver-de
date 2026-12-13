@@ -157,7 +157,11 @@ use crate::{
     output_registry::{ManagedOutput, OutputRegistry},
     perf::PerfMonitor,
     rune_surface::{RuneSurfaceRecord, RuneSurfaceState},
-    security_context::can_view_privileged_desktop,
+    security_context::{
+        GuardedSecurityContextSource, MAX_SECURITY_CONTEXT_LISTENERS,
+        MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT, SecurityContextRegistry,
+        can_view_privileged_desktop,
+    },
     session_lock::SessionLockRuntime,
     shell_protocol::{ShellPanelRecord, ShellProtocolState, panel_layer_rank},
     shell_supervisor::{ShellOwnershipMode, SupervisorStatus},
@@ -283,6 +287,14 @@ pub const MAX_ACTIVATION_TOKEN_AGE: Duration = Duration::from_secs(10);
 /// Maximum number of live `xdg_activation_v1` tokens retained concurrently so a malicious client
 /// cannot exhaust compositor memory via token spam.
 pub const MAX_ACTIVATION_TOKENS: usize = 128;
+
+/// Maximum number of live `xdg_activation_v1` tokens retained concurrently for any single
+/// non-shell Wayland client.
+pub const MAX_ACTIVATION_TOKENS_PER_CLIENT: usize = 16;
+
+/// Sub-cap on untrusted client tokens within [`MAX_ACTIVATION_TOKENS`] so a coordinated flood of
+/// untrusted tokens never starves focused regular clients, trusted shell, or compositor launches.
+const MAX_UNTRUSTED_ACTIVATION_TOKENS: usize = MAX_ACTIVATION_TOKENS / 2;
 
 /// Maximum number of recent seat input press serials retained for `xdg_activation_v1` validation.
 const MAX_RECENT_INPUT_SERIALS: usize = 32;
@@ -615,13 +627,16 @@ pub struct KylverState {
     pub fractional_scale_state: FractionalScaleManagerState,
     /// `xdg_activation_v1` global state (focus/link activation across apps).
     pub xdg_activation_state: XdgActivationState,
-    /// Bounded ring buffer of recent seat input press serials (`(serial, timestamp)`) used to
-    /// validate `xdg_activation_v1` tokens created by regular/sandboxed clients.
-    recent_input_serials: VecDeque<(Serial, Instant)>,
+    /// Bounded ring buffer of recent seat input press serials (`(serial, client_id, timestamp)`)
+    /// actually delivered to clients, used to validate `xdg_activation_v1` tokens.
+    recent_input_serials: VecDeque<(Serial, ClientId, Instant)>,
     /// `wp_security_context_v1` global state (gated to non-sandboxed clients).
     pub security_context_state: SecurityContextState,
-    /// Queued `wp_security_context_v1` listener sources awaiting registration on the backend loop.
-    pending_security_contexts: Vec<(SecurityContextListenerSource, SecurityContext)>,
+    /// Shared RAII accounting registry bounding live `wp_security_context_v1` listeners.
+    pub security_context_registry: SecurityContextRegistry,
+    /// Queued error-isolated `wp_security_context_v1` listener sources awaiting registration on
+    /// the backend loop.
+    pending_security_contexts: Vec<GuardedSecurityContextSource>,
     /// `wp_cursor_shape_manager_v1` global state.
     pub cursor_shape_state: CursorShapeManagerState,
     /// `zwp_relative_pointer_manager_v1` global state (raw mouse deltas for FPS/3D games).
@@ -1032,6 +1047,7 @@ impl KylverState {
             xdg_activation_state,
             recent_input_serials: VecDeque::with_capacity(MAX_RECENT_INPUT_SERIALS),
             security_context_state,
+            security_context_registry: SecurityContextRegistry::new(),
             pending_security_contexts: Vec::new(),
             cursor_shape_state,
             relative_pointer_state,
@@ -1240,36 +1256,68 @@ impl KylverState {
     }
 
     /// Queues a `wp_security_context_v1` listener source created by a non-sandboxed Wayland client
-    /// for registration on the active backend event loop.
+    /// for registration on the active backend event loop, enforcing global and per-client caps.
     pub(crate) fn queue_security_context(
         &mut self,
         source: SecurityContextListenerSource,
         context: SecurityContext,
     ) {
-        self.pending_security_contexts.push((source, context));
+        let Some(slot) = self
+            .security_context_registry
+            .try_acquire(context.creator_client_id.clone())
+        else {
+            warn!(
+                sandbox_engine = ?context.sandbox_engine,
+                app_id = ?context.app_id,
+                instance_id = ?context.instance_id,
+                creator_client_id = ?context.creator_client_id,
+                total_active = self.security_context_registry.active_count(),
+                client_active = self
+                    .security_context_registry
+                    .client_count(&context.creator_client_id),
+                max_total = MAX_SECURITY_CONTEXT_LISTENERS,
+                max_per_client = MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT,
+                "rejecting wp_security_context_v1 listener: cap exceeded"
+            );
+            drop(source);
+            return;
+        };
+        debug!(
+            sandbox_engine = ?context.sandbox_engine,
+            app_id = ?context.app_id,
+            instance_id = ?context.instance_id,
+            creator_client_id = ?context.creator_client_id,
+            "queued wp_security_context_v1 listener"
+        );
+        self.pending_security_contexts
+            .push(GuardedSecurityContextSource::new(source, context, slot));
     }
 
-    /// Drains all queued `wp_security_context_v1` listener sources so the active backend (`drm`,
-    /// `nested`, or `headless`) can register them and accept sandboxed clients.
-    pub fn take_pending_security_contexts(
-        &mut self,
-    ) -> Vec<(SecurityContextListenerSource, SecurityContext)> {
+    /// Drains all queued error-isolated `wp_security_context_v1` listener sources so the active
+    /// backend (`drm`, `nested`, or `headless`) can register them and accept sandboxed clients.
+    pub fn take_pending_security_contexts(&mut self) -> Vec<GuardedSecurityContextSource> {
         std::mem::take(&mut self.pending_security_contexts)
     }
 
-    /// Records a user-initiated input press serial (pointer button press, key press, or touch
-    /// down) into the bounded ring buffer checked by `xdg_activation_v1`.
-    pub(crate) fn record_input_serial(&mut self, serial: Serial, now: Instant) {
+    /// Records a user-initiated input press serial actually delivered to `client_id` into the
+    /// bounded ring buffer checked by `xdg_activation_v1`.
+    pub(crate) fn record_input_serial(
+        &mut self,
+        serial: Serial,
+        client_id: ClientId,
+        now: Instant,
+    ) {
         self.prune_expired_input_serials(now);
         while self.recent_input_serials.len() >= MAX_RECENT_INPUT_SERIALS {
             let _ = self.recent_input_serials.pop_front();
         }
-        self.recent_input_serials.push_back((serial, now));
+        self.recent_input_serials
+            .push_back((serial, client_id, now));
     }
 
     fn prune_expired_input_serials(&mut self, now: Instant) {
-        while let Some(&(_, ts)) = self.recent_input_serials.front() {
-            if now.saturating_duration_since(ts) > MAX_ACTIVATION_TOKEN_AGE {
+        while let Some((_, _, ts)) = self.recent_input_serials.front() {
+            if now.saturating_duration_since(*ts) > MAX_ACTIVATION_TOKEN_AGE {
                 let _ = self.recent_input_serials.pop_front();
             } else {
                 break;
@@ -1277,12 +1325,14 @@ impl KylverState {
         }
     }
 
-    fn is_recent_input_serial(&self, serial: Serial, now: Instant) -> bool {
+    fn is_recent_input_serial(&self, serial: Serial, client_id: &ClientId, now: Instant) -> bool {
         self.recent_input_serials
             .iter()
             .rev()
-            .any(|&(recorded, ts)| {
-                recorded == serial && now.saturating_duration_since(ts) <= MAX_ACTIVATION_TOKEN_AGE
+            .any(|(recorded, owner, ts)| {
+                *recorded == serial
+                    && owner == client_id
+                    && now.saturating_duration_since(*ts) <= MAX_ACTIVATION_TOKEN_AGE
             })
     }
 
@@ -1331,31 +1381,49 @@ impl KylverState {
             {
                 return false;
             }
-            if let Some(&surf_win_id) = self.surface_to_window.get(&req_surface.id())
-                && self.core.focused_window() == Some(surf_win_id)
-            {
-                return true;
-            }
             return client_matches_focus(&surf_client);
         }
 
         data.client_id.as_ref().is_some_and(client_matches_focus)
     }
 
+    fn token_is_trusted(data: &XdgActivationTokenData) -> bool {
+        data.user_data
+            .get::<ActivationTokenVerdict>()
+            .is_some_and(|v| v.trusted)
+    }
+
+    fn token_is_untrusted_client(data: &XdgActivationTokenData) -> bool {
+        data.client_id.is_some() && !Self::token_is_trusted(data)
+    }
+
+    fn oldest_token_matching(
+        &self,
+        pred: impl Fn(&XdgActivationTokenData) -> bool,
+    ) -> Option<XdgActivationToken> {
+        self.xdg_activation_state
+            .tokens()
+            .filter(|(_, d)| pred(d))
+            .min_by_key(|(_, d)| d.timestamp)
+            .map(|(tok, _)| tok.clone())
+    }
+
     /// Mints a compositor-owned external `xdg_activation_v1` token (`client_id: None`) for newly
     /// spawned processes so user-initiated app launches focus cleanly, while respecting
-    /// [`MAX_ACTIVATION_TOKENS`].
+    /// [`MAX_ACTIVATION_TOKENS`] via strict priority eviction (untrusted client -> non-external
+    /// client -> external).
     pub fn mint_external_activation_token(&mut self, app_id: Option<String>) -> String {
         self.xdg_activation_state
             .retain_tokens(|_, d| d.timestamp.elapsed() <= MAX_ACTIVATION_TOKEN_AGE);
-        if self.xdg_activation_state.tokens().count() >= MAX_ACTIVATION_TOKENS {
-            let oldest = self
-                .xdg_activation_state
-                .tokens()
-                .min_by_key(|(_, d)| d.timestamp)
-                .map(|(tok, _)| tok.clone());
-            if let Some(evict) = oldest {
+        while self.xdg_activation_state.tokens().count() >= MAX_ACTIVATION_TOKENS {
+            let evict = self
+                .oldest_token_matching(Self::token_is_untrusted_client)
+                .or_else(|| self.oldest_token_matching(|d| d.client_id.is_some()))
+                .or_else(|| self.oldest_token_matching(|_| true));
+            if let Some(evict) = evict {
                 self.xdg_activation_state.remove_token(&evict);
+            } else {
+                break;
             }
         }
         let data = XdgActivationTokenData {
@@ -3166,6 +3234,8 @@ impl KylverState {
                     cmd.env_remove("DISPLAY");
                 }
                 if let Err(err) = cmd.spawn() {
+                    self.xdg_activation_state
+                        .remove_token(&XdgActivationToken::from(activation_token));
                     warn!(cmd = %program, error = %err, "failed to spawn process");
                 }
             }
@@ -5028,9 +5098,6 @@ impl KylverState {
             pointer.frame(self);
             return;
         }
-        if state == ButtonState::Pressed {
-            self.record_input_serial(serial, Instant::now());
-        }
 
         let px = self.pointer_location.x as f32;
         let py = self.pointer_location.y as f32;
@@ -5187,6 +5254,13 @@ impl KylverState {
             }
         }
 
+        let target_client = (state == ButtonState::Pressed)
+            .then(|| {
+                self.pointer
+                    .current_focus()
+                    .and_then(|f| f.wl_surface().and_then(|s| s.client()).map(|c| c.id()))
+            })
+            .flatten();
         let was_dnd = self.dnd_active;
         let pointer = self.pointer.clone();
         pointer.button(
@@ -5199,6 +5273,9 @@ impl KylverState {
             },
         );
         pointer.frame(self);
+        if let Some(client_id) = target_client {
+            self.record_input_serial(serial, client_id, Instant::now());
+        }
 
         // Immediately snap normal pointer focus onto the drop target after a DnD release so hover
         // and subsequent clicks work without requiring extra mouse movement.
@@ -5372,8 +5449,12 @@ impl KylverState {
             && !cancel_dnd
             && overview_close_window.is_none()
             && intercepted_actions.is_none()
+            && let Some(client_id) = self
+                .keyboard
+                .current_focus()
+                .and_then(|f| f.wl_surface().and_then(|s| s.client()).map(|c| c.id()))
         {
-            self.record_input_serial(serial, Instant::now());
+            self.record_input_serial(serial, client_id, Instant::now());
         }
 
         if cancel_dnd {
@@ -5630,19 +5711,12 @@ impl KylverState {
                     }
                 }
             }
-            InputEvent::TouchDown { .. } => {
-                let now = Instant::now();
-                self.notify_user_activity(now);
-                if !self.core.is_locked() {
-                    let serial = SERIAL_COUNTER.next_serial();
-                    self.record_input_serial(serial, now);
-                }
-            }
             InputEvent::GesturePinchBegin { .. }
             | InputEvent::GesturePinchUpdate { .. }
             | InputEvent::GesturePinchEnd { .. }
             | InputEvent::GestureHoldBegin { .. }
             | InputEvent::GestureHoldEnd { .. }
+            | InputEvent::TouchDown { .. }
             | InputEvent::TouchMotion { .. }
             | InputEvent::TouchUp { .. }
             | InputEvent::TabletToolAxis { .. }
@@ -6759,48 +6833,82 @@ impl XdgActivationHandler for KylverState {
             .as_ref()
             .is_some_and(|cid| self.is_client_id_trusted_shell(cid));
 
-        if self.xdg_activation_state.tokens().count() >= MAX_ACTIVATION_TOKENS {
-            if is_trusted_shell {
-                let oldest_untrusted = self
-                    .xdg_activation_state
-                    .tokens()
-                    .filter(|(_, d)| {
-                        d.client_id.is_some()
-                            && !d
-                                .user_data
-                                .get::<ActivationTokenVerdict>()
-                                .is_some_and(|v| v.trusted)
-                    })
-                    .min_by_key(|(_, d)| d.timestamp)
-                    .map(|(tok, _)| tok.clone());
-                if let Some(evict) = oldest_untrusted {
-                    self.xdg_activation_state.remove_token(&evict);
-                } else {
-                    debug!(
-                        cap = MAX_ACTIVATION_TOKENS,
-                        "rejecting xdg_activation_v1 token: pool at capacity"
-                    );
-                    return false;
-                }
-            } else {
-                debug!(
-                    client_id = ?data.client_id,
-                    cap = MAX_ACTIVATION_TOKENS,
-                    "rejecting xdg_activation_v1 token: pool at capacity"
-                );
-                return false;
-            }
-        }
-
         let trusted = if is_trusted_shell {
             true
         } else {
             let serial_valid = data.serial.as_ref().is_some_and(|(serial, seat_res)| {
                 Seat::<Self>::from_resource(seat_res).is_some_and(|s| s == self.seat)
-                    && self.is_recent_input_serial(*serial, now)
+                    && data
+                        .client_id
+                        .as_ref()
+                        .is_some_and(|cid| self.is_recent_input_serial(*serial, cid, now))
             });
             serial_valid && self.is_requester_focused(&data)
         };
+
+        // Enforce per-client quota for non-shell clients before global pool checks, evicting
+        // only this same client's oldest token (preferring its oldest untrusted token).
+        if !is_trusted_shell && let Some(ref cid) = data.client_id {
+            let client_tokens = self
+                .xdg_activation_state
+                .tokens()
+                .filter(|(_, d)| d.client_id.as_ref() == Some(cid))
+                .count();
+            if client_tokens >= MAX_ACTIVATION_TOKENS_PER_CLIENT {
+                let evict = self
+                    .oldest_token_matching(|d| {
+                        d.client_id.as_ref() == Some(cid) && !Self::token_is_trusted(d)
+                    })
+                    .or_else(|| self.oldest_token_matching(|d| d.client_id.as_ref() == Some(cid)));
+                if let Some(evict) = evict {
+                    self.xdg_activation_state.remove_token(&evict);
+                }
+            }
+        }
+
+        if !trusted {
+            let untrusted_count = self
+                .xdg_activation_state
+                .tokens()
+                .filter(|(_, d)| Self::token_is_untrusted_client(d))
+                .count();
+            if untrusted_count >= MAX_UNTRUSTED_ACTIVATION_TOKENS
+                || self.xdg_activation_state.tokens().count() >= MAX_ACTIVATION_TOKENS
+            {
+                debug!(
+                    client_id = ?data.client_id,
+                    untrusted_count,
+                    total_count = self.xdg_activation_state.tokens().count(),
+                    cap = MAX_ACTIVATION_TOKENS,
+                    untrusted_cap = MAX_UNTRUSTED_ACTIVATION_TOKENS,
+                    "rejecting untrusted xdg_activation_v1 token: pool cap reached"
+                );
+                return false;
+            }
+        } else if self.xdg_activation_state.tokens().count() >= MAX_ACTIVATION_TOKENS {
+            let evict = if is_trusted_shell {
+                self.oldest_token_matching(Self::token_is_untrusted_client)
+                    .or_else(|| {
+                        self.oldest_token_matching(|d| {
+                            d.client_id
+                                .as_ref()
+                                .is_some_and(|cid| !self.is_client_id_trusted_shell(cid))
+                        })
+                    })
+            } else {
+                self.oldest_token_matching(Self::token_is_untrusted_client)
+            };
+            if let Some(evict) = evict {
+                self.xdg_activation_state.remove_token(&evict);
+            } else {
+                debug!(
+                    client_id = ?data.client_id,
+                    cap = MAX_ACTIVATION_TOKENS,
+                    "rejecting xdg_activation_v1 token: pool saturated with trusted/external tokens"
+                );
+                return false;
+            }
+        }
 
         data.user_data
             .insert_if_missing_threadsafe(|| ActivationTokenVerdict { trusted });
@@ -9245,8 +9353,9 @@ mod tests {
     #[test]
     fn input_serial_ring_bounds_capacity_and_spawn_mints_external_activation_token() {
         let display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
         let mut state = KylverState::new(
-            display.handle(),
+            dh.clone(),
             "kylver-serial-ring".to_owned(),
             Size::new(1280, 720),
             false,
@@ -9256,26 +9365,43 @@ mod tests {
         )
         .expect("init state");
 
-        // Pointer release must NOT record an activation serial; pointer press MUST.
+        let (srv_a, _cli_a) = UnixStream::pair().expect("pair a");
+        let client_a = dh
+            .insert_client(srv_a, Arc::new(ClientState::default()))
+            .expect("insert client a")
+            .id();
+        let (srv_b, _cli_b) = UnixStream::pair().expect("pair b");
+        let client_b = dh
+            .insert_client(srv_b, Arc::new(ClientState::default()))
+            .expect("insert client b")
+            .id();
+
+        // Pointer release and clicks on empty background (no pointer focus surface) must NOT
+        // record phantom activation serials.
         state.apply_pointer_button(0x110, ButtonState::Released, 1);
+        state.apply_pointer_button(0x110, ButtonState::Pressed, 2);
         assert!(
             state.recent_input_serials.is_empty(),
-            "button release must not record an activation serial"
+            "button release and empty-background clicks must not record activation serials"
         );
-        state.apply_pointer_button(0x110, ButtonState::Pressed, 2);
-        assert_eq!(state.recent_input_serials.len(), 1);
 
-        // Pushing more than MAX_RECENT_INPUT_SERIALS evicts oldest entries.
+        // Pushing more than MAX_RECENT_INPUT_SERIALS evicts oldest entries and binds each serial
+        // strictly to its owning ClientId.
         let now = Instant::now();
         let mut recorded = Vec::new();
         for _ in 0..(MAX_RECENT_INPUT_SERIALS + 8) {
             let s = SERIAL_COUNTER.next_serial();
-            state.record_input_serial(s, now);
+            state.record_input_serial(s, client_a.clone(), now);
             recorded.push(s);
         }
         assert_eq!(state.recent_input_serials.len(), MAX_RECENT_INPUT_SERIALS);
-        assert!(!state.is_recent_input_serial(recorded[0], now));
-        assert!(state.is_recent_input_serial(*recorded.last().expect("last"), now));
+        assert!(!state.is_recent_input_serial(recorded[0], &client_a, now));
+        let newest = *recorded.last().expect("last");
+        assert!(state.is_recent_input_serial(newest, &client_a, now));
+        assert!(
+            !state.is_recent_input_serial(newest, &client_b, now),
+            "serial delivered to client A must never validate for client B"
+        );
 
         // Expired serials older than MAX_ACTIVATION_TOKEN_AGE are rejected.
         let expired_serial = SERIAL_COUNTER.next_serial();
@@ -9285,8 +9411,8 @@ mod tests {
         state.recent_input_serials.clear();
         state
             .recent_input_serials
-            .push_back((expired_serial, stale_ts));
-        assert!(!state.is_recent_input_serial(expired_serial, Instant::now()));
+            .push_back((expired_serial, client_a.clone(), stale_ts));
+        assert!(!state.is_recent_input_serial(expired_serial, &client_a, Instant::now()));
 
         // Effect::SpawnProcess mints an external activation token (`client_id: None`).
         assert_eq!(state.xdg_activation_state.tokens().count(), 0);
@@ -9303,6 +9429,17 @@ mod tests {
         assert!(
             token_data.client_id.is_none(),
             "SpawnProcess activation token must be compositor-external (client_id: None)"
+        );
+
+        // Failed Effect::SpawnProcess must immediately remove its minted external token.
+        state.dispatch(Action::Spawn {
+            program: "/nonexistent/kylver-definitely-missing-binary".to_owned(),
+            args: Vec::new(),
+        });
+        assert_eq!(
+            state.xdg_activation_state.tokens().count(),
+            1,
+            "failed spawn must clean up its minted external activation token"
         );
     }
 
@@ -9503,7 +9640,7 @@ mod tests {
                               state: &mut KylverState,
                               cs: ClientState| {
             let (srv, cli) = UnixStream::pair().expect("pair");
-            let _server_client = dh.insert_client(srv, Arc::new(cs)).expect("insert client");
+            let server_client = dh.insert_client(srv, Arc::new(cs)).expect("insert client");
             let conn = Connection::from_socket(cli).expect("client conn");
             let mut q = conn.new_event_queue::<ActClient>();
             let qh = q.handle();
@@ -9519,7 +9656,7 @@ mod tests {
                 q.dispatch_pending(&mut c).expect("dispatch client");
                 let _ = conn.flush();
             }
-            (conn, q, c)
+            (server_client.id(), conn, q, c)
         };
 
         let pump = |display: &mut Display<KylverState>,
@@ -9547,11 +9684,11 @@ mod tests {
 
         // Connect Client A (regular, window 1 on ws 1), Client B (regular, window 2 on ws 2),
         // and Trusted Shell client.
-        let (conn_a, mut q_a, mut c_a) =
+        let (cid_a, conn_a, mut q_a, mut c_a) =
             connect_client(&mut dh, &mut display, &mut state, ClientState::default());
-        let (conn_b, mut q_b, mut c_b) =
+        let (_cid_b, conn_b, mut q_b, mut c_b) =
             connect_client(&mut dh, &mut display, &mut state, ClientState::default());
-        let (conn_sh, mut q_sh, mut c_sh) = connect_client(
+        let (_cid_sh, conn_sh, mut q_sh, mut c_sh) = connect_client(
             &mut dh,
             &mut display,
             &mut state,
@@ -9691,10 +9828,10 @@ mod tests {
             urgent: false,
         });
 
-        // 3. REJECT (unfocused Client B presenting a valid recent seat input serial):
+        // 3. REJECT (unfocused Client B presenting a valid recent seat input serial owned by A):
         //    must be rejected -> urgent, no focus steal.
         let fresh_serial = SERIAL_COUNTER.next_serial();
-        state.record_input_serial(fresh_serial, Instant::now());
+        state.record_input_serial(fresh_serial, cid_a.clone(), Instant::now());
         let tok_unfocused = c_b
             .activation
             .as_ref()
@@ -9725,6 +9862,81 @@ mod tests {
             id: w2,
             urgent: false,
         });
+
+        // 3b. REJECT (cross-client serial theft via pointer hover): even if pointer focus hovers
+        //     over Client B's surface while Client A owns `fresh_serial`, submitting Client A's
+        //     serial from Client B MUST still be rejected and marked urgent (never steal focus).
+        let w2_server_surf = state
+            .windows
+            .get(&w2)
+            .and_then(|w| match w {
+                ManagedWindow::Wayland(t) => Some(t.wl_surface().clone()),
+                ManagedWindow::X11(_) => None,
+            })
+            .expect("w2 server surface");
+        let pointer_handle = state.pointer.clone();
+        let hover_serial = SERIAL_COUNTER.next_serial();
+        pointer_handle.motion(
+            &mut state,
+            Some((FocusTarget::Wayland(w2_server_surf), (0.0, 0.0).into())),
+            &MotionEvent {
+                location: (10.0, 10.0).into(),
+                serial: hover_serial,
+                time: 10,
+            },
+        );
+        pointer_handle.frame(&mut state);
+        let tok_stolen = c_b
+            .activation
+            .as_ref()
+            .expect("act B")
+            .get_activation_token(&qh_b, ());
+        tok_stolen.set_serial(u32::from(fresh_serial), c_b.seat.as_ref().expect("seat B"));
+        tok_stolen.set_surface(&surf_b);
+        tok_stolen.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        let stolen_str = c_b.tokens.pop().expect("stolen-serial token");
+        let stolen_verdict = state
+            .xdg_activation_state
+            .data_for_token(&XdgActivationToken::from(stolen_str.clone()))
+            .and_then(|d| d.user_data.get::<ActivationTokenVerdict>())
+            .copied();
+        assert_eq!(
+            stolen_verdict,
+            Some(ActivationTokenVerdict { trusted: false }),
+            "hovered Client B submitting Client A's serial must receive trusted=false"
+        );
+        c_b.activation
+            .as_ref()
+            .expect("act B")
+            .activate(stolen_str, &surf_b);
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_b, &mut q_b, &mut c_b)],
+        );
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(state.core.focused_window(), Some(w1));
+        assert!(state.core.window(w2).expect("w2").urgent);
+        state.dispatch(Action::SetUrgent {
+            id: w2,
+            urgent: false,
+        });
+        // Clear pointer hover before proceeding.
+        pointer_handle.motion(
+            &mut state,
+            None,
+            &MotionEvent {
+                location: (0.0, 0.0).into(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time: 11,
+            },
+        );
+        pointer_handle.frame(&mut state);
 
         // 4. ACCEPT (focused Client A presenting a valid recent seat input serial):
         //    switches to ws 2 and focuses w2!
@@ -9878,10 +10090,18 @@ mod tests {
         assert_eq!(state.core.active_workspace(), 1);
         assert_eq!(state.core.focused_window(), Some(w1));
 
-        // 10. TOKEN CAP (`MAX_ACTIVATION_TOKENS = 128`): spamming client cannot exceed cap,
-        //     and trusted shell can still mint by evicting oldest untrusted token.
+        // 10. QUOTAS & ANTI-STARVATION:
+        //     (a) Single client spamming untrusted tokens is bounded to MAX_ACTIVATION_TOKENS_PER_CLIENT.
+        //     (b) Multi-client 128-token untrusted flood is bounded to MAX_UNTRUSTED_ACTIVATION_TOKENS
+        //         and NEVER evicts a SpawnProcess external token or starves focused Client A.
+        //     (c) Even when the full MAX_ACTIVATION_TOKENS (128) pool is saturated, focused Client A,
+        //         trusted shell, and mint_external_activation_token all evict oldest untrusted
+        //         tokens first while preserving the SpawnProcess external token.
         state.xdg_activation_state.retain_tokens(|_, _| false);
-        for _ in 0..(MAX_ACTIVATION_TOKENS + 10) {
+        let protected_ext = state.mint_external_activation_token(Some("org.kylver.App".to_owned()));
+
+        // (a) Single spamming client (Client B) capped at MAX_ACTIVATION_TOKENS_PER_CLIENT (16).
+        for _ in 0..(MAX_ACTIVATION_TOKENS_PER_CLIENT + 12) {
             let tok = c_b
                 .activation
                 .as_ref()
@@ -9896,8 +10116,134 @@ mod tests {
         );
         assert_eq!(
             state.xdg_activation_state.tokens().count(),
-            MAX_ACTIVATION_TOKENS,
-            "regular client token spam must be capped at MAX_ACTIVATION_TOKENS"
+            1 + MAX_ACTIVATION_TOKENS_PER_CLIENT,
+            "single regular client must be capped at MAX_ACTIVATION_TOKENS_PER_CLIENT plus external token"
+        );
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&XdgActivationToken::from(protected_ext.clone()))
+                .is_some(),
+            "single-client spam must never evict SpawnProcess external token"
+        );
+
+        // (b) 8 additional untrusted spamming clients x 16 = 128 more untrusted tokens ->
+        //     total untrusted tokens capped at MAX_UNTRUSTED_ACTIVATION_TOKENS (64).
+        let mut flood_clients = Vec::new();
+        for _ in 0..8 {
+            let (_, conn_f, mut q_f, mut c_f) =
+                connect_client(&mut dh, &mut display, &mut state, ClientState::default());
+            let qh_f = q_f.handle();
+            for _ in 0..MAX_ACTIVATION_TOKENS_PER_CLIENT {
+                let tok = c_f
+                    .activation
+                    .as_ref()
+                    .expect("act flood")
+                    .get_activation_token(&qh_f, ());
+                tok.commit();
+            }
+            pump(
+                &mut display,
+                &mut state,
+                &mut [(&conn_f, &mut q_f, &mut c_f)],
+            );
+            flood_clients.push((conn_f, q_f, c_f));
+        }
+        let untrusted_after_flood = state
+            .xdg_activation_state
+            .tokens()
+            .filter(|(_, d)| KylverState::token_is_untrusted_client(d))
+            .count();
+        assert_eq!(
+            untrusted_after_flood, MAX_UNTRUSTED_ACTIVATION_TOKENS,
+            "coordinated untrusted flood must be capped at MAX_UNTRUSTED_ACTIVATION_TOKENS"
+        );
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&XdgActivationToken::from(protected_ext.clone()))
+                .is_some(),
+            "coordinated 128-token untrusted flood must never evict SpawnProcess external token"
+        );
+
+        // (c) Saturate the remaining slots with trusted shell tokens so the pool hits 128,
+        //     then verify focused Client A with a valid serial AND trusted shell AND
+        //     mint_external_activation_token all succeed by evicting untrusted tokens first.
+        while state.xdg_activation_state.tokens().count() < MAX_ACTIVATION_TOKENS {
+            let tok = c_sh
+                .activation
+                .as_ref()
+                .expect("act shell")
+                .get_activation_token(&qh_sh, ());
+            tok.commit();
+            pump(
+                &mut display,
+                &mut state,
+                &mut [(&conn_sh, &mut q_sh, &mut c_sh)],
+            );
+        }
+        assert_eq!(
+            state.xdg_activation_state.tokens().count(),
+            MAX_ACTIVATION_TOKENS
+        );
+
+        let flood_serial_a = SERIAL_COUNTER.next_serial();
+        state.record_input_serial(flood_serial_a, cid_a.clone(), Instant::now());
+        let tok_focused_at_cap = c_a
+            .activation
+            .as_ref()
+            .expect("act A")
+            .get_activation_token(&qh_a, ());
+        tok_focused_at_cap.set_serial(
+            u32::from(flood_serial_a),
+            c_a.seat.as_ref().expect("seat A"),
+        );
+        tok_focused_at_cap.set_surface(&surf_a);
+        tok_focused_at_cap.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &mut [(&conn_a, &mut q_a, &mut c_a)],
+        );
+        let focused_cap_str = c_a.tokens.pop().expect("focused client A token at cap");
+        assert_eq!(
+            state.xdg_activation_state.tokens().count(),
+            MAX_ACTIVATION_TOKENS
+        );
+        assert_eq!(
+            state
+                .xdg_activation_state
+                .data_for_token(&XdgActivationToken::from(focused_cap_str))
+                .and_then(|d| d.user_data.get::<ActivationTokenVerdict>())
+                .copied(),
+            Some(ActivationTokenVerdict { trusted: true }),
+            "focused regular client must not be starved by untrusted flood at global cap"
+        );
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&XdgActivationToken::from(protected_ext.clone()))
+                .is_some(),
+            "focused client eviction must evict untrusted tokens before SpawnProcess external tokens"
+        );
+
+        let second_ext = state.mint_external_activation_token(Some("org.kylver.Second".to_owned()));
+        assert_eq!(
+            state.xdg_activation_state.tokens().count(),
+            MAX_ACTIVATION_TOKENS
+        );
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&XdgActivationToken::from(second_ext))
+                .is_some()
+        );
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&XdgActivationToken::from(protected_ext.clone()))
+                .is_some(),
+            "mint_external_activation_token must evict untrusted tokens before existing external tokens"
         );
 
         let tok_shell_at_cap = c_sh
@@ -9923,5 +10269,12 @@ mod tests {
                 .is_some(),
             "trusted shell token must evict oldest untrusted token when pool is saturated"
         );
+        assert!(
+            state
+                .xdg_activation_state
+                .data_for_token(&XdgActivationToken::from(protected_ext))
+                .is_some()
+        );
+        drop(flood_clients);
     }
 }

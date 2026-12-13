@@ -6,14 +6,20 @@
 //! `wp_security_context_manager_v1`, `kylver_shell_manager_v1`, screen capture, output
 //! management, gamma control, and session lock).
 
-use std::{os::unix::net::UnixStream, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    os::unix::net::UnixStream,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::Context;
 use smithay::{
     delegate_security_context,
     reexports::{
-        calloop::EventLoop,
-        wayland_server::{Client, DisplayHandle},
+        calloop::{self, EventLoop, EventSource, Poll, PostAction, Readiness, Token, TokenFactory},
+        wayland_server::{Client, DisplayHandle, backend::ClientId},
     },
     wayland::security_context::{
         SecurityContext, SecurityContextHandler, SecurityContextListenerSource,
@@ -22,6 +28,15 @@ use smithay::{
 use tracing::{debug, warn};
 
 use crate::state::{ClientState, KylverState, client_is_sandboxed};
+
+/// Maximum total number of concurrent `wp_security_context_v1` listeners (pending + active)
+/// permitted compositor-wide so a misbehaving client cannot exhaust file descriptors or epoll
+/// registrations.
+pub const MAX_SECURITY_CONTEXT_LISTENERS: usize = 64;
+
+/// Maximum number of concurrent `wp_security_context_v1` listeners (pending + active) permitted
+/// for a single creating Wayland client.
+pub const MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT: usize = 16;
 
 /// Returns `true` only when `client` is an authenticated, non-sandboxed `kylver-shell` peer
 /// allowed to see and bind `kylver_shell_manager_v1`.
@@ -39,6 +54,188 @@ pub fn can_view_trusted_shell(client: &Client) -> bool {
 #[must_use]
 pub fn can_view_privileged_desktop(client: &Client) -> bool {
     !client_is_sandboxed(client)
+}
+
+#[derive(Debug, Default)]
+struct SecurityContextAccounting {
+    total: usize,
+    per_client: HashMap<ClientId, usize>,
+}
+
+/// Shared RAII accounting registry bounding total and per-client live `wp_security_context_v1`
+/// listeners across pending queues and registered `calloop` sources.
+#[derive(Debug, Default, Clone)]
+pub struct SecurityContextRegistry {
+    accounting: Arc<Mutex<SecurityContextAccounting>>,
+}
+
+impl SecurityContextRegistry {
+    /// Creates an empty listener accounting registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reserves a listener slot for `creator_client_id`, returning an RAII guard on success or
+    /// `None` if either [`MAX_SECURITY_CONTEXT_LISTENERS`] or
+    /// [`MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT`] would be exceeded.
+    pub(crate) fn try_acquire(
+        &self,
+        creator_client_id: ClientId,
+    ) -> Option<SecurityContextSlotGuard> {
+        let mut guard = self
+            .accounting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let client_count = guard
+            .per_client
+            .get(&creator_client_id)
+            .copied()
+            .unwrap_or(0);
+        if guard.total >= MAX_SECURITY_CONTEXT_LISTENERS
+            || client_count >= MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT
+        {
+            return None;
+        }
+        guard.total += 1;
+        *guard
+            .per_client
+            .entry(creator_client_id.clone())
+            .or_insert(0) += 1;
+        Some(SecurityContextSlotGuard {
+            accounting: Arc::clone(&self.accounting),
+            creator_client_id,
+        })
+    }
+
+    /// Returns the total number of live (pending + active) security-context listeners.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.accounting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total
+    }
+
+    /// Returns the number of live (pending + active) security-context listeners created by
+    /// `client_id`.
+    #[must_use]
+    pub fn client_count(&self, client_id: &ClientId) -> usize {
+        self.accounting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .per_client
+            .get(client_id)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// RAII listener slot guard that automatically decrements global and per-client counters on drop
+/// (cap rejection, `insert_source` failure, `close_fd` HUP, listener I/O error, or shutdown).
+#[derive(Debug)]
+pub(crate) struct SecurityContextSlotGuard {
+    accounting: Arc<Mutex<SecurityContextAccounting>>,
+    creator_client_id: ClientId,
+}
+
+impl Drop for SecurityContextSlotGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .accounting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.total = guard.total.saturating_sub(1);
+        if let Some(count) = guard.per_client.get_mut(&self.creator_client_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.per_client.remove(&self.creator_client_id);
+            }
+        }
+    }
+}
+
+/// Error-isolated `calloop::EventSource` wrapper around [`SecurityContextListenerSource`] that
+/// holds an RAII slot reservation and converts any `accept()` / `close_fd` I/O error into
+/// `Ok(PostAction::Remove)` so a malformed or non-listening client FD can never crash or wedge
+/// any backend event loop (`drm`, `headless`, or `nested`).
+#[derive(Debug)]
+pub struct GuardedSecurityContextSource {
+    inner: SecurityContextListenerSource,
+    context: SecurityContext,
+    _slot: SecurityContextSlotGuard,
+}
+
+impl GuardedSecurityContextSource {
+    pub(crate) fn new(
+        inner: SecurityContextListenerSource,
+        context: SecurityContext,
+        slot: SecurityContextSlotGuard,
+    ) -> Self {
+        Self {
+            inner,
+            context,
+            _slot: slot,
+        }
+    }
+
+    /// Returns the [`SecurityContext`] metadata associated with this listener source.
+    #[must_use]
+    pub const fn context(&self) -> &SecurityContext {
+        &self.context
+    }
+}
+
+impl EventSource for GuardedSecurityContextSource {
+    type Event = UnixStream;
+    type Metadata = ();
+    type Ret = ();
+    type Error = Infallible;
+
+    fn process_events<F>(
+        &mut self,
+        readiness: Readiness,
+        token: Token,
+        callback: F,
+    ) -> Result<PostAction, Self::Error>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        match self.inner.process_events(readiness, token, callback) {
+            Ok(action) => Ok(action),
+            Err(err) => {
+                warn!(
+                    sandbox_engine = ?self.context.sandbox_engine,
+                    app_id = ?self.context.app_id,
+                    instance_id = ?self.context.instance_id,
+                    creator_client_id = ?self.context.creator_client_id,
+                    error = %err,
+                    "removing broken wp_security_context_v1 listener source after I/O error"
+                );
+                Ok(PostAction::Remove)
+            }
+        }
+    }
+
+    fn register(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.inner.register(poll, token_factory)
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.inner.reregister(poll, token_factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.inner.unregister(poll)
+    }
 }
 
 /// Inserts an accepted `wp_security_context_v1` peer socket into `display_handle` tagged with
@@ -73,7 +270,7 @@ pub fn accept_sandboxed_client(
     }
 }
 
-/// Lightweight non-blocking `calloop` host driving `wp_security_context_v1` listener sources in
+/// Lightweight non-blocking `calloop` host driving [`GuardedSecurityContextSource`] instances in
 /// backends whose main loop is not `calloop`-based (such as the `winit`-driven nested backend).
 pub struct SecurityContextHost {
     event_loop: EventLoop<'static, DisplayHandle>,
@@ -93,7 +290,8 @@ impl SecurityContextHost {
     /// Drains any queued `wp_security_context_v1` listener sources from `state` and registers
     /// them into this host's `calloop` loop.
     pub fn register_pending(&mut self, state: &mut KylverState) {
-        for (source, context) in state.take_pending_security_contexts() {
+        for source in state.take_pending_security_contexts() {
+            let context = source.context().clone();
             let cb_context = context.clone();
             if let Err(err) =
                 self.event_loop
@@ -135,13 +333,6 @@ impl SecurityContextHost {
 
 impl SecurityContextHandler for KylverState {
     fn context_created(&mut self, source: SecurityContextListenerSource, context: SecurityContext) {
-        debug!(
-            sandbox_engine = ?context.sandbox_engine,
-            app_id = ?context.app_id,
-            instance_id = ?context.instance_id,
-            creator_client_id = ?context.creator_client_id,
-            "queued wp_security_context_v1 listener"
-        );
         self.queue_security_context(source, context);
     }
 }
@@ -150,15 +341,128 @@ delegate_security_context!(KylverState);
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::net::UnixStream, sync::Arc};
-
-    use smithay::{
-        reexports::wayland_server::{Display, backend::ClientData},
-        wayland::security_context::SecurityContext,
+    use std::{
+        io::Write,
+        os::{
+            fd::AsFd,
+            unix::net::{UnixListener, UnixStream},
+        },
+        sync::Arc,
+        time::Duration,
     };
 
-    use super::{can_view_privileged_desktop, can_view_trusted_shell};
+    use kylver_core::Size;
+    use smithay::{
+        reexports::{
+            calloop::EventLoop,
+            wayland_server::{Display, DisplayHandle, backend::ClientData},
+        },
+        wayland::security_context::SecurityContext,
+    };
+    use wayland_client::{
+        Connection, Dispatch, EventQueue, QueueHandle,
+        protocol::wl_registry::{self, WlRegistry},
+    };
+    use wayland_protocols::wp::security_context::v1::client::{
+        wp_security_context_manager_v1::{self, WpSecurityContextManagerV1},
+        wp_security_context_v1::{self, WpSecurityContextV1},
+    };
+
+    use super::{
+        MAX_SECURITY_CONTEXT_LISTENERS, MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT,
+        SecurityContextHost, can_view_privileged_desktop, can_view_trusted_shell,
+    };
     use crate::state::{ClientState, KylverState};
+
+    #[derive(Default)]
+    struct SecMgrClient {
+        mgr: Option<WpSecurityContextManagerV1>,
+    }
+
+    impl Dispatch<WlRegistry, ()> for SecMgrClient {
+        fn event(
+            state: &mut Self,
+            registry: &WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+                && interface == "wp_security_context_manager_v1"
+            {
+                state.mgr = Some(registry.bind::<WpSecurityContextManagerV1, _, _>(
+                    name,
+                    version.min(1),
+                    qh,
+                    (),
+                ));
+            }
+        }
+    }
+    impl Dispatch<WpSecurityContextManagerV1, ()> for SecMgrClient {
+        fn event(
+            _: &mut Self,
+            _: &WpSecurityContextManagerV1,
+            _: wp_security_context_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<WpSecurityContextV1, ()> for SecMgrClient {
+        fn event(
+            _: &mut Self,
+            _: &WpSecurityContextV1,
+            _: wp_security_context_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    fn connect_sec_client(
+        dh: &mut DisplayHandle,
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+    ) -> (Connection, EventQueue<SecMgrClient>, SecMgrClient) {
+        let (srv, cli) = UnixStream::pair().expect("pair");
+        let _ = dh
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(cli).expect("conn");
+        let mut q = conn.new_event_queue::<SecMgrClient>();
+        let qh = q.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut c = SecMgrClient::default();
+        pump_sec(display, state, &conn, &mut q, &mut c);
+        (conn, q, c)
+    }
+
+    fn pump_sec(
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+        conn: &Connection,
+        q: &mut EventQueue<SecMgrClient>,
+        c: &mut SecMgrClient,
+    ) {
+        for _ in 0..4 {
+            let _ = conn.flush();
+            display.dispatch_clients(state).expect("dispatch");
+            display.flush_clients().expect("flush");
+            if let Some(guard) = q.prepare_read() {
+                let _ = guard.read();
+            }
+            q.dispatch_pending(c).expect("dispatch pending");
+            let _ = conn.flush();
+        }
+    }
 
     #[test]
     fn global_visibility_predicates_enforce_fail_closed_tiers() {
@@ -225,5 +529,172 @@ mod tests {
         assert!(!can_view_privileged_desktop(&other_client));
 
         let _ = display.flush_clients();
+    }
+
+    #[test]
+    fn guarded_security_context_source_removes_non_listening_fd_without_crashing_calloop() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = KylverState::new(
+            dh.clone(),
+            "kylver-sec-broken-fd".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let (conn, mut q, mut c) = connect_sec_client(&mut dh, &mut display, &mut state);
+        let qh = q.handle();
+        let mgr = c.mgr.as_ref().expect("wp_security_context_manager_v1");
+
+        // Pass a connected (non-listening) socket as `listen_fd` and make it readable so
+        // `accept()` fails with EINVAL inside `process_events`.
+        let (bad_listen_fd, mut trigger_peer) = UnixStream::pair().expect("bad listen pair");
+        let (close_read, _close_write) = UnixStream::pair().expect("close_fd pair");
+        let ctx = mgr.create_listener(bad_listen_fd.as_fd(), close_read.as_fd(), &qh, ());
+        ctx.set_sandbox_engine("malicious".to_owned());
+        ctx.commit();
+        ctx.destroy();
+        pump_sec(&mut display, &mut state, &conn, &mut q, &mut c);
+        drop(bad_listen_fd);
+        drop(close_read);
+
+        assert_eq!(state.security_context_registry.active_count(), 1);
+        let mut sources = state.take_pending_security_contexts();
+        assert_eq!(sources.len(), 1);
+        let guarded = sources.pop().expect("guarded source");
+
+        let mut event_loop: EventLoop<'static, ()> =
+            EventLoop::try_new().expect("calloop event loop");
+        event_loop
+            .handle()
+            .insert_source(guarded, |_stream, &mut (), &mut ()| {})
+            .expect("insert guarded source");
+
+        // Trigger readability on the non-listening FD so `accept()` errors.
+        trigger_peer.write_all(b"x").expect("write trigger byte");
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut ())
+            .expect("calloop dispatch must NOT fail on broken security-context listen_fd");
+
+        // Source must have been removed and its RAII accounting slot reclaimed.
+        assert_eq!(
+            state.security_context_registry.active_count(),
+            0,
+            "broken listener must be unregistered and its accounting slot reclaimed"
+        );
+    }
+
+    #[test]
+    fn security_context_caps_enforce_per_client_and_global_limits_and_reclaim_on_close_fd() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = KylverState::new(
+            dh.clone(),
+            "kylver-sec-caps".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        let mut host = SecurityContextHost::new().expect("SecurityContextHost");
+
+        // 1. Single client hits MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT (16); 17th is dropped.
+        let (conn1, mut q1, mut c1) = connect_sec_client(&mut dh, &mut display, &mut state);
+        let qh1 = q1.handle();
+        let mut close_writers_c1 = Vec::new();
+        for idx in 0..(MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT + 3) {
+            let sock = tmp.path().join(format!("c1-{idx}.sock"));
+            let listener = UnixListener::bind(&sock).expect("bind listener");
+            let (close_r, close_w) = UnixStream::pair().expect("close pair");
+            let ctx = c1.mgr.as_ref().expect("mgr").create_listener(
+                listener.as_fd(),
+                close_r.as_fd(),
+                &qh1,
+                (),
+            );
+            ctx.commit();
+            ctx.destroy();
+            close_writers_c1.push((sock, close_w));
+        }
+        pump_sec(&mut display, &mut state, &conn1, &mut q1, &mut c1);
+        host.poll(&mut state, &dh);
+        assert_eq!(
+            state.security_context_registry.active_count(),
+            MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT
+        );
+
+        // 2. Dropping one `close_fd` write end causes HUP -> PostAction::Remove -> slot reclaimed
+        //    and subsequent connects to that socket path fail.
+        let (closed_sock, closed_writer) = close_writers_c1.remove(0);
+        drop(closed_writer);
+        for _ in 0..5 {
+            host.poll(&mut state, &dh);
+            if state.security_context_registry.active_count()
+                == MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT - 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            state.security_context_registry.active_count(),
+            MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT - 1,
+            "closing close_fd must unregister listener and reclaim its slot"
+        );
+        assert!(
+            UnixStream::connect(&closed_sock).is_err(),
+            "connecting to closed security-context listener socket must fail after close_fd HUP"
+        );
+
+        // Clean up client 1's remaining listeners so we can cleanly test global cap across 5 clients.
+        drop(close_writers_c1);
+        for _ in 0..5 {
+            host.poll(&mut state, &dh);
+            if state.security_context_registry.active_count() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(state.security_context_registry.active_count(), 0);
+
+        // 3. Global cap (64) across 5 clients (each requesting 16 = 80 total -> capped at 64).
+        let mut all_writers = Vec::new();
+        for client_idx in 0..5 {
+            let (conn, mut q, mut c) = connect_sec_client(&mut dh, &mut display, &mut state);
+            let qh = q.handle();
+            for j in 0..MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT {
+                let sock = tmp.path().join(format!("g-{client_idx}-{j}.sock"));
+                let listener = UnixListener::bind(&sock).expect("bind listener");
+                let (close_r, close_w) = UnixStream::pair().expect("close pair");
+                let ctx = c.mgr.as_ref().expect("mgr").create_listener(
+                    listener.as_fd(),
+                    close_r.as_fd(),
+                    &qh,
+                    (),
+                );
+                ctx.commit();
+                ctx.destroy();
+                all_writers.push(close_w);
+            }
+            pump_sec(&mut display, &mut state, &conn, &mut q, &mut c);
+            host.poll(&mut state, &dh);
+        }
+        assert_eq!(
+            state.security_context_registry.active_count(),
+            MAX_SECURITY_CONTEXT_LISTENERS,
+            "total active listeners must never exceed MAX_SECURITY_CONTEXT_LISTENERS"
+        );
+
+        // Dropping host reclaims all remaining slots via RAII Drop.
+        drop(host);
+        drop(all_writers);
+        assert_eq!(state.security_context_registry.active_count(), 0);
     }
 }

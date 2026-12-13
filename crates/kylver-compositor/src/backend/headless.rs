@@ -1034,7 +1034,8 @@ fn register_pending_security_contexts(
     loop_handle: &LoopHandle<'static, LoopData>,
     state: &mut KylverState,
 ) {
-    for (source, context) in state.take_pending_security_contexts() {
+    for source in state.take_pending_security_contexts() {
+        let context = source.context().clone();
         let cb_context = context.clone();
         if let Err(err) = loop_handle.insert_source(source, move |stream, &mut (), data| {
             let _ = accept_sandboxed_client(&data.display.handle(), stream, &cb_context);

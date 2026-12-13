@@ -4142,8 +4142,9 @@ fn register_pending_syncobj_sources(rt: &mut DrmRuntime) {
 
 fn register_pending_security_contexts(rt: &mut DrmRuntime) {
     let pending = rt.state.take_pending_security_contexts();
-    for (source, context) in pending {
+    for source in pending {
         let handle = rt.loop_handle.clone();
+        let context = source.context().clone();
         let cb_context = context.clone();
         if let Err(err) = handle.insert_source(source, move |stream, &mut (), rt| {
             let _ = accept_sandboxed_client(&rt.display_handle, stream, &cb_context);

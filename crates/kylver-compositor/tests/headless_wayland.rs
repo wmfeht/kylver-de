@@ -2888,8 +2888,23 @@ fn security_context_isolates_sandboxed_client_from_privileged_globals() {
     toplevel.destroy();
     xdg_surface.destroy();
     surface.destroy();
-    drop(close_write);
     let _ = sbx_queue.roundtrip(&mut sbx_client);
+
+    // Dropping `close_fd` write end signals HUP to the compositor's `GuardedSecurityContextSource`,
+    // unregistering and closing the listener socket so new connections fail.
+    drop(close_write);
+    let close_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if UnixStream::connect(&sbx_sock_path).is_err() {
+            break;
+        }
+        assert!(
+            Instant::now() < close_deadline,
+            "security-context listener socket must close after close_fd HUP"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
     harness
         .handle
         .stop()
