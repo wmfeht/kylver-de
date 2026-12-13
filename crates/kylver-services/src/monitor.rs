@@ -2144,43 +2144,39 @@ impl MonitorBrightnessService {
             return false;
         }
         let now = Instant::now();
-        let (stale_connectors, rt) = {
-            let mut guard = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.offline || !self.inner.active.load(Ordering::Acquire) {
-                return false;
-            }
-            let ttl = guard.cache_ttl;
-            let holdoff = guard.write_holdoff;
-            let stale: Vec<String> = guard
-                .entries
-                .iter()
-                .filter(|(conn, entry)| {
-                    !guard.in_flight_refreshes.contains(*conn)
-                        && is_entry_stale(entry, now, ttl, holdoff)
-                })
-                .map(|(conn, _)| conn.clone())
-                .collect();
-            if stale.is_empty() {
-                return false;
-            }
-            let Some(rt) = guard
-                .runtime_handle
-                .clone()
-                .or_else(|| tokio::runtime::Handle::try_current().ok())
-            else {
-                return false;
-            };
-            for conn in &stale {
-                guard.in_flight_refreshes.insert(conn.clone());
-            }
-            (stale, rt)
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.offline || !self.inner.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let ttl = guard.cache_ttl;
+        let holdoff = guard.write_holdoff;
+        let stale: Vec<String> = guard
+            .entries
+            .iter()
+            .filter(|(conn, entry)| {
+                !guard.in_flight_refreshes.contains(*conn)
+                    && is_entry_stale(entry, now, ttl, holdoff)
+            })
+            .map(|(conn, _)| conn.clone())
+            .collect();
+        if stale.is_empty() {
+            return false;
+        }
+        let Some(rt) = guard
+            .runtime_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return false;
         };
-
-        self.spawn_refresh_connectors(stale_connectors, rt);
+        for conn in &stale {
+            guard.in_flight_refreshes.insert(conn.clone());
+        }
+        self.spawn_refresh_connectors_locked(&mut guard, stale, rt);
         true
     }
 
@@ -2196,43 +2192,44 @@ impl MonitorBrightnessService {
             return false;
         }
         let now = Instant::now();
-        let (target, rt) = {
-            let mut guard = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.offline
-                || !self.inner.active.load(Ordering::Acquire)
-                || guard.in_flight_refreshes.contains(trimmed)
-            {
-                return false;
-            }
-            let ttl = guard.cache_ttl;
-            let holdoff = guard.write_holdoff;
-            let Some(entry) = guard.entries.get(trimmed) else {
-                return false;
-            };
-            if !is_entry_stale(entry, now, ttl, holdoff) {
-                return false;
-            }
-            let Some(rt) = guard
-                .runtime_handle
-                .clone()
-                .or_else(|| tokio::runtime::Handle::try_current().ok())
-            else {
-                return false;
-            };
-            let conn = trimmed.to_owned();
-            guard.in_flight_refreshes.insert(conn.clone());
-            (conn, rt)
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.offline
+            || !self.inner.active.load(Ordering::Acquire)
+            || guard.in_flight_refreshes.contains(trimmed)
+        {
+            return false;
+        }
+        let ttl = guard.cache_ttl;
+        let holdoff = guard.write_holdoff;
+        let Some(entry) = guard.entries.get(trimmed) else {
+            return false;
         };
-
-        self.spawn_refresh_connectors(vec![target], rt);
+        if !is_entry_stale(entry, now, ttl, holdoff) {
+            return false;
+        }
+        let Some(rt) = guard
+            .runtime_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return false;
+        };
+        let conn = trimmed.to_owned();
+        guard.in_flight_refreshes.insert(conn.clone());
+        self.spawn_refresh_connectors_locked(&mut guard, vec![conn], rt);
         true
     }
 
-    fn spawn_refresh_connectors(&self, connectors: Vec<String>, rt: tokio::runtime::Handle) {
+    fn spawn_refresh_connectors_locked(
+        &self,
+        guard: &mut ServiceState,
+        connectors: Vec<String>,
+        rt: tokio::runtime::Handle,
+    ) {
         let flight_set: BTreeSet<String> = connectors.iter().cloned().collect();
         let service = self.clone();
         let handle = rt.spawn(async move {
@@ -2249,11 +2246,6 @@ impl MonitorBrightnessService {
             }
         });
 
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.refresh_tasks.retain(|h| !h.is_finished());
         guard.refresh_tasks.push(handle);
     }
@@ -4341,6 +4333,104 @@ Display 2
         assert_eq!(transport.get_calls(), vec![7, 7, 7, 9]);
 
         service.stop();
+    }
+
+    #[tokio::test]
+    async fn stop_aborts_in_flight_slow_on_demand_refresh_cleanly() {
+        let drm_dir = TempDir::new().expect("drm tempdir");
+        let bl_dir = TempDir::new().expect("bl tempdir");
+        fs::create_dir_all(drm_dir.path().join("card0-DP-1/ddc/i2c-7")).expect("mkdir DP-1");
+
+        let slow_transport = Arc::new(
+            InMemoryDdcTransport::new()
+                .with_bus(7, 88)
+                .with_get_delay(Duration::from_millis(80)),
+        );
+        let service = MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            slow_transport.clone(),
+            Duration::from_millis(40),
+            DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(10),
+            Some(tokio::runtime::Handle::current()),
+        );
+
+        service.set_connector_info(DisplayBrightnessInfo {
+            connector: "DP-1".to_owned(),
+            available: true,
+            percent: 50,
+            backend: BrightnessBackend::DdcCi { bus: 7 },
+        });
+        service.invalidate_cache(Some("DP-1"));
+
+        assert!(service.request_refresh_if_stale());
+        assert!(
+            !service.request_refresh_if_stale(),
+            "duplicate request while slow refresh is in flight must coalesce"
+        );
+        {
+            let guard = service
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(guard.refresh_tasks.len(), 1);
+            assert!(guard.in_flight_refreshes.contains("DP-1"));
+        }
+
+        // Wait until the spawned refresh task has entered `get_brightness` and is suspended.
+        let started_deadline = Instant::now() + Duration::from_secs(1);
+        while slow_transport.get_calls().is_empty() && Instant::now() < started_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            slow_transport.get_calls(),
+            vec![7],
+            "slow refresh must be genuinely in flight before stop()"
+        );
+
+        let stop_started = Instant::now();
+        service.stop();
+        assert!(stop_started.elapsed() < Duration::from_millis(100));
+
+        // Sleep past the 80ms transport delay to prove the aborted task never completes or
+        // overwrites the cached brightness.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        {
+            let guard = service
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                guard.refresh_tasks.is_empty(),
+                "stop() must drain and abort all refresh tasks"
+            );
+            assert!(
+                guard.in_flight_refreshes.is_empty(),
+                "stop() must leave in_flight_refreshes empty"
+            );
+        }
+        assert_eq!(
+            service.get_cached("DP-1").map(|i| i.percent),
+            Some(50),
+            "aborted slow refresh must not overwrite cached brightness"
+        );
+
+        // Post-stop refresh requests are rejected and leave tracking state empty.
+        assert!(!service.request_refresh_if_stale());
+        assert!(!service.request_connector_refresh_if_stale("DP-1"));
+        {
+            let guard = service
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(guard.refresh_tasks.is_empty());
+            assert!(guard.in_flight_refreshes.is_empty());
+        }
     }
 
     #[test]
