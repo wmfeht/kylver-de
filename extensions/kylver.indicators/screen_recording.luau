@@ -1,0 +1,250 @@
+--!strict
+-- kylver.indicators/screen_recording.luau
+-- Transient Screen Recording indicator wired to native `shell.capture` and `shell.pipewire`.
+-- Overlays urgent recording glyph on a reactive mic-level pulsing `ui.dot`.
+
+export type RenderCtx = {
+	vertical: boolean,
+	reduce_motion: boolean,
+}
+
+export type SubState = {
+	active: boolean,
+	mic_active: boolean,
+	mic_level: number, -- normalized 0..1 over -45..-15 dBFS
+	mic_dbfs: number,
+}
+
+local DBFS_MIN = -45.0
+local DBFS_MAX = -15.0
+
+local M = {
+	id = "screen_recording",
+	glyph = "󰻂",
+	urgent = true,
+	reveal_when_inactive = false,
+	clickable = true,
+}
+
+local function normalize_dbfs(dbfs: number): number
+	return math.clamp((dbfs - DBFS_MIN) / (DBFS_MAX - DBFS_MIN), 0, 1)
+end
+
+local function extract_recording(val: any): boolean?
+	if type(val) == "boolean" then
+		return val
+	end
+	if type(val) == "table" then
+		if type(val.status) == "table" and type(val.status.recording) == "boolean" then
+			return val.status.recording
+		end
+		if type(val.recording) == "boolean" then
+			return val.recording
+		end
+	end
+	return nil
+end
+
+local function apply_peak_payload(sub: SubState, peak: any): boolean
+	if type(peak) == "number" then
+		local prev_level = sub.mic_level
+		local prev_active = sub.mic_active
+		sub.mic_dbfs = peak
+		sub.mic_level = normalize_dbfs(peak)
+		sub.mic_active = sub.mic_level > 0
+		return sub.mic_level ~= prev_level or sub.mic_active ~= prev_active
+	end
+	if type(peak) == "table" then
+		local src = if type(peak.mic_peak) == "table" then peak.mic_peak else peak
+		local has_peak = type(src.normalized) == "number"
+			or type(src.dbfs) == "number"
+			or type(src.active) == "boolean"
+		if not has_peak then
+			return false
+		end
+		local prev_level = sub.mic_level
+		local prev_active = sub.mic_active
+		if type(src.dbfs) == "number" then
+			sub.mic_dbfs = src.dbfs
+			sub.mic_level = if type(src.normalized) == "number"
+				then math.clamp(src.normalized, 0, 1)
+				else normalize_dbfs(src.dbfs)
+		elseif type(src.normalized) == "number" then
+			sub.mic_level = math.clamp(src.normalized, 0, 1)
+		end
+		if type(src.active) == "boolean" then
+			sub.mic_active = src.active
+		else
+			sub.mic_active = sub.mic_level > 0
+		end
+		return sub.mic_level ~= prev_level or sub.mic_active ~= prev_active
+	end
+	return false
+end
+
+local function reset_mic(sub: SubState)
+	sub.mic_active = false
+	sub.mic_level = 0
+	sub.mic_dbfs = -90.0
+end
+
+local function poll_mic_peak(sub: SubState): boolean
+	if not sub.active then
+		local changed = sub.mic_active or sub.mic_level ~= 0
+		reset_mic(sub)
+		return changed
+	end
+	local ok, peak: any = pcall(shell.pipewire.peak_level)
+	if ok and peak ~= nil then
+		return apply_peak_payload(sub, peak)
+	end
+	return false
+end
+
+function M.init(): SubState
+	local sub: SubState = {
+		active = false,
+		mic_active = false,
+		mic_level = 0,
+		mic_dbfs = -90.0,
+	}
+	pcall(shell.capture.on_change)
+	pcall(shell.pipewire.on_change)
+	M.refresh(sub)
+	return sub
+end
+
+function M.refresh(sub: SubState)
+	local ok, status: any = pcall(shell.capture.status)
+	if ok then
+		local rec = extract_recording(status)
+		sub.active = rec == true
+	else
+		sub.active = false
+	end
+	poll_mic_peak(sub)
+end
+
+function M.is_active(sub: SubState): boolean
+	return sub.active
+end
+
+function M.render(sub: SubState, opacity: number, render_ctx: RenderCtx): ViewNode
+	local payload: JsonObject = { id = M.id }
+	local btn = ui.bar_icon_button({
+		key = "indicator.screen_recording.btn",
+		glyph = M.glyph,
+		slot = "status",
+		active = sub.active,
+		color = if sub.active then "urgent" else nil,
+		opacity = opacity,
+		tooltip = if sub.active then "Recording screen (click to stop)" else "Screen recording",
+		on_press = ui.action("indicator_click", payload),
+	})
+
+	if not sub.active then
+		return btn
+	end
+
+	local level = math.clamp(sub.mic_level, 0, 1)
+	local pulse_diameter = 8 + level * 10
+	local pulse_opacity = if sub.mic_active or level > 0 then (0.25 + level * 0.55) else 0.2
+	local dot_motion: SpringSpec = if render_ctx.reduce_motion then "none" else "snap"
+
+	return ui.stack({
+		key = "indicator.screen_recording",
+		width = 21,
+		height = 21,
+		align = "center",
+		justify = "center",
+	}, {
+		ui.box({
+			key = "indicator.screen_recording.mic_pulse_wrap",
+			width = 21,
+			height = 21,
+			align = "center",
+			justify = "center",
+		}, {
+			ui.dot({
+				key = "indicator.screen_recording.mic_pulse",
+				diameter = pulse_diameter,
+				fill = "urgent",
+				opacity = pulse_opacity,
+				motion = dot_motion,
+			}),
+		}),
+		btn,
+	})
+end
+
+function M.on_click(sub: SubState)
+	if sub.active then
+		pcall(shell.capture.record_stop)
+		sub.active = false
+		reset_mic(sub)
+	else
+		pcall(shell.capture.open_overlay, { mode = "record" })
+	end
+end
+
+function M.on_secondary_click(_sub: SubState)
+	pcall(shell.capture.open_overlay, { mode = "record" })
+end
+
+function M.on_event(sub: SubState, topic: string, payload: any): boolean
+	if topic == "capture.changed" then
+		local prev_active = sub.active
+		local rec = extract_recording(payload)
+		if rec ~= nil then
+			sub.active = rec
+		else
+			M.refresh(sub)
+			return true
+		end
+		local mic_changed = poll_mic_peak(sub)
+		return sub.active ~= prev_active or mic_changed
+	elseif topic == "pipewire.changed" then
+		if not sub.active then
+			return false
+		end
+		if payload ~= nil then
+			if apply_peak_payload(sub, payload) then
+				return true
+			end
+		end
+		return poll_mic_peak(sub)
+	end
+	return false
+end
+
+function M.on_ipc(sub: SubState, action: string, _args: { JsonValue }): JsonValue
+	if action == "stop" or action == "off" or action == "disable" then
+		if sub.active then
+			pcall(shell.capture.record_stop)
+			sub.active = false
+			reset_mic(sub)
+		end
+	elseif action == "on" or action == "open" or action == "enable" then
+		pcall(shell.capture.open_overlay, { mode = "record" })
+	elseif action == "toggle" then
+		M.on_click(sub)
+	elseif action == "refresh" then
+		M.refresh(sub)
+	elseif action ~= "status" then
+		local err: JsonObject = {
+			ok = false,
+			error = "unknown screen_recording action: " .. tostring(action),
+		}
+		return err
+	end
+	local out: JsonObject = {
+		ok = true,
+		recording = sub.active,
+		active = sub.active,
+		mic_active = sub.mic_active,
+		mic_level = sub.mic_level,
+	}
+	return out
+end
+
+return M

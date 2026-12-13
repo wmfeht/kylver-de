@@ -1,0 +1,35 @@
+id = "kylver.indicators"
+name = "Status Indicators"
+version = "1.0.0"
+description = "Modular transient status pills for Stay Awake, Do Not Disturb, Night Light, Screen Recording, and Caps Lock"
+entry = "init.luau"
+kinds = ["bar"]
+capabilities = ["idle", "notifications", "compositor", "capture", "pipewire", "timer", "ipc"]
+
+[defaults]
+section = "center-end"
+priority = 0
+always_show = false
+hover_reveal = false
+items = ["screen_recording", "caps_lock", "night_light", "dnd", "stay_awake"]
+
+[[settings_schema]]
+key = "always_show"
+label = "Always Show Inactive Indicators"
+description = "Keep revealable inactive indicators visible at dimmed opacity without hovering."
+section = "Behavior"
+type = "bool"
+
+[[settings_schema]]
+key = "hover_reveal"
+label = "Hover to Reveal Inactive Indicators"
+description = "Reveal inactive toggles at dimmed opacity while hovering the indicators cluster."
+section = "Behavior"
+type = "bool"
+
+[[settings_schema]]
+key = "items"
+label = "Indicators"
+description = "Ordered list of enabled status indicators (screen_recording, caps_lock, night_light, dnd, stay_awake)."
+section = "Indicators"
+type = "string_list"
