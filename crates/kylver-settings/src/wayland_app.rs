@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, LoopSignal, channel};
+use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken, channel};
 use calloop_wayland_source::WaylandSource;
 use kylver_kit::{apply_shell_fonts_to_runtime, register_shell_fonts_on_runtime, shell_fonts};
 use kylver_protocol::wayland::client::{
@@ -73,9 +73,6 @@ const MAX_TRACKED_OFFERS: usize = 64;
 const ACTIVE_TICK: Duration = Duration::from_millis(16);
 /// Idle poll interval when checking background font discovery / focus blur commits.
 const IDLE_POLL_TICK: Duration = Duration::from_millis(120);
-/// Standby interval for the adaptive hardware-polling timer when no hardware poll is active
-/// (performs zero host/IPC queries while idle).
-const HARDWARE_POLL_STANDBY: Duration = Duration::from_millis(500);
 
 /// Error message surfaced when launching `kylver-settings` outside the `kylver` compositor.
 pub const MISSING_COMPOSITOR_ERROR: &str =
@@ -83,8 +80,10 @@ pub const MISSING_COMPOSITOR_ERROR: &str =
 
 /// Selects the adaptive hardware-polling cadence for the active Settings page and focus state.
 ///
-/// - When `display_revert_pending` is `true`, always returns `Some(1s)` even if the window is
-///   unfocused so the 15-second display revert countdown always ticks and auto-reverts at `0s`.
+/// - When `display_revert_pending` is `true`, returns `Some(100ms)` if focused on
+///   [`SettingsPage::Audio`] (keeping the live mic meter responsive while the 15-second revert
+///   countdown ticks strictly at 1s granularity), and `Some(1s)` otherwise (including when
+///   unfocused) so the safety countdown always auto-reverts at `0s`.
 /// - When `!focused` (and no display revert is pending), returns `None` (`0` hardware polls).
 /// - On [`SettingsPage::Audio`], returns `Some(100ms)` to drive the live microphone peak meter.
 /// - On [`SettingsPage::Bluetooth`], returns `Some(1s)` while actively discovering, else `None`.
@@ -99,6 +98,9 @@ pub(crate) const fn adaptive_poll_interval(
     display_revert_pending: bool,
 ) -> Option<Duration> {
     if display_revert_pending {
+        if focused && matches!(page, SettingsPage::Audio) {
+            return Some(Duration::from_millis(100));
+        }
         return Some(Duration::from_secs(1));
     }
     if !focused {
@@ -472,6 +474,10 @@ struct LoopData {
     held_key: Option<HeldKey>,
     last_frame_at: Instant,
     last_hardware_poll: Option<Instant>,
+    last_polled_page: Option<SettingsPage>,
+    hardware_poll_token: Option<RegistrationToken>,
+    hardware_poll_cadence: Option<Duration>,
+    loop_handle: LoopHandle<'static, Self>,
     loop_signal: LoopSignal,
 }
 
@@ -735,6 +741,7 @@ impl LoopData {
             true
         });
         self.poll_and_render();
+        self.sync_hardware_poll_timer();
     }
 
     fn handle_config_change(&mut self, change: ConfigChange) {
@@ -747,10 +754,11 @@ impl LoopData {
             true
         });
         self.poll_and_render();
+        self.sync_hardware_poll_timer();
     }
 
-    fn tick_hardware_poll(&mut self) -> Option<Duration> {
-        let (page, focused, bt_discovering, revert_pending) = self.runtime.inspect_state(|s| {
+    fn hardware_poll_inputs(&mut self) -> (SettingsPage, bool, bool, bool) {
+        self.runtime.inspect_state(|s| {
             let discovering = s.bluetooth.default_adapter().is_some_and(|a| a.discovering);
             (
                 s.page,
@@ -758,28 +766,104 @@ impl LoopData {
                 discovering,
                 s.display_revert_pending.is_some(),
             )
-        });
-        let Some(interval) = adaptive_poll_interval(page, focused, bt_discovering, revert_pending)
-        else {
-            self.last_hardware_poll = None;
-            return None;
-        };
-        let now = Instant::now();
-        let due = self
-            .last_hardware_poll
-            .is_none_or(|last| now.saturating_duration_since(last) >= interval);
-        if due {
-            self.last_hardware_poll = Some(now);
-            let _ = self.runtime.update_state(|state, _| {
-                let mut changed = state.tick_display_revert_countdown(now);
-                if state.window_active {
-                    changed |= state.refresh_active_hardware_page();
-                }
-                changed
-            });
-            self.poll_and_render();
+        })
+    }
+
+    fn disarm_hardware_poll_timer(&mut self) {
+        if let Some(token) = self.hardware_poll_token.take() {
+            self.loop_handle.remove(token);
         }
-        Some(interval)
+        self.hardware_poll_cadence = None;
+        self.last_hardware_poll = None;
+        self.last_polled_page = None;
+    }
+
+    /// Synchronizes the `calloop` hardware-polling timer with the active page, focus state,
+    /// Bluetooth discovery flag, and display-revert countdown.
+    ///
+    /// Removes the timer registration completely whenever [`adaptive_poll_interval`] returns
+    /// `None` (zero timer wakeups while idle or unfocused), and immediately re-arms a fresh timer
+    /// on page or cadence transitions.
+    fn sync_hardware_poll_timer(&mut self) {
+        let (page, focused, bt_discovering, revert_pending) = self.hardware_poll_inputs();
+        let Some(cadence) = adaptive_poll_interval(page, focused, bt_discovering, revert_pending)
+        else {
+            self.disarm_hardware_poll_timer();
+            return;
+        };
+
+        let page_changed = self.last_polled_page != Some(page);
+        let cadence_changed = self.hardware_poll_cadence != Some(cadence);
+        if self.hardware_poll_token.is_some() && !page_changed && !cadence_changed {
+            return;
+        }
+
+        if let Some(token) = self.hardware_poll_token.take() {
+            self.loop_handle.remove(token);
+        }
+        if page_changed {
+            self.last_hardware_poll = None;
+        }
+        self.hardware_poll_cadence = Some(cadence);
+        self.last_polled_page = Some(page);
+
+        let timer = if page_changed {
+            Timer::immediate()
+        } else {
+            Timer::from_duration(cadence)
+        };
+
+        match self
+            .loop_handle
+            .insert_source(timer, |_, _, data: &mut Self| {
+                match data.tick_hardware_poll() {
+                    Some(next) => TimeoutAction::ToDuration(next),
+                    None => {
+                        data.hardware_poll_token = None;
+                        data.hardware_poll_cadence = None;
+                        data.last_hardware_poll = None;
+                        data.last_polled_page = None;
+                        TimeoutAction::Drop
+                    }
+                }
+            }) {
+            Ok(token) => {
+                self.hardware_poll_token = Some(token);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to arm adaptive hardware poll timer");
+                self.hardware_poll_cadence = None;
+                self.last_polled_page = None;
+            }
+        }
+    }
+
+    fn tick_hardware_poll(&mut self) -> Option<Duration> {
+        let (page, focused, bt_discovering, revert_pending) = self.hardware_poll_inputs();
+        let interval = adaptive_poll_interval(page, focused, bt_discovering, revert_pending)?;
+        let now = Instant::now();
+        if let Some(last) = self.last_hardware_poll {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < interval {
+                return Some(interval.saturating_sub(elapsed));
+            }
+        }
+        self.last_hardware_poll = Some(now);
+        self.last_polled_page = Some(page);
+        let _ = self.runtime.update_state(|state, _| {
+            let mut changed = state.tick_display_revert_countdown(now);
+            if state.window_active {
+                changed |= state.refresh_active_hardware_page();
+            }
+            changed
+        });
+        self.poll_and_render();
+
+        let (next_page, next_focused, next_bt, next_revert) = self.hardware_poll_inputs();
+        let next_interval = adaptive_poll_interval(next_page, next_focused, next_bt, next_revert)?;
+        self.hardware_poll_cadence = Some(next_interval);
+        self.last_polled_page = Some(next_page);
+        Some(next_interval)
     }
 }
 
@@ -958,6 +1042,7 @@ pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
             let count = queue.dispatch_pending(&mut data.wayland)?;
             data.process_wayland_events();
             data.poll_and_render();
+            data.sync_hardware_poll_timer();
             Ok(count)
         })
         .map_err(|err| anyhow::anyhow!("failed to insert WaylandSource into calloop: {err}"))?;
@@ -991,24 +1076,12 @@ pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
             |_, _, data: &mut LoopData| {
                 data.tick_key_repeat();
                 data.poll_and_render();
+                data.sync_hardware_poll_timer();
                 let active = data.runtime.needs_frame() || data.held_key.is_some();
                 TimeoutAction::ToDuration(if active { ACTIVE_TICK } else { IDLE_POLL_TICK })
             },
         )
         .map_err(|err| anyhow::anyhow!("failed to insert frame timer: {err}"))?;
-
-    // Adaptive hardware-polling timer driven by `adaptive_poll_interval`: refreshes only the
-    // active hardware page's slice (and ticks any 15s display-revert countdown even if unfocused),
-    // performing zero hardware polls when idle/unfocused or on non-hardware pages.
-    loop_handle
-        .insert_source(
-            Timer::from_duration(HARDWARE_POLL_STANDBY),
-            |_, _, data: &mut LoopData| {
-                let next = data.tick_hardware_poll().unwrap_or(HARDWARE_POLL_STANDBY);
-                TimeoutAction::ToDuration(next)
-            },
-        )
-        .map_err(|err| anyhow::anyhow!("failed to insert hardware poll timer: {err}"))?;
 
     let mut data = LoopData {
         conn,
@@ -1024,17 +1097,24 @@ pub fn run_wayland_settings(initial_page: SettingsPage) -> Result<()> {
         held_key: None,
         last_frame_at: Instant::now(),
         last_hardware_poll: None,
+        last_polled_page: None,
+        hardware_poll_token: None,
+        hardware_poll_cadence: None,
+        loop_handle,
         loop_signal,
     };
 
-    // Process any events captured during initial roundtrip and render the opening frame.
+    // Process any events captured during initial roundtrip, render the opening frame, and arm
+    // the adaptive hardware-polling timer only if the opening page requires it.
     data.process_wayland_events();
     data.poll_and_render();
+    data.sync_hardware_poll_timer();
 
     event_loop
         .run(None, &mut data, |d| {
             d.process_wayland_events();
             d.poll_and_render();
+            d.sync_hardware_poll_timer();
         })
         .context("kylver-settings calloop event loop failed")?;
 
@@ -2124,17 +2204,23 @@ mod tests {
 
     #[test]
     fn adaptive_poll_interval_respects_page_focus_discovery_and_display_revert() {
-        // Pending 15s display revert ALWAYS polls at 1s even when unfocused or on another page.
+        // Pending 15s display revert ALWAYS polls at 1s when unfocused (and on non-Audio pages),
+        // while keeping focused Audio at 100ms for the live mic peak meter.
         for page in SettingsPage::ALL {
             assert_eq!(
                 adaptive_poll_interval(page, false, false, true),
                 Some(Duration::from_secs(1)),
                 "unfocused page {page:?} with pending display revert must tick at 1s"
             );
+            let expected_focused = if page == SettingsPage::Audio {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(1)
+            };
             assert_eq!(
                 adaptive_poll_interval(page, true, false, true),
-                Some(Duration::from_secs(1)),
-                "focused page {page:?} with pending display revert must tick at 1s"
+                Some(expected_focused),
+                "focused page {page:?} with pending display revert must tick at {expected_focused:?}"
             );
         }
 

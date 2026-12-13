@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kylver_kit::{IconName, KylverLook, ScrollBar};
 use kylver_luau::{
@@ -778,10 +778,11 @@ impl SettingsState {
         self.open_choice = None;
         self.recording_keybind = None;
         self.confirm_reset_all = false;
-        self.wifi_passphrase_target_ssid = None;
-        self.wifi_passphrase_draft.clear();
+        self.cancel_wifi_passphrase();
+        self.cancel_startup_add_form();
         self.bluetooth_remove_confirm_addr = None;
-        self.startup_add_open = false;
+        self.display_canvas_state.dragging_name = None;
+        self.display_canvas_state.drag_preview_logical = None;
         self.close_font_pickers();
         self.page_bar.release();
         self.theme_bar.release();
@@ -2079,8 +2080,14 @@ impl SettingsState {
 
     /// Applies [`Self::display_draft_outputs`] via [`Self::host`] and arms a 15-second
     /// [`DisplayRevertPending`] safety countdown so unconfirmed display changes auto-revert.
+    ///
+    /// If a revert countdown is already active, preserves the original confirmed baseline layout
+    /// so subsequent unconfirmed edits still revert to the last known-good configuration.
     pub fn apply_display_draft(&mut self) {
-        let previous = self.displays.outputs.clone();
+        let previous = self.display_revert_pending.as_ref().map_or_else(
+            || self.displays.outputs.clone(),
+            |pending| pending.previous_outputs.clone(),
+        );
         match self.host.save_display_layout(&self.display_draft_outputs) {
             Ok(()) => {
                 self.save_error = None;
@@ -2125,6 +2132,9 @@ impl SettingsState {
     /// Advances any active [`Self::display_revert_pending`] countdown using `now`, automatically
     /// reverting unconfirmed display changes when remaining seconds reach `0`.
     ///
+    /// Advances `last_tick` by whole seconds (`Duration::from_secs(elapsed_secs)`) so sub-second
+    /// polling remainders never drift the 15-second countdown.
+    ///
     /// Returns `true` when countdown state changed and the UI should redraw.
     pub fn tick_display_revert_countdown(&mut self, now: Instant) -> bool {
         let Some(pending) = self.display_revert_pending.as_mut() else {
@@ -2135,7 +2145,7 @@ impl SettingsState {
             return false;
         }
         let step = elapsed_secs.min(u64::from(u8::MAX)) as u8;
-        pending.last_tick = now;
+        pending.last_tick += Duration::from_secs(elapsed_secs);
         pending.remaining_secs = pending.remaining_secs.saturating_sub(step);
         if pending.remaining_secs == 0 {
             self.revert_display_changes();
@@ -2192,19 +2202,21 @@ impl SettingsState {
 
     // ── Network & VPN Page Mutations ──────────────────────────────────────────
 
-    /// Expands the inline Wi-Fi passphrase prompt for `ssid`.
+    /// Expands the inline Wi-Fi passphrase prompt for `ssid`, clearing any previously staged
+    /// plaintext passphrase first.
     pub fn open_wifi_passphrase(&mut self, ssid: &str) {
+        self.cancel_wifi_passphrase();
         self.wifi_passphrase_target_ssid = Some(ssid.to_owned());
-        self.wifi_passphrase_draft.clear();
         self.draft_edits.remove(&format!("wifi-passphrase-{ssid}"));
     }
 
-    /// Dismisses the inline Wi-Fi passphrase prompt and clears any staged passphrase text.
+    /// Dismisses the inline Wi-Fi passphrase prompt and clears all staged passphrase text from
+    /// memory.
     pub fn cancel_wifi_passphrase(&mut self) {
-        if let Some(ssid) = self.wifi_passphrase_target_ssid.take() {
-            self.draft_edits.remove(&format!("wifi-passphrase-{ssid}"));
-        }
+        self.wifi_passphrase_target_ssid = None;
         self.wifi_passphrase_draft.clear();
+        self.draft_edits
+            .retain(|key, _| !key.starts_with("wifi-passphrase-"));
     }
 
     /// Enables or disables the Wi-Fi radio and refreshes [`Self::network`].
@@ -3031,6 +3043,167 @@ mod tests {
                 .autostart_entries
                 .iter()
                 .any(|e| e.id == created.id && e.name == "Test Watcher App")
+        );
+    }
+
+    #[test]
+    fn reapply_during_display_revert_preserves_confirmed_baseline_and_ticks_without_drift() {
+        use std::time::Duration;
+
+        let host = Arc::new(InMemorySettingsHost::new());
+        let trait_host: Arc<dyn KylverSettingsHost> = host;
+        let mut state = SettingsState::new(trait_host, SettingsPage::Displays);
+
+        let connector = state
+            .selected_display_connector
+            .clone()
+            .expect("fixture must have at least one display");
+        let scale_a = state
+            .displays
+            .outputs
+            .iter()
+            .find(|o| o.name == connector)
+            .expect("confirmed display A")
+            .scale_120;
+        let scale_b = if scale_a == 150 { 180 } else { 150 };
+        let scale_c = if scale_a == 240 { 210 } else { 240 };
+
+        // Apply unconfirmed layout B (A -> B).
+        state.update_display_draft(&connector, |out| out.scale_120 = scale_b);
+        state.apply_display_draft();
+        assert_eq!(
+            state
+                .displays
+                .outputs
+                .iter()
+                .find(|o| o.name == connector)
+                .expect("display B")
+                .scale_120,
+            scale_b
+        );
+
+        // Before confirming B, apply a second unconfirmed layout C (B -> C).
+        // The pending revert baseline must STILL be confirmed layout A, not B.
+        state.update_display_draft(&connector, |out| out.scale_120 = scale_c);
+        state.apply_display_draft();
+        assert_eq!(
+            state
+                .displays
+                .outputs
+                .iter()
+                .find(|o| o.name == connector)
+                .expect("display C")
+                .scale_120,
+            scale_c
+        );
+
+        // Verify sub-second ticks (e.g. 120ms frame loop / 600ms hops) do not lose remainder.
+        let t0 = state
+            .display_revert_pending
+            .as_ref()
+            .expect("pending")
+            .last_tick;
+        assert!(!state.tick_display_revert_countdown(t0 + Duration::from_millis(600)));
+        // 1.2s total -> decrements by 1s, preserving the 200ms remainder on `last_tick`.
+        assert!(state.tick_display_revert_countdown(t0 + Duration::from_millis(1200)));
+        assert_eq!(
+            state
+                .display_revert_pending
+                .as_ref()
+                .expect("pending")
+                .remaining_secs,
+            14
+        );
+        // 2.0s total (only 800ms after 1.2s, but 1000ms after t0+1s) -> decrements to 13s cleanly!
+        assert!(state.tick_display_revert_countdown(t0 + Duration::from_millis(2000)));
+        assert_eq!(
+            state
+                .display_revert_pending
+                .as_ref()
+                .expect("pending")
+                .remaining_secs,
+            13
+        );
+
+        // Reverting restores the original confirmed baseline A, NOT intermediate unconfirmed B.
+        assert!(state.tick_display_revert_countdown(t0 + Duration::from_secs(15)));
+        assert!(state.display_revert_pending.is_none());
+        assert_eq!(
+            state
+                .displays
+                .outputs
+                .iter()
+                .find(|o| o.name == connector)
+                .expect("reverted to confirmed A")
+                .scale_120,
+            scale_a
+        );
+    }
+
+    #[test]
+    fn switching_wifi_ssid_and_navigating_away_clears_all_plaintext_drafts_and_drag_state() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let trait_host: Arc<dyn KylverSettingsHost> = host;
+        let mut state = SettingsState::new(trait_host, SettingsPage::Network);
+
+        // Open passphrase for SSID A and stage plaintext draft text.
+        state.open_wifi_passphrase("HomeNet");
+        state.wifi_passphrase_draft = "super-secret-a".to_owned();
+        state.draft_edits.insert(
+            "wifi-passphrase-HomeNet".to_owned(),
+            rune::TextEdit::new("super-secret-a"),
+        );
+
+        // Switching to SSID B must purge SSID A's plaintext passphrase immediately.
+        state.open_wifi_passphrase("Office5G");
+        assert_eq!(
+            state.wifi_passphrase_target_ssid.as_deref(),
+            Some("Office5G")
+        );
+        assert!(state.wifi_passphrase_draft.is_empty());
+        assert!(
+            !state
+                .draft_edits
+                .keys()
+                .any(|k| k.starts_with("wifi-passphrase-")),
+            "switching SSIDs must leave zero previous wifi-passphrase-* entries in draft_edits"
+        );
+
+        // Stage SSID B passphrase, Startup form drafts, and an active monitor canvas drag.
+        state.wifi_passphrase_draft = "super-secret-b".to_owned();
+        state.draft_edits.insert(
+            "wifi-passphrase-Office5G".to_owned(),
+            rune::TextEdit::new("super-secret-b"),
+        );
+        state.open_startup_add_form();
+        state.startup_draft_name = "MyApp".to_owned();
+        state
+            .draft_edits
+            .insert("startup-name".to_owned(), rune::TextEdit::new("MyApp"));
+        state.draft_edits.insert(
+            "startup-exec".to_owned(),
+            rune::TextEdit::new("/usr/bin/myapp"),
+        );
+        state
+            .draft_edits
+            .insert("startup-comment".to_owned(), rune::TextEdit::new("desc"));
+        state.display_canvas_state.dragging_name = Some("DP-1".to_owned());
+        state.display_canvas_state.drag_preview_logical = Some((1920, 0));
+
+        // Navigating away must leave zero wifi-passphrase-* or startup-* entries and clear drag.
+        state.navigate_to(SettingsPage::Appearance);
+        assert!(state.wifi_passphrase_target_ssid.is_none());
+        assert!(state.wifi_passphrase_draft.is_empty());
+        assert!(!state.startup_add_open);
+        assert!(state.startup_draft_name.is_empty());
+        assert!(state.display_canvas_state.dragging_name.is_none());
+        assert!(state.display_canvas_state.drag_preview_logical.is_none());
+        assert!(
+            !state
+                .draft_edits
+                .keys()
+                .any(|k| k.starts_with("wifi-passphrase-") || k.starts_with("startup-")),
+            "navigate_to must purge all wifi-passphrase-* and startup-* entries from draft_edits"
         );
     }
 }

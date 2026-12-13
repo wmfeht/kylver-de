@@ -2716,18 +2716,20 @@ pub fn readable_accent_ink(
     preferred: Color,
 ) -> Color {
     let c = &look.kit.c;
-    let opaque_backdrop = composite_srgb_over(backdrop, Color::BLACK);
+    let base_surface = look.transparency.opaque(c.bg_base);
+    let opaque_backdrop = composite_srgb_over(backdrop, base_surface);
     let surface = composite_srgb_over(fill, opaque_backdrop);
+    let contrast_of = |fg: Color| linear_contrast_ratio(composite_srgb_over(fg, surface), surface);
 
-    if linear_contrast_ratio(preferred, surface) >= MIN_WCAG_CONTRAST {
+    if contrast_of(preferred) >= MIN_WCAG_CONTRAST {
         return preferred;
     }
 
     let best_of = |candidates: &[Color]| -> (Color, f32) {
         let mut best = candidates[0];
-        let mut best_ratio = linear_contrast_ratio(best, surface);
+        let mut best_ratio = contrast_of(best);
         for &candidate in &candidates[1..] {
-            let ratio = linear_contrast_ratio(candidate, surface);
+            let ratio = contrast_of(candidate);
             if ratio > best_ratio {
                 best = candidate;
                 best_ratio = ratio;
@@ -2788,7 +2790,15 @@ pub fn level_meter_bar(
         .key(key_str.clone())
         .role("meter")
         .label("Input level")
-        .range_value(f64::from(level * 100.0), 0.0, 100.0)
+        .range_value(
+            if active {
+                f64::from(level * 100.0)
+            } else {
+                0.0
+            },
+            0.0,
+            100.0,
+        )
         .size(LEVEL_METER_WIDTH, LEVEL_METER_HEIGHT)
         .radius(radius)
         .fill(look.fill.muted)
@@ -2967,7 +2977,7 @@ pub fn snap_monitor_position(
         return best;
     }
 
-    let mut candidates: Vec<(i32, i32)> = Vec::with_capacity(peers.len() * 12 + 4);
+    let mut candidates: Vec<(i32, i32)> = Vec::with_capacity(peers.len() * 16 + 4);
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
     let mut max_x = i32::MIN;
@@ -3077,7 +3087,7 @@ pub fn monitor_arrangement_canvas(
     }
 
     let canvas_state = &state.display_canvas_state;
-    let canvas_w = if canvas_state.canvas_width > 120.0 {
+    let canvas_w = if canvas_state.canvas_width.is_finite() && canvas_state.canvas_width > 120.0 {
         canvas_state.canvas_width
     } else {
         560.0
@@ -3135,6 +3145,7 @@ pub fn monitor_arrangement_canvas(
     let any_focused = outputs.iter().any(|o| o.focused);
     let on_select = Rc::new(on_select);
     let on_drag_end = Rc::new(on_drag_end);
+    let canvas_radius = look.round(10.0);
 
     let mut canvas = el()
         .key("displays-arrangement-canvas")
@@ -3142,12 +3153,13 @@ pub fn monitor_arrangement_canvas(
         .label("Display arrangement canvas")
         .w_full()
         .h(MONITOR_CANVAS_HEIGHT)
-        .radius(look.round(10.0))
+        .radius(canvas_radius)
+        .clip_rounded(canvas_radius)
         .fill(c.bg_base)
         .border(1.0, panel_border(look))
         .on_layout_tx(|s: &mut SettingsState, rect: [f32; 4], tx: &mut Tx| {
             let next_w = rect[2];
-            if (s.display_canvas_state.canvas_width - next_w).abs() > 0.5 {
+            if next_w.is_finite() && (s.display_canvas_state.canvas_width - next_w).abs() > 0.5 {
                 s.display_canvas_state.canvas_width = next_w;
             } else {
                 tx.live_only();
@@ -3172,6 +3184,7 @@ pub fn monitor_arrangement_canvas(
 
         let res_label = format!("{}×{}", output.width, output.height);
         let name_drag = output.name.clone();
+        let name_click = output.name.clone();
         let name_key = output.name.clone();
         let base_rect = base_rects[idx].clone();
         let peers: Vec<LogicalMonitorRect> = base_rects
@@ -3180,6 +3193,7 @@ pub fn monitor_arrangement_canvas(
             .cloned()
             .collect();
         let on_select_drag = Rc::clone(&on_select);
+        let on_select_click = Rc::clone(&on_select);
         let on_select_key = Rc::clone(&on_select);
         let on_drag_end_cb = Rc::clone(&on_drag_end);
 
@@ -3237,7 +3251,10 @@ pub fn monitor_arrangement_canvas(
             .cursor(Cursor::Pointer)
             .focusable(true)
             .focus_ring(2.0, -2.0, c.border_focus)
-            .drag_threshold(0.0)
+            .drag_threshold(4.0)
+            .on_press_tx(move |s: &mut SettingsState, tx: &mut Tx| {
+                on_select_click(s, name_click.clone(), tx);
+            })
             .on_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
                 if ev.key == Key::Enter || ev.key == Key::Text(" ".to_owned()) {
                     on_select_key(s, name_key.clone(), tx);
@@ -3551,9 +3568,10 @@ mod tests {
     fn readable_accent_ink_maintains_wcag_3_to_1_across_bundled_themes() {
         for tokens in bundled_presets() {
             let look = KylverLook::from_tokens_with_focus(&tokens, true);
-            let backdrop = card_surface(&look);
-            let opaque_backdrop = composite_srgb_over(backdrop, Color::BLACK);
             let c = &look.kit.c;
+            let backdrop = card_surface(&look);
+            let opaque_backdrop =
+                composite_srgb_over(backdrop, look.transparency.opaque(c.bg_base));
             let samples = [
                 (c.success.bg, c.success.fg),
                 (c.warning.bg, c.warning.fg),
@@ -3564,7 +3582,8 @@ mod tests {
             for (fill, preferred) in samples {
                 let ink = readable_accent_ink(&look, backdrop, fill, preferred);
                 let surface = composite_srgb_over(fill, opaque_backdrop);
-                let ratio = linear_contrast_ratio(ink, surface);
+                let effective_ink = composite_srgb_over(ink, surface);
+                let ratio = linear_contrast_ratio(effective_ink, surface);
                 assert!(
                     ratio >= MIN_WCAG_CONTRAST,
                     "expected >= 3.0:1 contrast, got {ratio:.2}"
