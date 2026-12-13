@@ -8,7 +8,10 @@
 //! rules so the `kylver` compositor, `kylver-shell`, `kylver-settings`, and `kylverctl` never link
 //! PipeWire or risk DRM VSync stalls from ScreenCast consumers.
 
+pub mod dmabuf_pool;
+pub mod pw_stream;
 pub mod settings;
+pub mod wayland_capture;
 
 use std::path::PathBuf;
 
