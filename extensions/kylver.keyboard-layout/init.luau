@@ -425,8 +425,11 @@ end
 
 local function open_panel(state: KeyboardLayoutState, monitor: string?): boolean
 	local ok, res: any = pcall(shell.ui.open_panel, EXT_ID, monitor)
+	if not call_succeeded(ok, res) then
+		return false
+	end
 	local visible = true
-	if ok and type(res) == "table" then
+	if type(res) == "table" then
 		local res_tbl: { [string]: any } = res
 		if type(res_tbl.visible) == "boolean" then
 			visible = res_tbl.visible
@@ -442,19 +445,26 @@ local function open_panel(state: KeyboardLayoutState, monitor: string?): boolean
 		state.panel_open = false
 		state.panel_open_by_monitor = {}
 	end
-	return ok
+	return true
 end
 
-local function close_panel(state: KeyboardLayoutState)
-	pcall(shell.ui.close_panel, EXT_ID)
+local function close_panel(state: KeyboardLayoutState): boolean
+	local ok, res: any = pcall(shell.ui.close_panel, EXT_ID)
+	if not call_succeeded(ok, res) then
+		return false
+	end
 	state.panel_open = false
 	state.panel_open_by_monitor = {}
+	return true
 end
 
 local function sync_toggle_panel(state: KeyboardLayoutState, monitor: string?): boolean
 	local ok, res: any = pcall(shell.ui.toggle_panel, EXT_ID, monitor)
+	if not call_succeeded(ok, res) then
+		return false
+	end
 	local next_open = not state.panel_open
-	if ok and type(res) == "table" then
+	if type(res) == "table" then
 		local res_tbl: { [string]: any } = res
 		if type(res_tbl.visible) == "boolean" then
 			next_open = res_tbl.visible
@@ -470,7 +480,7 @@ local function sync_toggle_panel(state: KeyboardLayoutState, monitor: string?): 
 		state.panel_open = false
 		state.panel_open_by_monitor = {}
 	end
-	return ok
+	return true
 end
 
 local function cycle_xkb(state: KeyboardLayoutState): boolean
@@ -523,8 +533,10 @@ local function select_xkb_layout(state: KeyboardLayoutState, index: number): boo
 			return true
 		end
 	end
-	state.xkb.active_index = index
-	state.xkb_fingerprint = compute_xkb_fingerprint(state.xkb)
+	if #state.xkb.layouts == 0 then
+		state.xkb.active_index = index
+		state.xkb_fingerprint = compute_xkb_fingerprint(state.xkb)
+	end
 	return true
 end
 
@@ -852,11 +864,11 @@ function M.on_ipc(state: KeyboardLayoutState, action: string, args: { JsonValue 
 			open = state.panel_open,
 		}
 	elseif action == "close" or action == "hide" then
-		close_panel(state)
+		local ok = close_panel(state)
 		return {
-			ok = true,
-			visible = false,
-			open = false,
+			ok = ok,
+			visible = state.panel_open,
+			open = state.panel_open,
 		}
 	elseif action == "toggle" then
 		local mon = extract_monitor(arg1)

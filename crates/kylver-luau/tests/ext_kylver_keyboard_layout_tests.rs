@@ -78,6 +78,14 @@ impl MockFcitx5Im {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+enum UiCommandMode {
+    #[default]
+    Normal,
+    OkFalse,
+    HostErr(String),
+}
+
 struct KeyboardMockState {
     xkb_active_index: u32,
     xkb_layouts: Vec<MockXkbLayout>,
@@ -89,6 +97,7 @@ struct KeyboardMockState {
     compositor_calls: Vec<(String, Value)>,
     fcitx5_calls: Vec<(String, Value)>,
     ui_commands: Vec<UiCommand>,
+    ui_command_mode: UiCommandMode,
     toggle_panel_visible: Option<bool>,
     open_panel_visible: Option<bool>,
     config_override: Option<Value>,
@@ -107,6 +116,7 @@ impl KeyboardMockState {
             compositor_calls: Vec::new(),
             fcitx5_calls: Vec::new(),
             ui_commands: Vec::new(),
+            ui_command_mode: UiCommandMode::Normal,
             toggle_panel_visible: None,
             open_panel_visible: None,
             config_override: None,
@@ -254,10 +264,16 @@ impl HostBridge for KeyboardMockBridge {
                 _ => None,
             };
             s.ui_commands.push(command);
-            if let Some(v) = visible {
-                Ok(json!({ "ok": true, "visible": v }))
-            } else {
-                Ok(json!({ "ok": true }))
+            match &s.ui_command_mode {
+                UiCommandMode::Normal => {
+                    if let Some(v) = visible {
+                        Ok(json!({ "ok": true, "visible": v }))
+                    } else {
+                        Ok(json!({ "ok": true }))
+                    }
+                }
+                UiCommandMode::OkFalse => Ok(json!({ "ok": false })),
+                UiCommandMode::HostErr(msg) => Err(HostError::OperationFailed(msg.clone())),
             }
         })
     }
@@ -1397,6 +1413,176 @@ fn ipc_commands_and_strict_argument_validation() {
     // 6. Unknown action returns `ok = false`.
     let unknown_res = ipc_ok(&mut mgr, EXT_ID, "nonexistent", Vec::new());
     assert_eq!(unknown_res.get("ok").and_then(Value::as_bool), Some(false));
+
+    assert_zero_runtime_errors(&mgr);
+}
+
+#[test]
+fn panel_commands_do_not_mutate_state_on_host_error_or_ok_false() {
+    let bridge = Arc::new(KeyboardMockBridge::new(
+        KeyboardMockState::multi_layout_us_de_fr(),
+    ));
+    let mut mgr = load_manager(bridge.clone());
+
+    // 1. While closed, host errors on open/toggle leave `panel_open == false` and return `ok = false`.
+    bridge.with_state(|s| {
+        s.ui_command_mode = UiCommandMode::HostErr("panel host unavailable".to_owned());
+    });
+    let open_err = ipc_ok(&mut mgr, EXT_ID, "open", vec![json!("DP-1")]);
+    assert_eq!(open_err.get("ok").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        open_err.get("visible").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(open_err.get("open").and_then(Value::as_bool), Some(false));
+
+    let toggle_err = ipc_ok(&mut mgr, EXT_ID, "toggle", vec![json!("DP-1")]);
+    assert_eq!(toggle_err.get("ok").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        toggle_err.get("visible").and_then(Value::as_bool),
+        Some(false)
+    );
+
+    dispatch_action_ok(&mut mgr, "toggle_panel", json!({ "monitor": "DP-1" }));
+    let st_after_err = ipc_ok(&mut mgr, EXT_ID, "status", Vec::new());
+    assert_eq!(
+        st_after_err.get("panel_open").and_then(Value::as_bool),
+        Some(false)
+    );
+
+    // 2. While closed, `{ ok: false }` on open/toggle leaves `panel_open == false` and returns `ok = false`.
+    bridge.with_state(|s| {
+        s.ui_command_mode = UiCommandMode::OkFalse;
+    });
+    let open_false = ipc_ok(&mut mgr, EXT_ID, "open", vec![json!("DP-1")]);
+    assert_eq!(open_false.get("ok").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        open_false.get("visible").and_then(Value::as_bool),
+        Some(false)
+    );
+
+    let toggle_false = ipc_ok(&mut mgr, EXT_ID, "toggle", vec![json!("DP-1")]);
+    assert_eq!(toggle_false.get("ok").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        toggle_false.get("visible").and_then(Value::as_bool),
+        Some(false)
+    );
+
+    // 3. Open cleanly on DP-1 so `panel_open == true` and `panel_open_by_monitor["DP-1"] == true`.
+    bridge.with_state(|s| {
+        s.ui_command_mode = UiCommandMode::Normal;
+        s.open_panel_visible = Some(true);
+    });
+    let open_ok = ipc_ok(&mut mgr, EXT_ID, "open", vec![json!("DP-1")]);
+    assert_eq!(open_ok.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(open_ok.get("visible").and_then(Value::as_bool), Some(true));
+
+    // 4. Host error on `close` and `toggle` leaves `panel_open == true` AND preserves DP-1 monitor tracking.
+    bridge.with_state(|s| {
+        s.ui_command_mode = UiCommandMode::HostErr("close failed".to_owned());
+    });
+    let close_err = ipc_ok(&mut mgr, EXT_ID, "close", Vec::new());
+    assert_eq!(close_err.get("ok").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        close_err.get("visible").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(close_err.get("open").and_then(Value::as_bool), Some(true));
+
+    let toggle_close_err = ipc_ok(&mut mgr, EXT_ID, "toggle", vec![json!("DP-1")]);
+    assert_eq!(
+        toggle_close_err.get("ok").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        toggle_close_err.get("visible").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Rendering DP-2 with panel_open = false must still keep panel_open == true (DP-1 entry intact).
+    let _ = render_bar_some(&mut mgr, &monitor_ctx("DP-2", false, false));
+    let st_still_open = ipc_ok(&mut mgr, EXT_ID, "status", Vec::new());
+    assert_eq!(
+        st_still_open.get("panel_open").and_then(Value::as_bool),
+        Some(true),
+        "failed close/toggle must not wipe panel_open_by_monitor[DP-1]"
+    );
+
+    // 5. `{ ok: false }` on `close` and `toggle` also leaves `panel_open == true` and DP-1 tracking intact.
+    bridge.with_state(|s| {
+        s.ui_command_mode = UiCommandMode::OkFalse;
+    });
+    let close_false = ipc_ok(&mut mgr, EXT_ID, "close", Vec::new());
+    assert_eq!(close_false.get("ok").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        close_false.get("visible").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(close_false.get("open").and_then(Value::as_bool), Some(true));
+
+    let toggle_close_false = ipc_ok(&mut mgr, EXT_ID, "toggle", vec![json!("DP-1")]);
+    assert_eq!(
+        toggle_close_false.get("ok").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        toggle_close_false.get("visible").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let _ = render_bar_some(&mut mgr, &monitor_ctx("DP-2", false, false));
+    let st_still_open_2 = ipc_ok(&mut mgr, EXT_ID, "status", Vec::new());
+    assert_eq!(
+        st_still_open_2.get("panel_open").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // 6. Normal close succeeds and flips `panel_open` to false.
+    bridge.with_state(|s| {
+        s.ui_command_mode = UiCommandMode::Normal;
+    });
+    let close_ok = ipc_ok(&mut mgr, EXT_ID, "close", Vec::new());
+    assert_eq!(close_ok.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        close_ok.get("visible").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(close_ok.get("open").and_then(Value::as_bool), Some(false));
+
+    assert_zero_runtime_errors(&mgr);
+}
+
+#[test]
+fn out_of_range_set_layout_preserves_checked_panel_row_when_layouts_populated() {
+    let bridge = Arc::new(KeyboardMockBridge::new(
+        KeyboardMockState::multi_layout_us_de_fr(),
+    ));
+    let mut mgr = load_manager(bridge);
+
+    // Select valid layout 1 (DE).
+    let set_de = ipc_ok(&mut mgr, EXT_ID, "set_layout", vec![json!(1)]);
+    assert_eq!(set_de.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(set_de.get("active_index").and_then(Value::as_u64), Some(1));
+
+    // Out-of-range IPC `set_layout 99` must NOT overwrite `active_index` or uncheck all panel rows.
+    let set_oor = ipc_ok(&mut mgr, EXT_ID, "set_layout", vec![json!(99)]);
+    assert_eq!(set_oor.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        set_oor.get("active_index").and_then(Value::as_u64),
+        Some(1),
+        "out-of-range set_layout must not optimistically clobber active_index when layouts are known"
+    );
+
+    let panel = render_panel_some(&mut mgr);
+    let mut rows = Vec::new();
+    collect_menu_rows(&panel, &mut rows);
+    assert_eq!(rows.len(), 3);
+    assert!(!rows[0].checked);
+    assert!(
+        rows[1].checked,
+        "German row must remain checked after out-of-range set_layout"
+    );
+    assert!(!rows[2].checked);
 
     assert_zero_runtime_errors(&mgr);
 }
