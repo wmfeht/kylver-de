@@ -465,9 +465,8 @@ impl ShellComponent for LuauModalSurface {
                 }
             }
         };
-        if !self.active_modal.is_open() {
-            self.sync_image_pool_for_modal(None);
-        }
+        let after_key_modal = self.active_modal.get();
+        self.sync_image_pool_for_modal(after_key_modal.as_ref().map(|m| m.ext_id.as_str()));
         if handled {
             dispatcher.dispatch(ShellAction::RequestRedraw);
             return true;

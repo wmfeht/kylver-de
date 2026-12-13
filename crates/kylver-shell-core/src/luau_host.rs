@@ -71,6 +71,8 @@ const MAX_FS_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FS_WRITE_BYTES: usize = 2 * 1024 * 1024;
 /// Default anchored popup panel card size when an extension manifest omits explicit hints.
 const DEFAULT_LUAU_PANEL_SIZE: (f32, f32) = (360.0, 420.0);
+/// Tight upper bound for synchronous D-Bus/sysfs waits executed from the shell UI thread.
+const FAST_BRIDGE_OP_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Active standalone modal descriptor shared between [`RealHostBridge`], [`crate::ShellHost`],
 /// and the modal overlay surface.
@@ -648,6 +650,60 @@ impl RealHostBridge {
             );
             HostError::OperationFailed(format!("host operation panicked: {detail}"))
         })
+    }
+
+    fn try_block_on_timeout<F>(
+        &self,
+        timeout: Duration,
+        op_name: &str,
+        fut: F,
+    ) -> HostResult<F::Output>
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        let handle = self.hub.runtime_handle();
+        let outcome = if tokio::runtime::Handle::try_current().is_ok() {
+            thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        catch_unwind(AssertUnwindSafe(|| {
+                            handle.block_on(async move { tokio::time::timeout(timeout, fut).await })
+                        }))
+                    })
+                    .join()
+                    .unwrap_or_else(Err)
+            })
+        } else {
+            catch_unwind(AssertUnwindSafe(|| {
+                handle.block_on(async move { tokio::time::timeout(timeout, fut).await })
+            }))
+        };
+        match outcome {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(_elapsed)) => {
+                tracing::warn!(
+                    operation = op_name,
+                    timeout_ms = timeout.as_millis(),
+                    "synchronous host bridge operation timed out"
+                );
+                Err(HostError::OperationFailed(format!(
+                    "{op_name} timed out after {}ms",
+                    timeout.as_millis()
+                )))
+            }
+            Err(payload) => {
+                let detail = panic_payload_message(payload.as_ref());
+                tracing::error!(
+                    operation = op_name,
+                    panic = %detail,
+                    "isolated panic inside async host bridge operation"
+                );
+                Err(HostError::OperationFailed(format!(
+                    "host operation panicked: {detail}"
+                )))
+            }
+        }
     }
 
     fn open_or_toggle_panel(
@@ -1808,8 +1864,12 @@ impl RealHostBridge {
                         "position_us": next_pos,
                     }));
                 }
-                self.try_block_on(self.hub.media().seek(offset_us))?
-                    .map_err(service_err_to_host)?;
+                self.try_block_on_timeout(
+                    FAST_BRIDGE_OP_TIMEOUT,
+                    "media.seek",
+                    self.hub.media().seek(offset_us),
+                )?
+                .map_err(service_err_to_host)?;
                 self.hub.sync_service_snapshots();
                 let pos = self
                     .hub
@@ -1849,8 +1909,12 @@ impl RealHostBridge {
                         "position_us": clamped,
                     }));
                 }
-                self.try_block_on(self.hub.media().set_position(position_us))?
-                    .map_err(service_err_to_host)?;
+                self.try_block_on_timeout(
+                    FAST_BRIDGE_OP_TIMEOUT,
+                    "media.set_position",
+                    self.hub.media().set_position(position_us),
+                )?
+                .map_err(service_err_to_host)?;
                 self.hub.sync_service_snapshots();
                 let pos = self
                     .hub
@@ -1865,7 +1929,11 @@ impl RealHostBridge {
             }
             "refresh_position" => {
                 let pos = self
-                    .try_block_on(self.hub.media().refresh_position())?
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "media.refresh_position",
+                        self.hub.media().refresh_position(),
+                    )?
                     .map_err(service_err_to_host)?;
                 self.hub.sync_service_snapshots();
                 Ok(json!({
@@ -1894,10 +1962,28 @@ impl RealHostBridge {
                             "network.vpn_connect requires VPN uuid or name".to_owned(),
                         )
                     })?;
-                self.try_block_on(self.hub.network().vpn_connect(target))?
-                    .map_err(service_err_to_host)?;
-                self.hub.sync_service_snapshots();
-                Ok(json!({ "ok": true, "uuid": target }))
+                let resolved =
+                    kylver_services::network::resolve_vpn_connection(&snap.network.vpns, target)
+                        .map_err(service_err_to_host)?;
+                if self.offline_io_sandbox || !snap.network.available {
+                    return Err(HostError::OperationFailed(
+                        "NetworkManager system D-Bus not connected".to_owned(),
+                    ));
+                }
+                let uuid = resolved.uuid.clone();
+                let spawn_uuid = uuid.clone();
+                let hub = self.hub.clone();
+                self.hub.runtime_handle().spawn(async move {
+                    if let Err(err) = hub.network().vpn_connect(&spawn_uuid).await {
+                        tracing::warn!(
+                            uuid = %spawn_uuid,
+                            error = %err,
+                            "async network.vpn_connect failed"
+                        );
+                    }
+                    hub.sync_service_snapshots();
+                });
+                Ok(json!({ "ok": true, "uuid": uuid, "pending": true }))
             }
             "vpn_disconnect" => {
                 let target = extract_str(&params, &["uuid", "name", "id", "vpn"])
@@ -1908,10 +1994,40 @@ impl RealHostBridge {
                             "network.vpn_disconnect requires VPN uuid or name".to_owned(),
                         )
                     })?;
-                self.try_block_on(self.hub.network().vpn_disconnect(target))?
-                    .map_err(service_err_to_host)?;
-                self.hub.sync_service_snapshots();
-                Ok(json!({ "ok": true, "uuid": target }))
+                let resolved =
+                    kylver_services::network::resolve_vpn_connection(&snap.network.vpns, target)
+                        .map_err(service_err_to_host)?;
+                let disconnectable = resolved.active
+                    || resolved.active_path.is_some()
+                    || resolved.state
+                        == kylver_services::network::NM_ACTIVE_CONNECTION_STATE_ACTIVATING
+                    || resolved.state
+                        == kylver_services::network::NM_ACTIVE_CONNECTION_STATE_DEACTIVATING;
+                if !disconnectable {
+                    return Err(HostError::InvalidArgument(format!(
+                        "VPN connection `{}` is not active",
+                        resolved.name
+                    )));
+                }
+                if self.offline_io_sandbox || !snap.network.available {
+                    return Err(HostError::OperationFailed(
+                        "NetworkManager system D-Bus not connected".to_owned(),
+                    ));
+                }
+                let uuid = resolved.uuid.clone();
+                let spawn_uuid = uuid.clone();
+                let hub = self.hub.clone();
+                self.hub.runtime_handle().spawn(async move {
+                    if let Err(err) = hub.network().vpn_disconnect(&spawn_uuid).await {
+                        tracing::warn!(
+                            uuid = %spawn_uuid,
+                            error = %err,
+                            "async network.vpn_disconnect failed"
+                        );
+                    }
+                    hub.sync_service_snapshots();
+                });
+                Ok(json!({ "ok": true, "uuid": uuid, "pending": true }))
             }
             "stats" => {
                 let iface = extract_str(&params, &["iface", "interface"]);
@@ -1974,7 +2090,9 @@ impl RealHostBridge {
                 let (enabled, percent) = parse_power_charge_limit_params(&params)?;
                 let power = self.hub.power().clone();
                 let updated = self
-                    .try_block_on(
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "power.set_charge_limit",
                         self.hub
                             .spawn_blocking(move || power.set_charge_limit(enabled, percent)),
                     )?
@@ -1988,7 +2106,11 @@ impl RealHostBridge {
             "top_up_once" => {
                 let power = self.hub.power().clone();
                 let updated = self
-                    .try_block_on(self.hub.spawn_blocking(move || power.top_up_once()))?
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "power.top_up_once",
+                        self.hub.spawn_blocking(move || power.top_up_once()),
+                    )?
                     .map_err(|err| {
                         HostError::OperationFailed(format!("power top_up_once task failed: {err}"))
                     })?
@@ -1999,7 +2121,11 @@ impl RealHostBridge {
             "cancel_top_up" => {
                 let power = self.hub.power().clone();
                 let updated = self
-                    .try_block_on(self.hub.spawn_blocking(move || power.cancel_top_up()))?
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "power.cancel_top_up",
+                        self.hub.spawn_blocking(move || power.cancel_top_up()),
+                    )?
                     .map_err(|err| {
                         HostError::OperationFailed(format!(
                             "power cancel_top_up task failed: {err}"
@@ -2383,14 +2509,22 @@ impl RealHostBridge {
             }
             "cycle" => {
                 let next = self
-                    .try_block_on(self.hub.fcitx5().next_input_method())?
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "fcitx5.cycle",
+                        self.hub.fcitx5().next_input_method(),
+                    )?
                     .map_err(service_err_to_host)?;
                 self.hub.sync_service_snapshots();
                 serialize_json(&next)
             }
             "toggle" => {
                 let next = self
-                    .try_block_on(self.hub.fcitx5().toggle())?
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "fcitx5.toggle",
+                        self.hub.fcitx5().toggle(),
+                    )?
                     .map_err(service_err_to_host)?;
                 self.hub.sync_service_snapshots();
                 serialize_json(&next)
@@ -2405,7 +2539,11 @@ impl RealHostBridge {
                         )
                     })?;
                 let next = self
-                    .try_block_on(self.hub.fcitx5().set_current_im(im_name))?
+                    .try_block_on_timeout(
+                        FAST_BRIDGE_OP_TIMEOUT,
+                        "fcitx5.set_current_im",
+                        self.hub.fcitx5().set_current_im(im_name),
+                    )?
                     .map_err(service_err_to_host)?;
                 self.hub.sync_service_snapshots();
                 serialize_json(&next)
@@ -8610,7 +8748,7 @@ accent = "#e87a5d"
         assert_eq!(arr[1]["active"], json!(false));
 
         // Unknown/unsafe VPN returns InvalidArgument; inactive disconnect returns InvalidArgument;
-        // valid VPN in offline mode reaches NetworkService and returns OperationFailed (not Unsupported).
+        // valid VPN in offline/sandbox mode returns OperationFailed synchronously.
         assert!(matches!(
             bridge.network_call("test.net", "vpn_connect", json!("nonexistent")),
             Err(HostError::InvalidArgument(_))
@@ -8627,6 +8765,52 @@ accent = "#e87a5d"
             bridge.network_call("test.net", "vpn_disconnect", json!("Work WireGuard")),
             Err(HostError::OperationFailed(_))
         ));
+
+        // When NetworkManager is available and not sandboxed, vpn_connect/vpn_disconnect resolve
+        // synchronously and spawn async work immediately without blocking the UI thread.
+        let mut live_net = hub.network().snapshot();
+        live_net.available = true;
+        hub.network().set_snapshot(live_net);
+        hub.sync_service_snapshots();
+        let (tx_live, _rx_live) = mpsc::channel();
+        let live_bridge = RealHostBridge::new(
+            hub.clone(),
+            ShellDispatcher::from_mpsc(tx_live),
+            Arc::new(Mutex::new(PopupCoordinator::new())),
+        );
+        let connect_res = live_bridge
+            .network_call("test.net", "vpn_connect", json!("Home OpenVPN"))
+            .expect("live vpn_connect returns pending immediately");
+        assert_eq!(
+            connect_res,
+            json!({
+                "ok": true,
+                "uuid": "22222222-2222-2222-2222-222222222222",
+                "pending": true,
+            })
+        );
+        let disconnect_res = live_bridge
+            .network_call("test.net", "vpn_disconnect", json!("Work WireGuard"))
+            .expect("live vpn_disconnect returns pending immediately");
+        assert_eq!(
+            disconnect_res,
+            json!({
+                "ok": true,
+                "uuid": "11111111-1111-1111-1111-111111111111",
+                "pending": true,
+            })
+        );
+
+        // `try_block_on_timeout` must bound stalled futures and report a timeout error.
+        let timeout_err = live_bridge
+            .try_block_on_timeout(Duration::from_millis(25), "test.stalled", async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            })
+            .expect_err("stalled future must time out cleanly");
+        assert!(
+            matches!(timeout_err, HostError::OperationFailed(ref msg) if msg.contains("timed out")),
+            "expected timeout OperationFailed, got {timeout_err:?}"
+        );
 
         hub.stop();
     }

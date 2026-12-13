@@ -543,13 +543,10 @@ fn build_theme_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         "backgrounds",
         "current_background",
         "apply",
-        "preview_colors",
         "set_background",
         "next_background",
-        "remove",
         "prefetch_thumbnails",
         "text_size",
-        "set_text_size",
     ] {
         let c = ctx.clone();
         t.set(
@@ -560,7 +557,159 @@ fn build_theme_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             })?,
         )?;
     }
+    {
+        let c = ctx.clone();
+        t.set(
+            "preview_colors",
+            lua.create_function(move |lua, raw: Option<Value>| {
+                let params = parse_theme_preview_colors_args(raw, "shell.theme.preview_colors")?;
+                invoke_service(lua, &c, ServiceDomain::Theme, "preview_colors", params)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "remove",
+            lua.create_function(move |lua, raw: Value| {
+                let params = parse_theme_remove_args(raw, "shell.theme.remove")?;
+                invoke_service(lua, &c, ServiceDomain::Theme, "remove", params)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "set_text_size",
+            lua.create_function(move |lua, raw: Value| {
+                let params = parse_theme_set_text_size_args(raw, "shell.theme.set_text_size")?;
+                invoke_service(lua, &c, ServiceDomain::Theme, "set_text_size", params)
+            })?,
+        )?;
+    }
     Ok(t)
+}
+
+fn parse_theme_preview_colors_args(
+    raw: Option<Value>,
+    api: &str,
+) -> mlua::Result<serde_json::Value> {
+    match raw {
+        None | Some(Value::Nil) => Ok(serde_json::Value::Null),
+        Some(Value::String(s)) => {
+            let trimmed = s.to_str()?.trim().to_owned();
+            if trimmed.is_empty() {
+                Ok(serde_json::Value::Null)
+            } else {
+                Ok(serde_json::json!(trimmed))
+            }
+        }
+        Some(Value::Table(tbl)) => {
+            let slug_val: Value = tbl.get("slug")?;
+            match slug_val {
+                Value::Nil => {
+                    if let Some(pair) = tbl.pairs::<Value, Value>().next() {
+                        let _ = pair?;
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "{api} expects optional string `slug`"
+                        )));
+                    }
+                    Ok(serde_json::Value::Null)
+                }
+                Value::String(s) => {
+                    let trimmed = s.to_str()?.trim().to_owned();
+                    if trimmed.is_empty() {
+                        Ok(serde_json::Value::Null)
+                    } else {
+                        Ok(serde_json::json!({ "slug": trimmed }))
+                    }
+                }
+                other => Err(mlua::Error::RuntimeError(format!(
+                    "{api} expects optional string `slug`, got {}",
+                    other.type_name()
+                ))),
+            }
+        }
+        Some(other) => Err(mlua::Error::RuntimeError(format!(
+            "{api} expects nil, string slug, or {{ slug = string? }}, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn parse_theme_remove_args(raw: Value, api: &str) -> mlua::Result<serde_json::Value> {
+    match raw {
+        Value::String(s) => {
+            let trimmed = s.to_str()?.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{api} requires non-empty theme slug"
+                )));
+            }
+            Ok(serde_json::json!(trimmed))
+        }
+        Value::Table(tbl) => {
+            let slug_val: Value = tbl.get("slug")?;
+            match slug_val {
+                Value::String(s) => {
+                    let trimmed = s.to_str()?.trim().to_owned();
+                    if trimmed.is_empty() {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "{api} requires non-empty string `slug`"
+                        )));
+                    }
+                    Ok(serde_json::json!({ "slug": trimmed }))
+                }
+                other => Err(mlua::Error::RuntimeError(format!(
+                    "{api} requires non-empty string `slug`, got {}",
+                    other.type_name()
+                ))),
+            }
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "{api} requires string slug or {{ slug = string }}, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn parse_positive_f32_number(val: &Value, api: &str) -> mlua::Result<f64> {
+    let n = parse_lua_finite_f64(val, api)?;
+    if !(n > 0.0 && n <= f64::from(f32::MAX)) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{api} expects positive finite f32-representable number, got {n}"
+        )));
+    }
+    let as_f32 = n as f32;
+    if !as_f32.is_finite() || as_f32 <= 0.0 {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{api} expects positive finite f32-representable number, got {n}"
+        )));
+    }
+    Ok(n)
+}
+
+fn parse_theme_set_text_size_args(raw: Value, api: &str) -> mlua::Result<serde_json::Value> {
+    match raw {
+        Value::Table(tbl) => {
+            for key in ["size", "px", "base_size", "value"] {
+                let field: Value = tbl.get(key)?;
+                if !matches!(field, Value::Nil) {
+                    let n = parse_positive_f32_number(&field, api)?;
+                    let mut map = serde_json::Map::new();
+                    map.insert(key.to_owned(), serde_json::json!(n));
+                    return Ok(serde_json::Value::Object(map));
+                }
+            }
+            Err(mlua::Error::RuntimeError(format!(
+                "{api} requires positive finite `size`/`px`/`base_size`/`value`"
+            )))
+        }
+        other => {
+            let n = parse_positive_f32_number(&other, api)?;
+            Ok(serde_json::json!(n))
+        }
+    }
 }
 
 fn build_ui_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
@@ -2121,93 +2270,175 @@ fn parse_optional_output_arg(val: Option<Value>, api: &str) -> mlua::Result<Opti
     }
 }
 
+fn parse_brightness_get_args(raw: Option<Value>, api: &str) -> mlua::Result<serde_json::Value> {
+    match raw {
+        None | Some(Value::Nil) => Ok(serde_json::Value::Null),
+        Some(Value::String(_)) => {
+            if let Some(output) = parse_optional_output_arg(raw, api)? {
+                Ok(serde_json::json!(output))
+            } else {
+                Ok(serde_json::Value::Null)
+            }
+        }
+        Some(Value::Table(tbl)) => {
+            let mut matched: Option<(&'static str, String)> = None;
+            for key in ["connector", "monitor", "name", "output"] {
+                let field: Value = tbl.get(key)?;
+                if !matches!(field, Value::Nil) {
+                    let parsed = parse_optional_output_arg(Some(field), api)?;
+                    if matched.is_none()
+                        && let Some(val) = parsed
+                    {
+                        matched = Some((key, val));
+                    }
+                }
+            }
+            if let Some((key, val)) = matched {
+                let mut map = serde_json::Map::new();
+                map.insert(key.to_owned(), serde_json::json!(val));
+                Ok(serde_json::Value::Object(map))
+            } else {
+                for pair in tbl.pairs::<Value, Value>() {
+                    let (k, _) = pair?;
+                    let is_known = matches!(
+                        k,
+                        Value::String(ref s)
+                            if matches!(
+                                s.to_str().ok().as_deref(),
+                                Some("connector" | "monitor" | "name" | "output")
+                            )
+                    );
+                    if !is_known {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "{api} expects optional string `connector`/`monitor`/`name`/`output`"
+                        )));
+                    }
+                }
+                Ok(serde_json::Value::Null)
+            }
+        }
+        Some(other) => Err(mlua::Error::RuntimeError(format!(
+            "{api} expects nil, string output/connector, or table, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 fn parse_brightness_set_args(
-    lua: &Lua,
     first: Value,
     second: Option<Value>,
     api: &str,
 ) -> mlua::Result<serde_json::Value> {
     match first {
         Value::Table(tbl) => {
-            let mut found_num = false;
+            let mut matched_num: Option<(&'static str, u32)> = None;
             for key in ["percent", "value", "brightness"] {
                 let raw: Value = tbl.get(key)?;
                 if !matches!(raw, Value::Nil) {
-                    let n = parse_lua_finite_f64(&raw, api)?;
-                    if !(0.0..=100.0).contains(&n) {
+                    let n = parse_lua_strict_u32(&raw, api)?;
+                    if n > 100 {
                         return Err(mlua::Error::RuntimeError(format!(
-                            "{api} expects percent in 0..=100, got {n}"
+                            "{api} expects integer percent in 0..=100, got {n}"
                         )));
                     }
-                    found_num = true;
-                    break;
+                    if matched_num.is_none() {
+                        matched_num = Some((key, n));
+                    }
                 }
             }
-            if !found_num {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{api} requires finite `percent` in 0..=100"
-                )));
+            let (num_key, num_val) = matched_num.ok_or_else(|| {
+                mlua::Error::RuntimeError(format!("{api} requires integer `percent` in 0..=100"))
+            })?;
+            let mut matched_output: Option<(&'static str, String)> = None;
+            for key in ["connector", "monitor", "name", "output"] {
+                let raw: Value = tbl.get(key)?;
+                if !matches!(raw, Value::Nil) {
+                    let parsed = parse_optional_output_arg(Some(raw), api)?;
+                    if matched_output.is_none()
+                        && let Some(val) = parsed
+                    {
+                        matched_output = Some((key, val));
+                    }
+                }
             }
-            from_lua_json(lua, Value::Table(tbl))
+            let mut map = serde_json::Map::new();
+            map.insert(num_key.to_owned(), serde_json::json!(num_val));
+            if let Some((out_key, out_val)) = matched_output {
+                map.insert(out_key.to_owned(), serde_json::json!(out_val));
+            }
+            Ok(serde_json::Value::Object(map))
         }
         other => {
-            let n = parse_lua_finite_f64(&other, api)?;
-            if !(0.0..=100.0).contains(&n) {
+            let n = parse_lua_strict_u32(&other, api)?;
+            if n > 100 {
                 return Err(mlua::Error::RuntimeError(format!(
-                    "{api} expects percent in 0..=100, got {n}"
+                    "{api} expects integer percent in 0..=100, got {n}"
                 )));
             }
-            let num_json = from_lua_json(lua, other)?;
             if let Some(output) = parse_optional_output_arg(second, api)? {
-                Ok(serde_json::json!([num_json, output]))
+                Ok(serde_json::json!([n, output]))
             } else {
-                Ok(num_json)
+                Ok(serde_json::json!(n))
             }
         }
     }
 }
 
 fn parse_brightness_adjust_args(
-    lua: &Lua,
     first: Value,
     second: Option<Value>,
     api: &str,
 ) -> mlua::Result<serde_json::Value> {
     match first {
         Value::Table(tbl) => {
-            let mut found_num = false;
+            let mut matched_num: Option<(&'static str, i32)> = None;
             for key in ["delta", "step"] {
                 let raw: Value = tbl.get(key)?;
                 if !matches!(raw, Value::Nil) {
-                    let n = parse_lua_finite_f64(&raw, api)?;
-                    if !(-100.0..=100.0).contains(&n) {
+                    let n = parse_lua_strict_i32(&raw, api)?;
+                    if !(-100..=100).contains(&n) {
                         return Err(mlua::Error::RuntimeError(format!(
-                            "{api} expects delta in -100..=100, got {n}"
+                            "{api} expects integer delta in -100..=100, got {n}"
                         )));
                     }
-                    found_num = true;
-                    break;
+                    if matched_num.is_none() {
+                        matched_num = Some((key, n));
+                    }
                 }
             }
-            if !found_num {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{api} requires finite `delta` in -100..=100"
-                )));
+            let (num_key, num_val) = matched_num.ok_or_else(|| {
+                mlua::Error::RuntimeError(format!("{api} requires integer `delta` in -100..=100"))
+            })?;
+            let mut matched_output: Option<(&'static str, String)> = None;
+            for key in ["connector", "monitor", "name", "output"] {
+                let raw: Value = tbl.get(key)?;
+                if !matches!(raw, Value::Nil) {
+                    let parsed = parse_optional_output_arg(Some(raw), api)?;
+                    if matched_output.is_none()
+                        && let Some(val) = parsed
+                    {
+                        matched_output = Some((key, val));
+                    }
+                }
             }
-            from_lua_json(lua, Value::Table(tbl))
+            let mut map = serde_json::Map::new();
+            map.insert(num_key.to_owned(), serde_json::json!(num_val));
+            if let Some((out_key, out_val)) = matched_output {
+                map.insert(out_key.to_owned(), serde_json::json!(out_val));
+            }
+            Ok(serde_json::Value::Object(map))
         }
         other => {
-            let n = parse_lua_finite_f64(&other, api)?;
-            if !(-100.0..=100.0).contains(&n) {
+            let n = parse_lua_strict_i32(&other, api)?;
+            if !(-100..=100).contains(&n) {
                 return Err(mlua::Error::RuntimeError(format!(
-                    "{api} expects delta in -100..=100, got {n}"
+                    "{api} expects integer delta in -100..=100, got {n}"
                 )));
             }
-            let num_json = from_lua_json(lua, other)?;
             if let Some(output) = parse_optional_output_arg(second, api)? {
-                Ok(serde_json::json!([num_json, output]))
+                Ok(serde_json::json!([n, output]))
             } else {
-                Ok(num_json)
+                Ok(serde_json::json!(n))
             }
         }
     }
@@ -2263,11 +2494,22 @@ fn attach_monitor_control_methods(
 ) -> mlua::Result<()> {
     {
         let c = ctx.clone();
+        let api = format!("{prefix}.brightness_get");
+        t.set(
+            "brightness_get",
+            lua.create_function(move |lua, raw: Option<Value>| {
+                let params = parse_brightness_get_args(raw, &api)?;
+                invoke_service(lua, &c, ServiceDomain::Compositor, "brightness_get", params)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
         let api = format!("{prefix}.brightness_set");
         t.set(
             "brightness_set",
             lua.create_function(move |lua, (first, second): (Value, Option<Value>)| {
-                let params = parse_brightness_set_args(lua, first, second, &api)?;
+                let params = parse_brightness_set_args(first, second, &api)?;
                 invoke_service(lua, &c, ServiceDomain::Compositor, "brightness_set", params)
             })?,
         )?;
@@ -2278,7 +2520,7 @@ fn attach_monitor_control_methods(
         t.set(
             "brightness_adjust",
             lua.create_function(move |lua, (first, second): (Value, Option<Value>)| {
-                let params = parse_brightness_adjust_args(lua, first, second, &api)?;
+                let params = parse_brightness_adjust_args(first, second, &api)?;
                 invoke_service(
                     lua,
                     &c,
@@ -2409,7 +2651,6 @@ fn build_compositor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "close_window",
             "toggle_float",
             "set_monitor",
-            "brightness_get",
             "kbd_brightness_get",
             "night_light_get",
             "keybinds",
@@ -2480,7 +2721,7 @@ fn build_monitor_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         lua,
         ctx,
         ServiceDomain::Compositor,
-        &["brightness_get", "kbd_brightness_get", "night_light_get"],
+        &["kbd_brightness_get", "night_light_get"],
         "monitor.changed",
     )?;
     {
@@ -3806,6 +4047,9 @@ mod tests {
             shell.power.cancel_top_up()
             shell.fcitx5.set_im("mozc")
             shell.compositor.brightness_list()
+            shell.compositor.brightness_get()
+            shell.compositor.brightness_get("DP-1")
+            shell.compositor.brightness_get({ output = "eDP-1" })
             shell.compositor.brightness_set(70, "DP-1")
             shell.compositor.brightness_adjust(-10, "eDP-1")
             shell.compositor.night_light_status()
@@ -3814,6 +4058,11 @@ mod tests {
             shell.compositor.cycle_xkb_layout()
             shell.compositor.cycle_xkb_layout(-1)
             shell.compositor.set_xkb_layout(1)
+            shell.theme.preview_colors("nord")
+            shell.theme.preview_colors()
+            shell.theme.remove("my-theme")
+            shell.theme.set_text_size(14.5)
+            shell.theme.set_text_size({ size = 16 })
             "#,
         )
         .exec()
@@ -3917,6 +4166,21 @@ mod tests {
                 ),
                 (
                     "compositor".to_owned(),
+                    "brightness_get".to_owned(),
+                    Value::Null
+                ),
+                (
+                    "compositor".to_owned(),
+                    "brightness_get".to_owned(),
+                    json!("DP-1")
+                ),
+                (
+                    "compositor".to_owned(),
+                    "brightness_get".to_owned(),
+                    json!({ "output": "eDP-1" })
+                ),
+                (
+                    "compositor".to_owned(),
                     "brightness_set".to_owned(),
                     json!([70, "DP-1"])
                 ),
@@ -3955,6 +4219,19 @@ mod tests {
                     "set_keyboard_layout".to_owned(),
                     json!(1)
                 ),
+                (
+                    "theme".to_owned(),
+                    "preview_colors".to_owned(),
+                    json!("nord")
+                ),
+                ("theme".to_owned(), "preview_colors".to_owned(), Value::Null),
+                ("theme".to_owned(), "remove".to_owned(), json!("my-theme")),
+                ("theme".to_owned(), "set_text_size".to_owned(), json!(14.5)),
+                (
+                    "theme".to_owned(),
+                    "set_text_size".to_owned(),
+                    json!({ "size": 16.0 })
+                ),
             ]
         );
 
@@ -3983,17 +4260,39 @@ mod tests {
             r#"shell.power.set_charge_limit("true", 80)"#,
             r#"shell.fcitx5.set_im("")"#,
             "shell.fcitx5.set_im(99)",
+            "shell.compositor.brightness_get(0/0)",
+            "shell.compositor.brightness_get(math.huge)",
+            "shell.compositor.brightness_get(123)",
+            "shell.compositor.brightness_get({ output = 0/0 })",
             "shell.compositor.brightness_set(0/0)",
             "shell.compositor.brightness_set(math.huge)",
             "shell.compositor.brightness_set(101)",
             "shell.compositor.brightness_set(-1)",
+            "shell.compositor.brightness_set(50.5)",
+            "shell.compositor.brightness_set({ percent = 50.5 })",
+            "shell.compositor.brightness_set({ percent = 50, output = 123 })",
+            "shell.compositor.brightness_set({ percent = 50, connector = 0/0 })",
             "shell.compositor.brightness_adjust(0/0)",
             "shell.compositor.brightness_adjust(101)",
+            "shell.compositor.brightness_adjust(5.5)",
+            "shell.compositor.brightness_adjust({ delta = 5, output = 123 })",
             "shell.compositor.cycle_xkb_layout(0/0)",
             "shell.compositor.cycle_xkb_layout(1.5)",
             "shell.compositor.set_xkb_layout(-1)",
             "shell.compositor.set_xkb_layout(0/0)",
             "shell.compositor.set_night_light(true, 0/0)",
+            "shell.theme.preview_colors(0/0)",
+            "shell.theme.preview_colors(math.huge)",
+            "shell.theme.preview_colors(true)",
+            "shell.theme.preview_colors({ slug = 123 })",
+            r#"shell.theme.remove("")"#,
+            "shell.theme.remove(0/0)",
+            "shell.theme.set_text_size(0/0)",
+            "shell.theme.set_text_size(math.huge)",
+            "shell.theme.set_text_size(1e300)",
+            "shell.theme.set_text_size(0)",
+            "shell.theme.set_text_size(-12)",
+            "shell.theme.set_text_size({ size = 0/0 })",
         ] {
             assert!(
                 lua.load(bad_script).exec().is_err(),

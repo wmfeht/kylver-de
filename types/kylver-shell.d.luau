@@ -886,7 +886,7 @@ export type ShellClipboardModule = {
 	unpin: (id: string) -> JsonValue,
 	toggle_pin: (id: string) -> JsonValue,
 	delete: (id: string) -> boolean,
-	clear: (include_pinned: boolean?) -> boolean,
+	clear: (include_pinned: (boolean | { include_pinned: boolean? })?) -> { ok: boolean, include_pinned: boolean },
 	on_change: (cb: TopicCallback?) -> (),
 }
 
