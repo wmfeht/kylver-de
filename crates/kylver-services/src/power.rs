@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -16,7 +17,7 @@ use zbus::zvariant::OwnedValue;
 use zbus::{Connection, Proxy};
 
 use crate::ServiceError;
-use crate::config::{kylver_state_dir, write_file_atomic};
+use crate::config::{kylver_state_dir, write_file_atomic, write_file_atomic_private};
 use crate::io_host::{ProcessRunSpec, process_run};
 
 /// UPower well-known D-Bus service name.
@@ -43,6 +44,18 @@ pub const LOGIND_BUS_NAME: &str = "org.freedesktop.login1";
 pub const LOGIND_OBJECT_PATH: &str = "/org/freedesktop/login1";
 /// `systemd-logind` manager interface name.
 pub const LOGIND_MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
+
+/// Default battery charge-threshold limit percentage (`80%`).
+pub const DEFAULT_CHARGE_LIMIT_PERCENT: u8 = 80;
+/// Minimum allowed battery charge-threshold limit percentage (`50%`).
+pub const MIN_CHARGE_LIMIT_PERCENT: u8 = 50;
+/// Maximum allowed battery charge-threshold limit percentage (`95%`).
+pub const MAX_CHARGE_LIMIT_PERCENT: u8 = 95;
+
+const FULL_CHARGE_THRESHOLD_PERCENT: u8 = 100;
+const SYSFS_POWER_SUPPLY_ROOT: &str = "/sys/class/power_supply";
+const CHARGE_CONTROL_END_THRESHOLD: &str = "charge_control_end_threshold";
+const CHARGE_STOP_THRESHOLD: &str = "charge_stop_threshold";
 
 const LOGIND_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -338,7 +351,30 @@ impl BatteryUsageHistory {
     }
 }
 
-/// Aggregated UPower + PowerProfiles snapshot exposed through [`crate::ShellSnapshot`].
+/// Snapshot of Linux sysfs battery charge-threshold capability and state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChargeLimitSnapshot {
+    /// Whether a supported sysfs battery charge-threshold control file was discovered.
+    pub supported: bool,
+    /// Whether the current user has write permission to the sysfs threshold control file.
+    pub writable: bool,
+    /// Whether a charge limit below 100% is currently active (or armed while top-up is active).
+    pub enabled: bool,
+    /// Configured charge limit percentage (`50..=95`, default `80`).
+    pub percent: u8,
+    /// Minimum allowed charge limit percentage (`50`).
+    pub min_percent: u8,
+    /// Maximum allowed charge limit percentage (`95`).
+    pub max_percent: u8,
+    /// Whether a one-shot 100% top-up override is currently active.
+    pub top_up_active: bool,
+    /// Sysfs power-supply battery device directory name (e.g. `"BAT0"`), if discovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+/// Aggregated UPower + PowerProfiles + sysfs charge-limit snapshot exposed through
+/// [`crate::ShellSnapshot`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PowerSnapshot {
     /// Whether UPower or PowerProfilesDaemon is available on system D-Bus.
@@ -351,6 +387,34 @@ pub struct PowerSnapshot {
     pub power_profiles: PowerProfileSnapshot,
     /// Rolling 24-hour hourly battery usage buckets.
     pub usage_24h: Vec<HourlyBatteryBucket>,
+    /// Sysfs battery charge-threshold capability and state.
+    #[serde(default)]
+    pub charge_limit: ChargeLimitSnapshot,
+    /// Top-level compatibility field mirroring [`ChargeLimitSnapshot::supported`].
+    #[serde(default)]
+    pub charge_limit_supported: bool,
+    /// Top-level compatibility field mirroring [`ChargeLimitSnapshot::enabled`].
+    #[serde(default)]
+    pub charge_limit_enabled: bool,
+    /// Top-level compatibility field mirroring [`ChargeLimitSnapshot::percent`].
+    #[serde(default)]
+    pub charge_limit_percent: u8,
+    /// Top-level compatibility field mirroring [`ChargeLimitSnapshot::top_up_active`].
+    #[serde(default)]
+    pub top_up_active: bool,
+}
+
+impl PowerSnapshot {
+    /// Updates [`Self::charge_limit`] and keeps the top-level compatibility fields
+    /// (`charge_limit_supported`, `charge_limit_enabled`, `charge_limit_percent`,
+    /// `top_up_active`) synchronized.
+    pub fn set_charge_limit_snapshot(&mut self, charge_limit: ChargeLimitSnapshot) {
+        self.charge_limit_supported = charge_limit.supported;
+        self.charge_limit_enabled = charge_limit.enabled;
+        self.charge_limit_percent = charge_limit.percent;
+        self.top_up_active = charge_limit.top_up_active;
+        self.charge_limit = charge_limit;
+    }
 }
 
 /// Resolves the default Kylver battery usage persistence path
@@ -360,6 +424,301 @@ pub fn default_usage_json_path() -> PathBuf {
     kylver_state_dir()
         .map(|d| d.join("battery/usage.json"))
         .unwrap_or_else(|| std::env::temp_dir().join("kylver-battery-usage.json"))
+}
+
+/// Resolves the default Kylver battery charge-limit persistence path
+/// (`$XDG_STATE_HOME/kylver/battery/charge-limit.json` or
+/// `~/.local/state/kylver/battery/charge-limit.json`).
+#[must_use]
+pub fn default_charge_limit_state_path() -> PathBuf {
+    kylver_state_dir()
+        .map(|d| d.join("battery/charge-limit.json"))
+        .unwrap_or_else(|| std::env::temp_dir().join("kylver-battery-charge-limit.json"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedChargeLimitState {
+    #[serde(default = "default_saved_limit_percent")]
+    saved_limit_percent: u8,
+    #[serde(default)]
+    top_up_active: bool,
+}
+
+const fn default_saved_limit_percent() -> u8 {
+    DEFAULT_CHARGE_LIMIT_PERCENT
+}
+
+impl Default for PersistedChargeLimitState {
+    fn default() -> Self {
+        Self {
+            saved_limit_percent: DEFAULT_CHARGE_LIMIT_PERCENT,
+            top_up_active: false,
+        }
+    }
+}
+
+impl PersistedChargeLimitState {
+    fn load(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut parsed: Self = serde_json::from_str(&raw).unwrap_or_default();
+        parsed.saved_limit_percent = clamp_charge_limit_percent(parsed.saved_limit_percent);
+        parsed
+    }
+
+    fn save_atomic(&self, path: &Path) -> Result<(), ServiceError> {
+        let normalized = Self {
+            saved_limit_percent: clamp_charge_limit_percent(self.saved_limit_percent),
+            top_up_active: self.top_up_active,
+        };
+        let data = serde_json::to_vec_pretty(&normalized)?;
+        write_file_atomic_private(path, &data)?;
+        Ok(())
+    }
+}
+
+const fn clamp_charge_limit_percent(percent: u8) -> u8 {
+    if percent < MIN_CHARGE_LIMIT_PERCENT {
+        MIN_CHARGE_LIMIT_PERCENT
+    } else if percent > MAX_CHARGE_LIMIT_PERCENT {
+        MAX_CHARGE_LIMIT_PERCENT
+    } else {
+        percent
+    }
+}
+
+struct ChargeThresholdTarget {
+    device: String,
+    attr_name: &'static str,
+    path: PathBuf,
+}
+
+fn is_safe_power_supply_dir(power_supply_root: &Path, entry_path: &Path) -> bool {
+    let Ok(sym_meta) = fs::symlink_metadata(entry_path) else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() {
+        let Ok(canonical_entry) = fs::canonicalize(entry_path) else {
+            return false;
+        };
+        if !canonical_entry.is_dir() {
+            return false;
+        }
+        if power_supply_root == Path::new(SYSFS_POWER_SUPPLY_ROOT) {
+            canonical_entry.starts_with(Path::new("/sys"))
+        } else {
+            fs::canonicalize(power_supply_root)
+                .is_ok_and(|canonical_root| canonical_entry.starts_with(&canonical_root))
+        }
+    } else {
+        sym_meta.file_type().is_dir()
+    }
+}
+
+fn is_safe_regular_sysfs_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn find_charge_threshold_target(power_supply_root: &Path) -> Option<ChargeThresholdTarget> {
+    let mut candidates: Vec<(String, PathBuf)> = fs::read_dir(power_supply_root)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            if !name.starts_with("BAT") {
+                return None;
+            }
+            let path = entry.path();
+            if is_safe_power_supply_dir(power_supply_root, &path) {
+                Some((name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (device, dir) in candidates {
+        for attr_name in [CHARGE_CONTROL_END_THRESHOLD, CHARGE_STOP_THRESHOLD] {
+            let path = dir.join(attr_name);
+            if is_safe_regular_sysfs_file(&path) {
+                return Some(ChargeThresholdTarget {
+                    device,
+                    attr_name,
+                    path,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn probe_sysfs_writable(path: &Path) -> bool {
+    if !is_safe_regular_sysfs_file(path) {
+        return false;
+    }
+    fs::OpenOptions::new().write(true).open(path).is_ok()
+}
+
+fn read_sysfs_threshold_value(path: &Path) -> Option<u8> {
+    if !is_safe_regular_sysfs_file(path) {
+        return None;
+    }
+    fs::read_to_string(path).ok()?.trim().parse::<u8>().ok()
+}
+
+fn write_sysfs_threshold_value(
+    target: &ChargeThresholdTarget,
+    raw_value: u8,
+) -> Result<(), ServiceError> {
+    if !is_safe_regular_sysfs_file(&target.path) {
+        return Err(ServiceError::Config(format!(
+            "battery charge threshold file `{}` is not a regular file",
+            target.path.display()
+        )));
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&target.path)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                ServiceError::PermissionDenied(format!(
+                    "{} requires udev rule or pkexec helper",
+                    target.attr_name
+                ))
+            } else {
+                ServiceError::Io(err)
+            }
+        })?;
+    writeln!(file, "{raw_value}").map_err(|err| {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            ServiceError::PermissionDenied(format!(
+                "{} requires udev rule or pkexec helper",
+                target.attr_name
+            ))
+        } else {
+            ServiceError::Io(err)
+        }
+    })?;
+    Ok(())
+}
+
+/// Reads the current battery charge-threshold state from the live Linux sysfs root
+/// (`/sys/class/power_supply`) and default persisted state file.
+#[must_use]
+pub fn read_charge_limit() -> ChargeLimitSnapshot {
+    let state_path = default_charge_limit_state_path();
+    read_charge_limit_in(Path::new(SYSFS_POWER_SUPPLY_ROOT), Some(&state_path))
+}
+
+/// Deterministic helper reading battery charge-threshold state from `power_supply_root`
+/// (`BAT*/charge_control_end_threshold`, falling back to `BAT*/charge_stop_threshold`) and
+/// optional persisted `state_file` (`charge-limit.json`).
+#[must_use]
+pub fn read_charge_limit_in(
+    power_supply_root: &Path,
+    state_file: Option<&Path>,
+) -> ChargeLimitSnapshot {
+    let persisted = state_file
+        .map(PersistedChargeLimitState::load)
+        .unwrap_or_default();
+    read_charge_limit_with_state(power_supply_root, &persisted)
+}
+
+fn read_charge_limit_with_state(
+    power_supply_root: &Path,
+    persisted: &PersistedChargeLimitState,
+) -> ChargeLimitSnapshot {
+    let saved_percent = clamp_charge_limit_percent(persisted.saved_limit_percent);
+    let Some(target) = find_charge_threshold_target(power_supply_root) else {
+        return ChargeLimitSnapshot {
+            supported: false,
+            writable: false,
+            enabled: false,
+            percent: saved_percent,
+            min_percent: MIN_CHARGE_LIMIT_PERCENT,
+            max_percent: MAX_CHARGE_LIMIT_PERCENT,
+            top_up_active: false,
+            device: None,
+        };
+    };
+
+    let Some(raw_val) = read_sysfs_threshold_value(&target.path) else {
+        return ChargeLimitSnapshot {
+            supported: false,
+            writable: false,
+            enabled: false,
+            percent: saved_percent,
+            min_percent: MIN_CHARGE_LIMIT_PERCENT,
+            max_percent: MAX_CHARGE_LIMIT_PERCENT,
+            top_up_active: false,
+            device: Some(target.device),
+        };
+    };
+
+    let writable = probe_sysfs_writable(&target.path);
+    let hw_uncapped = raw_val == 0 || raw_val >= FULL_CHARGE_THRESHOLD_PERCENT;
+
+    let (enabled, percent, top_up_active) = if hw_uncapped {
+        if persisted.top_up_active {
+            (true, saved_percent, true)
+        } else {
+            (false, saved_percent, false)
+        }
+    } else {
+        (true, clamp_charge_limit_percent(raw_val), false)
+    };
+
+    ChargeLimitSnapshot {
+        supported: true,
+        writable,
+        enabled,
+        percent,
+        min_percent: MIN_CHARGE_LIMIT_PERCENT,
+        max_percent: MAX_CHARGE_LIMIT_PERCENT,
+        top_up_active,
+        device: Some(target.device),
+    }
+}
+
+/// Deterministic helper writing a battery charge threshold to the first supported `BAT*` device
+/// under `power_supply_root` (`charge_control_end_threshold`, falling back to
+/// `charge_stop_threshold`).
+///
+/// When `enabled` is `true`, writes `percent.clamp(50, 95)`. When `enabled` is `false`, writes
+/// `100` to lift the threshold while returning `percent.clamp(50, 95)` in the snapshot.
+///
+/// # Errors
+/// Returns [`ServiceError::PermissionDenied`] when sysfs denies write access,
+/// [`ServiceError::Config`] when no supported battery threshold device exists, or
+/// [`ServiceError::Io`] on other I/O errors.
+pub fn write_charge_limit_in(
+    power_supply_root: &Path,
+    enabled: bool,
+    percent: u8,
+) -> Result<ChargeLimitSnapshot, ServiceError> {
+    let target = find_charge_threshold_target(power_supply_root).ok_or_else(|| {
+        ServiceError::Config("battery charge limit is not supported on this device".to_owned())
+    })?;
+    let clamped = clamp_charge_limit_percent(percent);
+    let raw_target = if enabled {
+        clamped
+    } else {
+        FULL_CHARGE_THRESHOLD_PERCENT
+    };
+    write_sysfs_threshold_value(&target, raw_target)?;
+    Ok(ChargeLimitSnapshot {
+        supported: true,
+        writable: true,
+        enabled,
+        percent: clamped,
+        min_percent: MIN_CHARGE_LIMIT_PERCENT,
+        max_percent: MAX_CHARGE_LIMIT_PERCENT,
+        top_up_active: false,
+        device: Some(target.device),
+    })
 }
 
 fn current_epoch_secs() -> u64 {
@@ -383,27 +742,77 @@ pub fn should_persist_usage_sample(
         || sample.charging != last_charging
 }
 
+type PowerChangeCallback = Arc<dyn Fn(PowerSnapshot) + Send + Sync>;
+
+struct ChargeLimitController {
+    power_supply_root: Option<PathBuf>,
+    state_path: Option<PathBuf>,
+    state: PersistedChargeLimitState,
+}
+
+impl ChargeLimitController {
+    fn new(power_supply_root: Option<PathBuf>, state_path: Option<PathBuf>) -> Self {
+        let state_exists = state_path.as_deref().is_some_and(Path::is_file);
+        let mut state = state_path
+            .as_deref()
+            .map(PersistedChargeLimitState::load)
+            .unwrap_or_default();
+        if let Some(root) = power_supply_root.as_deref() {
+            let probed = read_charge_limit_with_state(root, &state);
+            if probed.supported && probed.enabled && !probed.top_up_active {
+                if !state_exists {
+                    state.saved_limit_percent = clamp_charge_limit_percent(probed.percent);
+                }
+                state.top_up_active = false;
+            }
+        }
+        Self {
+            power_supply_root,
+            state_path,
+            state,
+        }
+    }
+
+    fn read_snapshot(&mut self) -> Option<ChargeLimitSnapshot> {
+        let root = self.power_supply_root.as_deref()?;
+        let snap = read_charge_limit_with_state(root, &self.state);
+        if snap.supported && snap.enabled && !snap.top_up_active && self.state.top_up_active {
+            self.state.top_up_active = false;
+        }
+        Some(snap)
+    }
+
+    fn persist_if_configured(&self) -> Result<(), ServiceError> {
+        if let Some(path) = self.state_path.as_deref() {
+            self.state.save_atomic(path)?;
+        }
+        Ok(())
+    }
+}
+
 struct PowerServiceInner {
     snapshot: RwLock<PowerSnapshot>,
     connection: AsyncMutex<Option<Connection>>,
     usage_path: Option<PathBuf>,
     usage_history: Mutex<BatteryUsageHistory>,
     last_persisted_sample: Mutex<Option<(u64, f64, bool)>>,
+    charge_limit: Mutex<ChargeLimitController>,
+    on_change: RwLock<Option<PowerChangeCallback>>,
     offline_mode: AtomicBool,
     capabilities: RwLock<PowerCapabilities>,
     recorded_session_actions: Mutex<Vec<SessionPowerAction>>,
 }
 
 /// Reactive UPower + `net.hadess.PowerProfiles` + `systemd-logind` power service with 24h usage
-/// persistence.
+/// persistence and sysfs battery charge-threshold control.
 #[derive(Clone)]
 pub struct PowerService {
     inner: Arc<PowerServiceInner>,
 }
 
 impl PowerService {
-    /// Creates an offline [`PowerService`] using an explicit `usage_path` (no D-Bus calls until
-    /// [`Self::start`] connects to the system bus).
+    /// Creates an offline [`PowerService`] using an explicit `usage_path` (no D-Bus or live sysfs
+    /// calls until [`Self::start`] connects to the system bus).
     #[must_use]
     pub fn with_usage_path(usage_path: PathBuf) -> Self {
         let history = BatteryUsageHistory::load(&usage_path);
@@ -412,6 +821,8 @@ impl PowerService {
             .samples
             .last()
             .map(|s| (s.timestamp_secs, s.percentage, s.charging));
+        let charge_limit_state_path = Some(usage_path.with_file_name("charge-limit.json"));
+        let controller = ChargeLimitController::new(None, charge_limit_state_path);
         let initial = PowerSnapshot {
             usage_24h: history.hourly_buckets(now),
             ..PowerSnapshot::default()
@@ -423,6 +834,50 @@ impl PowerService {
                 usage_path: Some(usage_path),
                 usage_history: Mutex::new(history),
                 last_persisted_sample: Mutex::new(last_persisted),
+                charge_limit: Mutex::new(controller),
+                on_change: RwLock::new(None),
+                offline_mode: AtomicBool::new(true),
+                capabilities: RwLock::new(PowerCapabilities::default()),
+                recorded_session_actions: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Creates a hermetic [`PowerService`] with explicit mock or custom `power_supply_root` and
+    /// optional `charge_limit_state_path` and `usage_path` (ideal for isolated `TempDir` tests).
+    #[must_use]
+    pub fn with_charge_limit_paths(
+        usage_path: Option<PathBuf>,
+        power_supply_root: PathBuf,
+        charge_limit_state_path: Option<PathBuf>,
+    ) -> Self {
+        let history = usage_path
+            .as_deref()
+            .map(BatteryUsageHistory::load)
+            .unwrap_or_default();
+        let now = current_epoch_secs();
+        let last_persisted = history
+            .samples
+            .last()
+            .map(|s| (s.timestamp_secs, s.percentage, s.charging));
+        let mut controller =
+            ChargeLimitController::new(Some(power_supply_root), charge_limit_state_path);
+        let mut initial = PowerSnapshot {
+            usage_24h: history.hourly_buckets(now),
+            ..PowerSnapshot::default()
+        };
+        if let Some(limit) = controller.read_snapshot() {
+            initial.set_charge_limit_snapshot(limit);
+        }
+        Self {
+            inner: Arc::new(PowerServiceInner {
+                snapshot: RwLock::new(initial),
+                connection: AsyncMutex::new(None),
+                usage_path,
+                usage_history: Mutex::new(history),
+                last_persisted_sample: Mutex::new(last_persisted),
+                charge_limit: Mutex::new(controller),
+                on_change: RwLock::new(None),
                 offline_mode: AtomicBool::new(true),
                 capabilities: RwLock::new(PowerCapabilities::default()),
                 recorded_session_actions: Mutex::new(Vec::new()),
@@ -441,6 +896,8 @@ impl PowerService {
                 usage_path: None,
                 usage_history: Mutex::new(BatteryUsageHistory::default()),
                 last_persisted_sample: Mutex::new(None),
+                charge_limit: Mutex::new(ChargeLimitController::new(None, None)),
+                on_change: RwLock::new(None),
                 offline_mode: AtomicBool::new(true),
                 capabilities: RwLock::new(PowerCapabilities::all_allowed()),
                 recorded_session_actions: Mutex::new(Vec::new()),
@@ -448,11 +905,296 @@ impl PowerService {
         }
     }
 
-    /// Creates a live-configured [`PowerService`] backed by Kylver's default usage file path
-    /// (offline until [`Self::start`] is called).
+    /// Creates a live-configured [`PowerService`] backed by Kylver's default usage and
+    /// charge-limit persistence paths (offline until [`Self::start`] is called).
     #[must_use]
     pub fn live() -> Self {
-        Self::with_usage_path(default_usage_json_path())
+        Self::with_charge_limit_paths(
+            Some(default_usage_json_path()),
+            PathBuf::from(SYSFS_POWER_SUPPLY_ROOT),
+            Some(default_charge_limit_state_path()),
+        )
+    }
+
+    /// Reconfigures the sysfs `power_supply_root` and optional `charge_limit_state_path` on an
+    /// existing service (useful for hermetic integration tests) and refreshes the cached
+    /// [`ChargeLimitSnapshot`].
+    pub fn set_charge_limit_paths(
+        &self,
+        power_supply_root: PathBuf,
+        charge_limit_state_path: Option<PathBuf>,
+    ) -> ChargeLimitSnapshot {
+        let limit = {
+            let mut controller =
+                ChargeLimitController::new(Some(power_supply_root), charge_limit_state_path);
+            let snap = controller.read_snapshot().unwrap_or_default();
+            *self
+                .inner
+                .charge_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = controller;
+            snap
+        };
+        self.update_snapshot_charge_limit(limit.clone());
+        limit
+    }
+
+    /// Re-reads the configured sysfs power-supply root and updates the cached
+    /// [`ChargeLimitSnapshot`].
+    #[must_use]
+    pub fn refresh_charge_limit(&self) -> ChargeLimitSnapshot {
+        let probed = {
+            let mut guard = self
+                .inner
+                .charge_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.read_snapshot()
+        };
+        match probed {
+            Some(limit) => {
+                self.update_snapshot_charge_limit(limit.clone());
+                limit
+            }
+            None => self.snapshot().charge_limit,
+        }
+    }
+
+    /// Enables or disables the battery charge threshold in sysfs and persists the saved limit
+    /// atomically (`0600`).
+    ///
+    /// - When `enabled` is `false`, writes `100` to sysfs while preserving `saved_limit_percent`
+    ///   and clearing `top_up_active`.
+    /// - When `enabled` is `true`, restores `saved_limit_percent` (or writes `percent.clamp(50, 95)`
+    ///   when `Some`) and clears `top_up_active`.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::PermissionDenied`] when sysfs denies write access,
+    /// [`ServiceError::Config`] when charge limiting is unsupported or offline, or
+    /// [`ServiceError::Io`] / [`ServiceError::Json`] on persistence failure.
+    pub fn set_charge_limit(
+        &self,
+        enabled: bool,
+        percent: Option<u8>,
+    ) -> Result<ChargeLimitSnapshot, ServiceError> {
+        let updated = {
+            let mut guard = self
+                .inner
+                .charge_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let root = self.resolve_power_supply_root_locked(&guard)?;
+            let target_percent = if enabled {
+                percent.map_or(guard.state.saved_limit_percent, clamp_charge_limit_percent)
+            } else {
+                clamp_charge_limit_percent(guard.state.saved_limit_percent)
+            };
+            let written = write_charge_limit_in(&root, enabled, target_percent)?;
+            if enabled {
+                guard.state.saved_limit_percent = written.percent;
+            }
+            guard.state.top_up_active = false;
+            guard.persist_if_configured()?;
+            written
+        };
+        self.update_snapshot_charge_limit(updated.clone());
+        Ok(updated)
+    }
+
+    /// Temporarily lifts the battery charge threshold to `100%` for one charge cycle, persists
+    /// `top_up_active = true`, and automatically re-arms `saved_limit_percent` once UPower
+    /// transitions to [`BatteryState::FullyCharged`] or [`BatteryState::Discharging`].
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::PermissionDenied`] when sysfs denies write access,
+    /// [`ServiceError::Config`] when charge limiting is unsupported or offline, or
+    /// [`ServiceError::Io`] / [`ServiceError::Json`] on persistence failure.
+    pub fn top_up_once(&self) -> Result<ChargeLimitSnapshot, ServiceError> {
+        let updated = {
+            let mut guard = self
+                .inner
+                .charge_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let root = self.resolve_power_supply_root_locked(&guard)?;
+            let saved = clamp_charge_limit_percent(guard.state.saved_limit_percent);
+            let written = write_charge_limit_in(&root, false, saved)?;
+            guard.state.saved_limit_percent = saved;
+            guard.state.top_up_active = true;
+            guard.persist_if_configured()?;
+            ChargeLimitSnapshot {
+                supported: true,
+                writable: true,
+                enabled: true,
+                percent: saved,
+                min_percent: MIN_CHARGE_LIMIT_PERCENT,
+                max_percent: MAX_CHARGE_LIMIT_PERCENT,
+                top_up_active: true,
+                device: written.device,
+            }
+        };
+        self.update_snapshot_charge_limit(updated.clone());
+        Ok(updated)
+    }
+
+    /// Cancels an active one-shot top-up, immediately re-arming `saved_limit_percent` in sysfs and
+    /// clearing `top_up_active`.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::PermissionDenied`] when sysfs denies write access,
+    /// [`ServiceError::Config`] when charge limiting is unsupported or offline, or
+    /// [`ServiceError::Io`] / [`ServiceError::Json`] on persistence failure.
+    pub fn cancel_top_up(&self) -> Result<ChargeLimitSnapshot, ServiceError> {
+        let updated = {
+            let mut guard = self
+                .inner
+                .charge_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let root = self.resolve_power_supply_root_locked(&guard)?;
+            let saved = clamp_charge_limit_percent(guard.state.saved_limit_percent);
+            let written = write_charge_limit_in(&root, true, saved)?;
+            guard.state.saved_limit_percent = saved;
+            guard.state.top_up_active = false;
+            guard.persist_if_configured()?;
+            written
+        };
+        self.update_snapshot_charge_limit(updated.clone());
+        Ok(updated)
+    }
+
+    /// Processes a UPower battery charge-state update and automatically re-arms the saved battery
+    /// charge limit when `top_up_active` is set and `state` transitions to
+    /// [`BatteryState::FullyCharged`] or [`BatteryState::Discharging`].
+    ///
+    /// Does not prematurely re-arm while [`BatteryState::Charging`],
+    /// [`BatteryState::PendingCharge`], or [`BatteryState::Unknown`].
+    ///
+    /// Returns `Ok(Some(snapshot))` when auto-rearm fired, or `Ok(None)` when no transition was
+    /// required.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if re-arming the sysfs threshold or persisting state fails.
+    pub fn on_battery_state_update(
+        &self,
+        state: BatteryState,
+    ) -> Result<Option<ChargeLimitSnapshot>, ServiceError> {
+        if !matches!(
+            state,
+            BatteryState::FullyCharged | BatteryState::Discharging
+        ) {
+            return Ok(None);
+        }
+        let rearmed = {
+            let mut guard = self
+                .inner
+                .charge_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.state.top_up_active {
+                return Ok(None);
+            }
+            let root = self.resolve_power_supply_root_locked(&guard)?;
+            let saved = clamp_charge_limit_percent(guard.state.saved_limit_percent);
+            let written = write_charge_limit_in(&root, true, saved)?;
+            guard.state.top_up_active = false;
+            guard.persist_if_configured()?;
+            written
+        };
+        self.update_snapshot_charge_limit(rearmed.clone());
+        Ok(Some(rearmed))
+    }
+
+    /// Applies an incoming UPower/PowerProfiles [`PowerSnapshot`], triggers top-up auto-rearm if
+    /// the battery reached [`BatteryState::FullyCharged`] or [`BatteryState::Discharging`],
+    /// refreshes sysfs charge-limit fields, and notifies registered subscribers on change.
+    pub fn apply_snapshot(&self, mut next: PowerSnapshot) -> PowerSnapshot {
+        if let Err(err) = self.on_battery_state_update(next.battery.state) {
+            tracing::warn!(error = %err, state = ?next.battery.state, "failed to auto-rearm battery charge limit after top-up");
+        }
+        let charge_limit = {
+            let mut guard = self
+                .inner
+                .charge_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.read_snapshot()
+        };
+        if let Some(limit) = charge_limit {
+            next.set_charge_limit_snapshot(limit);
+        } else {
+            let existing = self.snapshot().charge_limit;
+            next.set_charge_limit_snapshot(existing);
+        }
+
+        let changed = {
+            let mut guard = self
+                .inner
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard != next {
+                *guard = next.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify_change(next.clone());
+        }
+        next
+    }
+
+    fn resolve_power_supply_root_locked(
+        &self,
+        guard: &ChargeLimitController,
+    ) -> Result<PathBuf, ServiceError> {
+        if let Some(root) = guard.power_supply_root.as_ref() {
+            return Ok(root.clone());
+        }
+        if self.inner.offline_mode.load(Ordering::Acquire) {
+            return Err(ServiceError::Config(
+                "battery charge limit is unavailable in offline mode".to_owned(),
+            ));
+        }
+        Ok(PathBuf::from(SYSFS_POWER_SUPPLY_ROOT))
+    }
+
+    fn update_snapshot_charge_limit(&self, limit: ChargeLimitSnapshot) {
+        let updated = {
+            let mut guard = self
+                .inner
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.charge_limit == limit
+                && guard.charge_limit_supported == limit.supported
+                && guard.charge_limit_enabled == limit.enabled
+                && guard.charge_limit_percent == limit.percent
+                && guard.top_up_active == limit.top_up_active
+            {
+                None
+            } else {
+                guard.set_charge_limit_snapshot(limit);
+                Some(guard.clone())
+            }
+        };
+        if let Some(next) = updated {
+            self.notify_change(next);
+        }
+    }
+
+    fn notify_change(&self, snapshot: PowerSnapshot) {
+        let callback = self
+            .inner
+            .on_change
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = callback {
+            cb(snapshot);
+        }
     }
 
     /// Returns a cloned copy of the current [`PowerSnapshot`].
@@ -611,7 +1353,26 @@ impl PowerService {
         on_change: impl Fn(PowerSnapshot) + Send + Sync + 'static,
     ) -> tokio::task::JoinHandle<()> {
         let service = self.clone();
-        let on_change = Arc::new(on_change);
+        let on_change: PowerChangeCallback = Arc::new(on_change);
+        *service
+            .inner
+            .on_change
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&on_change));
+        {
+            let mut cl = service
+                .inner
+                .charge_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cl.power_supply_root.is_none() {
+                let state_path = cl.state_path.clone();
+                *cl = ChargeLimitController::new(
+                    Some(PathBuf::from(SYSFS_POWER_SUPPLY_ROOT)),
+                    state_path,
+                );
+            }
+        }
         service.inner.offline_mode.store(false, Ordering::Release);
         rt.spawn(async move {
             let conn = match Connection::system().await {
@@ -624,7 +1385,7 @@ impl PowerService {
             *service.inner.connection.lock().await = Some(conn.clone());
 
             let _ = service.probe_capabilities_with_conn(&conn).await;
-            service.refresh_from_dbus(&conn, &on_change).await;
+            service.refresh_from_dbus(&conn).await;
 
             let built_upower = match PropertiesProxy::builder(&conn)
                 .destination(UPOWER_BUS_NAME)
@@ -686,7 +1447,7 @@ impl PowerService {
                     } => {
                         match sig_opt {
                             Some(_) => {
-                                service.refresh_from_dbus(&conn, &on_change).await;
+                                service.refresh_from_dbus(&conn).await;
                             }
                             None => {
                                 upower_stream = None;
@@ -701,7 +1462,7 @@ impl PowerService {
                     } => {
                         match sig_opt {
                             Some(_) => {
-                                service.refresh_from_dbus(&conn, &on_change).await;
+                                service.refresh_from_dbus(&conn).await;
                             }
                             None => {
                                 display_stream = None;
@@ -716,7 +1477,7 @@ impl PowerService {
                     } => {
                         match sig_opt {
                             Some(_) => {
-                                service.refresh_from_dbus(&conn, &on_change).await;
+                                service.refresh_from_dbus(&conn).await;
                             }
                             None => {
                                 profiles_stream = None;
@@ -725,7 +1486,7 @@ impl PowerService {
                     }
                     () = tokio::time::sleep(Duration::from_secs(30)) => {
                         if running.load(Ordering::Acquire) {
-                            service.refresh_from_dbus(&conn, &on_change).await;
+                            service.refresh_from_dbus(&conn).await;
                         }
                     }
                 }
@@ -734,11 +1495,7 @@ impl PowerService {
         })
     }
 
-    async fn refresh_from_dbus(
-        &self,
-        conn: &Connection,
-        on_change: &Arc<impl Fn(PowerSnapshot) + Send + Sync + 'static>,
-    ) {
+    async fn refresh_from_dbus(&self, conn: &Connection) {
         let mut available = false;
         let on_battery =
             match Proxy::new(conn, UPOWER_BUS_NAME, UPOWER_OBJECT_PATH, UPOWER_INTERFACE).await {
@@ -791,24 +1548,14 @@ impl PowerService {
             battery,
             power_profiles,
             usage_24h,
+            ..PowerSnapshot::default()
         };
 
-        let changed = {
-            let mut guard = self
-                .inner
-                .snapshot
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *guard != next {
-                *guard = next.clone();
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
-            on_change(next);
-        }
+        let svc = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = svc.apply_snapshot(next);
+        })
+        .await;
     }
 
     /// Sets the active power profile via `net.hadess.PowerProfiles` D-Bus (falling back to
@@ -1283,5 +2030,336 @@ mod tests {
                 SessionPowerAction::Shutdown,
             ]
         );
+    }
+
+    #[test]
+    fn detects_charge_limit_thresholds_deterministically_and_reports_unsupported_on_desktop() {
+        // 1. Desktop (empty power_supply dir or AC-only) => supported = false.
+        let desktop = tempfile::tempdir().expect("desktop tempdir");
+        fs::create_dir_all(desktop.path().join("AC")).expect("mkdir AC");
+        let desk_snap = read_charge_limit_in(desktop.path(), None);
+        assert!(!desk_snap.supported);
+        assert!(!desk_snap.writable);
+        assert!(!desk_snap.enabled);
+        assert_eq!(desk_snap.percent, DEFAULT_CHARGE_LIMIT_PERCENT);
+        assert_eq!(desk_snap.min_percent, MIN_CHARGE_LIMIT_PERCENT);
+        assert_eq!(desk_snap.max_percent, MAX_CHARGE_LIMIT_PERCENT);
+        assert!(!desk_snap.top_up_active);
+        assert_eq!(desk_snap.device, None);
+
+        // 2. Standard `charge_control_end_threshold` preferred over ThinkPad `charge_stop_threshold`
+        //    and `BAT0` preferred over `BAT1`.
+        let laptop = tempfile::tempdir().expect("laptop tempdir");
+        let bat1 = laptop.path().join("BAT1");
+        let bat0 = laptop.path().join("BAT0");
+        fs::create_dir_all(&bat1).expect("mkdir BAT1");
+        fs::create_dir_all(&bat0).expect("mkdir BAT0");
+        fs::write(bat1.join("charge_control_end_threshold"), "90\n").expect("write BAT1");
+        fs::write(bat0.join("charge_stop_threshold"), "70\n").expect("write BAT0 stop");
+        fs::write(bat0.join("charge_control_end_threshold"), "80\n").expect("write BAT0 end");
+
+        let snap = read_charge_limit_in(laptop.path(), None);
+        assert!(snap.supported);
+        assert!(snap.writable);
+        assert!(snap.enabled);
+        assert_eq!(snap.percent, 80);
+        assert_eq!(snap.device.as_deref(), Some("BAT0"));
+
+        // 3. ThinkPad `charge_stop_threshold` fallback when `charge_control_end_threshold` is absent.
+        let thinkpad = tempfile::tempdir().expect("thinkpad tempdir");
+        let tp_bat = thinkpad.path().join("BAT0");
+        fs::create_dir_all(&tp_bat).expect("mkdir BAT0");
+        fs::write(tp_bat.join("charge_stop_threshold"), "75\n").expect("write stop threshold");
+
+        let tp_snap = read_charge_limit_in(thinkpad.path(), None);
+        assert!(tp_snap.supported);
+        assert!(tp_snap.writable);
+        assert!(tp_snap.enabled);
+        assert_eq!(tp_snap.percent, 75);
+        assert_eq!(tp_snap.device.as_deref(), Some("BAT0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_escaping_symlinks_for_battery_and_threshold_files() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("secret");
+        fs::write(&outside_file, "80\n").expect("write outside");
+
+        let root = tempfile::tempdir().expect("root tempdir");
+        let bat0 = root.path().join("BAT0");
+        fs::create_dir_all(&bat0).expect("mkdir BAT0");
+        symlink(&outside_file, bat0.join("charge_control_end_threshold")).expect("symlink attr");
+
+        let snap = read_charge_limit_in(root.path(), None);
+        assert!(!snap.supported);
+        assert!(write_charge_limit_in(root.path(), true, 80).is_err());
+
+        // Symlinked BAT1 directory escaping power_supply_root must also be ignored.
+        let outside_bat = outside.path().join("fake_bat");
+        fs::create_dir_all(&outside_bat).expect("mkdir outside bat");
+        fs::write(outside_bat.join("charge_control_end_threshold"), "80\n").expect("write");
+        symlink(&outside_bat, root.path().join("BAT1")).expect("symlink bat");
+
+        let snap2 = read_charge_limit_in(root.path(), None);
+        assert!(!snap2.supported);
+    }
+
+    #[test]
+    fn charge_limit_enable_disable_clamping_and_persistence_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ps_root = dir.path().join("power_supply");
+        let bat0 = ps_root.join("BAT0");
+        fs::create_dir_all(&bat0).expect("mkdir BAT0");
+        let threshold_path = bat0.join("charge_control_end_threshold");
+        fs::write(&threshold_path, "100\n").expect("write initial 100");
+        let state_path = dir.path().join("state/battery/charge-limit.json");
+
+        let svc =
+            PowerService::with_charge_limit_paths(None, ps_root.clone(), Some(state_path.clone()));
+        let initial = svc.snapshot();
+        assert!(initial.charge_limit.supported);
+        assert!(initial.charge_limit.writable);
+        assert!(!initial.charge_limit.enabled);
+        assert_eq!(initial.charge_limit.percent, 80);
+        assert!(initial.charge_limit_supported);
+        assert!(!initial.charge_limit_enabled);
+        assert_eq!(initial.charge_limit_percent, 80);
+        assert!(!initial.top_up_active);
+
+        // Enable with clamping below min (30 -> 50) and above max (99 -> 95).
+        let low = svc.set_charge_limit(true, Some(30)).expect("enable low");
+        assert!(low.enabled);
+        assert_eq!(low.percent, 50);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "50"
+        );
+
+        let high = svc.set_charge_limit(true, Some(99)).expect("enable high");
+        assert!(high.enabled);
+        assert_eq!(high.percent, 95);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "95"
+        );
+
+        // Set explicit 80%, then disable -> writes 100 while preserving saved_limit_percent = 80.
+        let enabled = svc.set_charge_limit(true, Some(80)).expect("enable 80");
+        assert!(enabled.enabled);
+        assert_eq!(enabled.percent, 80);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "80"
+        );
+
+        let disabled = svc.set_charge_limit(false, None).expect("disable");
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.percent, 80);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "100"
+        );
+
+        // Verify persisted file has strict 0600 permissions on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&state_path)
+                .expect("state meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Reload a brand new PowerService instance from the persisted state file.
+        let reloaded =
+            PowerService::with_charge_limit_paths(None, ps_root.clone(), Some(state_path.clone()));
+        let reloaded_snap = reloaded.snapshot();
+        assert!(reloaded_snap.charge_limit.supported);
+        assert!(!reloaded_snap.charge_limit.enabled);
+        assert_eq!(reloaded_snap.charge_limit.percent, 80);
+
+        // Re-enabling without specifying percent restores saved_limit_percent (80).
+        let restored = reloaded
+            .set_charge_limit(true, None)
+            .expect("restore saved limit");
+        assert!(restored.enabled);
+        assert_eq!(restored.percent, 80);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "80"
+        );
+    }
+
+    #[test]
+    fn top_up_once_and_auto_rearm_on_fully_charged_and_discharging() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ps_root = dir.path().join("power_supply");
+        let bat0 = ps_root.join("BAT0");
+        fs::create_dir_all(&bat0).expect("mkdir BAT0");
+        let threshold_path = bat0.join("charge_control_end_threshold");
+        fs::write(&threshold_path, "80\n").expect("write initial 80");
+        let state_path = dir.path().join("state/battery/charge-limit.json");
+
+        let svc =
+            PowerService::with_charge_limit_paths(None, ps_root.clone(), Some(state_path.clone()));
+        svc.set_charge_limit(true, Some(75)).expect("set 75");
+
+        // Trigger top-up once: writes 100 and marks top_up_active = true.
+        let top_up = svc.top_up_once().expect("top_up_once");
+        assert!(top_up.supported);
+        assert!(top_up.enabled);
+        assert!(top_up.top_up_active);
+        assert_eq!(top_up.percent, 75);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "100"
+        );
+        assert!(svc.snapshot().top_up_active);
+
+        // Must NOT prematurely re-arm while still Charging or PendingCharge.
+        assert!(
+            svc.on_battery_state_update(BatteryState::PendingCharge)
+                .expect("pending charge")
+                .is_none()
+        );
+        assert!(
+            svc.on_battery_state_update(BatteryState::Charging)
+                .expect("charging")
+                .is_none()
+        );
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "100"
+        );
+        assert!(svc.snapshot().top_up_active);
+
+        // Transition to FullyCharged auto-rearms saved 75% limit and clears top_up_active.
+        let rearmed = svc
+            .on_battery_state_update(BatteryState::FullyCharged)
+            .expect("fully charged")
+            .expect("should auto-rearm");
+        assert!(rearmed.enabled);
+        assert!(!rearmed.top_up_active);
+        assert_eq!(rearmed.percent, 75);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "75"
+        );
+        assert!(!svc.snapshot().top_up_active);
+
+        // Trigger top-up once again, then test Discharging via apply_snapshot().
+        svc.top_up_once().expect("second top_up_once");
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "100"
+        );
+        let applied = svc.apply_snapshot(PowerSnapshot {
+            available: true,
+            on_battery: true,
+            battery: BatterySnapshot {
+                is_present: true,
+                percentage: 92.0,
+                state: BatteryState::Discharging,
+                ..BatterySnapshot::default()
+            },
+            ..PowerSnapshot::default()
+        });
+        assert!(applied.charge_limit.enabled);
+        assert!(!applied.charge_limit.top_up_active);
+        assert!(!applied.top_up_active);
+        assert_eq!(applied.charge_limit.percent, 75);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "75"
+        );
+
+        // Cancel top-up explicitly before charge finishes.
+        svc.top_up_once().expect("third top_up_once");
+        assert!(svc.snapshot().top_up_active);
+        let canceled = svc.cancel_top_up().expect("cancel_top_up");
+        assert!(canceled.enabled);
+        assert!(!canceled.top_up_active);
+        assert_eq!(canceled.percent, 75);
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "75"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_sysfs_reports_not_writable_and_returns_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ps_root = dir.path().join("power_supply");
+        let bat0 = ps_root.join("BAT0");
+        fs::create_dir_all(&bat0).expect("mkdir BAT0");
+        let threshold_path = bat0.join("charge_control_end_threshold");
+        fs::write(&threshold_path, "80\n").expect("write 80");
+        fs::set_permissions(&threshold_path, fs::Permissions::from_mode(0o444))
+            .expect("chmod 0444");
+
+        let state_path = dir.path().join("state/battery/charge-limit.json");
+        let probed = read_charge_limit_in(&ps_root, Some(&state_path));
+        assert!(probed.supported);
+        assert!(!probed.writable);
+        assert!(probed.enabled);
+        assert_eq!(probed.percent, 80);
+        // Probing writable must not truncate or alter the sysfs file.
+        assert_eq!(
+            fs::read_to_string(&threshold_path).expect("read").trim(),
+            "80"
+        );
+
+        let svc = PowerService::with_charge_limit_paths(None, ps_root.clone(), Some(state_path));
+        let err = svc
+            .set_charge_limit(false, None)
+            .expect_err("write to 0444 must fail");
+        match err {
+            ServiceError::PermissionDenied(msg) => {
+                assert!(
+                    msg.contains(
+                        "charge_control_end_threshold requires udev rule or pkexec helper"
+                    ),
+                    "unexpected permission error message: {msg}"
+                );
+            }
+            other => panic!("expected ServiceError::PermissionDenied, got {other:?}"),
+        }
+
+        let top_up_err = svc
+            .top_up_once()
+            .expect_err("top_up_once on 0444 must fail");
+        assert!(matches!(top_up_err, ServiceError::PermissionDenied(_)));
+
+        // Restore write bit for clean teardown.
+        fs::set_permissions(&threshold_path, fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+    }
+
+    #[test]
+    fn legacy_power_snapshot_json_deserializes_with_default_charge_limit() {
+        let legacy = serde_json::json!({
+            "available": true,
+            "on_battery": true,
+            "battery": BatterySnapshot::default(),
+            "power_profiles": PowerProfileSnapshot::default(),
+            "usage_24h": []
+        });
+        let parsed: PowerSnapshot =
+            serde_json::from_value(legacy).expect("legacy PowerSnapshot JSON");
+        assert!(parsed.available);
+        assert!(parsed.on_battery);
+        assert_eq!(parsed.charge_limit, ChargeLimitSnapshot::default());
+        assert!(!parsed.charge_limit_supported);
+        assert!(!parsed.charge_limit_enabled);
+        assert_eq!(parsed.charge_limit_percent, 0);
+        assert!(!parsed.top_up_active);
     }
 }

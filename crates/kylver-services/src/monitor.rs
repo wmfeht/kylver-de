@@ -58,6 +58,9 @@ pub const DEFAULT_BRIGHTNESS_WRITE_HOLDOFF: Duration = Duration::from_millis(1_5
 /// Default per-bus write debounce interval coalescing rapid slider drags (150 ms).
 pub const DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE: Duration = Duration::from_millis(150);
 
+/// Default write debounce interval for standalone per-monitor DDC/CI slider coalescing (250 ms).
+pub const DEFAULT_MONITOR_WRITE_DEBOUNCE: Duration = Duration::from_millis(250);
+
 /// Default bounded timeout per `ddcutil` subprocess invocation (3 seconds).
 pub const DEFAULT_DDCUTIL_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -127,6 +130,30 @@ pub enum BrightnessBackend {
     Unavailable,
 }
 
+impl BrightnessBackend {
+    /// Returns the human-readable backing device identifier (`"intel_backlight"` or `"i2c-7"`),
+    /// if a backend is bound.
+    #[must_use]
+    pub fn device_name(&self) -> Option<String> {
+        match self {
+            Self::Sysfs { device } => Some(device.clone()),
+            Self::DdcCi { bus } => Some(format!("i2c-{bus}")),
+            Self::Unavailable => None,
+        }
+    }
+
+    /// Returns the canonical kebab-case backend kind string (`"sysfs"`, `"ddc-ci"`, or
+    /// `"unavailable"`).
+    #[must_use]
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Sysfs { .. } => "sysfs",
+            Self::DdcCi { .. } => "ddc-ci",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 /// Per-connector display brightness state and bound control backend.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayBrightnessInfo {
@@ -149,6 +176,130 @@ impl DisplayBrightnessInfo {
             available: false,
             percent: 100,
             backend: BrightnessBackend::Unavailable,
+        }
+    }
+}
+
+/// Output descriptor hint used by [`read_all_monitor_brightness`] and
+/// [`read_all_monitor_brightness_in`] to dispatch internal sysfs backlights vs external DDC/CI
+/// displays.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputBrightnessHint {
+    /// Logical Wayland output name (e.g. `"eDP-1"`, `"DP-1"`).
+    pub output_name: String,
+    /// DRM connector name (e.g. `"eDP-1"`, `"DP-1"`, `"HDMI-A-1"`).
+    pub connector: String,
+    /// Whether this output is an integrated internal panel (`eDP-*`, `LVDS-*`, `DSI-*`).
+    pub is_internal: bool,
+    /// Optional EDID serial number used to match external displays to DDC/CI buses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edid_serial: Option<String>,
+}
+
+impl OutputBrightnessHint {
+    /// Returns the trimmed output name, falling back to [`Self::connector`] when empty.
+    #[must_use]
+    pub fn effective_output_name(&self) -> &str {
+        let name = self.output_name.trim();
+        if !name.is_empty() {
+            name
+        } else {
+            self.connector.trim()
+        }
+    }
+
+    /// Returns the trimmed DRM connector name, falling back to [`Self::output_name`] when empty.
+    #[must_use]
+    pub fn effective_connector(&self) -> &str {
+        let conn = self.connector.trim();
+        if !conn.is_empty() {
+            conn
+        } else {
+            self.output_name.trim()
+        }
+    }
+
+    /// Returns `true` when this output is flagged internal or matches internal DRM connector
+    /// naming (`eDP-*`, `LVDS-*`, `DSI-*`).
+    #[must_use]
+    pub fn is_internal_panel(&self) -> bool {
+        self.is_internal
+            || is_internal_connector(self.effective_connector())
+            || is_internal_connector(self.effective_output_name())
+    }
+
+    /// Converts this hint into an [`OutputDescriptor`] for DDC/CI bus matching.
+    #[must_use]
+    pub fn to_descriptor(&self) -> OutputDescriptor {
+        OutputDescriptor {
+            connector: self.effective_connector().to_owned(),
+            internal: self.is_internal_panel(),
+            make: String::new(),
+            model: String::new(),
+            serial: self.edid_serial.clone().unwrap_or_default(),
+        }
+    }
+}
+
+impl From<&OutputSummary> for OutputBrightnessHint {
+    fn from(out: &OutputSummary) -> Self {
+        Self {
+            output_name: out.name.clone(),
+            connector: out.name.clone(),
+            is_internal: out.internal || is_internal_connector(&out.name),
+            edid_serial: (!out.serial.trim().is_empty()).then(|| out.serial.clone()),
+        }
+    }
+}
+
+impl From<&OutputDescriptor> for OutputBrightnessHint {
+    fn from(desc: &OutputDescriptor) -> Self {
+        Self {
+            output_name: desc.connector.clone(),
+            connector: desc.connector.clone(),
+            is_internal: desc.internal || is_internal_connector(&desc.connector),
+            edid_serial: (!desc.serial.trim().is_empty()).then(|| desc.serial.clone()),
+        }
+    }
+}
+
+/// Per-monitor brightness entry returned by [`read_all_monitor_brightness`],
+/// [`set_monitor_brightness`], and [`MonitorBrightnessService::entries`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorBrightnessEntry {
+    /// Wayland/DRM output name (e.g. `"eDP-1"`, `"DP-1"`, `"HDMI-A-1"`).
+    pub output_name: String,
+    /// Active brightness control backend bound to this output.
+    pub backend: BrightnessBackend,
+    /// Whether brightness reading and setting is available on this output.
+    pub available: bool,
+    /// Current brightness percentage (`0..=100`, or `100` when unavailable).
+    pub percent: u32,
+    /// Backing device identifier (e.g. `"intel_backlight"` or `"i2c-7"`), if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+impl From<&DisplayBrightnessInfo> for MonitorBrightnessEntry {
+    fn from(info: &DisplayBrightnessInfo) -> Self {
+        Self {
+            output_name: info.connector.clone(),
+            device: info.backend.device_name(),
+            backend: info.backend.clone(),
+            available: info.available,
+            percent: info.percent,
+        }
+    }
+}
+
+impl From<DisplayBrightnessInfo> for MonitorBrightnessEntry {
+    fn from(info: DisplayBrightnessInfo) -> Self {
+        Self {
+            output_name: info.connector,
+            device: info.backend.device_name(),
+            backend: info.backend,
+            available: info.available,
+            percent: info.percent,
         }
     }
 }
@@ -2715,6 +2866,432 @@ impl MonitorBrightnessService {
 
         guard.workers.insert(bus, BusWorker { tx, handle });
     }
+
+    /// Returns all currently tracked connectors as deterministic [`MonitorBrightnessEntry`]
+    /// records ordered by connector name.
+    #[must_use]
+    pub fn entries(&self) -> Vec<MonitorBrightnessEntry> {
+        self.snapshot()
+            .into_values()
+            .map(MonitorBrightnessEntry::from)
+            .collect()
+    }
+
+    /// Sets brightness (`1..=100`) for `output_name`, preserving internal backlight behavior when
+    /// `output_name` is `None` (preferring an internal sysfs connector or the first available
+    /// connector) and dispatching external outputs through the cached DDC/CI backend.
+    ///
+    /// # Errors
+    /// Returns an error message if no suitable backlight or DDC/CI monitor is available or
+    /// updating fails.
+    pub fn set_monitor_brightness(
+        &self,
+        output_name: Option<&str>,
+        percent: u32,
+    ) -> Result<MonitorBrightnessEntry, String> {
+        let clamped = percent.clamp(1, 100);
+        if let Some(name) = output_name.map(str::trim).filter(|s| !s.is_empty()) {
+            return self
+                .set_brightness(name, clamped)
+                .map(MonitorBrightnessEntry::from);
+        }
+
+        let snap = self.snapshot();
+        if let Some(internal) = snap
+            .values()
+            .find(|info| info.available && matches!(info.backend, BrightnessBackend::Sysfs { .. }))
+        {
+            return self
+                .set_brightness(&internal.connector, clamped)
+                .map(MonitorBrightnessEntry::from);
+        }
+        if let Some(first_avail) = snap.values().find(|info| info.available) {
+            return self
+                .set_brightness(&first_avail.connector, clamped)
+                .map(MonitorBrightnessEntry::from);
+        }
+
+        let (offline, backlight_root) = {
+            let guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.offline, guard.backlight_root.clone())
+        };
+        if offline {
+            return Err("no backlight device available in offline mode".to_owned());
+        }
+        let status = set_backlight_percent_in(&backlight_root, clamped)?;
+        Ok(backlight_status_to_entry(None, status))
+    }
+}
+
+/// Injectable external-monitor DDC/CI brightness provider used by
+/// [`read_all_monitor_brightness_in`] and [`set_monitor_brightness_in`] so unit tests can verify
+/// per-monitor dispatch deterministically without spawning `ddcutil` or touching `/sys`.
+pub trait DdcBrightnessProvider {
+    /// Queries current DDC/CI brightness (`VCP 0x10`) for an external output hint.
+    ///
+    /// Returns `Some((bus, percent))` when the monitor supports DDC/CI, or `None` when
+    /// unavailable.
+    fn read_external(&self, output: &OutputBrightnessHint) -> Option<(u32, u32)>;
+
+    /// Sets DDC/CI brightness (`1..=100`, `VCP 0x10`) for the external monitor identified by
+    /// `output_name`, returning the bound Linux I2C bus index on success.
+    ///
+    /// # Errors
+    /// Returns an error message if no DDC/CI display matches `output_name` or the write fails.
+    fn write_external(&self, output_name: &str, percent: u32) -> Result<u32, String>;
+}
+
+impl DdcBrightnessProvider for MonitorBrightnessService {
+    fn read_external(&self, output: &OutputBrightnessHint) -> Option<(u32, u32)> {
+        let info = self
+            .get_cached(output.effective_connector())
+            .or_else(|| self.get_cached(output.effective_output_name()))?;
+        match info.backend {
+            BrightnessBackend::DdcCi { bus } if info.available => {
+                Some((bus, info.percent.min(100)))
+            }
+            BrightnessBackend::DdcCi { .. }
+            | BrightnessBackend::Sysfs { .. }
+            | BrightnessBackend::Unavailable => None,
+        }
+    }
+
+    fn write_external(&self, output_name: &str, percent: u32) -> Result<u32, String> {
+        let updated = self.set_brightness(output_name, percent.clamp(1, 100))?;
+        match updated.backend {
+            BrightnessBackend::DdcCi { bus } => Ok(bus),
+            BrightnessBackend::Sysfs { .. } => Err(format!(
+                "connector `{output_name}` is bound to sysfs backlight, not DDC/CI"
+            )),
+            BrightnessBackend::Unavailable => Err(format!(
+                "DDC/CI brightness unavailable for connector `{output_name}`"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct DebounceSlot {
+    last_dispatched_at: Option<Instant>,
+    pending_percent: Option<u32>,
+}
+
+/// Per-output write debouncer coalescing rapid brightness slider drags into bounded hardware
+/// writes (default window: [`DEFAULT_MONITOR_WRITE_DEBOUNCE`] = `250 ms`).
+#[derive(Debug)]
+pub struct DdcWriteDebouncer {
+    window: Duration,
+    slots: Mutex<BTreeMap<String, DebounceSlot>>,
+}
+
+impl Default for DdcWriteDebouncer {
+    fn default() -> Self {
+        Self::with_default_window()
+    }
+}
+
+impl DdcWriteDebouncer {
+    /// Creates a [`DdcWriteDebouncer`] with an explicit coalescing `window`.
+    #[must_use]
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            slots: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Creates a [`DdcWriteDebouncer`] using [`DEFAULT_MONITOR_WRITE_DEBOUNCE`] (`250 ms`).
+    #[must_use]
+    pub fn with_default_window() -> Self {
+        Self::new(DEFAULT_MONITOR_WRITE_DEBOUNCE)
+    }
+
+    /// Records a slider update for `output` at timestamp `now` (clamped to `1..=100`).
+    ///
+    /// Returns `Some(clamped)` immediately when no write occurred within the debounce window;
+    /// otherwise stores `clamped` as the latest pending value and returns `None` until the window
+    /// expires.
+    #[must_use]
+    pub fn record_at(&self, output: &str, percent: u32, now: Instant) -> Option<u32> {
+        let clamped = percent.clamp(1, 100);
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = guard.entry(output.to_owned()).or_default();
+        let ready = slot
+            .last_dispatched_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.window);
+        if ready {
+            slot.last_dispatched_at = Some(now);
+            slot.pending_percent = None;
+            Some(clamped)
+        } else {
+            slot.pending_percent = Some(clamped);
+            None
+        }
+    }
+
+    /// Flushes and returns the latest coalesced target for `output` once `now` has passed the
+    /// debounce window since the previous dispatch.
+    #[must_use]
+    pub fn take_pending_ready_at(&self, output: &str, now: Instant) -> Option<u32> {
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = guard.get_mut(output)?;
+        let pending = slot.pending_percent?;
+        let ready = slot
+            .last_dispatched_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.window);
+        if ready {
+            slot.last_dispatched_at = Some(now);
+            slot.pending_percent = None;
+            Some(pending)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the currently buffered pending brightness value for `output`, if any.
+    #[must_use]
+    pub fn pending_value(&self, output: &str) -> Option<u32> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(output)
+            .and_then(|slot| slot.pending_percent)
+    }
+
+    /// Returns the configured debounce window duration.
+    #[must_use]
+    pub const fn window(&self) -> Duration {
+        self.window
+    }
+}
+
+struct LiveDdcBrightnessProvider;
+
+impl LiveDdcBrightnessProvider {
+    fn run_bounded<T: Send + 'static>(
+        f: impl FnOnce(DdcutilTransport) -> DdcFuture<'static, Result<T, DdcError>> + Send + 'static,
+    ) -> Result<T, String> {
+        let handle = std::thread::Builder::new()
+            .name("kylver-ddc-sync".to_owned())
+            .spawn(move || -> Result<T, String> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| format!("failed to initialize DDC/CI runtime: {err}"))?;
+                let transport = DdcutilTransport::new();
+                rt.block_on(f(transport)).map_err(|err| err.to_string())
+            })
+            .map_err(|err| format!("failed to spawn DDC/CI worker thread: {err}"))?;
+
+        handle
+            .join()
+            .map_err(|_| "DDC/CI worker thread panicked".to_owned())?
+    }
+
+    fn resolve_bus_for_descriptor(descriptor: &OutputDescriptor) -> Option<u32> {
+        let sysfs_buses = discover_connector_i2c_buses();
+        if let Some(&bus) = sysfs_buses.get(&descriptor.connector) {
+            return Some(bus);
+        }
+        let desc = descriptor.clone();
+        Self::run_bounded(move |transport| {
+            Box::pin(async move {
+                let detected = transport.detect_displays().await?;
+                match_detected_display_bus(&desc, &detected).ok_or_else(|| {
+                    DdcError::CommandFailed(format!(
+                        "no DDC/CI display matched connector `{}`",
+                        desc.connector
+                    ))
+                })
+            })
+        })
+        .ok()
+    }
+}
+
+impl DdcBrightnessProvider for LiveDdcBrightnessProvider {
+    fn read_external(&self, output: &OutputBrightnessHint) -> Option<(u32, u32)> {
+        let descriptor = output.to_descriptor();
+        let bus = Self::resolve_bus_for_descriptor(&descriptor)?;
+        let percent = Self::run_bounded(move |transport| {
+            Box::pin(async move { transport.get_brightness(bus).await })
+        })
+        .ok()?;
+        Some((bus, percent.min(100)))
+    }
+
+    fn write_external(&self, output_name: &str, percent: u32) -> Result<u32, String> {
+        let clamped = percent.clamp(1, 100);
+        let descriptor = OutputDescriptor {
+            connector: output_name.to_owned(),
+            internal: false,
+            ..OutputDescriptor::default()
+        };
+        let bus = Self::resolve_bus_for_descriptor(&descriptor).ok_or_else(|| {
+            format!("no DDC/CI monitor found for external output `{output_name}`")
+        })?;
+        Self::run_bounded(move |transport| {
+            Box::pin(async move { transport.set_brightness(bus, clamped).await })
+        })?;
+        Ok(bus)
+    }
+}
+
+fn backlight_status_to_entry(
+    output_name: Option<&str>,
+    status: BacklightStatus,
+) -> MonitorBrightnessEntry {
+    let device = status.device;
+    let backend = match (status.available, device.clone()) {
+        (true, Some(dev)) => BrightnessBackend::Sysfs { device: dev },
+        _ => BrightnessBackend::Unavailable,
+    };
+    let resolved_name = output_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| device.clone())
+        .unwrap_or_else(|| "internal".to_owned());
+    MonitorBrightnessEntry {
+        output_name: resolved_name,
+        backend,
+        available: status.available,
+        percent: status.percent,
+        device,
+    }
+}
+
+/// Reads per-monitor brightness across all supplied `outputs`, mapping internal panels
+/// (`eDP-*`/`LVDS-*`/`DSI-*` or `is_internal == true`) to `/sys/class/backlight/*` and external
+/// outputs to the DDC/CI backend.
+#[must_use]
+pub fn read_all_monitor_brightness(
+    outputs: &[OutputBrightnessHint],
+) -> Vec<MonitorBrightnessEntry> {
+    let provider = LiveDdcBrightnessProvider;
+    read_all_monitor_brightness_in(outputs, Path::new(SYSFS_BACKLIGHT_ROOT), &provider)
+}
+
+/// Deterministic helper reading per-monitor brightness across `outputs` using an explicit
+/// `backlight_root` and injectable [`DdcBrightnessProvider`].
+#[must_use]
+pub fn read_all_monitor_brightness_in(
+    outputs: &[OutputBrightnessHint],
+    backlight_root: &Path,
+    ddc_provider: &dyn DdcBrightnessProvider,
+) -> Vec<MonitorBrightnessEntry> {
+    let sysfs = read_backlight_status_in(backlight_root);
+    let mut entries = Vec::with_capacity(outputs.len());
+
+    for hint in outputs {
+        let output_name = hint.effective_output_name().to_owned();
+        if hint.is_internal_panel() {
+            if sysfs.available {
+                entries.push(backlight_status_to_entry(Some(&output_name), sysfs.clone()));
+            } else if let Some((bus, pct)) = ddc_provider.read_external(hint) {
+                entries.push(MonitorBrightnessEntry {
+                    output_name,
+                    backend: BrightnessBackend::DdcCi { bus },
+                    available: true,
+                    percent: pct.min(100),
+                    device: Some(format!("i2c-{bus}")),
+                });
+            } else {
+                entries.push(MonitorBrightnessEntry {
+                    output_name,
+                    backend: BrightnessBackend::Unavailable,
+                    available: false,
+                    percent: 100,
+                    device: None,
+                });
+            }
+        } else if let Some((bus, pct)) = ddc_provider.read_external(hint) {
+            entries.push(MonitorBrightnessEntry {
+                output_name,
+                backend: BrightnessBackend::DdcCi { bus },
+                available: true,
+                percent: pct.min(100),
+                device: Some(format!("i2c-{bus}")),
+            });
+        } else {
+            entries.push(MonitorBrightnessEntry {
+                output_name,
+                backend: BrightnessBackend::Unavailable,
+                available: false,
+                percent: 100,
+                device: None,
+            });
+        }
+    }
+
+    entries
+}
+
+/// Sets brightness (`1..=100`) for `output_name`, preserving [`set_backlight_percent`] behavior
+/// when `output_name` is `None` or matches an internal panel (`eDP-*`/`LVDS-*`/`DSI-*`), and
+/// dispatching external outputs through DDC/CI.
+///
+/// # Errors
+/// Returns an error message if no backlight or DDC/CI device is available for `output_name` or
+/// writing fails.
+pub fn set_monitor_brightness(
+    output_name: Option<&str>,
+    percent: u32,
+) -> Result<MonitorBrightnessEntry, String> {
+    let provider = LiveDdcBrightnessProvider;
+    set_monitor_brightness_in(
+        Path::new(SYSFS_BACKLIGHT_ROOT),
+        &provider,
+        output_name,
+        percent,
+    )
+}
+
+/// Deterministic helper setting brightness (`1..=100`) for `output_name` against an explicit
+/// `backlight_root` and injectable [`DdcBrightnessProvider`].
+///
+/// # Errors
+/// Returns an error message if no backlight or DDC/CI device matches `output_name` or writing
+/// fails.
+pub fn set_monitor_brightness_in(
+    backlight_root: &Path,
+    ddc_provider: &dyn DdcBrightnessProvider,
+    output_name: Option<&str>,
+    percent: u32,
+) -> Result<MonitorBrightnessEntry, String> {
+    let clamped = percent.clamp(1, 100);
+    let target = output_name.map(str::trim).filter(|s| !s.is_empty());
+
+    match target {
+        None => {
+            let status = set_backlight_percent_in(backlight_root, clamped)?;
+            Ok(backlight_status_to_entry(None, status))
+        }
+        Some(name) if is_internal_connector(name) => {
+            let status = set_backlight_percent_in(backlight_root, clamped)?;
+            Ok(backlight_status_to_entry(Some(name), status))
+        }
+        Some(name) => {
+            let bus = ddc_provider.write_external(name, clamped)?;
+            Ok(MonitorBrightnessEntry {
+                output_name: name.to_owned(),
+                backend: BrightnessBackend::DdcCi { bus },
+                available: true,
+                percent: clamped,
+                device: Some(format!("i2c-{bus}")),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3592,5 +4169,254 @@ Display 2
                 device: Some("zzz::kbd_backlight".to_owned()),
             }
         );
+    }
+
+    struct MockDdcProvider {
+        displays: Mutex<BTreeMap<String, (u32, u32)>>,
+        writes: Mutex<Vec<(String, u32)>>,
+    }
+
+    impl MockDdcProvider {
+        fn new(entries: impl IntoIterator<Item = (&'static str, u32, u32)>) -> Self {
+            let map = entries
+                .into_iter()
+                .map(|(k, bus, pct)| (k.to_owned(), (bus, pct)))
+                .collect();
+            Self {
+                displays: Mutex::new(map),
+                writes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn writes(&self) -> Vec<(String, u32)> {
+            self.writes.lock().expect("writes lock").clone()
+        }
+    }
+
+    impl DdcBrightnessProvider for MockDdcProvider {
+        fn read_external(&self, output: &OutputBrightnessHint) -> Option<(u32, u32)> {
+            let guard = self.displays.lock().expect("displays lock");
+            guard
+                .get(output.effective_connector())
+                .or_else(|| guard.get(output.effective_output_name()))
+                .copied()
+        }
+
+        fn write_external(&self, output_name: &str, percent: u32) -> Result<u32, String> {
+            let mut guard = self.displays.lock().expect("displays lock");
+            let Some((bus, cur)) = guard.get_mut(output_name) else {
+                return Err(format!("unknown external display `{output_name}`"));
+            };
+            *cur = percent;
+            let bus_idx = *bus;
+            self.writes
+                .lock()
+                .expect("writes lock")
+                .push((output_name.to_owned(), percent));
+            Ok(bus_idx)
+        }
+    }
+
+    #[test]
+    fn dispatches_per_monitor_brightness_across_sysfs_internal_and_mock_ddc_external() {
+        let bl_dir = TempDir::new().expect("backlight tempdir");
+        let intel = bl_dir.path().join("intel_backlight");
+        fs::create_dir_all(&intel).expect("mkdir intel_backlight");
+        fs::write(intel.join("brightness"), "700\n").expect("write cur");
+        fs::write(intel.join("max_brightness"), "1000\n").expect("write max");
+
+        let ddc = MockDdcProvider::new([("DP-1", 7, 45)]);
+        let hints = vec![
+            OutputBrightnessHint {
+                output_name: "eDP-1".to_owned(),
+                connector: "eDP-1".to_owned(),
+                is_internal: true,
+                edid_serial: None,
+            },
+            OutputBrightnessHint {
+                output_name: "DP-1".to_owned(),
+                connector: "DP-1".to_owned(),
+                is_internal: false,
+                edid_serial: Some("SER123".to_owned()),
+            },
+            OutputBrightnessHint {
+                output_name: "HDMI-A-1".to_owned(),
+                connector: "HDMI-A-1".to_owned(),
+                is_internal: false,
+                edid_serial: None,
+            },
+        ];
+
+        let entries = read_all_monitor_brightness_in(&hints, bl_dir.path(), &ddc);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0],
+            MonitorBrightnessEntry {
+                output_name: "eDP-1".to_owned(),
+                backend: BrightnessBackend::Sysfs {
+                    device: "intel_backlight".to_owned(),
+                },
+                available: true,
+                percent: 70,
+                device: Some("intel_backlight".to_owned()),
+            }
+        );
+        assert_eq!(
+            entries[1],
+            MonitorBrightnessEntry {
+                output_name: "DP-1".to_owned(),
+                backend: BrightnessBackend::DdcCi { bus: 7 },
+                available: true,
+                percent: 45,
+                device: Some("i2c-7".to_owned()),
+            }
+        );
+        assert_eq!(
+            entries[2],
+            MonitorBrightnessEntry {
+                output_name: "HDMI-A-1".to_owned(),
+                backend: BrightnessBackend::Unavailable,
+                available: false,
+                percent: 100,
+                device: None,
+            }
+        );
+
+        // `None` targets internal sysfs backlight (preserving `set_backlight_percent` semantics).
+        let none_set = set_monitor_brightness_in(bl_dir.path(), &ddc, None, 55)
+            .expect("set_monitor_brightness None");
+        assert!(none_set.available);
+        assert_eq!(none_set.percent, 55);
+        assert_eq!(none_set.device.as_deref(), Some("intel_backlight"));
+        assert_eq!(
+            fs::read_to_string(intel.join("brightness"))
+                .expect("read brightness")
+                .trim(),
+            "550"
+        );
+
+        // Explicit internal output name clamps `0 -> 1` and writes sysfs.
+        let internal_set = set_monitor_brightness_in(bl_dir.path(), &ddc, Some("eDP-1"), 0)
+            .expect("set_monitor_brightness eDP-1");
+        assert_eq!(internal_set.output_name, "eDP-1");
+        assert_eq!(internal_set.percent, 1);
+        assert_eq!(
+            fs::read_to_string(intel.join("brightness"))
+                .expect("read brightness")
+                .trim(),
+            "10"
+        );
+
+        // External output name clamps `150 -> 100` and dispatches to mock DDC provider.
+        let ext_set = set_monitor_brightness_in(bl_dir.path(), &ddc, Some("DP-1"), 150)
+            .expect("set_monitor_brightness DP-1");
+        assert_eq!(
+            ext_set,
+            MonitorBrightnessEntry {
+                output_name: "DP-1".to_owned(),
+                backend: BrightnessBackend::DdcCi { bus: 7 },
+                available: true,
+                percent: 100,
+                device: Some("i2c-7".to_owned()),
+            }
+        );
+        assert_eq!(ddc.writes(), vec![("DP-1".to_owned(), 100)]);
+
+        // Unknown external output returns error without touching sysfs.
+        assert!(set_monitor_brightness_in(bl_dir.path(), &ddc, Some("HDMI-A-1"), 50).is_err());
+    }
+
+    #[tokio::test]
+    async fn monitor_brightness_service_implements_ddc_provider_and_entries_api() {
+        let drm_dir = TempDir::new().expect("drm tempdir");
+        let bl_dir = TempDir::new().expect("bl tempdir");
+        let intel = bl_dir.path().join("intel_backlight");
+        fs::create_dir_all(&intel).expect("mkdir intel");
+        fs::write(intel.join("brightness"), "800\n").expect("write cur");
+        fs::write(intel.join("max_brightness"), "1000\n").expect("write max");
+        fs::create_dir_all(drm_dir.path().join("card0-DP-1/ddc/i2c-9")).expect("mkdir ddc");
+
+        let transport = Arc::new(InMemoryDdcTransport::new().with_bus(9, 60));
+        let service = MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            transport.clone(),
+            DEFAULT_BRIGHTNESS_CACHE_TTL,
+            DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(5),
+            Some(tokio::runtime::Handle::current()),
+        );
+
+        let outputs = vec![sample_output("eDP-1", true), sample_output("DP-1", false)];
+        let _ = service.discover_and_refresh(&outputs).await;
+
+        let entries = service.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].output_name, "DP-1");
+        assert_eq!(entries[0].backend, BrightnessBackend::DdcCi { bus: 9 });
+        assert_eq!(entries[0].device.as_deref(), Some("i2c-9"));
+        assert_eq!(entries[0].percent, 60);
+        assert_eq!(entries[1].output_name, "eDP-1");
+        assert_eq!(entries[1].device.as_deref(), Some("intel_backlight"));
+        assert_eq!(entries[1].percent, 80);
+
+        // Use MonitorBrightnessService directly as a DdcBrightnessProvider.
+        let hints: Vec<OutputBrightnessHint> =
+            outputs.iter().map(OutputBrightnessHint::from).collect();
+        let combined = read_all_monitor_brightness_in(&hints, bl_dir.path(), &service);
+        assert_eq!(combined[0].output_name, "eDP-1");
+        assert_eq!(combined[0].percent, 80);
+        assert_eq!(combined[1].output_name, "DP-1");
+        assert_eq!(combined[1].percent, 60);
+
+        // `service.set_monitor_brightness(None, 50)` updates internal panel.
+        let updated_internal = service
+            .set_monitor_brightness(None, 50)
+            .expect("set None -> internal");
+        assert_eq!(updated_internal.output_name, "eDP-1");
+        assert_eq!(updated_internal.percent, 50);
+
+        // `service.set_monitor_brightness(Some("DP-1"), 35)` updates external DDC/CI display.
+        let updated_ext = service
+            .set_monitor_brightness(Some("DP-1"), 35)
+            .expect("set DP-1");
+        assert_eq!(updated_ext.output_name, "DP-1");
+        assert_eq!(updated_ext.percent, 35);
+        assert_eq!(updated_ext.device.as_deref(), Some("i2c-9"));
+
+        service.stop();
+    }
+
+    #[test]
+    fn ddc_write_debouncer_coalesces_slider_drags_and_clamps_values() {
+        let debouncer = DdcWriteDebouncer::with_default_window();
+        assert_eq!(debouncer.window(), Duration::from_millis(250));
+
+        let t0 = Instant::now();
+        // First write dispatches immediately and clamps 0 -> 1.
+        assert_eq!(debouncer.record_at("DP-1", 0, t0), Some(1));
+        assert_eq!(debouncer.pending_value("DP-1"), None);
+
+        // Rapid slider updates inside 250ms coalesce to the latest clamped value.
+        assert_eq!(
+            debouncer.record_at("DP-1", 40, t0 + Duration::from_millis(50)),
+            None
+        );
+        assert_eq!(
+            debouncer.record_at("DP-1", 120, t0 + Duration::from_millis(120)),
+            None
+        );
+        assert_eq!(debouncer.pending_value("DP-1"), Some(100));
+        assert_eq!(
+            debouncer.take_pending_ready_at("DP-1", t0 + Duration::from_millis(200)),
+            None
+        );
+
+        // Once 250ms elapses, pending value flushes cleanly.
+        assert_eq!(
+            debouncer.take_pending_ready_at("DP-1", t0 + Duration::from_millis(250)),
+            Some(100)
+        );
+        assert_eq!(debouncer.pending_value("DP-1"), None);
     }
 }

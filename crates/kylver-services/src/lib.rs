@@ -101,17 +101,19 @@ pub use media::{MediaService, MediaSnapshot, MprisPlayer, PlaybackStatus};
 pub use monitor::{
     BacklightStatus, BrightnessBackend, DEFAULT_BRIGHTNESS_CACHE_TTL,
     DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE, DEFAULT_BRIGHTNESS_WRITE_HOLDOFF, DEFAULT_DDCUTIL_TIMEOUT,
-    DdcDetectedDisplay, DdcError, DdcFuture, DdcTransport, DdcutilTransport, DisplayBrightnessInfo,
-    I2cDeviceAccess, InMemoryDdcTransport, KbdBacklightStatus, MonitorBrightnessService,
-    MonitorSnapshot, OutputDescriptor, UPOWER_KBD_BACKLIGHT_BUS_NAME,
+    DEFAULT_MONITOR_WRITE_DEBOUNCE, DdcBrightnessProvider, DdcDetectedDisplay, DdcError, DdcFuture,
+    DdcTransport, DdcWriteDebouncer, DdcutilTransport, DisplayBrightnessInfo, I2cDeviceAccess,
+    InMemoryDdcTransport, KbdBacklightStatus, MonitorBrightnessEntry, MonitorBrightnessService,
+    MonitorSnapshot, OutputBrightnessHint, OutputDescriptor, UPOWER_KBD_BACKLIGHT_BUS_NAME,
     UPOWER_KBD_BACKLIGHT_INTERFACE, UPOWER_KBD_BACKLIGHT_OBJECT_PATH, adjust_backlight_percent,
     adjust_backlight_percent_in, adjust_kbd_backlight_percent, adjust_kbd_backlight_percent_in,
     discover_connector_i2c_buses, discover_connector_i2c_buses_in, is_internal_connector,
     match_detected_display_bus, parse_ddcutil_detect_terse, parse_ddcutil_getvcp_terse,
-    probe_i2c_access, probe_i2c_access_in, read_backlight_status, read_backlight_status_in,
+    probe_i2c_access, probe_i2c_access_in, read_all_monitor_brightness,
+    read_all_monitor_brightness_in, read_backlight_status, read_backlight_status_in,
     read_kbd_backlight_status, read_kbd_backlight_status_in, set_backlight_percent,
     set_backlight_percent_in, set_kbd_backlight_percent, set_kbd_backlight_percent_in,
-    set_kbd_backlight_via_upower,
+    set_kbd_backlight_via_upower, set_monitor_brightness, set_monitor_brightness_in,
 };
 pub use network::{
     ConnectivityState, NetworkDeviceInfo, NetworkKind, NetworkService, NetworkSnapshot,
@@ -153,10 +155,12 @@ pub use portal_picker::{
     validate_request_id,
 };
 pub use power::{
-    BatterySnapshot, BatteryState, BatteryUsageHistory, BatteryUsageSample, HourlyBatteryBucket,
-    LOGIND_BUS_NAME, LOGIND_MANAGER_INTERFACE, LOGIND_OBJECT_PATH, PowerCapabilities,
+    BatterySnapshot, BatteryState, BatteryUsageHistory, BatteryUsageSample, ChargeLimitSnapshot,
+    DEFAULT_CHARGE_LIMIT_PERCENT, HourlyBatteryBucket, LOGIND_BUS_NAME, LOGIND_MANAGER_INTERFACE,
+    LOGIND_OBJECT_PATH, MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT, PowerCapabilities,
     PowerProfileSnapshot, PowerService, PowerSnapshot, SessionPowerAction,
-    logind_can_result_is_allowed,
+    default_charge_limit_state_path, logind_can_result_is_allowed, read_charge_limit,
+    read_charge_limit_in, write_charge_limit_in,
 };
 pub use theme::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_THEME_PATH,
@@ -228,6 +232,9 @@ pub enum ServiceError {
     /// Invalid arguments passed to a service action or host helper.
     #[error("invalid arguments: {0}")]
     InvalidArgs(String),
+    /// Operation failed due to missing OS or sysfs permissions.
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
 }
 
 /// Identifies a single reactive data domain inside [`ShellSnapshot`].

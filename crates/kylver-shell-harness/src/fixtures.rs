@@ -821,6 +821,7 @@ fn build_power_snapshot(profile: FixtureProfile) -> PowerSnapshot {
             },
             power_profiles: profiles,
             usage_24h: Vec::new(),
+            ..PowerSnapshot::default()
         },
         FixtureProfile::Stress => PowerSnapshot {
             available: true,
@@ -839,6 +840,7 @@ fn build_power_snapshot(profile: FixtureProfile) -> PowerSnapshot {
             },
             power_profiles: profiles,
             usage_24h,
+            ..PowerSnapshot::default()
         },
         FixtureProfile::Rich | FixtureProfile::Recording => PowerSnapshot {
             available: true,
@@ -857,6 +859,7 @@ fn build_power_snapshot(profile: FixtureProfile) -> PowerSnapshot {
             },
             power_profiles: profiles,
             usage_24h,
+            ..PowerSnapshot::default()
         },
     }
 }
