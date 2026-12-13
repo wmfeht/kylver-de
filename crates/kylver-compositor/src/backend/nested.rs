@@ -17,7 +17,6 @@ use std::{
 use anyhow::Context;
 use kylver_core::{Action, DpmsMode, Rect, Size};
 use kylver_gpu::{GpuError, MemfdPanelHost, OutputTransform, VulkanHostContext};
-use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_ssd::SsdNegotiationPolicy;
 use smithay::{
     backend::input::{
@@ -74,8 +73,8 @@ use crate::{
     signals::ShutdownSignalWatcher,
     spawn_initial_command,
     ssd_input::{
-        SsdCursorIcon, SsdHoverState, SsdPointerOutcome, hit_test_windows_ssd_with_policy,
-        route_ssd_button_press_with_policy,
+        SsdCursorIcon, SsdHoverState, SsdPointerOutcome, has_obstructing_panel_at,
+        has_override_redirect_at, route_ssd_button_press_with_policy,
     },
     state::KylverState,
     write_ready_file,
@@ -1336,8 +1335,7 @@ fn refresh_ssd_hover(
     } else {
         let px = state.pointer_location.x as f32;
         let py = state.pointer_location.y as f32;
-        let hit = hit_test_windows_ssd_with_policy(state, px, py, ssd_policy);
-        ssd_hover.update(hit)
+        ssd_hover.update_from_pointer_with_policy(state, px, py, ssd_policy)
     };
     hover_changed.then(|| ssd_hover.cursor_icon())
 }
@@ -1669,6 +1667,7 @@ pub fn apply_nested_event_with_dpms(
 /// `xdg_popup`, or X11 override-redirect popup).
 fn is_ssd_pointer_obstructed(state: &KylverState) -> bool {
     if state.core.is_overview_active()
+        || state.core.is_locked()
         || state.core.active_grab().is_some()
         || state.has_popup_grab()
         || state.dnd_active
@@ -1678,57 +1677,49 @@ fn is_ssd_pointer_obstructed(state: &KylverState) -> bool {
 
     let px = state.pointer_location.x;
     let py = state.pointer_location.y;
-    let has_fullscreen = state.core.has_active_fullscreen();
 
     // 1. Visible shell panels layered above managed windows (`Overlay`, `Top`, `Bar`).
     //    `Background` and `Bottom` panels sit behind windows and must not block SSD chrome.
-    for panel in state.shell.visible_panels_front_to_back() {
-        if panel.role == PanelRole::Hud {
-            continue;
-        }
-        if matches!(panel.layer, PanelLayer::Background | PanelLayer::Bottom) {
-            continue;
-        }
-        if has_fullscreen && panel.layer != PanelLayer::Overlay {
-            continue;
-        }
-        if panel.geometry.contains(px, py) {
-            return true;
-        }
+    if has_obstructing_panel_at(state, px, py) {
+        return true;
     }
 
     // 2. Alive X11 override-redirect windows (menus, tooltips, dropdowns).
-    for or_win in state.override_redirect_windows.iter().rev() {
-        if !or_win.alive() || or_win.wl_surface().is_none() {
-            continue;
-        }
-        let geo = or_win.geometry();
-        if px >= f64::from(geo.loc.x)
-            && py >= f64::from(geo.loc.y)
-            && px < f64::from(geo.loc.x + geo.size.w.max(1))
-            && py < f64::from(geo.loc.y + geo.size.h.max(1))
-        {
-            return true;
-        }
+    if has_override_redirect_at(state, px, py) {
+        return true;
     }
 
-    // 3. Active native Wayland `xdg_popup` surfaces.
-    for win in state.core.windows_back_to_front() {
-        let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win.id) else {
+    // 3. Active native Wayland `xdg_popup` surfaces (peek before computing insets so popup-free
+    //    frames incur zero allocations).
+    for &win_id in state.core.window_order() {
+        let Some(win) = state.core.window(win_id) else {
             continue;
         };
-        let pose = state
-            .visual_pose(win.id)
-            .unwrap_or_else(|| win.desired_pose.clone());
+        if !state.core.is_workspace_visible(win.workspace) {
+            continue;
+        }
+        let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
+            continue;
+        };
+        let mut popups = PopupManager::popups_for_surface(toplevel.wl_surface()).peekable();
+        if popups.peek().is_none() {
+            continue;
+        }
+        let (pose, offset_y) = state
+            .reconciler
+            .visual_pose_ref(win_id)
+            .unwrap_or((&win.desired_pose, 0.0));
+        let mut pose_rect = pose.rect;
+        pose_rect.y += offset_y;
         let insets = crate::ssd_input::window_content_insets(
             state,
-            win.id,
+            win_id,
             kylver_ssd::SsdNegotiationPolicy::default(),
         );
-        let content_rect = insets.content_rect(pose.rect);
+        let content_rect = insets.content_rect(pose_rect);
         let win_x = content_rect.x.round() as i32;
         let win_y = content_rect.y.round() as i32;
-        for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+        for (popup, popup_loc) in popups {
             let geo = popup.geometry();
             let origin_x = f64::from(win_x + popup_loc.x);
             let origin_y = f64::from(win_y + popup_loc.y);

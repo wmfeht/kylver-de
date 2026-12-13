@@ -7,10 +7,13 @@
 //! chrome zones for cursor icon feedback, and routes pointer button presses into
 //! [`kylver_core::Action`]s or client pass-throughs.
 
-use kylver_core::{Action, DecorationStyle, ResizeEdges, WindowId, WindowPose};
+use kylver_core::{Action, DecorationStyle, ResizeEdges, WindowId, WindowPose, WindowState};
+use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_ssd::{
-    ResizeEdge, SsdHitZone, SsdNegotiationPolicy, SsdTabItem, SsdWindowSpec, SsdWindowState,
-    hit_test_window, negotiate_decoration_style,
+    ResizeEdge, SsdHitGeometry, SsdHitZone, SsdMetrics, SsdNegotiationPolicy, SsdTabItem,
+    SsdWindowSpec, SsdWindowState, hit_test_window_geometry_local,
+    inverse_transform_point_with_y_offset, is_local_point_in_client_area,
+    negotiate_decoration_style,
 };
 use smithay::{
     reexports::wayland_protocols::xdg::{
@@ -21,6 +24,18 @@ use smithay::{
 };
 
 use crate::{state::KylverState, xwayland::ManagedWindow};
+
+#[cfg(test)]
+std::thread_local! {
+    static SSD_SPEC_BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoverUpdatePath {
+    FastClientArea,
+    FullHitTest,
+}
 
 /// Semantic cursor icon corresponding to an active SSD chrome hit zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -152,11 +167,76 @@ impl SsdHoverState {
         true
     }
 
-    /// Evaluates [`hit_test_windows_ssd`] at logical pointer `(point_x, point_y)` and updates this
-    /// hover tracker, returning `true` if the hovered window or zone changed.
+    /// Evaluates SSD pointer hover at logical `(point_x, point_y)` using the default
+    /// [`SsdNegotiationPolicy`] and updates this hover tracker, returning `true` if the hovered
+    /// window or zone changed.
+    ///
+    /// Uses a zero-allocation fast path when this hover state is not highlighting an SSD chrome
+    /// zone (`None` or [`SsdHitZone::ClientArea`]) and the pointer remains strictly inside the
+    /// topmost candidate window's inner client content area.
     pub fn update_from_pointer(&mut self, state: &KylverState, point_x: f32, point_y: f32) -> bool {
-        let hit = hit_test_windows_ssd(state, point_x, point_y);
-        self.update(hit)
+        self.update_from_pointer_with_policy(
+            state,
+            point_x,
+            point_y,
+            SsdNegotiationPolicy::default(),
+        )
+    }
+
+    /// Evaluates SSD pointer hover at logical `(point_x, point_y)` using an explicit
+    /// [`SsdNegotiationPolicy`] and updates this hover tracker, returning `true` if the hovered
+    /// window or zone changed.
+    ///
+    /// Fast-paths pointer motion strictly inside the topmost candidate window's inner client
+    /// content area without constructing [`SsdWindowSpec`] or cloning window `title`/`app_id`
+    /// strings, falling back to full SSD hit-testing whenever the pointer enters a decoration
+    /// zone, crosses into an overlapping window, or encounters an active hover highlight/grab.
+    pub fn update_from_pointer_with_policy(
+        &mut self,
+        state: &KylverState,
+        point_x: f32,
+        point_y: f32,
+        policy: SsdNegotiationPolicy,
+    ) -> bool {
+        self.update_from_pointer_with_policy_inner(state, point_x, point_y, policy)
+            .0
+    }
+
+    fn update_from_pointer_with_policy_inner(
+        &mut self,
+        state: &KylverState,
+        point_x: f32,
+        point_y: f32,
+        policy: SsdNegotiationPolicy,
+    ) -> (bool, bool) {
+        if matches!(self.zone, None | Some(SsdHitZone::ClientArea))
+            && let Some(candidate_id) = self.window_id.or_else(|| state.core.focused_window())
+            && let Some(win_id) =
+                try_fast_client_area_window(state, candidate_id, point_x, point_y, policy)
+        {
+            return (self.update(Some((win_id, SsdHitZone::ClientArea))), true);
+        }
+
+        let hit = hit_test_windows_ssd_with_policy(state, point_x, point_y, policy);
+        (self.update(hit), false)
+    }
+
+    #[cfg(test)]
+    fn update_from_pointer_traced(
+        &mut self,
+        state: &KylverState,
+        point_x: f32,
+        point_y: f32,
+        policy: SsdNegotiationPolicy,
+    ) -> (bool, HoverUpdatePath) {
+        let (changed, used_fast_path) =
+            self.update_from_pointer_with_policy_inner(state, point_x, point_y, policy);
+        let path = if used_fast_path {
+            HoverUpdatePath::FastClientArea
+        } else {
+            HoverUpdatePath::FullHitTest
+        };
+        (changed, path)
     }
 
     /// Clears the current hover target, returning `true` if anything was previously hovered.
@@ -222,6 +302,9 @@ pub fn build_ssd_window_spec_with_policy(
     hovered_zone: Option<SsdHitZone>,
     policy: SsdNegotiationPolicy,
 ) -> Option<SsdWindowSpec> {
+    #[cfg(test)]
+    SSD_SPEC_BUILD_COUNT.with(|count| count.set(count.get() + 1));
+
     let win = state.core.window(window_id)?;
     let pose = state
         .visual_pose(window_id)
@@ -284,10 +367,12 @@ pub fn window_content_insets(
     if state.core.is_overview_active() {
         return kylver_ssd::SsdInsets::ZERO;
     }
-    let Some(spec) = build_ssd_window_spec_with_policy(state, window_id, None, policy) else {
+    let Some(win) = state.core.window(window_id) else {
         return kylver_ssd::SsdInsets::ZERO;
     };
-    insets_for_resolved_style(state, spec.style, spec.state)
+    let (pose, _) = visual_pose_ref(state, win);
+    let geom = resolve_window_hit_geometry(state, win, pose, policy);
+    insets_for_resolved_style(state, geom.style, geom.state)
 }
 
 /// Returns the authoritative target [`kylver_ssd::SsdInsets`] for `window_id` based on its
@@ -306,7 +391,7 @@ pub fn desired_window_content_insets(
     let client_prefers_csd = state
         .windows
         .get(&window_id)
-        .map(|w| extract_managed_window_ssd_info(w).2)
+        .map(|w| extract_managed_window_ssd_flags(w).0)
         .unwrap_or(false);
     let style = negotiate_decoration_style(
         policy.mode,
@@ -333,7 +418,7 @@ pub fn floating_window_ssd_insets(
     let client_prefers_csd = state
         .windows
         .get(&window_id)
-        .map(|w| extract_managed_window_ssd_info(w).2)
+        .map(|w| extract_managed_window_ssd_flags(w).0)
         .unwrap_or(false);
     let style = negotiate_decoration_style(
         policy.mode,
@@ -403,18 +488,19 @@ pub fn hit_test_windows_ssd_with_policy(
     if state.core.is_overview_active() {
         return None;
     }
+    let hit = topmost_window_at_point(state, point_x, point_y)?;
     let theme = state.theme_store.snapshot();
-    let ordered = active_windows_front_to_back(state);
-
-    for (win_id, _pose) in ordered {
-        let Some(spec) = build_ssd_window_spec_with_policy(state, win_id, None, policy) else {
-            continue;
-        };
-        if let Some(zone) = hit_test_window(&spec, &theme.tokens, point_x, point_y) {
-            return Some((win_id, zone));
-        }
-    }
-    None
+    let metrics = SsdMetrics::from_tokens(&theme.tokens);
+    let geom = resolve_window_hit_geometry(state, hit.win, hit.pose, policy);
+    let tab_count = if geom.style == DecorationStyle::TabStrip
+        && hit.local_y < metrics.insets(geom.style, geom.state).top
+    {
+        count_tab_strip_items(state, hit.win.id, hit.win.workspace)
+    } else {
+        0
+    };
+    hit_test_window_geometry_local(&geom, tab_count, &metrics, hit.local_x, hit.local_y)
+        .map(|zone| (hit.win.id, zone))
 }
 
 /// Routes a pointer button press at logical `(point_x, point_y)` against SSD chrome using the
@@ -605,21 +691,239 @@ const fn resize_edge_to_core_edges(edge: ResizeEdge) -> ResizeEdges {
     }
 }
 
-fn active_windows_front_to_back(state: &KylverState) -> Vec<(WindowId, WindowPose)> {
-    let mut ordered: Vec<(WindowId, WindowPose)> = state
-        .core
-        .windows_back_to_front()
-        .into_iter()
-        .map(|win| {
-            let pose = state
-                .visual_pose(win.id)
-                .unwrap_or_else(|| win.desired_pose.clone());
-            (win.id, pose)
-        })
-        .collect();
-    ordered.sort_by_key(|(id, pose)| (state.effective_modal_z_index(*id, pose.z_index), *id));
-    ordered.reverse();
-    ordered
+struct TopmostWindowHit<'a> {
+    win: &'a WindowState,
+    pose: &'a WindowPose,
+    local_x: f32,
+    local_y: f32,
+}
+
+/// Returns a reference to the live visual [`WindowPose`] for `win` along with its vertical
+/// workspace-slide offset (`0.0` when idle), avoiding any [`WindowPose`] clone.
+fn visual_pose_ref<'a>(state: &'a KylverState, win: &'a WindowState) -> (&'a WindowPose, f32) {
+    state
+        .reconciler
+        .visual_pose_ref(win.id)
+        .unwrap_or((&win.desired_pose, 0.0))
+}
+
+/// Resolves lightweight [`SsdHitGeometry`] for `win` at `pose` without cloning `title`, `app_id`,
+/// or `ToplevelState`.
+fn resolve_window_hit_geometry(
+    state: &KylverState,
+    win: &WindowState,
+    pose: &WindowPose,
+    policy: SsdNegotiationPolicy,
+) -> SsdHitGeometry {
+    let (client_prefers_csd, surface_maximized) = state
+        .windows
+        .get(&win.id)
+        .map(extract_managed_window_ssd_flags)
+        .unwrap_or((false, false));
+    let is_maximized = !win.fullscreen && (win.maximized || surface_maximized);
+    let style = negotiate_decoration_style(
+        policy.mode,
+        pose.decorations,
+        client_prefers_csd,
+        win.fullscreen,
+    );
+    let ssd_state = ssd_window_state_for(state, win.id);
+    SsdHitGeometry {
+        style,
+        state: ssd_state,
+        is_floating: win.floating,
+        is_maximized,
+        width: pose.rect.width,
+        height: pose.rect.height,
+    }
+}
+
+/// Returns `true` if a visible, interactive above-window shell panel (`Overlay` / `Top` / `Bar`,
+/// excluding click-through `Hud` panels) contains logical point `(px, py)` in its owning
+/// output-local coordinate space, with zero heap allocations.
+#[must_use]
+pub(crate) fn has_obstructing_panel_at(state: &KylverState, px: f64, py: f64) -> bool {
+    for panel in state.shell.panels() {
+        if !panel.visible || panel.role == PanelRole::Hud {
+            continue;
+        }
+        if matches!(panel.layer, PanelLayer::Background | PanelLayer::Bottom) {
+            continue;
+        }
+        let (out_x, out_y, has_fullscreen) = if let Some(out) = state.panel_output(panel) {
+            if !out.is_independent() {
+                continue;
+            }
+            (
+                f64::from(out.logical_rect.x),
+                f64::from(out.logical_rect.y),
+                state.core.has_fullscreen_on_output(out.id),
+            )
+        } else {
+            (0.0, 0.0, state.core.has_active_fullscreen())
+        };
+        if has_fullscreen && panel.layer != PanelLayer::Overlay {
+            continue;
+        }
+        if panel.geometry.contains(px - out_x, py - out_y) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if an alive X11 override-redirect window (menu, tooltip, dropdown) contains
+/// logical point `(px, py)`, with zero heap allocations.
+#[must_use]
+pub(crate) fn has_override_redirect_at(state: &KylverState, px: f64, py: f64) -> bool {
+    for or_win in state.override_redirect_windows.iter().rev() {
+        if !or_win.alive() || or_win.wl_surface().is_none() {
+            continue;
+        }
+        let geo = or_win.geometry();
+        if px >= f64::from(geo.loc.x)
+            && py >= f64::from(geo.loc.y)
+            && px < f64::from(geo.loc.x + geo.size.w.max(1))
+            && py < f64::from(geo.loc.y + geo.size.h.max(1))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-allocation fast-path check for pointer motion strictly inside `candidate_id`'s inner
+/// client content area.
+///
+/// Returns `Some(candidate_id)` only when:
+/// 1. Overview, session lock, active move/resize grabs, popup grabs, DnD, above-window shell
+///    panels, and X11 override-redirect windows do not obstruct `(point_x, point_y)`;
+/// 2. `candidate_id` is visible on an active workspace and `(point_x, point_y)` inverse-transforms
+///    strictly inside its client content area (outside all resize borders, titlebar chrome, and
+///    tab-strip chrome); and
+/// 3. No higher-stacking visible window (`(effective_modal_z_index, window_id)` strictly greater)
+///    overlaps `(point_x, point_y)`.
+fn try_fast_client_area_window(
+    state: &KylverState,
+    candidate_id: WindowId,
+    point_x: f32,
+    point_y: f32,
+    policy: SsdNegotiationPolicy,
+) -> Option<WindowId> {
+    if state.core.is_overview_active()
+        || state.core.is_locked()
+        || state.core.active_grab().is_some()
+        || state.has_popup_grab()
+        || state.dnd_active
+        || has_obstructing_panel_at(state, f64::from(point_x), f64::from(point_y))
+        || has_override_redirect_at(state, f64::from(point_x), f64::from(point_y))
+    {
+        return None;
+    }
+
+    let win = state.core.window(candidate_id)?;
+    if !state.core.is_workspace_visible(win.workspace) {
+        return None;
+    }
+
+    let (pose, offset_y) = visual_pose_ref(state, win);
+    let (local_x, local_y) =
+        inverse_transform_point_with_y_offset(pose, offset_y, point_x, point_y)?;
+
+    let theme = state.theme_store.snapshot();
+    let metrics = SsdMetrics::from_tokens(&theme.tokens);
+    let geom = resolve_window_hit_geometry(state, win, pose, policy);
+    if !is_local_point_in_client_area(&geom, &metrics, local_x, local_y) {
+        return None;
+    }
+
+    let candidate_key = (
+        state.effective_modal_z_index(candidate_id, pose.z_index),
+        candidate_id,
+    );
+    for &other_id in state.core.window_order() {
+        if other_id == candidate_id {
+            continue;
+        }
+        let Some(other_win) = state.core.window(other_id) else {
+            continue;
+        };
+        if !state.core.is_workspace_visible(other_win.workspace) {
+            continue;
+        }
+        let (other_pose, other_offset_y) = visual_pose_ref(state, other_win);
+        let other_key = (
+            state.effective_modal_z_index(other_id, other_pose.z_index),
+            other_id,
+        );
+        if other_key <= candidate_key {
+            continue;
+        }
+        if inverse_transform_point_with_y_offset(other_pose, other_offset_y, point_x, point_y)
+            .is_some()
+        {
+            return None;
+        }
+    }
+
+    Some(candidate_id)
+}
+
+/// Finds the topmost visible managed window containing logical `(point_x, point_y)` in
+/// front-to-back stacking order (`(effective_modal_z_index, window_id)` descending), with zero
+/// heap allocations.
+fn topmost_window_at_point(
+    state: &KylverState,
+    point_x: f32,
+    point_y: f32,
+) -> Option<TopmostWindowHit<'_>> {
+    let mut best: Option<((i32, WindowId), TopmostWindowHit<'_>)> = None;
+    for &win_id in state.core.window_order() {
+        let Some(win) = state.core.window(win_id) else {
+            continue;
+        };
+        if !state.core.is_workspace_visible(win.workspace) {
+            continue;
+        }
+        let (pose, offset_y) = visual_pose_ref(state, win);
+        let key = (state.effective_modal_z_index(win_id, pose.z_index), win_id);
+        if best.as_ref().is_some_and(|(best_key, _)| key <= *best_key) {
+            continue;
+        }
+        let Some((local_x, local_y)) =
+            inverse_transform_point_with_y_offset(pose, offset_y, point_x, point_y)
+        else {
+            continue;
+        };
+        best = Some((
+            key,
+            TopmostWindowHit {
+                win,
+                pose,
+                local_x,
+                local_y,
+            },
+        ));
+    }
+    best.map(|(_, hit)| hit)
+}
+
+fn count_tab_strip_items(state: &KylverState, active_window_id: WindowId, workspace: u32) -> usize {
+    let mut count = 0usize;
+    for &id in state.core.window_order() {
+        let Some(win) = state.core.window(id) else {
+            continue;
+        };
+        if win.workspace != workspace || win.floating || win.fullscreen {
+            continue;
+        }
+        let (pose, _) = visual_pose_ref(state, win);
+        if pose.decorations != DecorationStyle::TabStrip && id != active_window_id {
+            continue;
+        }
+        count += 1;
+    }
+    count.max(1)
 }
 
 fn resolve_tab_window_id(
@@ -695,28 +999,43 @@ pub(crate) const fn x11_client_prefers_csd(smithay_x11_is_decorated: bool) -> bo
     smithay_x11_is_decorated
 }
 
+fn extract_managed_window_ssd_flags(window: &ManagedWindow) -> (bool, bool) {
+    match window {
+        ManagedWindow::Wayland(toplevel) => with_states(toplevel.wl_surface(), |states| {
+            let Some(data) = states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .and_then(|mutex| mutex.lock().ok())
+            else {
+                return (false, false);
+            };
+            let prefers_csd = data.current.decoration_mode == Some(DecorationMode::ClientSide);
+            let maximized = data.current.states.contains(xdg_toplevel::State::Maximized);
+            (prefers_csd, maximized)
+        }),
+        ManagedWindow::X11(x11) => (
+            x11_client_prefers_csd(x11.is_decorated()),
+            x11.is_maximized(),
+        ),
+    }
+}
+
 fn extract_managed_window_ssd_info(window: &ManagedWindow) -> (String, String, bool, bool) {
     match window {
-        ManagedWindow::Wayland(toplevel) => {
-            let (app_id, title) = with_states(toplevel.wl_surface(), |states| {
-                let data = states
-                    .data_map
-                    .get::<XdgToplevelSurfaceData>()
-                    .and_then(|mutex| mutex.lock().ok());
-                (
-                    data.as_ref()
-                        .and_then(|d| d.app_id.clone())
-                        .unwrap_or_default(),
-                    data.as_ref()
-                        .and_then(|d| d.title.clone())
-                        .unwrap_or_default(),
-                )
-            });
-            let current = toplevel.current_state();
-            let prefers_csd = current.decoration_mode == Some(DecorationMode::ClientSide);
-            let maximized = current.states.contains(xdg_toplevel::State::Maximized);
+        ManagedWindow::Wayland(toplevel) => with_states(toplevel.wl_surface(), |states| {
+            let Some(data) = states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .and_then(|mutex| mutex.lock().ok())
+            else {
+                return (String::new(), String::new(), false, false);
+            };
+            let app_id = data.app_id.clone().unwrap_or_default();
+            let title = data.title.clone().unwrap_or_default();
+            let prefers_csd = data.current.decoration_mode == Some(DecorationMode::ClientSide);
+            let maximized = data.current.states.contains(xdg_toplevel::State::Maximized);
             (app_id, title, prefers_csd, maximized)
-        }
+        }),
         ManagedWindow::X11(x11) => (
             x11.class(),
             x11.title(),
@@ -1304,5 +1623,599 @@ mod tests {
                 close_window: false,
             }
         );
+    }
+
+    fn reset_spec_build_count() {
+        SSD_SPEC_BUILD_COUNT.with(|count| count.set(0));
+    }
+
+    fn spec_build_count() -> usize {
+        SSD_SPEC_BUILD_COUNT.with(std::cell::Cell::get)
+    }
+
+    /// Reference oracle matching the pre-optimization `build_ssd_window_spec_with_policy` +
+    /// `kylver_ssd::hit_test_window` path across every visible window in front-to-back order.
+    fn reference_full_hit_test(
+        state: &KylverState,
+        point_x: f32,
+        point_y: f32,
+        policy: SsdNegotiationPolicy,
+    ) -> Option<(WindowId, SsdHitZone)> {
+        if state.core.is_overview_active() {
+            return None;
+        }
+        let theme = state.theme_store.snapshot();
+        let mut ordered: Vec<(WindowId, WindowPose)> = state
+            .core
+            .windows_back_to_front()
+            .into_iter()
+            .map(|win| {
+                let pose = state
+                    .visual_pose(win.id)
+                    .unwrap_or_else(|| win.desired_pose.clone());
+                (win.id, pose)
+            })
+            .collect();
+        ordered.sort_by_key(|(id, pose)| (state.effective_modal_z_index(*id, pose.z_index), *id));
+        ordered.reverse();
+
+        for (win_id, _pose) in ordered {
+            let Some(spec) = build_ssd_window_spec_with_policy(state, win_id, None, policy) else {
+                continue;
+            };
+            if let Some(zone) = kylver_ssd::hit_test_window(&spec, &theme.tokens, point_x, point_y)
+            {
+                return Some((win_id, zone));
+            }
+        }
+        None
+    }
+
+    fn settle_reconciler(state: &mut KylverState) {
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn fast_path_skips_spec_rebuilds_during_continuous_client_area_motion() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        let rect = Rect::new(100.0, 80.0, 480.0, 320.0);
+        let win_id = add_floating_window(&mut state, rect);
+        let policy = SsdNegotiationPolicy::default();
+
+        let mut hover = SsdHoverState::new();
+        reset_spec_build_count();
+
+        // Simulate 1,000 Hz pointer motion strictly inside the focused window's inner client area
+        // (well clear of the floating titlebar and 6px resize margins).
+        for step in 0..1_000usize {
+            let px = rect.x + 40.0 + ((step * 7) % 380) as f32;
+            let py = rect.y + 60.0 + ((step * 11) % 220) as f32;
+            let (changed, path) = hover.update_from_pointer_traced(&state, px, py, policy);
+            assert_eq!(
+                path,
+                HoverUpdatePath::FastClientArea,
+                "step {step} at ({px}, {py}) must hit fast client-area path"
+            );
+            assert_eq!(
+                changed,
+                step == 0,
+                "only the initial None -> ClientArea transition should report changed"
+            );
+            assert_eq!(
+                hover.hovered(),
+                (Some(win_id), Some(SsdHitZone::ClientArea))
+            );
+            assert_eq!(hover.cursor_icon(), SsdCursorIcon::Default);
+        }
+
+        assert_eq!(
+            spec_build_count(),
+            0,
+            "continuous client-area pointer motion must perform zero SsdWindowSpec builds"
+        );
+
+        // Verify fast path also engages for fullscreen (`DecorationStyle::None`) windows.
+        state.dispatch(Action::SetFullscreen {
+            id: win_id,
+            fullscreen: true,
+        });
+        settle_reconciler(&mut state);
+        reset_spec_build_count();
+        let (changed, path) = hover.update_from_pointer_traced(&state, 4.0, 4.0, policy);
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+        assert!(!changed);
+        assert_eq!(spec_build_count(), 0);
+    }
+
+    #[test]
+    fn fast_path_falls_back_on_titlebar_buttons_resize_margins_and_recovers_on_reentry() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        let rect = Rect::new(100.0, 80.0, 480.0, 320.0);
+        let win_id = add_floating_window(&mut state, rect);
+        let policy = SsdNegotiationPolicy::default();
+
+        let tokens = state.theme_store.snapshot().tokens.clone();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let layout = compute_titlebar_layout(rect.width, SsdWindowState::Focused, &metrics);
+        let close_btn = layout.close_button.expect("close button must fit");
+        let max_btn = layout.maximize_button.expect("maximize button must fit");
+        let float_btn = layout.float_button.expect("float button must fit");
+
+        let mut hover = SsdHoverState::new();
+        reset_spec_build_count();
+
+        // Enter client area via fast path.
+        let center_x = rect.x + rect.width * 0.5;
+        let center_y = rect.y + rect.height * 0.6;
+        let (changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+        assert_eq!(
+            hover.hovered(),
+            (Some(win_id), Some(SsdHitZone::ClientArea))
+        );
+
+        // Cross into the inner floating resize handle (3px from left edge: inside 2px border
+        // `content_rect`, yet inside the 6px floating `resize_handle_thickness`!).
+        let resize_margin_x = rect.x + 3.0;
+        let resize_margin_y = rect.y + rect.height * 0.5;
+        let (changed, path) =
+            hover.update_from_pointer_traced(&state, resize_margin_x, resize_margin_y, policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+        assert_eq!(
+            hover.hovered(),
+            (
+                Some(win_id),
+                Some(SsdHitZone::BorderResize(ResizeEdge::Left))
+            )
+        );
+        assert_eq!(hover.cursor_icon(), SsdCursorIcon::ResizeW);
+
+        // Moving back into client area while a chrome zone is highlighted must run full update to
+        // clear the hover highlight, then subsequent client-area motion re-enters the fast path.
+        let (changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+        assert_eq!(
+            hover.hovered(),
+            (Some(win_id), Some(SsdHitZone::ClientArea))
+        );
+        assert_eq!(hover.cursor_icon(), SsdCursorIcon::Default);
+
+        let (changed, path) =
+            hover.update_from_pointer_traced(&state, center_x + 5.0, center_y + 5.0, policy);
+        assert!(!changed);
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+
+        // Traverse every chrome zone + outside backdrop and verify exact parity with the
+        // reference full-spec oracle.
+        let probe_points = [
+            (
+                rect.x + layout.title_rect.x + 12.0,
+                rect.y + layout.bar_rect.y + layout.bar_rect.height * 0.5,
+                SsdCursorIcon::Grab,
+            ),
+            (
+                rect.x + close_btn.x + close_btn.width * 0.5,
+                rect.y + close_btn.y + close_btn.height * 0.5,
+                SsdCursorIcon::Pointer,
+            ),
+            (
+                rect.x + max_btn.x + max_btn.width * 0.5,
+                rect.y + max_btn.y + max_btn.height * 0.5,
+                SsdCursorIcon::Pointer,
+            ),
+            (
+                rect.x + float_btn.x + float_btn.width * 0.5,
+                rect.y + float_btn.y + float_btn.height * 0.5,
+                SsdCursorIcon::Pointer,
+            ),
+            (
+                rect.x + rect.width - 2.0,
+                rect.y + rect.height - 2.0,
+                SsdCursorIcon::ResizeSE,
+            ),
+            (10.0, 10.0, SsdCursorIcon::Default),
+        ];
+
+        assert_eq!(spec_build_count(), 0);
+        for (px, py, expected_icon) in probe_points {
+            let (_changed, path) = hover.update_from_pointer_traced(&state, px, py, policy);
+            assert_eq!(path, HoverUpdatePath::FullHitTest);
+            assert_eq!(hover.cursor_icon(), expected_icon);
+
+            let oracle = reference_full_hit_test(&state, px, py, policy);
+            let expected_hovered = match oracle {
+                Some((id, zone)) => (Some(id), Some(zone)),
+                None => (None, None),
+            };
+            assert_eq!(
+                hover.hovered(),
+                expected_hovered,
+                "mismatch at ({px}, {py})"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_path_detects_overlapping_floating_window_above_focused_tiled_window() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        let policy = SsdNegotiationPolicy::default();
+
+        // Full-output tiled window (focused, low z_index) with an unfocused floating window
+        // overlapping its interior at higher z_index.
+        let tiled_id = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: tiled_id });
+        settle_reconciler(&mut state);
+
+        let float_rect = Rect::new(300.0, 180.0, 420.0, 280.0);
+        let float_id = add_floating_window(&mut state, float_rect);
+
+        // Refocus the tiled window underneath while keeping `float_id` stacked on top.
+        state.dispatch(Action::FocusWindow { id: tiled_id });
+        settle_reconciler(&mut state);
+        assert_eq!(state.core.focused_window(), Some(tiled_id));
+        let tiled_z = state.visual_pose(tiled_id).expect("tiled pose").z_index;
+        let float_z = state.visual_pose(float_id).expect("float pose").z_index;
+        assert!(
+            float_z > tiled_z,
+            "floating window (z={float_z}) must stack above tiled window (z={tiled_z})"
+        );
+
+        let mut hover = SsdHoverState::new();
+        reset_spec_build_count();
+
+        // 1. Inside tiled window's non-overlapped client area -> fast path hits `tiled_id`.
+        let (changed, path) = hover.update_from_pointer_traced(&state, 80.0, 80.0, policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+        assert_eq!(
+            hover.hovered(),
+            (Some(tiled_id), Some(SsdHitZone::ClientArea))
+        );
+
+        // 2. Move onto overlapping floating window's titlebar (still inside `tiled_id`'s
+        //    `content_rect`!): fast path MUST yield to `float_id`!
+        let tokens = state.theme_store.snapshot().tokens.clone();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let float_layout =
+            compute_titlebar_layout(float_rect.width, SsdWindowState::Normal, &metrics);
+        let float_title_x = float_rect.x + float_layout.title_rect.x + 12.0;
+        let float_title_y =
+            float_rect.y + float_layout.bar_rect.y + float_layout.bar_rect.height * 0.5;
+        let (changed, path) =
+            hover.update_from_pointer_traced(&state, float_title_x, float_title_y, policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+        assert_eq!(
+            hover.hovered(),
+            (Some(float_id), Some(SsdHitZone::TitlebarDrag))
+        );
+        assert_eq!(hover.cursor_icon(), SsdCursorIcon::Grab);
+
+        // 3. Move onto overlapping floating window's close button -> `float_id` ButtonClose.
+        let close_btn = float_layout.close_button.expect("close button");
+        let (changed, path) = hover.update_from_pointer_traced(
+            &state,
+            float_rect.x + close_btn.x + close_btn.width * 0.5,
+            float_rect.y + close_btn.y + close_btn.height * 0.5,
+            policy,
+        );
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+        assert_eq!(
+            hover.hovered(),
+            (Some(float_id), Some(SsdHitZone::ButtonClose))
+        );
+
+        // 4. Enter `float_id`'s client area -> first move clears button highlight (`FullHitTest`),
+        //    subsequent motion stays on `FastClientArea` targeting `float_id` even while unfocused.
+        let float_client_x = float_rect.x + float_rect.width * 0.5;
+        let float_client_y = float_rect.y + float_rect.height * 0.6;
+        let (changed, path) =
+            hover.update_from_pointer_traced(&state, float_client_x, float_client_y, policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+        assert_eq!(
+            hover.hovered(),
+            (Some(float_id), Some(SsdHitZone::ClientArea))
+        );
+
+        let (changed, path) = hover.update_from_pointer_traced(
+            &state,
+            float_client_x + 4.0,
+            float_client_y + 4.0,
+            policy,
+        );
+        assert!(!changed);
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+        assert_eq!(spec_build_count(), 0);
+    }
+
+    #[test]
+    fn fast_path_respects_overview_lock_grab_dnd_and_geometry_changes() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        let rect = Rect::new(100.0, 80.0, 480.0, 320.0);
+        let win_id = add_floating_window(&mut state, rect);
+        let policy = SsdNegotiationPolicy::default();
+
+        let mut hover = SsdHoverState::new();
+        let center_x = rect.x + rect.width * 0.5;
+        let center_y = rect.y + rect.height * 0.6;
+
+        // Baseline: inside client area -> fast path.
+        let (changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+
+        // 1. Active DnD disables fast-path short-circuiting.
+        state.dnd_active = true;
+        let (_changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+        state.dnd_active = false;
+
+        // 2. Active move grab disables fast-path short-circuiting.
+        state.dispatch(Action::BeginMove {
+            window: win_id,
+            pointer: (center_x, center_y),
+        });
+        assert!(state.core.active_grab().is_some());
+        let (_changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+        state.dispatch(Action::EndGrab);
+
+        // 3. Session lock disables fast-path short-circuiting.
+        state.dispatch(Action::LockSession);
+        assert!(state.core.is_locked());
+        let (_changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+        state.dispatch(Action::SessionUnlocked);
+
+        // 4. Overview mode bypasses fast path and clears hover cleanly.
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        let (changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+        assert_eq!(hover.hovered(), (None, None));
+        state.dispatch(Action::CloseOverview { confirm: false });
+        settle_reconciler(&mut state);
+
+        // 5. Re-enter client area via fast path, then move window away from pointer so pointer
+        //    lands on its left resize edge: geometry change takes effect immediately.
+        let (changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+
+        state.dispatch(Action::SetFloatingRect {
+            id: win_id,
+            rect: Rect::new(center_x - 2.0, rect.y, rect.width, rect.height),
+        });
+        settle_reconciler(&mut state);
+
+        let (changed, path) = hover.update_from_pointer_traced(&state, center_x, center_y, policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
+        assert_eq!(
+            hover.hovered(),
+            (
+                Some(win_id),
+                Some(SsdHitZone::BorderResize(ResizeEdge::Left))
+            )
+        );
+    }
+
+    #[test]
+    fn fast_path_respects_obstructing_shell_panel_and_allows_background_or_hud_panels() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use kylver_protocol::wayland::client::{
+            kylver_shell_manager_v1::{
+                self, KylverShellManagerV1, PanelLayer as ClientLayer, PanelRole as ClientRole,
+            },
+            kylver_shell_panel_v1::{self, KylverShellPanelV1},
+        };
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{
+                wl_compositor::{self, WlCompositor},
+                wl_registry::{self, WlRegistry},
+                wl_surface::{self, WlSurface as ClientWlSurface},
+            },
+        };
+
+        #[derive(Default)]
+        struct TestPanelClient {
+            compositor: Option<WlCompositor>,
+            manager: Option<KylverShellManagerV1>,
+        }
+
+        impl Dispatch<WlRegistry, ()> for TestPanelClient {
+            fn event(
+                state: &mut Self,
+                registry: &WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _conn: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "kylver_shell_manager_v1" => {
+                            state.manager = Some(registry.bind::<KylverShellManagerV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for TestPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ClientWlSurface, ()> for TestPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &ClientWlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<KylverShellManagerV1, ()> for TestPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &KylverShellManagerV1,
+                _: kylver_shell_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<KylverShellPanelV1, ()> for TestPanelClient {
+            fn event(
+                _: &mut Self,
+                _: &KylverShellPanelV1,
+                _: kylver_shell_panel_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let (mut display, mut state) = create_test_state(Size::new(1280, 720));
+        let (server_stream, client_stream) = UnixStream::pair().expect("unix stream pair");
+        let _server_client = display
+            .handle()
+            .insert_client(
+                server_stream,
+                Arc::new(crate::state::ClientState::trusted_shell()),
+            )
+            .expect("insert trusted shell client");
+        let conn = Connection::from_socket(client_stream).expect("client connection");
+        let mut queue = conn.new_event_queue::<TestPanelClient>();
+        let qh = queue.handle();
+        let mut client = TestPanelClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<TestPanelClient>,
+                    client: &mut TestPanelClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                let _ = queue.dispatch_pending(client);
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = queue.dispatch_pending(client);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let compositor = client.compositor.as_ref().expect("wl_compositor");
+        let manager = client.manager.as_ref().expect("kylver_shell_manager_v1");
+
+        // Background panel covering the whole output (must NOT block fast path).
+        let bg_surface = compositor.create_surface(&qh, ());
+        let bg_panel = manager.create_panel(
+            &bg_surface,
+            None,
+            ClientRole::Panel,
+            ClientLayer::Background,
+            "bg".to_owned(),
+            &qh,
+            (),
+        );
+        bg_panel.set_geometry(0, 0, 1280, 720);
+        bg_panel.set_visible(1);
+
+        // Click-through HUD panel over the window (must NOT block fast path).
+        let hud_surface = compositor.create_surface(&qh, ());
+        let hud_panel = manager.create_panel(
+            &hud_surface,
+            None,
+            ClientRole::Hud,
+            ClientLayer::Top,
+            "hud".to_owned(),
+            &qh,
+            (),
+        );
+        hud_panel.set_geometry(100, 80, 200, 200);
+        hud_panel.set_visible(1);
+
+        // Interactive Top panel covering (300..500, 150..260) (MUST block fast path).
+        let top_surface = compositor.create_surface(&qh, ());
+        let top_panel = manager.create_panel(
+            &top_surface,
+            None,
+            ClientRole::Launcher,
+            ClientLayer::Top,
+            "launcher".to_owned(),
+            &qh,
+            (),
+        );
+        top_panel.set_geometry(300, 150, 200, 110);
+        top_panel.set_visible(1);
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let rect = Rect::new(100.0, 80.0, 480.0, 320.0);
+        let win_id = add_floating_window(&mut state, rect);
+        let policy = SsdNegotiationPolicy::default();
+        let mut hover = SsdHoverState::new();
+
+        // Point inside window + Background + Hud panels (outside interactive Top panel) -> fast path.
+        let (changed, path) = hover.update_from_pointer_traced(&state, 180.0, 180.0, policy);
+        assert!(changed);
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+        assert_eq!(
+            hover.hovered(),
+            (Some(win_id), Some(SsdHitZone::ClientArea))
+        );
+        assert!(!has_obstructing_panel_at(&state, 180.0, 180.0));
+
+        // Point covered by interactive Top launcher panel -> fast path declines!
+        assert!(has_obstructing_panel_at(&state, 360.0, 200.0));
+        let (_changed, path) = hover.update_from_pointer_traced(&state, 360.0, 200.0, policy);
+        assert_eq!(path, HoverUpdatePath::FullHitTest);
     }
 }

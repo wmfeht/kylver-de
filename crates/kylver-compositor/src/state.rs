@@ -3819,8 +3819,9 @@ impl KylverState {
                 break;
             }
             let parent_z = self
-                .visual_pose(parent_id)
-                .map_or(parent_win.desired_pose.z_index, |pose| pose.z_index);
+                .reconciler
+                .visual_pose_ref(parent_id)
+                .map_or(parent_win.desired_pose.z_index, |(pose, _)| pose.z_index);
             chain[len] = (parent_id, parent_z);
             len += 1;
             cursor = parent_id;
