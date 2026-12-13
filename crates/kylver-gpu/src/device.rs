@@ -21,6 +21,7 @@ use ash::vk;
 use rune::render::Gpu;
 use tracing::{debug, info, warn};
 
+use crate::capture_readback::{CaptureDmabufFormat, capture_dmabuf_formats_from_modifiers};
 use crate::dmabuf_bridge::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR};
 use crate::error::GpuError;
 
@@ -409,6 +410,20 @@ impl VulkanHostContext {
     #[must_use]
     pub fn drm_format_modifiers(&self) -> &[DrmFormatModifier] {
         &self.drm_format_modifiers
+    }
+
+    /// Returns renderable/copyable 8-bit Linux DRM `(fourcc, modifiers)` capture formats
+    /// (`ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888`) supported for zero-copy GPU-to-DMA-BUF
+    /// screen capture via [`crate::DmabufCaptureBlitter`].
+    ///
+    /// Returns an empty vector on software Vulkan (`llvmpipe`) or headless fallback contexts so
+    /// Wayland capture protocols cleanly advertise `wl_shm` only.
+    #[must_use]
+    pub fn capture_dmabuf_formats(&self) -> Vec<CaptureDmabufFormat> {
+        capture_dmabuf_formats_from_modifiers(
+            &self.drm_format_modifiers,
+            self.capabilities.supports_dmabuf_export,
+        )
     }
 
     /// Returns the optional DRM node requested when this context was initialized.

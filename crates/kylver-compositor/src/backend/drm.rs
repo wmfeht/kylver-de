@@ -3049,7 +3049,12 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         {
                             let _ = rt.logind.poll(&mut rt.state, true, Instant::now());
                         }
-                    } else if rt.state.capture.has_work_due()
+                    }
+
+                    // Drain any remaining capture work bypassed by Direct Scanout, `RetryLater`,
+                    // or multi-output VBlank skew (O(1) no-op when composited slots already
+                    // fulfilled all due captures).
+                    if rt.state.capture.has_work_due()
                         || rt.scene.capture_readback.in_flight_count() > 0
                     {
                         let any_hw_cursor_active = rt
@@ -5659,8 +5664,14 @@ fn render_composited_dmabuf_frame_for_slot(
         .state
         .primary_output()
         .is_some_and(|p| p.id == slot.output_id);
-    let had_capture_work = is_primary_capture_slot
-        && (rt.state.capture.has_work_due() || rt.scene.capture_readback.in_flight_count() > 0);
+    let has_slot_screencopy = rt
+        .state
+        .capture
+        .has_pending_screencopy_for_output(slot.output_id);
+    let had_capture_work = has_slot_screencopy
+        || (is_primary_capture_slot
+            && (rt.state.capture.has_work_due()
+                || rt.scene.capture_readback.in_flight_count() > 0));
     let acquire_cmd = encode_scanout_acquire(rt.panel_host.context(), scanout_slot);
     let release_cmd = if !had_capture_work {
         encode_scanout_release(rt.panel_host.context(), scanout_slot)
@@ -5724,18 +5735,20 @@ fn render_composited_dmabuf_frame_for_slot(
     // Run due screenshots / screencopy / async recordings while the rendered scanout texture is
     // still owned by our Vulkan queue so zero-re-render reuse works cleanly, then release for KMS.
     if had_capture_work {
-        let rendered_target = scanout_slot
-            .supports_copy_src()
-            .then(|| (scanout_slot.texture(), scanout_slot.format(), output_u32));
-        rt.state.process_wgpu_captures(
+        let rendered_target = (scanout_slot.supports_copy_src()
+            || scanout_slot.supports_sampling())
+        .then(|| (scanout_slot.texture(), scanout_slot.format(), output_u32));
+        rt.state.process_wgpu_captures_for_output(
             &mut rt.scene,
             &mut rt.panel_host,
+            Some(slot.output_id),
             rendered_target,
             include_cursor,
+            is_primary_capture_slot,
         );
         if rendered_target.is_some() {
             // Ensure wgpu's layout tracker returns the slot to COLOR_ATTACHMENT_OPTIMAL if a
-            // COPY_SRC capture readback transitioned it to TRANSFER_SRC_OPTIMAL.
+            // COPY_SRC or TEXTURE_BINDING capture pass transitioned its Vulkan layout.
             restore_color_attachment_layout(rt.panel_host.context(), scanout_slot.view());
         }
         if let Some(post_capture_release) =
@@ -5950,14 +5963,21 @@ fn render_composited_cpu_fallback_frame_for_slot(
         .state
         .primary_output()
         .is_some_and(|p| p.id == slot.output_id);
-    if is_primary_capture_slot
-        && (rt.state.capture.has_work_due() || rt.scene.capture_readback.in_flight_count() > 0)
+    let has_slot_screencopy = rt
+        .state
+        .capture
+        .has_pending_screencopy_for_output(slot.output_id);
+    if has_slot_screencopy
+        || (is_primary_capture_slot
+            && (rt.state.capture.has_work_due() || rt.scene.capture_readback.in_flight_count() > 0))
     {
-        rt.state.process_wgpu_captures(
+        rt.state.process_wgpu_captures_for_output(
             &mut rt.scene,
             &mut rt.panel_host,
+            Some(slot.output_id),
             Some((target_tex, format, (out_w, out_h))),
             include_cursor,
+            is_primary_capture_slot,
         );
     }
 

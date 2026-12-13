@@ -15,7 +15,10 @@ use kylver_core::{
     GesturePhase, KeyChord, KeyModifiers, OutputId, OutputInsets, Rect, ResizeEdges, Size,
     SpringConfig, SpringReconciler, WindowDecorationContext, WindowId, WindowPose,
 };
-use kylver_gpu::{ClientBufferId, DrmFormatModifier, PanelId, ScanoutFormatModifier};
+use kylver_gpu::{
+    CaptureDmabufFormat, ClientBufferId, DrmFormatModifier, PanelId, ScanoutFormatModifier,
+    capture_dmabuf_formats_from_modifiers,
+};
 use kylver_luau::{
     DecorationPluginRegistry, FocusPolicy, KeybindOverrides, LayoutPluginRegistry, PluginWatcher,
     WorkflowContext, WorkflowRegistry,
@@ -671,6 +674,9 @@ pub struct KylverState {
     /// Active `zwp_linux_dmabuf_v1` global handle, destroyed before re-advertising on GPU reset or
     /// software fallback so clients never observe duplicate globals.
     dmabuf_global: Option<DmabufGlobal>,
+    /// Renderable 8-bit Linux DRM `(fourcc, modifiers)` formats supported for zero-copy
+    /// GPU-to-DMA-BUF screen capture (empty on software Vulkan / headless fallback).
+    capture_dmabuf_formats: Vec<CaptureDmabufFormat>,
     /// `wp_linux_drm_syncobj_manager_v1` explicit synchronization state (enabled when both Vulkan
     /// explicit sync and DRM kernel `syncobj_eventfd` are available).
     pub drm_syncobj_state: Option<DrmSyncobjState>,
@@ -1152,6 +1158,7 @@ impl KylverState {
             shm_state,
             dmabuf_state,
             dmabuf_global: None,
+            capture_dmabuf_formats: Vec::new(),
             drm_syncobj_state: None,
             pending_syncobj_sources: Vec::new(),
             output_manager_state,
@@ -1357,7 +1364,10 @@ impl KylverState {
     ) -> bool {
         let (formats, feedback) =
             build_vulkan_dmabuf_feedback(modifiers, scanout_formats, main_device_rdev);
+        self.capture_dmabuf_formats =
+            capture_dmabuf_formats_from_modifiers(modifiers, !modifiers.is_empty());
         if formats.is_empty() {
+            self.capture_dmabuf_formats.clear();
             if let Some(prev) = self.dmabuf_global.take() {
                 self.dmabuf_state
                     .destroy_global::<Self>(&self.display_handle, prev);
@@ -1367,6 +1377,7 @@ impl KylverState {
         }
         info!(
             format_count = formats.len(),
+            capture_dmabuf_format_count = self.capture_dmabuf_formats.len(),
             has_feedback = feedback.is_some(),
             has_scanout_hints = scanout_formats.is_some_and(|s| !s.is_empty()),
             "advertising Vulkan-driven zwp_linux_dmabuf_v1"
@@ -1379,6 +1390,21 @@ impl KylverState {
     #[must_use]
     pub const fn has_dmabuf(&self) -> bool {
         self.dmabuf_global.is_some()
+    }
+
+    /// Returns the renderable 8-bit Linux DRM `(fourcc, modifiers)` formats supported for zero-copy
+    /// GPU-to-DMA-BUF screen capture (`zwlr_screencopy_v1` v3 and `ext-image-copy-capture-v1`).
+    ///
+    /// Empty on software Vulkan (`llvmpipe`) and headless fallback contexts.
+    #[must_use]
+    pub fn capture_dmabuf_formats(&self) -> &[CaptureDmabufFormat] {
+        &self.capture_dmabuf_formats
+    }
+
+    /// Replaces the advertised zero-copy GPU-to-DMA-BUF capture format list (typically populated
+    /// from [`kylver_gpu::VulkanHostContext::capture_dmabuf_formats`]).
+    pub fn set_capture_dmabuf_formats(&mut self, formats: Vec<CaptureDmabufFormat>) {
+        self.capture_dmabuf_formats = formats;
     }
 
     /// Advertises `wp_linux_drm_syncobj_manager_v1` when both the Vulkan device supports explicit
@@ -4140,11 +4166,12 @@ impl KylverState {
         }
     }
 
-    /// Drains completed async screenshot/recording events, emits `capture_event`, and refreshes
-    /// the compositor state snapshot if anything changed.
+    /// Drains completed async screenshot/recording events, publishes requested screenshot PNGs
+    /// directly to the compositor Wayland clipboard, emits `capture_event`, and refreshes the
+    /// compositor state snapshot if anything changed.
     pub fn poll_capture_completions(&mut self) -> bool {
         let _ = self.poll_session_lock();
-        let events = self.capture.poll_completions();
+        let events = self.drain_capture_completions();
         if events.is_empty() {
             return false;
         }

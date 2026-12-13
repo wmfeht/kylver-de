@@ -20,17 +20,18 @@ use kylver_core::{
     TabStripSpec, WindowDecorationContext, WindowId, WindowPose,
 };
 use kylver_gpu::{
-    AsyncCaptureReadback, BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats, CaptureCropRect,
-    CapturePixelFormat, CaptureReadbackResult, CaptureSlotTicket, ClientBufferId, ClientDmabufDesc,
-    DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId, DirectScanoutDecision,
-    DirectScanoutFallbackReason, DirectScanoutStats, DmabufImportCache, DmabufPlaneDesc,
+    AsyncCaptureReadback, BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats,
+    CaptureBlitReport, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult,
+    CaptureSlotTicket, ClientBufferId, ClientDmabufDesc, DecorationDrawOutput,
+    DecorationRenderHost, DecorationSurfaceId, DirectScanoutDecision, DirectScanoutFallbackReason,
+    DirectScanoutStats, DmabufCaptureBlitter, DmabufImportCache, DmabufPlaneDesc,
     ExternalTextureRef, GpuError, GradientRingDraw, ImportedClientTexture, MAX_DMABUF_PLANES,
     MemfdPanelHost, OutputScanoutCaps, OutputTransform, OverlayBlocker, OverlayBlockerKind,
-    PanelId, ScanoutCandidateSurface, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem,
-    SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, ShmPixelFormat,
-    ShmTextureCache, SinglePixelTextureCache, SsdDrawItem, VulkanHostContext,
+    PanelId, ScanoutCandidateSurface, ScanoutDmabufDesc, SceneCompositor, SceneCompositorStats,
+    SceneFrame, SceneItem, SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey,
+    ShmPixelFormat, ShmTextureCache, SinglePixelTextureCache, SsdDrawItem, VulkanHostContext,
     encode_foreign_queue_acquire, encode_foreign_queue_release, evaluate_direct_scanout,
-    is_identity_color_matrix,
+    fourcc_to_client_format, is_identity_color_matrix, select_capture_blit_plan,
 };
 use kylver_protocol::{
     shm_ring::PanelGlassSpec,
@@ -516,6 +517,8 @@ pub struct StageBSceneHost {
     pub single_pixel_cache: SinglePixelTextureCache,
     /// Pooled double-buffered async/sync offscreen capture readback ring.
     pub capture_readback: AsyncCaptureReadback,
+    /// Zero-copy GPU-to-DMA-BUF capture blitter (direct copy + WGSL crop/swizzle/opaque shader).
+    pub dmabuf_capture_blitter: DmabufCaptureBlitter,
     /// CPU-only Rune Server-Side Decoration (SSD) layout engine & per-window instance cache.
     pub ssd_builder: SsdSceneBuilder,
     /// Pointer hover state over SSD chrome zones (drives hover highlights and cursor feedback).
@@ -579,6 +582,7 @@ impl StageBSceneHost {
             shm_cache: ShmTextureCache::new(),
             single_pixel_cache: SinglePixelTextureCache::new(),
             capture_readback: AsyncCaptureReadback::new(),
+            dmabuf_capture_blitter: DmabufCaptureBlitter::new(),
             ssd_builder: SsdSceneBuilder::new(),
             ssd_hover: SsdHoverState::new(),
             scanout_stats: DirectScanoutStats::new(),
@@ -3936,6 +3940,7 @@ impl StageBSceneHost {
         self.single_pixel_cache.clear();
         self.backdrop_blur.invalidate();
         self.capture_readback.reset_for_gpu_lost();
+        self.dmabuf_capture_blitter.reset_for_gpu_lost();
         self.ssd_builder.invalidate_all();
         self.scanout_stats.reset();
         self.retired_surface_buffers.clear();
@@ -3982,13 +3987,52 @@ impl StageBSceneHost {
         options: StageBRenderOptions,
         rendered_has_cursor: bool,
     ) -> Result<CaptureReadbackResult, GpuError> {
-        let can_reuse_rendered = can_reuse_rendered_output(
+        let target_id = state.core.focused_output();
+        let target_spec = OutputRenderTargetSpec::unscaled(target_id, output_size);
+        self.capture_region_sync_for_output(
             state,
+            panel_host,
             rendered_output,
-            output_size,
+            rendered_output.map(|_| target_id),
+            target_spec,
+            crop,
             options,
             rendered_has_cursor,
-        );
+        )
+    }
+
+    /// Per-output synchronous capture helper for multi-output `zwlr_screencopy_v1` `wl_shm`
+    /// fulfillment: reuses `rendered_output` directly only when `rendered_output_id` matches
+    /// `target_spec.output_id`, otherwise renders `target_spec` into the pooled offscreen capture
+    /// texture before reading back.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] if rendering or reading back the capture region fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "per-output capture helper threads state, panel host, optional rendered output, target spec, crop, options, and cursor flag"
+    )]
+    pub(crate) fn capture_region_sync_for_output(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+        rendered_output_id: Option<OutputId>,
+        target_spec: OutputRenderTargetSpec,
+        crop: CaptureCropRect,
+        options: StageBRenderOptions,
+        rendered_has_cursor: bool,
+    ) -> Result<CaptureReadbackResult, GpuError> {
+        let output_size = target_spec.physical_size;
+        let matches_rendered_output = rendered_output_id == Some(target_spec.output_id);
+        let can_reuse_rendered = matches_rendered_output
+            && can_reuse_rendered_output(
+                state,
+                rendered_output,
+                output_size,
+                options,
+                rendered_has_cursor,
+            );
         if can_reuse_rendered && let Some((tex, fmt, size)) = rendered_output {
             return self.capture_readback.read_region_sync(
                 panel_host.context(),
@@ -3999,16 +4043,16 @@ impl StageBSceneHost {
             );
         }
 
-        // Render capture-filtered scene into pooled offscreen Rgba8Unorm capture target.
+        // Render capture-filtered scene for `target_spec` into pooled offscreen Rgba8Unorm target.
         let (out_w, out_h) = output_size;
         let target = self.take_or_create_capture_target(panel_host.context(), out_w, out_h)?;
-        let render_res = self.render_frame_into_view(
+        let render_res = self.render_output_frame_into_view(
             state,
             panel_host,
             &target.view,
             Some(&target.texture),
             target.format,
-            (target.width, target.height),
+            target_spec,
             options,
         );
         let read_res = match render_res {
@@ -4023,6 +4067,92 @@ impl StageBSceneHost {
         };
         self.capture_target = Some(target);
         read_res
+    }
+
+    /// Per-output zero-copy GPU-to-DMA-BUF capture blit helper for `zwlr_screencopy_v1` (v3+) and
+    /// `ext-image-copy-capture-v1`: blits `crop` directly into a client-supplied destination
+    /// [`ScanoutDmabufDesc`] via [`DmabufCaptureBlitter`] with zero CPU readback.
+    ///
+    /// Reuses `rendered_output` directly (zero re-render) when `rendered_output_id` matches
+    /// `target_spec.output_id` and its texture usages satisfy the selected blit strategy;
+    /// otherwise renders `target_spec` into the pooled offscreen capture target before blitting.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] if rendering, DMA-BUF validation/import, GPU blit, or synchronization
+    /// fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "zero-copy DMA-BUF capture helper threads state, panel host, optional rendered output, target spec, crop, options, cursor flag, and client destination descriptor"
+    )]
+    pub(crate) fn capture_dmabuf_for_output(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+        rendered_output_id: Option<OutputId>,
+        target_spec: OutputRenderTargetSpec,
+        crop: CaptureCropRect,
+        options: StageBRenderOptions,
+        rendered_has_cursor: bool,
+        dst: &ScanoutDmabufDesc<'_>,
+    ) -> Result<CaptureBlitReport, GpuError> {
+        let output_size = target_spec.physical_size;
+        let matches_rendered_output = rendered_output_id == Some(target_spec.output_id);
+        let can_reuse_rendered = matches_rendered_output
+            && can_reuse_rendered_output_for_dmabuf(
+                state,
+                rendered_output,
+                output_size,
+                options,
+                rendered_has_cursor,
+                dst.fourcc,
+            );
+        if can_reuse_rendered && let Some((tex, fmt, size)) = rendered_output {
+            match self.dmabuf_capture_blitter.blit_to_dmabuf(
+                panel_host.context(),
+                tex,
+                fmt,
+                size,
+                crop,
+                dst,
+            ) {
+                Ok(report) => return Ok(report),
+                Err(GpuError::DeviceLost) => return Err(GpuError::DeviceLost),
+                Err(_) if !tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) => {
+                    // Rendered scanout/swapchain texture lacked `TEXTURE_BINDING` while the
+                    // client DMA-BUF modifier required `ShaderBlit`; fall through to the pooled
+                    // offscreen capture target (`RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC`).
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        // Render capture-filtered scene for `target_spec` into pooled offscreen capture target
+        // (`RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC`) and zero-copy blit into client DMA-BUF.
+        let (out_w, out_h) = output_size;
+        let target = self.take_or_create_capture_target(panel_host.context(), out_w, out_h)?;
+        let render_res = self.render_output_frame_into_view(
+            state,
+            panel_host,
+            &target.view,
+            Some(&target.texture),
+            target.format,
+            target_spec,
+            options,
+        );
+        let blit_res = match render_res {
+            Ok(_report) => self.dmabuf_capture_blitter.blit_to_dmabuf(
+                panel_host.context(),
+                &target.texture,
+                target.format,
+                (target.width, target.height),
+                crop,
+                dst,
+            ),
+            Err(err) => Err(err),
+        };
+        self.capture_target = Some(target);
+        blit_res
     }
 
     /// Non-blocking asynchronous capture copy helper used by [`crate::capture`] for active video
@@ -5019,6 +5149,37 @@ fn can_reuse_rendered_output(
         return false;
     }
     true
+}
+
+fn can_reuse_rendered_output_for_dmabuf(
+    state: &KylverState,
+    rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+    output_size: (u32, u32),
+    options: StageBRenderOptions,
+    rendered_has_cursor: bool,
+    dst_fourcc: u32,
+) -> bool {
+    let Some((tex, fmt, size)) = rendered_output else {
+        return false;
+    };
+    if size != output_size {
+        return false;
+    }
+    if options.only_window.is_some() {
+        return false;
+    }
+    if options.include_cursor != rendered_has_cursor {
+        return false;
+    }
+    if options.exclude_capture_ui && has_visible_capture_ui(state) {
+        return false;
+    }
+    let Some(dst_format) = fourcc_to_client_format(dst_fourcc) else {
+        return false;
+    };
+    // Verify the rendered texture has the usages (`COPY_SRC` or `TEXTURE_BINDING`) needed to blit
+    // directly into `dst_fourcc` without falling back to an offscreen capture render target.
+    select_capture_blit_plan(fmt, tex.usage(), dst_format, true, true).is_ok()
 }
 
 /// Returns `true` if either `capture-overlay` or `capture-hud` is currently visible.
