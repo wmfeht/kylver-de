@@ -37,6 +37,7 @@ pub mod state;
 pub mod syncobj;
 pub mod theme_watch;
 pub mod wallpaper;
+pub mod xkb_state;
 pub mod xwayland;
 
 use std::{

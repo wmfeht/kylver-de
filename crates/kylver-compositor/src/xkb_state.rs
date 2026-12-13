@@ -1,0 +1,1640 @@
+//! Runtime XKB layout engine, deterministic short-code mapper, and VT-switch modifier hygiene.
+//!
+//! Owns live [`KeyboardConfig`] application onto Smithay's [`KeyboardHandle`], multi-layout
+//! switching (`next`/`prev`/index/target), RuneShell-compatible short indicator badge mapping
+//! (`short_code_for_xkb_layout`), and held-key tracking so VT switches (`Ctrl+Alt+F1..F12`)
+//! never leak stuck modifiers across `PauseSession` / `ActivateSession` while preserving the
+//! active XKB locked layout group.
+
+use std::sync::PoisonError;
+
+use kylver_protocol::ipc::{KeyboardLayoutSnapshot, XkbLayoutEntry};
+use kylver_tokens::KeyboardConfig;
+use smithay::{
+    backend::input::{KeyState, Keycode},
+    input::keyboard::{FilterResult, KeyboardHandle, KeyboardTarget, Layout, XkbConfig, xkb},
+    utils::Serial,
+};
+use tracing::debug;
+
+use crate::state::KylverState;
+
+/// Maximum number of simultaneously held hardware keycodes tracked for VT-switch hygiene.
+///
+/// Caps [`XkbRuntimeState::pressed_keycodes`] so stuck events or misbehaving hardware cannot
+/// cause unbounded memory growth.
+pub const MAX_TRACKED_PRESSED_KEYS: usize = 64;
+
+/// Built-in 42-entry prefix-to-short-code table matching RuneShell's `BUILTIN_XKB_CODES`.
+///
+/// Matched case-insensitively against the prefix of XKB's human-readable layout description
+/// (e.g. `"English (US)"` → `"EN"`, `"German"` → `"DE"`, `"Latin American"` → `"LA"`) when no
+/// explicit configured XKB layout code is available.
+pub const BUILTIN_XKB_CODES: &[(&str, &str)] = &[
+    ("english", "EN"),
+    ("german", "DE"),
+    ("french", "FR"),
+    ("spanish", "ES"),
+    ("italian", "IT"),
+    ("portuguese", "PT"),
+    ("russian", "RU"),
+    ("ukrainian", "UA"),
+    ("polish", "PL"),
+    ("dutch", "NL"),
+    ("swedish", "SE"),
+    ("norwegian", "NO"),
+    ("danish", "DK"),
+    ("finnish", "FI"),
+    ("czech", "CZ"),
+    ("slovak", "SK"),
+    ("hungarian", "HU"),
+    ("romanian", "RO"),
+    ("turkish", "TR"),
+    ("greek", "GR"),
+    ("hebrew", "IL"),
+    ("arabic", "AR"),
+    ("japanese", "JP"),
+    ("korean", "KR"),
+    ("chinese", "CN"),
+    ("vietnamese", "VN"),
+    ("thai", "TH"),
+    ("persian", "IR"),
+    ("icelandic", "IS"),
+    ("estonian", "EE"),
+    ("latvian", "LV"),
+    ("lithuanian", "LT"),
+    ("croatian", "HR"),
+    ("serbian", "RS"),
+    ("slovenian", "SI"),
+    ("bulgarian", "BG"),
+    ("swiss", "CH"),
+    ("belgian", "BE"),
+    ("austrian", "AT"),
+    ("canadian", "CA"),
+    ("brazilian", "BR"),
+    ("latin american", "LA"),
+];
+
+/// Parsed XKB layout and variant slot derived from [`KeyboardConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XkbLayoutSlot {
+    /// Configured base XKB layout token (e.g. `"us"`, `"de"`, `"jp"`).
+    pub code: String,
+    /// Configured XKB variant for this layout slot (empty when default).
+    pub variant: String,
+}
+
+/// Deterministic short indicator badge mapper for an XKB layout description and optional
+/// configured layout code.
+///
+/// Resolution priority:
+/// 1. Explicit `configured_code` (stripping any optional parenthesized variant suffix such as
+///    `"us(intl)"` → `"US"`, taking up to 3 uppercase ASCII letters when at least 2 ASCII letters
+///    are present).
+/// 2. Case-insensitive prefix lookup in the 42-entry [`BUILTIN_XKB_CODES`] table matching
+///    RuneShell (`"english"` → `"EN"`, `"german"` → `"DE"`, `"latin american"` → `"LA"`, etc.).
+/// 3. First 2–3 uppercase ASCII letters from `layout_name` (or `"??"` when `layout_name` is
+///    empty or contains no ASCII letters).
+#[must_use]
+pub fn short_code_for_xkb_layout(layout_name: &str, configured_code: Option<&str>) -> String {
+    if let Some(raw_code) = configured_code {
+        let base = strip_inline_variant(raw_code).0;
+        let letters = extract_ascii_letters(base);
+        if letters.len() >= 2 {
+            let take = letters.len().min(3);
+            return letters[..take].to_ascii_uppercase();
+        }
+    }
+
+    let cleaned_name = layout_name.trim();
+    if !cleaned_name.is_empty() {
+        let lower = cleaned_name.to_ascii_lowercase();
+        for &(prefix, code) in BUILTIN_XKB_CODES {
+            if lower.starts_with(prefix) {
+                return code.to_owned();
+            }
+        }
+
+        let letters = extract_ascii_letters(cleaned_name);
+        if !letters.is_empty() {
+            let take = letters.len().min(3);
+            return letters[..take].to_ascii_uppercase();
+        }
+    }
+
+    "??".to_owned()
+}
+
+/// Splits an inline variant token such as `"us(intl)"` into `("us", Some("intl"))`.
+fn strip_inline_variant(token: &str) -> (&str, Option<&str>) {
+    let trimmed = token.trim();
+    if let Some((base, rest)) = trimmed.split_once('(') {
+        let variant = rest.trim_end_matches(')').trim();
+        let variant_opt = (!variant.is_empty()).then_some(variant);
+        (base.trim(), variant_opt)
+    } else {
+        (trimmed, None)
+    }
+}
+
+/// Collects only ASCII alphabetic characters from `input`.
+fn extract_ascii_letters(input: &str) -> String {
+    input.chars().filter(char::is_ascii_alphabetic).collect()
+}
+
+/// Normalizes a comma-separated list by trimming each entry and omitting empty entries.
+fn normalize_csv_non_empty(raw: &str) -> String {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Normalizes a positional comma-separated variant list while preserving empty intermediate
+/// slots (e.g. `", nodeadkeys , "` → `",nodeadkeys,"`, `" , "` → `""`).
+fn normalize_csv_positional(raw: &str) -> String {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.iter().all(|part| part.is_empty()) {
+        String::new()
+    } else {
+        parts.join(",")
+    }
+}
+
+/// Normalizes a [`KeyboardConfig`] including trimming comma-separated layout/variant/option
+/// tokens and clamping repeat delay/rate.
+fn normalize_keyboard_config(cfg: KeyboardConfig) -> KeyboardConfig {
+    let mut normalized = cfg.normalized();
+    normalized.layout = normalize_csv_non_empty(&normalized.layout);
+    normalized.variant = normalize_csv_positional(&normalized.variant);
+    normalized.options = normalize_csv_non_empty(&normalized.options);
+    normalized
+}
+
+/// Parses comma-separated `layout` and positional `variant` strings into [`XkbLayoutSlot`]s.
+#[must_use]
+pub fn parse_layout_slots(layout: &str, variant: &str) -> Vec<XkbLayoutSlot> {
+    let raw_layouts: Vec<&str> = layout
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if raw_layouts.is_empty() {
+        return Vec::new();
+    }
+
+    let raw_variants: Vec<&str> = variant.split(',').map(str::trim).collect();
+    raw_layouts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, token)| {
+            let (base_code, inline_variant) = strip_inline_variant(token);
+            let positional_variant = raw_variants.get(idx).copied().unwrap_or("");
+            let resolved_variant = if !positional_variant.is_empty() {
+                positional_variant
+            } else {
+                inline_variant.unwrap_or("")
+            };
+            XkbLayoutSlot {
+                code: base_code.to_owned(),
+                variant: resolved_variant.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// Compiles a read-only `xkb::Keymap` from `cfg` to extract real XKB layout names without
+/// mutating a [`KeyboardHandle`].
+fn compile_keymap_layout_names(cfg: &KeyboardConfig) -> Option<Vec<String>> {
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let options = (!cfg.options.is_empty()).then(|| cfg.options.clone());
+    let keymap = xkb::Keymap::new_from_names(
+        &context,
+        &cfg.rules,
+        &cfg.model,
+        &cfg.layout,
+        &cfg.variant,
+        options,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )?;
+    let count = keymap.num_layouts();
+    let names = (0..count)
+        .map(|idx| keymap.layout_get_name(idx).to_owned())
+        .collect();
+    Some(names)
+}
+
+/// Builds a [`KeyboardLayoutSnapshot`] from live XKB layout names (if available), parsed slots,
+/// active config, and requested active layout group index.
+fn build_snapshot(
+    cfg: &KeyboardConfig,
+    slots: &[XkbLayoutSlot],
+    keymap_names: &[String],
+    requested_active: u32,
+) -> KeyboardLayoutSnapshot {
+    let entries: Vec<XkbLayoutEntry> = if !keymap_names.is_empty() {
+        keymap_names
+            .iter()
+            .enumerate()
+            .map(|(idx, raw_name)| {
+                let slot = slots.get(idx);
+                let code = slot.map(|s| s.code.clone()).unwrap_or_default();
+                let variant = slot.map(|s| s.variant.clone()).unwrap_or_default();
+                let trimmed_name = raw_name.trim();
+                let name = if !trimmed_name.is_empty() {
+                    trimmed_name.to_owned()
+                } else if !code.is_empty() {
+                    code.clone()
+                } else {
+                    format!("Layout {idx}")
+                };
+                let configured_code = (!code.is_empty()).then_some(code.as_str());
+                let short_code = short_code_for_xkb_layout(&name, configured_code);
+                XkbLayoutEntry {
+                    index: u32::try_from(idx).unwrap_or(u32::MAX),
+                    code,
+                    variant,
+                    name,
+                    short_code,
+                }
+            })
+            .collect()
+    } else {
+        slots
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                let configured_code = (!slot.code.is_empty()).then_some(slot.code.as_str());
+                let short_code = short_code_for_xkb_layout(&slot.code, configured_code);
+                XkbLayoutEntry {
+                    index: u32::try_from(idx).unwrap_or(u32::MAX),
+                    code: slot.code.clone(),
+                    variant: slot.variant.clone(),
+                    name: slot.code.clone(),
+                    short_code,
+                }
+            })
+            .collect()
+    };
+
+    let active_index = if usize::try_from(requested_active).is_ok_and(|idx| idx < entries.len()) {
+        requested_active
+    } else {
+        0
+    };
+    let (active_name, active_short_code) = usize::try_from(active_index)
+        .ok()
+        .and_then(|idx| entries.get(idx))
+        .map(|entry| (entry.name.clone(), entry.short_code.clone()))
+        .unwrap_or_default();
+
+    KeyboardLayoutSnapshot {
+        active_index,
+        active_name,
+        active_short_code,
+        layouts: entries,
+        model: cfg.model.clone(),
+        options: cfg.options.clone(),
+        repeat_delay: cfg.repeat_delay,
+        repeat_rate: cfg.repeat_rate,
+    }
+}
+
+/// Runtime XKB layout engine, cached snapshot, and held-key tracker for VT modifier hygiene.
+#[derive(Debug, Clone)]
+pub struct XkbRuntimeState {
+    config: KeyboardConfig,
+    slots: Vec<XkbLayoutSlot>,
+    snapshot: KeyboardLayoutSnapshot,
+    pressed_keycodes: Vec<Keycode>,
+}
+
+impl Default for XkbRuntimeState {
+    fn default() -> Self {
+        Self::new(KeyboardConfig::default())
+    }
+}
+
+impl XkbRuntimeState {
+    /// Creates a new [`XkbRuntimeState`] from `cfg`, extracting real XKB layout descriptions from
+    /// a compiled `xkb::Keymap` when available and falling back to parsed config slots otherwise.
+    #[must_use]
+    pub fn new(cfg: KeyboardConfig) -> Self {
+        let config = normalize_keyboard_config(cfg);
+        let slots = parse_layout_slots(&config.layout, &config.variant);
+        let keymap_names = compile_keymap_layout_names(&config).unwrap_or_default();
+        let snapshot = build_snapshot(&config, &slots, &keymap_names, 0);
+        Self {
+            config,
+            slots,
+            snapshot,
+            pressed_keycodes: Vec::new(),
+        }
+    }
+
+    /// Creates a new [`XkbRuntimeState`] synchronized with an existing Smithay [`KeyboardHandle`],
+    /// preserving its active layout group, currently held keys, and real XKB layout names.
+    #[must_use]
+    pub fn from_keyboard_handle(
+        keyboard: &KeyboardHandle<KylverState>,
+        cfg: KeyboardConfig,
+    ) -> Self {
+        let config = normalize_keyboard_config(cfg);
+        let slots = parse_layout_slots(&config.layout, &config.variant);
+        let keymap_names = compile_keymap_layout_names(&config).unwrap_or_default();
+        let active_group = keyboard.modifier_state().serialized.layout_effective;
+        let snapshot = build_snapshot(&config, &slots, &keymap_names, active_group);
+
+        let mut pressed_keycodes: Vec<Keycode> = keyboard.pressed_keys().into_iter().collect();
+        pressed_keycodes.sort_by_key(|code| code.raw());
+        pressed_keycodes.truncate(MAX_TRACKED_PRESSED_KEYS);
+
+        Self {
+            config,
+            slots,
+            snapshot,
+            pressed_keycodes,
+        }
+    }
+
+    /// Returns the currently active normalized [`KeyboardConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &KeyboardConfig {
+        &self.config
+    }
+
+    /// Returns the parsed `(code, variant)` layout slots from the active [`KeyboardConfig`].
+    #[must_use]
+    pub fn slots(&self) -> &[XkbLayoutSlot] {
+        &self.slots
+    }
+
+    /// Returns the cached [`KeyboardLayoutSnapshot`] suitable for IPC and shell broadcasts.
+    #[must_use]
+    pub const fn snapshot(&self) -> &KeyboardLayoutSnapshot {
+        &self.snapshot
+    }
+
+    /// Returns the currently tracked held hardware keycodes.
+    #[must_use]
+    pub fn pressed_keycodes(&self) -> &[Keycode] {
+        &self.pressed_keycodes
+    }
+
+    /// Returns the number of available XKB layout groups in the cached snapshot.
+    #[must_use]
+    pub fn layout_count(&self) -> usize {
+        self.snapshot.layouts.len()
+    }
+
+    /// Returns the currently active 0-based XKB layout group index.
+    #[must_use]
+    pub const fn active_layout_index(&self) -> u32 {
+        self.snapshot.active_index
+    }
+
+    /// Re-reads layout names and the active layout index directly from Smithay's live XKB state
+    /// and updates the cached [`KeyboardLayoutSnapshot`].
+    pub fn sync_from_keyboard(
+        &mut self,
+        state: &mut KylverState,
+        keyboard: &KeyboardHandle<KylverState>,
+    ) -> KeyboardLayoutSnapshot {
+        let (keymap_names, active_layout) = Self::read_live_xkb_layouts(state, keyboard);
+        self.snapshot = build_snapshot(&self.config, &self.slots, &keymap_names, active_layout.0);
+        self.snapshot.clone()
+    }
+
+    /// Live-reconfigures Smithay's [`KeyboardHandle`] with `cfg`, updating the XKB keymap and
+    /// key repeat parameters (`wl_keyboard::keymap` and `wl_keyboard::repeat_info`), preserving
+    /// the previous active layout index when still in range (clamping to `0` otherwise).
+    ///
+    /// On XKB compilation failure, leaves the previous keymap, repeat parameters, and cached
+    /// snapshot untouched.
+    ///
+    /// # Errors
+    /// Returns an error if `xkbcommon` cannot compile a valid keymap from `cfg`.
+    pub fn apply_keyboard_config(
+        &mut self,
+        state: &mut KylverState,
+        keyboard: &KeyboardHandle<KylverState>,
+        cfg: &KeyboardConfig,
+    ) -> anyhow::Result<KeyboardLayoutSnapshot> {
+        let normalized = normalize_keyboard_config(cfg.clone());
+        let options = (!normalized.options.is_empty()).then(|| normalized.options.clone());
+        let xkb_config = XkbConfig {
+            rules: &normalized.rules,
+            model: &normalized.model,
+            layout: &normalized.layout,
+            variant: &normalized.variant,
+            options,
+        };
+
+        let prev_active = self.snapshot.active_index;
+        keyboard.set_xkb_config(state, xkb_config).map_err(|err| {
+            anyhow::anyhow!(
+                "failed to compile XKB keymap (rules={:?}, model={:?}, layout={:?}, variant={:?}, options={:?}): {err}",
+                normalized.rules,
+                normalized.model,
+                normalized.layout,
+                normalized.variant,
+                normalized.options,
+            )
+        })?;
+
+        keyboard.change_repeat_info(normalized.repeat_rate, normalized.repeat_delay);
+
+        let (keymap_names, target_index) = keyboard.with_xkb_state(state, |mut ctx| {
+            let names = {
+                let xkb = ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
+                xkb.layouts()
+                    .map(|layout| xkb.layout_name(layout).to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let count = u32::try_from(names.len()).unwrap_or(0);
+            let target = if prev_active < count { prev_active } else { 0 };
+            ctx.set_layout(Layout(target));
+            (names, target)
+        });
+
+        state.modifiers = keyboard.modifier_state();
+
+        let slots = parse_layout_slots(&normalized.layout, &normalized.variant);
+        let snapshot = build_snapshot(&normalized, &slots, &keymap_names, target_index);
+        self.config = normalized;
+        self.slots = slots;
+        self.snapshot = snapshot;
+
+        debug!(
+            active_index = self.snapshot.active_index,
+            active_short_code = %self.snapshot.active_short_code,
+            layouts = self.snapshot.layouts.len(),
+            repeat_delay = self.snapshot.repeat_delay,
+            repeat_rate = self.snapshot.repeat_rate,
+            "applied runtime XKB keyboard configuration"
+        );
+
+        Ok(self.snapshot.clone())
+    }
+
+    /// Cycles the active XKB layout group by `delta` (positive or negative, including extreme
+    /// values such as `i32::MIN`), wrapping cleanly around the live layout count.
+    ///
+    /// When only 0 or 1 layouts are configured, stays safely at index `0`.
+    pub fn cycle_layout(
+        &mut self,
+        state: &mut KylverState,
+        keyboard: &KeyboardHandle<KylverState>,
+        delta: i32,
+    ) -> KeyboardLayoutSnapshot {
+        let (keymap_names, next_index) = keyboard.with_xkb_state(state, |mut ctx| {
+            let (names, current_index) = {
+                let xkb = ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
+                let names = xkb
+                    .layouts()
+                    .map(|layout| xkb.layout_name(layout).to_owned())
+                    .collect::<Vec<_>>();
+                (names, xkb.active_layout().0)
+            };
+            let count = u32::try_from(names.len()).unwrap_or(0);
+            let next = if count <= 1 {
+                0
+            } else {
+                let count_i64 = i64::from(count);
+                let wrapped = (i64::from(current_index) + i64::from(delta)).rem_euclid(count_i64);
+                u32::try_from(wrapped).unwrap_or(0)
+            };
+            if count > 1 && next != current_index {
+                ctx.set_layout(Layout(next));
+            }
+            (names, next)
+        });
+
+        state.modifiers = keyboard.modifier_state();
+        self.snapshot = build_snapshot(&self.config, &self.slots, &keymap_names, next_index);
+        self.snapshot.clone()
+    }
+
+    /// Activates the 0-based XKB layout group `index`, validating that it is within the live
+    /// keymap's layout count.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if `index` is out of range.
+    pub fn set_layout_index(
+        &mut self,
+        state: &mut KylverState,
+        keyboard: &KeyboardHandle<KylverState>,
+        index: u32,
+    ) -> Result<KeyboardLayoutSnapshot, String> {
+        let result = keyboard.with_xkb_state(state, |mut ctx| {
+            let names = {
+                let xkb = ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
+                xkb.layouts()
+                    .map(|layout| xkb.layout_name(layout).to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let count = u32::try_from(names.len()).unwrap_or(0);
+            if index >= count {
+                return Err(format!(
+                    "keyboard layout index {index} out of range (available layouts: {count})"
+                ));
+            }
+            ctx.set_layout(Layout(index));
+            Ok(names)
+        });
+
+        let keymap_names = result?;
+        state.modifiers = keyboard.modifier_state();
+        self.snapshot = build_snapshot(&self.config, &self.slots, &keymap_names, index);
+        Ok(self.snapshot.clone())
+    }
+
+    /// Activates an XKB layout group matching `target`.
+    ///
+    /// Matching order on trimmed `target`:
+    /// 1. Numeric 0-based index (e.g. `"0"`, `"1"`).
+    /// 2. Case-insensitive configured layout code (e.g. `"de"`, `"us(intl)"`).
+    /// 3. Case-insensitive indicator `short_code` (e.g. `"DE"`, `"EN"`).
+    /// 4. Case-insensitive exact full layout `name`, or unambiguous prefix match against `name`.
+    ///
+    /// # Errors
+    /// Returns a descriptive error if `target` is empty, out of range, ambiguous, or unmatched.
+    pub fn set_layout_by_target(
+        &mut self,
+        state: &mut KylverState,
+        keyboard: &KeyboardHandle<KylverState>,
+        target: &str,
+    ) -> Result<KeyboardLayoutSnapshot, String> {
+        if self.snapshot.layouts.is_empty() {
+            let _ = self.sync_from_keyboard(state, keyboard);
+        }
+        let resolved_index = self.resolve_layout_target(target)?;
+        self.set_layout_index(state, keyboard, resolved_index)
+    }
+
+    /// Resolves a user-supplied `target` string to a 0-based layout index against the cached
+    /// snapshot without mutating keyboard state.
+    ///
+    /// # Errors
+    /// Returns a descriptive error if `target` is empty, out of range, ambiguous, or unmatched.
+    pub fn resolve_layout_target(&self, target: &str) -> Result<u32, String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("keyboard layout target must not be empty".to_owned());
+        }
+
+        let layouts = &self.snapshot.layouts;
+        if layouts.is_empty() {
+            return Err("no keyboard layouts are configured".to_owned());
+        }
+
+        if let Ok(index) = trimmed.parse::<u32>() {
+            if usize::try_from(index).is_ok_and(|idx| idx < layouts.len()) {
+                return Ok(index);
+            }
+            return Err(format!(
+                "keyboard layout index {index} out of range (available layouts: {})",
+                layouts.len()
+            ));
+        }
+
+        let needle = trimmed.to_ascii_lowercase();
+
+        // Priority 2: case-insensitive configured layout code (exact or `code(variant)`).
+        if let Some(entry) = layouts
+            .iter()
+            .find(|entry| !entry.code.is_empty() && entry.code.to_ascii_lowercase() == needle)
+        {
+            return Ok(entry.index);
+        }
+        let (needle_code, needle_variant) = strip_inline_variant(&needle);
+        if let Some(variant) = needle_variant
+            && let Some(entry) = layouts.iter().find(|entry| {
+                !entry.code.is_empty()
+                    && entry.code.to_ascii_lowercase() == needle_code
+                    && entry.variant.to_ascii_lowercase() == variant
+            })
+        {
+            return Ok(entry.index);
+        }
+
+        // Priority 3: case-insensitive indicator short_code.
+        if let Some(entry) = layouts.iter().find(|entry| {
+            !entry.short_code.is_empty() && entry.short_code.to_ascii_lowercase() == needle
+        }) {
+            return Ok(entry.index);
+        }
+
+        // Priority 4a: case-insensitive exact full XKB layout name.
+        if let Some(entry) = layouts
+            .iter()
+            .find(|entry| entry.name.to_ascii_lowercase() == needle)
+        {
+            return Ok(entry.index);
+        }
+
+        // Priority 4b: unambiguous case-insensitive prefix match against full layout name.
+        let prefix_matches: Vec<&XkbLayoutEntry> = layouts
+            .iter()
+            .filter(|entry| entry.name.to_ascii_lowercase().starts_with(&needle))
+            .collect();
+        match prefix_matches.as_slice() {
+            [single] => return Ok(single.index),
+            many if many.len() > 1 => {
+                let matched_names = many
+                    .iter()
+                    .map(|entry| format!("{} ({})", entry.name, entry.index))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "ambiguous keyboard layout target `{trimmed}` matches: {matched_names}"
+                ));
+            }
+            _ => {}
+        }
+
+        let available = layouts
+            .iter()
+            .map(|entry| {
+                if entry.code.is_empty() {
+                    format!("{}:{}", entry.index, entry.short_code)
+                } else {
+                    format!("{}:{} ({})", entry.index, entry.code, entry.short_code)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(format!(
+            "unknown keyboard layout target `{trimmed}` (available: {available})"
+        ))
+    }
+
+    /// Updates cached `active_index`, `active_name`, and `active_short_code` when XKB switches
+    /// layout groups natively (for example via `grp:win_space_toggle`).
+    ///
+    /// Returns `true` if the cached active layout changed.
+    pub fn sync_active_layout_from_xkb(&mut self, active_layout: Layout) -> bool {
+        let Ok(idx) = usize::try_from(active_layout.0) else {
+            return false;
+        };
+        let Some(entry) = self.snapshot.layouts.get(idx) else {
+            return false;
+        };
+        let changed = self.snapshot.active_index != active_layout.0
+            || self.snapshot.active_name != entry.name
+            || self.snapshot.active_short_code != entry.short_code;
+        if changed {
+            self.snapshot.active_index = active_layout.0;
+            self.snapshot.active_name = entry.name.clone();
+            self.snapshot.active_short_code = entry.short_code.clone();
+        }
+        changed
+    }
+
+    /// Records a hardware key press or release transition in the bounded [`Self::pressed_keycodes`]
+    /// list used for VT-switch modifier hygiene.
+    pub fn record_key_transition(&mut self, code: Keycode, key_state: KeyState) {
+        match key_state {
+            KeyState::Pressed => {
+                if !self.pressed_keycodes.contains(&code) {
+                    if self.pressed_keycodes.len() >= MAX_TRACKED_PRESSED_KEYS {
+                        self.pressed_keycodes.remove(0);
+                    }
+                    self.pressed_keycodes.push(code);
+                }
+            }
+            KeyState::Released => {
+                self.pressed_keycodes.retain(|&held| held != code);
+            }
+        }
+    }
+
+    /// Drains all held hardware keycodes before suspending input (`SessionEvent::PauseSession`),
+    /// synthesizes `KeyState::Released` for every held key through `keyboard.input(...)`, clears
+    /// depressed/latched modifier state on `state.modifiers`, and preserves the active XKB locked
+    /// layout group.
+    ///
+    /// Returns the number of synthesized key-release events.
+    pub fn reset_pressed_keys_for_pause(
+        &mut self,
+        state: &mut KylverState,
+        keyboard: &KeyboardHandle<KylverState>,
+        serial: Serial,
+        time_ms: u32,
+    ) -> usize {
+        let (keymap_names, live_layout) = Self::read_live_xkb_layouts(state, keyboard);
+        let preserved_group = if u32::try_from(keymap_names.len())
+            .is_ok_and(|count| count > 0 && live_layout.0 < count)
+        {
+            live_layout.0
+        } else if u32::try_from(keymap_names.len())
+            .is_ok_and(|count| count > 0 && self.snapshot.active_index < count)
+        {
+            self.snapshot.active_index
+        } else {
+            0
+        };
+
+        let mut keys_to_release = std::mem::take(&mut self.pressed_keycodes);
+        let mut extra_keys: Vec<Keycode> = keyboard
+            .pressed_keys()
+            .into_iter()
+            .filter(|code| !keys_to_release.contains(code))
+            .collect();
+        extra_keys.sort_by_key(|code| code.raw());
+        keys_to_release.extend(extra_keys);
+
+        let released_count = keys_to_release.len();
+        for code in keys_to_release {
+            let _ = keyboard.input::<(), _>(
+                state,
+                code,
+                KeyState::Released,
+                serial,
+                time_ms,
+                |state, modifiers, _| {
+                    state.modifiers = *modifiers;
+                    FilterResult::Forward
+                },
+            );
+        }
+
+        keyboard.with_xkb_state(state, |mut ctx| {
+            ctx.set_layout(Layout(preserved_group));
+        });
+
+        let mut cleared = keyboard.modifier_state();
+        cleared.ctrl = false;
+        cleared.alt = false;
+        cleared.shift = false;
+        cleared.logo = false;
+        cleared.caps_lock = false;
+        cleared.num_lock = false;
+        cleared.iso_level3_shift = false;
+        cleared.iso_level5_shift = false;
+        cleared.serialized.depressed = 0;
+        cleared.serialized.latched = 0;
+        cleared.serialized.layout_effective = preserved_group;
+        state.modifiers = cleared;
+
+        if !keymap_names.is_empty() {
+            self.snapshot =
+                build_snapshot(&self.config, &self.slots, &keymap_names, preserved_group);
+        } else {
+            let _ = self.sync_active_layout_from_xkb(Layout(preserved_group));
+        }
+
+        released_count
+    }
+
+    /// Defensively verifies clean keyboard state on VT resume (`SessionEvent::ActivateSession`):
+    /// clears any stray tracked keys, zeroes depressed/latched modifiers while preserving the
+    /// active XKB locked layout group, and broadcasts current modifiers to the focused surface.
+    pub fn verify_clean_on_resume(
+        &mut self,
+        state: &mut KylverState,
+        keyboard: &KeyboardHandle<KylverState>,
+        serial: Serial,
+        time_ms: u32,
+    ) {
+        let _ = self.reset_pressed_keys_for_pause(state, keyboard, serial, time_ms);
+
+        if let Some(focus) = keyboard.current_focus() {
+            let seat = state.seat.clone();
+            KeyboardTarget::modifiers(&focus, &seat, state, state.modifiers, serial);
+        }
+    }
+
+    /// Reads live XKB layout names and the active layout index from Smithay's [`KeyboardHandle`].
+    fn read_live_xkb_layouts(
+        state: &mut KylverState,
+        keyboard: &KeyboardHandle<KylverState>,
+    ) -> (Vec<String>, Layout) {
+        keyboard.with_xkb_state(state, |ctx| {
+            let xkb = ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
+            let names = xkb
+                .layouts()
+                .map(|layout| xkb.layout_name(layout).to_owned())
+                .collect::<Vec<_>>();
+            let active = xkb.active_layout();
+            (names, active)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{os::unix::net::UnixStream, sync::Arc};
+
+    use kylver_core::Size;
+    use kylver_tokens::{MAX_REPEAT_DELAY_MS, MAX_REPEAT_RATE, MIN_REPEAT_DELAY_MS};
+    use smithay::{
+        backend::input::{KeyState, Keycode},
+        input::keyboard::{FilterResult, Layout},
+        reexports::wayland_server::Display,
+        utils::{SERIAL_COUNTER, Serial},
+    };
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle,
+        protocol::{wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_surface},
+    };
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+    use super::*;
+    use crate::state::ClientState;
+
+    /// Linux evdev keycode `KEY_Y` (21) + XKB offset (8).
+    const XKB_KEY_Y: Keycode = Keycode::new(21 + 8);
+    /// Linux evdev keycode `KEY_LEFTCTRL` (29) + XKB offset (8).
+    const XKB_KEY_LEFTCTRL: Keycode = Keycode::new(29 + 8);
+    /// Linux evdev keycode `KEY_LEFTALT` (56) + XKB offset (8).
+    const XKB_KEY_LEFTALT: Keycode = Keycode::new(56 + 8);
+    /// Linux evdev keycode `KEY_F2` (60) + XKB offset (8).
+    const XKB_KEY_F2: Keycode = Keycode::new(60 + 8);
+
+    fn new_test_state() -> (Display<KylverState>, KylverState) {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let state = KylverState::new(
+            display.handle(),
+            "kylver-xkb-state-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        (display, state)
+    }
+
+    fn key_char_for_code(
+        state: &mut KylverState,
+        keyboard: &KeyboardHandle<KylverState>,
+        code: Keycode,
+    ) -> Option<char> {
+        let mut produced = None;
+        let _ = keyboard.input::<(), _>(
+            state,
+            code,
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            1,
+            |_, _, keysym_handle| {
+                produced = keysym_handle.modified_sym().key_char();
+                FilterResult::Intercept(())
+            },
+        );
+        let _ = keyboard.input::<(), _>(
+            state,
+            code,
+            KeyState::Released,
+            SERIAL_COUNTER.next_serial(),
+            2,
+            |_, _, _| FilterResult::Intercept(()),
+        );
+        produced
+    }
+
+    #[test]
+    fn short_code_prefers_explicit_configured_codes_and_strips_inline_variant() {
+        assert_eq!(short_code_for_xkb_layout("English (US)", Some("us")), "US");
+        assert_eq!(short_code_for_xkb_layout("German", Some("de")), "DE");
+        assert_eq!(short_code_for_xkb_layout("Japanese", Some("jp")), "JP");
+        assert_eq!(
+            short_code_for_xkb_layout("Portuguese (Brazil)", Some("br")),
+            "BR"
+        );
+        assert_eq!(
+            short_code_for_xkb_layout("English (US, intl., with dead keys)", Some("us(intl)")),
+            "US"
+        );
+        assert_eq!(
+            short_code_for_xkb_layout("German (no dead keys)", Some(" de(nodeadkeys) ")),
+            "DE"
+        );
+        assert_eq!(short_code_for_xkb_layout("Arabic", Some("ara")), "ARA");
+    }
+
+    #[test]
+    fn short_code_covers_all_42_builtin_prefixes_and_fallbacks() {
+        assert_eq!(BUILTIN_XKB_CODES.len(), 42);
+        for &(prefix, expected_code) in BUILTIN_XKB_CODES {
+            let full_name = format!("{prefix} (Standard)");
+            assert_eq!(
+                short_code_for_xkb_layout(&full_name, None),
+                expected_code,
+                "prefix `{prefix}` should map to `{expected_code}`"
+            );
+        }
+
+        // Major RuneShell prefix spot-checks with mixed casing and parenthetical variants.
+        assert_eq!(short_code_for_xkb_layout("English (US)", None), "EN");
+        assert_eq!(short_code_for_xkb_layout("German", None), "DE");
+        assert_eq!(short_code_for_xkb_layout("Latin American", None), "LA");
+        assert_eq!(short_code_for_xkb_layout("Japanese", None), "JP");
+        assert_eq!(short_code_for_xkb_layout("French (AZERTY)", None), "FR");
+        assert_eq!(short_code_for_xkb_layout("Swiss (German)", None), "CH");
+        assert_eq!(short_code_for_xkb_layout("Brazilian", None), "BR");
+
+        // Fallback to first 2-3 uppercase ASCII letters.
+        assert_eq!(short_code_for_xkb_layout("Esperanto", None), "ESP");
+        assert_eq!(short_code_for_xkb_layout("Ab", None), "AB");
+        assert_eq!(short_code_for_xkb_layout("Klingon", Some("")), "KLI");
+        assert_eq!(
+            short_code_for_xkb_layout("Klingon", Some("(custom)")),
+            "KLI"
+        );
+
+        // Empty or non-ASCII fallback to "??".
+        assert_eq!(short_code_for_xkb_layout("", None), "??");
+        assert_eq!(short_code_for_xkb_layout("   ", Some("  ")), "??");
+        assert_eq!(short_code_for_xkb_layout("日本語", None), "??");
+        assert_eq!(short_code_for_xkb_layout("12345", None), "??");
+    }
+
+    #[test]
+    fn parse_layout_slots_handles_variants_and_inline_syntax() {
+        let slots = parse_layout_slots("us, de, fr", ", nodeadkeys, ");
+        assert_eq!(
+            slots,
+            vec![
+                XkbLayoutSlot {
+                    code: "us".to_owned(),
+                    variant: String::new(),
+                },
+                XkbLayoutSlot {
+                    code: "de".to_owned(),
+                    variant: "nodeadkeys".to_owned(),
+                },
+                XkbLayoutSlot {
+                    code: "fr".to_owned(),
+                    variant: String::new(),
+                },
+            ]
+        );
+
+        let inline = parse_layout_slots("us(intl),de(nodeadkeys)", "");
+        assert_eq!(
+            inline,
+            vec![
+                XkbLayoutSlot {
+                    code: "us".to_owned(),
+                    variant: "intl".to_owned(),
+                },
+                XkbLayoutSlot {
+                    code: "de".to_owned(),
+                    variant: "nodeadkeys".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_layout_cycling_target_resolution_and_real_xkb_keysym_translation() {
+        let (_display, mut state) = new_test_state();
+        let keyboard = state.keyboard.clone();
+        let mut xkb_runtime =
+            XkbRuntimeState::from_keyboard_handle(&keyboard, KeyboardConfig::default());
+
+        let cfg = KeyboardConfig {
+            layout: "us,de,fr".to_owned(),
+            repeat_delay: 300,
+            repeat_rate: 45,
+            ..KeyboardConfig::default()
+        };
+        let snap = xkb_runtime
+            .apply_keyboard_config(&mut state, &keyboard, &cfg)
+            .expect("apply us,de,fr keymap");
+
+        assert_eq!(snap.active_index, 0);
+        assert_eq!(snap.active_short_code, "US");
+        assert_eq!(snap.layouts.len(), 3);
+        assert_eq!(snap.layouts[0].code, "us");
+        assert_eq!(snap.layouts[1].code, "de");
+        assert_eq!(snap.layouts[2].code, "fr");
+        assert_eq!(snap.repeat_delay, 300);
+        assert_eq!(snap.repeat_rate, 45);
+        assert!(
+            snap.layouts[0]
+                .name
+                .to_ascii_lowercase()
+                .contains("english"),
+            "expected real XKB layout name for us, got {:?}",
+            snap.layouts[0].name
+        );
+        assert!(
+            snap.layouts[1].name.to_ascii_lowercase().contains("german"),
+            "expected real XKB layout name for de, got {:?}",
+            snap.layouts[1].name
+        );
+
+        // Real xkbcommon keysym check: KEY_Y -> 'y' on US (index 0).
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('y')
+        );
+
+        // Forward cycle (+1) -> DE (index 1), KEY_Y -> 'z' on QWERTZ!
+        let snap = xkb_runtime.cycle_layout(&mut state, &keyboard, 1);
+        assert_eq!(snap.active_index, 1);
+        assert_eq!(snap.active_short_code, "DE");
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('z')
+        );
+
+        // Forward cycle (+1) -> FR (index 2), wrap (+1) -> US (index 0).
+        let snap = xkb_runtime.cycle_layout(&mut state, &keyboard, 1);
+        assert_eq!(snap.active_index, 2);
+        assert_eq!(snap.active_short_code, "FR");
+
+        let snap = xkb_runtime.cycle_layout(&mut state, &keyboard, 1);
+        assert_eq!(snap.active_index, 0);
+        assert_eq!(snap.active_short_code, "US");
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('y')
+        );
+
+        // Negative wrap (-1) from 0 -> FR (index 2).
+        let snap = xkb_runtime.cycle_layout(&mut state, &keyboard, -1);
+        assert_eq!(snap.active_index, 2);
+        assert_eq!(snap.active_short_code, "FR");
+
+        // Large positive & negative deltas including i32::MIN must not overflow.
+        let snap = xkb_runtime.cycle_layout(&mut state, &keyboard, 100);
+        assert_eq!(snap.active_index, 0); // (2 + 100) % 3 = 0
+
+        let snap = xkb_runtime.cycle_layout(&mut state, &keyboard, -101);
+        assert_eq!(snap.active_index, 1); // (0 - 101).rem_euclid(3) = 1
+
+        let expected_after_min =
+            u32::try_from((1_i64 + i64::from(i32::MIN)).rem_euclid(3)).expect("valid layout index");
+        let snap = xkb_runtime.cycle_layout(&mut state, &keyboard, i32::MIN);
+        assert_eq!(snap.active_index, expected_after_min);
+
+        // Set by numeric index, code, short code, full name, and unambiguous prefix.
+        let snap = xkb_runtime
+            .set_layout_by_target(&mut state, &keyboard, "2")
+            .expect("set by numeric index");
+        assert_eq!(snap.active_index, 2);
+
+        let snap = xkb_runtime
+            .set_layout_by_target(&mut state, &keyboard, " de ")
+            .expect("set by layout code");
+        assert_eq!(snap.active_index, 1);
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('z')
+        );
+
+        let snap = xkb_runtime
+            .set_layout_by_target(&mut state, &keyboard, "US")
+            .expect("set by short code");
+        assert_eq!(snap.active_index, 0);
+
+        let french_name = snap.layouts[2].name.clone();
+        let snap = xkb_runtime
+            .set_layout_by_target(&mut state, &keyboard, &french_name.to_ascii_lowercase())
+            .expect("set by full name");
+        assert_eq!(snap.active_index, 2);
+
+        let snap = xkb_runtime
+            .set_layout_by_target(&mut state, &keyboard, "ger")
+            .expect("set by unambiguous prefix");
+        assert_eq!(snap.active_index, 1);
+
+        // Error cases: out-of-range index, unknown target, empty target.
+        assert!(
+            xkb_runtime
+                .set_layout_index(&mut state, &keyboard, 3)
+                .is_err()
+        );
+        assert!(
+            xkb_runtime
+                .set_layout_by_target(&mut state, &keyboard, "99")
+                .is_err()
+        );
+        assert!(
+            xkb_runtime
+                .set_layout_by_target(&mut state, &keyboard, "mars")
+                .is_err()
+        );
+        assert!(
+            xkb_runtime
+                .set_layout_by_target(&mut state, &keyboard, "   ")
+                .is_err()
+        );
+
+        // Native XKB group sync helper (e.g. grp:win_space_toggle).
+        assert!(xkb_runtime.sync_active_layout_from_xkb(Layout(2)));
+        assert_eq!(xkb_runtime.active_layout_index(), 2);
+        assert_eq!(xkb_runtime.snapshot().active_short_code, "FR");
+        assert!(!xkb_runtime.sync_active_layout_from_xkb(Layout(2)));
+        assert!(!xkb_runtime.sync_active_layout_from_xkb(Layout(99)));
+    }
+
+    #[test]
+    fn apply_keyboard_config_preserves_or_clamps_index_and_handles_invalid_keymap() {
+        let (_display, mut state) = new_test_state();
+        let keyboard = state.keyboard.clone();
+        let mut xkb_runtime = XkbRuntimeState::new(KeyboardConfig::default());
+
+        // Start with 3 layouts and select index 1 ("de").
+        let cfg_three = KeyboardConfig {
+            layout: "us,de,fr".to_owned(),
+            repeat_delay: 99_999,
+            repeat_rate: 99_999,
+            ..KeyboardConfig::default()
+        };
+        let snap = xkb_runtime
+            .apply_keyboard_config(&mut state, &keyboard, &cfg_three)
+            .expect("apply 3 layouts");
+        assert_eq!(snap.repeat_delay, MAX_REPEAT_DELAY_MS);
+        assert_eq!(snap.repeat_rate, MAX_REPEAT_RATE);
+
+        let _ = xkb_runtime
+            .set_layout_index(&mut state, &keyboard, 1)
+            .expect("select index 1");
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('z')
+        );
+
+        // Reconfigure to 2 layouts ("us,de"): index 1 is still in range and must be preserved!
+        let cfg_two = KeyboardConfig {
+            layout: "us,de".to_owned(),
+            repeat_delay: 10,
+            repeat_rate: 30,
+            ..KeyboardConfig::default()
+        };
+        let snap = xkb_runtime
+            .apply_keyboard_config(&mut state, &keyboard, &cfg_two)
+            .expect("apply 2 layouts");
+        assert_eq!(snap.active_index, 1);
+        assert_eq!(snap.active_short_code, "DE");
+        assert_eq!(snap.repeat_delay, MIN_REPEAT_DELAY_MS);
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('z')
+        );
+
+        // Invalid layout must error and leave the previous "us,de" keymap (at index 1) intact.
+        let cfg_invalid = KeyboardConfig {
+            layout: "definitely_nonexistent_kylver_layout_xyz".to_owned(),
+            ..KeyboardConfig::default()
+        };
+        assert!(
+            xkb_runtime
+                .apply_keyboard_config(&mut state, &keyboard, &cfg_invalid)
+                .is_err(),
+            "invalid XKB layout must return Err"
+        );
+        assert_eq!(xkb_runtime.active_layout_index(), 1);
+        assert_eq!(xkb_runtime.snapshot().layouts.len(), 2);
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('z')
+        );
+
+        // Shrink to 1 layout ("us"): previous index 1 is out of range and must clamp to 0.
+        let cfg_one = KeyboardConfig {
+            layout: "us".to_owned(),
+            ..KeyboardConfig::default()
+        };
+        let snap = xkb_runtime
+            .apply_keyboard_config(&mut state, &keyboard, &cfg_one)
+            .expect("apply 1 layout");
+        assert_eq!(snap.active_index, 0);
+        assert_eq!(snap.active_short_code, "US");
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('y')
+        );
+
+        // Cycling on a single layout is a safe no-op at index 0.
+        assert_eq!(
+            xkb_runtime
+                .cycle_layout(&mut state, &keyboard, 1)
+                .active_index,
+            0
+        );
+        assert_eq!(
+            xkb_runtime
+                .cycle_layout(&mut state, &keyboard, -1)
+                .active_index,
+            0
+        );
+    }
+
+    #[test]
+    fn vt_switch_ctrl_alt_f2_pause_and_resume_clears_modifiers_and_preserves_layout_group() {
+        let (_display, mut state) = new_test_state();
+        let keyboard = state.keyboard.clone();
+        let mut xkb_runtime = XkbRuntimeState::new(KeyboardConfig::default());
+
+        let cfg = KeyboardConfig {
+            layout: "us,de".to_owned(),
+            ..KeyboardConfig::default()
+        };
+        let _ = xkb_runtime
+            .apply_keyboard_config(&mut state, &keyboard, &cfg)
+            .expect("apply us,de");
+        let _ = xkb_runtime
+            .set_layout_index(&mut state, &keyboard, 1)
+            .expect("select German layout at index 1");
+
+        // Simulate holding Ctrl + Alt + F2 for VT switch.
+        for (idx, keycode) in [XKB_KEY_LEFTCTRL, XKB_KEY_LEFTALT, XKB_KEY_F2]
+            .into_iter()
+            .enumerate()
+        {
+            let time = u32::try_from(idx + 1).expect("small time");
+            xkb_runtime.record_key_transition(keycode, KeyState::Pressed);
+            let _ = keyboard.input::<(), _>(
+                &mut state,
+                keycode,
+                KeyState::Pressed,
+                SERIAL_COUNTER.next_serial(),
+                time,
+                |state, modifiers, _| {
+                    state.modifiers = *modifiers;
+                    FilterResult::Forward
+                },
+            );
+        }
+
+        assert!(state.modifiers.ctrl, "Ctrl must be depressed before pause");
+        assert!(state.modifiers.alt, "Alt must be depressed before pause");
+        assert_eq!(xkb_runtime.pressed_keycodes().len(), 3);
+        assert_eq!(state.modifiers.serialized.layout_effective, 1);
+
+        // PauseSession hygiene: synthesize releases, zero depressed/latched modifiers, keep DE.
+        let released = xkb_runtime.reset_pressed_keys_for_pause(
+            &mut state,
+            &keyboard,
+            SERIAL_COUNTER.next_serial(),
+            100,
+        );
+        assert_eq!(released, 3);
+        assert!(xkb_runtime.pressed_keycodes().is_empty());
+        assert!(keyboard.pressed_keys().is_empty());
+        assert!(!state.modifiers.ctrl);
+        assert!(!state.modifiers.alt);
+        assert!(!state.modifiers.shift);
+        assert!(!state.modifiers.logo);
+        assert!(!state.modifiers.caps_lock);
+        assert!(!state.modifiers.num_lock);
+        assert!(!state.modifiers.iso_level3_shift);
+        assert_eq!(state.modifiers.serialized.depressed, 0);
+        assert_eq!(state.modifiers.serialized.latched, 0);
+        assert_eq!(state.modifiers.serialized.layout_effective, 1);
+        assert_eq!(xkb_runtime.active_layout_index(), 1);
+        assert_eq!(xkb_runtime.snapshot().active_short_code, "DE");
+
+        // Confirm XKB state itself preserved German layout (KEY_Y -> 'z').
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('z')
+        );
+
+        // ActivateSession resume verification keeps state clean and preserves group 1.
+        xkb_runtime.verify_clean_on_resume(
+            &mut state,
+            &keyboard,
+            SERIAL_COUNTER.next_serial(),
+            200,
+        );
+        assert!(xkb_runtime.pressed_keycodes().is_empty());
+        assert!(!state.modifiers.ctrl);
+        assert!(!state.modifiers.alt);
+        assert_eq!(state.modifiers.serialized.layout_effective, 1);
+        assert_eq!(
+            key_char_for_code(&mut state, &keyboard, XKB_KEY_Y),
+            Some('z')
+        );
+    }
+
+    #[test]
+    fn pressed_keycodes_deduplicates_and_enforces_upper_bound() {
+        let mut xkb_runtime = XkbRuntimeState::new(KeyboardConfig::default());
+
+        // Duplicate presses must not grow the vec.
+        xkb_runtime.record_key_transition(Keycode::new(30), KeyState::Pressed);
+        xkb_runtime.record_key_transition(Keycode::new(30), KeyState::Pressed);
+        assert_eq!(xkb_runtime.pressed_keycodes().len(), 1);
+
+        // Release removes the keycode cleanly.
+        xkb_runtime.record_key_transition(Keycode::new(30), KeyState::Released);
+        assert!(xkb_runtime.pressed_keycodes().is_empty());
+
+        // Pushing more than MAX_TRACKED_PRESSED_KEYS caps length safely while keeping newest keys.
+        let total = u32::try_from(MAX_TRACKED_PRESSED_KEYS + 16).expect("small constant");
+        for raw in 10..(10 + total) {
+            xkb_runtime.record_key_transition(Keycode::new(raw), KeyState::Pressed);
+        }
+        assert_eq!(
+            xkb_runtime.pressed_keycodes().len(),
+            MAX_TRACKED_PRESSED_KEYS
+        );
+        assert_eq!(
+            xkb_runtime.pressed_keycodes().last().copied(),
+            Some(Keycode::new(10 + total - 1))
+        );
+    }
+
+    #[test]
+    fn verify_clean_on_resume_broadcasts_clean_modifiers_to_focused_wayland_client() {
+        #[derive(Default)]
+        struct KbdClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            keyboard: Option<wl_keyboard::WlKeyboard>,
+            last_modifiers: Option<(u32, u32, u32, u32)>,
+            modifiers_events: usize,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for KbdClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for KbdClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for KbdClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for KbdClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &xdg_wm_base::XdgWmBase,
+                event: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for KbdClient {
+            fn event(
+                _: &mut Self,
+                xdg_surf: &xdg_surface::XdgSurface,
+                event: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg_surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for KbdClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_seat::WlSeat, ()> for KbdClient {
+            fn event(
+                state: &mut Self,
+                seat: &wl_seat::WlSeat,
+                event: wl_seat::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if matches!(event, wl_seat::Event::Capabilities { .. }) && state.keyboard.is_none()
+                {
+                    state.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            }
+        }
+        impl Dispatch<wl_keyboard::WlKeyboard, ()> for KbdClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_keyboard::WlKeyboard,
+                event: wl_keyboard::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_keyboard::Event::Modifiers {
+                    mods_depressed,
+                    mods_latched,
+                    mods_locked,
+                    group,
+                    ..
+                } = event
+                {
+                    state.last_modifiers = Some((mods_depressed, mods_latched, mods_locked, group));
+                    state.modifiers_events += 1;
+                }
+            }
+        }
+
+        let (mut display, mut state) = new_test_state();
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("connect client");
+        let mut queue = conn.new_event_queue::<KbdClient>();
+        let qh = queue.handle();
+        let mut client = KbdClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<KbdClient>,
+                    client: &mut KbdClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor bound");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base bound");
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let keyboard = state.keyboard.clone();
+        assert!(
+            keyboard.current_focus().is_some(),
+            "new toplevel must receive keyboard focus"
+        );
+
+        let mut xkb_runtime =
+            XkbRuntimeState::from_keyboard_handle(&keyboard, KeyboardConfig::default());
+        let cfg = KeyboardConfig {
+            layout: "us,de".to_owned(),
+            ..KeyboardConfig::default()
+        };
+        let _ = xkb_runtime
+            .apply_keyboard_config(&mut state, &keyboard, &cfg)
+            .expect("apply us,de");
+        let _ = xkb_runtime
+            .set_layout_index(&mut state, &keyboard, 1)
+            .expect("select de");
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let before_events = client.modifiers_events;
+        xkb_runtime.verify_clean_on_resume(&mut state, &keyboard, Serial::from(42), 500);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert!(
+            client.modifiers_events > before_events,
+            "verify_clean_on_resume must sync wl_keyboard::modifiers to focused client"
+        );
+        assert_eq!(
+            client.last_modifiers,
+            Some((0, 0, 0, 1)),
+            "focused client must receive zero depressed/latched mods and preserved group 1"
+        );
+    }
+
+    #[test]
+    fn ambiguous_prefix_target_errors_and_specific_targets_disambiguate() {
+        let (_display, mut state) = new_test_state();
+        let keyboard = state.keyboard.clone();
+        let mut xkb_runtime = XkbRuntimeState::new(KeyboardConfig::default());
+
+        let cfg = KeyboardConfig {
+            layout: "us,gb".to_owned(),
+            ..KeyboardConfig::default()
+        };
+        let snap = xkb_runtime
+            .apply_keyboard_config(&mut state, &keyboard, &cfg)
+            .expect("apply us,gb");
+        assert_eq!(snap.layouts.len(), 2);
+
+        // Both layouts begin with "English", so prefix "english" must report ambiguity.
+        let err = xkb_runtime
+            .set_layout_by_target(&mut state, &keyboard, "english")
+            .expect_err("ambiguous prefix must error");
+        assert!(
+            err.contains("ambiguous"),
+            "expected ambiguity error message, got: {err}"
+        );
+
+        // Exact code and exact full name disambiguate cleanly.
+        let snap = xkb_runtime
+            .set_layout_by_target(&mut state, &keyboard, "GB")
+            .expect("select gb by short code");
+        assert_eq!(snap.active_index, 1);
+
+        let us_full_name = snap.layouts[0].name.clone();
+        let snap = xkb_runtime
+            .set_layout_by_target(&mut state, &keyboard, &us_full_name)
+            .expect("select us by full name");
+        assert_eq!(snap.active_index, 0);
+    }
+
+    #[test]
+    fn from_keyboard_handle_preserves_active_group_and_supports_empty_layout_default() {
+        let (_display, mut state) = new_test_state();
+        let keyboard = state.keyboard.clone();
+
+        // Configure us,de and activate group 1 with a held key on the live KeyboardHandle.
+        let cfg = KeyboardConfig {
+            layout: "us,de".to_owned(),
+            ..KeyboardConfig::default()
+        };
+        let mut setup = XkbRuntimeState::new(KeyboardConfig::default());
+        let _ = setup
+            .apply_keyboard_config(&mut state, &keyboard, &cfg)
+            .expect("apply us,de");
+        let _ = setup
+            .set_layout_index(&mut state, &keyboard, 1)
+            .expect("activate group 1");
+        let _ = keyboard.input::<(), _>(
+            &mut state,
+            XKB_KEY_LEFTCTRL,
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            10,
+            |_, _, _| FilterResult::Intercept(()),
+        );
+
+        let attached = XkbRuntimeState::from_keyboard_handle(&keyboard, cfg);
+        assert_eq!(attached.active_layout_index(), 1);
+        assert_eq!(attached.snapshot().active_short_code, "DE");
+        assert_eq!(attached.pressed_keycodes(), &[XKB_KEY_LEFTCTRL]);
+
+        // Empty layout string falls back to xkbcommon default layout with BUILTIN_XKB_CODES short code.
+        let default_cfg = KeyboardConfig {
+            layout: String::new(),
+            ..KeyboardConfig::default()
+        };
+        let empty_runtime = XkbRuntimeState::new(default_cfg);
+        assert!(!empty_runtime.snapshot().layouts.is_empty());
+        assert_eq!(empty_runtime.active_layout_index(), 0);
+        assert!(!empty_runtime.snapshot().active_short_code.is_empty());
+    }
+}
