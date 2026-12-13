@@ -15,6 +15,7 @@ pub mod focus;
 pub mod foreign_toplevel;
 pub mod gamma_control;
 pub mod idle;
+pub mod input_config;
 pub mod ipc;
 pub mod keyring;
 pub mod locker_supervisor;
