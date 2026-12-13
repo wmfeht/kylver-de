@@ -23,17 +23,24 @@ use kylver_protocol::wayland::client::{
     kylver_rune_surface_v1::{self, KylverRuneSurfaceV1},
 };
 use kylver_services::kylver_config_dir;
-use kylver_shell_core::CpuPanelRuntime;
-use kylver_shell_core::wayland::{KeyRepeatInfo, translate_linux_button, translate_xkb_key};
-use rune::{KeyEvent, KeyModifierState, Mods, PointerButton, Tx};
+use kylver_shell_core::wayland::{
+    KeyRepeatInfo, TextInputEvent, TextInputV3State, TouchTracker, apply_text_input_requests,
+    translate_linux_button, translate_xkb_key,
+};
+use kylver_shell_core::{CpuPanelRuntime, PanelImeState};
+use rune::{KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, Tx};
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::{
     wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
-    wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
+    wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface, wl_touch,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
+    zwp_text_input_v3::{self, ZwpTextInputV3},
 };
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
@@ -115,6 +122,55 @@ enum WindowEvent {
         mod_state: KeyModifierState,
     },
     KeyboardRepeatInfo(KeyRepeatInfo),
+    ImeFocus {
+        entered: bool,
+    },
+    ImePreedit {
+        text: Option<String>,
+        cursor_begin: i32,
+        cursor_end: i32,
+    },
+    ImeCommit {
+        text: String,
+    },
+    ImeDeleteSurrounding {
+        before_length: u32,
+        after_length: u32,
+    },
+    Touch {
+        id: i32,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+        time_ms: u32,
+    },
+}
+
+impl From<TextInputEvent> for WindowEvent {
+    fn from(event: TextInputEvent) -> Self {
+        match event {
+            TextInputEvent::Focus { entered, .. } => Self::ImeFocus { entered },
+            TextInputEvent::DeleteSurrounding {
+                before_length,
+                after_length,
+                ..
+            } => Self::ImeDeleteSurrounding {
+                before_length,
+                after_length,
+            },
+            TextInputEvent::Commit { text, .. } => Self::ImeCommit { text },
+            TextInputEvent::Preedit {
+                text,
+                cursor_begin,
+                cursor_end,
+                ..
+            } => Self::ImePreedit {
+                text,
+                cursor_begin,
+                cursor_end,
+            },
+        }
+    }
 }
 
 struct XkbState {
@@ -220,6 +276,12 @@ struct WaylandAppState {
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    touch: Option<wl_touch::WlTouch>,
+    touch_tracker: TouchTracker,
+    text_input_manager: Option<ZwpTextInputManagerV3>,
+    text_input_manager_global: Option<u32>,
+    text_input: Option<ZwpTextInputV3>,
+    text_input_state: TextInputV3State,
     data_device: Option<wl_data_device::WlDataDevice>,
     clipboard_offer: Option<wl_data_offer::WlDataOffer>,
     clipboard_offer_mime: Option<String>,
@@ -240,6 +302,22 @@ struct WaylandAppState {
     events: VecDeque<WindowEvent>,
 }
 
+impl Drop for WaylandAppState {
+    fn drop(&mut self) {
+        if let Some(text_input) = self.text_input.take() {
+            text_input.destroy();
+        }
+        if let Some(manager) = self.text_input_manager.take() {
+            manager.destroy();
+        }
+        if let Some(touch) = self.touch.take()
+            && touch.version() >= 3
+        {
+            touch.release();
+        }
+    }
+}
+
 impl WaylandAppState {
     fn new() -> Self {
         Self {
@@ -252,6 +330,12 @@ impl WaylandAppState {
             seat: None,
             pointer: None,
             keyboard: None,
+            touch: None,
+            touch_tracker: TouchTracker::new(),
+            text_input_manager: None,
+            text_input_manager_global: None,
+            text_input: None,
+            text_input_state: TextInputV3State::new(),
             data_device: None,
             clipboard_offer: None,
             clipboard_offer_mime: None,
@@ -272,6 +356,26 @@ impl WaylandAppState {
 
     fn drain_events(&mut self) -> Vec<WindowEvent> {
         self.events.drain(..).collect()
+    }
+
+    fn ensure_text_input(&mut self, qh: &QueueHandle<Self>) {
+        if self.text_input.is_none()
+            && let (Some(manager), Some(seat)) = (&self.text_input_manager, &self.seat)
+        {
+            self.text_input = Some(manager.get_text_input(seat, qh, ()));
+        }
+    }
+
+    fn sync_text_input(&mut self, ime_state: PanelImeState) -> bool {
+        let Some(proxy) = self.text_input.as_ref() else {
+            return false;
+        };
+        let requests = self.text_input_state.plan_sync(ime_state);
+        if requests.is_empty() {
+            return false;
+        }
+        apply_text_input_requests(proxy, &requests);
+        true
     }
 
     fn read_clipboard_utf8(&self, conn: &Connection) -> Option<String> {
@@ -451,10 +555,43 @@ impl LoopData {
                 WindowEvent::KeyboardRepeatInfo(info) => {
                     self.repeat_info = info;
                 }
+                WindowEvent::ImeFocus { entered } => {
+                    self.runtime.ime_focus(entered);
+                    if entered {
+                        let _ = self.wayland.sync_text_input(self.runtime.ime_state());
+                    }
+                }
+                WindowEvent::ImePreedit {
+                    text,
+                    cursor_begin,
+                    cursor_end,
+                } => {
+                    self.runtime.ime_preedit(text, cursor_begin, cursor_end);
+                }
+                WindowEvent::ImeCommit { text } => {
+                    self.runtime.ime_commit(text);
+                }
+                WindowEvent::ImeDeleteSurrounding {
+                    before_length,
+                    after_length,
+                } => {
+                    self.runtime
+                        .ime_delete_surrounding(before_length, after_length);
+                }
+                WindowEvent::Touch {
+                    id,
+                    phase,
+                    x,
+                    y,
+                    time_ms,
+                } => {
+                    self.runtime.touch(id, phase, x, y, time_ms);
+                }
             }
         }
-        // Flush pending protocol replies (such as `xdg_wm_base.pong` and
-        // `xdg_surface.ack_configure`) promptly even when no frame is committed this tick.
+        // Flush pending protocol replies (such as `xdg_wm_base.pong`,
+        // `xdg_surface.ack_configure`, and `zwp_text_input_v3` syncs) promptly even when no frame
+        // is committed this tick.
         let _ = self.conn.flush();
     }
 
@@ -498,6 +635,7 @@ impl LoopData {
         match self.runtime.step_frame(dt, glass) {
             Ok(Some(meta)) => {
                 let _ = reconcile_post_frame_recording(&mut self.runtime);
+                let _ = self.wayland.sync_text_input(self.runtime.ime_state());
                 if self.runtime.take_ring_reattach() {
                     self.rune_surface
                         .attach_ring(self.runtime.ring_fd(), self.runtime.ring_byte_size());
@@ -824,13 +962,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
                 "wl_compositor" if state.compositor.is_none() => {
                     state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
                         name,
@@ -858,6 +995,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
                 "wl_seat" if state.seat.is_none() => {
                     state.seat =
                         Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(9), qh, ()));
+                    state.ensure_text_input(qh);
                 }
                 "zxdg_decoration_manager_v1" if state.decoration_manager.is_none() => {
                     state.decoration_manager = Some(
@@ -886,8 +1024,30 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
                         ),
                     );
                 }
+                "zwp_text_input_manager_v3" if state.text_input_manager.is_none() => {
+                    let manager =
+                        registry.bind::<ZwpTextInputManagerV3, _, _>(name, version.min(1), qh, ());
+                    state.text_input_manager = Some(manager);
+                    state.text_input_manager_global = Some(name);
+                    state.ensure_text_input(qh);
+                }
                 _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name }
+                if state.text_input_manager_global == Some(name) =>
+            {
+                state.text_input_manager_global = None;
+                if let Some(text_input) = state.text_input.take() {
+                    text_input.destroy();
+                }
+                if let Some(manager) = state.text_input_manager.take() {
+                    manager.destroy();
+                }
+                if let Some(leave_event) = state.text_input_state.on_global_removed() {
+                    state.events.push_back(leave_event.into());
+                }
             }
+            _ => {}
         }
     }
 }
@@ -1115,6 +1275,152 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandAppState {
                 }
                 state.events.push_back(WindowEvent::KeyboardLeave);
             }
+
+            if caps.contains(wl_seat::Capability::Touch) {
+                if state.touch.is_none() {
+                    state.touch = Some(seat.get_touch(qh, ()));
+                }
+            } else if let Some(touch) = state.touch.take() {
+                if touch.version() >= 3 {
+                    touch.release();
+                }
+                for cancelled in state.touch_tracker.on_cancel() {
+                    state.events.push_back(WindowEvent::Touch {
+                        id: cancelled.id,
+                        phase: cancelled.phase,
+                        x: cancelled.x,
+                        y: cancelled.y,
+                        time_ms: cancelled.time_ms,
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _touch: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_touch::Event::Down {
+                time,
+                surface,
+                id,
+                x,
+                y,
+                ..
+            } => {
+                let ev = state
+                    .touch_tracker
+                    .on_down(surface.id(), id, x as f32, y as f32, time);
+                state.events.push_back(WindowEvent::Touch {
+                    id: ev.id,
+                    phase: ev.phase,
+                    x: ev.x,
+                    y: ev.y,
+                    time_ms: ev.time_ms,
+                });
+            }
+            wl_touch::Event::Motion { time, id, x, y } => {
+                if let Some(ev) = state.touch_tracker.on_motion(id, x as f32, y as f32, time) {
+                    state.events.push_back(WindowEvent::Touch {
+                        id: ev.id,
+                        phase: ev.phase,
+                        x: ev.x,
+                        y: ev.y,
+                        time_ms: ev.time_ms,
+                    });
+                }
+            }
+            wl_touch::Event::Up { time, id, .. } => {
+                if let Some(ev) = state.touch_tracker.on_up(id, time) {
+                    state.events.push_back(WindowEvent::Touch {
+                        id: ev.id,
+                        phase: ev.phase,
+                        x: ev.x,
+                        y: ev.y,
+                        time_ms: ev.time_ms,
+                    });
+                }
+            }
+            wl_touch::Event::Cancel => {
+                for ev in state.touch_tracker.on_cancel() {
+                    state.events.push_back(WindowEvent::Touch {
+                        id: ev.id,
+                        phase: ev.phase,
+                        x: ev.x,
+                        y: ev.y,
+                        time_ms: ev.time_ms,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpTextInputManagerV3,
+        _event: zwp_text_input_manager_v3::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                let ev = state.text_input_state.on_enter(surface.id());
+                state.events.push_back(ev.into());
+            }
+            zwp_text_input_v3::Event::Leave { surface } => {
+                let ev = state.text_input_state.on_leave(surface.id());
+                state.events.push_back(ev.into());
+            }
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                state
+                    .text_input_state
+                    .on_preedit_string(text, cursor_begin, cursor_end);
+            }
+            zwp_text_input_v3::Event::CommitString { text } => {
+                state.text_input_state.on_commit_string(text);
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state
+                    .text_input_state
+                    .on_delete_surrounding_text(before_length, after_length);
+            }
+            zwp_text_input_v3::Event::Done { serial } => {
+                for ev in state.text_input_state.on_done(serial) {
+                    state.events.push_back(ev.into());
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1368,5 +1674,353 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandAppState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use kylver_protocol::shm_ring::PanelGlassSpec;
+
+    use super::*;
+    use crate::host::InMemorySettingsHost;
+
+    #[test]
+    fn wayland_app_state_binds_text_input_v3_in_either_order_and_applies_done_semantics() {
+        for manager_first in [true, false] {
+            let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+            let conn = Connection::from_socket(client_sock).expect("wayland connection");
+            let queue: EventQueue<WaylandAppState> = conn.new_event_queue();
+            let qh = queue.handle();
+            let mut state = WaylandAppState::new();
+            let registry = conn.display().get_registry(&qh, ());
+
+            let globals = if manager_first {
+                [
+                    ("wl_compositor", 1_u32, 4_u32),
+                    ("zwp_text_input_manager_v3", 2, 1),
+                    ("wl_seat", 3, 7),
+                ]
+            } else {
+                [
+                    ("wl_compositor", 1, 4),
+                    ("wl_seat", 3, 7),
+                    ("zwp_text_input_manager_v3", 2, 1),
+                ]
+            };
+
+            for (iface, name, version) in globals {
+                <WaylandAppState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+                    &mut state,
+                    &registry,
+                    wl_registry::Event::Global {
+                        name,
+                        interface: iface.to_owned(),
+                        version,
+                    },
+                    &(),
+                    &conn,
+                    &qh,
+                );
+            }
+            assert!(
+                state.text_input.is_some(),
+                "zwp_text_input_v3 must bind when manager_first={manager_first}"
+            );
+
+            let surface = state
+                .compositor
+                .as_ref()
+                .expect("compositor")
+                .create_surface(&qh, ());
+            let ti = state.text_input.clone().expect("text_input");
+
+            // Unfocused sync is a no-op.
+            assert!(!state.sync_text_input(PanelImeState {
+                enabled: true,
+                secure: false,
+                cursor_rect: Some([10, 20, 2, 16]),
+            }));
+
+            <WaylandAppState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti,
+                zwp_text_input_v3::Event::Enter {
+                    surface: surface.clone(),
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+            assert!(matches!(
+                state.drain_events().as_slice(),
+                [WindowEvent::ImeFocus { entered: true }]
+            ));
+
+            // First sync enables; duplicate sync deduplicates; password switch re-syncs.
+            assert!(state.sync_text_input(PanelImeState {
+                enabled: true,
+                secure: false,
+                cursor_rect: Some([10, 20, 2, 16]),
+            }));
+            assert!(!state.sync_text_input(PanelImeState {
+                enabled: true,
+                secure: false,
+                cursor_rect: Some([10, 20, 2, 16]),
+            }));
+            assert!(state.sync_text_input(PanelImeState {
+                enabled: true,
+                secure: true,
+                cursor_rect: None,
+            }));
+
+            // Double-buffered events buffer until done, then flush delete -> commit -> preedit.
+            <WaylandAppState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti,
+                zwp_text_input_v3::Event::PreeditString {
+                    text: Some("あ".to_owned()),
+                    cursor_begin: 0,
+                    cursor_end: 3,
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+            <WaylandAppState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti,
+                zwp_text_input_v3::Event::CommitString {
+                    text: Some("設定".to_owned()),
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+            <WaylandAppState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti,
+                zwp_text_input_v3::Event::DeleteSurroundingText {
+                    before_length: 1,
+                    after_length: 0,
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+            assert!(state.drain_events().is_empty());
+
+            <WaylandAppState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti,
+                zwp_text_input_v3::Event::Done { serial: 2 },
+                &(),
+                &conn,
+                &qh,
+            );
+            let done_events = state.drain_events();
+            assert_eq!(done_events.len(), 3);
+            assert!(matches!(
+                &done_events[0],
+                WindowEvent::ImeDeleteSurrounding {
+                    before_length: 1,
+                    after_length: 0
+                }
+            ));
+            assert!(matches!(
+                &done_events[1],
+                WindowEvent::ImeCommit { text } if text == "設定"
+            ));
+            assert!(matches!(
+                &done_events[2],
+                WindowEvent::ImePreedit {
+                    text: Some(t),
+                    cursor_begin: 0,
+                    cursor_end: 3
+                } if t == "あ"
+            ));
+
+            // Leave resets sync state so re-entry re-enables cleanly.
+            <WaylandAppState as Dispatch<ZwpTextInputV3, ()>>::event(
+                &mut state,
+                &ti,
+                zwp_text_input_v3::Event::Leave { surface },
+                &(),
+                &conn,
+                &qh,
+            );
+            assert!(matches!(
+                state.drain_events().as_slice(),
+                [WindowEvent::ImeFocus { entered: false }]
+            ));
+            assert!(!state.sync_text_input(PanelImeState {
+                enabled: true,
+                secure: true,
+                cursor_rect: None,
+            }));
+        }
+    }
+
+    #[test]
+    fn wayland_app_state_tracks_wl_touch_and_cancels_on_capability_drop() {
+        let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client_sock).expect("wayland connection");
+        let queue: EventQueue<WaylandAppState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut state = WaylandAppState::new();
+        let registry = conn.display().get_registry(&qh, ());
+
+        for (name, iface, version) in [(1_u32, "wl_compositor", 4_u32), (2, "wl_seat", 7)] {
+            <WaylandAppState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+                &mut state,
+                &registry,
+                wl_registry::Event::Global {
+                    name,
+                    interface: iface.to_owned(),
+                    version,
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+        }
+
+        let seat = state.seat.clone().expect("seat");
+        <WaylandAppState as Dispatch<wl_seat::WlSeat, ()>>::event(
+            &mut state,
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Touch),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(state.touch.is_some());
+
+        let surface = state
+            .compositor
+            .as_ref()
+            .expect("compositor")
+            .create_surface(&qh, ());
+        let touch = state.touch.clone().expect("touch");
+
+        <WaylandAppState as Dispatch<wl_touch::WlTouch, ()>>::event(
+            &mut state,
+            &touch,
+            wl_touch::Event::Down {
+                serial: 1,
+                time: 50,
+                surface,
+                id: 3,
+                x: 42.0,
+                y: 64.0,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        <WaylandAppState as Dispatch<wl_touch::WlTouch, ()>>::event(
+            &mut state,
+            &touch,
+            wl_touch::Event::Motion {
+                time: 70,
+                id: 3,
+                x: 48.0,
+                y: 80.0,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        let events = state.drain_events();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0],
+            WindowEvent::Touch {
+                id: 3,
+                phase: TouchPhase::Started,
+                time_ms: 50,
+                ..
+            }
+        ));
+        assert!(matches!(
+            events[1],
+            WindowEvent::Touch {
+                id: 3,
+                phase: TouchPhase::Moved,
+                time_ms: 70,
+                ..
+            }
+        ));
+
+        // Dropping Touch capability releases wl_touch and emits TouchPhase::Cancelled.
+        <WaylandAppState as Dispatch<wl_seat::WlSeat, ()>>::event(
+            &mut state,
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::empty()),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(state.touch.is_none());
+        let cancelled = state.drain_events();
+        assert_eq!(cancelled.len(), 1);
+        assert!(matches!(
+            cancelled[0],
+            WindowEvent::Touch {
+                id: 3,
+                phase: TouchPhase::Cancelled,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn settings_cpu_runtime_handles_ime_preedit_commit_and_touch_forwarding() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Keybinds);
+        state.search_query.focused = true;
+
+        let mut rt =
+            CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+                .expect("create settings runtime");
+        rt.set_keyboard_focus(true);
+        let _ = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("initial settings layout");
+
+        let ime = rt.ime_state();
+        assert!(
+            ime.enabled && !ime.secure && ime.cursor_rect.is_some(),
+            "focused settings search input must publish enabled IME state with cursor rect; got {ime:?}"
+        );
+
+        rt.ime_focus(true);
+        rt.ime_preedit(Some("きー".to_owned()), 0, 6);
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("preedit step");
+        assert!(rt.inspect_state(|s| s.search_query.is_composing()));
+
+        rt.ime_commit("キー".to_owned());
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("commit step");
+        assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "キー");
+        assert!(!rt.inspect_state(|s| s.search_query.is_composing()));
+
+        // Forward a touch tap cleanly without panicking.
+        rt.touch(0, TouchPhase::Started, 80.0, 80.0, 100);
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("touch start");
+        rt.touch(0, TouchPhase::Ended, 80.0, 80.0, 130);
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("touch end");
     }
 }

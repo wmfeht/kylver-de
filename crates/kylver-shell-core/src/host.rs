@@ -51,7 +51,7 @@ use crate::signals::ShutdownSignalWatcher;
 use crate::surface::{
     BarEdge, CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, DEFAULT_OUTPUT_HEIGHT,
     DEFAULT_OUTPUT_WIDTH, DpmsMode, KeyboardMode, OutputChangeEvent, OutputInfo, PanelDriver,
-    PanelRole, ShellAction, ShellDispatcher, SurfaceContext, SurfaceLayer,
+    PanelImeState, PanelRole, ShellAction, ShellDispatcher, SurfaceContext, SurfaceLayer,
 };
 use crate::wayland::{
     KeyRepeatInfo, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
@@ -176,6 +176,12 @@ trait HostTransport {
     fn request_lock(&self) -> bool;
     fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool;
     fn clear_idle_timeout(&mut self, kind: IdleNotificationKind);
+    fn sync_text_input(
+        &mut self,
+        enabled: bool,
+        secure: bool,
+        cursor_rect: Option<[i32; 4]>,
+    ) -> bool;
 }
 
 struct TransportTimerSink<'a, T: HostTransport>(&'a mut T);
@@ -308,6 +314,15 @@ impl HostTransport for WaylandShellState {
 
     fn clear_idle_timeout(&mut self, kind: IdleNotificationKind) {
         WaylandShellState::clear_idle_timeout(self, kind);
+    }
+
+    fn sync_text_input(
+        &mut self,
+        enabled: bool,
+        secure: bool,
+        cursor_rect: Option<[i32; 4]>,
+    ) -> bool {
+        WaylandShellState::sync_text_input(self, enabled, secure, cursor_rect)
     }
 }
 
@@ -637,6 +652,8 @@ impl ShellHost {
             last_slices: initial_slices,
             bar_hidden: false,
             held_repeat: None,
+            focused_keyboard_panel: None,
+            focused_ime_panel: None,
             should_quit: false,
             session_quit_requested: false,
             #[cfg(test)]
@@ -1065,6 +1082,8 @@ struct HostRuntime<T: HostTransport> {
     last_slices: SliceRevisions,
     bar_hidden: bool,
     held_repeat: Option<HeldRepeatKey>,
+    focused_keyboard_panel: Option<String>,
+    focused_ime_panel: Option<String>,
     should_quit: bool,
     session_quit_requested: bool,
     #[cfg(test)]
@@ -1605,6 +1624,12 @@ impl<T: HostTransport> HostRuntime<T> {
                     }
                 }
                 WaylandEvent::PanelClosed { panel_id } => {
+                    if self.focused_keyboard_panel.as_deref() == Some(panel_id.as_str()) {
+                        self.focused_keyboard_panel = None;
+                    }
+                    if self.focused_ime_panel.as_deref() == Some(panel_id.as_str()) {
+                        self.focused_ime_panel = None;
+                    }
                     if let Some(panel) = self.panels.remove(&panel_id) {
                         let surface_key = panel.wayland.surface_key();
                         self.clear_held_repeat_for_surface(&surface_key);
@@ -1680,13 +1705,16 @@ impl<T: HostTransport> HostRuntime<T> {
                     let key = SurfaceKey::Wayland(surface_id);
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
-                        && let Some(panel) = self.panels.get_mut(&panel_id)
-                        && guard_panel_call(&panel_id, "on_keyboard_enter", || {
-                            panel.driver.on_keyboard_enter();
-                        })
-                        .is_none()
                     {
-                        self.recover_from_panel_panic(&panel_id);
+                        self.focused_keyboard_panel = Some(panel_id.clone());
+                        if let Some(panel) = self.panels.get_mut(&panel_id)
+                            && guard_panel_call(&panel_id, "on_keyboard_enter", || {
+                                panel.driver.on_keyboard_enter();
+                            })
+                            .is_none()
+                        {
+                            self.recover_from_panel_panic(&panel_id);
+                        }
                     }
                 }
                 WaylandEvent::KeyboardLeave { surface_id } => {
@@ -1694,13 +1722,18 @@ impl<T: HostTransport> HostRuntime<T> {
                     self.clear_held_repeat_for_surface(&key);
                     if let Some(panel_id) =
                         self.wayland.panel_id_for_surface(&key).map(str::to_owned)
-                        && let Some(panel) = self.panels.get_mut(&panel_id)
-                        && guard_panel_call(&panel_id, "on_keyboard_leave", || {
-                            panel.driver.on_keyboard_leave();
-                        })
-                        .is_none()
                     {
-                        self.recover_from_panel_panic(&panel_id);
+                        if self.focused_keyboard_panel.as_deref() == Some(panel_id.as_str()) {
+                            self.focused_keyboard_panel = None;
+                        }
+                        if let Some(panel) = self.panels.get_mut(&panel_id)
+                            && guard_panel_call(&panel_id, "on_keyboard_leave", || {
+                                panel.driver.on_keyboard_leave();
+                            })
+                            .is_none()
+                        {
+                            self.recover_from_panel_panic(&panel_id);
+                        }
                     }
                 }
                 WaylandEvent::KeyboardKey {
@@ -1735,6 +1768,101 @@ impl<T: HostTransport> HostRuntime<T> {
                 WaylandEvent::KeyboardRepeatInfo(KeyRepeatInfo { rate_hz, .. }) => {
                     if rate_hz <= 0 {
                         self.held_repeat = None;
+                    }
+                }
+                WaylandEvent::ImeFocus {
+                    surface_id,
+                    entered,
+                } => {
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                    {
+                        if entered {
+                            self.focused_ime_panel = Some(panel_id.clone());
+                        } else if self.focused_ime_panel.as_deref() == Some(panel_id.as_str()) {
+                            self.focused_ime_panel = None;
+                        }
+                        if let Some(panel) = self.panels.get_mut(&panel_id)
+                            && guard_panel_call(&panel_id, "on_ime_focus", || {
+                                panel.driver.on_ime_focus(entered);
+                            })
+                            .is_none()
+                        {
+                            self.recover_from_panel_panic(&panel_id);
+                        } else if entered {
+                            self.sync_focused_panel_text_input();
+                        }
+                    }
+                }
+                WaylandEvent::ImePreedit {
+                    surface_id,
+                    text,
+                    cursor_begin,
+                    cursor_end,
+                } => {
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                        && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_ime_preedit", || {
+                            panel.driver.on_ime_preedit(text, cursor_begin, cursor_end);
+                        })
+                        .is_none()
+                    {
+                        self.recover_from_panel_panic(&panel_id);
+                    }
+                }
+                WaylandEvent::ImeCommit { surface_id, text } => {
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                        && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_ime_commit", || {
+                            panel.driver.on_ime_commit(text);
+                        })
+                        .is_none()
+                    {
+                        self.recover_from_panel_panic(&panel_id);
+                    }
+                }
+                WaylandEvent::ImeDeleteSurrounding {
+                    surface_id,
+                    before_length,
+                    after_length,
+                } => {
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                        && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_ime_delete_surrounding", || {
+                            panel
+                                .driver
+                                .on_ime_delete_surrounding(before_length, after_length);
+                        })
+                        .is_none()
+                    {
+                        self.recover_from_panel_panic(&panel_id);
+                    }
+                }
+                WaylandEvent::Touch {
+                    surface_id,
+                    id,
+                    phase,
+                    x,
+                    y,
+                    time_ms,
+                } => {
+                    let key = SurfaceKey::Wayland(surface_id);
+                    if let Some(panel_id) =
+                        self.wayland.panel_id_for_surface(&key).map(str::to_owned)
+                        && let Some(panel) = self.panels.get_mut(&panel_id)
+                        && guard_panel_call(&panel_id, "on_touch", || {
+                            panel.driver.on_touch(id, phase, x, y, time_ms);
+                        })
+                        .is_none()
+                    {
+                        self.recover_from_panel_panic(&panel_id);
                     }
                 }
             }
@@ -3117,10 +3245,45 @@ impl<T: HostTransport> HostRuntime<T> {
         for panel_id in panicked_panels {
             self.recover_from_panel_panic(&panel_id);
         }
+        self.sync_focused_panel_text_input();
+    }
+
+    fn sync_focused_panel_text_input(&mut self) {
+        let Some(panel_id) = self
+            .focused_ime_panel
+            .as_deref()
+            .or(self.focused_keyboard_panel.as_deref())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+
+        let ime_state = match self.panels.get(&panel_id) {
+            Some(panel) => {
+                let visible =
+                    guard_panel_call(&panel_id, "is_visible", || panel.driver.is_visible())
+                        .unwrap_or(false);
+                if visible {
+                    guard_panel_call(&panel_id, "ime_state", || panel.driver.ime_state())
+                        .unwrap_or_default()
+                } else {
+                    PanelImeState::default()
+                }
+            }
+            None => PanelImeState::default(),
+        };
+
+        let _ = self.wayland.sync_text_input(
+            ime_state.enabled,
+            ime_state.secure,
+            ime_state.cursor_rect,
+        );
     }
 
     fn shutdown(&mut self) {
         self.held_repeat = None;
+        self.focused_keyboard_panel = None;
+        self.focused_ime_panel = None;
         self.hub.stop();
         let panels: Vec<MountedPanel> = std::mem::take(&mut self.panels).into_values().collect();
         for panel in panels {
@@ -3362,6 +3525,7 @@ mod tests {
         lock_calls: usize,
         idle_timeouts: Vec<(IdleNotificationKind, u32)>,
         cleared_idle_timeouts: Vec<IdleNotificationKind>,
+        text_input_syncs: Vec<PanelImeState>,
     }
 
     struct MockPanelHandle {
@@ -3446,6 +3610,11 @@ mod tests {
 
         fn push_event(&mut self, event: WaylandEvent) {
             self.events.push_back(event);
+        }
+
+        fn register_wayland_surface(&mut self, surface_id: ObjectId, panel_id: impl Into<String>) {
+            self.surface_to_panel
+                .insert(SurfaceKey::Wayland(surface_id), panel_id.into());
         }
     }
 
@@ -3553,6 +3722,24 @@ mod tests {
                 .cleared_idle_timeouts
                 .push(kind);
         }
+
+        fn sync_text_input(
+            &mut self,
+            enabled: bool,
+            secure: bool,
+            cursor_rect: Option<[i32; 4]>,
+        ) -> bool {
+            self.records
+                .lock()
+                .expect("records lock")
+                .text_input_syncs
+                .push(PanelImeState {
+                    enabled,
+                    secure,
+                    cursor_rect,
+                });
+            true
+        }
     }
 
     #[derive(Default)]
@@ -3622,6 +3809,8 @@ mod tests {
             last_slices: slices,
             bar_hidden: false,
             held_repeat: None,
+            focused_keyboard_panel: None,
+            focused_ime_panel: None,
             should_quit: false,
             session_quit_requested: false,
             settings_socket_override: None,
@@ -4050,6 +4239,8 @@ kinds = ["service"]
             last_slices: slices,
             bar_hidden: false,
             held_repeat: None,
+            focused_keyboard_panel: None,
+            focused_ime_panel: None,
             should_quit: false,
             session_quit_requested: false,
             settings_socket_override: None,
@@ -5168,6 +5359,183 @@ return M
                 (IdleNotificationKind::Lock, 120_000),
                 (IdleNotificationKind::Suspend, 600_000),
             ]
+        );
+    }
+
+    #[test]
+    fn host_runtime_routes_ime_and_touch_and_syncs_focused_panel_text_input() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use rune::{TextEdit, TextStyle, TouchPhase, col, text_input};
+        use wayland_client::protocol::{wl_compositor, wl_registry};
+        use wayland_client::{Dispatch, EventQueue, Proxy};
+
+        struct ImePanelState {
+            query: TextEdit,
+            taps: Arc<AtomicUsize>,
+            committed: Arc<Mutex<String>>,
+        }
+
+        fn ime_panel_view(state: &ImePanelState, _cx: &mut Cx<ImePanelState>) -> El {
+            col()
+                .w_full()
+                .h_full()
+                .gap(8.0)
+                .child(
+                    text_input(&state.query, TextStyle::new(14.0, 400.0))
+                        .single_line()
+                        .key("host-query")
+                        .w(240.0)
+                        .h(32.0)
+                        .on_edit(|s: &mut ImePanelState| &mut s.query),
+                )
+                .child(el().key("host-touch-btn").w(120.0).h(32.0).on_press(
+                    |s: &mut ImePanelState| {
+                        s.taps.fetch_add(1, Ordering::SeqCst);
+                    },
+                ))
+        }
+
+        // Synthesize a real Wayland ObjectId for surface routing.
+        let (client_sock, _server_sock) = UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client_sock).expect("wayland connection");
+        let queue: EventQueue<WaylandShellState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut wl = WaylandShellState::new(qh.clone());
+        let registry = conn.display().get_registry(&qh, ());
+        <WaylandShellState as Dispatch<wl_registry::WlRegistry, ()>>::event(
+            &mut wl,
+            &registry,
+            wl_registry::Event::Global {
+                name: 1,
+                interface: "wl_compositor".to_owned(),
+                version: 4,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        // Create surface via compositor proxy bound into wl.
+        let panel_surface = registry
+            .bind::<wl_compositor::WlCompositor, _, _>(1, 4, &qh, ())
+            .create_surface(&qh, ());
+        let surface_id = panel_surface.id();
+
+        let (mut host, records) = new_test_host(DisplayCutouts::empty());
+        let taps = Arc::new(AtomicUsize::new(0));
+        let committed = Arc::new(Mutex::new(String::new()));
+        let mut query = TextEdit::new("");
+        query.focused = true;
+        let spec = SurfaceSpec::rect(
+            "launcher",
+            PanelRole::Launcher,
+            SurfaceLayer::Overlay,
+            LogicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 120.0,
+            },
+        );
+        let mut panel = RunePanelComponent::new(
+            spec,
+            ImePanelState {
+                query,
+                taps: Arc::clone(&taps),
+                committed: Arc::clone(&committed),
+            },
+            ime_panel_view,
+        )
+        .expect("build ime panel")
+        .with_on_action_drain(|s, _disp| {
+            *s.committed.lock().expect("committed lock") = s.query.text.clone();
+        });
+        panel.set_visible(true);
+        host.mount_panel(Box::new(panel), None)
+            .expect("mount ime panel");
+        host.wayland
+            .register_wayland_surface(surface_id.clone(), "launcher");
+
+        // Initial layout frame establishes caret rect, then IME enter triggers immediate sync.
+        host.commit_pending_frames();
+        if let Some(p) = host.panels.get_mut("launcher") {
+            p.in_flight_seq = None;
+        }
+        host.wayland.push_event(WaylandEvent::KeyboardEnter {
+            surface_id: surface_id.clone(),
+        });
+        host.wayland.push_event(WaylandEvent::ImeFocus {
+            surface_id: surface_id.clone(),
+            entered: true,
+        });
+        host.process_wayland_events();
+        host.commit_pending_frames();
+        if let Some(p) = host.panels.get_mut("launcher") {
+            p.in_flight_seq = None;
+        }
+
+        {
+            let syncs = &records.lock().expect("records").text_input_syncs;
+            assert!(
+                syncs
+                    .iter()
+                    .any(|s| s.enabled && !s.secure && s.cursor_rect.is_some()),
+                "focused text_input panel must sync enabled=true with cursor_rect; got {syncs:?}"
+            );
+        }
+
+        // Deliver preedit -> commit -> delete_surrounding -> touch tap through HostRuntime.
+        host.wayland.push_event(WaylandEvent::ImePreedit {
+            surface_id: surface_id.clone(),
+            text: Some("とう".to_owned()),
+            cursor_begin: 0,
+            cursor_end: 6,
+        });
+        host.wayland.push_event(WaylandEvent::ImeCommit {
+            surface_id: surface_id.clone(),
+            text: "東京!".to_owned(),
+        });
+        host.wayland.push_event(WaylandEvent::ImeDeleteSurrounding {
+            surface_id: surface_id.clone(),
+            before_length: 1,
+            after_length: 0,
+        });
+        host.process_wayland_events();
+        host.commit_pending_frames();
+        if let Some(p) = host.panels.get_mut("launcher") {
+            p.in_flight_seq = None;
+        }
+        assert_eq!(committed.lock().expect("committed").as_str(), "東京");
+
+        // Tap the button at (40, 56) via wl_touch.
+        host.wayland.push_event(WaylandEvent::Touch {
+            surface_id: surface_id.clone(),
+            id: 0,
+            phase: TouchPhase::Started,
+            x: 40.0,
+            y: 56.0,
+            time_ms: 100,
+        });
+        host.process_wayland_events();
+        host.commit_pending_frames();
+        if let Some(p) = host.panels.get_mut("launcher") {
+            p.in_flight_seq = None;
+        }
+        host.wayland.push_event(WaylandEvent::Touch {
+            surface_id,
+            id: 0,
+            phase: TouchPhase::Ended,
+            x: 40.0,
+            y: 56.0,
+            time_ms: 130,
+        });
+        host.process_wayland_events();
+        host.commit_pending_frames();
+        assert_eq!(
+            taps.load(Ordering::SeqCst),
+            1,
+            "HostRuntime must route wl_touch events to the touched panel driver"
         );
     }
 }

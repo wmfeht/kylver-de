@@ -12,7 +12,7 @@ use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
 };
 pub use kylver_services::BarEdge;
 use kylver_services::{ServiceSlice, ShellSnapshot};
-use rune::{Cx, El, KeyEvent, KeyModifierState, Mods, PointerButton, Tx};
+use rune::{Cx, El, KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, Tx};
 use serde::{Deserialize, Serialize};
 
 use crate::overlay_host::LogicalRect;
@@ -819,6 +819,24 @@ impl ShellDispatcher {
     }
 }
 
+/// Snapshot of a panel's active text-input (IME) eligibility, password security hint, and
+/// surface-local caret rectangle.
+///
+/// Reported by [`PanelDriver::ime_state`] after each frame step so [`crate::ShellHost`] can
+/// synchronize `zwp_text_input_v3` (`enable`/`disable`, `set_content_type`, and
+/// `set_cursor_rectangle`) without sending redundant commits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelImeState {
+    /// `true` when an editable text input (normal or secure) or `El::ime_cursor` holds focus.
+    pub enabled: bool,
+    /// `true` when the focused text input is a password or secret field
+    /// (`ContentHint::SensitiveData` + `ContentPurpose::Password`).
+    pub secure: bool,
+    /// Surface-local logical caret rectangle `[x, y, width, height]` for candidate window
+    /// placement, if known.
+    pub cursor_rect: Option<[i32; 4]>,
+}
+
 /// Object-safe runtime driver hosted by [`crate::ShellHost`] for each mounted shell panel.
 ///
 /// Implemented automatically by [`crate::RunePanelComponent`] (for stateful concrete Rune
@@ -883,6 +901,30 @@ pub trait PanelDriver: 'static {
 
     /// Updates active keyboard modifiers and lock state.
     fn on_modifiers(&mut self, mods: Mods, mod_state: KeyModifierState);
+
+    /// Notifies the runtime that Wayland `zwp_text_input_v3` IME focus entered (`true`) or left
+    /// (`false`) this panel surface.
+    fn on_ime_focus(&mut self, _entered: bool) {}
+
+    /// Delivers a committed `zwp_text_input_v3` preedit composition string and byte cursor range
+    /// (`cursor_begin`, `cursor_end`; negative hides the cursor).
+    fn on_ime_preedit(&mut self, _text: Option<String>, _cursor_begin: i32, _cursor_end: i32) {}
+
+    /// Delivers committed `zwp_text_input_v3` text into the focused text input.
+    fn on_ime_commit(&mut self, _text: String) {}
+
+    /// Requests deletion of `before_length` bytes before and `after_length` bytes after the caret
+    /// during a `zwp_text_input_v3.done` transaction.
+    fn on_ime_delete_surrounding(&mut self, _before_length: u32, _after_length: u32) {}
+
+    /// Returns this panel's active [`PanelImeState`] for `zwp_text_input_v3` synchronization.
+    fn ime_state(&self) -> PanelImeState {
+        PanelImeState::default()
+    }
+
+    /// Forwards a panel-local `wl_touch` event (`id`, `phase`, `(x, y)`, `time_ms`) into the
+    /// runtime.
+    fn on_touch(&mut self, _id: i32, _phase: TouchPhase, _x: f32, _y: f32, _time_ms: u32) {}
 
     /// Handles a relayed `launcher_command`, `bar_command`, or `shell_command` IPC action.
     ///

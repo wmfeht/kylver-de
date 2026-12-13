@@ -59,11 +59,12 @@ pub use signals::{ReceivedSignal, ShutdownSignalWatcher, SignalTrigger};
 pub use surface::{
     BarEdge, CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, ComponentHost,
     DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, DpmsMode, KeyboardMode, OutputChangeEvent,
-    OutputInfo, PanelDriver, PanelRole, ShellAction, ShellComponent, ShellDispatcher,
-    SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec, bar_edge_to_protocol,
-    parse_bar_edge,
+    OutputInfo, PanelDriver, PanelImeState, PanelRole, ShellAction, ShellComponent,
+    ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
+    bar_edge_to_protocol, parse_bar_edge,
 };
 pub use wayland::{
-    KeyRepeatInfo, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
-    WaylandShellState, translate_linux_button, translate_xkb_key,
+    KeyRepeatInfo, TextInputEvent, TextInputRequest, TextInputV3State, TouchTracker,
+    TrackedTouchEvent, WaylandClientError, WaylandEvent, WaylandPanelHandle, WaylandShellClient,
+    WaylandShellState, apply_text_input_requests, translate_linux_button, translate_xkb_key,
 };
