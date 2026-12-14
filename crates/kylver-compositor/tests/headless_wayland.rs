@@ -121,6 +121,7 @@ struct TestClient {
     pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_buttons: Vec<(u32, wl_pointer::ButtonState)>,
+    pointer_axis_events: Vec<(wl_pointer::Axis, f64)>,
     last_pointer_enter_serial: Option<u32>,
     pointer_locked: bool,
     pointer_unlock_count: usize,
@@ -527,6 +528,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
             } => {
                 state.pointer_motion_count += 1;
                 state.last_pointer_local = Some((surface_x, surface_y));
+            }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(axis),
+                value,
+                ..
+            } => {
+                state.pointer_axis_events.push((axis, value));
             }
             _ => {}
         }
@@ -6490,6 +6498,177 @@ fn primary_selection_cleared_on_owner_disconnect_and_source_destroy_but_not_afte
 
     source_b.destroy();
     win_b.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn pointer_focus_moves_to_surface_under_cursor_after_button_release() {
+    const BTN_LEFT: u32 = 0x110;
+
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.dwindle"));
+    let (_conn_a, mut queue_a, mut state_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut state_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    state_a.pointer = Some(
+        state_a
+            .seat
+            .as_ref()
+            .expect("seat A")
+            .get_pointer(&qh_a, ()),
+    );
+    state_b.pointer = Some(
+        state_b
+            .seat
+            .as_ref()
+            .expect("seat B")
+            .get_pointer(&qh_b, ()),
+    );
+
+    let win_a = ManagedTestWindow::create(1, &mut state_a, &qh_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut state_a);
+    queue_a.roundtrip(&mut state_a).expect("roundtrip A");
+
+    let win_b = ManagedTestWindow::create(2, &mut state_b, &qh_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut state_b);
+    queue_b.roundtrip(&mut state_b).expect("roundtrip B");
+
+    // Wait for both tiled windows to settle side by side in kylver.dwindle.
+    let poses = wait_for_poses(
+        &harness.handle,
+        &mut queue_a,
+        &mut state_a,
+        Duration::from_secs(2),
+        |poses| {
+            poses.len() == 2
+                && poses.iter().all(|p| {
+                    p.visual.rect.width > 100.0
+                        && (p.visual.rect.x - p.desired.rect.x).abs() < 2.0
+                        && (p.visual.rect.width - p.desired.rect.width).abs() < 2.0
+                })
+        },
+    );
+    let mut sorted = poses;
+    sorted.sort_by(|a, b| {
+        a.visual
+            .rect
+            .x
+            .partial_cmp(&b.visual.rect.x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let left_rect = sorted[0].visual.rect;
+    let right_rect = sorted[1].visual.rect;
+    let left_pt = (
+        f64::from(left_rect.x + left_rect.width * 0.5),
+        f64::from(left_rect.y + left_rect.height * 0.5),
+    );
+    let right_pt = (
+        f64::from(right_rect.x + right_rect.width * 0.5),
+        f64::from(right_rect.y + right_rect.height * 0.5),
+    );
+
+    // Determine which client owns the left tile vs the right tile by hovering left_pt first.
+    harness
+        .handle
+        .send_pointer_motion(left_pt.0, left_pt.1)
+        .expect("hover left");
+    std::thread::sleep(Duration::from_millis(50));
+    queue_a.roundtrip(&mut state_a).expect("rt A hover");
+    queue_b.roundtrip(&mut state_b).expect("rt B hover");
+
+    let ((origin_q, origin_s, origin_pt), (target_q, target_s, target_pt)) =
+        if state_a.pointer_entered_surface.is_some() {
+            (
+                (&mut queue_a, &mut state_a, left_pt),
+                (&mut queue_b, &mut state_b, right_pt),
+            )
+        } else {
+            assert!(
+                state_b.pointer_entered_surface.is_some(),
+                "left tile must enter one of the two clients"
+            );
+            (
+                (&mut queue_b, &mut state_b, left_pt),
+                (&mut queue_a, &mut state_a, right_pt),
+            )
+        };
+
+    // 1. Press BTN_LEFT over origin window A.
+    let _ = origin_pt;
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press over A");
+    pump_until(origin_q, origin_s, Duration::from_secs(2), |s| {
+        s.pointer_buttons
+            .contains(&(BTN_LEFT, wl_pointer::ButtonState::Pressed))
+    });
+
+    // 2. Drag pointer onto target window B while BTN_LEFT stays held -> implicit grab keeps focus on A.
+    harness
+        .handle
+        .send_pointer_motion(target_pt.0, target_pt.1)
+        .expect("drag onto B");
+    std::thread::sleep(Duration::from_millis(50));
+    origin_q.roundtrip(origin_s).expect("rt A drag");
+    target_q.roundtrip(target_s).expect("rt B drag");
+    assert!(
+        origin_s.pointer_entered_surface.is_some(),
+        "origin window A must retain wl_pointer focus during implicit button grab"
+    );
+    assert!(
+        target_s.pointer_entered_surface.is_none(),
+        "target window B must NOT receive wl_pointer.enter while button is held"
+    );
+
+    // 3. Release BTN_LEFT over B WITHOUT any further pointer motion -> A must immediately receive
+    //    wl_pointer.leave and B must immediately receive wl_pointer.enter.
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release over B");
+    pump_until(origin_q, origin_s, Duration::from_secs(2), |s| {
+        s.pointer_buttons
+            .contains(&(BTN_LEFT, wl_pointer::ButtonState::Released))
+            && s.pointer_entered_surface.is_none()
+    });
+    pump_until(target_q, target_s, Duration::from_secs(2), |s| {
+        s.pointer_entered_surface.is_some()
+    });
+
+    // 4. Scroll immediately without moving the cursor -> scroll must be delivered to B, NOT A.
+    origin_s.pointer_axis_events.clear();
+    target_s.pointer_axis_events.clear();
+    harness
+        .handle
+        .send_pointer_axis(0.0, 15.0)
+        .expect("scroll over B after release");
+    pump_until(target_q, target_s, Duration::from_secs(2), |s| {
+        !s.pointer_axis_events.is_empty()
+    });
+    origin_q.roundtrip(origin_s).expect("rt A after scroll");
+    assert!(
+        origin_s.pointer_axis_events.is_empty(),
+        "scroll after button release must NOT go to press-origin surface A: {:?}",
+        origin_s.pointer_axis_events
+    );
+    assert_eq!(
+        target_s.pointer_axis_events[0].0,
+        wl_pointer::Axis::VerticalScroll
+    );
+    assert!((target_s.pointer_axis_events[0].1 - 15.0).abs() < 1e-6);
+
+    win_b.destroy();
+    win_a.destroy();
+    let _ = w1_cleanup_noop(&mut queue_a, &mut state_a);
     let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
     harness.handle.stop().expect("clean shutdown");
 }

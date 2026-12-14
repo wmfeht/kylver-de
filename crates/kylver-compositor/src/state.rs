@@ -133,7 +133,7 @@ use smithay::{
             },
         },
     },
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -9046,6 +9046,9 @@ impl KylverState {
                 },
             );
             pointer.frame(self);
+            if state == ButtonState::Released {
+                self.sync_pointer_focus_if_changed(time_msec);
+            }
             return;
         }
 
@@ -9275,6 +9278,12 @@ impl KylverState {
         if was_dnd && !self.dnd_active {
             self.focus_after_dnd_drop(self.pointer_location, button_serial);
             self.refresh_pointer_focus(time_msec);
+        } else if state == ButtonState::Released {
+            // Releasing the last held button ends Smithay's implicit `ClickGrab` with
+            // `restore_focus = false`; sync pointer focus immediately so a drag released over
+            // another surface (or empty space) transfers `wl_pointer` focus without waiting for
+            // another motion event.
+            self.sync_pointer_focus_if_changed(time_msec);
         }
     }
 
@@ -9861,9 +9870,36 @@ impl KylverState {
             })
     }
 
+    /// Maps a normalized `[0.0..=1.0]` absolute input coordinate `(norm_x, norm_y)` (in physical
+    /// panel axes) into global logical compositor coordinates for an output with `logical_rect`
+    /// and `transform` (`Normal`, `_90`, `_180`, `_270`, `Flipped`, `Flipped90`, `Flipped180`,
+    /// `Flipped270`).
+    #[must_use]
+    pub(crate) fn map_normalized_point_to_output(
+        norm_x: f64,
+        norm_y: f64,
+        logical_rect: Rect,
+        transform: Transform,
+    ) -> Point<f64, Logical> {
+        let logical_size: smithay::utils::Size<f64, Logical> = (
+            f64::from(logical_rect.width).max(1.0),
+            f64::from(logical_rect.height).max(1.0),
+        )
+            .into();
+        let unrotated_size = transform.invert().transform_size(logical_size);
+        let raw: Point<f64, Logical> =
+            (norm_x * unrotated_size.w, norm_y * unrotated_size.h).into();
+        let transformed = transform.transform_point_in(raw, &unrotated_size);
+        (
+            f64::from(logical_rect.x) + transformed.x,
+            f64::from(logical_rect.y) + transformed.y,
+        )
+            .into()
+    }
+
     /// Maps an [`AbsolutePositionEvent`] into global logical compositor coordinates, honoring an
-    /// optional `mapped_output` connector name and otherwise targeting the focused or primary
-    /// independent output.
+    /// optional `mapped_output` connector name and the target output's [`Transform`] (rotation /
+    /// flip), otherwise targeting the focused or primary independent output.
     fn map_absolute_event_to_logical<B: InputBackend, E: AbsolutePositionEvent<B>>(
         &self,
         event: &E,
@@ -9882,15 +9918,9 @@ impl KylverState {
             });
 
         if let Some(out) = target_output {
-            let logical = out.logical_size();
-            let w = logical.width.max(1);
-            let h = logical.height.max(1);
-            let rel = event.position_transformed((w, h).into());
-            (
-                f64::from(out.logical_rect.x) + rel.x,
-                f64::from(out.logical_rect.y) + rel.y,
-            )
-                .into()
+            let transform = out.wl_output.current_transform();
+            let norm = event.position_transformed((1, 1).into());
+            Self::map_normalized_point_to_output(norm.x, norm.y, out.logical_rect, transform)
         } else {
             let out_size = self.core.output_size();
             event.position_transformed((out_size.width.max(1), out_size.height.max(1)).into())
@@ -10497,16 +10527,27 @@ impl KylverState {
                 );
             }
             InputEvent::PointerMotionAbsolute { event } => {
-                let pos: Point<f64, Logical> =
-                    if let Some(bounds) = self.outputs.independent_bounding_rect() {
-                        let span_w = (bounds.width.round() as i32).max(1);
-                        let span_h = (bounds.height.round() as i32).max(1);
-                        let rel = event.position_transformed((span_w, span_h).into());
-                        (f64::from(bounds.x) + rel.x, f64::from(bounds.y) + rel.y).into()
-                    } else {
-                        let out_size = self.core.output_size();
-                        event.position_transformed((out_size.width, out_size.height).into())
-                    };
+                let dev_id = event.device().id();
+                let mapped_output = self
+                    .resolve_mapped_output(device_ctx, &dev_id)
+                    .map(str::to_owned);
+                let single_independent = self
+                    .outputs
+                    .iter()
+                    .filter(|out| out.enabled && out.is_independent())
+                    .count()
+                    == 1;
+                let pos: Point<f64, Logical> = if mapped_output.is_some() || single_independent {
+                    self.map_absolute_event_to_logical(&event, mapped_output.as_deref())
+                } else if let Some(bounds) = self.outputs.independent_bounding_rect() {
+                    let span_w = (bounds.width.round() as i32).max(1);
+                    let span_h = (bounds.height.round() as i32).max(1);
+                    let rel = event.position_transformed((span_w, span_h).into());
+                    (f64::from(bounds.x) + rel.x, f64::from(bounds.y) + rel.y).into()
+                } else {
+                    let out_size = self.core.output_size();
+                    event.position_transformed((out_size.width, out_size.height).into())
+                };
                 self.apply_pointer_motion(pos, event.time_msec());
             }
             InputEvent::PointerButton { event } => {
@@ -25929,6 +25970,628 @@ mod tests {
                 .any(|e| matches!(e, ToolEvent::Pressure(_))),
             "ProximityOut must clear tracked pressure across proximity sessions: {:?}",
             cli.events
+        );
+    }
+
+    #[test]
+    fn map_normalized_point_to_output_handles_all_eight_transforms_and_non_origin_offset() {
+        // Asymmetric physical 1920x1080 panel with non-origin logical offset `(1920, -300)`.
+        // On 90/270/Flipped90/Flipped270, logical size is swapped to `1080x1920`.
+        let origin_x = 1920.0_f32;
+        let origin_y = -300.0_f32;
+        let samples = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.25, 0.75)];
+
+        let cases: &[(Transform, f32, f32)] = &[
+            (Transform::Normal, 1920.0, 1080.0),
+            (Transform::_90, 1080.0, 1920.0),
+            (Transform::_180, 1920.0, 1080.0),
+            (Transform::_270, 1080.0, 1920.0),
+            (Transform::Flipped, 1920.0, 1080.0),
+            (Transform::Flipped90, 1080.0, 1920.0),
+            (Transform::Flipped180, 1920.0, 1080.0),
+            (Transform::Flipped270, 1080.0, 1920.0),
+        ];
+
+        for &(transform, lw, lh) in cases {
+            let rect = Rect::new(origin_x, origin_y, lw, lh);
+            let lw_f = f64::from(lw);
+            let lh_f = f64::from(lh);
+
+            for &(u, v) in &samples {
+                let got = KylverState::map_normalized_point_to_output(u, v, rect, transform);
+                let local_x = got.x - f64::from(origin_x);
+                let local_y = got.y - f64::from(origin_y);
+
+                // Expected local logical coordinates for each Wayland wl_output::Transform:
+                let (exp_x, exp_y) = match transform {
+                    Transform::Normal => (u * lw_f, v * lh_f),
+                    Transform::_90 => ((1.0 - v) * lw_f, u * lh_f),
+                    Transform::_180 => ((1.0 - u) * lw_f, (1.0 - v) * lh_f),
+                    Transform::_270 => (v * lw_f, (1.0 - u) * lh_f),
+                    Transform::Flipped => ((1.0 - u) * lw_f, v * lh_f),
+                    Transform::Flipped90 => (v * lw_f, u * lh_f),
+                    Transform::Flipped180 => (u * lw_f, (1.0 - v) * lh_f),
+                    Transform::Flipped270 => ((1.0 - v) * lw_f, (1.0 - u) * lh_f),
+                };
+
+                assert!(
+                    (local_x - exp_x).abs() < 1e-9 && (local_y - exp_y).abs() < 1e-9,
+                    "transform {transform:?} at ({u}, {v}): got local ({local_x}, {local_y}), expected ({exp_x}, {exp_y})"
+                );
+
+                // Round-trip verification against the forward Logical -> Physical mapping used by
+                // DRM/GPU/image-capture (`sx = local_x / lw`, `sy = local_y / lh`):
+                let sx = local_x / lw_f;
+                let sy = local_y / lh_f;
+                let (rt_u, rt_v) = match transform {
+                    Transform::Normal => (sx, sy),
+                    Transform::_90 => (sy, 1.0 - sx),
+                    Transform::_180 => (1.0 - sx, 1.0 - sy),
+                    Transform::_270 => (1.0 - sy, sx),
+                    Transform::Flipped => (1.0 - sx, sy),
+                    Transform::Flipped90 => (sy, sx),
+                    Transform::Flipped180 => (sx, 1.0 - sy),
+                    Transform::Flipped270 => (1.0 - sy, 1.0 - sx),
+                };
+                assert!(
+                    (rt_u - u).abs() < 1e-9 && (rt_v - v).abs() < 1e-9,
+                    "forward round-trip mismatch for {transform:?}: ({u}, {v}) -> ({rt_u}, {rt_v})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn touch_tablet_and_absolute_pointer_follow_rotated_mapped_output() {
+        use smithay::backend::input::{
+            DeviceCapability, PointerMotionAbsoluteEvent, TabletToolAxisEvent, TouchDownEvent,
+            TouchMotionEvent, UnusedEvent,
+        };
+
+        struct RotatedInputBackend;
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct RotatedDevice(&'static str);
+        impl Device for RotatedDevice {
+            fn id(&self) -> String {
+                self.0.to_owned()
+            }
+            fn name(&self) -> String {
+                self.0.to_owned()
+            }
+            fn has_capability(&self, _: DeviceCapability) -> bool {
+                true
+            }
+            fn usb_id(&self) -> Option<(u32, u32)> {
+                None
+            }
+            fn syspath(&self) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        struct RotatedAbsEvent {
+            dev: &'static str,
+            x: f64,
+            y: f64,
+            time_us: u64,
+        }
+        impl Event<RotatedInputBackend> for RotatedAbsEvent {
+            fn time(&self) -> u64 {
+                self.time_us
+            }
+            fn device(&self) -> RotatedDevice {
+                RotatedDevice(self.dev)
+            }
+        }
+        impl AbsolutePositionEvent<RotatedInputBackend> for RotatedAbsEvent {
+            fn x(&self) -> f64 {
+                self.x
+            }
+            fn y(&self) -> f64 {
+                self.y
+            }
+            fn x_transformed(&self, width: i32) -> f64 {
+                self.x * f64::from(width)
+            }
+            fn y_transformed(&self, height: i32) -> f64 {
+                self.y * f64::from(height)
+            }
+        }
+        impl PointerMotionAbsoluteEvent<RotatedInputBackend> for RotatedAbsEvent {}
+        impl TouchEvent<RotatedInputBackend> for RotatedAbsEvent {
+            fn slot(&self) -> TouchSlot {
+                TouchSlot::from(Some(0))
+            }
+        }
+        impl TouchDownEvent<RotatedInputBackend> for RotatedAbsEvent {}
+        impl TouchMotionEvent<RotatedInputBackend> for RotatedAbsEvent {}
+        impl TabletToolEvent<RotatedInputBackend> for RotatedAbsEvent {
+            fn delta_x(&self) -> f64 {
+                0.0
+            }
+            fn delta_y(&self) -> f64 {
+                0.0
+            }
+            fn distance(&self) -> f64 {
+                0.0
+            }
+            fn distance_has_changed(&self) -> bool {
+                false
+            }
+            fn pressure(&self) -> f64 {
+                0.0
+            }
+            fn pressure_has_changed(&self) -> bool {
+                false
+            }
+            fn slider_position(&self) -> f64 {
+                0.0
+            }
+            fn slider_has_changed(&self) -> bool {
+                false
+            }
+            fn tilt_x(&self) -> f64 {
+                0.0
+            }
+            fn tilt_x_has_changed(&self) -> bool {
+                false
+            }
+            fn tilt_y(&self) -> f64 {
+                0.0
+            }
+            fn tilt_y_has_changed(&self) -> bool {
+                false
+            }
+            fn rotation(&self) -> f64 {
+                0.0
+            }
+            fn rotation_has_changed(&self) -> bool {
+                false
+            }
+            fn wheel_delta(&self) -> f64 {
+                0.0
+            }
+            fn wheel_delta_discrete(&self) -> i32 {
+                0
+            }
+            fn wheel_has_changed(&self) -> bool {
+                false
+            }
+            fn tool(&self) -> TabletToolDescriptor {
+                TabletToolDescriptor {
+                    tool_type: smithay::backend::input::TabletToolType::Pen,
+                    hardware_serial: 7,
+                    hardware_id_wacom: 0,
+                    capabilities: TabletToolCapabilities::empty(),
+                }
+            }
+        }
+        impl TabletToolAxisEvent<RotatedInputBackend> for RotatedAbsEvent {}
+        impl TabletToolProximityEvent<RotatedInputBackend> for RotatedAbsEvent {
+            fn state(&self) -> ProximityState {
+                ProximityState::In
+            }
+        }
+        impl TabletToolTipEvent<RotatedInputBackend> for RotatedAbsEvent {
+            fn tip_state(&self) -> TabletToolTipState {
+                TabletToolTipState::Down
+            }
+        }
+        impl InputBackend for RotatedInputBackend {
+            type Device = RotatedDevice;
+            type KeyboardKeyEvent = UnusedEvent;
+            type PointerAxisEvent = UnusedEvent;
+            type PointerButtonEvent = UnusedEvent;
+            type PointerMotionEvent = UnusedEvent;
+            type PointerMotionAbsoluteEvent = RotatedAbsEvent;
+            type GestureSwipeBeginEvent = UnusedEvent;
+            type GestureSwipeUpdateEvent = UnusedEvent;
+            type GestureSwipeEndEvent = UnusedEvent;
+            type GesturePinchBeginEvent = UnusedEvent;
+            type GesturePinchUpdateEvent = UnusedEvent;
+            type GesturePinchEndEvent = UnusedEvent;
+            type GestureHoldBeginEvent = UnusedEvent;
+            type GestureHoldEndEvent = UnusedEvent;
+            type TouchDownEvent = RotatedAbsEvent;
+            type TouchUpEvent = UnusedEvent;
+            type TouchMotionEvent = RotatedAbsEvent;
+            type TouchCancelEvent = UnusedEvent;
+            type TouchFrameEvent = UnusedEvent;
+            type TabletToolAxisEvent = RotatedAbsEvent;
+            type TabletToolProximityEvent = RotatedAbsEvent;
+            type TabletToolTipEvent = RotatedAbsEvent;
+            type TabletToolButtonEvent = UnusedEvent;
+            type SwitchToggleEvent = UnusedEvent;
+            type SpecialEvent = UnusedEvent;
+        }
+
+        let display: smithay::reexports::wayland_server::Display<KylverState> =
+            smithay::reexports::wayland_server::Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-rotated-abs-input-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+        let _dp1_id = state.add_output(OutputSummary {
+            name: "ROT-DP-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 0,
+            y: 0,
+            transform: 0,
+            ..OutputSummary::default()
+        });
+        // Secondary portrait output rotated 90° CCW (`transform = 1`) at non-origin `(1920, 100)`:
+        // physical 1920x1080 -> logical 1080x1920.
+        let dp2_id = state.add_output(OutputSummary {
+            name: "ROT-DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 1920,
+            y: 100,
+            transform: 1,
+            ..OutputSummary::default()
+        });
+
+        let mapped_ctx = InputDeviceContext {
+            mapped_output: Some("ROT-DP-2".to_owned()),
+            ..InputDeviceContext::default()
+        };
+        let ev = RotatedAbsEvent {
+            dev: "abs-dev",
+            x: 0.25,
+            y: 0.75,
+            time_us: 10_000,
+        };
+        // For Rotate90 on 1080x1920 at (1920, 100):
+        // local_x = (1 - 0.75) * 1080 = 270.0 -> global_x = 1920 + 270 = 2190.0
+        // local_y = 0.25 * 1920 = 480.0       -> global_y = 100 + 480 = 580.0
+        let mapped = state.map_absolute_event_to_logical(&ev, Some("ROT-DP-2"));
+        assert!((mapped.x - 2190.0).abs() < 1e-6);
+        assert!((mapped.y - 580.0).abs() < 1e-6);
+
+        // TabletToolAxis routes through map_absolute_event_to_logical and updates pointer_location.
+        state.handle_input_event_with_device_context::<RotatedInputBackend>(
+            InputEvent::TabletToolAxis { event: ev.clone() },
+            Some(&mapped_ctx),
+        );
+        assert!(
+            (state.pointer_location.x - 2190.0).abs() < 1e-6
+                && (state.pointer_location.y - 580.0).abs() < 1e-6,
+            "TabletToolAxis on rotated ROT-DP-2 must land at (2190, 580), got {:?}",
+            state.pointer_location
+        );
+
+        // PointerMotionAbsolute with mapped_output routes through map_absolute_event_to_logical.
+        let ev_abs = RotatedAbsEvent {
+            dev: "abs-ptr",
+            x: 0.5,
+            y: 0.25,
+            time_us: 20_000,
+        };
+        // local_x = (1 - 0.25) * 1080 = 810.0 -> global_x = 1920 + 810 = 2730.0
+        // local_y = 0.5 * 1920 = 960.0        -> global_y = 100 + 960 = 1060.0
+        state.handle_input_event_with_device_context::<RotatedInputBackend>(
+            InputEvent::PointerMotionAbsolute { event: ev_abs },
+            Some(&mapped_ctx),
+        );
+        assert!(
+            (state.pointer_location.x - 2730.0).abs() < 1e-6
+                && (state.pointer_location.y - 1060.0).abs() < 1e-6,
+            "PointerMotionAbsolute on rotated ROT-DP-2 must land at (2730, 1060), got {:?}",
+            state.pointer_location
+        );
+
+        // Reconfigure ROT-DP-2 to 270° CCW (`transform = 3`) and verify map + TouchDown dispatch.
+        let mut dp2_rot270 = state.outputs.get(dp2_id).expect("dp2").info.clone();
+        dp2_rot270.transform = 3; // Transform::_270
+        state
+            .reconfigure_output(dp2_id, dp2_rot270)
+            .expect("rotate ROT-DP-2 to 270");
+        let mapped_270 = state.map_absolute_event_to_logical(&ev, Some("ROT-DP-2"));
+        // For Rotate270 on 1080x1920 at (1920, 100):
+        // local_x = 0.75 * 1080 = 810.0       -> global_x = 1920 + 810 = 2730.0
+        // local_y = (1 - 0.25) * 1920 = 1440  -> global_y = 100 + 1440 = 1540.0
+        assert!(
+            (mapped_270.x - 2730.0).abs() < 1e-6 && (mapped_270.y - 1540.0).abs() < 1e-6,
+            "Transform::_270 on ROT-DP-2 must land at (2730, 1540), got {mapped_270:?}"
+        );
+        state.handle_input_event_with_device_context::<RotatedInputBackend>(
+            InputEvent::TouchDown { event: ev },
+            Some(&mapped_ctx),
+        );
+    }
+
+    #[test]
+    fn button_release_syncs_pointer_focus_only_when_last_button_releases() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::{
+            Connection, Dispatch as ClientDispatch, Proxy, QueueHandle,
+            protocol::{wl_compositor, wl_pointer, wl_registry, wl_seat, wl_surface},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        const BTN_LEFT: u32 = 0x110;
+        const BTN_RIGHT: u32 = 0x111;
+
+        #[derive(Default)]
+        struct ReleaseFocusClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            pointer: Option<wl_pointer::WlPointer>,
+            entered_surface: Option<wayland_client::backend::ObjectId>,
+            leaves: usize,
+            enters: usize,
+        }
+        impl ClientDispatch<wl_registry::WlRegistry, ()> for ReleaseFocusClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat = Some(reg.bind(name, version.min(7), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl ClientDispatch<wl_compositor::WlCompositor, ()> for ReleaseFocusClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<wl_surface::WlSurface, ()> for ReleaseFocusClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<xdg_wm_base::XdgWmBase, ()> for ReleaseFocusClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                ev: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl ClientDispatch<xdg_surface::XdgSurface, ()> for ReleaseFocusClient {
+            fn event(
+                _: &mut Self,
+                s: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    s.ack_configure(serial);
+                }
+            }
+        }
+        impl ClientDispatch<xdg_toplevel::XdgToplevel, ()> for ReleaseFocusClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<wl_seat::WlSeat, ()> for ReleaseFocusClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_seat::WlSeat,
+                _: wl_seat::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<wl_pointer::WlPointer, ()> for ReleaseFocusClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_pointer::WlPointer,
+                ev: wl_pointer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    wl_pointer::Event::Enter { surface, .. } => {
+                        state.entered_surface = Some(surface.id());
+                        state.enters += 1;
+                    }
+                    wl_pointer::Event::Leave { .. } => {
+                        state.entered_surface = None;
+                        state.leaves += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let theme_path = tmp.path().join("theme.toml");
+        std::fs::write(&theme_path, "[motion]\nanimations_enabled = false\n")
+            .expect("write reduced-motion theme.toml");
+        let theme_store = ThemeStore::load_from_paths(None, Some(theme_path));
+
+        let mut display: smithay::reexports::wayland_server::Display<KylverState> =
+            smithay::reexports::wayland_server::Display::new().expect("display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-btn-release-focus-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+            theme_store,
+        )
+        .expect("state");
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("conn");
+        let mut eq = conn.new_event_queue::<ReleaseFocusClient>();
+        let qh = eq.handle();
+        let mut cli = ReleaseFocusClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut smithay::reexports::wayland_server::Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<ReleaseFocusClient>,
+                    cli: &mut ReleaseFocusClient| {
+            for _ in 0..8 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cli);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        let comp = cli.compositor.as_ref().expect("wl_compositor").clone();
+        let wm = cli.wm_base.as_ref().expect("xdg_wm_base").clone();
+        let seat = cli.seat.as_ref().expect("wl_seat").clone();
+        cli.pointer = Some(seat.get_pointer(&qh, ()));
+
+        let surf_a = comp.create_surface(&qh, ());
+        let xdg_a = wm.get_xdg_surface(&surf_a, &qh, ());
+        let _top_a = xdg_a.get_toplevel(&qh, ());
+        surf_a.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        let surf_b = comp.create_surface(&qh, ());
+        let xdg_b = wm.get_xdg_surface(&surf_b, &qh, ());
+        let _top_b = xdg_b.get_toplevel(&qh, ());
+        surf_b.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        let order = state.core.window_order().to_vec();
+        assert_eq!(order.len(), 2);
+        let (win_a, win_b) = (order[0], order[1]);
+        // Place A and B as non-overlapping floating rects with empty desktop space at (1100, 600).
+        state.dispatch(Action::ToggleFloating { id: win_a });
+        state.dispatch(Action::SetFloatingRect {
+            id: win_a,
+            rect: Rect::new(50.0, 50.0, 300.0, 300.0),
+        });
+        state.dispatch(Action::ToggleFloating { id: win_b });
+        state.dispatch(Action::SetFloatingRect {
+            id: win_b,
+            rect: Rect::new(450.0, 50.0, 300.0, 300.0),
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        // Move onto A, press Left + Right, drag onto B.
+        state.apply_pointer_motion((150.0, 150.0).into(), 10);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.entered_surface, Some(surf_a.id()));
+
+        state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 20);
+        state.apply_pointer_button(BTN_RIGHT, ButtonState::Pressed, 25);
+        state.apply_pointer_motion((550.0, 150.0).into(), 30);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(
+            cli.entered_surface,
+            Some(surf_a.id()),
+            "implicit ClickGrab must keep focus on A while dragging onto B"
+        );
+
+        // Releasing Right while Left is still held must keep ClickGrab and focus on A.
+        state.apply_pointer_button(BTN_RIGHT, ButtonState::Released, 35);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(state.pointer.is_grabbed());
+        assert_eq!(
+            cli.entered_surface,
+            Some(surf_a.id()),
+            "releasing secondary button while primary button is held must not switch focus"
+        );
+
+        // Releasing Left (last held button) must immediately move focus to B without motion.
+        state.apply_pointer_button(BTN_LEFT, ButtonState::Released, 40);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(!state.pointer.is_grabbed());
+        assert_eq!(
+            cli.entered_surface,
+            Some(surf_b.id()),
+            "releasing last held button over B must immediately transfer pointer focus to B"
+        );
+
+        // Press over B with custom cursor, drag onto empty desktop, release -> leave B & reset cursor.
+        state.cursor_status = CursorImageStatus::Named(smithay::input::pointer::CursorIcon::Text);
+        state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 50);
+        state.apply_pointer_motion((1100.0, 600.0).into(), 60);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.entered_surface, Some(surf_b.id()));
+
+        state.apply_pointer_button(BTN_LEFT, ButtonState::Released, 70);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(
+            cli.entered_surface, None,
+            "releasing button over empty desktop must immediately leave B"
+        );
+        assert_eq!(
+            state.cursor_status,
+            CursorImageStatus::default_named(),
+            "releasing button over empty desktop must reset custom cursor status to default"
         );
     }
 }

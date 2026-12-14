@@ -16,7 +16,8 @@ use anyhow::Context;
 use kylver_core::{KeyChord, OutputId, WindowId, WindowPose};
 use kylver_protocol::ipc::{CompositorSnapshot, OutputSummary};
 use smithay::{
-    backend::input::{ButtonState, KeyState, Keycode},
+    backend::input::{Axis, AxisSource, ButtonState, KeyState, Keycode},
+    input::pointer::AxisFrame,
     reexports::{
         calloop::{
             EventLoop, Interest, LoopHandle, Mode, PostAction, channel,
@@ -101,6 +102,7 @@ enum HeadlessControl {
     KeyEvent(u32, KeyState),
     PointerMotion(f64, f64),
     PointerButton(u32, ButtonState),
+    PointerAxis(f64, f64),
     QuerySnapshot {
         reply: mpsc::Sender<CompositorSnapshot>,
     },
@@ -365,6 +367,17 @@ impl HeadlessHandle {
         };
         self.control_tx
             .send(HeadlessControl::PointerButton(button, state))
+            .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))
+    }
+
+    /// Sends a pointer scroll axis frame (`horizontal`, `vertical`) to the currently focused
+    /// pointer surface in the headless compositor.
+    ///
+    /// # Errors
+    /// Returns an error if the headless compositor loop has already exited.
+    pub fn send_pointer_axis(&self, horizontal: f64, vertical: f64) -> anyhow::Result<()> {
+        self.control_tx
+            .send(HeadlessControl::PointerAxis(horizontal, vertical))
             .map_err(|_| anyhow::anyhow!("headless compositor control channel closed"))
     }
 
@@ -743,6 +756,20 @@ fn run_loop(
                         let time_ms = u32::try_from(data.state.start_time.elapsed().as_millis())
                             .unwrap_or(u32::MAX);
                         data.state.apply_pointer_button(button, state, time_ms);
+                    }
+                    channel::Event::Msg(HeadlessControl::PointerAxis(horizontal, vertical)) => {
+                        let time_ms = u32::try_from(data.state.start_time.elapsed().as_millis())
+                            .unwrap_or(u32::MAX);
+                        let mut frame = AxisFrame::new(time_ms).source(AxisSource::Wheel);
+                        if horizontal != 0.0 {
+                            frame = frame.value(Axis::Horizontal, horizontal);
+                        }
+                        if vertical != 0.0 {
+                            frame = frame.value(Axis::Vertical, vertical);
+                        }
+                        let pointer = data.state.pointer.clone();
+                        pointer.axis(&mut data.state, frame);
+                        pointer.frame(&mut data.state);
                     }
                     channel::Event::Msg(HeadlessControl::InsertTrustedShell { stream, reply }) => {
                         let res = data
