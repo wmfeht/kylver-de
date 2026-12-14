@@ -10475,18 +10475,26 @@ impl XdgShellHandler for KylverState {
             .grab_popup(FocusTarget::Wayland(root_surface), kind, &seat, serial)
         {
             Ok(mut grab) => {
-                if self.shell.exclusive_keyboard_surface().is_none()
-                    && let Some(keyboard) = seat.get_keyboard()
+                let keyboard = self
+                    .shell
+                    .exclusive_keyboard_surface()
+                    .is_none()
+                    .then(|| seat.get_keyboard())
+                    .flatten();
+                let ime_keyboard_grab_active = keyboard
+                    .as_ref()
+                    .is_some_and(crate::ime::is_ime_keyboard_grab);
+
+                // Do not treat an active IME keyboard grab as a conflicting grab: let the popup's
+                // pointer grab proceed and leave the IME keyboard grab intact.
+                if let Some(ref keyboard) = keyboard
+                    && !ime_keyboard_grab_active
+                    && keyboard.is_grabbed()
+                    && !(keyboard.has_grab(serial)
+                        || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
                 {
-                    if keyboard.is_grabbed()
-                        && !(keyboard.has_grab(serial)
-                            || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
-                    {
-                        grab.ungrab(PopupUngrabStrategy::All);
-                        return;
-                    }
-                    keyboard.set_focus(self, grab.current_grab(), serial);
-                    keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+                    grab.ungrab(PopupUngrabStrategy::All);
+                    return;
                 }
                 if let Some(pointer) = seat.get_pointer() {
                     if pointer.is_grabbed()
@@ -10497,6 +10505,12 @@ impl XdgShellHandler for KylverState {
                         return;
                     }
                     pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+                }
+                if let Some(keyboard) = keyboard
+                    && !ime_keyboard_grab_active
+                {
+                    keyboard.set_focus(self, grab.current_grab(), serial);
+                    keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
                 }
             }
             Err(err) => {
