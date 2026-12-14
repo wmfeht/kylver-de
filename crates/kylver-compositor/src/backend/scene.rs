@@ -1330,7 +1330,9 @@ impl StageBSceneHost {
                     .is_some_and(|(id, _, _, _, _)| id == *surf_id),
                 DecorationSurfaceId::NineSlicePatch(_)
                 | DecorationSurfaceId::WindowNineSlice { .. }
-                | DecorationSurfaceId::WindowFullFrame { .. } => false,
+                | DecorationSurfaceId::WindowFullFrame { .. } => {
+                    self.decoration_host.sampleable_view(*surf_id).is_none()
+                }
             })
             .collect();
         for stale in stale_ids {
@@ -2563,8 +2565,12 @@ impl StageBSceneHost {
         // 2. Sync live client buffers (DMA-BUF, wl_shm, single-pixel).
         let mut synced = self.sync_surface_buffers_with_extra(ctx, state, options.only_window);
 
-        // Update zero-copy resize crossfade snapshots for all active-workspace windows.
+        // Update zero-copy resize crossfade snapshots for all active-workspace windows, then prune
+        // any expired crossfades across all workspaces (including windows not visible on this
+        // output/workspace) so `_held_buffer` drops promptly and `has_active_crossfades()` never
+        // stays stuck `true` after switching workspaces mid-crossfade.
         self.update_window_snapshots(state, &synced, now);
+        self.prune_expired_crossfades(now);
 
         // Keep any DMA-BUF texture referenced by an active crossfade in the barrier list.
         if !self.crossfades.is_empty() {
@@ -4975,9 +4981,20 @@ impl StageBSceneHost {
             if is_fallback {
                 extracted.wl_buffer.release();
             }
-            if let Err(err) = self.single_pixel_cache.get_or_create(ctx, rgba) {
-                debug!(error = %err, "single-pixel texture cache creation failed");
-                return None;
+            match self
+                .single_pixel_cache
+                .get_or_create_with_evicted(ctx, rgba)
+            {
+                Ok((_, Some(evicted_rgba))) => {
+                    let _ = self
+                        .compositor
+                        .evict_texture(SceneTextureKey::SinglePixel(evicted_rgba));
+                }
+                Ok((_, None)) => {}
+                Err(err) => {
+                    debug!(error = %err, "single-pixel texture cache creation failed");
+                    return None;
+                }
             }
             let resolved = ResolvedSurfaceBuffer {
                 texture_key: SceneTextureKey::SinglePixel(rgba),
@@ -5274,6 +5291,15 @@ impl StageBSceneHost {
                 },
             );
         }
+    }
+
+    fn prune_expired_crossfades(&mut self, now: Instant) {
+        self.crossfades.retain(|_, fade| {
+            crossfade_old_alpha(
+                now.saturating_duration_since(fade.started_at),
+                fade.duration,
+            ) > 0.001
+        });
     }
 
     fn active_crossfade(&mut self, win_id: WindowId, now: Instant) -> Option<ActiveCrossfadeDraw> {
@@ -11275,5 +11301,232 @@ mod tests {
         );
 
         explicit_sync.destroy();
+    }
+
+    #[test]
+    fn stage_b_sustained_composited_frame_loop_bounds_caches_and_explicit_sync_batches() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-sustained-loop-test".to_owned(),
+            Size::new(64, 64),
+            true,
+            None,
+            None,
+            None,
+            kylver_tokens::ThemeStore::new(SemanticTokens::dark_default()),
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut explicit_sync = ExplicitSyncPool::with_max_pool_size(panel_host.context(), 8);
+        let mut host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        let tex = panel_host
+            .context()
+            .device()
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("kylver-test-sustained-loop-target"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let focused = state.core.focused_output();
+
+        // Warm up 10 frames, then run 150 sustained composited frames verifying every internal
+        // cache, bind-group table, uniform slab, and explicit-sync tracker stays strictly bounded.
+        let mut baseline_bind_groups = 0_usize;
+        let mut baseline_uniform_cap = 0_usize;
+        for frame_idx in 0_u32..160 {
+            let reclaim = explicit_sync.reclaim_completed_with_report(panel_host.context());
+            assert!(
+                reclaim.polled_wgpu,
+                "each composited frame tick must perform non-blocking wgpu maintenance polling"
+            );
+
+            let signal = explicit_sync
+                .prepare_release_sync()
+                .expect("prepare release sync");
+            let mut outcome = StageBExplicitSyncOutcome::NotSignaled;
+            let report = host
+                .render_output_frame_into_view_with_scanout(
+                    &mut state,
+                    &mut panel_host,
+                    &view,
+                    Some(&tex),
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    OutputRenderTargetSpec::unscaled(focused, (64, 64)),
+                    StageBRenderOptions::display(),
+                    StageBScanoutSubmission {
+                        acquire_slot: None,
+                        release_slot: None,
+                        explicit_sync: Some(StageBExplicitSyncBatch {
+                            pool: &mut explicit_sync,
+                            waits: Vec::new(),
+                            signal: Some(signal),
+                            outcome: &mut outcome,
+                        }),
+                    },
+                )
+                .expect("render sustained frame");
+            assert_eq!(report.submitted_command_buffers, 1);
+
+            if frame_idx == 10 {
+                baseline_bind_groups = report.compositor_stats.cached_bind_groups;
+                baseline_uniform_cap = report.compositor_stats.uniform_slab_capacity;
+            } else if frame_idx > 10 {
+                assert_eq!(
+                    report.compositor_stats.cached_bind_groups, baseline_bind_groups,
+                    "steady-state compositing must not grow SceneCompositor cached_bind_groups"
+                );
+                assert_eq!(
+                    report.compositor_stats.uniform_slab_capacity, baseline_uniform_cap,
+                    "steady-state compositing must not grow uniform slab capacity"
+                );
+                assert_eq!(
+                    report.compositor_stats.bind_groups_created_last_frame, 0,
+                    "steady-state compositing must allocate 0 new bind groups per frame"
+                );
+            }
+
+            assert!(
+                explicit_sync.in_flight_batch_count() <= 8,
+                "explicit sync in-flight batches must remain bounded under sustained compositing"
+            );
+        }
+
+        // Drain any remaining GPU batches non-blockingly and verify all tracking state returns to
+        // its bounded steady-state baseline.
+        for _ in 0..200 {
+            let report = explicit_sync.reclaim_completed_with_report(panel_host.context());
+            assert!(report.polled_wgpu);
+            if explicit_sync.in_flight_batch_count() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(explicit_sync.in_flight_batch_count(), 0);
+        assert_eq!(explicit_sync.stats().in_flight_semaphores, 0);
+        assert!(host.dmabuf_cache.is_empty());
+        assert!(host.window_snapshots.is_empty());
+        assert!(host.crossfades.is_empty());
+        assert!(host.retired_surface_buffers.is_empty());
+        assert!(host.shm_commits.is_empty());
+        assert!(host.fallback_surfaces.is_empty());
+        assert!(host.deco_view_ids.is_empty());
+
+        explicit_sync.destroy();
+    }
+
+    #[test]
+    fn stage_b_single_pixel_eviction_bounds_scene_compositor_bind_groups() {
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut host = StageBSceneHost::new(&ctx).expect("init StageBSceneHost");
+        host.single_pixel_cache = SinglePixelTextureCache::with_capacity(8);
+
+        let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-test-spb-bound-target"),
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        for idx in 0_u8..32 {
+            let rgba = [idx, idx.wrapping_mul(3), idx.wrapping_mul(7), 255];
+            let (_, evicted) = host
+                .single_pixel_cache
+                .get_or_create_with_evicted(&ctx, rgba)
+                .expect("create single-pixel texture");
+            if let Some(evicted_rgba) = evicted {
+                let _ = host
+                    .compositor
+                    .evict_texture(SceneTextureKey::SinglePixel(evicted_rgba));
+            }
+            let item = SceneItem::TexturedQuad {
+                texture: SceneTextureKey::SinglePixel(rgba),
+                quad: SceneQuad::new(WindowPose {
+                    rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+                    ..WindowPose::default()
+                }),
+            };
+            let items = [item];
+            let frame = SceneFrame::new(16, 16, [0.0, 0.0, 0.0, 1.0], &items);
+            let mut resources = SceneResources {
+                single_pixel: Some(&host.single_pixel_cache),
+                ..SceneResources::default()
+            };
+            let mut enc = ctx
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-test-spb-bound-enc"),
+                });
+            host.compositor
+                .encode_scene_pass(
+                    &ctx,
+                    &mut enc,
+                    &view,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    &frame,
+                    &mut resources,
+                )
+                .expect("encode single-pixel pass");
+            let _ = ctx.queue().submit([enc.finish()]);
+            let _ = ctx.device().poll(wgpu::PollType::Poll);
+
+            assert!(host.single_pixel_cache.len() <= 8);
+            assert!(
+                host.compositor.stats().cached_bind_groups <= 8,
+                "evicting displaced single-pixel colors must cap SceneCompositor cached_bind_groups (got {})",
+                host.compositor.stats().cached_bind_groups
+            );
+        }
+    }
+
+    #[test]
+    fn stage_b_off_workspace_resize_crossfade_expires_cleanly() {
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut host = StageBSceneHost::new(&ctx).expect("init StageBSceneHost");
+
+        let started_at = Instant::now() - RESIZE_CROSSFADE_DURATION - Duration::from_millis(50);
+        let win_id = WindowId(42);
+        host.crossfades.insert(
+            win_id,
+            StageBResizeCrossfade {
+                old_texture_key: SceneTextureKey::SinglePixel([255, 255, 255, 255]),
+                old_surface_size: (400, 300),
+                old_src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+                old_geo_offset: (0, 0).into(),
+                _held_buffer: None,
+                started_at,
+                duration: RESIZE_CROSSFADE_DURATION,
+            },
+        );
+        assert!(host.has_active_crossfades());
+
+        // Even without `win_id` appearing in `ordered_windows`, `prune_expired_crossfades` must
+        // clear the expired entry so `has_active_crossfades()` stops requesting continuous redraws.
+        host.prune_expired_crossfades(Instant::now());
+        assert!(!host.has_active_crossfades());
+        assert!(host.crossfades.is_empty());
     }
 }
