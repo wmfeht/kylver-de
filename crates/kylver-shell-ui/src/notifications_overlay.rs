@@ -248,6 +248,8 @@ impl NotificationToastSurface {
         let accent_rail = el().w(3.0).h(32.0).radius(1.5).fill(accent_color);
 
         let hub_invoke = self.hub.clone();
+        let active_decoration = look.active_panel_decoration();
+        let toast_radius = look.panel_corner_radius(panel_style.corner_radius);
         let mut card = row()
             .key(format!("toast-card-{toast_id}"))
             .role("alert")
@@ -256,9 +258,8 @@ impl NotificationToastSurface {
             .padding(12.0)
             .gap(10.0)
             .items_start()
-            .radius(panel_style.corner_radius)
+            .radius(toast_radius)
             .fill(card_fill)
-            .border(1.0, border_color)
             .cursor(Cursor::Pointer)
             .on_press(move |host: &mut ComponentHost| {
                 if let Some(target) = hub_invoke.notifications().invoke(Some(toast_id), None) {
@@ -277,6 +278,20 @@ impl NotificationToastSurface {
             .child(leading_icon)
             .child(content_col);
 
+        if let Some(dec) = active_decoration {
+            if look.effects.panel_border
+                && let Some(border) = dec.border
+            {
+                if rec.urgency == NotificationUrgency::Critical {
+                    card = card.border(border.max_width().max(1.0), look.border_danger);
+                } else {
+                    card = border.apply_to(card);
+                }
+            }
+        } else {
+            card = card.border(1.0, border_color);
+        }
+
         if pause_on_hover {
             let hub_hover = self.hub.clone();
             card = card.on_hover_change(
@@ -292,7 +307,7 @@ impl NotificationToastSurface {
 
         // Compositor-side frosted glass is signaled via `PanelGlassSpec`; skip Rune's in-surface
         // `El::backdrop_blur` on isolated offscreen toast surfaces.
-        look.effects.apply_to(card)
+        look.apply_panel_effects(card)
     }
 
     fn render_toast_icon(&self, toast: &ActiveToast, look: &KylverLook, accent_color: Color) -> El {

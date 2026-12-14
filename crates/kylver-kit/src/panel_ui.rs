@@ -395,17 +395,25 @@ pub fn panel_card_frame_with_effects(
 ) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-    let safe_radius = if corner_radius.is_finite() {
+    let base_radius = if corner_radius.is_finite() {
         corner_radius.max(0.0)
     } else {
         0.0
+    };
+    let active_decoration = if effects.is_some() {
+        look.active_panel_decoration()
+    } else {
+        None
+    };
+    let safe_radius = if active_decoration.is_some() {
+        look.panel_corner_radius(base_radius)
+    } else {
+        base_radius
     };
     let card_fill = look.transparency.panel_fill(look.bg_overlay);
     let default_border = look
         .transparency
         .frosted_border(kit.alpha(c.std_border, c.std_border.a * 0.65));
-    let (resolved_border_w, resolved_border_color) =
-        resolve_panel_card_border(border_width, default_border, effects);
 
     let mut card = col()
         .key(key)
@@ -416,15 +424,27 @@ pub fn panel_card_frame_with_effects(
         .gap(10.0)
         .radius(safe_radius)
         .fill(card_fill);
-    if resolved_border_w > 0.0 {
-        card = card.border(resolved_border_w, resolved_border_color);
+    if let Some(dec) = active_decoration {
+        if effects.is_some_and(|fx| fx.panel_border)
+            && let Some(border) = dec.border
+        {
+            card = border.apply_to(card);
+        }
+    } else {
+        let (resolved_border_w, resolved_border_color) =
+            resolve_panel_card_border(border_width, default_border, effects);
+        if resolved_border_w > 0.0 {
+            card = card.border(resolved_border_w, resolved_border_color);
+        }
     }
     // Compositor-side frosted glass is carried via `PanelGlassSpec`; skip Rune's in-surface
     // `El::backdrop_blur` on isolated offscreen panel cards to avoid redundant full-surface GPU
     // blur passes over transparent/scrim pixels.
     card = card.children(children);
 
-    if let Some(fx) = effects {
+    if let Some(dec) = active_decoration {
+        card = dec.apply_effects_to(card);
+    } else if let Some(fx) = effects {
         card = fx.apply_to(card);
     }
     card
@@ -1365,5 +1385,100 @@ mod tests {
 
         let ratio = linear_contrast_ratio(bad, Color::WHITE);
         assert!(ratio.is_finite() && ratio >= 1.0);
+    }
+
+    #[test]
+    fn panel_card_frame_inherits_window_decoration_chrome_when_enabled() {
+        use crate::look::{
+            ShellBorderPaint, ShellBorderSpec, ShellDecorationChrome, ShellShadowSpec,
+        };
+        use kylver_tokens::SemanticTokens;
+        use rune::render::{KIND_INSET, KIND_SHADOW};
+
+        let chrome = ShellDecorationChrome {
+            pack_id: "kylver.neon".to_owned(),
+            corner_radius: Some(10.0),
+            border: Some(ShellBorderSpec {
+                widths: [2.5; 4],
+                paint: ShellBorderPaint::Gradient {
+                    top: Color::WHITE,
+                    bottom: Color::BLACK,
+                },
+                dash: None,
+            }),
+            shadows: vec![ShellShadowSpec {
+                x: 0.0,
+                y: 10.0,
+                blur: 24.0,
+                spread: 0.0,
+                color: Color::BLACK.alpha(0.45),
+                inset: false,
+            }],
+            glows: vec![
+                ShellShadowSpec {
+                    x: 0.0,
+                    y: 0.0,
+                    blur: 24.0,
+                    spread: 2.0,
+                    color: Color::WHITE.alpha(0.34),
+                    inset: false,
+                },
+                ShellShadowSpec {
+                    x: 0.0,
+                    y: 0.0,
+                    blur: 6.0,
+                    spread: 0.0,
+                    color: Color::WHITE.alpha(0.20),
+                    inset: true,
+                },
+            ],
+            reduced_motion: false,
+        };
+
+        fn card_view(look: &KylverLook, _cx: &mut Cx<KylverLook>) -> El {
+            col().w_full().h_full().center().child(panel_card_frame(
+                "decorated-card",
+                "Decorated Card",
+                280.0,
+                12.0,
+                1.0,
+                look,
+                [text("Hello").color(look.text_strong)],
+            ))
+        }
+
+        // Disabled: no inner rim glow instance.
+        let tokens_off = SemanticTokens::dark_default();
+        let look_off = KylverLook::from_tokens(&tokens_off).with_decoration(Some(chrome.clone()));
+        let mut rt_off = Runtime::new(look_off, card_view, (420.0, 260.0), Env::new(false, 1.0));
+        rt_off.frame(1.0 / 60.0);
+        let inset_off = rt_off
+            .instances
+            .iter()
+            .filter(|i| i.params[1] == KIND_INSET && i.fill[3] > 1e-4)
+            .count();
+        assert_eq!(inset_off, 0);
+
+        // Enabled: emits outer drop shadow + outer glow + inner rim glow.
+        let mut tokens_on = SemanticTokens::dark_default();
+        tokens_on.effects.shell_inherit_decorations = true;
+        let look_on = KylverLook::from_tokens(&tokens_on).with_decoration(Some(chrome));
+        let mut rt_on = Runtime::new(look_on, card_view, (420.0, 260.0), Env::new(false, 1.0));
+        rt_on.frame(1.0 / 60.0);
+        let outer_on = rt_on
+            .instances
+            .iter()
+            .filter(|i| i.params[1] == KIND_SHADOW && i.fill[3] > 1e-4)
+            .count();
+        let inset_on = rt_on
+            .instances
+            .iter()
+            .filter(|i| i.params[1] == KIND_INSET && i.fill[3] > 1e-4)
+            .count();
+        assert!(
+            outer_on >= 2,
+            "expected outer shadow + outer glow, got {outer_on}"
+        );
+        assert!(inset_on >= 1, "expected inner rim glow, got {inset_on}");
     }
 }

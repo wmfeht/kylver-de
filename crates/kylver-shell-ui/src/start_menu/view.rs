@@ -2,7 +2,7 @@
 //! [`kylver_kit::scrollbar::bounded_scroll_with_bar`], and `rune_kit::context_menu`.
 
 use kylver_kit::icons::{self, AppIconSpec, IconName};
-use kylver_kit::look::{BASE_RADIUS, KylverLook};
+use kylver_kit::look::{BASE_RADIUS, KylverLook, ShellBorderSpec};
 use kylver_kit::panel_ui::scale_text_style;
 use kylver_kit::scrollbar::{ScrollBarLook, bounded_scroll_with_bar};
 use kylver_services::launcher::{
@@ -148,7 +148,7 @@ pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
     };
 
     let (panel_w, panel_h) = panel_size(state.config.layout);
-    let panel_radius = radius_px(look, PANEL_RADIUS_BASE);
+    let panel_radius = look.panel_corner_radius(radius_px(look, PANEL_RADIUS_BASE));
     let card_fill = look.transparency.panel_fill(look.bg_overlay);
     let border_color = look
         .transparency
@@ -169,19 +169,25 @@ pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
         .child(footer_bar(state, look));
 
     if look.effects.panel_border {
-        let width = look
-            .effects
-            .panel_border_width
-            .filter(|w| w.is_finite() && *w > 0.0)
-            .unwrap_or(1.0);
-        let color = look.effects.panel_border_color.unwrap_or(border_color);
-        panel = panel.child(solid_panel_border(panel_radius, width, color));
+        if let Some(dec) = look.active_panel_decoration() {
+            if let Some(border) = dec.border {
+                panel = panel.child(decorated_panel_border(panel_radius, border));
+            }
+        } else {
+            let width = look
+                .effects
+                .panel_border_width
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(1.0);
+            let color = look.effects.panel_border_color.unwrap_or(border_color);
+            panel = panel.child(solid_panel_border(panel_radius, width, color));
+        }
     }
 
     // Compositor-side frosted glass is signaled via `StartMenuState::glass_spec`
     // (`PanelGlassSpec`); avoid Rune's in-surface `El::backdrop_blur`, which would run a
     // full-screen multi-pass GPU blur solely over the flat `startmenu-scrim` quad.
-    panel = look.effects.apply_to(panel);
+    panel = look.apply_panel_effects(panel);
     panel = panel
         .on_background_press_tx(|_s: &mut StartMenuState, tx: &mut Tx| {
             tx.live_only();
@@ -221,14 +227,14 @@ pub fn component_view(
     _cx: &mut Cx<ComponentHost>,
 ) -> El {
     let dynamic_look = crate::look_from_snapshot(&ctx.snapshot);
-    let look = if ctx.snapshot.theme.revision > 0 {
+    let look = if ctx.snapshot.theme.revision > 0 || ctx.snapshot.decoration.revision > 0 {
         &dynamic_look
     } else {
         &state.look
     };
     let kit = &look.kit;
     let (panel_w, panel_h) = panel_size(state.config.layout);
-    let panel_radius = radius_px(look, PANEL_RADIUS_BASE);
+    let panel_radius = look.panel_corner_radius(radius_px(look, PANEL_RADIUS_BASE));
     let card_fill = look.transparency.panel_fill(look.bg_overlay);
     let border_color = look
         .transparency
@@ -260,19 +266,25 @@ pub fn component_view(
         .child(footer);
 
     if look.effects.panel_border {
-        let width = look
-            .effects
-            .panel_border_width
-            .filter(|w| w.is_finite() && *w > 0.0)
-            .unwrap_or(1.0);
-        let color = look.effects.panel_border_color.unwrap_or(border_color);
-        panel = panel.child(solid_panel_border(panel_radius, width, color));
+        if let Some(dec) = look.active_panel_decoration() {
+            if let Some(border) = dec.border {
+                panel = panel.child(decorated_panel_border(panel_radius, border));
+            }
+        } else {
+            let width = look
+                .effects
+                .panel_border_width
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(1.0);
+            let color = look.effects.panel_border_color.unwrap_or(border_color);
+            panel = panel.child(solid_panel_border(panel_radius, width, color));
+        }
     }
 
     // Compositor-side frosted glass is signaled via `StartMenuState::glass_spec`
     // (`PanelGlassSpec`); avoid Rune's in-surface `El::backdrop_blur`, which would run a
     // full-screen multi-pass GPU blur solely over the flat `startmenu-scrim` quad.
-    panel = look.effects.apply_to(panel);
+    panel = look.apply_panel_effects(panel);
     panel = panel
         .on_background_press(|_host: &mut ComponentHost| {})
         .preserve_focus_on_press(true);
@@ -757,6 +769,16 @@ fn solid_panel_border(radius: f32, width: f32, color: Color) -> El {
         .border(width, color)
         .inert()
         .a11y_hidden()
+}
+
+fn decorated_panel_border(radius: f32, border: ShellBorderSpec) -> El {
+    border.apply_to(
+        el().key("startmenu-panel-border")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(radius)
+            .inert()
+            .a11y_hidden(),
+    )
 }
 
 fn hairline(color: Color) -> El {

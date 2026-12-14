@@ -1382,6 +1382,9 @@ pub struct LockSurfaceState {
     pub pending_power_confirm: Option<LockPowerAction>,
     /// Active semantic theme tokens (used by `kylver-shell-ui` to derive `KylverLook`).
     pub tokens: SemanticTokens,
+    /// Optional resolved active window decoration pack snapshot (used by `kylver-shell-ui` when
+    /// `tokens.effects.shell_inherit_decorations` is enabled).
+    pub decoration: Option<kylver_services::ShellDecorationSnapshot>,
     /// Pending UI actions queued by `on_press` handlers for [`NativeSessionLocker`].
     pending_actions: Vec<LockUiAction>,
 }
@@ -1431,6 +1434,7 @@ impl LockSurfaceState {
             show_power_pills: cfg.lock_config.show_power_pills,
             pending_power_confirm: None,
             tokens: cfg.tokens.clone(),
+            decoration: cfg.decoration.clone(),
             pending_actions: Vec::new(),
         }
     }
@@ -1622,6 +1626,8 @@ pub struct LockRuntimeConfig {
     pub media: Option<LockMediaInfo>,
     /// Initial keyboard layout short code before XKB keymap group reporting arrives.
     pub initial_xkb_layout: String,
+    /// Optional resolved active window decoration pack snapshot for auth-card chrome inheritance.
+    pub decoration: Option<kylver_services::ShellDecorationSnapshot>,
 }
 
 impl Default for LockRuntimeConfig {
@@ -1642,6 +1648,7 @@ impl Default for LockRuntimeConfig {
             battery: BatterySnapshot::default(),
             media: None,
             initial_xkb_layout: "US".to_owned(),
+            decoration: None,
         }
     }
 }
@@ -1675,7 +1682,18 @@ impl LockRuntimeConfig {
             battery,
             media,
             initial_xkb_layout: "US".to_owned(),
+            decoration: None,
         }
+    }
+
+    /// Attaches a resolved active window decoration pack snapshot to this lock screen runtime.
+    #[must_use]
+    pub fn with_decoration(
+        mut self,
+        decoration: Option<kylver_services::ShellDecorationSnapshot>,
+    ) -> Self {
+        self.decoration = decoration;
+        self
     }
 }
 

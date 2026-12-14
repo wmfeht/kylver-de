@@ -684,6 +684,8 @@ glow_spread = 2.0
         assert!(!legacy.bar_shadow);
         assert!(legacy.panel_border);
         assert!(legacy.bar_border);
+        assert!(!legacy.bar_decoration_effects);
+        assert!(!legacy.shell_inherit_decorations);
 
         // Explicit flags deserialize and round-trip cleanly.
         let explicit: SurfaceEffectsTokens = toml::from_str(
@@ -699,6 +701,8 @@ shadow_enabled = true
 bar_shadow = true
 panel_border = false
 bar_border = false
+bar_decoration_effects = true
+shell_inherit_decorations = true
 "#,
         )
         .expect("explicit SurfaceEffectsTokens must parse");
@@ -708,6 +712,8 @@ bar_border = false
         assert!(explicit.bar_shadow);
         assert!(!explicit.panel_border);
         assert!(!explicit.bar_border);
+        assert!(explicit.bar_decoration_effects);
+        assert!(explicit.shell_inherit_decorations);
 
         let serialized = toml::to_string_pretty(&explicit).expect("serialize explicit effects");
         let reparsed: SurfaceEffectsTokens =
@@ -724,6 +730,8 @@ shadow_enabled = false
 bar_shadow = true
 panel_border = false
 bar_border = false
+bar_decoration_effects = true
+shell_inherit_decorations = true
 "#,
         )
         .expect("sparse effects override must parse");
@@ -737,6 +745,8 @@ bar_border = false
         assert!(tokens.effects.bar_shadow);
         assert!(!tokens.effects.panel_border);
         assert!(!tokens.effects.bar_border);
+        assert!(tokens.effects.bar_decoration_effects);
+        assert!(tokens.effects.shell_inherit_decorations);
     }
 
     #[test]
@@ -786,6 +796,8 @@ foo = "bar"
                     bar_shadow: Some(true),
                     panel_border: Some(false),
                     bar_border: Some(false),
+                    bar_decoration_effects: Some(true),
+                    shell_inherit_decorations: Some(true),
                     ..SurfaceEffectsOverride::default()
                 }),
                 motion: Some(MotionOverride {
@@ -844,6 +856,8 @@ foo = "bar"
         assert!(snap.tokens.effects.bar_shadow);
         assert!(!snap.tokens.effects.panel_border);
         assert!(!snap.tokens.effects.bar_border);
+        assert!(snap.tokens.effects.bar_decoration_effects);
+        assert!(snap.tokens.effects.shell_inherit_decorations);
         assert!(!snap.tokens.motion.animations_enabled);
         assert_eq!(snap.tokens.motion.workspace_slide_gap, 48.0);
 

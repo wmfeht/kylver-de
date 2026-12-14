@@ -25,7 +25,8 @@ pub use icons::{
     resolve_layout_icon, stroke_scale,
 };
 pub use look::{
-    BASE_RADIUS, Families, Fills, KylverLook, Ramp, Space, SurfaceEffects, Transparency,
+    BASE_RADIUS, Families, Fills, KylverLook, Ramp, ShellBorderDash, ShellBorderPaint,
+    ShellBorderSpec, ShellDecorationChrome, ShellShadowSpec, Space, SurfaceEffects, Transparency,
 };
 pub use panel_ui::{
     ActionTone, MenuRowSpec, PanelGlyph, PanelSliderSpec, PanelStyle, SegmentOption, menu_row,

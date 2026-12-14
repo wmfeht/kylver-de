@@ -3287,7 +3287,16 @@ fn apply_style_only(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>)
     if let Some(role) = style.surface_effects
         && matches!(role, SurfaceEffectsRole::Panel | SurfaceEffectsRole::Card)
     {
-        node_el = look.effects.apply_to(node_el);
+        if let Some(dec) = look.active_panel_decoration() {
+            if look.effects.panel_border
+                && let Some(border) = dec.border
+            {
+                node_el = border.apply_to(node_el);
+            }
+            node_el = dec.apply_effects_to(node_el);
+        } else {
+            node_el = look.effects.apply_to(node_el);
+        }
     }
     if !ctx.reduce_motion {
         if let Some(spring) = style.motion.as_ref() {

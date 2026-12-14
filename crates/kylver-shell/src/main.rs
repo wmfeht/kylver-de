@@ -520,7 +520,18 @@ fn build_native_locker(cli: &Cli) -> (NativeSessionLocker, String) {
     let authenticator = Arc::new(SystemPamAuthenticator::with_service_override(pam_override));
     let resolved_pam = authenticator.service_name().to_owned();
 
-    let runtime_cfg = LockRuntimeConfig::from_system(theme_tokens, shell_cfg.lock, battery, None);
+    let decoration = if theme_tokens.effects.shell_inherit_decorations {
+        Some(if cli.no_watchers {
+            kylver_services::ShellDecorationSnapshot::default()
+        } else {
+            kylver_services::resolve_default_shell_decoration(&theme_tokens)
+        })
+    } else {
+        None
+    };
+
+    let runtime_cfg = LockRuntimeConfig::from_system(theme_tokens, shell_cfg.lock, battery, None)
+        .with_decoration(decoration);
     let locker = NativeSessionLocker::with_authenticator(authenticator, runtime_cfg)
         .with_view(lock_screen_view)
         .with_font_setup(lock_screen_font_setup());

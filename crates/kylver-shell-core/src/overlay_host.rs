@@ -226,6 +226,116 @@ pub fn compute_bar_bleed_insets(
     }
 }
 
+/// Expands a bar's visible output-local [`LogicalRect`] (`base_rect`) to include transparent
+/// shadow/glow bleed margins (`insets`) clamped within `output_size`.
+#[must_use]
+pub fn expand_bar_rect_with_bleed(
+    edge: BarEdge,
+    base_rect: LogicalRect,
+    output_size: (f32, f32),
+    insets: BarBleedInsets,
+) -> LogicalRect {
+    let inward = if insets.inward.is_finite() {
+        insets.inward.max(0.0)
+    } else {
+        0.0
+    };
+    let outer = if insets.outer.is_finite() {
+        insets.outer.max(0.0)
+    } else {
+        0.0
+    };
+    let side = if insets.side.is_finite() {
+        insets.side.max(0.0)
+    } else {
+        0.0
+    };
+    if inward <= 0.0 && outer <= 0.0 && side <= 0.0 {
+        return base_rect;
+    }
+
+    let mon_w = if output_size.0.is_finite() && output_size.0 >= 1.0 {
+        output_size.0
+    } else {
+        DEFAULT_OUTPUT_WIDTH
+    };
+    let mon_h = if output_size.1.is_finite() && output_size.1 >= 1.0 {
+        output_size.1
+    } else {
+        DEFAULT_OUTPUT_HEIGHT
+    };
+
+    match edge {
+        BarEdge::Top => {
+            let x = (base_rect.x - side).max(0.0);
+            let y = (base_rect.y - outer).max(0.0);
+            let width = (base_rect.width + 2.0 * side).min((mon_w - x).max(1.0));
+            let height = (base_rect.height + outer + inward).min((mon_h - y).max(1.0));
+            LogicalRect {
+                x,
+                y,
+                width,
+                height,
+            }
+        }
+        BarEdge::Bottom => {
+            let x = (base_rect.x - side).max(0.0);
+            let y = (base_rect.y - inward).max(0.0);
+            let width = (base_rect.width + 2.0 * side).min((mon_w - x).max(1.0));
+            let height = (base_rect.height + outer + inward).min((mon_h - y).max(1.0));
+            LogicalRect {
+                x,
+                y,
+                width,
+                height,
+            }
+        }
+        BarEdge::Left => {
+            let x = (base_rect.x - outer).max(0.0);
+            let y = (base_rect.y - side).max(0.0);
+            let width = (base_rect.width + outer + inward).min((mon_w - x).max(1.0));
+            let height = (base_rect.height + 2.0 * side).min((mon_h - y).max(1.0));
+            LogicalRect {
+                x,
+                y,
+                width,
+                height,
+            }
+        }
+        BarEdge::Right => {
+            let x = (base_rect.x - inward).max(0.0);
+            let y = (base_rect.y - side).max(0.0);
+            let width = (base_rect.width + outer + inward).min((mon_w - x).max(1.0));
+            let height = (base_rect.height + 2.0 * side).min((mon_h - y).max(1.0));
+            LogicalRect {
+                x,
+                y,
+                width,
+                height,
+            }
+        }
+    }
+}
+
+/// Computes the surface-local [`LogicalRect`] of the visible bar chrome inside a surface expanded
+/// via [`expand_bar_rect_with_bleed`] so `wl_surface.set_input_region` restricts pointer input
+/// strictly to the bar pill while transparent shadow/glow bleed remains click-through.
+#[must_use]
+pub fn bar_chrome_local_rect(
+    edge: BarEdge,
+    base_rect: LogicalRect,
+    output_size: (f32, f32),
+    insets: BarBleedInsets,
+) -> LogicalRect {
+    let expanded = expand_bar_rect_with_bleed(edge, base_rect, output_size, insets);
+    LogicalRect {
+        x: (base_rect.x - expanded.x).max(0.0),
+        y: (base_rect.y - expanded.y).max(0.0),
+        width: base_rect.width.max(1.0),
+        height: base_rect.height.max(1.0),
+    }
+}
+
 // ============================================================================
 // Floating Tooltip State Machine & Coordinator
 // ============================================================================
@@ -3103,5 +3213,57 @@ mod tests {
             .to_protocol_input_rect(),
             None
         );
+    }
+
+    #[test]
+    fn expand_bar_rect_with_bleed_and_chrome_local_rect_match_all_edges_and_modes() {
+        use crate::surface::SurfacePlacement;
+
+        let output = (1920.0, 1080.0);
+        let thickness = 30.0;
+        let bleed_px = 38.0;
+
+        for edge in [BarEdge::Top, BarEdge::Bottom, BarEdge::Left, BarEdge::Right] {
+            for floating in [false, true] {
+                let margins = floating.then_some((10.0, 8.0));
+                let base = SurfacePlacement::Bar {
+                    edge,
+                    thickness,
+                    floating_margin_x: 10.0,
+                    floating_margin_y: 8.0,
+                }
+                .resolve_rect(output, floating);
+                let insets = compute_bar_bleed_insets(edge, output, margins, bleed_px);
+                let expanded = expand_bar_rect_with_bleed(edge, base, output, insets);
+                let local = bar_chrome_local_rect(edge, base, output, insets);
+
+                // Reconstructing output-local chrome from expanded surface + local input rect
+                // must reproduce the exact visible bar rect.
+                assert!((expanded.x + local.x - base.x).abs() < 1e-3);
+                assert!((expanded.y + local.y - base.y).abs() < 1e-3);
+                assert!((local.width - base.width).abs() < 1e-3);
+                assert!((local.height - base.height).abs() < 1e-3);
+
+                // Expanded surface must stay within monitor bounds and strictly cover base + bleed.
+                assert!(expanded.x >= 0.0 && expanded.y >= 0.0);
+                assert!(expanded.x + expanded.width <= output.0 + 1e-3);
+                assert!(expanded.y + expanded.height <= output.1 + 1e-3);
+                if edge.is_horizontal() {
+                    assert!(expanded.height >= base.height + bleed_px - 1e-3);
+                } else {
+                    assert!(expanded.width >= base.width + bleed_px - 1e-3);
+                }
+
+                // Origin must agree with `bar_surface_origin_with_bleed`.
+                let (ox, oy) =
+                    bar_surface_origin_with_bleed(edge, thickness, margins, output, bleed_px);
+                assert!(
+                    (expanded.x - ox).abs() < 1e-3 && (expanded.y - oy).abs() < 1e-3,
+                    "edge={edge:?} floating={floating}: expanded=({},{}) origin=({ox},{oy})",
+                    expanded.x,
+                    expanded.y
+                );
+            }
+        }
     }
 }

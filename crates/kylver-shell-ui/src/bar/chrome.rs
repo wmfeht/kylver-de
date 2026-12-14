@@ -625,7 +625,13 @@ pub fn compose_five_zone_bar(
     let margin = options.metrics.edge_margin;
     let gap = finite_non_neg(options.item_gap);
     let radius = if options.floating {
-        look.round(10.0)
+        if options.background != BarBackgroundMode::Transparent
+            && let Some(dec) = look.active_bar_decoration_border(true)
+        {
+            dec.corner_radius.unwrap_or_else(|| look.round(10.0))
+        } else {
+            look.round(10.0)
+        }
     } else {
         options.metrics.corner_radius
     };
@@ -818,19 +824,29 @@ pub fn compose_five_zone_bar(
     bar = bar.radius(radius).fill(palette.bg).instant_changes();
 
     let bw = options.metrics.border_width;
-    if palette.border.a > 0.0
-        && let Some(sides) =
-            bar_border_sides(options.edge, options.floating, bw, options.show_border)
-    {
-        bar = if options.floating {
-            bar.border(bw, palette.border)
-        } else {
-            bar.border_sides(sides, palette.border)
-        };
+    if options.background != BarBackgroundMode::Transparent && options.show_border {
+        if options.floating
+            && let Some(dec) = look.active_bar_decoration_border(true)
+        {
+            if let Some(border) = dec.border {
+                bar = border.apply_to(bar);
+            }
+        } else if palette.border.a > 0.0
+            && let Some(sides) =
+                bar_border_sides(options.edge, options.floating, bw, options.show_border)
+        {
+            bar = if options.floating {
+                bar.border(bw, palette.border)
+            } else {
+                bar.border_sides(sides, palette.border)
+            };
+        }
     }
 
     if options.background != BarBackgroundMode::Transparent {
-        if let Some(fx) = options.effects {
+        if let Some(dec) = look.active_bar_decoration_effects(options.floating) {
+            bar = dec.apply_effects_to(bar);
+        } else if let Some(fx) = options.effects {
             if fx.glow_on || fx.shadow_on {
                 bar = fx.apply_to(bar);
             }

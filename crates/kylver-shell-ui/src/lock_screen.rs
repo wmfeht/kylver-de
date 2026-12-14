@@ -487,10 +487,22 @@ pub struct LockScreenView;
 
 impl LockScreenView {
     /// Builds the complete lock screen [`El`] tree for `state` using [`KylverLook`] derived from
-    /// `state.tokens`.
+    /// `state.tokens` (and optional inherited `state.decoration` when
+    /// `state.tokens.effects.shell_inherit_decorations` is enabled).
     #[must_use]
     pub fn render(state: &LockSurfaceState) -> El {
-        let look = KylverLook::from_tokens(&state.tokens);
+        let mut look = KylverLook::from_tokens(&state.tokens);
+        if state.tokens.effects.shell_inherit_decorations
+            && let Some(dec) = state.decoration.as_ref()
+        {
+            let chrome = crate::resolve_shell_decoration_chrome(
+                &dec.pack_id,
+                &dec.spec,
+                &state.tokens,
+                &look,
+            );
+            look = look.with_decoration(chrome);
+        }
         Self::render_with_look(state, &look)
     }
 

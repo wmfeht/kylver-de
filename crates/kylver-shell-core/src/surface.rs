@@ -1214,6 +1214,31 @@ pub trait ShellComponent: 'static {
     ) -> Option<Vec<LogicalRect>> {
         None
     }
+
+    /// Computes live output-local surface geometry for `output_size` and `floating` mode.
+    ///
+    /// Defaults to `None` so standard components fall back to `self.spec().resolve_rect(...)`.
+    fn desired_geometry(
+        &self,
+        _ctx: &SurfaceContext,
+        _output_size: (f32, f32),
+        _floating: bool,
+    ) -> Option<LogicalRect> {
+        None
+    }
+
+    /// Computes live exclusive zone reservation `(edge, thickness_px)`.
+    ///
+    /// Defaults to `None` so standard components fall back to `self.spec().exclusive_zone` when
+    /// visible and not floating.
+    fn desired_exclusive_zone(
+        &self,
+        _ctx: &SurfaceContext,
+        _visible: bool,
+        _floating: bool,
+    ) -> Option<Option<(BarEdge, u32)>> {
+        None
+    }
 }
 
 #[cfg(test)]
