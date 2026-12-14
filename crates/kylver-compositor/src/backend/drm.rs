@@ -5866,6 +5866,22 @@ fn try_direct_scanout_frame_for_slot(
         }
 
         if let Some(commit) = pending_commit {
+            let superseded_commits: Vec<_> = rt
+                .state
+                .shell
+                .panel_mut(panel_id)
+                .map(|rec| std::mem::take(&mut rec.superseded_atlas_commits))
+                .unwrap_or_default();
+            for superseded in superseded_commits {
+                if let Err(err) = rt.panel_host.queue_commit(panel_id, superseded) {
+                    debug!(
+                        ?panel_id,
+                        frame_seq = superseded.frame_seq,
+                        error = %err,
+                        "skipping faulty superseded overlay panel atlas commit"
+                    );
+                }
+            }
             if let Err(err) = rt.panel_host.ingest_commit(panel_id, &commit) {
                 debug!(
                     ?panel_id,

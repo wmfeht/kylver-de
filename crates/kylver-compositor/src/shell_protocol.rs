@@ -211,6 +211,10 @@ pub struct ShellPanelRecord {
     pub pending_ring: Option<ShmRingReader>,
     /// Latest `commit_frame` awaiting consumption by `MemfdPanelHost` in GPU-backed backends.
     pub pending_commit: Option<FrameCommitMeta>,
+    /// Superseded unconsumed commits whose incremental dirty `R8` glyph atlas rows still reside in
+    /// untouched ring slots and must be synced into `MemfdPanelHost`'s `MirrorAtlas` ahead of
+    /// [`Self::pending_commit`].
+    pub superseded_atlas_commits: Vec<FrameCommitMeta>,
     /// Frosted-glass backdrop blur and opacity metadata from the latest commit.
     pub last_glass: PanelGlassSpec,
     /// Whether the panel requested another animation frame on its latest commit.
@@ -1339,6 +1343,7 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                     ring_fd: None,
                     pending_ring: None,
                     pending_commit: None,
+                    superseded_atlas_commits: Vec::new(),
                     last_glass: PanelGlassSpec::default(),
                     wants_next_frame: false,
                     last_frame_seq: None,
@@ -1555,6 +1560,7 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                             panel.ring_layout = Some(layout);
                             panel.ring_fd = retained_fd.map(|fd| (fd, byte_size_usize));
                             panel.pending_ring = Some(reader);
+                            panel.superseded_atlas_commits.clear();
                             state.needs_redraw = true;
                             debug!(
                                 panel = %panel_id,
@@ -1707,6 +1713,7 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                         capture_dirty_target = Some((panel.output_id, panel.output_name.clone()));
                     }
                     if headless_ack {
+                        panel.superseded_atlas_commits.clear();
                         if let Some(prev) = panel.pending_commit.take()
                             && resource.is_alive()
                         {
@@ -1715,10 +1722,21 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
                         panel.last_frame_seq = Some(frame_seq);
                         resource.frame_done(slot_idx, frame_seq);
                     } else {
-                        if let Some(prev) = panel.pending_commit.replace(meta)
-                            && resource.is_alive()
-                        {
-                            resource.frame_done(prev.slot_idx, prev.frame_seq);
+                        panel
+                            .superseded_atlas_commits
+                            .retain(|old| old.slot_idx != meta.slot_idx);
+                        if let Some(prev) = panel.pending_commit.replace(meta) {
+                            if prev.atlas_dirty_y_start < prev.atlas_dirty_y_end
+                                && prev.slot_idx != meta.slot_idx
+                            {
+                                panel
+                                    .superseded_atlas_commits
+                                    .retain(|old| old.slot_idx != prev.slot_idx);
+                                panel.superseded_atlas_commits.push(prev);
+                            }
+                            if resource.is_alive() {
+                                resource.frame_done(prev.slot_idx, prev.frame_seq);
+                            }
                         }
                         state.needs_redraw = true;
                     }

@@ -3256,6 +3256,7 @@ impl KylverState {
     /// available (headless or fallback mode).
     pub fn ack_headless_shell_frames(&mut self) {
         for panel in self.shell.panels_mut() {
+            panel.superseded_atlas_commits.clear();
             if let Some(meta) = panel.pending_commit.take() {
                 panel.last_frame_seq = Some(meta.frame_seq);
                 if panel.resource.is_alive() {
@@ -3265,6 +3266,7 @@ impl KylverState {
         }
         let _ = self.rune_surfaces.prune_dead_surfaces();
         for record in self.rune_surfaces.surfaces_mut() {
+            record.superseded_atlas_commits.clear();
             if let Some(meta) = record.pending_commit.take() {
                 record.last_frame_seq = Some(meta.frame_seq);
                 if record.resource.is_alive() {

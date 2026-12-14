@@ -4064,6 +4064,7 @@ impl StageBSceneHost {
                 if let Err(err) =
                     panel_host.register_panel(record.id, &record.panel_key, width, height)
                 {
+                    record.superseded_atlas_commits.clear();
                     if let Some(commit) = record.pending_commit.take()
                         && record.resource.is_alive()
                     {
@@ -4089,6 +4090,7 @@ impl StageBSceneHost {
                 && let Err(err) = panel_host.resize(record.id, width, height)
             {
                 if matches!(err, GpuError::DeviceLost) {
+                    record.superseded_atlas_commits.clear();
                     if let Some(commit) = record.pending_commit.take()
                         && record.resource.is_alive()
                     {
@@ -4124,6 +4126,16 @@ impl StageBSceneHost {
                 && resolved_panel_id.is_some()
                 && let Some(commit) = record.pending_commit.take()
             {
+                for superseded in record.superseded_atlas_commits.drain(..) {
+                    if let Err(err) = panel_host.queue_commit(record.id, superseded) {
+                        warn!(
+                            panel = %record.id,
+                            frame_seq = superseded.frame_seq,
+                            error = %err,
+                            "skipping faulty superseded lock kylver_rune_surface_v1 atlas commit"
+                        );
+                    }
+                }
                 match panel_host.ingest_commit_into_encoder(record.id, &commit, encoder) {
                     Ok(encoded) => {
                         if encoded {
@@ -4716,6 +4728,7 @@ impl StageBSceneHost {
                 if let Err(err) =
                     panel_host.register_panel(panel.id, &panel.panel_key, width, height)
                 {
+                    panel.superseded_atlas_commits.clear();
                     if let Some(commit) = panel.pending_commit.take()
                         && panel.resource.is_alive()
                     {
@@ -4739,6 +4752,7 @@ impl StageBSceneHost {
                 && let Err(err) = panel_host.resize(panel.id, width, height)
             {
                 if matches!(err, GpuError::DeviceLost) {
+                    panel.superseded_atlas_commits.clear();
                     if let Some(commit) = panel.pending_commit.take()
                         && panel.resource.is_alive()
                     {
@@ -4757,6 +4771,16 @@ impl StageBSceneHost {
             }
 
             if let Some(commit) = panel.pending_commit.take() {
+                for superseded in panel.superseded_atlas_commits.drain(..) {
+                    if let Err(err) = panel_host.queue_commit(panel.id, superseded) {
+                        warn!(
+                            panel = %panel.id,
+                            frame_seq = superseded.frame_seq,
+                            error = %err,
+                            "skipping faulty superseded shell panel atlas commit"
+                        );
+                    }
+                }
                 match panel_host.ingest_commit_into_encoder(panel.id, &commit, encoder) {
                     Ok(encoded) => {
                         if encoded {
@@ -4812,6 +4836,7 @@ impl StageBSceneHost {
                     if let Err(err) =
                         panel_host.register_panel(record.id, &record.panel_key, width, height)
                     {
+                        record.superseded_atlas_commits.clear();
                         if let Some(commit) = record.pending_commit.take()
                             && record.resource.is_alive()
                         {
@@ -4836,6 +4861,7 @@ impl StageBSceneHost {
                 }) && let Err(err) = panel_host.resize(record.id, width, height)
                 {
                     if matches!(err, GpuError::DeviceLost) {
+                        record.superseded_atlas_commits.clear();
                         if let Some(commit) = record.pending_commit.take()
                             && record.resource.is_alive()
                         {
@@ -4866,6 +4892,16 @@ impl StageBSceneHost {
                 }
 
                 if let Some(commit) = record.pending_commit.take() {
+                    for superseded in record.superseded_atlas_commits.drain(..) {
+                        if let Err(err) = panel_host.queue_commit(record.id, superseded) {
+                            warn!(
+                                panel = %record.id,
+                                frame_seq = superseded.frame_seq,
+                                error = %err,
+                                "skipping faulty superseded kylver_rune_surface_v1 atlas commit"
+                            );
+                        }
+                    }
                     match panel_host.ingest_commit_into_encoder(record.id, &commit, encoder) {
                         Ok(encoded) => {
                             if encoded {
