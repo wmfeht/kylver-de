@@ -313,8 +313,12 @@ pub trait LayoutEngine {
         Ok(LayoutEffects::default())
     }
 
-    /// Returns the layout's canonical horizontal window ordering (including hidden background
-    /// tabs) for `Mod+O` overview mode on `workspace`, or `None` to fall back to compositor order.
+    /// Returns the layout's canonical visual window ordering (including hidden background tabs)
+    /// for `Mod+O` overview mode and `FocusNext`/`FocusPrev` focus cycling on `workspace`, or
+    /// `None` to fall back to compositor window order.
+    ///
+    /// Plugins returning `Some(_)` own their container ordering, so compositor-level
+    /// [`Action::SwapMaster`] leaves `state.order` untouched on that workspace.
     fn overview_order(&mut self, _workspace: u32, _input: &LayoutInput) -> Option<Vec<WindowId>> {
         None
     }
@@ -2632,10 +2636,10 @@ pub fn reduce_with_layout(
             }
         }
         Action::FocusNext => {
-            focus_cycle(state, true);
+            focus_cycle(state, &mut layout, true);
         }
         Action::FocusPrev => {
-            focus_cycle(state, false);
+            focus_cycle(state, &mut layout, false);
         }
         Action::FocusDirection(dir) => {
             let ws = state.active_workspace;
@@ -2648,7 +2652,7 @@ pub fn reduce_with_layout(
                 &mut layout_dirty,
             );
             if !handled {
-                focus_direction_fallback(state, dir);
+                focus_direction_fallback(state, &mut layout, dir);
             }
         }
         Action::MoveDirection(dir) => {
@@ -2729,22 +2733,31 @@ pub fn reduce_with_layout(
             );
         }
         Action::SwapMaster => {
-            let tiled: Vec<WindowId> = state
-                .layout_input()
-                .windows
-                .into_iter()
-                .filter(|w| !w.floating)
-                .map(|w| w.id)
-                .collect();
-            if tiled.len() >= 2
-                && let Some(focused) = state.focused
-            {
-                if focused == tiled[0] {
-                    swap_window_order(&mut state.order, tiled[0], tiled[1]);
-                } else if tiled.contains(&focused) {
-                    swap_window_order(&mut state.order, tiled[0], focused);
+            let ws = state.active_workspace;
+            let skip_swap = state.is_workspace_floating_layout(ws)
+                || layout.as_deref_mut().is_some_and(|engine| {
+                    let input = state.layout_input_for_workspace(ws);
+                    engine.overview_order(ws, &input).is_some()
+                });
+            if !skip_swap {
+                let tiled: Vec<WindowId> = state
+                    .layout_input()
+                    .windows
+                    .into_iter()
+                    .filter(|w| !w.floating)
+                    .map(|w| w.id)
+                    .collect();
+                if tiled.len() >= 2
+                    && let Some(focused) = state.focused
+                {
+                    if focused == tiled[0] {
+                        swap_window_order(&mut state.order, tiled[0], tiled[1]);
+                        layout_dirty = true;
+                    } else if tiled.contains(&focused) {
+                        swap_window_order(&mut state.order, tiled[0], focused);
+                        layout_dirty = true;
+                    }
                 }
-                layout_dirty = true;
             }
         }
         Action::CloseFocused => {
@@ -4016,8 +4029,45 @@ fn set_window_maximized(
     }
 }
 
-fn focus_cycle(state: &mut CompositorState, forward: bool) {
-    let visible = state.active_workspace_window_order();
+fn canonical_workspace_window_order(
+    state: &CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    workspace: u32,
+) -> Vec<WindowId> {
+    let fallback = state.workspace_window_order(workspace);
+    let mut order = Vec::with_capacity(fallback.len());
+
+    if let Some(engine) = layout.as_deref_mut() {
+        let input = state.layout_input_for_workspace(workspace);
+        if let Some(plugin_order) = engine.overview_order(workspace, &input) {
+            for id in plugin_order {
+                if state
+                    .windows
+                    .get(&id)
+                    .is_some_and(|w| w.workspace == workspace)
+                    && !order.contains(&id)
+                {
+                    order.push(id);
+                }
+            }
+        }
+    }
+
+    for id in fallback {
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+
+    order
+}
+
+fn focus_cycle(
+    state: &mut CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    forward: bool,
+) {
+    let visible = canonical_workspace_window_order(state, layout, state.active_workspace);
     if visible.is_empty() {
         return;
     }
@@ -4146,7 +4196,11 @@ fn find_window_in_direction(state: &CompositorState, dir: Direction) -> Option<W
     best.map(|(_, _, _, id)| id)
 }
 
-fn focus_direction_fallback(state: &mut CompositorState, dir: Direction) {
+fn focus_direction_fallback(
+    state: &mut CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    dir: Direction,
+) {
     let ws = state.active_workspace;
     let has_focused_on_ws = state
         .focused
@@ -4159,8 +4213,8 @@ fn focus_direction_fallback(state: &mut CompositorState, dir: Direction) {
         return;
     }
     match dir {
-        Direction::Left | Direction::Up => focus_cycle(state, false),
-        Direction::Right | Direction::Down => focus_cycle(state, true),
+        Direction::Left | Direction::Up => focus_cycle(state, layout, false),
+        Direction::Right | Direction::Down => focus_cycle(state, layout, true),
     }
 }
 
@@ -5555,29 +5609,7 @@ fn close_overview_internal(
 
 fn refresh_overview_items(state: &mut CompositorState, layout: &mut Option<&mut dyn LayoutEngine>) {
     let ws = state.overview.workspace;
-    let fallback = state.workspace_window_order(ws);
-    let mut all_items = Vec::with_capacity(fallback.len());
-
-    if let Some(engine) = layout.as_deref_mut() {
-        let input = state.layout_input_for_workspace(ws);
-        if let Some(plugin_order) = engine.overview_order(ws, &input) {
-            for id in plugin_order {
-                if state.windows.get(&id).is_some_and(|w| w.workspace == ws)
-                    && !all_items.contains(&id)
-                {
-                    all_items.push(id);
-                }
-            }
-        }
-    }
-
-    for id in fallback {
-        if !all_items.contains(&id) {
-            all_items.push(id);
-        }
-    }
-
-    state.overview.all_items = all_items;
+    state.overview.all_items = canonical_workspace_window_order(state, layout, ws);
     apply_overview_filter(state);
 }
 
@@ -12724,5 +12756,139 @@ mod tests {
         assert_eq!(state.active_workspace(), 2);
         assert_eq!(state.focused_window(), Some(ws2_b));
         assert_eq!(state.workspace_window_order(2), vec![ws2_a, ws2_b]);
+    }
+
+    #[test]
+    fn focus_cycle_honors_layout_overview_order_and_appends_unlisted_windows() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = MockStatefulLayout::default();
+
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let ws2_win = state.allocate_window_id();
+        for id in [w1, w2, w3] {
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut engine));
+        }
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAddedOnWorkspace {
+                id: ws2_win,
+                workspace: 2,
+            },
+            Some(&mut engine),
+        );
+        // Float w2 so the plugin omits it from tiled overview_order; core appends it in fallback order.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ToggleFloating { id: w2 },
+            Some(&mut engine),
+        );
+
+        // Plugin reports [w3, duplicate w3, unknown WindowId(999), cross-ws ws2_win, w1].
+        // Canonical order must sanitize to [w3, w1, w2].
+        engine.custom_overview_order = Some(vec![w3, w3, WindowId(999), ws2_win, w1]);
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::FocusWindow { id: w3 },
+            Some(&mut engine),
+        );
+
+        let mut next_seq = Vec::new();
+        for _ in 0..3 {
+            let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut engine));
+            next_seq.push(state.focused_window().expect("focused"));
+        }
+        assert_eq!(next_seq, vec![w1, w2, w3]);
+
+        let mut prev_seq = Vec::new();
+        for _ in 0..3 {
+            let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut engine));
+            prev_seq.push(state.focused_window().expect("focused"));
+        }
+        assert_eq!(prev_seq, vec![w2, w1, w3]);
+
+        // Unfocused FocusDirection fallback also starts at canonical order's first entry (w3).
+        state.focused = None;
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::FocusDirection(Direction::Right),
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w3));
+    }
+
+    #[test]
+    fn swap_master_skips_plugin_ordered_and_floating_layouts_but_works_on_master_and_dwindle() {
+        // 1. Plugin-ordered layout: SwapMaster leaves state.order untouched and emits no ConfigureWindow.
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut engine = MockStatefulLayout::default();
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        for id in [w1, w2, w3] {
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut engine));
+        }
+        engine.custom_overview_order = Some(vec![w2, w3, w1]);
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::FocusWindow { id: w3 },
+            Some(&mut engine),
+        );
+        let fx = reduce_with_layout(&mut state, Action::SwapMaster, Some(&mut engine));
+        assert_eq!(state.active_workspace_window_order(), vec![w1, w2, w3]);
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. })),
+            "SwapMaster no-op on plugin-ordered layout must not trigger relayout"
+        );
+
+        // 2. Floating layout: SwapMaster leaves state.order untouched.
+        let mut float_state = CompositorState::new(Size::new(1280, 720));
+        let _ = reduce(
+            &mut float_state,
+            Action::SetAvailableLayouts {
+                layouts: vec![FLOATING_LAYOUT_ID.to_owned()],
+                default_layout: FLOATING_LAYOUT_ID.to_owned(),
+            },
+        );
+        let f1 = float_state.allocate_window_id();
+        let f2 = float_state.allocate_window_id();
+        let _ = reduce(&mut float_state, Action::WindowAdded { id: f1 });
+        let _ = reduce(&mut float_state, Action::WindowAdded { id: f2 });
+        let _ = reduce(&mut float_state, Action::SwapMaster);
+        assert_eq!(float_state.active_workspace_window_order(), vec![f1, f2]);
+
+        // 3. Master and dwindle layouts: SwapMaster swaps focused tiled window with primary slot.
+        for layout_id in [DEFAULT_LAYOUT_ID, DWINDLE_LAYOUT_ID] {
+            let mut tiled_state = CompositorState::new(Size::new(1280, 720));
+            let _ = reduce(
+                &mut tiled_state,
+                Action::SetAvailableLayouts {
+                    layouts: vec![DEFAULT_LAYOUT_ID.to_owned(), DWINDLE_LAYOUT_ID.to_owned()],
+                    default_layout: layout_id.to_owned(),
+                },
+            );
+            let a = tiled_state.allocate_window_id();
+            let b = tiled_state.allocate_window_id();
+            let c = tiled_state.allocate_window_id();
+            for id in [a, b, c] {
+                let _ = reduce(&mut tiled_state, Action::WindowAdded { id });
+            }
+            // Focused is `c`; SwapMaster swaps `c` with `a`.
+            let _ = reduce(&mut tiled_state, Action::SwapMaster);
+            assert_eq!(
+                tiled_state.active_workspace_window_order(),
+                vec![c, b, a],
+                "{layout_id}: SwapMaster from stack window must swap with primary slot"
+            );
+            // Focused is still `c` (now at tiled[0]); SwapMaster swaps tiled[0] with tiled[1].
+            let _ = reduce(&mut tiled_state, Action::SwapMaster);
+            assert_eq!(
+                tiled_state.active_workspace_window_order(),
+                vec![b, c, a],
+                "{layout_id}: SwapMaster from primary slot must swap with first stack window"
+            );
+        }
     }
 }
