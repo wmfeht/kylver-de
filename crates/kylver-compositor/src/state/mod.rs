@@ -254,9 +254,9 @@ pub struct KylverState {
     pub device_mapped_outputs: HashMap<String, String>,
     /// Privileged `kylver_shell_v1` protocol server state for out-of-process `kylver-shell`.
     pub shell: ShellProtocolState,
-    /// Active shell ownership mode reported in [`CompositorSnapshot`].
+    /// Active shell ownership mode reported in [`kylver_protocol::ipc::CompositorSnapshot`].
     pub shell_ownership_mode: ShellOwnershipMode,
-    /// Live shell supervisor state reported in [`CompositorSnapshot`].
+    /// Live shell supervisor state reported in [`kylver_protocol::ipc::CompositorSnapshot`].
     pub shell_supervisor_status: SupervisorStatus,
     /// Cumulative number of compositor-initiated `kylver-shell` restarts in this session.
     pub shell_restart_count: u32,
@@ -280,7 +280,8 @@ pub struct KylverState {
     pub outputs: OutputRegistry,
     /// Standard `zwlr_output_management_v1` (v4) protocol server state.
     pub output_management: OutputManagementState,
-    /// Standard `zwlr_gamma_control_v1` (v1) protocol server state and queued [`PendingGammaUpdate`]s.
+    /// Standard `zwlr_gamma_control_v1` (v1) protocol server state and queued
+    /// [`crate::gamma_control::PendingGammaUpdate`]s.
     pub gamma_control: GammaControlState,
     /// Pure Gamma ↔ Night Light arbitration policy evaluator.
     pub color_arbiter: ColorControlArbiter,
@@ -300,7 +301,7 @@ pub struct KylverState {
     /// Latest keyboard modifier state (used for `Mod+LeftClick` / `Mod+RightClick` grabs).
     pub modifiers: ModifiersState,
     /// Latest XKB locked modifier flags (`Caps Lock`, `Num Lock`) mirrored into
-    /// [`CompositorSnapshot::keyboard_locks`].
+    /// [`kylver_protocol::ipc::CompositorSnapshot::keyboard_locks`].
     pub keyboard_locks: KeyboardLockState,
     /// Latest XKB keyboard LED state (`Caps Lock`, `Num Lock`, `Scroll Lock`) reported by Smithay.
     led_state: LedState,

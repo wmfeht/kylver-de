@@ -458,8 +458,12 @@ impl KylverState {
 
     fn finalize_dispatch_overview_and_sync(&mut self, ctx: &DispatchContext) {
         let now_overview = self.core.is_overview_active();
-        if !ctx.was_overview && now_overview {
-            self.cancel_three_finger_layout_swipe();
+        if ctx.was_overview != now_overview {
+            if !ctx.was_overview {
+                self.cancel_three_finger_layout_swipe();
+            } else {
+                self.active_swipe = None;
+            }
         }
         if now_overview {
             self.deactivate_pointer_constraint();

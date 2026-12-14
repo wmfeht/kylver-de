@@ -280,14 +280,18 @@ impl KylverState {
             return true;
         }
 
-        let serial = SERIAL_COUNTER.next_serial();
         let rel_event = RelativeMotionEvent {
             delta,
             delta_unaccel,
             utime,
         };
-        if let Some(moved) = self.apply_constrained_relative_motion(&rel_event, serial, time_msec) {
-            return moved;
+        if self.has_active_pointer_constraint() {
+            let serial = SERIAL_COUNTER.next_serial();
+            if let Some(moved) =
+                self.apply_constrained_relative_motion(&rel_event, serial, time_msec)
+            {
+                return moved;
+            }
         }
 
         let next = self.clamp_pointer(self.pointer_location + delta);

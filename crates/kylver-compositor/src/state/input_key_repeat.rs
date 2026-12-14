@@ -179,26 +179,29 @@ impl KylverState {
         actions
     }
 
-    fn poll_single_key_repeat_tick(&mut self, now: Instant) -> bool {
+    fn poll_single_key_repeat_tick(&mut self, now: Instant) -> (bool, bool) {
         let Some(repeat) = self.active_key_repeat.clone() else {
-            return false;
+            return (false, false);
         };
         if now < repeat.next_fire {
-            return false;
+            return (false, false);
         }
         let Some(actions) = self.resolve_due_key_repeat_actions(&repeat) else {
-            return false;
+            return (false, false);
         };
         for action in actions {
             self.dispatch(action);
         }
         self.notify_user_activity(now);
-        if let Some(active) = self.active_key_repeat.as_mut()
+        let keep_polling = if let Some(active) = self.active_key_repeat.as_mut()
             && active.keycode == repeat.keycode
         {
             active.next_fire = repeat.next_fire + repeat.interval;
-        }
-        true
+            true
+        } else {
+            false
+        };
+        (true, keep_polling)
     }
 
     fn snap_stalled_key_repeat_deadline(&mut self, now: Instant) {
@@ -214,8 +217,15 @@ impl KylverState {
     /// tick. Returns `true` if at least one repeat tick fired.
     pub fn poll_key_repeat(&mut self, now: Instant) -> bool {
         let mut ticks = 0_usize;
-        while ticks < MAX_KEY_REPEAT_TICKS_PER_POLL && self.poll_single_key_repeat_tick(now) {
+        while ticks < MAX_KEY_REPEAT_TICKS_PER_POLL {
+            let (fired, keep_polling) = self.poll_single_key_repeat_tick(now);
+            if !fired {
+                break;
+            }
             ticks += 1;
+            if !keep_polling {
+                break;
+            }
         }
         if ticks == MAX_KEY_REPEAT_TICKS_PER_POLL {
             self.snap_stalled_key_repeat_deadline(now);

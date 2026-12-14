@@ -247,12 +247,19 @@ impl KylverState {
             );
             return;
         };
-        let Some((program, args)) = meta.exec_argv.split_first() else {
+        let Some((program, args)) = meta
+            .exec_argv
+            .split_first()
+            .filter(|(p, _)| !p.trim().is_empty())
+        else {
+            warn!(
+                %desktop_id,
+                target_workspace,
+                target_output = ?target_output,
+                "cannot launch overview ghost app: kylver-shell v6 disconnected and no fallback exec_argv cached"
+            );
             return;
         };
-        if program.trim().is_empty() {
-            return;
-        }
         if meta.terminal {
             let term = self.terminal_cmd.trim();
             let term_bin = if term.is_empty() { "foot" } else { term }.to_owned();
@@ -514,7 +521,10 @@ impl KylverState {
             Effect::Media(cmd) => self.execute_media_effect(cmd),
             Effect::Brightness(cmd) => self.execute_brightness_effect(cmd),
             Effect::Notifications(cmd) => self.execute_notifications_effect(cmd),
-            _ => {}
+            other => debug_assert!(
+                false,
+                "unexpected Effect in execute_shell_ui_effect: {other:?}"
+            ),
         }
     }
 
@@ -569,11 +579,14 @@ impl KylverState {
                     warn!(index, error = %err, "failed to apply Effect::SetKeyboardLayoutIndex");
                 }
             }
-            other => self.execute_shell_ui_effect(other),
+            other => debug_assert!(
+                false,
+                "unexpected Effect in execute_session_or_capture_effect: {other:?}"
+            ),
         }
     }
 
-    fn execute_effect(&mut self, effect: Effect, defer_resume_configure: bool) {
+    fn execute_window_or_app_effect(&mut self, effect: Effect, defer_resume_configure: bool) {
         match effect {
             Effect::ConfigureWindow {
                 id,
@@ -621,7 +634,47 @@ impl KylverState {
                     debug!(error = %err, "NextWallpaper skipped");
                 }
             }
-            other => self.execute_session_or_capture_effect(other),
+            other => debug_assert!(
+                false,
+                "unexpected Effect in execute_window_or_app_effect: {other:?}"
+            ),
+        }
+    }
+
+    fn execute_effect(&mut self, effect: Effect, defer_resume_configure: bool) {
+        match effect {
+            effect @ (Effect::ConfigureWindow { .. }
+            | Effect::EvaluateWindowStashSuspend { .. }
+            | Effect::ResumeStashedWindow { .. }
+            | Effect::LaunchDesktopApp { .. }
+            | Effect::SetKeyboardFocus { .. }
+            | Effect::CloseWindow { .. }
+            | Effect::SpawnProcess { .. }
+            | Effect::QuitCompositor
+            | Effect::OpenSettings { .. }
+            | Effect::OpenWallpaperPicker
+            | Effect::NextWallpaper) => {
+                self.execute_window_or_app_effect(effect, defer_resume_configure);
+            }
+            effect @ (Effect::OpenCaptureOverlay { .. }
+            | Effect::ToggleScreenRecording
+            | Effect::OutputFocusChanged { .. }
+            | Effect::WorkspacesMigrated { .. }
+            | Effect::LockSession
+            | Effect::RespawnBuiltInLocker
+            | Effect::ApplyDpms { .. }
+            | Effect::CycleKeyboardLayout { .. }
+            | Effect::SetKeyboardLayoutIndex(_)) => {
+                self.execute_session_or_capture_effect(effect);
+            }
+            effect @ (Effect::ToggleLauncher
+            | Effect::ToggleBar
+            | Effect::OpenPowerMenu
+            | Effect::OpenShellModal { .. }
+            | Effect::Audio(_)
+            | Effect::Media(_)
+            | Effect::Brightness(_)
+            | Effect::Notifications(_)) => self.execute_shell_ui_effect(effect),
         }
     }
 }
