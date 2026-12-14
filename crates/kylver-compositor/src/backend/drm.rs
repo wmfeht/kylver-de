@@ -6123,10 +6123,21 @@ fn render_composited_dmabuf_frame_for_slot(
     );
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
     if let Err(err) = render_res {
-        signal_all_client_releases(&client_syncs);
         return Err(match err {
-            GpuError::DeviceLost => CompositedFrameError::DeviceLost,
+            GpuError::DeviceLost => {
+                signal_all_client_releases(&client_syncs);
+                CompositedFrameError::DeviceLost
+            }
             other => {
+                // `render_output_frame_into_view_with_scanout` may have already submitted
+                // `scene_cmd` (sampling client DMA-BUFs) before explicit-sync export failed; wait
+                // for GPU completion so clients cannot reuse buffers while the GPU is still
+                // reading them.
+                let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+                signal_all_client_releases(&client_syncs);
                 CompositedFrameError::RetryLater(format!("Stage B scene render failed: {other}"))
             }
         });
@@ -6194,8 +6205,14 @@ fn render_composited_dmabuf_frame_for_slot(
                 Err(err) => {
                     warn!(
                         error = %err,
-                        "post-capture staged release sync submit failed; retrying frame"
+                        "post-capture staged release sync submit failed; waiting for GPU before retrying frame"
                     );
+                    // `scene_cmd` was already submitted on the GPU and may still be sampling
+                    // client DMA-BUFs; wait for GPU completion before signaling client releases.
+                    let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    });
                     signal_all_client_releases(&client_syncs);
                     return Err(CompositedFrameError::RetryLater(format!(
                         "post-capture scanout release submit failed: {err}"
@@ -6400,6 +6417,12 @@ fn render_composited_cpu_fallback_frame_for_slot(
     );
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
     if let Err(err) = render_res {
+        if !matches!(err, GpuError::DeviceLost) {
+            let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }
         signal_all_client_releases(&client_syncs);
         return Err(err);
     }
@@ -6437,6 +6460,12 @@ fn render_composited_cpu_fallback_frame_for_slot(
     {
         Ok(pixels) => pixels,
         Err(err) => {
+            if !matches!(err, GpuError::DeviceLost) {
+                let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+            }
             signal_all_client_releases(&client_syncs);
             return Err(err);
         }

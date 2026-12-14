@@ -590,6 +590,10 @@ enum BatchCompletion {
     /// retried during [`ExplicitSyncPool::reclaim_completed`] or drained via `vkDeviceWaitIdle` on
     /// teardown.
     ExportedFenceUnfenced(vk::Fence),
+    /// Consumed semaphores whose `wgpu::Queue::submit` unwound after `wgpu_hal::vulkan::Queue`
+    /// already drained them (no `SubmissionIndex` available). Never reclaimed prematurely; drained
+    /// via `vkDeviceWaitIdle` on teardown.
+    Unfenced,
 }
 
 /// Teardown policy for [`VulkanSyncBackend::destroy_all`].
@@ -881,7 +885,9 @@ impl VulkanSyncBackend {
 
     fn destroy_batch_handles(&mut self, batch: &InFlightBatch<BatchCompletion>) {
         match batch.completion {
-            BatchCompletion::Immediate | BatchCompletion::WgpuSubmission(_) => {}
+            BatchCompletion::Immediate
+            | BatchCompletion::WgpuSubmission(_)
+            | BatchCompletion::Unfenced => {}
             BatchCompletion::VulkanFence(fence) => {
                 self.destroy_fence(fence);
             }
@@ -948,6 +954,7 @@ impl VulkanSyncBackend {
                         batch.completion,
                         BatchCompletion::WgpuSubmission(_)
                             | BatchCompletion::ExportedFenceUnfenced(_)
+                            | BatchCompletion::Unfenced
                     )
                 });
 
@@ -976,7 +983,8 @@ impl VulkanSyncBackend {
                             }
                             BatchCompletion::Immediate
                             | BatchCompletion::WgpuSubmission(_)
-                            | BatchCompletion::ExportedFenceUnfenced(_) => None,
+                            | BatchCompletion::ExportedFenceUnfenced(_)
+                            | BatchCompletion::Unfenced => None,
                         })
                         .collect();
 
@@ -1002,7 +1010,8 @@ impl VulkanSyncBackend {
                                         self.fence_safe_to_destroy_nonblocking(completion)
                                     }
                                     BatchCompletion::WgpuSubmission(_)
-                                    | BatchCompletion::ExportedFenceUnfenced(_) => false,
+                                    | BatchCompletion::ExportedFenceUnfenced(_)
+                                    | BatchCompletion::Unfenced => false,
                                 };
                                 if safe {
                                     self.destroy_batch_handles(batch);
@@ -1024,7 +1033,8 @@ impl VulkanSyncBackend {
                             self.fence_safe_to_destroy_nonblocking(completion)
                         }
                         BatchCompletion::WgpuSubmission(_)
-                        | BatchCompletion::ExportedFenceUnfenced(_) => false,
+                        | BatchCompletion::ExportedFenceUnfenced(_)
+                        | BatchCompletion::Unfenced => false,
                     };
                     if safe {
                         self.destroy_batch_handles(batch);
@@ -1465,9 +1475,23 @@ impl ExplicitSyncPool {
             });
         }
 
-        // Execute the single `vkQueueSubmit` carrying staged wait semaphores, all command buffers,
-        // and the optional staged release signal semaphore.
-        let submission = ctx.queue().submit(command_buffers);
+        // Arm an RAII guard before `ctx.queue().submit(command_buffers)` so any panic inside the
+        // `command_buffers` iterator or `wgpu` immediately removes unconsumed semaphores from
+        // `wgpu_hal::vulkan::Queue` (preventing UAF if `ExplicitSyncPool` drops during unwind).
+        let submission = {
+            let mut staged_guard = StagedQueueSemaphoresGuard::new(
+                self,
+                ctx.queue(),
+                &wait_entries,
+                &wait_sems,
+                signal_entry,
+            );
+            // Execute the single `vkQueueSubmit` carrying staged wait semaphores, all command
+            // buffers, and the optional staged release signal semaphore.
+            let submission = ctx.queue().submit(command_buffers);
+            staged_guard.disarm();
+            submission
+        };
 
         // Verify `wgpu-core` actually reached `wgpu_hal::vulkan::Queue::submit` and consumed all
         // staged semaphores; remove and cancel any unconsumed handle so it never leaks onto a
@@ -1508,6 +1532,12 @@ impl ExplicitSyncPool {
         }
 
         if any_unconsumed {
+            if let Some((sig_token, _)) = consumed_signal {
+                // `sig_token` was consumed by `vkQueueSubmit` (potentially signaled) but we are
+                // returning before `vkGetSemaphoreFdKHR` can reset it via temporary transference;
+                // destroy it on reclaim rather than returning a signaled semaphore to `idle`.
+                let _ = self.tracker.mark_in_flight_slot_for_destruction(sig_token);
+            }
             return Err(if ctx.gpu_lost() {
                 GpuError::DeviceLost
             } else {
@@ -1519,6 +1549,9 @@ impl ExplicitSyncPool {
         }
 
         if ctx.gpu_lost() {
+            if let Some((sig_token, _)) = consumed_signal {
+                let _ = self.tracker.mark_in_flight_slot_for_destruction(sig_token);
+            }
             return Err(GpuError::DeviceLost);
         }
 
@@ -1784,7 +1817,7 @@ impl ExplicitSyncPool {
             BatchCompletion::ExportedFencePair { completion, .. } => backend_ref
                 .map(|backend| poll_fence_nonblocking(backend, *completion))
                 .unwrap_or(true),
-            BatchCompletion::ExportedFenceUnfenced(_) => false,
+            BatchCompletion::ExportedFenceUnfenced(_) | BatchCompletion::Unfenced => false,
             BatchCompletion::WgpuSubmission(submission_idx) => {
                 if queue_empty {
                     true
@@ -1807,7 +1840,8 @@ impl ExplicitSyncPool {
                 match completion {
                     BatchCompletion::Immediate
                     | BatchCompletion::WgpuSubmission(_)
-                    | BatchCompletion::ExportedFenceUnfenced(_) => {}
+                    | BatchCompletion::ExportedFenceUnfenced(_)
+                    | BatchCompletion::Unfenced => {}
                     BatchCompletion::VulkanFence(fence) => {
                         backend.recycle_completion_fence(fence);
                     }
@@ -1923,6 +1957,83 @@ impl ExplicitSyncPool {
 impl Drop for ExplicitSyncPool {
     fn drop(&mut self) {
         self.destroy();
+    }
+}
+
+/// RAII guard that removes any unconsumed staged semaphores from `wgpu_hal::vulkan::Queue` (and
+/// cleans up their tracker state) if `wgpu::Queue::submit` or its `command_buffers` iterator
+/// unwinds before normal post-submit cleanup runs.
+struct StagedQueueSemaphoresGuard<'a> {
+    pool: &'a mut ExplicitSyncPool,
+    queue: &'a wgpu::Queue,
+    wait_entries: &'a [(SlotToken, vk::Semaphore)],
+    wait_sems: &'a [vk::Semaphore],
+    signal_entry: Option<(SlotToken, vk::Semaphore)>,
+    armed: bool,
+}
+
+impl<'a> StagedQueueSemaphoresGuard<'a> {
+    const fn new(
+        pool: &'a mut ExplicitSyncPool,
+        queue: &'a wgpu::Queue,
+        wait_entries: &'a [(SlotToken, vk::Semaphore)],
+        wait_sems: &'a [vk::Semaphore],
+        signal_entry: Option<(SlotToken, vk::Semaphore)>,
+    ) -> Self {
+        Self {
+            pool,
+            queue,
+            wait_entries,
+            wait_sems,
+            signal_entry,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedQueueSemaphoresGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let signal_sem = self.signal_entry.map(|(_, sem)| sem);
+        let (removed_waits, removed_signal) =
+            remove_unconsumed_wgpu_queue_semaphores(self.queue, self.wait_sems, signal_sem);
+
+        let mut consumed_tokens =
+            Vec::with_capacity(self.wait_entries.len() + usize::from(self.signal_entry.is_some()));
+        for (&(token, _), was_removed) in self.wait_entries.iter().zip(removed_waits) {
+            if was_removed {
+                self.pool.cancel_acquire_token(token);
+            } else {
+                consumed_tokens.push(token);
+            }
+        }
+        let mut consumed_signal_token = None;
+        if let Some((sig_token, _)) = self.signal_entry {
+            if removed_signal {
+                self.pool.cancel_release_token(sig_token);
+            } else {
+                consumed_tokens.push(sig_token);
+                consumed_signal_token = Some(sig_token);
+            }
+        }
+        if !consumed_tokens.is_empty() {
+            let _ = self
+                .pool
+                .tracker
+                .mark_in_flight(&consumed_tokens, BatchCompletion::Unfenced);
+            if let Some(sig_token) = consumed_signal_token {
+                let _ = self
+                    .pool
+                    .tracker
+                    .mark_in_flight_slot_for_destruction(sig_token);
+            }
+        }
     }
 }
 
@@ -2116,12 +2227,14 @@ fn probe_sync_fd_capabilities(
 mod tests {
     use std::os::fd::OwnedFd;
 
+    use ash::vk;
     use rustix::fs::MemfdFlags;
 
     use super::{
         AcquireOutcome, AcquireSyncHandle, DEFAULT_MAX_SYNC_POOL_SIZE, ExplicitSyncPool,
-        ExportedSyncFd, SemaphorePoolTracker, SyncMode, SyncPoolStats, classify_exported_sync_fd,
-        poll_wgpu_submission_nonblocking,
+        ExportedSyncFd, SemaphorePoolTracker, SlotToken, StagedQueueSemaphoresGuard, SyncMode,
+        SyncPoolStats, classify_exported_sync_fd, poll_wgpu_submission_nonblocking,
+        remove_unconsumed_wgpu_queue_semaphores, stage_wgpu_queue_semaphores,
     };
     use crate::device::VulkanHostContext;
     use crate::error::GpuError;
@@ -2798,5 +2911,111 @@ mod tests {
         ));
         assert_eq!(pool.stats().in_flight_semaphores, 0);
         pool.reset_for_gpu_lost();
+    }
+
+    #[test]
+    fn submit_wgpu_with_sync_unwinds_safely_on_panicking_command_buffer_iterator() {
+        use ash::vk::Handle;
+
+        struct PanickingCmdIter;
+        impl Iterator for PanickingCmdIter {
+            type Item = wgpu::CommandBuffer;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                panic!("simulated panic while iterating command_buffers");
+            }
+        }
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+
+        // 1. On any Vulkan queue (including `llvmpipe`), verify `StagedQueueSemaphoresGuard`
+        //    removes staged raw `vk::Semaphore` handles on unwind so the queue is never poisoned
+        //    with dangling handles (a subsequent real `queue.submit` + `poll(Wait)` would fail if
+        //    any dummy semaphore remained staged on `wgpu_hal::vulkan::Queue`).
+        if ctx.interop().is_some() {
+            let mut pool = ExplicitSyncPool::with_max_pool_size(&ctx, 2);
+            let dummy_wait = vk::Semaphore::from_raw(0x1111_2222);
+            let dummy_signal = vk::Semaphore::from_raw(0x3333_4444);
+            assert!(stage_wgpu_queue_semaphores(
+                ctx.queue(),
+                &[dummy_wait],
+                Some(dummy_signal),
+            ));
+            let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let wait_entries = [];
+                let wait_sems = [dummy_wait];
+                let mut guard = StagedQueueSemaphoresGuard::new(
+                    &mut pool,
+                    ctx.queue(),
+                    &wait_entries,
+                    &wait_sems,
+                    Some((
+                        SlotToken {
+                            pool_id: 0,
+                            index: 0,
+                            generation: 0,
+                        },
+                        dummy_signal,
+                    )),
+                );
+                let _ = ctx.queue().submit(PanickingCmdIter);
+                guard.disarm();
+            }));
+            assert!(unwind_res.is_err(), "PanickingCmdIter must unwind");
+
+            // Guard must already have removed both staged semaphores from `wgpu_hal::vulkan::Queue`.
+            let (still_wait, still_signal) = remove_unconsumed_wgpu_queue_semaphores(
+                ctx.queue(),
+                &[dummy_wait],
+                Some(dummy_signal),
+            );
+            assert_eq!(still_wait, vec![false]);
+            assert!(!still_signal);
+
+            // Real empty submit on the same queue must succeed cleanly with no lingering handles.
+            let sub = ctx.queue().submit(std::iter::empty());
+            ctx.device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(sub),
+                    timeout: None,
+                })
+                .expect("queue submit after unwind cleanup must succeed");
+        }
+
+        // 2. End-to-end `ExplicitSyncPool::submit_wgpu_with_sync` under `catch_unwind` with real
+        //    pooled semaphores when hardware explicit sync is available.
+        let mut pool = ExplicitSyncPool::with_max_pool_size(&ctx, 4);
+        let rel = pool
+            .prepare_release_sync()
+            .expect("prepare release sync before panicking submit");
+        let raw_rel = rel.raw_semaphore();
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = pool.submit_wgpu_with_sync(&ctx, PanickingCmdIter, Vec::new(), Some(rel));
+        }));
+        assert!(
+            unwind_res.is_err(),
+            "submit_wgpu_with_sync must propagate panic"
+        );
+
+        if let Some(raw_sem) = raw_rel {
+            let (_, still_staged) =
+                remove_unconsumed_wgpu_queue_semaphores(ctx.queue(), &[], Some(raw_sem));
+            assert!(
+                !still_staged,
+                "staged release VkSemaphore must be removed from wgpu_hal::vulkan::Queue on unwind"
+            );
+            assert_eq!(pool.stats().in_flight_semaphores, 0);
+            assert_eq!(pool.stats().idle_semaphores, 1);
+        }
+
+        // Destroying the pool and submitting again must be completely UAF-free.
+        pool.destroy();
+        let sub = ctx.queue().submit(std::iter::empty());
+        ctx.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(sub),
+                timeout: None,
+            })
+            .expect("queue submit after pool destroy must succeed");
     }
 }
