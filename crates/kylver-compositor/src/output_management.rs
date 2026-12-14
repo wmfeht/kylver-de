@@ -790,6 +790,7 @@ fn validate_configuration(state: &KylverState, config: &PendingConfiguration) ->
             ConfiguredHead::Disabled => {
                 next.enabled = false;
                 next.mirror_of = None;
+                next.vrr_active = false;
             }
             ConfiguredHead::Enabled(edits) => {
                 next.enabled = true;
@@ -2891,5 +2892,172 @@ mod tests {
             client.conn.protocol_error().is_some(),
             "mode from finished head generation must trigger protocol error InvalidMode"
         );
+    }
+
+    #[test]
+    fn adaptive_sync_validates_capability_updates_vrr_and_disabling_clears_vrr_active() {
+        use crate::monitors::VrrMode;
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut comp = KylverState::new(
+            display.handle(),
+            "kylver-om-vrr-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        comp.configure_primary_output(OutputSummary {
+            name: "DP-1".to_owned(),
+            width: 2560,
+            height: 1440,
+            refresh_mhz: 144_000,
+            scale_120: 120,
+            enabled: true,
+            ..OutputSummary::default()
+        });
+        let dp1_id = comp.outputs.output_by_name("DP-1").expect("DP-1").id;
+        let _hdmi_id = comp.add_output(OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 2560,
+            y: 0,
+            enabled: true,
+            ..OutputSummary::default()
+        });
+        // Mark DP-1 VRR-capable while leaving HDMI-A-1 non-capable.
+        assert!(comp.set_output_vrr_state(dp1_id, true, false));
+
+        let mut client = OmHarness::connect(&mut display);
+        client.pump(&mut display, &mut comp);
+        let (mgr_id, mgr_log) = client.bind_manager();
+        client.pump(&mut display, &mut comp);
+
+        let (serial, dp1_head, hdmi_head) = {
+            let log = mgr_log.lock().expect("lock");
+            let dp1 = log
+                .heads
+                .values()
+                .find(|h| h.name == "DP-1" && !h.finished)
+                .and_then(|h| h.id.clone())
+                .expect("DP-1 head");
+            let hdmi = log
+                .heads
+                .values()
+                .find(|h| h.name == "HDMI-A-1" && !h.finished)
+                .and_then(|h| h.id.clone())
+                .expect("HDMI-A-1 head");
+            (*log.done_serials.last().expect("serial"), dp1, hdmi)
+        };
+
+        let backend = client.conn.backend();
+
+        // 1. Enabling adaptive_sync on non-capable HDMI-A-1 emits `failed`.
+        let (bad_cfg, bad_res) = client.create_config(&mgr_id, serial);
+        let _ = client.enable_head(&bad_cfg, &dp1_head);
+        let ch_hdmi = client.enable_head(&bad_cfg, &hdmi_head);
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: ch_hdmi,
+                    opcode: 5, // set_adaptive_sync(Enabled = 1)
+                    args: [Argument::Uint(1)].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("set_adaptive_sync");
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: bad_cfg,
+                    opcode: 3, // test
+                    args: Default::default(),
+                },
+                None,
+                None,
+            )
+            .expect("test bad_cfg");
+        client.pump(&mut display, &mut comp);
+        assert!(
+            bad_res.lock().expect("lock").failed,
+            "enabling adaptive_sync on non-VRR-capable HDMI-A-1 must fail"
+        );
+
+        // 2. Enabling adaptive_sync on capable DP-1 succeeds and updates OutputSummary + PendingOutputChange.
+        let (good_cfg, good_res) = client.create_config(&mgr_id, serial);
+        let ch_dp1 = client.enable_head(&good_cfg, &dp1_head);
+        let _ = client.enable_head(&good_cfg, &hdmi_head);
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: ch_dp1,
+                    opcode: 5, // set_adaptive_sync(Enabled = 1)
+                    args: [Argument::Uint(1)].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("set_adaptive_sync DP-1");
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: good_cfg,
+                    opcode: 2, // apply
+                    args: Default::default(),
+                },
+                None,
+                None,
+            )
+            .expect("apply good_cfg");
+        client.pump(&mut display, &mut comp);
+        assert!(
+            good_res.lock().expect("lock").succeeded,
+            "enabling adaptive_sync on VRR-capable DP-1 must succeed"
+        );
+        assert_eq!(
+            comp.outputs.get(dp1_id).expect("DP-1").info.vrr,
+            VrrMode::On
+        );
+        let pending = comp
+            .take_pending_output_change()
+            .expect("pending output change for DP-1");
+        assert_eq!(pending.vrr, VrrMode::On);
+
+        // 3. Disabling DP-1 while vrr_active is true clears vrr_active cleanly.
+        assert!(comp.set_output_vrr_state(dp1_id, true, true));
+        let serial_after = *mgr_log
+            .lock()
+            .expect("lock")
+            .done_serials
+            .last()
+            .expect("serial after apply");
+        let (dis_cfg, dis_res) = client.create_config(&mgr_id, serial_after);
+        client.disable_head(&dis_cfg, &dp1_head);
+        let _ = client.enable_head(&dis_cfg, &hdmi_head);
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: dis_cfg,
+                    opcode: 2, // apply
+                    args: Default::default(),
+                },
+                None,
+                None,
+            )
+            .expect("apply disable DP-1");
+        client.pump(&mut display, &mut comp);
+        assert!(
+            dis_res.lock().expect("lock").succeeded,
+            "disabling DP-1 while HDMI-A-1 stays active must succeed"
+        );
+        let dp1_after = &comp.outputs.get(dp1_id).expect("DP-1").info;
+        assert!(!dp1_after.enabled);
+        assert!(!dp1_after.vrr_active);
     }
 }

@@ -2904,6 +2904,49 @@ mod tests {
             }
         );
         assert_eq!(
+            parse(&["monitor", "set", "DP-1", "--vrr", "fullscreen_only"])
+                .expect("monitor set --vrr fullscreen_only")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Monitor {
+                command: MonitorCommand::Set {
+                    name: "DP-1".to_owned(),
+                    width: None,
+                    height: None,
+                    refresh_mhz: None,
+                    scale_120: None,
+                    transform: None,
+                    x: None,
+                    y: None,
+                    mirror_of: None,
+                    enabled: None,
+                    vrr: Some(kylver_protocol::ipc::VrrMode::FullscreenOnly),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["monitor", "set", "DP-1", "--vrr", "on"])
+                .expect("monitor set --vrr on")
+                .to_request()
+                .expect("ipc request"),
+            ControlRequest::Monitor {
+                command: MonitorCommand::Set {
+                    name: "DP-1".to_owned(),
+                    width: None,
+                    height: None,
+                    refresh_mhz: None,
+                    scale_120: None,
+                    transform: None,
+                    x: None,
+                    y: None,
+                    mirror_of: None,
+                    enabled: None,
+                    vrr: Some(kylver_protocol::ipc::VrrMode::On),
+                },
+            }
+        );
+        assert!(parse(&["monitor", "set", "DP-1", "--vrr", "bogus"]).is_err());
+        assert_eq!(
             parse(&["theme", "reload"])
                 .expect("theme reload")
                 .to_request()
