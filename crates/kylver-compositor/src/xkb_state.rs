@@ -8,7 +8,7 @@
 
 use std::sync::PoisonError;
 
-use kylver_protocol::ipc::{KeyboardLayoutSnapshot, XkbLayoutEntry};
+use kylver_protocol::ipc::{KeyboardLayoutSnapshot, KeyboardLockState, XkbLayoutEntry};
 use kylver_tokens::KeyboardConfig;
 use smithay::{
     backend::input::{KeyState, Keycode},
@@ -485,6 +485,11 @@ impl XkbRuntimeState {
         });
 
         state.modifiers = keyboard.modifier_state();
+        state.keyboard_locks = KeyboardLockState {
+            caps_lock: state.modifiers.caps_lock,
+            num_lock: state.modifiers.num_lock,
+        };
+        let _ = state.sync_led_state_from_keyboard();
 
         let slots = parse_layout_slots(&normalized.layout, &normalized.variant);
         let snapshot = build_snapshot(&normalized, &slots, &keymap_names, target_index);
@@ -833,6 +838,11 @@ impl XkbRuntimeState {
         });
 
         state.modifiers = keyboard.modifier_state();
+        state.keyboard_locks = KeyboardLockState {
+            caps_lock: state.modifiers.caps_lock,
+            num_lock: state.modifiers.num_lock,
+        };
+        let _ = state.sync_led_state_from_keyboard();
 
         if forced_mod_clear
             && preserved_group == 0

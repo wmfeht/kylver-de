@@ -67,7 +67,10 @@ use smithay::{
         udev::{self, UdevBackend, UdevEvent},
     },
     desktop::{PopupManager, WindowSurfaceType, utils::under_from_surface_tree},
-    input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
+    input::{
+        keyboard::LedState,
+        pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
+    },
     reexports::{
         calloop::{
             EventLoop, Interest, LoopHandle, Mode as TriggerMode, PostAction, generic::Generic,
@@ -83,7 +86,8 @@ use smithay::{
             },
         },
         input::{
-            Event as LibinputEvent, Libinput,
+            Device as LibinputDevice, DeviceCapability as LibinputDeviceCapability,
+            Event as LibinputEvent, Led as LibinputLed, Libinput,
             event::{
                 DeviceEvent as LibinputDeviceEvent, EventTrait as LibinputEventTrait,
                 SwitchEvent as LibinputSwitchEvent,
@@ -2485,6 +2489,121 @@ impl DrmLoopReadiness {
     }
 }
 
+/// Abstraction over a `libinput` device handle for keyboard LED synchronization, allowing
+/// deterministic unit testing without physical `/dev/input` hardware.
+trait KeyboardLedDevice {
+    /// Returns the kernel sysfs device name (e.g. `"event3"`).
+    fn sysname(&self) -> &str;
+
+    /// Returns `true` when the device advertises keyboard capability
+    /// (`LIBINPUT_DEVICE_CAP_KEYBOARD`).
+    fn has_keyboard_capability(&self) -> bool;
+
+    /// Programs the device's physical LEDs to match `leds`.
+    fn led_update(&mut self, leds: LibinputLed);
+}
+
+impl KeyboardLedDevice for LibinputDevice {
+    fn sysname(&self) -> &str {
+        Self::sysname(self)
+    }
+
+    fn has_keyboard_capability(&self) -> bool {
+        self.has_capability(LibinputDeviceCapability::Keyboard)
+    }
+
+    fn led_update(&mut self, leds: LibinputLed) {
+        Self::led_update(self, leds);
+    }
+}
+
+/// Converts Smithay's XKB [`LedState`] into the `libinput` [`LibinputLed`] bitmask covering Caps
+/// Lock, Num Lock, and Scroll Lock (every LED flag exposed by `libinput`).
+fn led_state_to_libinput_leds(led_state: LedState) -> LibinputLed {
+    LibinputLed::from(led_state)
+}
+
+/// Tracks keyboard-capable `libinput` devices on the DRM backend and synchronizes their physical
+/// Caps/Num/Scroll Lock LEDs with Smithay's active XKB [`LedState`].
+#[derive(Debug)]
+struct KeyboardLedTracker<D> {
+    devices: BTreeMap<String, D>,
+}
+
+impl<D> Default for KeyboardLedTracker<D> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<D> KeyboardLedTracker<D> {
+    /// Creates an empty [`KeyboardLedTracker`].
+    const fn new() -> Self {
+        Self {
+            devices: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.devices.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.devices.is_empty()
+    }
+
+    #[cfg(test)]
+    fn get(&self, sysname: &str) -> Option<&D> {
+        self.devices.get(sysname)
+    }
+}
+
+impl<D: KeyboardLedDevice> KeyboardLedTracker<D> {
+    /// Tracks `device` if it has keyboard capability (deduplicating by sysname) and immediately
+    /// applies `current_led_state` to its physical LEDs.
+    ///
+    /// Non-keyboard devices are ignored and return `false`.
+    fn on_device_added(&mut self, mut device: D, current_led_state: LedState) -> bool {
+        if !device.has_keyboard_capability() {
+            return false;
+        }
+        device.led_update(led_state_to_libinput_leds(current_led_state));
+        let sysname = device.sysname().to_owned();
+        self.devices.insert(sysname, device);
+        true
+    }
+
+    /// Removes a disconnected device by sysname, returning `true` if it was tracked as a keyboard.
+    fn on_device_removed(&mut self, device: &D) -> bool {
+        self.devices.remove(device.sysname()).is_some()
+    }
+
+    /// Applies `led_state` to every currently tracked keyboard device, returning the number of
+    /// devices updated.
+    fn apply_led_state(&mut self, led_state: LedState) -> usize {
+        let leds = led_state_to_libinput_leds(led_state);
+        for device in self.devices.values_mut() {
+            device.led_update(leds);
+        }
+        self.devices.len()
+    }
+
+    /// Applies `pending_led_state` across all tracked keyboards when present, returning the number
+    /// of updated devices (or `None` if no LED change was pending).
+    fn flush_pending(&mut self, pending_led_state: Option<LedState>) -> Option<usize> {
+        pending_led_state.map(|led_state| self.apply_led_state(led_state))
+    }
+
+    /// Unconditionally re-applies `current_led_state` across every tracked keyboard device after
+    /// VT resume (`SessionEvent::ActivateSession`) so physical LEDs stay synchronized even if
+    /// another VT modified them while paused.
+    fn reapply_on_resume(&mut self, current_led_state: LedState) -> usize {
+        self.apply_led_state(current_led_state)
+    }
+}
+
 struct DrmRuntime {
     state: KylverState,
     display_handle: DisplayHandle,
@@ -2492,6 +2611,7 @@ struct DrmRuntime {
     session: LibSeatSession,
     libinput_context: Libinput,
     devices: DeviceRegistry,
+    keyboard_leds: KeyboardLedTracker<LibinputDevice>,
     primary_node: DrmNode,
     render_node: DrmNode,
     async_flip_caps: DrmAsyncFlipCaps,
@@ -3009,6 +3129,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     xkb_runtime.verify_clean_on_resume(&mut rt.state, &keyboard, serial, time_ms);
                     rt.state.xkb_runtime = xkb_runtime;
                 }
+                reapply_drm_keyboard_leds_on_resume(rt);
                 if !rt.state.core.is_dpms_on() {
                     rt.state.dispatch(Action::SetDpms(DpmsMode::On));
                     let _ = rt.state.take_pending_dpms_apply();
@@ -3380,6 +3501,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         session,
         libinput_context,
         devices: DeviceRegistry::new(),
+        keyboard_leds: KeyboardLedTracker::new(),
         primary_node,
         render_node,
         async_flip_caps,
@@ -3411,6 +3533,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         last_inactive_frame_cb: Instant::now(),
     };
     drain_pending_libinput_events(&mut rt);
+    flush_pending_drm_keyboard_leds(&mut rt);
     sync_all_hw_cursors(&mut rt);
     sync_drm_gamma_and_night_light(&mut rt);
 
@@ -3658,6 +3781,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.mark_all_enabled_outputs_dirty();
             }
             if rt.session_active {
+                flush_pending_drm_keyboard_leds(&mut rt);
                 sync_drm_dpms_from_core(&mut rt);
                 sync_drm_gamma_and_night_light(&mut rt);
             }
@@ -5342,17 +5466,41 @@ fn drain_pending_libinput_events(rt: &mut DrmRuntime) {
     }
 }
 
+fn flush_pending_drm_keyboard_leds(rt: &mut DrmRuntime) {
+    let pending = rt.state.take_pending_led_state();
+    if let Some(updated) = rt.keyboard_leds.flush_pending(pending) {
+        debug!(
+            led_state = ?pending,
+            updated,
+            "applied pending XKB LED state to libinput keyboard devices"
+        );
+    }
+}
+
+fn reapply_drm_keyboard_leds_on_resume(rt: &mut DrmRuntime) {
+    let _ = rt.state.take_pending_led_state();
+    let led_state = rt.state.current_led_state();
+    let updated = rt.keyboard_leds.reapply_on_resume(led_state);
+    debug!(
+        ?led_state,
+        updated, "reapplied XKB LED state across libinput keyboard devices after VT resume"
+    );
+}
+
 fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>) {
     const BTN_LEFT: u32 = 0x110;
 
     let event = match event {
         InputEvent::DeviceAdded { device } => {
             let input_cfg = rt.state.input_config();
-            let summary = rt.devices.on_device_added(device, &input_cfg);
+            let led_state = rt.state.current_led_state();
+            let summary = rt.devices.on_device_added(device.clone(), &input_cfg);
+            let led_synced = rt.keyboard_leds.on_device_added(device, led_state);
             debug!(
                 sysname = %summary.sysname,
                 name = %summary.name,
                 kind = %summary.kind,
+                led_synced,
                 "registered hotplugged libinput device"
             );
             sync_drm_device_registry(rt);
@@ -5361,7 +5509,13 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
         InputEvent::DeviceRemoved { device } => {
             let sysname = device.sysname().to_owned();
             let removed = rt.devices.on_device_removed(&device);
-            debug!(sysname = %sysname, removed, "removed disconnected libinput device");
+            let led_removed = rt.keyboard_leds.on_device_removed(&device);
+            debug!(
+                sysname = %sysname,
+                removed,
+                led_removed,
+                "removed disconnected libinput device"
+            );
             sync_drm_device_registry(rt);
             return;
         }
@@ -5556,6 +5710,7 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
     let device_ctx = extract_drm_device_context(&rt.devices, &event);
     rt.state
         .handle_input_event_with_device_context::<LibinputInputBackend>(event, device_ctx.as_ref());
+    flush_pending_drm_keyboard_leds(rt);
     let ssd_hover_changed = if rt.state.core.is_locked()
         || rt.state.core.active_grab().is_some()
         || rt.state.has_popup_grab()
@@ -10130,9 +10285,13 @@ mod tests {
     };
     use smithay::{
         backend::allocator::{Fourcc, Modifier},
-        input::pointer::{CursorIcon, CursorImageStatus},
+        input::{
+            keyboard::LedState,
+            pointer::{CursorIcon, CursorImageStatus},
+        },
         reexports::{
             drm::control::{framebuffer, plane},
+            input::Led as LibinputLed,
             rustix::fs::makedev,
         },
     };
@@ -10145,10 +10304,11 @@ mod tests {
         I915_FORMAT_MOD_4_TILED_MTL_RC_CCS, I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
         I915_FORMAT_MOD_Y_TILED_CCS, I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS,
         I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS, I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC,
-        I915_FORMAT_MOD_YF_TILED_CCS, ScanoutFormatSelection, build_atomic_cursor_plane_state,
-        build_overlay_plane_caps, classify_cursor_status, collect_composited_explicit_sync_points,
-        connector_is_non_desktop, cursor_plane_origin, drm_frame_interval, drm_node_id_from_rdev,
-        intel_drm_modifier, is_intel_ccs_modifier, is_non_desktop_connector_props,
+        I915_FORMAT_MOD_YF_TILED_CCS, KeyboardLedDevice, KeyboardLedTracker,
+        ScanoutFormatSelection, build_atomic_cursor_plane_state, build_overlay_plane_caps,
+        classify_cursor_status, collect_composited_explicit_sync_points, connector_is_non_desktop,
+        cursor_plane_origin, drm_frame_interval, drm_node_id_from_rdev, intel_drm_modifier,
+        is_intel_ccs_modifier, is_non_desktop_connector_props, led_state_to_libinput_leds,
         negotiate_scanout_format, pack_rgba_to_argb8888_cursor, plan_hardware_cursor,
         select_free_dumb_slot_index,
     };
@@ -14516,5 +14676,231 @@ mod tests {
             .expect_err("simulated EINVAL should propagate");
         assert!(!is_io_error_busy(&einval_err));
         assert!(!is_drm_error_busy(&DrmError::DeviceInactive));
+    }
+
+    #[test]
+    fn led_state_to_libinput_leds_maps_all_caps_num_scroll_combinations() {
+        let cases = [
+            (
+                LedState {
+                    num: None,
+                    caps: None,
+                    scroll: None,
+                },
+                LibinputLed::empty(),
+            ),
+            (
+                LedState {
+                    num: Some(false),
+                    caps: Some(false),
+                    scroll: Some(false),
+                },
+                LibinputLed::empty(),
+            ),
+            (
+                LedState {
+                    num: Some(false),
+                    caps: Some(true),
+                    scroll: Some(false),
+                },
+                LibinputLed::CAPSLOCK,
+            ),
+            (
+                LedState {
+                    num: Some(true),
+                    caps: Some(false),
+                    scroll: Some(false),
+                },
+                LibinputLed::NUMLOCK,
+            ),
+            (
+                LedState {
+                    num: Some(false),
+                    caps: Some(false),
+                    scroll: Some(true),
+                },
+                LibinputLed::SCROLLLOCK,
+            ),
+            (
+                LedState {
+                    num: Some(true),
+                    caps: Some(true),
+                    scroll: None,
+                },
+                LibinputLed::NUMLOCK | LibinputLed::CAPSLOCK,
+            ),
+            (
+                LedState {
+                    num: None,
+                    caps: Some(true),
+                    scroll: Some(true),
+                },
+                LibinputLed::CAPSLOCK | LibinputLed::SCROLLLOCK,
+            ),
+            (
+                LedState {
+                    num: Some(true),
+                    caps: Some(false),
+                    scroll: Some(true),
+                },
+                LibinputLed::NUMLOCK | LibinputLed::SCROLLLOCK,
+            ),
+            (
+                LedState {
+                    num: Some(true),
+                    caps: Some(true),
+                    scroll: Some(true),
+                },
+                LibinputLed::NUMLOCK | LibinputLed::CAPSLOCK | LibinputLed::SCROLLLOCK,
+            ),
+        ];
+
+        for (led_state, expected) in cases {
+            assert_eq!(
+                led_state_to_libinput_leds(led_state),
+                expected,
+                "unexpected libinput Led mask for {led_state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_led_tracker_tracks_dedups_syncs_removes_and_reapplies_on_resume() {
+        #[derive(Debug, Clone)]
+        struct FakeLedDevice {
+            sysname: String,
+            keyboard_cap: bool,
+            updates: Vec<LibinputLed>,
+        }
+
+        impl FakeLedDevice {
+            fn new(sysname: &str, keyboard_cap: bool) -> Self {
+                Self {
+                    sysname: sysname.to_owned(),
+                    keyboard_cap,
+                    updates: Vec::new(),
+                }
+            }
+        }
+
+        impl KeyboardLedDevice for FakeLedDevice {
+            fn sysname(&self) -> &str {
+                &self.sysname
+            }
+
+            fn has_keyboard_capability(&self) -> bool {
+                self.keyboard_cap
+            }
+
+            fn led_update(&mut self, leds: LibinputLed) {
+                self.updates.push(leds);
+            }
+        }
+
+        let caps_only = LedState {
+            num: Some(false),
+            caps: Some(true),
+            scroll: Some(false),
+        };
+        let caps_and_num = LedState {
+            num: Some(true),
+            caps: Some(true),
+            scroll: Some(false),
+        };
+        let all_on = LedState {
+            num: Some(true),
+            caps: Some(true),
+            scroll: Some(true),
+        };
+        let all_off = LedState {
+            num: Some(false),
+            caps: Some(false),
+            scroll: Some(false),
+        };
+
+        let mut tracker: KeyboardLedTracker<FakeLedDevice> = KeyboardLedTracker::new();
+        assert!(tracker.is_empty());
+
+        // 1. Non-keyboard device (mouse/touchpad) is ignored without touching LEDs.
+        let mouse = FakeLedDevice::new("event4", false);
+        assert!(!tracker.on_device_added(mouse.clone(), caps_only));
+        assert!(tracker.is_empty());
+        assert!(!tracker.on_device_removed(&mouse));
+
+        // 2. Adding a keyboard immediately applies the current LedState.
+        assert!(tracker.on_device_added(FakeLedDevice::new("event3", true), caps_only));
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(
+            tracker.get("event3").expect("event3 tracked").updates,
+            vec![LibinputLed::CAPSLOCK]
+        );
+
+        // 3. Duplicate DeviceAdded for the same sysname deduplicates without growing the map
+        //    and applies the latest LedState cleanly.
+        assert!(tracker.on_device_added(FakeLedDevice::new("event3", true), caps_and_num));
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(
+            tracker.get("event3").expect("event3 tracked").updates,
+            vec![LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK]
+        );
+
+        // 4. Adding a second keyboard (e.g. external USB or composite keyboard+pointer) syncs it
+        //    immediately with current LedState.
+        assert!(tracker.on_device_added(FakeLedDevice::new("event9", true), caps_and_num));
+        assert_eq!(tracker.len(), 2);
+        assert_eq!(
+            tracker.get("event9").expect("event9 tracked").updates,
+            vec![LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK]
+        );
+
+        // 5. flush_pending(None) is a no-op; flush_pending(Some(...)) updates ALL keyboards.
+        assert_eq!(tracker.flush_pending(None), None);
+        assert_eq!(tracker.flush_pending(Some(all_on)), Some(2));
+        let all_leds = LibinputLed::NUMLOCK | LibinputLed::CAPSLOCK | LibinputLed::SCROLLLOCK;
+        assert_eq!(
+            tracker.get("event3").expect("event3 tracked").updates,
+            vec![LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK, all_leds]
+        );
+        assert_eq!(
+            tracker.get("event9").expect("event9 tracked").updates,
+            vec![LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK, all_leds]
+        );
+
+        // 6. VT resume unconditionally re-applies current LedState across all tracked keyboards.
+        assert_eq!(tracker.reapply_on_resume(all_on), 2);
+        assert_eq!(
+            tracker.get("event3").expect("event3 tracked").updates,
+            vec![
+                LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK,
+                all_leds,
+                all_leds,
+            ]
+        );
+        assert_eq!(
+            tracker.get("event9").expect("event9 tracked").updates,
+            vec![
+                LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK,
+                all_leds,
+                all_leds,
+            ]
+        );
+
+        // 7. Removing event3 stops further updates to it while continuing to update event9.
+        let removed_dev = FakeLedDevice::new("event3", true);
+        assert!(tracker.on_device_removed(&removed_dev));
+        assert!(!tracker.on_device_removed(&removed_dev));
+        assert_eq!(tracker.len(), 1);
+        assert!(tracker.get("event3").is_none());
+
+        assert_eq!(tracker.apply_led_state(all_off), 1);
+        assert_eq!(
+            tracker.get("event9").expect("event9 tracked").updates,
+            vec![
+                LibinputLed::CAPSLOCK | LibinputLed::NUMLOCK,
+                all_leds,
+                all_leds,
+                LibinputLed::empty(),
+            ]
+        );
     }
 }
