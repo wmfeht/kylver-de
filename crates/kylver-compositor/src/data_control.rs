@@ -55,6 +55,11 @@ use smithay::{
             ext_data_control_manager_v1::ExtDataControlManagerV1,
             ext_data_control_source_v1::ExtDataControlSourceV1,
         },
+        wayland_protocols::wp::primary_selection::zv1::server::{
+            zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+            zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
+            zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+        },
         wayland_protocols_wlr::data_control::v1::server::{
             zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
             zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
@@ -63,6 +68,11 @@ use smithay::{
         wayland_server::{
             Client, DataInit, Dispatch, DisplayHandle, Resource, delegate_dispatch,
             delegate_global_dispatch,
+            protocol::{
+                wl_data_device::{self, WlDataDevice},
+                wl_data_device_manager::WlDataDeviceManager,
+                wl_data_source::WlDataSource,
+            },
         },
     },
     utils::IsAlive,
@@ -71,9 +81,9 @@ use smithay::{
         selection::{
             SelectionSource, SelectionTarget,
             data_device::{
-                SelectionRequestError, clear_data_device_selection,
-                current_data_device_selection_userdata, request_data_device_client_selection,
-                set_data_device_selection,
+                DataDeviceState, DataDeviceUserData, DataSourceUserData, SelectionRequestError,
+                clear_data_device_selection, current_data_device_selection_userdata,
+                request_data_device_client_selection, set_data_device_selection,
             },
             ext_data_control::{
                 DataControlHandler as ExtDataControlHandler,
@@ -81,7 +91,10 @@ use smithay::{
                 ExtDataControlManagerGlobalData, ExtDataControlManagerUserData,
                 ExtDataControlSourceUserData,
             },
-            primary_selection::clear_primary_selection,
+            primary_selection::{
+                PrimaryDeviceManagerGlobalData, PrimaryDeviceUserData, PrimarySelectionState,
+                PrimarySourceUserData, clear_primary_selection, current_primary_selection_userdata,
+            },
             wlr_data_control::{
                 DataControlDeviceUserData, DataControlHandler as WlrDataControlHandler,
                 DataControlManagerGlobalData, DataControlManagerUserData,
@@ -363,10 +376,12 @@ struct CompletedSnapshot {
     payloads: Vec<(String, Vec<u8>)>,
 }
 
-/// Lightweight handle to a data-control selection source so liveness can be checked in O(1) via
+/// Lightweight handle to a Wayland selection source so liveness can be checked in O(1) via
 /// Smithay's `IsAlive` atomic tracker without syscalls or probes.
 #[derive(Debug, Clone)]
 enum TrackedSelectionSource {
+    DataDevice(WlDataSource),
+    Primary(ZwpPrimarySelectionSourceV1),
     Ext(ExtDataControlSourceV1),
     Wlr(ZwlrDataControlSourceV1),
 }
@@ -374,13 +389,16 @@ enum TrackedSelectionSource {
 impl TrackedSelectionSource {
     fn is_alive(&self) -> bool {
         match self {
+            Self::DataDevice(src) => src.alive(),
+            Self::Primary(src) => src.alive(),
             Self::Ext(src) => src.alive(),
             Self::Wlr(src) => src.alive(),
         }
     }
 }
 
-/// Per-selection owner liveness handle recorded when a Wayland client sets the clipboard.
+/// Per-selection owner liveness handle recorded when a Wayland client sets a clipboard or
+/// primary selection.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ClipboardOwnerLiveness {
     disconnected: Option<Arc<AtomicBool>>,
@@ -388,14 +406,20 @@ pub(crate) struct ClipboardOwnerLiveness {
 }
 
 impl ClipboardOwnerLiveness {
-    fn is_dead(&self) -> bool {
+    fn client_disconnected(&self) -> bool {
         self.disconnected
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
-            || self
-                .tracked_source
-                .as_ref()
-                .is_some_and(|src| !src.is_alive())
+    }
+
+    fn source_destroyed(&self) -> bool {
+        self.tracked_source
+            .as_ref()
+            .is_some_and(|src| !src.is_alive())
+    }
+
+    fn is_dead(&self) -> bool {
+        self.client_disconnected() || self.source_destroyed()
     }
 }
 
@@ -445,6 +469,8 @@ pub struct ClipboardPersistenceStore {
     cached_payloads: HashMap<String, Arc<ZeroingBytes>>,
     cached_total_bytes: usize,
     pending_selection_owner: Option<ClipboardOwnerLiveness>,
+    active_primary_owner: Option<ClipboardOwnerLiveness>,
+    pending_primary_owner: Option<ClipboardOwnerLiveness>,
     pending_snapshot: Option<PendingSnapshotRequest>,
     pending_promotion_generation: Option<u64>,
     pending_locked_clipboard_clear: bool,
@@ -470,6 +496,7 @@ impl std::fmt::Debug for ClipboardPersistenceStore {
         f.debug_struct("ClipboardPersistenceStore")
             .field("generation", &self.generation)
             .field("active_owner", &self.active_owner)
+            .field("active_primary_owner", &self.active_primary_owner)
             .field("active_source_sensitive", &self.active_source_sensitive)
             .field("cached_generation", &self.cached_generation)
             .field("cached_mimes", &self.cached_mimes)
@@ -495,6 +522,8 @@ impl ClipboardPersistenceStore {
             cached_payloads: HashMap::new(),
             cached_total_bytes: 0,
             pending_selection_owner: None,
+            active_primary_owner: None,
+            pending_primary_owner: None,
             pending_snapshot: None,
             pending_promotion_generation: None,
             pending_locked_clipboard_clear: false,
@@ -584,6 +613,46 @@ impl ClipboardPersistenceStore {
         self.pending_selection_owner.take()
     }
 
+    pub(crate) fn set_pending_primary_owner(&mut self, owner: Option<ClipboardOwnerLiveness>) {
+        self.pending_primary_owner = owner;
+    }
+
+    pub(crate) fn take_pending_primary_owner(&mut self) -> Option<ClipboardOwnerLiveness> {
+        self.pending_primary_owner.take()
+    }
+
+    pub(crate) fn on_client_primary_selection(&mut self, owner: Option<ClipboardOwnerLiveness>) {
+        self.active_primary_owner = owner;
+    }
+
+    /// Returns `true` when an async snapshot, pending dead-owner promotion/clear, or post-unlock
+    /// clipboard action is in flight and event-loop backends should poll promptly.
+    #[must_use]
+    pub fn has_pending_async_work(&self) -> bool {
+        self.pending_snapshot.is_some()
+            || self.pending_promotion_generation.is_some()
+            || self.restore_on_unlock
+            || self.pending_locked_clipboard_clear
+            || self.pending_locked_primary_clear
+            || matches!(
+                self.active_owner,
+                ActiveClipboardOwner::ClientLive {
+                    snapshot_in_flight: true,
+                    ..
+                }
+            )
+    }
+
+    pub(crate) fn is_active_clipboard_owner_dead(&self) -> bool {
+        match &self.active_owner {
+            ActiveClipboardOwner::ClientLive { owner, .. }
+            | ActiveClipboardOwner::ClientSensitive { owner } => owner.is_dead(),
+            ActiveClipboardOwner::None
+            | ActiveClipboardOwner::CompositorPersisted
+            | ActiveClipboardOwner::External => false,
+        }
+    }
+
     /// Handles a new client-owned Wayland clipboard selection (`Some(mimes)`) or an explicit
     /// client clear (`None`) while unlocked.
     pub fn on_client_clipboard_selection(&mut self, offered_mimes: Option<&[String]>) {
@@ -653,6 +722,21 @@ impl ClipboardPersistenceStore {
         self.clear_and_zero();
         self.active_source_sensitive = sensitive;
         self.active_owner = ActiveClipboardOwner::External;
+    }
+
+    /// Notifies the store that an external selection bridge (such as XWayland) cleared its own
+    /// clipboard selection or disconnected while owning it.
+    pub fn on_external_selection_cleared(&mut self) {
+        if matches!(self.active_owner, ActiveClipboardOwner::External) {
+            self.active_source_sensitive = false;
+            self.active_owner = ActiveClipboardOwner::None;
+        }
+    }
+
+    /// Notifies the store that an external selection bridge (such as XWayland) took over the
+    /// primary selection so a previously owning Wayland client disconnecting cannot clear it.
+    pub fn on_external_primary_selection_taken_over(&mut self) {
+        self.active_primary_owner = None;
     }
 
     /// Stores validated compositor-published payloads under a fresh generation.
@@ -795,6 +879,8 @@ impl ClipboardPersistenceStore {
         self.pending_promotion_generation = None;
         self.pending_locked_clipboard_clear = false;
         self.pending_locked_primary_clear = false;
+        self.active_primary_owner = None;
+        self.pending_primary_owner = None;
 
         if self.active_source_sensitive {
             let _ = self.bump_generation();
@@ -1216,9 +1302,136 @@ impl WlrDataControlHandler for KylverState {
     }
 }
 
+// Delegate `wl_data_device_manager` and `wl_data_source` directly to Smithay's `DataDeviceState`,
+// while wrapping `WlDataDevice` below so every `set_selection` records exact owning client and
+// `WlDataSource` liveness (fixing Smithay 0.7.0 leaving dead clipboard offers on source destroy or
+// client exit).
+delegate_global_dispatch!(KylverState: [
+    WlDataDeviceManager: ()
+] => DataDeviceState);
+delegate_dispatch!(KylverState: [
+    WlDataDeviceManager: ()
+] => DataDeviceState);
+delegate_dispatch!(KylverState: [
+    WlDataSource: DataSourceUserData
+] => DataDeviceState);
+
+impl Dispatch<WlDataDevice, DataDeviceUserData> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlDataDevice,
+        request: wl_data_device::Request,
+        data: &DataDeviceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let is_clipboard_set = match &request {
+            wl_data_device::Request::SetSelection { source, .. } => {
+                let owner = ClipboardOwnerLiveness {
+                    disconnected: client
+                        .get_data::<ClientState>()
+                        .map(ClientState::disconnect_flag),
+                    tracked_source: source.clone().map(TrackedSelectionSource::DataDevice),
+                };
+                state
+                    .clipboard_persistence
+                    .set_pending_selection_owner(Some(owner));
+                true
+            }
+            _ => false,
+        };
+
+        <DataDeviceState as Dispatch<WlDataDevice, DataDeviceUserData, Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+
+        if is_clipboard_set {
+            state
+                .clipboard_persistence
+                .set_pending_selection_owner(None);
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &WlDataDevice,
+        data: &DataDeviceUserData,
+    ) {
+        <DataDeviceState as Dispatch<WlDataDevice, DataDeviceUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+    }
+}
+
+// Delegate `zwp_primary_selection_device_manager_v1` and `zwp_primary_selection_source_v1` directly
+// to Smithay's `PrimarySelectionState`, while wrapping `ZwpPrimarySelectionDeviceV1` below so
+// every `set_selection` records exact owning client and primary source liveness.
+delegate_global_dispatch!(KylverState: [
+    ZwpPrimarySelectionDeviceManagerV1: PrimaryDeviceManagerGlobalData
+] => PrimarySelectionState);
+delegate_dispatch!(KylverState: [
+    ZwpPrimarySelectionDeviceManagerV1: ()
+] => PrimarySelectionState);
+delegate_dispatch!(KylverState: [
+    ZwpPrimarySelectionSourceV1: PrimarySourceUserData
+] => PrimarySelectionState);
+
+impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwpPrimarySelectionDeviceV1,
+        request: zwp_primary_selection_device_v1::Request,
+        data: &PrimaryDeviceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let is_primary_set = match &request {
+            zwp_primary_selection_device_v1::Request::SetSelection { source, .. } => {
+                let owner = ClipboardOwnerLiveness {
+                    disconnected: client
+                        .get_data::<ClientState>()
+                        .map(ClientState::disconnect_flag),
+                    tracked_source: source.clone().map(TrackedSelectionSource::Primary),
+                };
+                state
+                    .clipboard_persistence
+                    .set_pending_primary_owner(Some(owner));
+                true
+            }
+            _ => false,
+        };
+
+        <PrimarySelectionState as Dispatch<
+            ZwpPrimarySelectionDeviceV1,
+            PrimaryDeviceUserData,
+            Self,
+        >>::request(state, client, resource, request, data, dh, data_init);
+
+        if is_primary_set {
+            state.clipboard_persistence.set_pending_primary_owner(None);
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ZwpPrimarySelectionDeviceV1,
+        data: &PrimaryDeviceUserData,
+    ) {
+        <PrimarySelectionState as Dispatch<
+            ZwpPrimarySelectionDeviceV1,
+            PrimaryDeviceUserData,
+            Self,
+        >>::destroyed(state, client, resource, data);
+    }
+}
+
 // Delegate `ext-data-control-v1` manager and source directly to Smithay's `ExtDataControlState`,
 // while wrapping `ExtDataControlDeviceV1` below to enforce lock-screen isolation BEFORE Smithay
-// emits any `data_offer`/`selection` events and to capture exact owning client liveness.
+// emits any `data_offer`/`selection` events and to capture exact owning client & source liveness.
 delegate_global_dispatch!(KylverState: [
     ExtDataControlManagerV1: ExtDataControlManagerGlobalData
 ] => ExtDataControlState);
@@ -1266,7 +1479,7 @@ impl Dispatch<ExtDataControlDeviceV1, ExtDataControlDeviceUserData> for KylverSt
             }
         }
 
-        let is_clipboard_set = match &request {
+        let pending_target = match &request {
             ext_data_control_device_v1::Request::SetSelection { source } => {
                 let owner = ClipboardOwnerLiveness {
                     disconnected: client
@@ -1277,9 +1490,21 @@ impl Dispatch<ExtDataControlDeviceV1, ExtDataControlDeviceUserData> for KylverSt
                 state
                     .clipboard_persistence
                     .set_pending_selection_owner(Some(owner));
-                true
+                Some(SelectionTarget::Clipboard)
             }
-            _ => false,
+            ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
+                let owner = ClipboardOwnerLiveness {
+                    disconnected: client
+                        .get_data::<ClientState>()
+                        .map(ClientState::disconnect_flag),
+                    tracked_source: source.clone().map(TrackedSelectionSource::Ext),
+                };
+                state
+                    .clipboard_persistence
+                    .set_pending_primary_owner(Some(owner));
+                Some(SelectionTarget::Primary)
+            }
+            _ => None,
         };
 
         <ExtDataControlState as Dispatch<
@@ -1288,10 +1513,14 @@ impl Dispatch<ExtDataControlDeviceV1, ExtDataControlDeviceUserData> for KylverSt
             Self,
         >>::request(state, client, resource, request, data, dh, data_init);
 
-        if is_clipboard_set {
-            state
+        match pending_target {
+            Some(SelectionTarget::Clipboard) => state
                 .clipboard_persistence
-                .set_pending_selection_owner(None);
+                .set_pending_selection_owner(None),
+            Some(SelectionTarget::Primary) => {
+                state.clipboard_persistence.set_pending_primary_owner(None)
+            }
+            None => {}
         }
     }
 
@@ -1310,7 +1539,7 @@ impl Dispatch<ExtDataControlDeviceV1, ExtDataControlDeviceUserData> for KylverSt
 }
 
 // Delegate `zwlr_data_control_v1` manager and source directly to Smithay's `WlrDataControlState`,
-// while wrapping `ZwlrDataControlDeviceV1` below for lock-screen isolation and exact owner
+// while wrapping `ZwlrDataControlDeviceV1` below for lock-screen isolation and exact owner & source
 // liveness tracking.
 delegate_global_dispatch!(KylverState: [
     ZwlrDataControlManagerV1: DataControlManagerGlobalData
@@ -1359,7 +1588,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for KylverStat
             }
         }
 
-        let is_clipboard_set = match &request {
+        let pending_target = match &request {
             zwlr_data_control_device_v1::Request::SetSelection { source } => {
                 let owner = ClipboardOwnerLiveness {
                     disconnected: client
@@ -1370,9 +1599,21 @@ impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for KylverStat
                 state
                     .clipboard_persistence
                     .set_pending_selection_owner(Some(owner));
-                true
+                Some(SelectionTarget::Clipboard)
             }
-            _ => false,
+            zwlr_data_control_device_v1::Request::SetPrimarySelection { source } => {
+                let owner = ClipboardOwnerLiveness {
+                    disconnected: client
+                        .get_data::<ClientState>()
+                        .map(ClientState::disconnect_flag),
+                    tracked_source: source.clone().map(TrackedSelectionSource::Wlr),
+                };
+                state
+                    .clipboard_persistence
+                    .set_pending_primary_owner(Some(owner));
+                Some(SelectionTarget::Primary)
+            }
+            _ => None,
         };
 
         <WlrDataControlState as Dispatch<
@@ -1381,10 +1622,14 @@ impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for KylverStat
             Self,
         >>::request(state, client, resource, request, data, dh, data_init);
 
-        if is_clipboard_set {
-            state
+        match pending_target {
+            Some(SelectionTarget::Clipboard) => state
                 .clipboard_persistence
-                .set_pending_selection_owner(None);
+                .set_pending_selection_owner(None),
+            Some(SelectionTarget::Primary) => {
+                state.clipboard_persistence.set_pending_primary_owner(None)
+            }
+            None => {}
         }
     }
 
@@ -1421,7 +1666,8 @@ impl KylverState {
     }
 
     /// Handles a Wayland `SelectionHandler::new_selection` callback with lock-screen isolation,
-    /// `x-kde-passwordManagerHint` protection, eager snapshot scheduling, and XWayland bridging.
+    /// `x-kde-passwordManagerHint` protection, eager snapshot scheduling, primary owner tracking,
+    /// and XWayland bridging.
     pub(crate) fn on_selection_changed(
         &mut self,
         ty: SelectionTarget,
@@ -1429,7 +1675,10 @@ impl KylverState {
     ) {
         let offered_mimes = source.as_ref().map(SelectionSource::mime_types);
         let is_sensitive = offered_mimes.as_deref().is_some_and(offers_sensitive_mime);
-        let pending_owner = self.clipboard_persistence.take_pending_selection_owner();
+        let pending_owner = match ty {
+            SelectionTarget::Clipboard => self.clipboard_persistence.take_pending_selection_owner(),
+            SelectionTarget::Primary => self.clipboard_persistence.take_pending_primary_owner(),
+        };
 
         if self.core.is_locked() {
             if source.is_some() {
@@ -1443,10 +1692,23 @@ impl KylverState {
             return;
         }
 
-        if ty == SelectionTarget::Clipboard {
-            let owner = pending_owner.unwrap_or_else(|| self.focused_keyboard_clipboard_owner());
-            self.clipboard_persistence
-                .on_client_clipboard_selection_with_owner(offered_mimes.as_deref(), owner);
+        match ty {
+            SelectionTarget::Clipboard => {
+                let owner =
+                    pending_owner.unwrap_or_else(|| self.focused_keyboard_clipboard_owner());
+                self.clipboard_persistence
+                    .on_client_clipboard_selection_with_owner(offered_mimes.as_deref(), owner);
+            }
+            SelectionTarget::Primary => {
+                if source.is_some() {
+                    let owner =
+                        pending_owner.unwrap_or_else(|| self.focused_keyboard_clipboard_owner());
+                    self.clipboard_persistence
+                        .on_client_primary_selection(Some(owner));
+                } else {
+                    self.clipboard_persistence.on_client_primary_selection(None);
+                }
+            }
         }
 
         if let Some(xwm) = self.xwm.as_mut() {
@@ -1596,14 +1858,20 @@ impl KylverState {
             self.start_eager_snapshot(pending);
         }
 
-        // 5. Check exact owning-client liveness via O(1) atomic loads (zero syscalls, zero
-        //    bystander probes). Promote our cached snapshot when a non-sensitive owner disconnects,
-        //    and immediately clear the selection when a sensitive or uncached owner disconnects.
+        // 5. Check exact owning-client and data-source liveness via O(1) atomic loads (zero
+        //    syscalls, zero bystander probes).
+        //    - When a non-sensitive owner disconnects, promote our cached snapshot (or clear
+        //      immediately if no cache is available / snapshot failed).
+        //    - When a still-connected owner explicitly destroys its selection source, treat it as
+        //      an explicit withdrawal (`set_selection(None)`) and clear immediately without
+        //      resurrecting any cached snapshot.
+        //    - When a sensitive owner disconnects or destroys its source, clear immediately.
         enum DeadOwnerAction {
             PromoteOrWait {
                 generation: u64,
                 snapshot_in_flight: bool,
             },
+            ClearExplicitlyDestroyed,
             ClearSensitive,
         }
         let dead_owner_action = match &self.clipboard_persistence.active_owner {
@@ -1611,11 +1879,17 @@ impl KylverState {
                 generation,
                 owner,
                 snapshot_in_flight,
-            } if !self.clipboard_persistence.active_source_sensitive && owner.is_dead() => {
-                Some(DeadOwnerAction::PromoteOrWait {
-                    generation: *generation,
-                    snapshot_in_flight: *snapshot_in_flight,
-                })
+            } if !self.clipboard_persistence.active_source_sensitive => {
+                if owner.client_disconnected() {
+                    Some(DeadOwnerAction::PromoteOrWait {
+                        generation: *generation,
+                        snapshot_in_flight: *snapshot_in_flight,
+                    })
+                } else if owner.source_destroyed() {
+                    Some(DeadOwnerAction::ClearExplicitlyDestroyed)
+                } else {
+                    None
+                }
             }
             ActiveClipboardOwner::ClientSensitive { owner } if owner.is_dead() => {
                 Some(DeadOwnerAction::ClearSensitive)
@@ -1641,12 +1915,18 @@ impl KylverState {
                 } else if snapshot_in_flight {
                     self.clipboard_persistence.pending_promotion_generation = Some(generation);
                 } else {
+                    let _ = self.clipboard_persistence.bump_generation();
+                    self.clipboard_persistence.pending_promotion_generation = None;
+                    self.clipboard_persistence.clear_and_zero();
                     self.clipboard_persistence.active_owner = ActiveClipboardOwner::None;
                     self.clear_dead_client_clipboard();
                     changed = true;
                 }
             }
-            Some(DeadOwnerAction::ClearSensitive) => {
+            Some(DeadOwnerAction::ClearExplicitlyDestroyed | DeadOwnerAction::ClearSensitive) => {
+                let _ = self.clipboard_persistence.bump_generation();
+                self.clipboard_persistence.pending_snapshot = None;
+                self.clipboard_persistence.pending_promotion_generation = None;
                 self.clipboard_persistence.clear_and_zero();
                 self.clipboard_persistence.active_source_sensitive = false;
                 self.clipboard_persistence.active_owner = ActiveClipboardOwner::None;
@@ -1656,10 +1936,27 @@ impl KylverState {
             None => {}
         }
 
+        // 6. Check primary-selection owning client and source liveness. Primary selection is never
+        //    persisted across exit, so any owner disconnect or explicit source destruction clears
+        //    it immediately across `zwp_primary_selection_v1`, data-control watchers, and XWayland.
+        if self
+            .clipboard_persistence
+            .active_primary_owner
+            .as_ref()
+            .is_some_and(ClipboardOwnerLiveness::is_dead)
+        {
+            self.clipboard_persistence.active_primary_owner = None;
+            self.clear_dead_client_primary_selection();
+            changed = true;
+        }
+
         changed
     }
 
     fn clear_dead_client_clipboard(&mut self) {
+        if current_data_device_selection_userdata(&self.seat).is_some() {
+            return;
+        }
         clear_data_device_selection(&self.display_handle, &self.seat);
         if let Some(xwm) = self.xwm.as_mut()
             && let Err(err) = xwm.new_selection(SelectionTarget::Clipboard, None)
@@ -1671,10 +1968,26 @@ impl KylverState {
         }
     }
 
+    fn clear_dead_client_primary_selection(&mut self) {
+        if current_primary_selection_userdata(&self.seat).is_some() {
+            return;
+        }
+        clear_primary_selection(&self.display_handle, &self.seat);
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(err) = xwm.new_selection(SelectionTarget::Primary, None)
+        {
+            debug!(
+                error = %err,
+                "failed to clear X11 primary selection after owning Wayland source died"
+            );
+        }
+    }
+
     fn start_eager_snapshot(&mut self, pending: PendingSnapshotRequest) {
         if self.clipboard_persistence.active_source_sensitive
             || pending.generation != self.clipboard_persistence.generation
             || current_data_device_selection_userdata(&self.seat).is_some()
+            || self.clipboard_persistence.is_active_clipboard_owner_dead()
         {
             self.clipboard_persistence
                 .clear_snapshot_in_flight(pending.generation);
@@ -2193,6 +2506,9 @@ mod tests {
         current_selection: Option<ExtDataControlOfferV1>,
         selection_events: usize,
         cleared_events: usize,
+        current_primary_selection: Option<ExtDataControlOfferV1>,
+        primary_selection_events: usize,
+        primary_cleared_events: usize,
         source_payloads: HashMap<String, Vec<u8>>,
         send_requests: usize,
         defer_send_fds: bool,
@@ -2258,6 +2574,13 @@ mod tests {
                         state.cleared_events += 1;
                     }
                     state.current_selection = id;
+                }
+                ext_data_control_device_v1::Event::PrimarySelection { id } => {
+                    state.primary_selection_events += 1;
+                    if id.is_none() {
+                        state.primary_cleared_events += 1;
+                    }
+                    state.current_primary_selection = id;
                 }
                 _ => {}
             }
@@ -3534,5 +3857,239 @@ mod tests {
             b"normal-after-unlock".to_vec()
         )]));
         assert!(!state.clipboard_persistence.is_active_source_sensitive());
+    }
+
+    #[test]
+    fn ext_data_control_live_source_destroy_clears_selection_without_resurrecting() {
+        let (mut display, mut state) = new_test_compositor();
+        let mut owner = ExtHarness::connect(&mut display, ClientState::default());
+        let mut watcher = ExtHarness::connect(&mut display, ClientState::default());
+        pump_pair(&mut display, &mut state, &mut [&mut owner, &mut watcher], 4);
+
+        owner.state.device = Some(
+            owner
+                .state
+                .manager
+                .as_ref()
+                .expect("owner manager")
+                .get_data_device(
+                    owner.state.seat.as_ref().expect("owner seat"),
+                    &owner.qh,
+                    (),
+                ),
+        );
+        watcher.state.device = Some(
+            watcher
+                .state
+                .manager
+                .as_ref()
+                .expect("watcher manager")
+                .get_data_device(
+                    watcher.state.seat.as_ref().expect("watcher seat"),
+                    &watcher.qh,
+                    (),
+                ),
+        );
+        pump_pair(&mut display, &mut state, &mut [&mut owner, &mut watcher], 4);
+
+        // Owner sets a non-sensitive selection and answers eager snapshot.
+        owner
+            .state
+            .source_payloads
+            .insert("text/plain".to_owned(), b"explicit-destroy-test".to_vec());
+        let src = owner
+            .state
+            .manager
+            .as_ref()
+            .expect("owner manager")
+            .create_data_source(&owner.qh, ());
+        src.offer("text/plain".to_owned());
+        owner
+            .state
+            .device
+            .as_ref()
+            .expect("owner device")
+            .set_selection(Some(&src));
+
+        for _ in 0..20 {
+            pump_pair(&mut display, &mut state, &mut [&mut owner, &mut watcher], 1);
+            if state.clipboard_persistence.cached_bytes() == b"explicit-destroy-test".len() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(watcher.state.current_selection.is_some());
+        assert_eq!(
+            state.clipboard_persistence.cached_bytes(),
+            b"explicit-destroy-test".len()
+        );
+
+        // Still-connected owner explicitly destroys its source: compositor MUST immediately clear
+        // the selection and cache rather than promoting/resurrecting a destroyed source.
+        src.destroy();
+        pump_pair(&mut display, &mut state, &mut [&mut owner, &mut watcher], 4);
+        assert!(
+            watcher.state.current_selection.is_none(),
+            "destroying active source while connected must send selection(None) to watchers"
+        );
+        assert!(
+            current_data_device_selection_userdata(&state.seat).is_none(),
+            "explicit source destroy while connected must not promote CompositorPersisted"
+        );
+        assert_eq!(state.clipboard_persistence.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn ext_data_control_primary_selection_clears_on_disconnect_and_destroy_and_respects_takeover() {
+        use smithay::wayland::selection::primary_selection::set_primary_selection;
+
+        let (mut display, mut state) = new_test_compositor();
+        let mut owner_a = ExtHarness::connect(&mut display, ClientState::default());
+        let mut owner_b = ExtHarness::connect(&mut display, ClientState::default());
+        let mut watcher = ExtHarness::connect(&mut display, ClientState::default());
+        pump_pair(
+            &mut display,
+            &mut state,
+            &mut [&mut owner_a, &mut owner_b, &mut watcher],
+            4,
+        );
+
+        for client in [&mut owner_a, &mut owner_b, &mut watcher] {
+            client.state.device = Some(
+                client
+                    .state
+                    .manager
+                    .as_ref()
+                    .expect("manager")
+                    .get_data_device(client.state.seat.as_ref().expect("seat"), &client.qh, ()),
+            );
+        }
+        pump_pair(
+            &mut display,
+            &mut state,
+            &mut [&mut owner_a, &mut owner_b, &mut watcher],
+            4,
+        );
+
+        // 1. Live owner_a sets primary selection, then explicitly destroys its source -> cleared!
+        let src_a1 = owner_a
+            .state
+            .manager
+            .as_ref()
+            .expect("owner_a manager")
+            .create_data_source(&owner_a.qh, ());
+        src_a1.offer("text/plain".to_owned());
+        owner_a
+            .state
+            .device
+            .as_ref()
+            .expect("owner_a device")
+            .set_primary_selection(Some(&src_a1));
+        pump_pair(
+            &mut display,
+            &mut state,
+            &mut [&mut owner_a, &mut owner_b, &mut watcher],
+            4,
+        );
+        assert!(watcher.state.current_primary_selection.is_some());
+
+        src_a1.destroy();
+        pump_pair(
+            &mut display,
+            &mut state,
+            &mut [&mut owner_a, &mut owner_b, &mut watcher],
+            4,
+        );
+        assert!(
+            watcher.state.current_primary_selection.is_none(),
+            "destroying active primary source must immediately emit primary_selection(None)"
+        );
+
+        // 2. owner_a sets primary selection again, then disconnects -> cleared!
+        let src_a2 = owner_a
+            .state
+            .manager
+            .as_ref()
+            .expect("owner_a manager")
+            .create_data_source(&owner_a.qh, ());
+        src_a2.offer("text/plain".to_owned());
+        owner_a
+            .state
+            .device
+            .as_ref()
+            .expect("owner_a device")
+            .set_primary_selection(Some(&src_a2));
+        pump_pair(
+            &mut display,
+            &mut state,
+            &mut [&mut owner_a, &mut owner_b, &mut watcher],
+            4,
+        );
+        assert!(watcher.state.current_primary_selection.is_some());
+
+        drop(src_a2);
+        drop(owner_a);
+        pump_pair(
+            &mut display,
+            &mut state,
+            &mut [&mut owner_b, &mut watcher],
+            4,
+        );
+        assert!(
+            watcher.state.current_primary_selection.is_none(),
+            "disconnecting primary selection owner must immediately emit primary_selection(None)"
+        );
+
+        // 3. owner_b sets primary selection, then server-side/external selection takes over,
+        //    then owner_b disconnects -> server-side selection MUST NOT be cleared!
+        let src_b = owner_b
+            .state
+            .manager
+            .as_ref()
+            .expect("owner_b manager")
+            .create_data_source(&owner_b.qh, ());
+        src_b.offer("text/plain".to_owned());
+        owner_b
+            .state
+            .device
+            .as_ref()
+            .expect("owner_b device")
+            .set_primary_selection(Some(&src_b));
+        pump_pair(
+            &mut display,
+            &mut state,
+            &mut [&mut owner_b, &mut watcher],
+            4,
+        );
+        assert!(watcher.state.current_primary_selection.is_some());
+
+        state
+            .clipboard_persistence
+            .on_external_primary_selection_taken_over();
+        set_primary_selection(
+            &state.display_handle,
+            &state.seat,
+            vec!["text/plain".to_owned()],
+            SelectionOrigin::CompositorPersisted(999),
+        );
+        pump_pair(
+            &mut display,
+            &mut state,
+            &mut [&mut owner_b, &mut watcher],
+            4,
+        );
+        assert!(watcher.state.current_primary_selection.is_some());
+
+        drop(src_b);
+        drop(owner_b);
+        pump_pair(&mut display, &mut state, &mut [&mut watcher], 4);
+        assert!(
+            watcher.state.current_primary_selection.is_some(),
+            "disconnecting superseded primary owner must not clear external/server-side primary selection"
+        );
+        assert_eq!(
+            current_primary_selection_userdata(&state.seat).as_deref(),
+            Some(&SelectionOrigin::CompositorPersisted(999))
+        );
     }
 }

@@ -3163,7 +3163,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 || rt.state.rune_surfaces.any_wants_next_frame()
                 || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
                 || !rt.pending_release_syncs.is_empty()
-                || has_pending_wgpu_drain;
+                || has_pending_wgpu_drain
+                || rt.state.clipboard_persistence.has_pending_async_work();
             let base_timeout = if !rt.session_active || !any_active_output {
                 if has_async_wait {
                     Duration::from_millis(16)

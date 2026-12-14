@@ -1199,6 +1199,8 @@ impl XwmHandler for KylverState {
                 );
             }
             SelectionTarget::Primary => {
+                self.clipboard_persistence
+                    .on_external_primary_selection_taken_over();
                 set_primary_selection(
                     &self.display_handle,
                     &self.seat,
@@ -1216,6 +1218,7 @@ impl XwmHandler for KylverState {
                     .is_some_and(|ud| *ud == SelectionOrigin::XWayland(xwm));
                 if owns {
                     clear_data_device_selection(&self.display_handle, &self.seat);
+                    self.clipboard_persistence.on_external_selection_cleared();
                 }
             }
             SelectionTarget::Primary => {
@@ -1228,8 +1231,19 @@ impl XwmHandler for KylverState {
         }
     }
 
-    fn disconnected(&mut self, _xwm: XwmId) {
+    fn disconnected(&mut self, xwm: XwmId) {
         warn!("X11Wm disconnected from XWayland");
+        if current_data_device_selection_userdata(&self.seat)
+            .is_some_and(|ud| *ud == SelectionOrigin::XWayland(xwm))
+        {
+            clear_data_device_selection(&self.display_handle, &self.seat);
+            self.clipboard_persistence.on_external_selection_cleared();
+        }
+        if current_primary_selection_userdata(&self.seat)
+            .is_some_and(|ud| *ud == SelectionOrigin::XWayland(xwm))
+        {
+            clear_primary_selection(&self.display_handle, &self.seat);
+        }
         self.xwm = None;
         self.xwayland_display = None;
         self.xwayland_client = None;
