@@ -519,16 +519,34 @@ impl SinglePixelTextureCache {
         ctx: &VulkanHostContext,
         rgba: [u8; 4],
     ) -> Result<&ImportedClientTexture, GpuError> {
+        self.get_or_create_with_evicted(ctx, rgba)
+            .map(|(tex, _evicted)| tex)
+    }
+
+    /// Like [`Self::get_or_create`], additionally returning the evicted `[u8; 4]` color key when
+    /// inserting a new color displaced the oldest cached entry so downstream bind-group caches
+    /// (such as [`crate::SceneCompositor`]) can evict the stale bind group immediately.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()` is `true`.
+    pub fn get_or_create_with_evicted(
+        &mut self,
+        ctx: &VulkanHostContext,
+        rgba: [u8; 4],
+    ) -> Result<(&ImportedClientTexture, Option<[u8; 4]>), GpuError> {
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
         }
 
+        let mut evicted = None;
         if !self.entries.contains_key(&rgba) {
             while self.entries.len() >= self.max_entries {
                 let Some(oldest) = self.insertion_order.pop_front() else {
                     break;
                 };
-                self.entries.remove(&oldest);
+                if self.entries.remove(&oldest).is_some() {
+                    evicted = Some(oldest);
+                }
             }
 
             let tex = create_single_pixel_texture(ctx, rgba, self.next_generation);
@@ -537,9 +555,10 @@ impl SinglePixelTextureCache {
             self.insertion_order.push_back(rgba);
         }
 
-        self.entries.get(&rgba).ok_or_else(|| {
+        let tex = self.entries.get(&rgba).ok_or_else(|| {
             GpuError::DmabufImport("single-pixel texture missing after insertion".to_owned())
-        })
+        })?;
+        Ok((tex, evicted))
     }
 
     /// Returns a cached 1×1 texture for `rgba`, if present.
@@ -3223,5 +3242,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             planes_are_disjoint(&distinct_objects).expect("distinct memfds"),
             "distinct kernel buffers must be classified as disjoint"
         );
+    }
+
+    #[test]
+    fn single_pixel_cache_get_or_create_with_evicted_reports_displaced_color() {
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut cache = SinglePixelTextureCache::with_capacity(2);
+
+        let (_, evicted_0) = cache
+            .get_or_create_with_evicted(&ctx, [1, 2, 3, 255])
+            .expect("insert color 0");
+        assert_eq!(evicted_0, None);
+        let (_, evicted_1) = cache
+            .get_or_create_with_evicted(&ctx, [4, 5, 6, 255])
+            .expect("insert color 1");
+        assert_eq!(evicted_1, None);
+        // Cache hit must not evict.
+        let (_, evicted_hit) = cache
+            .get_or_create_with_evicted(&ctx, [1, 2, 3, 255])
+            .expect("hit color 0");
+        assert_eq!(evicted_hit, None);
+        // Third distinct color must displace oldest `[1, 2, 3, 255]`.
+        let (_, evicted_2) = cache
+            .get_or_create_with_evicted(&ctx, [7, 8, 9, 255])
+            .expect("insert color 2");
+        assert_eq!(evicted_2, Some([1, 2, 3, 255]));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get([1, 2, 3, 255]).is_none());
+        assert!(cache.get([7, 8, 9, 255]).is_some());
     }
 }

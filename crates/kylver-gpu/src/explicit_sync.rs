@@ -102,6 +102,17 @@ pub struct SyncPoolStats {
     pub max_pool_size: usize,
 }
 
+/// Outcome returned by [`ExplicitSyncPool::reclaim_completed_with_report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReclaimReport {
+    /// Number of healthy `VkSemaphore`s returned to the idle pool.
+    pub reclaimed_semaphores: usize,
+    /// Number of completed in-flight batches retired (including auxiliary fence-only batches).
+    pub retired_batches: usize,
+    /// Whether non-blocking `wgpu::Device::poll(wgpu::PollType::Poll)` ran during this call.
+    pub polled_wgpu: bool,
+}
+
 /// Classification of the raw file descriptor returned by `vkGetSemaphoreFdKHR` or
 /// `vkGetFenceFdKHR` with `VK_EXTERNAL_*_HANDLE_TYPE_SYNC_FD_BIT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1144,6 +1155,13 @@ impl ExplicitSyncPool {
         }
     }
 
+    /// Returns the number of tracked in-flight submission batches (including auxiliary
+    /// fence-only batches) currently awaiting completion.
+    #[must_use]
+    pub fn in_flight_batch_count(&self) -> usize {
+        self.tracker.in_flight_batches.len()
+    }
+
     /// Imports a client acquire `SYNC_FD` (obtained from `linux-drm-syncobj-v1` or
     /// `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`) into a pooled binary `VkSemaphore`.
     ///
@@ -1741,6 +1759,12 @@ impl ExplicitSyncPool {
     /// Non-blockingly polls GPU completion and moves completed in-flight semaphores (and fences)
     /// back into the idle pool.
     ///
+    /// Also drives one non-blocking `wgpu::Device::poll(wgpu::PollType::Poll)` whenever
+    /// `!ctx.gpu_lost()` — even when no [`BatchCompletion::WgpuSubmission`] batches are currently
+    /// tracked (for example when `VulkanFence` / `ExportedFencePair` is active or after surfaces
+    /// and panels close with 0 in-flight explicit-sync batches) — so `wgpu-core` continuously
+    /// retires completed submissions and frees deferred GPU resource drops without stalling VSync.
+    ///
     /// Semaphores that could not be reset after signaling (for example after a failed
     /// `vkGetSemaphoreFdKHR`) are destroyed and vacated on completion rather than returned to the
     /// idle pool.
@@ -1748,13 +1772,44 @@ impl ExplicitSyncPool {
     /// Never calls `vkQueueWaitIdle` or blocks waiting for GPU work. Returns the number of
     /// healthy semaphores reclaimed into the idle pool.
     pub fn reclaim_completed(&mut self, ctx: &VulkanHostContext) -> usize {
+        self.reclaim_completed_with_report(ctx).reclaimed_semaphores
+    }
+
+    /// Like [`Self::reclaim_completed`], returning a [`ReclaimReport`] detailing how many
+    /// semaphores and batches were retired and whether non-blocking
+    /// `wgpu::Device::poll(wgpu::PollType::Poll)` executed (allowing callers such as DRM render
+    /// ticks to avoid redundant double-polling in the same frame).
+    pub fn reclaim_completed_with_report(&mut self, ctx: &VulkanHostContext) -> ReclaimReport {
+        let gpu_lost = ctx.gpu_lost();
+
+        // Always execute one non-blocking `wgpu::Device::poll(PollType::Poll)` when the device is
+        // live so `wgpu-core` retires completed submissions and frees deferred resource drops even
+        // when `in_flight_batches` is empty or only contains `VulkanFence` / `ExportedFencePair`.
+        let (polled_wgpu, queue_empty) = if gpu_lost {
+            (false, false)
+        } else {
+            let empty = match ctx.device().poll(wgpu::PollType::Poll) {
+                Ok(wgpu::PollStatus::QueueEmpty) => true,
+                Ok(_) => false,
+                Err(err) => {
+                    warn!(error = %err, "non-blocking wgpu poll failed during explicit sync reclaim");
+                    false
+                }
+            };
+            (true, empty)
+        };
+
         if self.tracker.in_flight_batches.is_empty() {
-            return 0;
+            return ReclaimReport {
+                reclaimed_semaphores: 0,
+                retired_batches: 0,
+                polled_wgpu,
+            };
         }
 
         // Retry attaching a companion completion fence to any unfenced exported fence so it can
         // complete non-blockingly without relying on `wgpu::PollStatus::QueueEmpty`.
-        if !ctx.gpu_lost()
+        if !gpu_lost
             && let Some(interop) = ctx.interop()
             && let Some(backend) = self.backend.as_mut()
         {
@@ -1789,25 +1844,6 @@ impl ExplicitSyncPool {
             }
         }
 
-        let needs_wgpu_poll = self
-            .tracker
-            .in_flight_batches
-            .iter()
-            .any(|batch| matches!(batch.completion, BatchCompletion::WgpuSubmission(_)));
-
-        let queue_empty = if needs_wgpu_poll {
-            match ctx.device().poll(wgpu::PollType::Poll) {
-                Ok(wgpu::PollStatus::QueueEmpty) => true,
-                Ok(_) => false,
-                Err(err) => {
-                    warn!(error = %err, "non-blocking wgpu poll failed during explicit sync reclaim");
-                    false
-                }
-            }
-        } else {
-            false
-        };
-
         let backend_ref = self.backend.as_ref();
         let outcome = self.tracker.reclaim_where(|completion| match completion {
             BatchCompletion::Immediate => true,
@@ -1821,11 +1857,15 @@ impl ExplicitSyncPool {
             BatchCompletion::WgpuSubmission(submission_idx) => {
                 if queue_empty {
                     true
+                } else if gpu_lost {
+                    false
                 } else {
                     poll_wgpu_submission_nonblocking(ctx.device(), submission_idx)
                 }
             }
         });
+
+        let retired_batches = outcome.completions.len();
 
         if let Some(backend) = self.backend.as_mut() {
             for slot_idx in outcome.vacated_slot_indices {
@@ -1856,7 +1896,11 @@ impl ExplicitSyncPool {
             }
         }
 
-        outcome.reclaimed_to_idle
+        ReclaimReport {
+            reclaimed_semaphores: outcome.reclaimed_to_idle,
+            retired_batches,
+            polled_wgpu,
+        }
     }
 
     /// Tears down stale Vulkan semaphores and fences without blocking on in-flight GPU work in
@@ -3017,5 +3061,160 @@ mod tests {
                 timeout: None,
             })
             .expect("queue submit after pool destroy must succeed");
+    }
+
+    #[test]
+    fn reclaim_completed_with_report_always_polls_wgpu_even_without_wgpu_submission_batches() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut pool = ExplicitSyncPool::new(&ctx);
+        assert_eq!(pool.in_flight_batch_count(), 0);
+
+        // 1. With 0 in-flight explicit-sync batches, submit real wgpu work + schedule a
+        //    `map_async` callback that ONLY fires when `wgpu::Device::poll(PollType::Poll)` runs.
+        let staging = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kylver-test-wgpu-poll-maintenance-staging"),
+            size: 64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-wgpu-poll-maintenance-enc"),
+            });
+        let _sub = ctx.queue().submit([enc.finish()]);
+
+        let mapped = Arc::new(AtomicBool::new(false));
+        let mapped_cb = Arc::clone(&mapped);
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                if res.is_ok() {
+                    mapped_cb.store(true, Ordering::Release);
+                }
+            });
+
+        let mut polled_any = false;
+        for _ in 0..200 {
+            let report = pool.reclaim_completed_with_report(&ctx);
+            assert!(
+                report.polled_wgpu,
+                "reclaim_completed_with_report must poll wgpu even with 0 in-flight batches"
+            );
+            assert_eq!(report.reclaimed_semaphores, 0);
+            assert_eq!(report.retired_batches, 0);
+            polled_any = true;
+            if mapped.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(polled_any);
+        assert!(
+            mapped.load(Ordering::Acquire),
+            "non-blocking wgpu poll via reclaim_completed_with_report must retire completed submissions and fire deferred callbacks"
+        );
+        staging.unmap();
+        drop(staging);
+
+        // 2. Even with a non-WgpuSubmission batch tracked (`VulkanFence` / `Immediate`),
+        //    `reclaim_completed_with_report` must STILL run non-blocking `wgpu::Device::poll`.
+        pool.tracker
+            .push_auxiliary_batch(super::BatchCompletion::Immediate);
+        assert_eq!(pool.in_flight_batch_count(), 1);
+        let report_aux = pool.reclaim_completed_with_report(&ctx);
+        assert!(
+            report_aux.polled_wgpu,
+            "reclaim_completed_with_report must poll wgpu when non-WgpuSubmission batches are active"
+        );
+        assert_eq!(report_aux.retired_batches, 1);
+        assert_eq!(pool.in_flight_batch_count(), 0);
+
+        // 3. When `ctx.gpu_lost()` is true, `reclaim_completed_with_report` must skip polling the
+        //    lost wgpu device and report `polled_wgpu = false`.
+        ctx.mark_lost();
+        let report_lost = pool.reclaim_completed_with_report(&ctx);
+        assert!(!report_lost.polled_wgpu);
+        assert_eq!(report_lost.reclaimed_semaphores, 0);
+        assert_eq!(report_lost.retired_batches, 0);
+    }
+
+    #[test]
+    fn reclaim_completed_with_report_polls_wgpu_with_vulkan_fence_and_exported_fence_batches() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut pool = ExplicitSyncPool::with_max_pool_size(&ctx, 4);
+
+        // Exercise real VulkanFence + ExportedFencePair batches when hardware explicit sync is
+        // available, verifying wgpu callbacks still complete via `reclaim_completed_with_report`
+        // even with zero `WgpuSubmission` batches in `in_flight_batches`.
+        if pool.is_explicit() {
+            let rel = pool.prepare_release_sync().expect("prepare release sync");
+            let fd = pool
+                .submit_wait_and_signal_batch(&ctx, &[], Some(&rel))
+                .expect("submit VulkanFence batch");
+            drop(fd);
+            if pool.supports_fence_sync_fd_export() {
+                let fence_fd = pool
+                    .export_fence_sync_fd(&ctx)
+                    .expect("submit ExportedFencePair batch");
+                drop(fence_fd);
+            }
+            assert!(
+                pool.in_flight_batch_count() >= 1,
+                "explicit sync pool must track VulkanFence / ExportedFencePair batch"
+            );
+        }
+
+        let staging = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kylver-test-vk-fence-wgpu-poll-staging"),
+            size: 64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-vk-fence-wgpu-poll-enc"),
+            });
+        let _sub = ctx.queue().submit([enc.finish()]);
+
+        let mapped = Arc::new(AtomicBool::new(false));
+        let mapped_cb = Arc::clone(&mapped);
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                if res.is_ok() {
+                    mapped_cb.store(true, Ordering::Release);
+                }
+            });
+
+        for _ in 0..200 {
+            let report = pool.reclaim_completed_with_report(&ctx);
+            assert!(report.polled_wgpu);
+            if mapped.load(Ordering::Acquire) && pool.in_flight_batch_count() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        assert!(
+            mapped.load(Ordering::Acquire),
+            "wgpu maintenance poll must complete even when only VulkanFence/ExportedFencePair batches are active"
+        );
+        assert_eq!(pool.in_flight_batch_count(), 0);
+        assert_eq!(pool.stats().in_flight_semaphores, 0);
+        staging.unmap();
+        drop(staging);
+        pool.destroy();
     }
 }

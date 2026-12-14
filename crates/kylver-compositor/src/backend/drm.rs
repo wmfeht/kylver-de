@@ -34,7 +34,7 @@ use kylver_gpu::{
     ExportedDmabuf, GpuError, HardwareCursorCandidate, HardwareCursorCaps, MAX_DMABUF_PLANES,
     MemfdPanelHost, MemfdPanelSurface, MultiPlaneScanoutDecision, OutputScanoutCaps,
     OutputTransform, OverlayBlocker, OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps,
-    OverlayPromotionCandidate, PanelId, PanelTargetMode, ScanoutCandidateSurface,
+    OverlayPromotionCandidate, PanelId, PanelTargetMode, ReclaimReport, ScanoutCandidateSurface,
     ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutFormatModifier, ScanoutSwapchain,
     SceneTextureKey, TearingPolicy, VulkanHostContext, copy_packed_pixels_to_strided,
     encode_scanout_release, evaluate_hardware_cursor, evaluate_multi_plane_scanout,
@@ -2029,6 +2029,78 @@ impl DrmOutputSlot {
     }
 }
 
+/// Tracks per-turn non-blocking `wgpu::Device::poll(wgpu::PollType::Poll)` maintenance state on
+/// the DRM backend so completed submissions and deferred GPU resource drops are always reclaimed
+/// promptly (including across VBlank → idle transitions and when `VulkanFence` /
+/// `ExportedFencePair` or zero explicit-sync batches are active) while never double-polling in
+/// the same event-loop turn.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DrmWgpuMaintenance {
+    dirty: bool,
+    polled_this_turn: bool,
+    poll_count: u64,
+}
+
+impl DrmWgpuMaintenance {
+    const fn new() -> Self {
+        Self {
+            dirty: false,
+            polled_this_turn: false,
+            poll_count: 0,
+        }
+    }
+
+    fn begin_turn(&mut self) {
+        self.polled_this_turn = false;
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    const fn should_poll_post_turn(&self, has_in_flight_batches: bool) -> bool {
+        !self.polled_this_turn && (self.dirty || has_in_flight_batches)
+    }
+
+    fn record_poll(&mut self, still_has_in_flight_batches: bool) {
+        self.dirty = still_has_in_flight_batches;
+        self.polled_this_turn = true;
+        self.poll_count = self.poll_count.saturating_add(1);
+    }
+
+    fn reset(&mut self) {
+        self.dirty = false;
+        self.polled_this_turn = false;
+    }
+
+    /// Reclaims completed explicit-sync batches and guarantees one non-blocking
+    /// `wgpu::Device::poll(wgpu::PollType::Poll)` when `!ctx.gpu_lost()`, without double-polling.
+    fn run_poll(
+        &mut self,
+        ctx: &VulkanHostContext,
+        explicit_sync: &mut ExplicitSyncPool,
+    ) -> ReclaimReport {
+        let mut report = explicit_sync.reclaim_completed_with_report(ctx);
+        if !report.polled_wgpu && !ctx.gpu_lost() {
+            let _ = ctx.device().poll(wgpu::PollType::Poll);
+            report.polled_wgpu = true;
+        }
+        if report.polled_wgpu {
+            self.record_poll(explicit_sync.in_flight_batch_count() > 0);
+        }
+        report
+    }
+
+    #[cfg(test)]
+    const fn poll_count(&self) -> u64 {
+        self.poll_count
+    }
+}
+
 struct DrmRuntime {
     state: KylverState,
     display_handle: DisplayHandle,
@@ -2049,6 +2121,7 @@ struct DrmRuntime {
     outputs: BTreeMap<OutputId, DrmOutputSlot>,
     explicit_sync: ExplicitSyncPool,
     pending_release_syncs: PendingReleaseSyncQueue,
+    wgpu_maintenance: DrmWgpuMaintenance,
     scene: StageBSceneHost,
     panel_host: MemfdPanelHost,
     exporter: GbmFramebufferExporter<DrmDeviceFd>,
@@ -2691,6 +2764,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     send_visible_frame_callbacks_for_output(&rt.state, output_id, mirror_source);
                     flush_overlay_frame_dones(&rt.state, overlay_dones);
                     flush_panel_frame_dones_for_output(&mut rt.state, output_id);
+                    rt.wgpu_maintenance.mark_dirty();
                 }
                 sync_drm_locked_frame_submitted(rt);
                 if rt.locked_frame_submitted
@@ -2914,6 +2988,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         outputs,
         explicit_sync,
         pending_release_syncs: PendingReleaseSyncQueue::new(),
+        wgpu_maintenance: DrmWgpuMaintenance::new(),
         scene,
         panel_host,
         exporter,
@@ -2951,6 +3026,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
     let loop_result: anyhow::Result<()> = (|| {
         while !rt.state.should_quit {
+            rt.wgpu_maintenance.begin_turn();
+
             let global_scene_work = animating
                 || rt.scene.has_active_crossfades()
                 || rt.scene.has_active_wallpaper_animation()
@@ -2984,10 +3061,13 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 }
             }
 
+            let has_pending_wgpu_drain = !any_vblank_pending
+                && (rt.explicit_sync.in_flight_batch_count() > 0 || rt.wgpu_maintenance.is_dirty());
             let has_async_wait = rt.state.shell.any_wants_next_frame()
                 || rt.state.rune_surfaces.any_wants_next_frame()
                 || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
-                || !rt.pending_release_syncs.is_empty();
+                || !rt.pending_release_syncs.is_empty()
+                || has_pending_wgpu_drain;
             let base_timeout = if !rt.session_active || !any_active_output {
                 if has_async_wait {
                     Duration::from_millis(16)
@@ -3184,6 +3264,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         rt.panel_host.context_generation(),
                         &mut rt.state,
                     );
+                    if deco_updated {
+                        rt.wgpu_maintenance.mark_dirty();
+                    }
                     let wallpaper_updated = rt.scene.sync_wallpaper(&rt.state);
                     let rune_pending = rt.state.rune_surfaces.has_pending_commits();
                     let shell_pending = rt.state.shell.has_pending_commits();
@@ -3217,9 +3300,13 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             render_drm_output_frame(&mut rt, output_id);
                         }
                         rt.panel_host.advance_frame();
-                        let _ = rt
+                        if rt
                             .panel_host
-                            .reclaim_idle_renderers(PANEL_RENDERER_IDLE_RECLAIM_FRAMES);
+                            .reclaim_idle_renderers(PANEL_RENDERER_IDLE_RECLAIM_FRAMES)
+                            > 0
+                        {
+                            rt.wgpu_maintenance.mark_dirty();
+                        }
                         sync_drm_locked_frame_submitted(&mut rt);
                         if rt.locked_frame_submitted
                             && matches!(
@@ -3248,6 +3335,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             None,
                             !any_hw_cursor_active,
                         );
+                        rt.wgpu_maintenance.mark_dirty();
                     }
                 }
 
@@ -3307,6 +3395,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.state.shell.flush_frame_dones();
                 rt.state.rune_surfaces.flush_frame_dones();
             }
+
+            let _ = flush_drm_wgpu_maintenance_if_needed(&mut rt);
 
             display
                 .flush_clients()
@@ -5267,21 +5357,24 @@ fn flush_panel_frame_dones_for_output(state: &mut KylverState, _output_id: Outpu
     state.rune_surfaces.flush_frame_dones();
 }
 
-/// Shared per-tick maintenance executed once before rendering any ready DRM output slots.
-fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
-    if rt.panel_host.gpu_lost() {
-        recover_drm_gpu_lost(rt);
-    }
-
-    let _ = rt.explicit_sync.reclaim_completed(rt.panel_host.context());
-    let _ = rt.pending_release_syncs.poll_completed();
-    signal_inactive_workspace_explicit_sync_points(&rt.state);
+/// Evicts destroyed Wayland client buffers, dead client framebuffers, and removed shell/rune
+/// panels from DRM and Stage B GPU caches. Returns `true` if any GPU-backed cache entry was
+/// removed so deferred `wgpu-core` drops are reclaimed promptly.
+fn drain_drm_evictions(rt: &mut DrmRuntime) -> bool {
+    let mut evicted_any = false;
 
     let evicted = rt.state.take_evicted_client_buffers();
-    rt.scene.evict_client_buffers(&evicted);
-    rt.client_fb_cache.evict(&evicted);
+    if !evicted.is_empty() {
+        rt.scene.evict_client_buffers(&evicted);
+        rt.client_fb_cache.evict(&evicted);
+        evicted_any = true;
+    }
+
     let dead_ids = rt.client_fb_cache.prune_dead();
-    rt.scene.evict_client_buffers(&dead_ids);
+    if !dead_ids.is_empty() {
+        rt.scene.evict_client_buffers(&dead_ids);
+        evicted_any = true;
+    }
 
     for removed_id in rt
         .state
@@ -5296,10 +5389,56 @@ fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
             .compositor
             .evict_texture(SceneTextureKey::ShellPanel(removed_id));
         rt.overlay_fb_cache.remove(&removed_id);
+        evicted_any = true;
     }
-    sync_all_hw_cursors(rt);
+
     rt.overlay_fb_cache
         .retain(|panel_id, _| rt.panel_host.panel(*panel_id).is_some());
+
+    evicted_any
+}
+
+/// Runs one non-blocking `wgpu` + explicit-sync maintenance pass (reclaiming completed semaphores,
+/// Vulkan fences, `wgpu-core` submission trackers, deferred GPU drops, and client release syncs)
+/// without blocking VSync or double-polling.
+fn maintain_drm_wgpu_and_sync(rt: &mut DrmRuntime) -> ReclaimReport {
+    let report = rt
+        .wgpu_maintenance
+        .run_poll(rt.panel_host.context(), &mut rt.explicit_sync);
+    let _ = rt.pending_release_syncs.poll_completed();
+    report
+}
+
+/// Flushes deferred `wgpu` maintenance at the end of a DRM event-loop turn when VBlank completed,
+/// GPU resources were evicted while idle, or explicit-sync batches remain in flight and
+/// [`prepare_drm_render_tick`] did not already poll this turn.
+fn flush_drm_wgpu_maintenance_if_needed(rt: &mut DrmRuntime) -> Option<ReclaimReport> {
+    if drain_drm_evictions(rt) {
+        rt.wgpu_maintenance.mark_dirty();
+    }
+    if rt
+        .wgpu_maintenance
+        .should_poll_post_turn(rt.explicit_sync.in_flight_batch_count() > 0)
+    {
+        Some(maintain_drm_wgpu_and_sync(rt))
+    } else {
+        None
+    }
+}
+
+/// Shared per-tick maintenance executed once before rendering any ready DRM output slots.
+fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
+    if rt.panel_host.gpu_lost() {
+        recover_drm_gpu_lost(rt);
+    }
+
+    // Evict destroyed client buffers and closed panels BEFORE running the tick's single
+    // non-blocking `wgpu::Device::poll(PollType::Poll)` so deferred `wgpu-core` drops are
+    // reclaimed immediately on the same tick.
+    let _ = drain_drm_evictions(rt);
+    let _ = maintain_drm_wgpu_and_sync(rt);
+    signal_inactive_workspace_explicit_sync_points(&rt.state);
+    sync_all_hw_cursors(rt);
 }
 
 fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
@@ -6122,6 +6261,7 @@ fn render_composited_dmabuf_frame_for_slot(
         },
     );
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
+    rt.wgpu_maintenance.mark_dirty();
     if let Err(err) = render_res {
         return Err(match err {
             GpuError::DeviceLost => {
@@ -6527,6 +6667,7 @@ fn render_composited_cpu_fallback_frame_for_slot(
     slot.first_frame = false;
     slot.locked_frame_pending = rt.state.is_session_lock_secure();
     slot.needs_redraw = cursor_failed;
+    rt.wgpu_maintenance.mark_dirty();
     Ok(())
 }
 
@@ -6559,6 +6700,7 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     }
 
     rt.explicit_sync = ExplicitSyncPool::new(rt.panel_host.context());
+    rt.wgpu_maintenance.reset();
     let primary_formats = rt.primary_plane_formats_for_dmabuf();
     let _ = rt.state.init_dmabuf_from_vulkan(
         rt.panel_host.context().drm_format_modifiers(),
@@ -12525,5 +12667,150 @@ mod tests {
             compute_mode_refresh_mhz(0, 0, 0, 0, 144, false, false),
             144_000
         );
+    }
+
+    #[test]
+    fn drm_wgpu_maintenance_polls_once_per_active_tick_and_on_vblank_to_idle() {
+        use kylver_gpu::{ExplicitSyncPool, VulkanHostContext};
+
+        use super::DrmWgpuMaintenance;
+
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut explicit_sync = ExplicitSyncPool::new(&ctx);
+        let mut maint = DrmWgpuMaintenance::new();
+
+        // Turn 1: steady 144 Hz active tick (`VBlank` -> `prepare_drm_render_tick` -> `render` ->
+        // post-turn check) MUST run non-blocking `wgpu::Device::poll(PollType::Poll)` EXACTLY
+        // ONCE (never double-polling in the same event-loop turn).
+        maint.begin_turn();
+        maint.mark_dirty(); // DrmEvent::VBlank fired
+        let report = maint.run_poll(&ctx, &mut explicit_sync); // prepare_drm_render_tick
+        assert!(report.polled_wgpu);
+        assert_eq!(maint.poll_count(), 1);
+        maint.mark_dirty(); // render_composited_dmabuf_frame_for_slot submitted new frame
+        assert!(
+            !maint.should_poll_post_turn(explicit_sync.in_flight_batch_count() > 0),
+            "post-turn maintenance must NOT double-poll when prepare_drm_render_tick already polled this turn"
+        );
+        assert!(
+            maint.is_dirty(),
+            "dirty flag must remain set for the newly submitted frame's upcoming VBlank"
+        );
+
+        // Turn 2: final VBlank arrives and desktop goes IDLE (no `prepare_drm_render_tick`).
+        // Post-turn maintenance MUST poll ONCE so the final frame's `wgpu-core` submission and
+        // any dropped window/panel GPU textures are reclaimed immediately.
+        maint.begin_turn();
+        maint.mark_dirty(); // DrmEvent::VBlank fired for final frame
+        assert!(maint.should_poll_post_turn(explicit_sync.in_flight_batch_count() > 0));
+        let post_report = maint.run_poll(&ctx, &mut explicit_sync);
+        assert!(post_report.polled_wgpu);
+        assert_eq!(maint.poll_count(), 2);
+        assert!(!maint.is_dirty());
+
+        // Turn 3: subsequent completely idle turn with 0 in-flight batches performs 0 extra polls.
+        maint.begin_turn();
+        assert!(!maint.should_poll_post_turn(explicit_sync.in_flight_batch_count() > 0));
+        assert_eq!(maint.poll_count(), 2);
+
+        // Turn 4: idle turn where a background client disconnects and evicts buffers marks dirty
+        // and triggers exactly one non-blocking poll to free deferred `wgpu-core` drops.
+        maint.begin_turn();
+        maint.mark_dirty();
+        assert!(maint.should_poll_post_turn(explicit_sync.in_flight_batch_count() > 0));
+        let evict_report = maint.run_poll(&ctx, &mut explicit_sync);
+        assert!(evict_report.polled_wgpu);
+        assert_eq!(maint.poll_count(), 3);
+        assert!(!maint.is_dirty());
+    }
+
+    #[test]
+    fn drm_wgpu_maintenance_retires_real_wgpu_work_with_vulkan_fence_or_zero_batches() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use kylver_gpu::{ExplicitSyncPool, VulkanHostContext};
+
+        use super::DrmWgpuMaintenance;
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut explicit_sync = ExplicitSyncPool::with_max_pool_size(&ctx, 4);
+        let mut maint = DrmWgpuMaintenance::new();
+
+        // When hardware explicit sync is active, enqueue a `VulkanFence` (non-WgpuSubmission)
+        // batch to mirror the original Issue #97 failure mode where `needs_wgpu_poll` was `false`.
+        if explicit_sync.is_explicit() {
+            let rel = explicit_sync
+                .prepare_release_sync()
+                .expect("prepare release sync");
+            let fd = explicit_sync
+                .submit_wait_and_signal_batch(&ctx, &[], Some(&rel))
+                .expect("submit VulkanFence batch");
+            drop(fd);
+            assert_eq!(explicit_sync.in_flight_batch_count(), 1);
+        }
+
+        // Submit real wgpu work + buffer drop + map_async callback that ONLY completes when
+        // `wgpu::Device::poll(PollType::Poll)` runs.
+        let dropped_tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kylver-test-drm-maint-dropped-tex"),
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let staging = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kylver-test-drm-maint-staging"),
+            size: 64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-drm-maint-enc"),
+            });
+        let _sub = ctx.queue().submit([enc.finish()]);
+        drop(dropped_tex);
+
+        let mapped = Arc::new(AtomicBool::new(false));
+        let mapped_cb = Arc::clone(&mapped);
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                if res.is_ok() {
+                    mapped_cb.store(true, Ordering::Release);
+                }
+            });
+
+        for _ in 0..200 {
+            maint.begin_turn();
+            maint.mark_dirty();
+            let report = maint.run_poll(&ctx, &mut explicit_sync);
+            assert!(report.polled_wgpu);
+            if mapped.load(Ordering::Acquire) && explicit_sync.in_flight_batch_count() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(
+            mapped.load(Ordering::Acquire),
+            "DRM maintenance loop must drive wgpu::Device::poll(PollType::Poll) to completion"
+        );
+        assert_eq!(explicit_sync.in_flight_batch_count(), 0);
+        assert_eq!(explicit_sync.stats().in_flight_semaphores, 0);
+        staging.unmap();
+        drop(staging);
+        explicit_sync.destroy();
     }
 }

@@ -63,8 +63,8 @@ pub use dmabuf_bridge::{
 };
 pub use error::GpuError;
 pub use explicit_sync::{
-    AcquireSyncHandle, DEFAULT_MAX_SYNC_POOL_SIZE, ExplicitSyncPool, ReleaseSyncHandle, SyncMode,
-    SyncPoolStats, WgpuSyncSubmitResult,
+    AcquireSyncHandle, DEFAULT_MAX_SYNC_POOL_SIZE, ExplicitSyncPool, ReclaimReport,
+    ReleaseSyncHandle, SyncMode, SyncPoolStats, WgpuSyncSubmitResult,
 };
 pub use format_table::{
     CLIENT_FORMAT_TABLE, ClientFormatInfo, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB2101010,
