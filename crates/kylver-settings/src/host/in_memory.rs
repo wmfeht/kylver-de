@@ -1,0 +1,199 @@
+//! Deterministic settings state and observation of recorded host calls.
+
+use kylver_luau::KeybindOverrides;
+use kylver_services::{
+    AutostartEntry, BluetoothSnapshot, EditorTarget, PipeWireSnapshot, ShellConfig,
+    SyncPluginDescriptor,
+};
+use kylver_tokens::{ThemeSnapshot, ThemeTone};
+use std::sync::Mutex;
+
+use crate::host::{
+    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, InputConfigSnapshot,
+    NetworkSettingsSnapshot, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
+    ThemeCatalogEntry,
+};
+
+pub(super) mod audio;
+pub(super) mod autostart;
+pub(super) mod bluetooth;
+pub(super) mod decorations;
+pub(super) mod displays;
+pub(super) mod extensions;
+mod fixtures;
+pub(super) mod input;
+pub(super) mod keybinds;
+pub(super) mod maintenance;
+pub(super) mod network;
+pub(super) mod notifications;
+pub(super) mod power;
+pub(super) mod shell;
+pub(super) mod sync;
+pub(super) mod themes;
+
+#[derive(Clone, Debug)]
+struct InMemoryInner {
+    theme_snapshot: ThemeSnapshot,
+    catalog: Vec<ThemeCatalogEntry>,
+    shell_config: ShellConfig,
+    pinned_items: Vec<PinnedItemSummary>,
+    keybinds: KeybindOverrides,
+    extensions: Vec<ExtensionSettingsDescriptor>,
+    decorations: Vec<DecorationPackSummary>,
+    active_layout: String,
+    bar_hidden: bool,
+    stay_awake: bool,
+    notifications_status: NotificationsRuntimeStatus,
+    input_config: InputConfigSnapshot,
+    displays: DisplaysSnapshot,
+    network: NetworkSettingsSnapshot,
+    bluetooth: BluetoothSnapshot,
+    audio: PipeWireSnapshot,
+    power_lock: PowerLockSnapshot,
+    autostart: Vec<AutostartEntry>,
+    sync_enabled: bool,
+    sync_auto: bool,
+    sync_global_tone: ThemeTone,
+    sync_targets: Vec<SyncPluginDescriptor>,
+    test_notifications_sent: u32,
+    wallpaper_picker_opened: u32,
+    launcher_reloads: u32,
+    workflow_reloads: u32,
+    decoration_reloads: u32,
+    reload_all_calls: u32,
+    network_scans: u32,
+    audio_test_sounds: u32,
+    command_history_clears: u32,
+    sync_reload_calls: u32,
+    extension_reloads: Vec<String>,
+    reset_defaults_calls: Vec<Option<String>>,
+    editor_opens: Vec<EditorTarget>,
+    sync_run_calls: Vec<(Option<String>, bool)>,
+    sync_revert_calls: Vec<String>,
+    sync_preview_calls: Vec<Option<String>>,
+}
+
+/// Deterministic in-memory [`super::KylverSettingsHost`] pre-populated with realistic fixtures for
+/// isolated headless UI tests (never touches disk, Wayland, D-Bus, or host `$HOME`).
+pub struct InMemorySettingsHost {
+    inner: Mutex<InMemoryInner>,
+}
+
+impl Default for InMemorySettingsHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InMemorySettingsHost {
+    /// Creates a pre-populated [`InMemorySettingsHost`] with all 7 bundled presets, a sample
+    /// custom theme, realistic bar widgets, pinned items, muted apps, and keybinds.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(fixtures::initial_state()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, InMemoryInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns how many times `send_test_notification` was called in tests.
+    #[must_use]
+    pub fn test_notifications_sent(&self) -> u32 {
+        self.lock().test_notifications_sent
+    }
+
+    /// Returns how many times `open_wallpaper_picker` was called in tests.
+    #[must_use]
+    pub fn wallpaper_picker_opened(&self) -> u32 {
+        self.lock().wallpaper_picker_opened
+    }
+
+    /// Returns how many times `reload_launcher` was called in tests.
+    #[must_use]
+    pub fn launcher_reloads(&self) -> u32 {
+        self.lock().launcher_reloads
+    }
+
+    /// Returns how many times `reload_workflows` was called in tests.
+    #[must_use]
+    pub fn workflow_reloads(&self) -> u32 {
+        self.lock().workflow_reloads
+    }
+
+    /// Returns how many times `reload_decorations` was called in tests.
+    #[must_use]
+    pub fn decoration_reloads(&self) -> u32 {
+        self.lock().decoration_reloads
+    }
+
+    /// Returns how many times `reload_all` was called in tests.
+    #[must_use]
+    pub fn reload_all_calls(&self) -> u32 {
+        self.lock().reload_all_calls
+    }
+
+    /// Returns how many times `network_scan` was called in tests.
+    #[must_use]
+    pub fn network_scans(&self) -> u32 {
+        self.lock().network_scans
+    }
+
+    /// Returns how many times `audio_test_sound` was called in tests.
+    #[must_use]
+    pub fn audio_test_sounds(&self) -> u32 {
+        self.lock().audio_test_sounds
+    }
+
+    /// Returns how many times `clear_command_history` was called in tests.
+    #[must_use]
+    pub fn command_history_clears(&self) -> u32 {
+        self.lock().command_history_clears
+    }
+
+    /// Returns extension IDs passed to `reload_extension` in tests.
+    #[must_use]
+    pub fn reloaded_extensions(&self) -> Vec<String> {
+        self.lock().extension_reloads.clone()
+    }
+
+    /// Returns reset scopes passed to `reset_defaults` in tests.
+    #[must_use]
+    pub fn reset_defaults_calls(&self) -> Vec<Option<String>> {
+        self.lock().reset_defaults_calls.clone()
+    }
+
+    /// Returns recorded [`EditorTarget`]s opened via `open_in_editor`.
+    #[must_use]
+    pub fn recorded_editor_opens(&self) -> Vec<EditorTarget> {
+        self.lock().editor_opens.clone()
+    }
+
+    /// Returns recorded `(target, force)` calls passed to `sync_run` in tests.
+    #[must_use]
+    pub fn sync_run_calls(&self) -> Vec<(Option<String>, bool)> {
+        self.lock().sync_run_calls.clone()
+    }
+
+    /// Returns recorded target IDs passed to `sync_revert` in tests.
+    #[must_use]
+    pub fn sync_revert_calls(&self) -> Vec<String> {
+        self.lock().sync_revert_calls.clone()
+    }
+
+    /// Returns recorded target filters passed to `sync_preview` in tests.
+    #[must_use]
+    pub fn sync_preview_calls(&self) -> Vec<Option<String>> {
+        self.lock().sync_preview_calls.clone()
+    }
+
+    /// Returns how many times `sync_reload_plugins` was called in tests.
+    #[must_use]
+    pub fn sync_reload_calls(&self) -> u32 {
+        self.lock().sync_reload_calls
+    }
+}

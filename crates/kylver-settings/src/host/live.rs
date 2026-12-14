@@ -1,0 +1,345 @@
+//! Service paths, disk stores and IPC shared across live settings domains.
+
+use kylver_kit::ShellFonts;
+use kylver_luau::{
+    KeybindOverrides, ManifestSource, classify_sync_dir_source, default_keybinds_path,
+    default_layouts_config_path,
+};
+use kylver_protocol::ipc::{
+    CompositorSnapshot, ControlRequest, ControlResponse,
+    default_socket_path as compositor_socket_path, send_request,
+};
+use kylver_services::{
+    HostDetectEnv, HostReloadRunner, SYSTEM_FLATPAK_APP_DIR, ServicePaths, SyncService,
+    kylver_config_dir, sync_backups_dir_with_env, sync_config_path_with_env,
+    sync_ledger_path_with_env,
+};
+use kylver_tokens::{InputConfigStore, ThemeStore, XdgEnv, default_sync_dirs, kylver_data_dirs};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub(super) mod audio;
+pub(super) mod autostart;
+pub(super) mod bluetooth;
+pub(super) mod decorations;
+pub(super) mod displays;
+pub(super) mod extensions;
+pub(super) mod input;
+pub(super) mod keybinds;
+pub(super) mod maintenance;
+pub(super) mod network;
+pub(super) mod notifications;
+pub(super) mod power;
+pub(super) mod shell;
+pub(super) mod sync;
+pub(super) mod themes;
+
+/// Production [`super::KylverSettingsHost`] wired to `~/.config/kylver/` atomic TOML stores,
+/// `kylver_services::editor::open_in_editor`, `kylver_services::SyncService`, and `kylver`
+/// compositor + `kylver-shell` IPC.
+pub struct LiveSettingsHost {
+    theme_store: ThemeStore,
+    service_paths: ServicePaths,
+    keybinds_path: Option<PathBuf>,
+    layouts_config_path: Option<PathBuf>,
+    socket_path: PathBuf,
+    shell_fonts: Option<&'static ShellFonts>,
+    isolated_paths: bool,
+    sync_service: SyncService,
+    sync_config_path: Option<PathBuf>,
+    cached_bar_hidden: Mutex<bool>,
+    cached_stay_awake: Mutex<bool>,
+}
+
+impl LiveSettingsHost {
+    /// Creates a new [`LiveSettingsHost`] using default XDG paths ([`ServicePaths::live`]) and
+    /// compositor control socket.
+    #[must_use]
+    pub fn new(shell_fonts: Option<&'static ShellFonts>) -> Self {
+        let service_paths = ServicePaths::live();
+        let xdg = service_paths
+            .xdg_env
+            .clone()
+            .unwrap_or_else(XdgEnv::from_env);
+        let sync_dirs = if service_paths.sync_dirs.is_empty() {
+            default_sync_dirs()
+        } else {
+            service_paths.sync_dirs.clone()
+        };
+        let sync_config_path = service_paths
+            .sync_config
+            .clone()
+            .or_else(|| sync_config_path_with_env(&xdg));
+        let sync_service = SyncService::new(xdg, sync_dirs);
+        Self {
+            theme_store: ThemeStore::load_default(),
+            service_paths,
+            keybinds_path: default_keybinds_path(),
+            layouts_config_path: default_layouts_config_path(),
+            socket_path: compositor_socket_path(),
+            shell_fonts,
+            isolated_paths: false,
+            sync_service,
+            sync_config_path,
+            cached_bar_hidden: Mutex::new(false),
+            cached_stay_awake: Mutex::new(false),
+        }
+    }
+
+    /// Creates a [`LiveSettingsHost`] pinned to explicit [`ServicePaths`] and `socket_path`
+    /// (ideal for isolated `TempDir` integration tests).
+    #[must_use]
+    pub fn with_service_paths(
+        service_paths: ServicePaths,
+        keybinds_path: Option<PathBuf>,
+        socket_path: PathBuf,
+        shell_fonts: Option<&'static ShellFonts>,
+    ) -> Self {
+        let theme_store = layered_theme_store(&service_paths);
+        let sync_config_path = service_paths.sync_config.clone().or_else(|| {
+            service_paths
+                .shell_config
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|dir| dir.join("sync.toml"))
+        });
+
+        let sync_service = isolated_sync_service(&service_paths, &sync_config_path);
+        Self {
+            theme_store,
+            service_paths,
+            keybinds_path,
+            layouts_config_path: None,
+            socket_path,
+            shell_fonts,
+            isolated_paths: true,
+            sync_service,
+            sync_config_path,
+            cached_bar_hidden: Mutex::new(false),
+            cached_stay_awake: Mutex::new(false),
+        }
+    }
+
+    fn input_config_store(&self) -> InputConfigStore {
+        if !self.isolated_paths {
+            return InputConfigStore::load_default();
+        }
+        let system_paths: Vec<PathBuf> = self
+            .service_paths
+            .system_shell_configs
+            .iter()
+            .filter_map(|p| p.parent().map(|dir| dir.join("input.toml")))
+            .collect();
+        let user_path = self
+            .service_paths
+            .shell_config
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("input.toml"));
+        InputConfigStore::load_from_layers(system_paths, user_path)
+    }
+
+    fn autostart_dirs_isolated(&self) -> (PathBuf, Vec<PathBuf>) {
+        let user_dir = self.config_root().join("autostart");
+        let system_dirs: Vec<PathBuf> = self
+            .service_paths
+            .system_shell_configs
+            .iter()
+            .filter_map(|p| p.parent().map(|dir| dir.join("autostart")))
+            .collect();
+        (user_dir, system_dirs)
+    }
+
+    fn send_ipc(&self, req: &ControlRequest) -> Result<ControlResponse, String> {
+        send_request(&self.socket_path, req).map_err(|err| err.to_string())
+    }
+
+    fn dispatch_shell_settings(
+        &self,
+        action: &str,
+        args: Vec<String>,
+    ) -> Result<Option<Value>, String> {
+        let resp = self.send_ipc(&ControlRequest::ShellDispatch {
+            target: "settings".to_owned(),
+            action: action.to_owned(),
+            args,
+        })?;
+        match resp {
+            ControlResponse::Ok { data, .. } => Ok(data),
+            ControlResponse::Err { message } => Err(message),
+        }
+    }
+
+    fn shell_snapshot<T: serde::de::DeserializeOwned>(&self, action: &str) -> Option<T> {
+        let data = self.dispatch_shell_settings(action, Vec::new()).ok()??;
+        serde_json::from_value(data).ok()
+    }
+
+    fn shell_action(&self, action: &str, args: Vec<String>) -> Result<(), String> {
+        self.dispatch_shell_settings(action, args).map(|_| ())
+    }
+
+    fn load_keybind_overrides(&self) -> KeybindOverrides {
+        self.keybinds_path
+            .as_deref()
+            .and_then(|p| KeybindOverrides::load_from_path(p).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_keybind_overrides(&self, overrides: &KeybindOverrides) -> Result<(), String> {
+        let Some(path) = self.keybinds_path.as_deref() else {
+            return Err("Could not determine keybinds.toml path".to_owned());
+        };
+        overrides
+            .save_atomic(path)
+            .map_err(|err| format!("Failed to save keybinds.toml: {err}"))
+    }
+
+    fn query_compositor_status(&self) -> Option<CompositorSnapshot> {
+        let Ok(ControlResponse::Ok {
+            data: Some(value), ..
+        }) = self.send_ipc(&ControlRequest::Status)
+        else {
+            return None;
+        };
+        serde_json::from_value(value).ok()
+    }
+
+    fn config_root(&self) -> PathBuf {
+        self.service_paths
+            .shell_config
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(kylver_config_dir)
+            .unwrap_or_else(|| PathBuf::from(".config/kylver"))
+    }
+
+    fn find_bundled_subdir(sub: &str, name: &str) -> PathBuf {
+        let env = XdgEnv::from_env();
+        let env_var = match sub {
+            "extensions" => Some("KYLVER_EXTENSIONS_DIR"),
+            "layouts" => Some("KYLVER_LAYOUTS_DIR"),
+            "decorations" => Some("KYLVER_DECORATIONS_DIR"),
+            "workflows" => Some("KYLVER_WORKFLOWS_DIR"),
+            _ => None,
+        };
+        let env_override = env_var
+            .and_then(std::env::var_os)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::find_bundled_subdir_with(&env, env_override.as_deref(), sub, name)
+    }
+
+    /// Resolves a bundled plugin/asset subdirectory `<sub_root>/<name>` across `env_override`,
+    /// [`kylver_data_dirs`] (highest data priority first: `$XDG_DATA_HOME`, prefix share,
+    /// `$XDG_DATA_DIRS`), and development checkout fallbacks (`<cwd>/<sub>`, `<exe_dir>/../../<sub>`).
+    #[must_use]
+    pub fn find_bundled_subdir_with(
+        env: &XdgEnv,
+        env_override: Option<&Path>,
+        sub: &str,
+        name: &str,
+    ) -> PathBuf {
+        let mut candidates = Vec::new();
+        if let Some(dir) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+            candidates.push(dir.join(name));
+        }
+        let data_dirs = kylver_data_dirs(env, sub);
+
+        let mut add = |candidate| {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        };
+        for root in data_dirs.iter().rev() {
+            add(root.join(name));
+        }
+        if let Some(cwd) = env.cwd.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+            add(cwd.join(sub).join(name));
+        }
+        if let Some(exe_dir) = env.exe_dir.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+            add(exe_dir.join("../..").join(sub).join(name));
+        }
+        if let Some(existing) = candidates.into_iter().find(|path| path.is_dir()) {
+            return existing;
+        }
+        data_dirs
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from("/usr/share/kylver").join(sub))
+            .join(name)
+    }
+}
+
+fn layered_theme_store(service_paths: &ServicePaths) -> ThemeStore {
+    let system_themes = if service_paths.system_themes.is_empty() {
+        service_paths.system_theme.clone().into_iter().collect()
+    } else {
+        service_paths.system_themes.clone()
+    };
+    let themes_dirs = if service_paths.themes_dirs.is_empty() {
+        kylver_tokens::loader::themes_dirs_for_layers(
+            &system_themes,
+            service_paths.user_theme.as_deref(),
+        )
+    } else {
+        service_paths.themes_dirs.clone()
+    };
+    let wallpaper_state_path = service_paths
+        .state_dir
+        .as_ref()
+        .map(|dir| dir.join("wallpapers.toml"));
+    ThemeStore::load_from_layers_full(
+        system_themes,
+        service_paths.user_theme.clone(),
+        themes_dirs,
+        wallpaper_state_path,
+        service_paths.wallpaper_dirs.clone(),
+    )
+}
+
+fn isolated_sync_service(
+    service_paths: &ServicePaths,
+    sync_config_path: &Option<PathBuf>,
+) -> SyncService {
+    let has_sync_paths = !service_paths.sync_dirs.is_empty() || service_paths.sync_config.is_some();
+    if service_paths.xdg_env.is_none() && !has_sync_paths {
+        return SyncService::offline();
+    }
+    let xdg = service_paths.xdg_env.clone().unwrap_or_default();
+    let ledger_path = service_paths
+        .state_dir
+        .as_ref()
+        .map(|dir| dir.join("sync-state.json"))
+        .or_else(|| sync_ledger_path_with_env(&xdg));
+    let backups_dir = service_paths
+        .state_dir
+        .as_ref()
+        .map(|dir| dir.join("sync-backups"))
+        .or_else(|| sync_backups_dir_with_env(&xdg));
+    let detector = Arc::new(HostDetectEnv::new(
+        service_paths.path_dirs.clone(),
+        xdg.data_home()
+            .map(|d| d.join("flatpak").join("app"))
+            .into_iter()
+            .chain(std::iter::once(PathBuf::from(SYSTEM_FLATPAK_APP_DIR)))
+            .collect(),
+    ));
+    let reloader = Arc::new(HostReloadRunner::new());
+    let tagged_dirs: Vec<(PathBuf, ManifestSource)> = service_paths
+        .sync_dirs
+        .iter()
+        .map(|dir| (dir.clone(), classify_sync_dir_source(dir, &xdg)))
+        .collect();
+    SyncService::with_env_and_runners(
+        xdg,
+        tagged_dirs,
+        sync_config_path.clone(),
+        ledger_path,
+        backups_dir,
+        detector,
+        reloader,
+    )
+}
