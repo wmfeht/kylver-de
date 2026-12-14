@@ -2235,6 +2235,37 @@ mod tests {
         assert!(fallback.target_texture().is_none());
     }
 
+    fn scanout_pass(
+        ctx: &VulkanHostContext,
+        slot: &ScanoutSlot,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> wgpu::CommandBuffer {
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-scanout-loopback"),
+            });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kylver-test-scanout-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: slot.view(),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        encoder.finish()
+    }
+
     #[test]
     fn scanout_swapchain_hardware_dmabuf_loopback_renders_and_verifies_pixels() {
         let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
@@ -2280,9 +2311,20 @@ mod tests {
             }],
         };
 
-        let slot = swapchain
-            .import_slot(&ctx, 7, &desc)
-            .expect("import exported DMA-BUF as ScanoutSlot");
+        // An exportable linear panel buffer can be sampleable but not renderable.
+        // Check the device's advertised capabilities independently of the import result.
+        let caps = ctx
+            .drm_format_modifiers()
+            .iter()
+            .find(|entry| entry.fourcc == desc.fourcc && entry.modifier == desc.modifier);
+        let imported = swapchain.import_slot(&ctx, 7, &desc);
+        if caps.is_some_and(|entry| !entry.renderable) {
+            assert!(matches!(imported, Err(GpuError::ScanoutTarget(message))
+                if message.contains("VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT")));
+            assert!(swapchain.is_empty());
+            return;
+        }
+        let slot = imported.expect("import exported DMA-BUF as ScanoutSlot");
         assert_eq!(slot.slot_key(), 7);
         assert_eq!(slot.size(), (width, height));
         assert_eq!(swapchain.len(), 1);
@@ -2295,39 +2337,17 @@ mod tests {
 
         let slot = swapchain.get_slot(7).expect("slot 7 cached");
         let acq_cmd = encode_scanout_acquire(&ctx, slot);
-        let mut encoder = ctx
-            .device()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kylver-test-scanout-loopback"),
-            });
-        {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("kylver-test-scanout-clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: slot.view(),
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.8,
-                            g: 0.2,
-                            b: 0.4,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
+        let clear = wgpu::LoadOp::Clear(wgpu::Color {
+            r: 0.8,
+            g: 0.2,
+            b: 0.4,
+            a: 1.0,
+        });
         let mut render_cmds = Vec::with_capacity(2);
         if let Some(cmd) = acq_cmd {
             render_cmds.push(cmd);
         }
-        render_cmds.push(encoder.finish());
+        render_cmds.push(scanout_pass(&ctx, slot, clear));
         let _sub = ctx.queue().submit(render_cmds);
 
         if slot.supports_copy_src() {
@@ -2341,31 +2361,8 @@ mod tests {
 
             // Restore wgpu's tracked image layout from TRANSFER_SRC_OPTIMAL back to
             // COLOR_ATTACHMENT_OPTIMAL before encoding the foreign-queue release barrier.
-            let mut restore_encoder =
-                ctx.device()
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("kylver-test-scanout-restore-color-layout"),
-                    });
-            {
-                let _restore_pass =
-                    restore_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("kylver-test-scanout-restore-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: slot.view(),
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-            }
-            let _restore_sub = ctx.queue().submit([restore_encoder.finish()]);
+            let restore = scanout_pass(&ctx, slot, wgpu::LoadOp::Load);
+            let _restore_sub = ctx.queue().submit([restore]);
         }
 
         if let Some(rel_cmd) = encode_scanout_release(&ctx, slot) {
