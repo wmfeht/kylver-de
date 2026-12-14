@@ -1433,16 +1433,6 @@ impl KylverState {
             ?target_workspace,
             "mapped X11 window"
         );
-        if let Some(workspace) = target_workspace {
-            self.dispatch(Action::WindowAddedOnWorkspace { id, workspace });
-        } else {
-            self.dispatch(Action::WindowAdded { id });
-        }
-        self.foreign_toplevels
-            .register::<Self>(&mut self.foreign_toplevel_list, id, title, class);
-        self.sync_window_output_membership(id);
-        let _ = self.sync_window_metadata(id);
-
         let is_target_floating_layout = target_workspace.map_or_else(
             || self.core.is_floating_layout(),
             |ws| self.core.is_workspace_floating_layout(ws),
@@ -1451,7 +1441,70 @@ impl KylverState {
             || (is_target_floating_layout
                 && initial_geo.size.w >= 160
                 && initial_geo.size.h >= 120);
+        let effective_ws = target_workspace.unwrap_or_else(|| self.core.active_workspace());
+        let (pre_maximized, pre_last_maximized_focus) =
+            if honor_floating_size && effective_ws == self.core.active_workspace() {
+                let pre: Vec<WindowId> = self
+                    .core
+                    .window_order()
+                    .iter()
+                    .copied()
+                    .filter(|&wid| {
+                        self.core
+                            .window(wid)
+                            .is_some_and(|w| w.workspace == effective_ws && w.maximized)
+                    })
+                    .collect();
+                (pre, self.core.last_maximized_focus(effective_ws))
+            } else {
+                (Vec::new(), None)
+            };
+
+        if let Some(workspace) = target_workspace {
+            self.dispatch(Action::WindowAddedOnWorkspace { id, workspace });
+        } else {
+            self.dispatch(Action::WindowAdded { id });
+        }
+        let was_focused_after_add = self.core.focused_window() == Some(id);
+        self.foreign_toplevels
+            .register::<Self>(&mut self.foreign_toplevel_list, id, title, class);
+        self.sync_window_output_membership(id);
+        let _ = self.sync_window_metadata(id);
+
         if honor_floating_size {
+            let mut restored_maximized = false;
+            if !pre_maximized.is_empty() {
+                let exited_maximized: Vec<WindowId> = pre_maximized
+                    .into_iter()
+                    .filter(|&wid| {
+                        wid != id
+                            && self
+                                .core
+                                .window(wid)
+                                .is_some_and(|w| w.workspace == effective_ws && !w.maximized)
+                    })
+                    .collect();
+                for &mid in &exited_maximized {
+                    if Some(mid) == pre_last_maximized_focus {
+                        continue;
+                    }
+                    self.dispatch(Action::SetMaximized {
+                        id: mid,
+                        maximized: true,
+                    });
+                    restored_maximized = true;
+                }
+                if let Some(lmf) = pre_last_maximized_focus
+                    && exited_maximized.contains(&lmf)
+                {
+                    self.dispatch(Action::SetMaximized {
+                        id: lmf,
+                        maximized: true,
+                    });
+                    restored_maximized = true;
+                }
+            }
+
             let insets = crate::ssd_input::floating_window_ssd_insets(
                 self,
                 id,
@@ -1503,6 +1556,14 @@ impl KylverState {
                 id,
                 rect: Rect::new(x as f32, y as f32, w as f32, h as f32),
             });
+            if restored_maximized
+                && was_focused_after_add
+                && !self.core.is_locked()
+                && !self.core.is_overview_active()
+                && self.core.is_workspace_visible(effective_ws)
+            {
+                self.dispatch(Action::FocusWindow { id });
+            }
         }
 
         self.sync_x11_geometries();

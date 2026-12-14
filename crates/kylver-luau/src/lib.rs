@@ -4621,4 +4621,302 @@ return M
             }
         }
     }
+
+    #[test]
+    fn bundled_layouts_maximized_focus_cycling_direction_and_new_windows_visibility() {
+        use kylver_core::{Action, CompositorState, Direction, Effect, Size, reduce_with_layout};
+
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        for layout_id in [
+            DEFAULT_MASTER_LAYOUT_ID,
+            DEFAULT_DWINDLE_LAYOUT_ID,
+            DEFAULT_SCROLL_LAYOUT_ID,
+        ] {
+            let mut reg = LayoutPluginRegistry::discover(vec![layouts_root.clone()], None);
+            let available = reg.ordered_layout_ids();
+            let mut state = CompositorState::new(Size::new(1600, 900));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: available,
+                    default_layout: layout_id.to_owned(),
+                },
+                Some(&mut reg),
+            );
+
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut reg));
+            }
+
+            // Maximize w3; FocusNext must move focus to w1 and unmaximize w3.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetMaximized {
+                    id: w3,
+                    maximized: true,
+                },
+                Some(&mut reg),
+            );
+            assert!(state.window(w3).expect("w3").maximized, "{layout_id}");
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+
+            let next_fx = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+            assert_eq!(state.focused_window(), Some(w1), "{layout_id}");
+            assert!(
+                !state.window(w3).expect("w3").maximized,
+                "{layout_id}: FocusNext must unmaximize obstructing w3"
+            );
+            assert!(
+                next_fx.iter().any(|e| matches!(
+                    e,
+                    Effect::ConfigureWindow {
+                        id,
+                        maximized: false,
+                        ..
+                    } if *id == w3
+                )),
+                "{layout_id}: FocusNext must emit ConfigureWindow(maximized=false) for w3"
+            );
+
+            // Maximize w3 again; FocusPrev must unmaximize w3.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetMaximized {
+                    id: w3,
+                    maximized: true,
+                },
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+            assert_ne!(state.focused_window(), Some(w3), "{layout_id}");
+            assert!(
+                !state.window(w3).expect("w3").maximized,
+                "{layout_id}: FocusPrev must unmaximize obstructing w3"
+            );
+
+            // Maximize w3 again; FocusDirection(Left) must move focus and unmaximize w3.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetMaximized {
+                    id: w3,
+                    maximized: true,
+                },
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Left),
+                Some(&mut reg),
+            );
+            assert_ne!(
+                state.focused_window(),
+                Some(w3),
+                "{layout_id}: FocusDirection(Left) from w3 should move focus"
+            );
+            assert!(
+                !state.window(w3).expect("w3").maximized,
+                "{layout_id}: FocusDirection must unmaximize obstructing w3"
+            );
+
+            // Maximize w3 again; WindowAdded(w4) must unmaximize w3 so w4 is visible.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetMaximized {
+                    id: w3,
+                    maximized: true,
+                },
+                Some(&mut reg),
+            );
+            let w4 = state.allocate_window_id();
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: w4 }, Some(&mut reg));
+            assert_eq!(state.focused_window(), Some(w4), "{layout_id}");
+            assert!(
+                !state.window(w3).expect("w3").maximized,
+                "{layout_id}: WindowAdded must unmaximize obstructing w3"
+            );
+
+            // Floating window w4 focused over maximized w3 keeps w3 maximized and sits on top!
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::ToggleFloating { id: w4 },
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetMaximized {
+                    id: w3,
+                    maximized: true,
+                },
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w4 }, Some(&mut reg));
+            assert_eq!(state.focused_window(), Some(w4), "{layout_id}");
+            assert!(
+                state.window(w3).expect("w3").maximized,
+                "{layout_id}: focusing floating w4 must keep w3 maximized"
+            );
+            assert!(
+                state.window(w4).expect("w4").desired_pose.z_index
+                    > state.window(w3).expect("w3").desired_pose.z_index,
+                "{layout_id}: floating w4 must stack strictly above maximized w3"
+            );
+            assert_eq!(
+                state.windows_back_to_front().last().map(|w| w.id),
+                Some(w4),
+                "{layout_id}: floating w4 must draw on top of maximized w3"
+            );
+        }
+
+        // In `kylver.floating`, adding/focusing windows keeps maximized windows maximized and
+        // raises the focused window strictly above them via MRU z-order.
+        let mut reg = LayoutPluginRegistry::discover(vec![layouts_root], None);
+        let available = reg.ordered_layout_ids();
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetAvailableLayouts {
+                layouts: available,
+                default_layout: DEFAULT_FLOATING_LAYOUT_ID.to_owned(),
+            },
+            Some(&mut reg),
+        );
+        let f1 = state.allocate_window_id();
+        let f2 = state.allocate_window_id();
+        let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: f1 }, Some(&mut reg));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetMaximized {
+                id: f1,
+                maximized: true,
+            },
+            Some(&mut reg),
+        );
+        let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: f2 }, Some(&mut reg));
+        assert_eq!(state.focused_window(), Some(f2));
+        assert!(
+            state.window(f1).expect("f1").maximized,
+            "floating layout must keep f1 maximized when f2 opens"
+        );
+        assert!(
+            state.window(f2).expect("f2").desired_pose.z_index
+                > state.window(f1).expect("f1").desired_pose.z_index,
+            "floating layout must stack new window f2 strictly above maximized f1"
+        );
+        assert_eq!(state.windows_back_to_front().last().map(|w| w.id), Some(f2));
+
+        let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+        assert_eq!(state.focused_window(), Some(f1));
+        assert!(state.window(f1).expect("f1").maximized);
+        assert_eq!(state.windows_back_to_front().last().map(|w| w.id), Some(f1));
+
+        let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+        assert_eq!(state.focused_window(), Some(f2));
+        assert!(state.window(f1).expect("f1").maximized);
+        assert_eq!(state.windows_back_to_front().last().map(|w| w.id), Some(f2));
+    }
+
+    #[test]
+    fn bundled_layouts_two_maximized_windows_stacking_follows_focus() {
+        use kylver_core::{Action, CompositorState, Direction, Size, reduce_with_layout};
+
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        for layout_id in [
+            DEFAULT_MASTER_LAYOUT_ID,
+            DEFAULT_DWINDLE_LAYOUT_ID,
+            DEFAULT_SCROLL_LAYOUT_ID,
+        ] {
+            let mut reg = LayoutPluginRegistry::discover(vec![layouts_root.clone()], None);
+            let available = reg.ordered_layout_ids();
+            let mut state = CompositorState::new(Size::new(1280, 720));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: available,
+                    default_layout: layout_id.to_owned(),
+                },
+                Some(&mut reg),
+            );
+
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: w1 }, Some(&mut reg));
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: w2 }, Some(&mut reg));
+
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetMaximized {
+                    id: w1,
+                    maximized: true,
+                },
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetMaximized {
+                    id: w2,
+                    maximized: true,
+                },
+                Some(&mut reg),
+            );
+            assert!(state.window(w1).expect("w1").maximized, "{layout_id}");
+            assert!(state.window(w2).expect("w2").maximized, "{layout_id}");
+            assert_eq!(state.focused_window(), Some(w2), "{layout_id}");
+            assert!(
+                state.window(w2).expect("w2").desired_pose.z_index
+                    > state.window(w1).expect("w1").desired_pose.z_index,
+                "{layout_id}: newly maximized w2 must have strictly higher z_index than w1"
+            );
+            assert_eq!(
+                state.windows_back_to_front().last().map(|w| w.id),
+                Some(w2),
+                "{layout_id}"
+            );
+
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+            assert_eq!(state.focused_window(), Some(w1), "{layout_id}");
+            assert!(
+                state.window(w1).expect("w1").desired_pose.z_index
+                    > state.window(w2).expect("w2").desired_pose.z_index,
+                "{layout_id}: FocusWindow(w1) must raise w1 strictly above w2"
+            );
+            assert_eq!(
+                state.windows_back_to_front().last().map(|w| w.id),
+                Some(w1),
+                "{layout_id}"
+            );
+
+            let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+            assert_eq!(state.focused_window(), Some(w2), "{layout_id}");
+            assert!(
+                state.window(w2).expect("w2").desired_pose.z_index
+                    > state.window(w1).expect("w1").desired_pose.z_index,
+                "{layout_id}: FocusNext must raise w2 strictly above w1"
+            );
+            assert_eq!(
+                state.windows_back_to_front().last().map(|w| w.id),
+                Some(w2),
+                "{layout_id}"
+            );
+
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Left),
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(w1), "{layout_id}");
+            assert!(
+                state.window(w1).expect("w1").desired_pose.z_index
+                    > state.window(w2).expect("w2").desired_pose.z_index,
+                "{layout_id}: FocusDirection(Left) must raise w1 strictly above w2"
+            );
+            assert_eq!(
+                state.windows_back_to_front().last().map(|w| w.id),
+                Some(w1),
+                "{layout_id}"
+            );
+        }
+    }
 }
