@@ -4284,3 +4284,96 @@ fn kylver_tray_popup_lifecycle_closes_popups_on_fallback_activation_and_item_rem
         "item disappearing while DBusMenu is open must close its popup"
     );
 }
+
+#[test]
+fn kylver_workspaces_syncs_workspace_count_from_snapshot_and_config_live() {
+    let host = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(host, Some(bundled_extensions_dir()), None);
+    let errors = mgr.discover_and_load();
+    assert!(errors.is_empty(), "load errors: {errors:?}");
+
+    let monitor_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        bar_thickness: 30.0,
+        vertical: false,
+        ..MonitorCtx::default()
+    };
+
+    let collect_ws_keys = |node: &ViewNode| -> Vec<String> {
+        let mut keys = Vec::new();
+        fn walk(node: &ViewNode, out: &mut Vec<String>) {
+            match node {
+                ViewNode::Row { children, .. }
+                | ViewNode::Col { children, .. }
+                | ViewNode::Scroll { children, .. } => {
+                    for c in children {
+                        walk(c, out);
+                    }
+                }
+                ViewNode::BarIconButton { props, .. } => {
+                    if let Some(key) = &props.events.key
+                        && key.starts_with("ws-")
+                        && key != "ws-layout-badge"
+                    {
+                        out.push(key.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(node, &mut keys);
+        keys
+    };
+
+    // 1. Snapshot-driven workspace_count = 8 renders ws-1..ws-8 live.
+    mgr.deliver_event(
+        "compositor.changed",
+        json!({
+            "active_workspace": 1,
+            "active_layout": "master",
+            "workspace_count": 8,
+            "workspaces": [
+                { "id": 1, "name": "1", "layout_id": "master", "window_count": 1, "active": true, "urgent": false }
+            ]
+        }),
+    );
+    let bar8 = mgr
+        .render_bar("kylver.workspaces", &monitor_ctx)
+        .expect("render 8 workspaces");
+    assert_eq!(
+        collect_ws_keys(&bar8),
+        (1..=8).map(|i| format!("ws-{i}")).collect::<Vec<_>>()
+    );
+
+    // 2. Unified config update (`on_config_changed` with `workspace_count = 3`) shrinks empty slots
+    //    while preserving an occupied higher workspace (ws 9).
+    mgr.deliver_event(
+        "compositor.changed",
+        json!({
+            "active_workspace": 1,
+            "active_layout": "master",
+            "workspace_count": 3,
+            "workspaces": [
+                { "id": 1, "name": "1", "layout_id": "master", "window_count": 1, "active": true, "urgent": false },
+                { "id": 9, "name": "9", "layout_id": "master", "window_count": 2, "active": false, "urgent": false }
+            ]
+        }),
+    );
+    mgr.on_config_changed("kylver.workspaces", json!({ "workspace_count": 3 }))
+        .expect("config update workspace_count = 3");
+    let bar3 = mgr
+        .render_bar("kylver.workspaces", &monitor_ctx)
+        .expect("render 3 + occupied 9");
+    assert_eq!(collect_ws_keys(&bar3), vec!["ws-1", "ws-2", "ws-3", "ws-9"]);
+
+    // 3. Out-of-range workspace_count values clamp cleanly into 1..=10.
+    mgr.on_config_changed("kylver.workspaces", json!({ "workspace_count": 99 }))
+        .expect("config update workspace_count = 99");
+    let bar10 = mgr
+        .render_bar("kylver.workspaces", &monitor_ctx)
+        .expect("render clamped 10");
+    assert_eq!(
+        collect_ws_keys(&bar10),
+        (1..=10).map(|i| format!("ws-{i}")).collect::<Vec<_>>()
+    );
+}

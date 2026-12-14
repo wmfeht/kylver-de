@@ -59,6 +59,26 @@ pub use overview::{
 pub use session_lock::{DpmsMode, LidCloseAction, PowerButtonAction, SessionLockPhase};
 pub use spring::{ReconciledWindow, SpringConfig, SpringReconciler, SpringScalar};
 
+/// Minimum configurable number of persistent workspace slots.
+pub const MIN_WORKSPACE_COUNT: u32 = 1;
+/// Maximum configurable number of persistent workspace slots.
+pub const MAX_WORKSPACE_COUNT: u32 = 10;
+/// Default number of persistent workspace slots shown in workspace strips and summaries.
+pub const DEFAULT_WORKSPACE_COUNT: u32 = 5;
+
+/// Clamps a configured workspace count into [`MIN_WORKSPACE_COUNT`]..=[`MAX_WORKSPACE_COUNT`]
+/// (`1..=10`).
+#[must_use]
+pub const fn clamp_workspace_count(count: u32) -> u32 {
+    if count < MIN_WORKSPACE_COUNT {
+        MIN_WORKSPACE_COUNT
+    } else if count > MAX_WORKSPACE_COUNT {
+        MAX_WORKSPACE_COUNT
+    } else {
+        count
+    }
+}
+
 /// Unique compositor-assigned identifier for a managed toplevel window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowId(pub u64);
@@ -1013,6 +1033,7 @@ pub struct CompositorState {
     outer_gap: i32,
     inner_gap: i32,
     workspace_master_ratios: BTreeMap<u32, f32>,
+    workspace_count: u32,
     active_workspace: u32,
     prev_workspace: u32,
     default_layout_id: String,
@@ -1061,6 +1082,7 @@ impl CompositorState {
             outer_gap: DEFAULT_OUTER_GAP,
             inner_gap: DEFAULT_INNER_GAP,
             workspace_master_ratios: BTreeMap::new(),
+            workspace_count: DEFAULT_WORKSPACE_COUNT,
             active_workspace: 1,
             prev_workspace: 1,
             default_layout_id: DEFAULT_LAYOUT_ID.to_owned(),
@@ -1459,6 +1481,50 @@ impl CompositorState {
                 },
                 OutputCoreState::usable_global_rect,
             )
+    }
+
+    /// Returns the configured minimum number of persistent workspace slots (`1..=10`, default
+    /// [`DEFAULT_WORKSPACE_COUNT`]).
+    #[must_use]
+    pub const fn workspace_count(&self) -> u32 {
+        self.workspace_count
+    }
+
+    /// Updates the configured minimum number of persistent workspace slots, clamping `count` into
+    /// `1..=10`. Returns `true` if the configured count changed.
+    ///
+    /// Lowering `workspace_count` never hides or orphans open windows on higher-numbered
+    /// workspaces: [`Self::configured_workspace_summaries`] and [`Self::max_workspace_id`]
+    /// continue to include any occupied or active workspace above `workspace_count`.
+    pub const fn set_workspace_count(&mut self, count: u32) -> bool {
+        let clamped = clamp_workspace_count(count);
+        if self.workspace_count == clamped {
+            return false;
+        }
+        self.workspace_count = clamped;
+        true
+    }
+
+    /// Returns the highest reachable workspace ID across [`Self::workspace_count`], active
+    /// workspaces on all independent outputs, and any non-stashed open windows.
+    #[must_use]
+    pub fn max_workspace_id(&self) -> u32 {
+        let mut max_ws = clamp_workspace_count(self.workspace_count);
+        max_ws = max_ws.max(self.active_workspace.max(1));
+        for out in self.outputs.values().filter(|o| o.is_independent()) {
+            max_ws = max_ws.max(out.active_workspace.max(1));
+        }
+        for win in self.windows.values().filter(|w| !w.stashed) {
+            max_ws = max_ws.max(win.workspace.max(1));
+        }
+        max_ws
+    }
+
+    /// Returns ordered summaries of workspaces `1..=self.workspace_count()` plus any higher
+    /// occupied or active workspaces.
+    #[must_use]
+    pub fn configured_workspace_summaries(&self) -> Vec<WorkspaceSummary> {
+        self.workspace_summaries(self.workspace_count)
     }
 
     /// Returns ordered summaries of workspaces `1..=min_slots` plus any higher occupied/active
@@ -2375,10 +2441,13 @@ pub enum Action {
     ToggleFullscreen,
     /// Toggle keyboard focus between the floating and tiled window layers on the active workspace.
     SwitchFocusBetweenFloatingAndTiling,
-    /// Switch to a workspace offset from the active workspace by `delta` (clamped to `>= 1`).
+    /// Switch to a workspace offset from the active workspace by `delta` (clamped to
+    /// `1..=max_workspace_id()`).
     FocusWorkspaceDelta(i32),
     /// Switch back to the previously active workspace.
     FocusWorkspacePrevious,
+    /// Update the configured minimum number of persistent workspace slots (clamped to `1..=10`).
+    SetWorkspaceCount(u32),
     /// Move a group of windows (e.g. an entire scrolling column) to `workspace`.
     MoveWindowsToWorkspace {
         /// Window IDs to move.
@@ -2796,6 +2865,7 @@ const fn is_blocked_while_locked(action: &Action) -> bool {
         | Action::SetOutputInsets { .. }
         | Action::SetAvailableLayouts { .. }
         | Action::SetWorkspaceLayouts(_)
+        | Action::SetWorkspaceCount(_)
         | Action::Relayout
         | Action::WindowAdded { .. }
         | Action::WindowAddedOnWorkspace { .. }
@@ -2942,9 +3012,11 @@ pub fn reduce_with_layout(
             );
         }
         Action::FocusWorkspaceDelta(delta) => {
-            let target_ws =
-                u32::try_from((i64::from(state.active_workspace) + i64::from(delta)).max(1))
-                    .unwrap_or(1);
+            let max_ws = i64::from(state.max_workspace_id());
+            let target_ws = u32::try_from(
+                (i64::from(state.active_workspace) + i64::from(delta)).clamp(1, max_ws),
+            )
+            .unwrap_or(1);
             switch_workspace_internal(
                 state,
                 target_ws,
@@ -2962,6 +3034,9 @@ pub fn reduce_with_layout(
                 &mut effects,
                 &mut layout_dirty,
             );
+        }
+        Action::SetWorkspaceCount(count) => {
+            let _ = state.set_workspace_count(count);
         }
         Action::SetAvailableLayouts {
             layouts,
@@ -4592,9 +4667,11 @@ pub fn reduce_with_layout(
         }
         Action::OverviewSwitchWorkspaceDelta(delta) => {
             if state.overview.active {
-                let target_ws =
-                    u32::try_from((i64::from(state.overview.workspace) + i64::from(delta)).max(1))
-                        .unwrap_or(1);
+                let max_ws = i64::from(state.max_workspace_id());
+                let target_ws = u32::try_from(
+                    (i64::from(state.overview.workspace) + i64::from(delta)).clamp(1, max_ws),
+                )
+                .unwrap_or(1);
                 switch_workspace_internal(
                     state,
                     target_ws,
@@ -18081,5 +18158,90 @@ mod tests {
             let rect = tiny.window(id).expect("tiny win").desired_pose.rect;
             assert!(rect.width >= 1.0 && rect.height >= 1.0);
         }
+    }
+
+    #[test]
+    fn workspace_count_clamping_summaries_relative_nav_and_non_orphaning() {
+        assert_eq!(clamp_workspace_count(0), 1);
+        assert_eq!(clamp_workspace_count(1), 1);
+        assert_eq!(clamp_workspace_count(5), 5);
+        assert_eq!(clamp_workspace_count(10), 10);
+        assert_eq!(clamp_workspace_count(99), 10);
+
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        assert_eq!(state.workspace_count(), DEFAULT_WORKSPACE_COUNT);
+        let initial_ids: Vec<u32> = state
+            .configured_workspace_summaries()
+            .into_iter()
+            .map(|ws| ws.id)
+            .collect();
+        assert_eq!(initial_ids, vec![1, 2, 3, 4, 5]);
+
+        // Raising workspace_count to 10 expands summaries and allows stepping up to 10.
+        let _ = reduce(&mut state, Action::SetWorkspaceCount(99));
+        assert_eq!(state.workspace_count(), 10);
+        let ten_ids: Vec<u32> = state
+            .configured_workspace_summaries()
+            .into_iter()
+            .map(|ws| ws.id)
+            .collect();
+        assert_eq!(ten_ids, (1..=10).collect::<Vec<u32>>());
+
+        // Switching to workspace 10 and moving a window to workspace 10 works directly.
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::MoveFocusedToWorkspace(10));
+        assert_eq!(state.window(w1).expect("w1").workspace, 10);
+        let _ = reduce(&mut state, Action::SwitchWorkspace(10));
+        assert_eq!(state.active_workspace(), 10);
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+
+        // Lowering workspace_count to 3 must NEVER orphan or hide window on workspace 10.
+        let _ = reduce(&mut state, Action::SetWorkspaceCount(3));
+        assert_eq!(state.workspace_count(), 3);
+        let lowered_summaries = state.configured_workspace_summaries();
+        let lowered_ids: Vec<u32> = lowered_summaries.iter().map(|ws| ws.id).collect();
+        assert_eq!(lowered_ids, vec![1, 2, 3, 10]);
+        assert_eq!(
+            lowered_summaries
+                .iter()
+                .find(|ws| ws.id == 10)
+                .expect("ws 10 summary")
+                .window_count,
+            1
+        );
+        assert_eq!(state.max_workspace_id(), 10);
+
+        // Once workspace 10 is closed/emptied, summaries collapse back to 1..=3 and
+        // FocusWorkspaceDelta clamps cleanly at 3 instead of creating unbounded empty workspaces.
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w1 });
+        let collapsed_ids: Vec<u32> = state
+            .configured_workspace_summaries()
+            .into_iter()
+            .map(|ws| ws.id)
+            .collect();
+        assert_eq!(collapsed_ids, vec![1, 2, 3]);
+        assert_eq!(state.max_workspace_id(), 3);
+
+        let _ = reduce(&mut state, Action::SwitchWorkspace(3));
+        let _ = reduce(&mut state, Action::FocusWorkspaceDelta(1));
+        assert_eq!(
+            state.active_workspace(),
+            3,
+            "FocusWorkspaceDelta(1) must clamp to workspace_count when no higher workspace exists"
+        );
+
+        // Lower clamp: 0 -> 1.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        let _ = reduce(&mut state, Action::SetWorkspaceCount(0));
+        assert_eq!(state.workspace_count(), 1);
+        assert_eq!(
+            state
+                .configured_workspace_summaries()
+                .into_iter()
+                .map(|ws| ws.id)
+                .collect::<Vec<u32>>(),
+            vec![1]
+        );
     }
 }

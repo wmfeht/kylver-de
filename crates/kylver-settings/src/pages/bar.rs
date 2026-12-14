@@ -7,6 +7,7 @@ use std::rc::Rc;
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::{
     BarBackgroundMode, BarDisplayMode, BarLayoutConfig, BarPosition, BarZone,
+    DEFAULT_WORKSPACE_COUNT, MAX_WORKSPACE_COUNT, MIN_WORKSPACE_COUNT, clamp_workspace_count,
     primary_output_summary,
 };
 use kylver_tokens::SurfaceEffectsOverride;
@@ -264,7 +265,7 @@ pub(crate) fn zone_visible_for_search(zone: BarZone, entries: &[String], needle:
 }
 
 /// Searchable keywords for global settings search across the Bar page.
-pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border decoration shadow glow inherit show status bar monitors monitor display displays single primary specific output target screen multi-monitor clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset";
+pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border decoration shadow glow inherit show status bar monitors monitor display displays single primary specific output target screen multi-monitor workspaces workspace count slots number clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset";
 
 /// Returns `true` if `needle` (already lowercased) matches any bar setting, connected/target
 /// monitor connector, or placed widget ID.
@@ -743,6 +744,36 @@ fn behavior_section(
                 .indented()
                 .disabled(disabled),
             control,
+        )));
+    }
+
+    if matches("workspaces workspace count slots number bar strip overview") {
+        let count = clamp_workspace_count(state.shell_config.workspace_count);
+        let ctrl = keyed_number_stepper(
+            look,
+            "bar-workspace-count".to_owned(),
+            "Workspaces".to_owned(),
+            f64::from(count),
+            Range::new(
+                f64::from(MIN_WORKSPACE_COUNT),
+                f64::from(MAX_WORKSPACE_COUNT),
+                1.0,
+            ),
+            "",
+            false,
+            |s, v, _| {
+                s.set_workspace_count(v.round().max(1.0) as u32);
+            },
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "bar-workspace-count",
+                "Workspaces",
+                "Number of workspace slots shown in the status bar and compositor workspace list (1–10). Windows on higher workspaces remain accessible.",
+            )
+            .overridden(count != DEFAULT_WORKSPACE_COUNT),
+            ctrl,
         )));
     }
 

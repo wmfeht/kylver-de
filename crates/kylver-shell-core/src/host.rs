@@ -56,7 +56,7 @@ use crate::cutout::DisplayCutouts;
 use crate::idle_daemon::{IdleCommandSink, IdleDaemon, IdleTimerSink, suspend_via_logind};
 use crate::luau_host::{
     ActiveModal, ActiveModalState, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
-    sync_extensions_config,
+    extension_effective_config_json, sync_shell_config_to_extensions,
 };
 use crate::overlay_host::{
     BarAnchorRegistry, BarSection, LogicalRect, PopupCoordinator, TOOLTIP_OFFSET_PX,
@@ -4434,7 +4434,7 @@ impl<T: HostTransport> HostRuntime<T> {
                     let mut mgr = ext_arc
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    sync_extensions_config(&mut mgr, &cfg.extensions);
+                    sync_shell_config_to_extensions(&mut mgr, &cfg);
                 }
                 self.apply_service_snapshot(Arc::new(self.hub.snapshot()));
                 self.refresh_visible_panels();
@@ -4544,7 +4544,7 @@ impl<T: HostTransport> HostRuntime<T> {
                     mgr.set_enabled(ext_id, enabled)
                         .map_err(|err| err.to_string())?;
                     if enabled {
-                        let persisted = updated_cfg.extensions.extension_settings_json(ext_id);
+                        let persisted = extension_effective_config_json(&updated_cfg, ext_id);
                         if persisted.as_object().is_some_and(|m| !m.is_empty()) {
                             let _ = mgr.on_config_changed(ext_id, persisted);
                         }
@@ -4583,11 +4583,11 @@ impl<T: HostTransport> HostRuntime<T> {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     mgr.reload_extension(ext_id)
                         .map_err(|err| err.to_string())?;
-                    let ext_cfg = &self.hub.snapshot().config.extensions;
-                    if ext_cfg.is_disabled(ext_id) {
+                    let shell_cfg = self.hub.snapshot().config;
+                    if shell_cfg.extensions.is_disabled(ext_id) {
                         let _ = mgr.set_enabled(ext_id, false);
                     } else {
-                        let persisted = ext_cfg.extension_settings_json(ext_id);
+                        let persisted = extension_effective_config_json(&shell_cfg, ext_id);
                         if persisted.as_object().is_some_and(|m| !m.is_empty()) {
                             let _ = mgr.on_config_changed(ext_id, persisted);
                         }
@@ -4637,7 +4637,7 @@ impl<T: HostTransport> HostRuntime<T> {
                                 .set_extension_setting(ext_id, key, parsed_val.clone());
                     })
                     .map_err(|err| format!("failed to persist shell.toml: {err}"))?;
-                let new_settings = updated_cfg.extensions.extension_settings_json(ext_id);
+                let new_settings = extension_effective_config_json(&updated_cfg, ext_id);
                 {
                     let mut mgr = ext_arc
                         .lock()

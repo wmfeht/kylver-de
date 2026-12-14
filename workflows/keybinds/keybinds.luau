@@ -300,6 +300,12 @@ function Keybinds.setup(kylver: KylverApi)
 			return { kylver.action.move_to_workspace(ws) }
 		end)
 	end
+	kylver.bind_if_unbound("Mod+0", function(_ctx)
+		return { kylver.action.switch_workspace(10) }
+	end)
+	kylver.bind_if_unbound("Mod+Shift+0", function(_ctx)
+		return { kylver.action.move_to_workspace(10) }
+	end)
 
 	-- Hardware audio, MPRIS2 media transport, and display/keyboard backlight keys
 	kylver.bind(kylver.chord("audio_volume_up", "XF86AudioRaiseVolume"), function(_ctx)

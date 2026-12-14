@@ -70,6 +70,7 @@ pub use shell_supervisor::{
 };
 pub use stash::{
     OverviewConfig, StashConfig, StashSuspendManager, StashWindowContext, UnitFreezer,
+    WorkspaceConfig,
 };
 
 /// Compositor execution backend.

@@ -21,12 +21,15 @@ type DisplaySlot = {
 }
 
 type WorkspacesConfig = {
-	min_slots: number,
+	min_slots: number?,
+	workspace_count: number?,
 	show_layout_badge: boolean,
 }
 
 type WorkspacesState = {
 	config: WorkspacesConfig,
+	snapshot_workspace_count: number?,
+	live_workspace_count: number?,
 	active_workspace: number,
 	active_layout: string,
 	available_layouts: { string },
@@ -60,16 +63,42 @@ local LAYOUT_LABELS: { [string]: string } = {
 
 local M = {}
 
+local function clamp_workspace_count(raw: any): number?
+	if type(raw) ~= "number" then
+		return nil
+	end
+	return math.clamp(math.floor(raw + 0.5), 1, 10)
+end
+
 local function normalize_config(raw: any): WorkspacesConfig
 	local cfg = if type(raw) == "table" then raw else {}
-	local min_slots = if type(cfg.min_slots) == "number"
-		then math.clamp(math.floor(cfg.min_slots + 0.5), 1, 10)
-		else 5
+	local min_slots = clamp_workspace_count(cfg.min_slots)
+	local workspace_count = clamp_workspace_count(cfg.workspace_count)
+	if workspace_count == nil and type(cfg.shell) == "table" then
+		workspace_count = clamp_workspace_count(cfg.shell.workspace_count)
+	end
 	local show_layout_badge = cfg.show_layout_badge ~= false
 	return {
 		min_slots = min_slots,
+		workspace_count = workspace_count,
 		show_layout_badge = show_layout_badge,
 	}
+end
+
+local function effective_slot_count(state: WorkspacesState): number
+	if state.config.min_slots ~= nil then
+		return state.config.min_slots
+	end
+	if state.live_workspace_count ~= nil then
+		return state.live_workspace_count
+	end
+	if state.snapshot_workspace_count ~= nil then
+		return state.snapshot_workspace_count
+	end
+	if state.config.workspace_count ~= nil then
+		return state.config.workspace_count
+	end
+	return 5
 end
 
 local function normalize_layout_slug(layout_id: string): string
@@ -143,6 +172,17 @@ local function apply_snapshot(state: WorkspacesState, snap: any)
 	if type(snap) ~= "table" then
 		return
 	end
+	local snap_ws_count = clamp_workspace_count(snap.workspace_count)
+	if snap_ws_count ~= nil then
+		if snap.connected ~= false then
+			if snap_ws_count ~= state.snapshot_workspace_count or state.live_workspace_count == nil then
+				state.live_workspace_count = snap_ws_count
+			end
+			state.snapshot_workspace_count = snap_ws_count
+		elseif state.live_workspace_count == nil then
+			state.live_workspace_count = snap_ws_count
+		end
+	end
 	if type(snap.active_workspace) == "number" and snap.active_workspace > 0 then
 		state.active_workspace = math.floor(snap.active_workspace)
 	end
@@ -188,7 +228,8 @@ local function compute_display_slots(state: WorkspacesState): { DisplaySlot }
 	local seen: { [number]: boolean } = {}
 	local active_id = state.active_workspace
 
-	for id = 1, state.config.min_slots do
+	local slot_floor = effective_slot_count(state)
+	for id = 1, slot_floor do
 		local ws = state.workspaces_by_id[id]
 		local is_active = (active_id == id) or (ws ~= nil and ws.active)
 		local occupied = ws ~= nil and ws.window_count > 0
@@ -307,8 +348,11 @@ local function cycle_active_layout(state: WorkspacesState)
 end
 
 function M.init(ctx: InitCtx): WorkspacesState
+	local cfg = normalize_config(ctx.config)
 	local state: WorkspacesState = {
-		config = normalize_config(ctx.config),
+		config = cfg,
+		snapshot_workspace_count = nil,
+		live_workspace_count = cfg.workspace_count,
 		active_workspace = 1,
 		active_layout = DEFAULT_LAYOUT,
 		available_layouts = { "master", "dwindle", "scroll", "floating" },
@@ -471,7 +515,12 @@ function M.on_event(state: WorkspacesState, topic: string, payload: JsonValue): 
 end
 
 function M.on_config_changed(state: WorkspacesState, new_config: JsonObject)
-	state.config = normalize_config(new_config)
+	local prev_ws_count = state.config.workspace_count
+	local next_cfg = normalize_config(new_config)
+	state.config = next_cfg
+	if next_cfg.workspace_count ~= nil and (next_cfg.workspace_count ~= prev_ws_count or state.live_workspace_count == nil) then
+		state.live_workspace_count = next_cfg.workspace_count
+	end
 end
 
 function M.on_ipc(state: WorkspacesState, action: string, args: { JsonValue }): JsonValue

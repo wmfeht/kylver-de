@@ -8,18 +8,7 @@ capabilities = ["compositor", "ipc"]
 
 [defaults]
 section = "left"
-min_slots = 5
 show_layout_badge = true
-
-[[settings_schema]]
-key = "min_slots"
-label = "Minimum visible workspaces"
-description = "Number of workspace slots always shown on the bar even when empty"
-section = "Bar"
-type = "int"
-min = 1
-max = 10
-step = 1
 
 [[settings_schema]]
 key = "show_layout_badge"

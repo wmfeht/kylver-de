@@ -2015,6 +2015,7 @@ mod tests {
             );
             assert_eq!(trigger("Mod+1", ctx), vec![Action::SwitchWorkspace(1)]);
             assert_eq!(trigger("Mod+9", ctx), vec![Action::SwitchWorkspace(9)]);
+            assert_eq!(trigger("Mod+0", ctx), vec![Action::SwitchWorkspace(10)]);
             assert_eq!(
                 trigger("Mod+Shift+3", ctx),
                 vec![Action::MoveFocusedToWorkspace(3)]
@@ -2022,6 +2023,10 @@ mod tests {
             assert_eq!(
                 trigger("Mod+Shift+9", ctx),
                 vec![Action::MoveFocusedToWorkspace(9)]
+            );
+            assert_eq!(
+                trigger("Mod+Shift+0", ctx),
+                vec![Action::MoveFocusedToWorkspace(10)]
             );
             assert_eq!(trigger("Mod+Tab", ctx), vec![Action::FocusNext]);
             assert_eq!(trigger("Mod+Shift+Tab", ctx), vec![Action::FocusPrev]);

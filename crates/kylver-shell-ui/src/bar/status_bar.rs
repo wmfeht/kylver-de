@@ -47,8 +47,8 @@ pub const STATUS_BAR_ID: &str = "status-bar";
 /// Default logical height of a horizontal top/bottom bar at `base_size = 12.0`.
 pub const BAR_HEIGHT: f32 = 30.0;
 
-/// Minimum number of workspace pills (`1..=5`) always displayed in the workspace strip.
-pub const DEFAULT_MIN_WORKSPACES: u32 = 5;
+/// Default minimum number of workspace pills (`1..=5`) always displayed in the workspace strip.
+pub const DEFAULT_MIN_WORKSPACES: u32 = kylver_services::DEFAULT_WORKSPACE_COUNT;
 
 /// Reactive [`ServiceSlice`] domains subscribed to by [`StatusBar`] and [`StatusBarState`].
 pub const STATUS_BAR_SLICES: [ServiceSlice; 5] = [
@@ -309,7 +309,7 @@ pub struct StatusBarState {
     background_override: Option<BarBackgroundMode>,
     metrics_override: Option<BarMetrics>,
     notch: Option<NotchSpec>,
-    min_workspaces: u32,
+    min_workspaces_override: Option<u32>,
     visible: bool,
     /// Pending [`ShellAction`]s queued by Rune button handlers and drained into [`ShellDispatcher`].
     pub queued_actions: Vec<ShellAction>,
@@ -329,7 +329,7 @@ impl std::fmt::Debug for StatusBarState {
             .field("background_override", &self.background_override)
             .field("metrics_override", &self.metrics_override)
             .field("notch", &self.notch)
-            .field("min_workspaces", &self.min_workspaces)
+            .field("min_workspaces_override", &self.min_workspaces_override)
             .field("queued_actions", &self.queued_actions)
             .finish_non_exhaustive()
     }
@@ -356,7 +356,7 @@ impl StatusBarState {
             background_override: None,
             metrics_override: None,
             notch: None,
-            min_workspaces: DEFAULT_MIN_WORKSPACES,
+            min_workspaces_override: None,
             visible,
             queued_actions: Vec::new(),
             right_indicators: None,
@@ -396,13 +396,24 @@ impl StatusBarState {
         self
     }
 
-    /// Sets the minimum number of workspace pills rendered (`>= 1`, default `5`).
+    /// Sets an explicit minimum number of workspace pills rendered (`>= 1`).
     #[must_use]
     pub const fn with_min_workspaces(mut self, min_workspaces: u32) -> Self {
-        self.min_workspaces = if min_workspaces == 0 {
+        self.min_workspaces_override = Some(if min_workspaces == 0 {
             1
         } else {
             min_workspaces
+        });
+        self
+    }
+
+    /// Overrides the minimum workspace pill count (when `None`, tracks
+    /// `snapshot.config.workspace_count` clamped to `1..=10`).
+    #[must_use]
+    pub const fn with_min_workspaces_override(mut self, min_workspaces: Option<u32>) -> Self {
+        self.min_workspaces_override = match min_workspaces {
+            Some(0) => Some(1),
+            other => other,
         };
         self
     }
@@ -693,6 +704,18 @@ impl StatusBarState {
         metrics
     }
 
+    /// Returns the effective minimum workspace pill count (explicit override or configured
+    /// `snapshot.config.workspace_count`, clamped to `1..=10`).
+    #[must_use]
+    pub fn effective_min_workspaces(&self) -> u32 {
+        match self.min_workspaces_override {
+            Some(count) => count,
+            None => {
+                kylver_services::clamp_workspace_count(self.ctx.snapshot.config.workspace_count)
+            }
+        }
+    }
+
     /// Returns the dynamic [`PanelGlassSpec`] for `kylver_shell_panel_v1.commit_frame`.
     #[must_use]
     pub fn glass_spec(&self) -> PanelGlassSpec {
@@ -778,7 +801,7 @@ pub fn status_bar_view(state: &StatusBarState, _cx: &mut Cx<StatusBarState>) -> 
         background: state.effective_background(),
         metrics: state.effective_metrics(),
         notch: state.notch.as_ref(),
-        min_workspaces: state.min_workspaces,
+        min_workspaces: state.effective_min_workspaces(),
         right_indicators: state.right_indicators.as_ref(),
         zone_indicators: state.zone_indicators.as_ref(),
         bar_anchors: state.bar_anchors.as_ref(),
@@ -802,6 +825,7 @@ pub struct StatusBar {
     metrics_overridden: bool,
     notch: Option<NotchSpec>,
     min_workspaces: u32,
+    min_workspaces_overridden: bool,
     visible: bool,
     right_indicators: Option<RightIndicatorsHook>,
     zone_indicators: Option<ZoneIndicatorsHook>,
@@ -845,6 +869,7 @@ impl StatusBar {
             metrics_overridden: false,
             notch: None,
             min_workspaces: DEFAULT_MIN_WORKSPACES,
+            min_workspaces_overridden: false,
             visible: true,
             right_indicators: None,
             zone_indicators: None,
@@ -898,7 +923,9 @@ impl StatusBar {
         self
     }
 
-    /// Sets the minimum workspace slot count (`>= 1`, default `5`).
+    /// Sets an explicit minimum workspace slot count override (`>= 1`).
+    ///
+    /// When unset (the default), [`StatusBar`] tracks `snapshot.config.workspace_count` live.
     #[must_use]
     pub const fn with_min_workspaces(mut self, min_workspaces: u32) -> Self {
         self.min_workspaces = if min_workspaces == 0 {
@@ -906,6 +933,7 @@ impl StatusBar {
         } else {
             min_workspaces
         };
+        self.min_workspaces_overridden = true;
         self
     }
 
@@ -1029,7 +1057,10 @@ impl StatusBar {
             .with_background_override(self.background_overridden.then_some(self.background))
             .with_metrics_override(self.metrics_overridden.then_some(self.metrics))
             .with_notch(self.notch)
-            .with_min_workspaces(self.min_workspaces)
+            .with_min_workspaces_override(
+                self.min_workspaces_overridden
+                    .then_some(self.min_workspaces),
+            )
             .with_right_indicators(self.right_indicators)
             .with_zone_indicators(self.zone_indicators)
             .with_bar_anchors(self.bar_anchors)
@@ -1161,12 +1192,17 @@ impl ShellComponent for StatusBar {
                 );
             }
         }
+        let min_workspaces = if self.min_workspaces_overridden {
+            self.min_workspaces
+        } else {
+            kylver_services::clamp_workspace_count(ctx.snapshot.config.workspace_count)
+        };
         let params = RenderBarParams {
             edge,
             background,
             metrics,
             notch: self.notch.as_ref(),
-            min_workspaces: self.min_workspaces,
+            min_workspaces,
             right_indicators: self.right_indicators.as_ref(),
             zone_indicators: self.zone_indicators.as_ref(),
             bar_anchors: self.bar_anchors.as_ref(),
@@ -3863,5 +3899,86 @@ mod tests {
         assert!(comp_mono.contains("FiraCode Nerd Font"));
         assert_eq!(comp.glass_spec(&next_ctx).blur_px, 0);
         assert_eq!(comp.glass_spec(&next_ctx).opacity_u8, u8::MAX);
+    }
+
+    #[test]
+    fn status_bar_live_updates_workspace_strip_on_config_workspace_count_change() {
+        let mut bar = make_test_bar(1, false, BarBackgroundMode::Opaque);
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let output = OutputInfo::new(1, "DP-1", 1440.0, 900.0, 1.0, 60_000);
+
+        let _ = bar
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("initial step");
+        assert_eq!(
+            bar.cpu_runtime().runtime().state.effective_min_workspaces(),
+            5
+        );
+        assert!(bar.cpu_runtime().runtime().find("bar-ws-5").is_some());
+        assert!(bar.cpu_runtime().runtime().find("bar-ws-8").is_none());
+
+        // Raise ShellConfig.workspace_count to 8 -> bar-ws-8 appears live.
+        let mut snap8 = (*demo_snapshot(1, false, BarBackgroundMode::Opaque)).clone();
+        snap8.config.workspace_count = 8;
+        let ctx8 = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(snap8),
+            Some(output.clone()),
+            (1440.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+        bar.on_context(&ctx8);
+        let _ = bar
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("step after workspace_count = 8");
+        assert_eq!(
+            bar.cpu_runtime().runtime().state.effective_min_workspaces(),
+            8
+        );
+        for id in 1..=8 {
+            assert!(
+                bar.cpu_runtime()
+                    .runtime()
+                    .find(&format!("bar-ws-{id}"))
+                    .is_some(),
+                "expected bar-ws-{id} when workspace_count = 8"
+            );
+        }
+
+        // Lower ShellConfig.workspace_count to 3 with an occupied window on workspace 7 ->
+        // shows 1..=3 plus occupied workspace 7 (never hides occupied workspaces).
+        let mut snap3 = (*demo_snapshot(1, false, BarBackgroundMode::Opaque)).clone();
+        snap3.config.workspace_count = 3;
+        let mut raw_comp = snap3.compositor.raw().clone();
+        raw_comp.workspaces.push(WorkspaceSnapshot {
+            id: 7,
+            name: "7".to_owned(),
+            layout_id: "master".to_owned(),
+            window_count: 1,
+            active: false,
+            urgent: false,
+        });
+        snap3.compositor = KylverCompositorSnapshot::from_protocol(raw_comp);
+        let ctx3 = SurfaceContext::new(
+            bar_panel_id(&output.connector_name),
+            Arc::new(snap3),
+            Some(output),
+            (1440.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+        bar.on_context(&ctx3);
+        let _ = bar
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("step after workspace_count = 3");
+        assert_eq!(
+            bar.cpu_runtime().runtime().state.effective_min_workspaces(),
+            3
+        );
+        assert!(bar.cpu_runtime().runtime().find("bar-ws-3").is_some());
+        assert!(bar.cpu_runtime().runtime().find("bar-ws-4").is_none());
+        assert!(bar.cpu_runtime().runtime().find("bar-ws-7").is_some());
     }
 }

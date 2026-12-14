@@ -1512,6 +1512,21 @@ impl SettingsState {
         self.update_shell_config(|cfg| cfg.bar.background = bg);
     }
 
+    /// Updates top-level `workspace_count` (`1..=10`) in `shell.toml` and clears any legacy
+    /// extension-local `kylver.workspaces.min_slots` override so the unified workspace count
+    /// applies live across the compositor, overview, built-in status bar, and `kylver.workspaces`.
+    pub fn set_workspace_count(&mut self, count: u32) {
+        let clamped = kylver_services::clamp_workspace_count(count);
+        self.update_shell_config(|cfg| {
+            cfg.workspace_count = clamped;
+            let _ = cfg.extensions.set_extension_setting(
+                "kylver.workspaces",
+                "min_slots",
+                serde_json::Value::Null,
+            );
+        });
+    }
+
     /// Shows or hides the status bar via compositor IPC.
     pub fn set_bar_visible(&mut self, visible: bool) {
         self.record_host_result(self.host.set_bar_visible(visible), None);

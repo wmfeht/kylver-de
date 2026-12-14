@@ -1910,6 +1910,9 @@ pub struct CompositorSnapshot {
     /// Active parametric roundness percentage (`0..=200`).
     #[serde(default = "default_roundness_percent")]
     pub roundness_percent: u16,
+    /// Configured minimum number of workspace slots (`1..=10`, default `5`).
+    #[serde(default = "default_workspace_count")]
+    pub workspace_count: u32,
     /// Known workspaces.
     #[serde(default)]
     pub workspaces: Vec<WorkspaceSnapshot>,
@@ -2051,6 +2054,7 @@ impl Default for CompositorSnapshot {
             shell_connected: false,
             theme_name: String::new(),
             roundness_percent: 0,
+            workspace_count: default_workspace_count(),
             workspaces: Vec::new(),
             windows: Vec::new(),
             outputs: Vec::new(),
@@ -2090,6 +2094,10 @@ const fn default_scale_120() -> u32 {
 
 const fn default_roundness_percent() -> u16 {
     100
+}
+
+const fn default_workspace_count() -> u32 {
+    5
 }
 
 const fn default_night_light_day_kelvin() -> u32 {
@@ -2814,6 +2822,7 @@ mod tests {
             shell_connected: true,
             theme_name: "kylver-dark".to_owned(),
             roundness_percent: 120,
+            workspace_count: 5,
             workspaces: vec![WorkspaceSnapshot {
                 id: 2,
                 name: "2".to_owned(),
@@ -2995,6 +3004,7 @@ mod tests {
             serde_json::from_str(legacy_json).expect("deserialize legacy snapshot");
         assert_eq!(legacy.wayland_display, "wayland-1");
         assert_eq!(legacy.active_workspace, 1);
+        assert_eq!(legacy.workspace_count, 5);
         assert!(legacy.shell_connected);
         assert_eq!(legacy.night_light, None);
         assert_eq!(legacy.shell_ownership_mode, None);
@@ -3016,6 +3026,16 @@ mod tests {
         assert_eq!(legacy.outputs[0].vrr, VrrMode::Off);
         assert!(!legacy.outputs[0].vrr_capable);
         assert!(!legacy.outputs[0].vrr_active);
+
+        let with_ws_count = CompositorSnapshot {
+            workspace_count: 8,
+            ..CompositorSnapshot::default()
+        };
+        let encoded_ws =
+            serde_json::to_string(&with_ws_count).expect("serialize snapshot with workspace_count");
+        let decoded_ws: CompositorSnapshot =
+            serde_json::from_str(&encoded_ws).expect("deserialize snapshot with workspace_count");
+        assert_eq!(decoded_ws.workspace_count, 8);
     }
 
     #[test]
