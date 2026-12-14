@@ -1564,4 +1564,96 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn lock_screen_4k_and_ultrawide_blurred_wallpaper_keeps_rune_ring_compact() {
+        use image::{ImageBuffer, Rgba};
+        use kylver_protocol::shm_ring::{PanelGlassSpec, ShmRingReader};
+        use kylver_shell_core::{
+            CpuPanelRuntime, MAX_BLURRED_WALLPAPER_HEIGHT, MAX_BLURRED_WALLPAPER_WIDTH,
+            WallpaperBackdrop,
+        };
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let wall_path = tmp.path().join("still-4k.png");
+        let img = ImageBuffer::from_fn(320, 180, |x, y| {
+            Rgba([((x * 255) / 320) as u8, ((y * 255) / 180) as u8, 180, 255])
+        });
+        img.save(&wall_path).expect("save wallpaper png");
+
+        let mut backdrop = WallpaperBackdrop::from_path(Some(wall_path));
+        assert!(backdrop.is_loaded());
+
+        for (out_w, out_h) in [(3840_u32, 2160_u32), (5120_u32, 1440_u32)] {
+            let prepared = backdrop
+                .get_or_prepare(out_w, out_h)
+                .expect("prepared blurred wallpaper");
+            assert!(
+                prepared.width <= MAX_BLURRED_WALLPAPER_WIDTH
+                    && prepared.height <= MAX_BLURRED_WALLPAPER_HEIGHT,
+                "blurred wallpaper for {out_w}x{out_h} must stay <= 480x270, got {}x{}",
+                prepared.width,
+                prepared.height
+            );
+            assert!(
+                prepared.rgba.len() < 1024 * 1024,
+                "blurred wallpaper for {out_w}x{out_h} must stay < 1 MiB, got {} bytes",
+                prepared.rgba.len()
+            );
+
+            let mut state = sample_state(SemanticTokens::dark_default(), true);
+            state.width = out_w;
+            state.height = out_h;
+            state.set_wallpaper(Some(prepared));
+
+            let mut rt = CpuPanelRuntime::new(
+                format!("lock-4k-{out_w}x{out_h}"),
+                state,
+                lock_screen_view,
+                (out_w as f32, out_h as f32),
+                1.0,
+            )
+            .expect("create 4K lock runtime");
+            let meta = rt
+                .step_frame(0.016, PanelGlassSpec::default())
+                .expect("step 4K lock frame")
+                .expect("frame meta");
+
+            // Double-buffered v2 ring must stay compact (<= 4 MiB image region per slot, <= 24 MiB
+            // total; ~17 MiB with Rune's shelf-packed atlas page vs the 73 MiB 4K ring).
+            assert!(
+                rt.ring_layout().image_region_bytes() <= 4 * 1024 * 1024,
+                "4K/ultrawide blurred lock image region must stay <= 4 MiB per slot, got {} bytes",
+                rt.ring_layout().image_region_bytes()
+            );
+            assert!(
+                (rt.ring_byte_size() as usize) <= 24 * 1024 * 1024,
+                "4K/ultrawide blurred lock ring must stay <= 24 MiB, got {} bytes",
+                rt.ring_byte_size()
+            );
+
+            let reader = ShmRingReader::from_fd(
+                rt.try_clone_ring_fd().expect("clone ring fd"),
+                rt.ring_byte_size() as usize,
+            )
+            .expect("open ShmRingReader");
+            let delta = reader
+                .read_slot_image_delta(meta.slot_idx as usize)
+                .expect("read image delta")
+                .expect("v2 ring must contain image delta");
+            assert!(
+                delta
+                    .updates
+                    .iter()
+                    .any(|u| u.active && !u.rgba.is_empty() && u.rgba.len() <= 4 * 1024 * 1024),
+                "expected active compact blurred wallpaper page (<= 4 MiB) in ImageAtlasDelta, got {:?}",
+                delta
+                    .updates
+                    .iter()
+                    .map(|u| (u.active, u.width, u.height, u.rgba.len()))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
 }

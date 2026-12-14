@@ -3009,3 +3009,243 @@ fn ext_session_lock_defers_locked_until_every_active_output_presents_locked_fram
     queue.roundtrip(&mut h_locker).expect("headless unlock");
     handle.stop().expect("stop headless compositor");
 }
+
+// ---------------------------------------------------------------------------
+// Test 9: 4K (3840x2160) session lock with blurred still wallpaper (Issue #199)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kylver_shell_locker_locks_4k_output_with_blurred_still_wallpaper_without_ring_rejection() {
+    let shell_bin = resolve_or_build_shell_binary();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let cfg_home = tmp.path().join("config");
+    let data_home = tmp.path().join("data");
+    let state_home = tmp.path().join("state");
+    let runtime_dir = tmp.path().join("runtime");
+    let kylver_cfg = cfg_home.join("kylver");
+    std::fs::create_dir_all(&kylver_cfg).expect("mkdir config/kylver");
+    std::fs::create_dir_all(&data_home).expect("mkdir data");
+    std::fs::create_dir_all(&state_home).expect("mkdir state");
+    std::fs::create_dir_all(&runtime_dir).expect("mkdir runtime");
+
+    // Seed a real still wallpaper image + `theme.toml` + `shell.toml` (`blur_wallpaper = true`).
+    let wall_path = kylver_cfg.join("still-4k.png");
+    let wall_img = image::ImageBuffer::from_fn(640, 360, |x, y| {
+        image::Rgba([((x * 255) / 640) as u8, ((y * 255) / 360) as u8, 170, 255])
+    });
+    wall_img.save(&wall_path).expect("save still wallpaper png");
+    let escaped_wall = wall_path.to_string_lossy().replace('\\', "\\\\");
+    std::fs::write(
+        kylver_cfg.join("theme.toml"),
+        format!("wallpaper = \"{escaped_wall}\"\n"),
+    )
+    .expect("write theme.toml");
+    std::fs::write(
+        kylver_cfg.join("shell.toml"),
+        "[lock]\nblur_wallpaper = true\n",
+    )
+    .expect("write shell.toml");
+
+    let sock_name = format!("kylver-locker-4k-e2e-{}", std::process::id());
+    let sock_path = runtime_dir.join(&sock_name);
+
+    let listener =
+        ListeningSocket::bind_absolute(sock_path).expect("bind Wayland listening socket");
+    let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        sock_name.clone(),
+        Size::new(3840, 2160),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("init 4K KylverState");
+
+    let extra_env = vec![
+        (
+            "XDG_RUNTIME_DIR".to_owned(),
+            runtime_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_CONFIG_HOME".to_owned(),
+            cfg_home.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_DATA_HOME".to_owned(),
+            data_home.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_STATE_HOME".to_owned(),
+            state_home.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_DATA_DIRS".to_owned(),
+            data_home.to_string_lossy().into_owned(),
+        ),
+        ("HOME".to_owned(), tmp.path().to_string_lossy().into_owned()),
+    ];
+
+    // Spawn real `kylver-shell --locker` WITHOUT `--no-watchers` so it loads our isolated
+    // `theme.toml` (with still wallpaper) and `shell.toml` (`blur_wallpaper = true`).
+    let mut supervisor = LockerSupervisor::with_defaults(Some(shell_bin));
+
+    state.dispatch(Action::LockSession);
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
+
+    let spawned = supervisor.poll(&mut state, &sock_name, &extra_env, Instant::now());
+    assert!(
+        matches!(spawned, LockerPollOutcome::Spawned { spawn_count: 1, .. }),
+        "expected initial Spawned outcome, got {spawned:?}"
+    );
+
+    let mut clients = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline && !state.is_session_lock_secure() {
+        while let Some(stream) = listener.accept().expect("accept 4K locker client") {
+            let client = display
+                .handle()
+                .insert_client(stream, Arc::new(ClientState::default()))
+                .expect("insert 4K locker client");
+            clients.push(client);
+        }
+        display.dispatch_clients(&mut state).expect("dispatch");
+        let _ = state.poll_session_lock();
+        if state.core.is_locked() {
+            let _ = state.mark_all_outputs_locked_frame_presented();
+        }
+        state.ack_headless_shell_frames();
+        let _ = supervisor.poll(&mut state, &sock_name, &extra_env, Instant::now());
+        display.flush_clients().expect("flush");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(
+        state.is_session_lock_secure(),
+        "4K kylver-shell --locker with blurred still wallpaper must become lock-secure immediately (phase={:?})",
+        state.core.session_lock_phase()
+    );
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+
+    let rune_rec = state
+        .rune_surfaces
+        .surfaces()
+        .find(|rec| rec.last_frame_seq.is_some_and(|seq| seq >= 1))
+        .expect("expected committed kylver_rune_surface_v1 record on 4K lock output");
+    assert_eq!(
+        (rune_rec.logical_width, rune_rec.logical_height),
+        (3840, 2160)
+    );
+    let layout = rune_rec
+        .ring_layout
+        .expect("4K lock surface must have a validated attached memfd ring");
+    assert!(
+        layout.image_region_bytes() > 0 && layout.image_region_bytes() <= 4 * 1024 * 1024,
+        "4K lock surface with still wallpaper must upload compact blurred wallpaper via v2 ImageAtlas (<= 4 MiB per slot), got {} bytes",
+        layout.image_region_bytes()
+    );
+    assert!(
+        layout.total_byte_size() <= 24 * 1024 * 1024,
+        "4K blurred lock ring must stay compact (<= 24 MiB), not 73 MiB; got {} bytes",
+        layout.total_byte_size()
+    );
+
+    supervisor.shutdown(Duration::from_secs(2));
+    assert!(supervisor.child_pid().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: Stalled Rune frame_done triggers automatic wl_shm fallback recovery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kylver_shell_locker_recovers_to_wl_shm_when_rune_frame_done_never_arrives() {
+    let shell_bin = resolve_or_build_shell_binary();
+    let tmp = TempDir::new().expect("tempdir");
+    let sock_name = format!("kylver-locker-ack-timeout-e2e-{}", std::process::id());
+    let sock_path = tmp.path().join(&sock_name);
+
+    let listener =
+        ListeningSocket::bind_absolute(sock_path).expect("bind Wayland listening socket");
+    let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+    // `track_renderer_buffers = true` suppresses automatic headless `frame_done` acknowledgements
+    // so we can deterministically simulate a stalled/rejected Rune commit whose `frame_done`
+    // never arrives.
+    let mut state = KylverState::new(
+        display.handle(),
+        sock_name.clone(),
+        Size::new(1280, 720),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+
+    let extra_env = vec![(
+        "XDG_RUNTIME_DIR".to_owned(),
+        tmp.path().to_string_lossy().into_owned(),
+    )];
+    let mut supervisor =
+        LockerSupervisor::with_defaults(Some(shell_bin)).with_extra_args(["--no-watchers"]);
+
+    state.dispatch(Action::LockSession);
+    let spawned = supervisor.poll(&mut state, &sock_name, &extra_env, Instant::now());
+    assert!(
+        matches!(spawned, LockerPollOutcome::Spawned { spawn_count: 1, .. }),
+        "expected initial Spawned outcome, got {spawned:?}"
+    );
+
+    let mut clients = Vec::new();
+    let mut saw_initial_rune_commit = false;
+    let mut recovered_to_shm = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        while let Some(stream) = listener.accept().expect("accept locker client") {
+            let client = display
+                .handle()
+                .insert_client(stream, Arc::new(ClientState::default()))
+                .expect("insert locker client");
+            clients.push(client);
+        }
+        display.dispatch_clients(&mut state).expect("dispatch");
+        let _ = state.poll_session_lock();
+        if state.core.is_locked() {
+            let _ = state.mark_all_outputs_locked_frame_presented();
+        }
+        // Intentionally DO NOT call `ack_headless_shell_frames()` or `flush_frame_dones()`!
+        let _ = supervisor.poll(&mut state, &sock_name, &extra_env, Instant::now());
+        display.flush_clients().expect("flush");
+
+        let has_rune_surface = state.rune_surfaces.surfaces().next().is_some();
+        if has_rune_surface
+            && state
+                .rune_surfaces
+                .surfaces()
+                .any(|rec| rec.pending_commit.is_some())
+        {
+            saw_initial_rune_commit = true;
+        }
+        if saw_initial_rune_commit && !has_rune_surface && state.is_session_lock_secure() {
+            recovered_to_shm = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        saw_initial_rune_commit,
+        "locker should initially attempt a kylver_rune_surface_v1 commit"
+    );
+    assert!(
+        recovered_to_shm,
+        "locker must recover from unacknowledged Rune frame_done by destroying kylver_rune_surface_v1 and committing a wl_shm lock buffer"
+    );
+    assert!(state.is_session_lock_secure());
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+
+    supervisor.shutdown(Duration::from_secs(2));
+    assert!(supervisor.child_pid().is_none());
+}

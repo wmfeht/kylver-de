@@ -885,3 +885,70 @@ fn explicit_destroy_and_client_disconnect_cleanly_remove_window_and_rune_surface
         "abrupt client disconnect must remove both managed window and kylver_rune_surface_v1 record"
     );
 }
+
+#[test]
+fn accepts_valid_v2_image_ring_above_64_mib_and_rejects_above_v2_cap() {
+    let harness = TestHarness::start(Size::new(3840, 2160));
+    let (_conn, mut queue, mut client) = harness.connect();
+    let qh = queue.handle();
+
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let rune_mgr = client
+        .rune_manager
+        .clone()
+        .expect("kylver_rune_surface_manager_v1");
+
+    let surface = compositor.create_surface(&qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    toplevel.set_app_id("org.kylver.LargeV2RingTest".to_owned());
+    let rune_surface = rune_mgr.attach_surface(&surface, &qh, ());
+    surface.commit();
+    queue.roundtrip(&mut client).expect("initial roundtrip");
+
+    // Construct a valid 73 MiB double-buffered v2 ring (32 MiB per-slot image region — the exact
+    // layout previously rejected by the stale 64 MiB MAX_RUNE_RING_BYTE_SIZE cap).
+    let v2_layout = RingLayout::with_image_region(4096, 2048, 2048, 32 * 1024 * 1024)
+        .expect("73 MiB v2 ring layout");
+    assert!(v2_layout.total_byte_size() > 64 * 1024 * 1024);
+    assert!(v2_layout.total_byte_size() <= MAX_RUNE_RING_BYTE_SIZE);
+
+    let writer = ShmRingWriter::create("v2-73mib-ring", v2_layout).expect("create 73 MiB v2 ring");
+    rune_surface.attach_ring(writer.as_fd(), writer.byte_size_u32());
+    let instances = non_zero_instances(1);
+    writer
+        .write_slot_instances(0, &instances)
+        .expect("write slot 0");
+    rune_surface.commit_frame(0, 1, 1, 0, 0, 2048, 64, 3840, 2160, 0, 255, 0);
+    surface.commit();
+    queue
+        .roundtrip(&mut client)
+        .expect("73 MiB v2 ring attach + commit must succeed");
+
+    assert_eq!(
+        client.frame_dones,
+        vec![(0, 1)],
+        "valid 73 MiB v2 ring must be accepted and emit frame_done(0, 1)"
+    );
+    let infos = harness.handle.rune_surfaces().expect("query rune surfaces");
+    assert_eq!(infos.len(), 1);
+    assert!(infos[0].has_ring);
+    assert_eq!(infos[0].last_frame_seq, Some(1));
+    assert_eq!(infos[0].logical_width, 3840);
+    assert_eq!(infos[0].logical_height, 2160);
+
+    // Truly oversized rings above the v2 protocol maximum must still be rejected cleanly without
+    // poisoning the existing attached ring.
+    let bad_fd = rustix::fs::memfd_create("oversized-ring", MemfdFlags::CLOEXEC).expect("memfd");
+    let huge_byte_size = u32::try_from(MAX_RUNE_RING_BYTE_SIZE + 4096).expect("fits u32");
+    rune_surface.attach_ring(bad_fd.as_fd(), huge_byte_size);
+    writer
+        .write_slot_instances(1, &instances)
+        .expect("write slot 1");
+    rune_surface.commit_frame(1, 2, 1, 0, 0, 2048, 64, 3840, 2160, 0, 255, 0);
+    queue
+        .roundtrip(&mut client)
+        .expect("subsequent commit after rejected oversized attach_ring");
+    assert_eq!(client.frame_dones, vec![(0, 1), (1, 2)]);
+}

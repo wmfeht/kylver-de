@@ -91,6 +91,25 @@ pub const MAX_WALLPAPER_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 /// surface configures.
 pub const MAX_TARGET_RENDER_DIM: u32 = 16_384;
 
+/// Maximum width in pixels of a pre-blurred lock-screen wallpaper uploaded to Rune's `ImageAtlas`
+/// (`<= 480×270` = `<= 518 KiB` RGBA8; GPU scales to native output size via `SurfaceFit::Fill`).
+pub const MAX_BLURRED_WALLPAPER_WIDTH: u32 = 480;
+
+/// Maximum height in pixels of a pre-blurred lock-screen wallpaper uploaded to Rune's `ImageAtlas`.
+pub const MAX_BLURRED_WALLPAPER_HEIGHT: u32 = 270;
+
+/// Maximum width in pixels of an unblurred (`blur_wallpaper = false`) lock-screen wallpaper
+/// uploaded to Rune's `ImageAtlas` so 4K/8K outputs never overflow double-buffered ring budgets.
+pub const MAX_UNBLURRED_WALLPAPER_WIDTH: u32 = 1920;
+
+/// Maximum height in pixels of an unblurred (`blur_wallpaper = false`) lock-screen wallpaper
+/// uploaded to Rune's `ImageAtlas`.
+pub const MAX_UNBLURRED_WALLPAPER_HEIGHT: u32 = 1080;
+
+/// Default deadline waiting for `kylver_rune_surface_v1.frame_done` before assuming a rejected
+/// ring/commit and recovering via gradient-only Rune or `wl_shm` fallback.
+pub const DEFAULT_RUNE_FRAME_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Returns `true` if `ext_session_lock_surface_v1::Event::Configure` dimensions are non-zero and
 /// within [`MAX_TARGET_RENDER_DIM`].
 #[must_use]
@@ -1019,17 +1038,18 @@ pub fn is_video_extension(path: &Path) -> bool {
         })
 }
 
-/// Pre-blurred, cover-cropped wallpaper RGBA8 cache keyed by `(width, height)`.
+/// Pre-blurred or bounded cover-cropped wallpaper RGBA8 cache keyed by `(width, height, blur)`.
 ///
 /// Enforces strict image-bomb limits ([`MAX_WALLPAPER_FILE_BYTES`], [`MAX_WALLPAPER_DIM`],
-/// [`MAX_WALLPAPER_DECODE_ALLOC`]), skips video files, and gracefully degrades to `None` so the
-/// lock screen falls back cleanly to a subtle theme gradient.
+/// [`MAX_WALLPAPER_DECODE_ALLOC`]), skips video files, keeps blurred wallpapers at compact blur
+/// resolution (`<= 480×270`, `< 1 MiB`) so GPU/Rune scales them for free via `SurfaceFit::Fill`,
+/// and gracefully degrades to `None` so the lock screen falls back cleanly to a theme gradient.
 #[derive(Default)]
 pub struct WallpaperBackdrop {
     source_path: Option<PathBuf>,
     decoded: Option<image::DynamicImage>,
-    scaled_cache: HashMap<(u32, u32), Arc<RgbaImageBuffer>>,
-    cache_order: VecDeque<(u32, u32)>,
+    scaled_cache: HashMap<(u32, u32, bool), Arc<RgbaImageBuffer>>,
+    cache_order: VecDeque<(u32, u32, bool)>,
 }
 
 impl WallpaperBackdrop {
@@ -1083,8 +1103,27 @@ impl WallpaperBackdrop {
         self.source_path.as_deref()
     }
 
-    /// Returns a blurred, cover-cropped [`RgbaImageBuffer`] prepared for output `(width, height)`.
+    /// Returns a blurred, cover-cropped [`RgbaImageBuffer`] prepared for output `(width, height)`
+    /// at compact blur resolution (`<= 480×270`, `< 1 MiB` RGBA8).
     pub fn get_or_prepare(&mut self, width: u32, height: u32) -> Option<Arc<RgbaImageBuffer>> {
+        self.get_or_prepare_for_mode(width, height, true)
+    }
+
+    /// Returns a cover-cropped [`RgbaImageBuffer`] prepared for output `(width, height)`.
+    ///
+    /// - When `blur == true`, keeps the image at compact blur resolution
+    ///   (`<= MAX_BLURRED_WALLPAPER_WIDTH × MAX_BLURRED_WALLPAPER_HEIGHT`, `< 1 MiB`) so Rune's
+    ///   `ImageAtlas` never allocates multi-megabyte 4K buffers and the GPU upscales smoothly via
+    ///   `SurfaceFit::Fill`.
+    /// - When `blur == false`, bounds the image to
+    ///   `<= MAX_UNBLURRED_WALLPAPER_WIDTH × MAX_UNBLURRED_WALLPAPER_HEIGHT` preserving aspect
+    ///   ratio so 4K/8K displays stay well within double-buffered ring budgets.
+    pub fn get_or_prepare_for_mode(
+        &mut self,
+        width: u32,
+        height: u32,
+        blur: bool,
+    ) -> Option<Arc<RgbaImageBuffer>> {
         if width == 0
             || height == 0
             || width > MAX_TARGET_RENDER_DIM
@@ -1092,12 +1131,16 @@ impl WallpaperBackdrop {
         {
             return None;
         }
-        let key = (width, height);
+        let key = (width, height, blur);
         if let Some(existing) = self.scaled_cache.get(&key) {
             return Some(Arc::clone(existing));
         }
         let img = self.decoded.as_ref()?;
-        let prepared = Arc::new(build_blurred_wallpaper_rgba(img, key.0, key.1)?);
+        let prepared = if blur {
+            Arc::new(build_blurred_wallpaper_rgba(img, width, height)?)
+        } else {
+            Arc::new(build_unblurred_wallpaper_rgba(img, width, height)?)
+        };
         while self.scaled_cache.len() >= MAX_WALLPAPER_CACHE_ENTRIES {
             if let Some(oldest) = self.cache_order.pop_front() {
                 self.scaled_cache.remove(&oldest);
@@ -1126,11 +1169,11 @@ fn decode_bounded_wallpaper(path: &Path) -> Option<image::DynamicImage> {
     Some(img)
 }
 
-fn build_blurred_wallpaper_rgba(
+fn center_crop_for_aspect(
     img: &image::DynamicImage,
     target_w: u32,
     target_h: u32,
-) -> Option<RgbaImageBuffer> {
+) -> Option<image::DynamicImage> {
     let (src_w, src_h) = img.dimensions();
     if src_w == 0 || src_h == 0 || target_w == 0 || target_h == 0 {
         return None;
@@ -1147,11 +1190,43 @@ fn build_blurred_wallpaper_rgba(
         (0, (src_h - ch) / 2, src_w, ch)
     };
 
-    let cropped = img.crop_imm(crop_x, crop_y, crop_w, crop_h);
+    Some(img.crop_imm(crop_x, crop_y, crop_w, crop_h))
+}
 
-    // Downscale to 1/4 resolution for fast multi-pass separable box blur, then smoothly upscale.
-    let small_w = (target_w / 4).clamp(64, 480);
-    let small_h = (target_h / 4).clamp(36, 270);
+fn fit_within_bounds_preserving_aspect(
+    target_w: u32,
+    target_h: u32,
+    desired_scale: f64,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32) {
+    let max_scale = (f64::from(max_w) / f64::from(target_w))
+        .min(f64::from(max_h) / f64::from(target_h))
+        .min(1.0);
+    let scale = desired_scale.min(max_scale);
+    let w = ((f64::from(target_w) * scale).round() as u32).clamp(1, max_w.min(target_w));
+    let h = ((f64::from(target_h) * scale).round() as u32).clamp(1, max_h.min(target_h));
+    (w, h)
+}
+
+fn build_blurred_wallpaper_rgba(
+    img: &image::DynamicImage,
+    target_w: u32,
+    target_h: u32,
+) -> Option<RgbaImageBuffer> {
+    let cropped = center_crop_for_aspect(img, target_w, target_h)?;
+
+    // Downscale to compact blur resolution (`<= 480×270`, `< 1 MiB`) preserving target aspect
+    // ratio so the 3-pass separable box blur stays isotropic and Rune uploads a tiny image that
+    // the GPU upscales smoothly via `SurfaceFit::Fill` instead of CPU-upscaling to 4K.
+    let min_scale = (64.0 / f64::from(target_w)).min(1.0);
+    let (small_w, small_h) = fit_within_bounds_preserving_aspect(
+        target_w,
+        target_h,
+        0.25_f64.max(min_scale),
+        MAX_BLURRED_WALLPAPER_WIDTH,
+        MAX_BLURRED_WALLPAPER_HEIGHT,
+    );
     let mut small = cropped
         .resize_exact(small_w, small_h, image::imageops::FilterType::Triangle)
         .to_rgba8();
@@ -1160,21 +1235,42 @@ fn build_blurred_wallpaper_rgba(
     box_blur_rgba(&mut small, 4);
     box_blur_rgba(&mut small, 3);
 
-    // Keep the blurred image at exact target dimensions for wl_shm and crisp Rune presentation.
-    let full = image::imageops::resize(
-        &small,
-        target_w,
-        target_h,
-        image::imageops::FilterType::Triangle,
-    );
-    let mut rgba = full.into_raw();
+    let mut rgba = small.into_raw();
     for px in rgba.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
 
     Some(RgbaImageBuffer {
-        width: target_w,
-        height: target_h,
+        width: small_w,
+        height: small_h,
+        rgba,
+    })
+}
+
+fn build_unblurred_wallpaper_rgba(
+    img: &image::DynamicImage,
+    target_w: u32,
+    target_h: u32,
+) -> Option<RgbaImageBuffer> {
+    let cropped = center_crop_for_aspect(img, target_w, target_h)?;
+    let (out_w, out_h) = fit_within_bounds_preserving_aspect(
+        target_w,
+        target_h,
+        1.0,
+        MAX_UNBLURRED_WALLPAPER_WIDTH,
+        MAX_UNBLURRED_WALLPAPER_HEIGHT,
+    );
+    let resized = cropped
+        .resize_exact(out_w, out_h, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let mut rgba = resized.into_raw();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+
+    Some(RgbaImageBuffer {
+        width: out_w,
+        height: out_h,
         rgba,
     })
 }
@@ -1750,6 +1846,7 @@ pub struct NativeSessionLocker {
     view_fn: LockViewFn,
     font_setup: Option<LockFontSetupFn>,
     power_executor: LockPowerExecutor,
+    frame_ack_timeout: Duration,
 }
 
 impl Default for NativeSessionLocker {
@@ -1782,6 +1879,7 @@ impl NativeSessionLocker {
             view_fn: default_lock_view,
             font_setup: None,
             power_executor: Arc::new(dispatch_logind_power_action),
+            frame_ack_timeout: DEFAULT_RUNE_FRAME_ACK_TIMEOUT,
         }
     }
 
@@ -1804,6 +1902,14 @@ impl NativeSessionLocker {
     #[must_use]
     pub fn with_power_executor(mut self, power_executor: LockPowerExecutor) -> Self {
         self.power_executor = power_executor;
+        self
+    }
+
+    /// Overrides the timeout waiting for `kylver_rune_surface_v1.frame_done` before triggering
+    /// automatic gradient-only / `wl_shm` fallback recovery (useful for deterministic tests).
+    #[must_use]
+    pub const fn with_frame_ack_timeout(mut self, timeout: Duration) -> Self {
+        self.frame_ack_timeout = timeout;
         self
     }
 
@@ -1947,6 +2053,8 @@ impl NativeSessionLocker {
             shake: LockShakeAnimation::new(),
             power_confirm: PowerConfirmState::new(),
             anim_timer_token: None,
+            frame_ack_timeout: self.frame_ack_timeout,
+            frame_ack_timer_token: None,
             last_frame_at: Instant::now(),
         };
         state.ensure_default_keymap();
@@ -2151,10 +2259,64 @@ struct OutputSlot {
     scale: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuneRecoveryTrigger {
+    /// `kylver_rune_surface_v1.frame_done` did not arrive within `frame_ack_timeout`.
+    FrameAckTimeout,
+    /// `CpuPanelRuntime::step_frame` failed synchronously inside `render_and_commit_surface`.
+    StepError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuneRecoveryAction {
+    /// Disable wallpaper and rebuild a compact v1 gradient-only Rune ring.
+    RetryGradientOnlyRune,
+    /// Destroy `kylver_rune_surface_v1` and switch the lock surface to `wl_shm` CPU fallback.
+    FallbackToWlShm,
+    /// No `wl_shm` is available after an async `FrameAckTimeout`; clear in-flight gate and retry once.
+    ResyncRuneOnce,
+    /// Already in gradient-only Rune mode with no `wl_shm` during a synchronous `StepError`;
+    /// clear in-flight state and stop without recursing into `render_and_commit_surface`.
+    AbortWithoutRecursing,
+}
+
+const fn plan_rune_recovery_action(
+    can_drop_wallpaper: bool,
+    has_shm: bool,
+    trigger: RuneRecoveryTrigger,
+) -> RuneRecoveryAction {
+    if can_drop_wallpaper {
+        RuneRecoveryAction::RetryGradientOnlyRune
+    } else if has_shm {
+        RuneRecoveryAction::FallbackToWlShm
+    } else {
+        match trigger {
+            RuneRecoveryTrigger::FrameAckTimeout => RuneRecoveryAction::ResyncRuneOnce,
+            RuneRecoveryTrigger::StepError => RuneRecoveryAction::AbortWithoutRecursing,
+        }
+    }
+}
+
+fn next_rune_ack_remaining(
+    in_flight_timestamps: impl IntoIterator<Item = Option<Instant>>,
+    now: Instant,
+    timeout: Duration,
+) -> Option<Duration> {
+    let mut min_remaining: Option<Duration> = None;
+    for since in in_flight_timestamps.into_iter().flatten() {
+        let elapsed = now.saturating_duration_since(since);
+        let rem = timeout.saturating_sub(elapsed);
+        min_remaining = Some(min_remaining.map_or(rem, |cur| cur.min(rem)));
+    }
+    min_remaining
+}
+
 enum LockSurfaceBackend {
     Rune {
         rune_surface: KylverRuneSurfaceV1,
         runtime: Box<CpuPanelRuntime<LockSurfaceState>>,
+        in_flight_since: Option<Instant>,
+        wallpaper_disabled: bool,
     },
     Shm {
         buffers: Vec<ShmFrameBuffer>,
@@ -2305,6 +2467,8 @@ struct WaylandLockState {
     shake: LockShakeAnimation,
     power_confirm: PowerConfirmState,
     anim_timer_token: Option<RegistrationToken>,
+    frame_ack_timeout: Duration,
+    frame_ack_timer_token: Option<RegistrationToken>,
     last_frame_at: Instant,
 }
 
@@ -2374,6 +2538,257 @@ impl WaylandLockState {
                 })
         {
             self.anim_timer_token = Some(token);
+        }
+    }
+
+    fn cancel_frame_ack_timer_if_idle(&mut self) {
+        let any_in_flight = self.surfaces.values().any(|slot| {
+            matches!(
+                slot.backend,
+                LockSurfaceBackend::Rune {
+                    in_flight_since: Some(_),
+                    ..
+                }
+            )
+        });
+        if !any_in_flight && let Some(token) = self.frame_ack_timer_token.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    fn ensure_frame_ack_timer(&mut self, qh: &QueueHandle<Self>) {
+        if self.frame_ack_timer_token.is_some() || self.should_exit {
+            return;
+        }
+        let timeout = self.frame_ack_timeout.max(Duration::from_millis(10));
+        let qh_ack = qh.clone();
+        if let Ok(token) =
+            self.loop_handle
+                .insert_source(Timer::from_duration(timeout), move |_, _, st| {
+                    if st.should_exit {
+                        st.frame_ack_timer_token = None;
+                        return TimeoutAction::Drop;
+                    }
+                    let now = Instant::now();
+                    let stalled: Vec<u32> = st
+                        .surfaces
+                        .iter()
+                        .filter_map(|(&out_id, slot)| match &slot.backend {
+                            LockSurfaceBackend::Rune {
+                                in_flight_since: Some(since),
+                                ..
+                            } if now.saturating_duration_since(*since) >= st.frame_ack_timeout => {
+                                Some(out_id)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+
+                    for out_id in stalled {
+                        st.recover_stalled_rune_surface(
+                            out_id,
+                            &qh_ack,
+                            RuneRecoveryTrigger::FrameAckTimeout,
+                        );
+                    }
+
+                    let min_remaining = next_rune_ack_remaining(
+                        st.surfaces.values().map(|slot| match &slot.backend {
+                            LockSurfaceBackend::Rune {
+                                in_flight_since, ..
+                            } => *in_flight_since,
+                            LockSurfaceBackend::Shm { .. } => None,
+                        }),
+                        Instant::now(),
+                        st.frame_ack_timeout,
+                    );
+
+                    if let Some(rem) = min_remaining {
+                        TimeoutAction::ToDuration(rem.max(Duration::from_millis(10)))
+                    } else {
+                        st.frame_ack_timer_token = None;
+                        TimeoutAction::Drop
+                    }
+                })
+        {
+            self.frame_ack_timer_token = Some(token);
+        }
+    }
+
+    fn build_rune_runtime(
+        &self,
+        output_id: u32,
+        output_name: String,
+        width: u32,
+        height: u32,
+        scale: f32,
+        is_primary: bool,
+    ) -> Result<CpuPanelRuntime<LockSurfaceState>, PanelRuntimeError> {
+        let init_state = LockSurfaceState::new(
+            output_id,
+            output_name,
+            width.max(1),
+            height.max(1),
+            is_primary,
+            &self.config,
+            self.avatar.clone(),
+        );
+        let mut runtime = CpuPanelRuntime::new(
+            format!("lock-{output_id}"),
+            init_state,
+            self.view_fn,
+            (width.max(1) as f32, height.max(1) as f32),
+            scale,
+        )?;
+        if let Some(setup) = &self.font_setup {
+            setup(runtime.runtime_mut(), &self.config.tokens);
+        }
+        Ok(runtime)
+    }
+
+    /// Recovers a lock surface whose `kylver_rune_surface_v1` ring/commit failed or timed out
+    /// waiting for `frame_done`, preventing a permanent black-screen deadlock while strictly
+    /// bounding synchronous re-entry:
+    /// 1. First, if a wallpaper was active on the Rune surface, disable wallpaper and rebuild a
+    ///    minimal v1 `CpuPanelRuntime` (no image region) so a compact gradient-only ring attaches.
+    /// 2. Otherwise, if `wl_shm` is available, seamlessly switch the surface to `wl_shm` fallback
+    ///    (destroying `rune_surface`) and commit a CPU-rasterized lock frame immediately.
+    /// 3. If `wl_shm` is unavailable: on asynchronous [`RuneRecoveryTrigger::FrameAckTimeout`],
+    ///    unblock the in-flight gate and retry once; on synchronous
+    ///    [`RuneRecoveryTrigger::StepError`], log and return without recursing into
+    ///    `render_and_commit_surface` so persistent step errors cannot overflow the stack.
+    fn recover_stalled_rune_surface(
+        &mut self,
+        output_id: u32,
+        qh: &QueueHandle<Self>,
+        trigger: RuneRecoveryTrigger,
+    ) {
+        let Some((width, height)) = self
+            .surfaces
+            .get(&output_id)
+            .and_then(|s| s.configured_size)
+        else {
+            return;
+        };
+        let (out_name, scale) = self.outputs.get(&output_id).map_or_else(
+            || (format!("output-{output_id}"), 1.0_f32),
+            |o| (o.name.clone(), (o.scale.max(1)) as f32),
+        );
+        let is_primary = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .primary_output_id()
+            == Some(output_id);
+
+        let has_wallpaper = self.backdrop.is_loaded();
+        let can_drop_wallpaper = self.surfaces.get(&output_id).is_some_and(|slot| {
+            matches!(
+                &slot.backend,
+                LockSurfaceBackend::Rune {
+                    wallpaper_disabled: false,
+                    runtime,
+                    ..
+                } if runtime.ring_layout().image_region_bytes() > 0 || has_wallpaper
+            )
+        });
+
+        let mut action = plan_rune_recovery_action(can_drop_wallpaper, self.shm.is_some(), trigger);
+
+        if action == RuneRecoveryAction::RetryGradientOnlyRune {
+            match self.build_rune_runtime(output_id, out_name, width, height, scale, is_primary) {
+                Ok(fresh_runtime) => {
+                    tracing::warn!(
+                        output_id,
+                        width,
+                        height,
+                        "kylver_rune_surface_v1 lock frame stalled or failed with wallpaper; retrying gradient-only Rune ring"
+                    );
+                    if let Some(slot) = self.surfaces.get_mut(&output_id)
+                        && let LockSurfaceBackend::Rune {
+                            runtime,
+                            in_flight_since,
+                            wallpaper_disabled,
+                            ..
+                        } = &mut slot.backend
+                    {
+                        **runtime = fresh_runtime;
+                        *in_flight_since = None;
+                        *wallpaper_disabled = true;
+                    }
+                    self.render_and_commit_surface(output_id, qh);
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        output_id,
+                        error = %err,
+                        "failed to allocate gradient-only Rune runtime during recovery; advancing fallback stage"
+                    );
+                    action = plan_rune_recovery_action(false, self.shm.is_some(), trigger);
+                }
+            }
+        }
+
+        match action {
+            RuneRecoveryAction::FallbackToWlShm => {
+                tracing::warn!(
+                    output_id,
+                    width,
+                    height,
+                    "kylver_rune_surface_v1 lock surface did not acknowledge frame; falling back to wl_shm"
+                );
+                if let Some(slot) = self.surfaces.get_mut(&output_id) {
+                    let prev = std::mem::replace(
+                        &mut slot.backend,
+                        LockSurfaceBackend::Shm {
+                            buffers: Vec::new(),
+                            retired_buffers: Vec::new(),
+                        },
+                    );
+                    if let LockSurfaceBackend::Rune { rune_surface, .. } = prev {
+                        rune_surface.destroy();
+                    }
+                }
+                self.cancel_frame_ack_timer_if_idle();
+                self.render_and_commit_surface(output_id, qh);
+            }
+            RuneRecoveryAction::ResyncRuneOnce => {
+                tracing::warn!(
+                    output_id,
+                    "kylver_rune_surface_v1 lock surface frame_done timed out and wl_shm is unavailable; retrying full resync"
+                );
+                if let Some(slot) = self.surfaces.get_mut(&output_id)
+                    && let LockSurfaceBackend::Rune {
+                        runtime,
+                        in_flight_since,
+                        ..
+                    } = &mut slot.backend
+                {
+                    runtime.on_frame_done(0, runtime.frame_seq());
+                    runtime.force_full_atlas_resync();
+                    *in_flight_since = None;
+                }
+                self.render_and_commit_surface(output_id, qh);
+            }
+            RuneRecoveryAction::AbortWithoutRecursing
+            | RuneRecoveryAction::RetryGradientOnlyRune => {
+                tracing::error!(
+                    output_id,
+                    "kylver_rune_surface_v1 step_frame failed in gradient-only mode and wl_shm is unavailable; halting synchronous retry"
+                );
+                if let Some(slot) = self.surfaces.get_mut(&output_id)
+                    && let LockSurfaceBackend::Rune {
+                        runtime,
+                        in_flight_since,
+                        ..
+                    } = &mut slot.backend
+                {
+                    runtime.on_frame_done(0, runtime.frame_seq());
+                    *in_flight_since = None;
+                }
+                self.cancel_frame_ack_timer_if_idle();
+            }
         }
     }
 
@@ -2579,36 +2994,21 @@ impl WaylandLockState {
             let init_w = out.width.max(1);
             let init_h = out.height.max(1);
             let scale = (out.scale.max(1)) as f32;
+            let out_name = out.name.clone();
             let is_primary = self
                 .shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .primary_output_id()
                 == Some(output_id);
-            let init_state = LockSurfaceState::new(
-                output_id,
-                out.name.clone(),
-                init_w,
-                init_h,
-                is_primary,
-                &self.config,
-                self.avatar.clone(),
-            );
-            match CpuPanelRuntime::new(
-                format!("lock-{output_id}"),
-                init_state,
-                self.view_fn,
-                (init_w as f32, init_h as f32),
-                scale,
-            ) {
-                Ok(mut runtime) => {
-                    if let Some(setup) = &self.font_setup {
-                        setup(runtime.runtime_mut(), &self.config.tokens);
-                    }
+            match self.build_rune_runtime(output_id, out_name, init_w, init_h, scale, is_primary) {
+                Ok(runtime) => {
                     let rune_surface = rune_manager.attach_surface(&surface, qh, output_id);
                     LockSurfaceBackend::Rune {
                         rune_surface,
                         runtime: Box::new(runtime),
+                        in_flight_since: None,
+                        wallpaper_disabled: false,
                     }
                 }
                 Err(err) => {
@@ -2716,7 +3116,11 @@ impl WaylandLockState {
         let now = Local::now();
         let time_text = now.format("%H:%M").to_string();
         let date_text = now.format("%A, %B %-d").to_string();
-        let wallpaper = self.backdrop.get_or_prepare(width, height);
+        let wallpaper = self.backdrop.get_or_prepare_for_mode(
+            width,
+            height,
+            self.config.lock_config.blur_wallpaper,
+        );
         let scale = self
             .outputs
             .get(&output_id)
@@ -2725,13 +3129,18 @@ impl WaylandLockState {
 
         let mut drained_actions = Vec::new();
         let mut committed = false;
+        let mut arm_ack_timer = false;
+        let mut step_failed = false;
 
         if let Some(slot) = self.surfaces.get_mut(&output_id) {
             match &mut slot.backend {
                 LockSurfaceBackend::Rune {
                     rune_surface,
                     runtime,
+                    in_flight_since,
+                    wallpaper_disabled,
                 } => {
+                    let rune_wallpaper = if *wallpaper_disabled { None } else { wallpaper };
                     runtime.set_viewport((width as f32, height as f32), scale);
                     runtime.update_state(|st, _tx| {
                         st.width = width;
@@ -2747,7 +3156,7 @@ impl WaylandLockState {
                         st.shake_offset_x = if is_primary { shake_x } else { 0.0 };
                         st.xkb_layout = xkb_layout;
                         st.pending_power_confirm = pending_confirm;
-                        st.set_wallpaper(wallpaper);
+                        st.set_wallpaper(rune_wallpaper);
                         true
                     });
 
@@ -2786,6 +3195,8 @@ impl WaylandLockState {
                                     u32::from(wants_next),
                                 );
                                 slot.surface.commit();
+                                *in_flight_since = Some(now_inst);
+                                arm_ack_timer = true;
                                 committed = true;
                             }
                             Ok(None) => {}
@@ -2793,8 +3204,9 @@ impl WaylandLockState {
                                 tracing::error!(
                                     output_id,
                                     error = %err,
-                                    "failed to step Rune lock frame"
+                                    "failed to step Rune lock frame; initiating recovery"
                                 );
+                                step_failed = true;
                             }
                         }
                     }
@@ -2827,6 +3239,15 @@ impl WaylandLockState {
                     }
                 }
             }
+        }
+
+        if arm_ack_timer {
+            self.ensure_frame_ack_timer(qh);
+        }
+
+        if step_failed {
+            self.recover_stalled_rune_surface(output_id, qh, RuneRecoveryTrigger::StepError);
+            return;
         }
 
         if committed {
@@ -2868,6 +3289,9 @@ impl WaylandLockState {
         if let Some(token) = self.anim_timer_token.take() {
             self.loop_handle.remove(token);
         }
+        if let Some(token) = self.frame_ack_timer_token.take() {
+            self.loop_handle.remove(token);
+        }
         if let Some(lock) = self.session_lock.take()
             && self.received_locked_event
         {
@@ -2886,6 +3310,9 @@ impl WaylandLockState {
         if let Some(token) = self.anim_timer_token.take() {
             self.loop_handle.remove(token);
         }
+        if let Some(token) = self.frame_ack_timer_token.take() {
+            self.loop_handle.remove(token);
+        }
         if let Some(lock) = self.session_lock.take()
             && !self.received_locked_event
         {
@@ -2901,6 +3328,9 @@ impl WaylandLockState {
     fn cleanup_globals(&mut self) {
         self.cancel_key_repeat();
         if let Some(token) = self.anim_timer_token.take() {
+            self.loop_handle.remove(token);
+        }
+        if let Some(token) = self.frame_ack_timer_token.take() {
             self.loop_handle.remove(token);
         }
         if let Some(kb) = self.keyboard.take()
@@ -2967,12 +3397,18 @@ fn render_shm_fallback_xrgb8888(
     let acc_g = srgb_u8(tokens.surface.accent.g);
     let acc_b = srgb_u8(tokens.surface.accent.b);
 
-    if let Some(wp) = wallpaper
-        && wp.width == width
-        && wp.height == height
-        && wp.rgba.len() == w * h * 4
-    {
-        // Composite blurred wallpaper with dark/light scrim into Xrgb8888 ([B, G, R, 0xFF]).
+    let valid_wp = wallpaper.filter(|wp| {
+        wp.width > 0
+            && wp.height > 0
+            && wp.rgba.len()
+                == (wp.width as usize)
+                    .saturating_mul(wp.height as usize)
+                    .saturating_mul(4)
+    });
+
+    if let Some(wp) = valid_wp {
+        // Composite blurred/bounded wallpaper (upscaling smoothly when compact blur resolution
+        // differs from target output dimensions) with dark/light scrim into Xrgb8888.
         let scrim_a: u32 = if tokens.is_light { 72 } else { 112 };
         let inv = 255 - scrim_a;
         let scrim_rgb: [u32; 3] = if tokens.is_light {
@@ -2980,19 +3416,75 @@ fn render_shm_fallback_xrgb8888(
         } else {
             [8, 12, 16]
         };
-        for (dst, src) in buf
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(wp.rgba.as_chunks::<4>().0.iter())
-        {
-            let r = (u32::from(src[0]) * inv + scrim_rgb[0] * scrim_a) / 255;
-            let g = (u32::from(src[1]) * inv + scrim_rgb[1] * scrim_a) / 255;
-            let b = (u32::from(src[2]) * inv + scrim_rgb[2] * scrim_a) / 255;
-            dst[0] = b as u8;
-            dst[1] = g as u8;
-            dst[2] = r as u8;
-            dst[3] = 0xFF;
+        if wp.width == width && wp.height == height {
+            for (dst, src) in buf
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(wp.rgba.as_chunks::<4>().0.iter())
+            {
+                let r = (u32::from(src[0]) * inv + scrim_rgb[0] * scrim_a) / 255;
+                let g = (u32::from(src[1]) * inv + scrim_rgb[1] * scrim_a) / 255;
+                let b = (u32::from(src[2]) * inv + scrim_rgb[2] * scrim_a) / 255;
+                dst[0] = b as u8;
+                dst[1] = g as u8;
+                dst[2] = r as u8;
+                dst[3] = 0xFF;
+            }
+        } else {
+            let sw = wp.width as usize;
+            let sh = wp.height as usize;
+            let x_max = (sw - 1) as f32;
+            let y_max = (sh - 1) as f32;
+            let dst_w_denom = (w.saturating_sub(1)).max(1) as f32;
+            let dst_h_denom = (h.saturating_sub(1)).max(1) as f32;
+            for y in 0..h {
+                let fy = (y as f32 / dst_h_denom) * y_max;
+                let y0 = (fy.floor() as usize).min(sh - 1);
+                let y1 = (y0 + 1).min(sh - 1);
+                let wy = fy - y0 as f32;
+                let row_dst = y * w * 4;
+                for x in 0..w {
+                    let fx = (x as f32 / dst_w_denom) * x_max;
+                    let x0 = (fx.floor() as usize).min(sw - 1);
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let wx = fx - x0 as f32;
+
+                    let i00 = (y0 * sw + x0) * 4;
+                    let i10 = (y0 * sw + x1) * 4;
+                    let i01 = (y1 * sw + x0) * 4;
+                    let i11 = (y1 * sw + x1) * 4;
+                    let w00 = (1.0 - wx) * (1.0 - wy);
+                    let w10 = wx * (1.0 - wy);
+                    let w01 = (1.0 - wx) * wy;
+                    let w11 = wx * wy;
+
+                    let sr = (f32::from(wp.rgba[i00]) * w00
+                        + f32::from(wp.rgba[i10]) * w10
+                        + f32::from(wp.rgba[i01]) * w01
+                        + f32::from(wp.rgba[i11]) * w11)
+                        .round() as u32;
+                    let sg = (f32::from(wp.rgba[i00 + 1]) * w00
+                        + f32::from(wp.rgba[i10 + 1]) * w10
+                        + f32::from(wp.rgba[i01 + 1]) * w01
+                        + f32::from(wp.rgba[i11 + 1]) * w11)
+                        .round() as u32;
+                    let sb = (f32::from(wp.rgba[i00 + 2]) * w00
+                        + f32::from(wp.rgba[i10 + 2]) * w10
+                        + f32::from(wp.rgba[i01 + 2]) * w01
+                        + f32::from(wp.rgba[i11 + 2]) * w11)
+                        .round() as u32;
+
+                    let r = (sr * inv + scrim_rgb[0] * scrim_a) / 255;
+                    let g = (sg * inv + scrim_rgb[1] * scrim_a) / 255;
+                    let b = (sb * inv + scrim_rgb[2] * scrim_a) / 255;
+                    let out = row_dst + x * 4;
+                    buf[out] = b as u8;
+                    buf[out + 1] = g as u8;
+                    buf[out + 2] = r as u8;
+                    buf[out + 3] = 0xFF;
+                }
+            }
         }
     } else {
         // Subtle vertical gradient from `surface.base` to accent-tinted `surface.base`.
@@ -3643,11 +4135,18 @@ impl Dispatch<KylverRuneSurfaceManagerV1, ()> for WaylandLockState {
     ) {
         if let kylver_rune_surface_manager_v1::Event::GpuReset = event {
             for slot in state.surfaces.values_mut() {
-                if let LockSurfaceBackend::Rune { runtime, .. } = &mut slot.backend {
+                if let LockSurfaceBackend::Rune {
+                    runtime,
+                    in_flight_since,
+                    ..
+                } = &mut slot.backend
+                {
                     runtime.on_frame_done(0, runtime.frame_seq());
                     runtime.force_full_atlas_resync();
+                    *in_flight_since = None;
                 }
             }
+            state.cancel_frame_ack_timer_if_idle();
             state.repaint_all_surfaces(qh);
         }
     }
@@ -3669,11 +4168,19 @@ impl Dispatch<KylverRuneSurfaceV1, u32> for WaylandLockState {
         {
             let mut needs_next = false;
             if let Some(slot) = state.surfaces.get_mut(output_id)
-                && let LockSurfaceBackend::Rune { runtime, .. } = &mut slot.backend
+                && let LockSurfaceBackend::Rune {
+                    runtime,
+                    in_flight_since,
+                    ..
+                } = &mut slot.backend
             {
                 runtime.on_frame_done(slot_idx, frame_seq);
+                if !runtime.has_frame_in_flight() {
+                    *in_flight_since = None;
+                }
                 needs_next = runtime.needs_frame();
             }
+            state.cancel_frame_ack_timer_if_idle();
             if needs_next {
                 state.render_and_commit_surface(*output_id, qh);
             }
@@ -4006,13 +4513,90 @@ mod tests {
             let w = 120 + (i as u32) * 8;
             let h = 90 + (i as u32) * 6;
             let buf = backdrop.get_or_prepare(w, h).expect("prepared wallpaper");
-            assert_eq!(buf.width, w);
-            assert_eq!(buf.height, h);
-            assert_eq!(buf.rgba.len(), (w * h * 4) as usize);
+            assert!(buf.width > 0 && buf.width <= MAX_BLURRED_WALLPAPER_WIDTH);
+            assert!(buf.height > 0 && buf.height <= MAX_BLURRED_WALLPAPER_HEIGHT);
+            assert_eq!(buf.rgba.len(), (buf.width * buf.height * 4) as usize);
         }
         assert_eq!(
             backdrop.cached_resolution_count(),
             MAX_WALLPAPER_CACHE_ENTRIES
+        );
+    }
+
+    #[test]
+    fn wallpaper_backdrop_keeps_4k_and_ultrawide_blurred_images_compact_for_rune() {
+        let tmp = TempDir::new().expect("tempdir");
+        let png_path = tmp.path().join("4k-wall.png");
+        let img = ImageBuffer::from_fn(640, 360, |x, y| {
+            Rgba([((x * 255) / 640) as u8, ((y * 255) / 360) as u8, 160, 255])
+        });
+        img.save(&png_path).expect("save test wallpaper png");
+
+        let mut backdrop = WallpaperBackdrop::from_path(Some(png_path));
+        assert!(backdrop.is_loaded());
+
+        // 4K (3840x2160) blurred wallpaper stays <= 480x270 (< 1 MiB) instead of 31.64 MiB.
+        let wall_4k = backdrop
+            .get_or_prepare(3840, 2160)
+            .expect("4K blurred wallpaper");
+        assert_eq!((wall_4k.width, wall_4k.height), (480, 270));
+        assert!(
+            wall_4k.rgba.len() < 1024 * 1024,
+            "4K blurred wallpaper must stay < 1 MiB, got {} bytes",
+            wall_4k.rgba.len()
+        );
+        assert_eq!(
+            wall_4k.rgba.len(),
+            (wall_4k.width * wall_4k.height * 4) as usize
+        );
+
+        // Ultrawide (5120x1440) blurred wallpaper preserves 32:9 aspect ratio inside 480x270.
+        let wall_uw = backdrop
+            .get_or_prepare(5120, 1440)
+            .expect("ultrawide blurred wallpaper");
+        assert!(wall_uw.width <= MAX_BLURRED_WALLPAPER_WIDTH);
+        assert!(wall_uw.height <= MAX_BLURRED_WALLPAPER_HEIGHT);
+        assert_eq!((wall_uw.width, wall_uw.height), (480, 135));
+        assert!(wall_uw.rgba.len() < 1024 * 1024);
+
+        // Unblurred mode (blur_wallpaper = false) on 4K/ultrawide stays bounded <= 1920x1080.
+        let unblurred_4k = backdrop
+            .get_or_prepare_for_mode(3840, 2160, false)
+            .expect("4K unblurred wallpaper");
+        assert_eq!(
+            (unblurred_4k.width, unblurred_4k.height),
+            (
+                MAX_UNBLURRED_WALLPAPER_WIDTH,
+                MAX_UNBLURRED_WALLPAPER_HEIGHT
+            )
+        );
+        assert_eq!(
+            unblurred_4k.rgba.len(),
+            (unblurred_4k.width * unblurred_4k.height * 4) as usize
+        );
+
+        // wl_shm CPU fallback scales compact blurred wallpaper cleanly to full target output size.
+        let shm_pixels = render_shm_fallback_xrgb8888(
+            640,
+            360,
+            Some(wall_4k.as_ref()),
+            &SemanticTokens::dark_default(),
+            false,
+            0,
+            false,
+            false,
+            0.0,
+        );
+        assert_eq!(shm_pixels.len(), 640 * 360 * 4);
+        assert!(
+            shm_pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF),
+            "wl_shm Xrgb8888 alpha channel must be opaque"
+        );
+        // Verify wallpaper was actually composited (bright blue channel > dark gradient fallback).
+        let center = &shm_pixels[((180 * 640 + 320) * 4)..((180 * 640 + 320) * 4 + 4)];
+        assert!(
+            center[0] > 40,
+            "expected upscaled blurred wallpaper blue tint in wl_shm fallback, got {center:?}"
         );
     }
 
@@ -4095,5 +4679,79 @@ mod tests {
         assert_eq!(loaded.width, 56);
         assert_eq!(loaded.height, 56);
         assert_eq!(loaded.rgba.len(), 56 * 56 * 4);
+    }
+
+    #[test]
+    fn rune_recovery_planner_progresses_cleanly_and_never_recurses_on_step_error_without_shm() {
+        // Builder configures custom frame ack timeout deterministically.
+        let custom_timeout = Duration::from_millis(150);
+        let locker = NativeSessionLocker::default().with_frame_ack_timeout(custom_timeout);
+        assert_eq!(locker.frame_ack_timeout, custom_timeout);
+
+        // Stage 1: wallpaper active -> drop wallpaper and retry compact gradient-only v1 Rune ring.
+        assert_eq!(
+            plan_rune_recovery_action(true, true, RuneRecoveryTrigger::FrameAckTimeout),
+            RuneRecoveryAction::RetryGradientOnlyRune
+        );
+        assert_eq!(
+            plan_rune_recovery_action(true, false, RuneRecoveryTrigger::StepError),
+            RuneRecoveryAction::RetryGradientOnlyRune
+        );
+
+        // Stage 2: already gradient-only (or no wallpaper) with wl_shm -> switch to wl_shm fallback.
+        assert_eq!(
+            plan_rune_recovery_action(false, true, RuneRecoveryTrigger::FrameAckTimeout),
+            RuneRecoveryAction::FallbackToWlShm
+        );
+        assert_eq!(
+            plan_rune_recovery_action(false, true, RuneRecoveryTrigger::StepError),
+            RuneRecoveryAction::FallbackToWlShm
+        );
+
+        // Stage 3 without wl_shm:
+        // - Async FrameAckTimeout retries once via resync.
+        // - Synchronous StepError MUST abort without recursing into render_and_commit_surface.
+        assert_eq!(
+            plan_rune_recovery_action(false, false, RuneRecoveryTrigger::FrameAckTimeout),
+            RuneRecoveryAction::ResyncRuneOnce
+        );
+        assert_eq!(
+            plan_rune_recovery_action(false, false, RuneRecoveryTrigger::StepError),
+            RuneRecoveryAction::AbortWithoutRecursing
+        );
+    }
+
+    #[test]
+    fn rune_ack_watchdog_ignores_idle_surfaces_and_tracks_earliest_in_flight_deadline() {
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(200);
+
+        // Idle surfaces (`in_flight_since == None`) must never arm or fire the ack timeout.
+        assert_eq!(next_rune_ack_remaining([None, None], t0, timeout), None);
+        assert_eq!(
+            next_rune_ack_remaining([None], t0 + Duration::from_secs(60), timeout),
+            None
+        );
+
+        // Single in-flight surface tracks remaining time accurately down to Duration::ZERO.
+        assert_eq!(
+            next_rune_ack_remaining([Some(t0), None], t0 + Duration::from_millis(50), timeout),
+            Some(Duration::from_millis(150))
+        );
+        assert_eq!(
+            next_rune_ack_remaining([Some(t0)], t0 + Duration::from_millis(250), timeout),
+            Some(Duration::ZERO)
+        );
+
+        // Multiple outputs return the shortest remaining deadline.
+        let t1 = t0 + Duration::from_millis(80);
+        assert_eq!(
+            next_rune_ack_remaining(
+                [Some(t1), Some(t0)],
+                t0 + Duration::from_millis(100),
+                timeout
+            ),
+            Some(Duration::from_millis(100))
+        );
     }
 }
