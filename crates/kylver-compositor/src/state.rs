@@ -2480,6 +2480,7 @@ impl KylverState {
                 | Action::SetFullscreen { .. }
                 | Action::ToggleFullscreen
                 | Action::EndGrab
+                | Action::CancelGrab
                 | Action::FocusWindow { .. }
                 | Action::FocusNext
                 | Action::FocusPrev
@@ -10456,6 +10457,11 @@ impl KylverState {
                 {
                     cancel_dnd = true;
                     FilterResult::Intercept(Vec::new())
+                } else if state.core.active_grab().is_some()
+                    && (mod_sym.raw() == xkb::keysyms::KEY_Escape
+                        || raw_sym.raw() == xkb::keysyms::KEY_Escape)
+                {
+                    FilterResult::Intercept(vec![Action::CancelGrab])
                 } else if let Some((chord, _, actions)) = state.dispatch_workflow_key_candidates(
                     modifiers,
                     &keysym_handle,

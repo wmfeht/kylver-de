@@ -1083,25 +1083,37 @@ impl CompiledDecorationSet {
                             placement: BorderPlacement::Outside,
                             inset: 0.0,
                             paint: BorderPaint::Solid(ColorRef::token("text.success")),
-                            dash: Some(BorderDashSpec {
-                                dash: 10.0,
-                                gap: 6.0,
-                                phase: 0.0,
-                                speed: 28.0,
-                            }),
+                            dash: None,
                             opacity: 1.0,
                         }]),
-                        glows: Some(vec![GlowLayerSpec {
-                            enabled: true,
-                            placement: GlowPlacement::Outer,
-                            x: 0.0,
-                            y: 0.0,
-                            blur: 16.0,
-                            spread: 1.0,
-                            color: ColorRef::token("text.success"),
-                            opacity: 0.30,
-                            pulse: None,
-                        }]),
+                        glows: Some(vec![
+                            GlowLayerSpec {
+                                enabled: true,
+                                placement: GlowPlacement::Outer,
+                                x: 0.0,
+                                y: 0.0,
+                                blur: 18.0,
+                                spread: 1.5,
+                                color: ColorRef::token("text.success"),
+                                opacity: 0.30,
+                                pulse: Some(GlowPulseSpec {
+                                    period_secs: 1.8,
+                                    min_opacity: 0.22,
+                                    max_opacity: 0.38,
+                                }),
+                            },
+                            GlowLayerSpec {
+                                enabled: true,
+                                placement: GlowPlacement::Inner,
+                                x: 0.0,
+                                y: 0.0,
+                                blur: 6.0,
+                                spread: 0.0,
+                                color: ColorRef::token("text.success"),
+                                opacity: 0.16,
+                                pulse: None,
+                            },
+                        ]),
                         ..DecorationPatch::default()
                     },
                 },
@@ -1404,17 +1416,24 @@ mod tests {
         assert_eq!(f_spec.glows[0].placement, GlowPlacement::Outer);
         assert_eq!(f_spec.glows[1].placement, GlowPlacement::Inner);
 
-        // Drop target gets dashed marching border
+        // Drop target gets solid undashed accent border + breathing outer glow + inner rim glow
         let drop = WindowDecorationContext {
             drop_target: true,
             ..unfocused.clone()
         };
         let d_spec = set.evaluate(&drop);
-        assert!(d_spec.borders[0].dash.is_some());
+        assert_eq!(d_spec.borders.len(), 1);
+        assert!(d_spec.borders[0].dash.is_none());
+        assert_eq!(d_spec.borders[0].widths, BorderWidths::Uniform(3.0));
         assert_eq!(
             d_spec.borders[0].paint,
             BorderPaint::Solid(ColorRef::token("text.success"))
         );
+        assert_eq!(d_spec.glows.len(), 2);
+        assert_eq!(d_spec.glows[0].placement, GlowPlacement::Outer);
+        assert!(d_spec.glows[0].pulse.is_some());
+        assert_eq!(d_spec.glows[1].placement, GlowPlacement::Inner);
+        assert!(d_spec.glows[1].pulse.is_none());
 
         // Fullscreen disables decorations cleanly
         let fs = WindowDecorationContext {

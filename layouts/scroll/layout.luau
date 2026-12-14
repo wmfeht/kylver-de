@@ -209,6 +209,9 @@ type ActiveDrag = {
 	orig_win_preset_height_idx: number?,
 	resize_edges: ResizeEdges?,
 	drop_target: DropTarget?,
+	drag_spans: { ColumnSpan }?,
+	drag_col_displays: { ColumnDisplay }?,
+	drag_total_w: number?,
 }
 
 type ScrollWorkspaceState = {
@@ -1273,122 +1276,105 @@ local function required_scroll_px(cam_x: number, left: number, right: number, vi
 	end
 end
 
+local function snapshot_drag_geometry(
+	columns: { ScrollColumn },
+	spans: { ColumnSpan }
+): ({ ColumnSpan }, { ColumnDisplay })
+	local frozen_spans: { ColumnSpan } = table.create(#spans)
+	local frozen_displays: { ColumnDisplay } = table.create(#columns)
+	for i = 1, #spans do
+		local s = spans[i]
+		frozen_spans[i] = { left = s.left, right = s.right, width = s.width }
+	end
+	for i = 1, #columns do
+		frozen_displays[i] = columns[i].display
+	end
+	return frozen_spans, frozen_displays
+end
+
+local function clone_columns_for_preview(columns: { ScrollColumn }): { ScrollColumn }
+	local out: { ScrollColumn } = table.create(#columns)
+	for i = 1, #columns do
+		local src = columns[i]
+		local wins: { ScrollWindow } = table.create(#src.windows)
+		for j = 1, #src.windows do
+			wins[j] = src.windows[j]
+		end
+		out[i] = {
+			windows = wins,
+			width = src.width,
+			preset_width_idx = src.preset_width_idx,
+			saved_width = src.saved_width,
+			maximized = src.maximized,
+			display = src.display,
+			active_window_idx = src.active_window_idx,
+		}
+	end
+	return out
+end
+
 local function compute_drag_drop_target(
 	state: ScrollWorkspaceState,
 	vp: Viewport,
 	spans: { ColumnSpan },
+	col_displays: { ColumnDisplay },
 	px: number,
 	py: number
-): (DropTarget, Rect)
+): DropTarget
 	local cam_x = state.camera_x + state.gesture_offset_x
 	local sx = px - vp.x0 + cam_x
 	local vy = clamp((py - vp.y0) / math.max(1, vp.h), 0.0, 1.0)
-	local n = #state.columns
-	local slot_preview_w = math.max(24, math.min(120, round(vp.w * 0.12)))
+	local n = #spans
 
 	if n == 0 then
-		return { kind = "new_col", col_idx = 1 }, {
-			x = vp.x0,
-			y = vp.y0,
-			width = slot_preview_w,
-			height = vp.h,
-		}
+		return { kind = "new_col", col_idx = 1 }
 	end
 
 	-- Left of first column.
 	if sx < spans[1].left then
-		return { kind = "new_col", col_idx = 1 }, {
-			x = vp.x0 + spans[1].left - cam_x,
-			y = vp.y0,
-			width = slot_preview_w,
-			height = vp.h,
-		}
+		return { kind = "new_col", col_idx = 1 }
 	end
 
 	for i = 1, n do
 		local span = spans[i]
-		local col = state.columns[i]
-		local col_screen_x = vp.x0 + span.left - cam_x
+		local display = col_displays[i] or "tiled"
 
 		if sx >= span.left and sx <= span.right then
 			local rel_x = (sx - span.left) / math.max(1, span.width)
 			if rel_x < 0.18 then
-				return { kind = "new_col", col_idx = i }, {
-					x = col_screen_x - round(slot_preview_w * 0.5),
-					y = vp.y0,
-					width = slot_preview_w,
-					height = vp.h,
-				}
+				return { kind = "new_col", col_idx = i }
 			elseif rel_x > 0.82 then
-				return { kind = "new_col", col_idx = i + 1 }, {
-					x = col_screen_x + span.width - round(slot_preview_w * 0.5),
-					y = vp.y0,
-					width = slot_preview_w,
-					height = vp.h,
-				}
+				return { kind = "new_col", col_idx = i + 1 }
 			elseif vy < 0.25 then
-				return { kind = "stack_top", col_idx = i }, {
-					x = col_screen_x,
-					y = vp.y0,
-					width = span.width,
-					height = math.max(1, round(vp.h * 0.5)),
-				}
+				return { kind = "stack_top", col_idx = i }
 			elseif vy > 0.75 then
-				local top_h = round(vp.h * 0.5)
-				return { kind = "stack_bottom", col_idx = i }, {
-					x = col_screen_x,
-					y = vp.y0 + top_h,
-					width = span.width,
-					height = math.max(1, vp.h - top_h),
-				}
-			elseif col.display == "tabbed" then
-				return { kind = "tab", col_idx = i }, {
-					x = col_screen_x,
-					y = vp.y0,
-					width = span.width,
-					height = vp.h,
-				}
+				return { kind = "stack_bottom", col_idx = i }
+			elseif display == "tabbed" then
+				return { kind = "tab", col_idx = i }
 			else
 				local insert_idx = if rel_x < 0.5 then i else i + 1
-				local edge_x = if rel_x < 0.5 then col_screen_x else col_screen_x + span.width
-				return { kind = "new_col", col_idx = insert_idx }, {
-					x = edge_x - round(slot_preview_w * 0.5),
-					y = vp.y0,
-					width = slot_preview_w,
-					height = vp.h,
-				}
+				return { kind = "new_col", col_idx = insert_idx }
 			end
 		end
 
 		-- Gap between column i and i + 1.
 		if i < n and sx > span.right and sx < spans[i + 1].left then
-			local mid_x = vp.x0 + round((span.right + spans[i + 1].left) * 0.5) - cam_x
-			return { kind = "new_col", col_idx = i + 1 }, {
-				x = mid_x - round(slot_preview_w * 0.5),
-				y = vp.y0,
-				width = slot_preview_w,
-				height = vp.h,
-			}
+			return { kind = "new_col", col_idx = i + 1 }
 		end
 	end
 
 	-- Right of last column.
-	local last = spans[n]
-	return { kind = "new_col", col_idx = n + 1 }, {
-		x = vp.x0 + last.right + vp.inner - cam_x,
-		y = vp.y0,
-		width = slot_preview_w,
-		height = vp.h,
-	}
+	return { kind = "new_col", col_idx = n + 1 }
 end
 
-local function commit_move_drop(
+local function apply_move_drop(
 	state: ScrollWorkspaceState,
 	win_id: number,
 	target: DropTarget,
 	vp: Viewport,
 	cfg: ScrollConfig,
-	win_map: { [number]: LayoutWindow }
+	win_map: { [number]: LayoutWindow },
+	is_preview: boolean
 )
 	local src_col_idx, src_win_idx = find_window(state, win_id)
 	if src_col_idx == nil or src_win_idx == nil then
@@ -1453,20 +1439,36 @@ local function commit_move_drop(
 			else
 				-- "tab"
 				dest_col.display = "tabbed"
+				local prev_active = clamp(dest_col.active_window_idx, 1, math.max(1, #dest_col.windows))
 				table.insert(dest_col.windows, moved_win)
-				dest_col.active_window_idx = #dest_col.windows
+				-- During live preview, keep the hovered column's existing active tab visible
+				-- (with the updated tab strip count) rather than hiding it under the cursor.
+				dest_col.active_window_idx = if is_preview then prev_active else #dest_col.windows
 			end
 			final_col_idx = dest_idx
 		end
 	end
 
-	state.prev_focused_col = state.focused_col
-	state.focused_col = final_col_idx
-	state.last_focused_id = win_id
-	state.manual_camera = false
+	if not is_preview then
+		state.prev_focused_col = state.focused_col
+		state.focused_col = final_col_idx
+		state.last_focused_id = win_id
+		state.manual_camera = false
 
-	local spans, total_w = compute_column_spans(state.columns, vp, win_map)
-	update_camera_for_focus(state, final_col_idx, state.prev_focused_col, vp, cfg, spans, total_w)
+		local spans, total_w = compute_column_spans(state.columns, vp, win_map)
+		update_camera_for_focus(state, final_col_idx, state.prev_focused_col, vp, cfg, spans, total_w)
+	end
+end
+
+local function commit_move_drop(
+	state: ScrollWorkspaceState,
+	win_id: number,
+	target: DropTarget,
+	vp: Viewport,
+	cfg: ScrollConfig,
+	win_map: { [number]: LayoutWindow }
+)
+	apply_move_drop(state, win_id, target, vp, cfg, win_map, false)
 end
 
 local function step_focus_direction(
@@ -2236,6 +2238,9 @@ function ScrollLayout.on_event(
 		return state, { handled = true, focus = active_win_id }
 
 	elseif event.type == "window_removed" then
+		if state.active_drag ~= nil and state.active_drag.window == event.id then
+			state.active_drag = nil
+		end
 		local col_idx, win_idx = find_window(state, event.id)
 		if col_idx == nil or win_idx == nil then
 			reconcile_windows(state, ctx, cfg, nil)
@@ -2325,6 +2330,9 @@ function ScrollLayout.on_event(
 		return state, { handled = true }
 
 	elseif event.type == "window_floating_changed" then
+		if state.active_drag ~= nil and state.active_drag.window == event.id then
+			state.active_drag = nil
+		end
 		local win_map = build_window_map(ctx)
 		if event.floating then
 			local col_idx, win_idx = find_window(state, event.id)
@@ -2419,9 +2427,10 @@ function ScrollLayout.on_event(
 
 		local col = state.columns[col_idx]
 		local sw = col.windows[win_idx]
-		local spans, _ = compute_column_spans(state.columns, vp, win_map)
+		local spans, total_w = compute_column_spans(state.columns, vp, win_map)
 		if event.kind == "move" then
-			local target, preview = compute_drag_drop_target(state, vp, spans, event.x, event.y)
+			local frozen_spans, frozen_displays = snapshot_drag_geometry(state.columns, spans)
+			local target = compute_drag_drop_target(state, vp, frozen_spans, frozen_displays, event.x, event.y)
 			state.active_drag = {
 				kind = "move",
 				window = event.window,
@@ -2439,8 +2448,11 @@ function ScrollLayout.on_event(
 				orig_win_preset_height_idx = nil,
 				resize_edges = nil,
 				drop_target = target,
+				drag_spans = frozen_spans,
+				drag_col_displays = frozen_displays,
+				drag_total_w = total_w,
 			}
-			return state, { handled = true, drop_preview = preview }
+			return state, { handled = true }
 		else
 			local heights = resolve_column_heights(col, vp, win_map)
 			state.active_drag = {
@@ -2462,6 +2474,9 @@ function ScrollLayout.on_event(
 				orig_win_preset_height_idx = sw.preset_height_idx,
 				resize_edges = event.edges,
 				drop_target = nil,
+				drag_spans = nil,
+				drag_col_displays = nil,
+				drag_total_w = nil,
 			}
 			return state, { handled = true, snap_springs = true }
 		end
@@ -2476,22 +2491,48 @@ function ScrollLayout.on_event(
 			return state, { handled = false }
 		end
 
-		local spans, total_w = compute_column_spans(state.columns, vp, win_map)
 		if event.kind == "move" then
+			-- When the pointer leaves this output (e.g. cross-output drag), clear the local
+			-- drop target so surrounding columns revert cleanly without auto-scrolling.
+			if event.x < 0 or event.x > ctx.output.width or event.y < 0 or event.y > ctx.output.height then
+				drag.drop_target = nil
+				return state, { handled = true }
+			end
+
+			local hit_spans = drag.drag_spans
+			local hit_displays = drag.drag_col_displays
+			local hit_total_w = drag.drag_total_w
+			if hit_spans == nil or hit_displays == nil or hit_total_w == nil or #hit_spans ~= #state.columns then
+				local live_spans, live_total_w = compute_column_spans(state.columns, vp, win_map)
+				hit_spans, hit_displays = snapshot_drag_geometry(state.columns, live_spans)
+				hit_total_w = live_total_w
+				drag.drag_spans = hit_spans
+				drag.drag_col_displays = hit_displays
+				drag.drag_total_w = hit_total_w
+			end
+
 			-- Auto-scroll when dragging near left/right output edges.
 			if event.x < DRAG_EDGE_SCROLL_ZONE_PX then
 				state.camera_x = math.max(-round(vp.w * 0.5), state.camera_x - DRAG_EDGE_SCROLL_STEP_PX)
 				state.manual_camera = true
 			elseif event.x > ctx.output.width - DRAG_EDGE_SCROLL_ZONE_PX then
-				local hi = math.max(0, total_w - round(vp.w * 0.5))
+				local hi = math.max(0, (hit_total_w :: number) - round(vp.w * 0.5))
 				state.camera_x = math.min(hi, state.camera_x + DRAG_EDGE_SCROLL_STEP_PX)
 				state.manual_camera = true
 			end
 
-			local target, preview = compute_drag_drop_target(state, vp, spans, event.x, event.y)
+			local target = compute_drag_drop_target(
+				state,
+				vp,
+				hit_spans :: { ColumnSpan },
+				hit_displays :: { ColumnDisplay },
+				event.x,
+				event.y
+			)
 			drag.drop_target = target
-			return state, { handled = true, drop_preview = preview }
+			return state, { handled = true }
 		else
+			local spans, _ = compute_column_spans(state.columns, vp, win_map)
 			local col_idx, win_idx = find_window(state, event.window)
 			if col_idx == nil or win_idx == nil then
 				return state, { handled = false }
@@ -3168,30 +3209,69 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 	local win_map = reconcile_windows(state, ctx, cfg, nil)
 	local spans, total_w = compute_column_spans(state.columns, vp, win_map)
 
+	-- Clear stale drag state if the dragged window disappeared, floated, or entered fullscreen.
+	local active_drag = state.active_drag
+	if active_drag ~= nil then
+		local drag_lw = win_map[active_drag.window]
+		if drag_lw == nil or drag_lw.floating or drag_lw.fullscreen then
+			state.active_drag = nil
+			active_drag = nil
+		end
+	end
+
 	-- Keep focus and camera synchronized even if caller invokes `compute` directly without events.
 	local ctx_focus = get_ctx_focused_id(ctx)
-	if ctx_focus ~= nil and ctx_focus ~= state.last_focused_id then
-		local f_col, f_win = find_window(state, ctx_focus)
-		if f_col ~= nil and f_win ~= nil then
-			local prev_col = state.focused_col
-			state.columns[f_col].active_window_idx = f_win
-			state.prev_focused_col = prev_col
-			state.focused_col = f_col
-			state.last_focused_id = ctx_focus
-			state.manual_camera = false
-			update_camera_for_focus(state, f_col, prev_col, vp, cfg, spans, total_w)
+	if active_drag == nil then
+		if ctx_focus ~= nil and ctx_focus ~= state.last_focused_id then
+			local f_col, f_win = find_window(state, ctx_focus)
+			if f_col ~= nil and f_win ~= nil then
+				local prev_col = state.focused_col
+				state.columns[f_col].active_window_idx = f_win
+				state.prev_focused_col = prev_col
+				state.focused_col = f_col
+				state.last_focused_id = ctx_focus
+				state.manual_camera = false
+				update_camera_for_focus(state, f_col, prev_col, vp, cfg, spans, total_w)
+			end
+		elseif #state.columns == 1 and not state.manual_camera and state.gesture_start_camera_x == nil then
+			update_camera_for_focus(state, 1, nil, vp, cfg, spans, total_w)
 		end
-	elseif #state.columns == 1 and not state.manual_camera and state.gesture_start_camera_x == nil then
-		update_camera_for_focus(state, 1, nil, vp, cfg, spans, total_w)
+	end
+
+	-- Live layout-shift preview: during an active move drag with a resolved drop target, lay out a
+	-- shallow-cloned virtual copy of `state.columns` with the pending drop applied while keeping
+	-- the real `state.columns` and `state.camera_x` completely untouched until `drag_end`.
+	local render_columns = state.columns
+	local render_spans = spans
+	if active_drag ~= nil and active_drag.kind == "move" and active_drag.drop_target ~= nil then
+		local src_c, _ = find_window(state, active_drag.window)
+		if src_c ~= nil then
+			local preview_state: ScrollWorkspaceState = {
+				version = state.version,
+				columns = clone_columns_for_preview(state.columns),
+				camera_x = state.camera_x,
+				prev_focused_col = state.prev_focused_col,
+				focused_col = state.focused_col,
+				last_focused_id = state.last_focused_id,
+				center_focused_column_override = state.center_focused_column_override,
+				gesture_start_camera_x = state.gesture_start_camera_x,
+				gesture_offset_x = state.gesture_offset_x,
+				manual_camera = state.manual_camera,
+				active_drag = nil,
+			}
+			apply_move_drop(preview_state, active_drag.window, active_drag.drop_target, vp, cfg, win_map, true)
+			render_columns = preview_state.columns
+			render_spans, _ = compute_column_spans(render_columns, vp, win_map)
+		end
 	end
 
 	local cam_x = state.camera_x + state.gesture_offset_x
 	local max_scroll_px = math.max(0.0, cfg.focus_follows_mouse_max_scroll) * vp.w
 	local full_edge_h = math.max(1, ctx.output.height - vp.top_inset)
 
-	for i = 1, #state.columns do
-		local col = state.columns[i]
-		local span = spans[i]
+	for i = 1, #render_columns do
+		local col = render_columns[i]
+		local span = render_spans[i]
 		local col_x = vp.x0 + span.left - cam_x
 		local col_w = span.width
 		col.active_window_idx = clamp(col.active_window_idx, 1, #col.windows)
@@ -3222,8 +3302,30 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 				local sw = col.windows[j]
 				local is_active = (j == col.active_window_idx)
 				local is_focused = (sw.id == ctx_focus)
+				local is_dragged_move = active_drag ~= nil
+					and active_drag.kind == "move"
+					and sw.id == active_drag.window
 
-				if is_active and sw.maximized_to_edges then
+				if is_dragged_move then
+					-- Keep the actively dragged window visible with tiling border decorations even
+					-- when previewing a drop into a tabbed column as an inactive background tab.
+					poses[sw.id] = {
+						rect = {
+							x = col_x,
+							y = vp.y0,
+							width = col_w,
+							height = vp.h,
+						},
+						scale = 1.0,
+						anchor = { x = 0.5, y = 0.5 },
+						rotation = 0.0,
+						z_index = if is_focused then 10 else 0,
+						opacity = 1.0,
+						decorations = "tiling_border",
+						hidden = false,
+						hover_focusable = false,
+					}
+				elseif is_active and sw.maximized_to_edges then
 					poses[sw.id] = {
 						rect = {
 							x = 0,

@@ -91,22 +91,37 @@ return {
 		},
 		{
 			when = { drop_target = true },
-			border = {
-				width = 3,
-				placement = "outside",
-				style = "dashed",
-				dash = 10,
-				gap = 6,
-				speed = 36,
-				color = "text.success",
+			borders = {
+				{
+					width = 3,
+					placement = "outside",
+					color = "text.success",
+				},
+				{
+					width = 1.5,
+					placement = "inside",
+					color = { token = "border.accent", alpha = 0.85 },
+				},
 			},
 			glow = {
 				{
 					placement = "outer",
-					blur = 20,
-					spread = 2,
+					blur = 24,
+					spread = 2.5,
 					color = "text.success",
-					opacity = 0.34,
+					opacity = 0.38,
+					pulse = {
+						period = 1.6,
+						min_opacity = 0.26,
+						max_opacity = 0.46,
+					},
+				},
+				{
+					placement = "inner",
+					blur = 8,
+					spread = 0,
+					color = "text.success",
+					opacity = 0.22,
 				},
 			},
 		},

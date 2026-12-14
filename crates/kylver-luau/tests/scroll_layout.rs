@@ -692,10 +692,12 @@ fn interactive_drag_move_stack_and_resize_single_column() {
     assert!(!state.snap_tiled_springs());
     assert_eq!(pose(&state, 1).rect.width, w1_before + 100.0);
 
-    // Interactive move drag of window 2 onto top 25% of column 1 emits drop_preview and stacks on drop!
-    let col1_center_x = pose(&state, 1).rect.x + pose(&state, 1).rect.width * 0.5;
+    // Interactive move drag of window 2 onto top 25% of column 1 shifts window 1 into the lower
+    // stack slot live without emitting a translucent drop_preview rect or mid-drag ConfigureWindow.
+    let col1_before = pose(&state, 1).rect;
+    let col1_center_x = col1_before.x + col1_before.width * 0.5;
     let w2_start_x = pose(&state, 2).rect.x + 100.0;
-    let _ = reduce_with_layout(
+    let begin_fx = reduce_with_layout(
         &mut state,
         Action::BeginMove {
             window: WindowId(2),
@@ -703,7 +705,13 @@ fn interactive_drag_move_stack_and_resize_single_column() {
         },
         Some(&mut reg),
     );
-    let _ = reduce_with_layout(
+    assert!(
+        !begin_fx
+            .iter()
+            .any(|e| matches!(e, kylver_core::Effect::ConfigureWindow { .. })),
+        "BeginMove in scroll must emit zero ConfigureWindow effects"
+    );
+    let update_fx = reduce_with_layout(
         &mut state,
         Action::UpdateGrab {
             pointer: (col1_center_x, 80.0),
@@ -711,10 +719,28 @@ fn interactive_drag_move_stack_and_resize_single_column() {
         Some(&mut reg),
     );
     assert!(
-        state.drop_preview().is_some(),
-        "move drag over column top 25% must emit drop_preview"
+        !update_fx
+            .iter()
+            .any(|e| matches!(e, kylver_core::Effect::ConfigureWindow { .. })),
+        "UpdateGrab during move in scroll must emit zero ConfigureWindow effects"
     );
-    let _ = reduce_with_layout(&mut state, Action::EndGrab, Some(&mut reg));
+    assert_eq!(
+        state.drop_preview(),
+        None,
+        "live layout-shift preview in scroll must suppress translucent drop_preview overlay"
+    );
+    assert!(
+        pose(&state, 1).rect.y > col1_before.y && pose(&state, 1).rect.height < col1_before.height,
+        "window 1 must preview its shifted lower stack slot mid-drag (before: {col1_before:?}, preview: {:?})",
+        pose(&state, 1).rect
+    );
+    let end_fx = reduce_with_layout(&mut state, Action::EndGrab, Some(&mut reg));
+    assert!(
+        end_fx
+            .iter()
+            .any(|e| matches!(e, kylver_core::Effect::ConfigureWindow { .. })),
+        "EndGrab in scroll must emit ConfigureWindow once on drop"
+    );
     assert_eq!(pose(&state, 2).rect.x, pose(&state, 1).rect.x);
     assert!(
         pose(&state, 2).rect.y < pose(&state, 1).rect.y,
@@ -4154,4 +4180,238 @@ fn scroll_resize_respects_window_min_and_max_size_hints() {
         Some(&mut reg),
     );
     assert!(pose(&state, 1).rect.width <= 1600.0);
+}
+
+#[test]
+fn live_move_preview_shifts_columns_stacks_freezes_hit_test_and_reverts_on_cancel_and_cross_output()
+{
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    // Add a second independent output on the right for cross-output revert coverage.
+    let out2 = kylver_core::OutputCoreState {
+        id: kylver_core::OutputId(2),
+        name: "DP-2".to_owned(),
+        logical_rect: Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+        scale_120: 120,
+        transform: 0,
+        insets: kylver_core::OutputInsets::default(),
+        active_workspace: 2,
+        prev_workspace: 2,
+        mirror_of: None,
+        enabled: true,
+    };
+    let _ = reduce_with_layout(&mut state, Action::OutputAdded(out2), Some(&mut reg));
+
+    // Create two asymmetric columns on workspace 1: col 1 = 70% wide, col 2 = 30% wide.
+    add_win(&mut state, &mut reg, 1);
+    let mut w1_args = BTreeMap::new();
+    w1_args.insert("spec".to_owned(), LayoutValue::String("70%".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", w1_args);
+
+    add_win(&mut state, &mut reg, 2);
+    let mut w2_args = BTreeMap::new();
+    w2_args.insert("spec".to_owned(), LayoutValue::String("30%".to_owned()));
+    cmd(&mut state, &mut reg, "set_column_width", w2_args);
+
+    let r1_orig = pose(&state, 1).rect;
+    let r2_orig = pose(&state, 2).rect;
+    assert!(
+        r1_orig.width > r2_orig.width + 400.0,
+        "asymmetric columns required to verify frozen hit-test stability"
+    );
+
+    // 1. Begin moving narrow column 2 (window 2).
+    let start_pt = (r2_orig.x + 80.0, r2_orig.y + 200.0);
+    let begin_fx = reduce_with_layout(
+        &mut state,
+        Action::BeginMove {
+            window: WindowId(2),
+            pointer: start_pt,
+        },
+        Some(&mut reg),
+    );
+    assert!(
+        !begin_fx
+            .iter()
+            .any(|e| matches!(e, kylver_core::Effect::ConfigureWindow { .. })),
+        "BeginMove in scroll must emit zero ConfigureWindow effects"
+    );
+    assert_eq!(state.drop_preview(), None);
+
+    // 2. Drag w2 to x = r1_orig.x + r1_orig.width * 0.45 (left half of pre-drag col 1 -> new_col 1).
+    //    In the preview layout `[w2 (30%), w1 (70%)]`, w1 shifts rightward to `r2_orig.width + gap`
+    //    so this x now lies INSIDE previewed w1's left half! Because hit-testing uses frozen
+    //    pre-drag column spans, nudging here must NOT oscillate!
+    let preview_left_pt = (r1_orig.x + r1_orig.width * 0.45, 500.0);
+    let u1_fx = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: preview_left_pt,
+        },
+        Some(&mut reg),
+    );
+    assert!(
+        !u1_fx
+            .iter()
+            .any(|e| matches!(e, kylver_core::Effect::ConfigureWindow { .. })),
+        "UpdateGrab during move in scroll must emit zero ConfigureWindow effects"
+    );
+    assert_eq!(state.drop_preview(), None);
+    let r1_shifted = pose(&state, 1).rect;
+    assert!(
+        r1_shifted.x > r1_orig.x + 200.0,
+        "w1 must shift right to make room for w2 in col 1 during live preview (orig={r1_orig:?}, shifted={r1_shifted:?})"
+    );
+    // Real state.columns order must remain `[1, 2]` mid-drag.
+    let mid_order = reg
+        .overview_order(1, &state.layout_input_for_workspace(1))
+        .expect("overview order mid-drag");
+    assert_eq!(
+        mid_order,
+        vec![WindowId(1), WindowId(2)],
+        "real scroll column order must remain untouched until EndGrab"
+    );
+    // Nudge 1px inside the overlap region: preview must remain rock-steady with zero oscillation!
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (preview_left_pt.0 + 1.0, preview_left_pt.1),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(
+        pose(&state, 1).rect,
+        r1_shifted,
+        "frozen pre-drag spans must prevent oscillation when previewed column shifts under pointer"
+    );
+
+    // 3. Drag onto independent output 2 -> origin output 1 live preview reverts cleanly!
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (2400.0, 500.0),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(
+        pose(&state, 1).rect,
+        r1_orig,
+        "dragging onto another independent output must revert scroll live preview on origin output"
+    );
+
+    // 4. Drag back over col 1 top 25% -> stack preview shifts w1 to bottom half, then CancelGrab
+    //    cleanly reverts everything back to pre-drag columns & positions.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (r1_orig.x + r1_orig.width * 0.5, 80.0),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(state.drop_preview(), None);
+    assert!(
+        pose(&state, 1).rect.y > r1_orig.y && pose(&state, 1).rect.height < r1_orig.height,
+        "dragging over top 25% of col 1 must preview stacked lower half for w1"
+    );
+    let _ = reduce_with_layout(&mut state, Action::CancelGrab, Some(&mut reg));
+    assert!(state.active_grab().is_none());
+    assert_eq!(state.drop_preview(), None);
+    assert_eq!(pose(&state, 1).rect, r1_orig);
+    assert_eq!(pose(&state, 2).rect, r2_orig);
+    let post_cancel_order = reg
+        .overview_order(1, &state.layout_input_for_workspace(1))
+        .expect("overview order after cancel");
+    assert_eq!(post_cancel_order, vec![WindowId(1), WindowId(2)]);
+
+    // 5. Verify tiled_rect is preserved during scroll live preview, hovering over a tabbed column
+    //    keeps the dragged window visible with TilingBorder decorations, and toggling floating
+    //    mid-drag cleanly clears both core active_grab and scroll active_drag.
+    let w1_tiled_before = state.window(WindowId(1)).expect("w1").tiled_rect;
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    cmd0(&mut state, &mut reg, "toggle_column_tabbed_display");
+    let col1_rect = pose(&state, 1).rect;
+    let col2_rect = pose(&state, 2).rect;
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::BeginMove {
+            window: WindowId(2),
+            pointer: (col2_rect.x + 80.0, col2_rect.y + 200.0),
+        },
+        Some(&mut reg),
+    );
+    // Hover over the center of tabbed column 1 (resolves to drop_target.kind == "tab").
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (
+                col1_rect.x + col1_rect.width * 0.5,
+                col1_rect.y + col1_rect.height * 0.5,
+            ),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(
+        state.window(WindowId(1)).expect("w1").tiled_rect,
+        w1_tiled_before,
+        "scroll live preview must not overwrite win.tiled_rect with transient preview poses"
+    );
+    let dragged_pose = pose(&state, 2);
+    assert!(
+        !dragged_pose.hidden,
+        "dragged window must stay visible when hovering over a tabbed column"
+    );
+    assert_eq!(
+        dragged_pose.decorations,
+        DecorationStyle::TilingBorder,
+        "dragged window must retain TilingBorder decorations when hovering over a tabbed column"
+    );
+    assert!(
+        dragged_pose.tab_strip.is_none(),
+        "dragged window must not carry a tab_strip while floating under the cursor"
+    );
+    let col1_preview_pose = pose(&state, 1);
+    assert!(
+        !col1_preview_pose.hidden,
+        "hovered tabbed column's existing active tab must remain visible during preview"
+    );
+    assert_eq!(col1_preview_pose.decorations, DecorationStyle::TabStrip);
+    assert_eq!(
+        col1_preview_pose
+            .tab_strip
+            .as_ref()
+            .expect("hovered tabbed column must show preview tab_strip")
+            .tabs
+            .len(),
+        2
+    );
+
+    // Toggle floating on the dragged window mid-drag -> clears grab and scroll active_drag cleanly.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    assert!(
+        state.active_grab().is_none(),
+        "toggling floating mid-drag in scroll must clear core active_grab"
+    );
+    assert!(state.window(WindowId(2)).expect("w2").floating);
+    let w2_float_rect = pose(&state, 2).rect;
+    // Subsequent UpdateGrab must be ignored and col 1 must no longer show a 2-tab preview!
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (100.0, 100.0),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 2).rect, w2_float_rect);
+    assert!(
+        pose(&state, 1).tab_strip.is_none(),
+        "clearing scroll active_drag on mid-drag float toggle must revert tabbed preview"
+    );
 }

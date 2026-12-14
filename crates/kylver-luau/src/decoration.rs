@@ -1384,6 +1384,48 @@ return {
         assert_eq!(min_spec.borders[0].widths, BorderWidths::Uniform(1.0));
         assert!(min_spec.shadows.is_empty());
         assert!(min_spec.glows.is_empty());
+
+        // Every bundled pack's drop_target rule must omit marching-ants dashed borders and use
+        // solid 9-slice-eligible borders with pack-appropriate theme-aware glow highlights.
+        let drop_ctx = WindowDecorationContext {
+            window_id: WindowId(2),
+            drop_target: true,
+            ..WindowDecorationContext::default()
+        };
+
+        reg.set_active("default").expect("set default");
+        let default_drop = reg.resolve(&drop_ctx, 1);
+        assert_eq!(default_drop.borders.len(), 1);
+        assert!(default_drop.borders[0].dash.is_none());
+        assert!(matches!(
+            default_drop.borders[0].paint,
+            BorderPaint::Solid(_)
+        ));
+        assert_eq!(default_drop.glows.len(), 2);
+        assert!(default_drop.glows[0].pulse.is_some());
+
+        reg.set_active("neon").expect("set neon");
+        let neon_drop = reg.resolve(&drop_ctx, 1);
+        assert_eq!(neon_drop.borders.len(), 2);
+        assert!(
+            neon_drop
+                .borders
+                .iter()
+                .all(|b| b.dash.is_none() && matches!(b.paint, BorderPaint::Solid(_)))
+        );
+        assert_eq!(neon_drop.glows.len(), 2);
+        assert!(neon_drop.glows[0].pulse.is_some());
+
+        reg.set_active("minimal").expect("set minimal");
+        let minimal_drop = reg.resolve(&drop_ctx, 1);
+        assert_eq!(minimal_drop.borders.len(), 1);
+        assert!(minimal_drop.borders[0].dash.is_none());
+        assert!(matches!(
+            minimal_drop.borders[0].paint,
+            BorderPaint::Solid(_)
+        ));
+        assert_eq!(minimal_drop.borders[0].widths, BorderWidths::Uniform(2.0));
+        assert!(minimal_drop.glows.is_empty());
     }
 
     #[test]
