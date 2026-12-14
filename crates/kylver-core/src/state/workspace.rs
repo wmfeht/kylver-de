@@ -275,15 +275,19 @@ impl CompositorState {
         let soft_max_hi = hints.master_max.map(|m| m / avail);
         let soft_max_lo = hints.stack_max.map(|s| (avail - s) / avail);
 
-        crate::clamp_bounded_value(
-            cur_ratio,
-            target_ratio,
-            MIN_MASTER_RATIO,
-            MAX_MASTER_RATIO,
-            soft_min_lo,
-            soft_min_hi,
-            soft_max_lo,
-            soft_max_hi,
+        crate::reducer::resize::clamp_bounded_value(
+            crate::reducer::resize::ScalarStep {
+                current: cur_ratio,
+                target: target_ratio,
+            },
+            crate::reducer::resize::BoundedInterval {
+                hard_lo: MIN_MASTER_RATIO,
+                hard_hi: MAX_MASTER_RATIO,
+                soft_min_lo,
+                soft_min_hi,
+                soft_max_lo,
+                soft_max_hi,
+            },
         )
     }
 

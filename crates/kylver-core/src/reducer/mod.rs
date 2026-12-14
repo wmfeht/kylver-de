@@ -1,0 +1,689 @@
+//! Pure Elm-style `(State, Action) -> (DesiredState, Effects[])` compositor reducer.
+
+mod ctx;
+mod floating;
+pub(crate) mod focus;
+mod grab;
+mod grab_resize;
+pub(crate) mod layout_apply;
+mod lock_policy;
+mod monitor;
+pub(crate) mod overview;
+mod overview_nav;
+pub(crate) mod resize;
+pub(crate) mod spatial;
+mod stash;
+mod window;
+mod window_modes;
+mod workspace;
+mod workspace_move;
+
+use crate::action::Action;
+use crate::effect::Effect;
+use crate::geometry::Size;
+use crate::layout_contract::LayoutEvent;
+use crate::overview::OverviewItemId;
+use crate::state::{ActiveGrab, CompositorState};
+
+use self::ctx::ReduceCtx;
+use self::workspace_move::RelocateRequest;
+
+/// Pure Elm-style reducer using the built-in [`crate::MasterFallbackLayout`].
+#[must_use]
+pub fn reduce(state: &mut CompositorState, action: Action) -> Vec<Effect> {
+    reduce_with_layout(state, action, None)
+}
+
+/// Pure Elm-style reducer using an optional pluggable [`crate::LayoutEngine`] (falling back to
+/// [`crate::MasterFallbackLayout`] if `layout` is `None` or returns an error).
+#[must_use]
+pub fn reduce_with_layout(
+    state: &mut CompositorState,
+    action: Action,
+    mut layout: Option<&mut dyn crate::LayoutEngine>,
+) -> Vec<Effect> {
+    if state.is_locked() && lock_policy::is_blocked_while_locked(&action) {
+        return Vec::new();
+    }
+
+    let mut ctx = ReduceCtx::new(state, &mut layout);
+    dispatch_action(&mut ctx, action);
+    finalize_reduce(&mut ctx);
+    ctx.effects
+}
+
+fn dispatch_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) {
+    let action = match try_dispatch_output_or_workspace(ctx, action) {
+        Ok(()) => return,
+        Err(a) => a,
+    };
+    let action = match try_dispatch_window_or_focus(ctx, action) {
+        Ok(()) => return,
+        Err(a) => a,
+    };
+    let action = match try_dispatch_grab_or_layout(ctx, action) {
+        Ok(()) => return,
+        Err(a) => a,
+    };
+    let action = match try_dispatch_overview_or_stash(ctx, action) {
+        Ok(()) => return,
+        Err(a) => a,
+    };
+    dispatch_session_and_shell(ctx, action);
+}
+
+fn try_dispatch_output_or_workspace(
+    ctx: &mut ReduceCtx<'_, '_>,
+    action: Action,
+) -> Result<(), Action> {
+    let action = match try_dispatch_output_action(ctx, action) {
+        Ok(()) => return Ok(()),
+        Err(a) => a,
+    };
+    let action = match try_dispatch_workspace_nav(ctx, action) {
+        Ok(()) => return Ok(()),
+        Err(a) => a,
+    };
+    try_dispatch_workspace_layout_and_move(ctx, action)
+}
+
+fn try_dispatch_output_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    match action {
+        Action::OutputResized(size) => monitor::handle_output_resized(ctx, size),
+        Action::SetTopInset(inset) => monitor::handle_set_top_inset(ctx, inset),
+        Action::SetWindowGaps {
+            inner_gap,
+            outer_gap,
+        } => monitor::handle_set_window_gaps(ctx, inner_gap, outer_gap),
+        Action::OutputAdded(spec) => monitor::handle_output_added(ctx, spec),
+        Action::OutputUpdated(spec) => monitor::handle_output_updated(ctx, spec),
+        Action::OutputRemoved { id } => monitor::handle_output_removed(ctx, id),
+        Action::FocusOutput { id } => monitor::focus_output_internal(ctx, id),
+        Action::FocusOutputDirection(dir) => monitor::handle_focus_output_direction(ctx, dir),
+        Action::MoveWindowToOutput { window, output } => {
+            monitor::handle_move_window_to_output(ctx, window, output);
+        }
+        Action::SetOutputInsets { output, insets } => {
+            monitor::handle_set_output_insets(ctx, output, insets);
+        }
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn try_dispatch_workspace_nav(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    match action {
+        Action::SwitchWorkspaceOnOutput { output, workspace } => {
+            workspace::switch_workspace_on_output_internal(ctx, output, workspace.max(1));
+        }
+        Action::SwitchWorkspace(ws) => workspace::switch_workspace_internal(ctx, ws.max(1)),
+        Action::FocusWorkspaceDelta(delta) => workspace::handle_focus_workspace_delta(ctx, delta),
+        Action::FocusWorkspacePrevious => workspace::handle_focus_workspace_previous(ctx),
+        Action::SetWorkspaceCount(count) => {
+            let _ = ctx.state.set_workspace_count(count);
+        }
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn try_dispatch_workspace_layout_and_move(
+    ctx: &mut ReduceCtx<'_, '_>,
+    action: Action,
+) -> Result<(), Action> {
+    match action {
+        Action::SetAvailableLayouts {
+            layouts,
+            default_layout,
+        } => workspace::handle_set_available_layouts(ctx, layouts, default_layout),
+        Action::CycleWorkspaceLayout => workspace::handle_cycle_workspace_layout(ctx),
+        Action::SetWorkspaceLayout(layout_id) => {
+            workspace::handle_set_workspace_layout(ctx, layout_id);
+        }
+        Action::SetWorkspaceLayouts(layouts) => {
+            workspace::handle_set_workspace_layouts(ctx, layouts);
+        }
+        Action::MoveFocusedToWorkspace(ws) => {
+            workspace_move::handle_move_focused_to_workspace(ctx, ws);
+        }
+        Action::MoveWindowsToWorkspace { windows, workspace } => {
+            workspace_move::move_windows_to_workspace_internal(
+                ctx,
+                &windows,
+                workspace.max(1),
+                None,
+            );
+        }
+        Action::RelocateWindowToWorkspace {
+            windows,
+            workspace,
+            restore_focus,
+            restore_fullscreen,
+            restore_last_fullscreen_focus,
+            restore_maximized,
+            restore_last_maximized_focus,
+        } => {
+            workspace_move::handle_relocate_window_to_workspace(
+                ctx,
+                RelocateRequest {
+                    windows,
+                    workspace,
+                    restore_focus,
+                    restore_fullscreen,
+                    restore_last_fullscreen_focus,
+                    restore_maximized,
+                    restore_last_maximized_focus,
+                },
+            );
+        }
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn try_dispatch_window_or_focus(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    let action = match try_dispatch_window_lifecycle(ctx, action) {
+        Ok(()) => return Ok(()),
+        Err(a) => a,
+    };
+    let action = match try_dispatch_window_modes(ctx, action) {
+        Ok(()) => return Ok(()),
+        Err(a) => a,
+    };
+    try_dispatch_focus_action(ctx, action)
+}
+
+fn try_dispatch_window_lifecycle(
+    ctx: &mut ReduceCtx<'_, '_>,
+    action: Action,
+) -> Result<(), Action> {
+    match action {
+        Action::WindowAdded { id } => window::handle_window_added(ctx, id),
+        Action::WindowAddedOnWorkspace { id, workspace } => {
+            window::handle_window_added_on_workspace(ctx, id, workspace);
+        }
+        Action::WindowRemoved { id } => window::handle_window_removed(ctx, id),
+        Action::WindowCommittedSize { id, size } => {
+            window::handle_window_committed_size(ctx, id, size);
+        }
+        Action::SetWindowSizeHints { id, hints } => {
+            window::handle_set_window_size_hints(ctx, id, hints);
+        }
+        Action::WindowMetadataChanged { id, app_id, title } => {
+            window::handle_window_metadata_changed(ctx, id, app_id, title);
+        }
+        Action::CloseFocused => window::handle_close_focused(ctx),
+        Action::SetUrgent { id, urgent } => window::handle_set_urgent(ctx, id, urgent),
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn try_dispatch_window_modes(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    match action {
+        Action::SetFloatingRect { id, rect } => floating::handle_set_floating_rect(ctx, id, rect),
+        Action::UpdateFloatingRect { id, rect } => {
+            floating::handle_update_floating_rect(ctx, id, rect);
+        }
+        Action::ToggleFloating { id } => window_modes::handle_toggle_floating(ctx, id),
+        Action::ToggleFocusedFloating => window_modes::handle_toggle_focused_floating(ctx),
+        Action::ToggleFullscreen => window_modes::handle_toggle_fullscreen(ctx),
+        Action::SetFullscreen { id, fullscreen } => {
+            window_modes::handle_set_fullscreen(ctx, id, fullscreen);
+        }
+        Action::SetMaximized { id, maximized } => {
+            window_modes::handle_set_maximized(ctx, id, maximized);
+        }
+        Action::ToggleMaximize => window_modes::handle_toggle_maximize(ctx),
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn try_dispatch_focus_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    match action {
+        Action::FocusWindow { id } => focus::handle_focus_window(ctx, id),
+        Action::FocusNext => spatial::handle_focus_cycle(ctx, true),
+        Action::FocusPrev => spatial::handle_focus_cycle(ctx, false),
+        Action::FocusDirection(dir) => spatial::handle_focus_direction(ctx, dir),
+        Action::MoveDirection(dir) => spatial::handle_move_direction(ctx, dir),
+        Action::SwapMaster => spatial::handle_swap_master(ctx),
+        Action::SwitchFocusBetweenFloatingAndTiling => {
+            focus::handle_switch_floating_tiling_focus(ctx);
+        }
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn try_dispatch_grab_or_layout(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    let action = match try_dispatch_grab_and_resize(ctx, action) {
+        Ok(()) => return Ok(()),
+        Err(a) => a,
+    };
+    try_dispatch_layout_action(ctx, action)
+}
+
+fn try_dispatch_grab_and_resize(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    match action {
+        Action::ResizeFocused { dx, dy } => resize::handle_resize_focused(ctx, dx, dy),
+        Action::ResizeMaster { delta } => resize::handle_resize_master(ctx, delta),
+        Action::BeginMove { window, pointer } => grab::handle_begin_move(ctx, window, pointer),
+        Action::BeginResize {
+            window,
+            pointer,
+            edges,
+        } => grab::handle_begin_resize(ctx, window, pointer, edges),
+        Action::UpdateGrab { pointer } => grab::handle_update_grab(ctx, pointer),
+        Action::EndGrab => grab::handle_end_grab(ctx),
+        Action::CancelGrab => grab::handle_cancel_grab(ctx),
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn try_dispatch_layout_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    match action {
+        Action::LayoutCommand { command, args } => {
+            layout_apply::handle_layout_command(ctx, &command, &args);
+        }
+        Action::LayoutGesture {
+            phase,
+            fingers,
+            dx,
+            dy,
+            vx,
+            vy,
+        } => {
+            let event = LayoutEvent::GestureSwipe {
+                phase,
+                fingers,
+                dx,
+                dy,
+                vx,
+                vy,
+            };
+            layout_apply::handle_layout_gesture(ctx, event, phase);
+        }
+        Action::LayoutScrollAxis { dx, dy, modifiers } => {
+            layout_apply::handle_layout_scroll_axis(ctx, dx, dy, modifiers);
+        }
+        Action::Relayout => ctx.layout_dirty = true,
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn try_dispatch_overview_or_stash(
+    ctx: &mut ReduceCtx<'_, '_>,
+    action: Action,
+) -> Result<(), Action> {
+    let action = match try_dispatch_stash_action(ctx, action) {
+        Ok(()) => return Ok(()),
+        Err(a) => a,
+    };
+    let action = match try_dispatch_overview_lifecycle(ctx, action) {
+        Ok(()) => return Ok(()),
+        Err(a) => a,
+    };
+    let action = match try_dispatch_overview_nav(ctx, action) {
+        Ok(()) => return Ok(()),
+        Err(a) => a,
+    };
+    try_dispatch_overview_filter(ctx, action)
+}
+
+fn try_dispatch_stash_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    match action {
+        Action::StashFocused => stash::handle_stash_focused(ctx),
+        Action::StashWindow(id) => stash::handle_stash_window(ctx, id),
+        Action::UnstashWindow {
+            id,
+            target_workspace,
+        } => stash::handle_unstash_window(ctx, id, target_workspace),
+        Action::ToggleStashSelectedInOverview => {
+            stash::handle_toggle_stash_selected_in_overview(ctx);
+        }
+        Action::WindowSuspendStateChanged { id, state } => {
+            stash::handle_window_suspend_state_changed(ctx, id, state);
+        }
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn try_dispatch_overview_lifecycle(
+    ctx: &mut ReduceCtx<'_, '_>,
+    action: Action,
+) -> Result<(), Action> {
+    match action {
+        Action::ToggleOverview => overview::handle_toggle_overview(ctx),
+        Action::OpenOverview => overview::handle_open_overview(ctx),
+        Action::CloseOverview { mode } => overview::handle_close_overview(ctx, mode),
+        Action::SyncAppCatalog(entries) => overview::handle_sync_app_catalog(ctx, entries),
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn try_dispatch_overview_nav(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    match action {
+        Action::OverviewSelectDelta(delta) => overview_nav::handle_select_delta(ctx, delta),
+        Action::OverviewMoveSelection(dir) => overview_nav::handle_move_selection(ctx, dir),
+        Action::OverviewJumpSection(delta) => overview_nav::handle_jump_section(ctx, delta),
+        Action::OverviewSelectIndex(idx) => overview_nav::handle_select_index(ctx, idx),
+        Action::OverviewSelectItem(item) => overview_nav::handle_select_item(ctx, item),
+        Action::OverviewSelectWindow(id) => {
+            overview_nav::handle_select_item(ctx, OverviewItemId::Window(id));
+        }
+        Action::OverviewHoverItem(hovered) => overview_nav::handle_hover_item(ctx, hovered),
+        Action::OverviewHoverWindow(hovered) => overview_nav::handle_hover_window(ctx, hovered),
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn try_dispatch_overview_filter(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    match action {
+        Action::OverviewPanCamera(dx) => overview_nav::handle_pan_camera(ctx, dx),
+        Action::OverviewScrollY(dy) => overview_nav::handle_scroll_y(ctx, dy),
+        Action::OverviewSwitchWorkspaceDelta(delta) => {
+            overview_nav::handle_switch_workspace_delta(ctx, delta);
+        }
+        Action::OverviewFilterAppend(text) => overview_nav::handle_filter_append(ctx, text),
+        Action::OverviewFilterPop => overview_nav::handle_filter_pop(ctx),
+        Action::OverviewFilterPopWord => overview_nav::handle_filter_pop_word(ctx),
+        Action::OverviewFilterClear => overview_nav::handle_filter_clear(ctx),
+        Action::OverviewSetFilter(query) => overview_nav::handle_set_filter(ctx, query),
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn dispatch_session_and_shell(ctx: &mut ReduceCtx<'_, '_>, action: Action) {
+    let action = match try_dispatch_session_action(ctx, action) {
+        Ok(()) => return,
+        Err(a) => a,
+    };
+    let action = match try_dispatch_shell_action(ctx, action) {
+        Ok(()) => return,
+        Err(a) => a,
+    };
+    dispatch_hardware_effect(ctx, action);
+}
+
+fn try_dispatch_session_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    match action {
+        Action::LockSession => lock_policy::handle_lock_session(ctx),
+        Action::SessionLockConfirmed => lock_policy::handle_session_lock_confirmed(ctx),
+        Action::SessionLockCrashed => lock_policy::handle_session_lock_crashed(ctx),
+        Action::SessionUnlocked => lock_policy::handle_session_unlocked(ctx),
+        Action::SetDpms(mode) => lock_policy::handle_set_dpms(ctx, mode),
+        Action::Spawn { program, args } => lock_policy::handle_spawn(ctx, program, args),
+        Action::Quit => ctx.effects.push(Effect::QuitCompositor),
+        other => return Err(other),
+    }
+    Ok(())
+}
+
+fn try_dispatch_shell_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
+    let effect = match action {
+        Action::ToggleLauncher => Effect::ToggleLauncher,
+        Action::OpenSettings { page } => Effect::OpenSettings { page },
+        Action::OpenWallpaperPicker => Effect::OpenWallpaperPicker,
+        Action::NextWallpaper => Effect::NextWallpaper,
+        Action::OpenCaptureOverlay { mode } => Effect::OpenCaptureOverlay { mode },
+        Action::ToggleScreenRecording => Effect::ToggleScreenRecording,
+        Action::ToggleBar => Effect::ToggleBar,
+        Action::OpenPowerMenu => Effect::OpenPowerMenu,
+        other => return Err(other),
+    };
+    ctx.effects.push(effect);
+    Ok(())
+}
+
+fn dispatch_hardware_effect(ctx: &mut ReduceCtx<'_, '_>, action: Action) {
+    let effect = match action {
+        Action::CycleKeyboardLayout { delta } => Effect::CycleKeyboardLayout { delta },
+        Action::SetKeyboardLayoutIndex(index) => Effect::SetKeyboardLayoutIndex(index),
+        Action::Audio(cmd) => Effect::Audio(cmd),
+        Action::Media(cmd) => Effect::Media(cmd),
+        Action::Brightness(cmd) => Effect::Brightness(cmd),
+        Action::Notifications(cmd) => Effect::Notifications(cmd),
+        Action::OpenShellModal {
+            modal_id,
+            args_json,
+        } => Effect::OpenShellModal {
+            modal_id,
+            args_json,
+        },
+        _ => return,
+    };
+    ctx.effects.push(effect);
+}
+
+fn finalize_reduce(ctx: &mut ReduceCtx<'_, '_>) {
+    if ctx.state.is_locked() {
+        ctx.state.focused = None;
+    }
+
+    clear_obstructing_on_focus_change(ctx);
+    notify_layout_focus_change(ctx);
+
+    if ctx.state.is_locked() {
+        ctx.state.focused = None;
+    }
+
+    let focus_changed = ctx.state.focused != ctx.prev_focus;
+    record_focused_window_tracking(ctx.state, focus_changed);
+
+    if ctx.layout_dirty {
+        layout_apply::apply_layout(ctx.state, ctx.layout);
+        grab::apply_active_move_pose(ctx.state);
+        ctx.configure_dirty = true;
+    }
+
+    if ctx.state.is_locked() {
+        ctx.state.focused = None;
+    }
+
+    if focus_changed {
+        ctx.effects.push(Effect::SetKeyboardFocus {
+            id: ctx.state.focused,
+        });
+        ctx.configure_dirty = true;
+    }
+
+    emit_configure_effects_if_needed(ctx);
+}
+
+fn clear_obstructing_on_focus_change(ctx: &mut ReduceCtx<'_, '_>) {
+    if ctx.state.overview.active || ctx.state.is_locked() {
+        return;
+    }
+    let focus_or_check = ctx.state.focused != ctx.prev_focus || ctx.check_obstructing_visibility;
+    if !focus_or_check {
+        return;
+    }
+    if let Some(fid) = ctx.state.focused
+        && focus::exit_obstructing_visibility_for_focus(ctx.state, fid)
+    {
+        ctx.layout_dirty = true;
+    }
+}
+
+fn notify_layout_focus_change(ctx: &mut ReduceCtx<'_, '_>) {
+    if ctx.state.overview.active || ctx.state.is_locked() {
+        return;
+    }
+    if ctx.state.focused == ctx.prev_focus && !ctx.force_focus_event {
+        return;
+    }
+    let ws = ctx.state.active_workspace;
+    let event = LayoutEvent::WindowFocused {
+        id: ctx.state.focused,
+        prev_id: ctx.prev_focus,
+    };
+    let _ = layout_apply::dispatch_layout_event(ctx, ws, &event);
+    ctx.layout_dirty = true;
+    if let Some(fid) = ctx.state.focused
+        && focus::exit_obstructing_visibility_for_focus(ctx.state, fid)
+    {
+        ctx.layout_dirty = true;
+    }
+}
+
+fn record_focused_window_tracking(state: &mut CompositorState, focus_changed: bool) {
+    let Some(fid) = state.focused else {
+        return;
+    };
+    let visible = state
+        .windows
+        .get(&fid)
+        .is_some_and(|w| state.is_workspace_visible(w.workspace));
+    let Some(ws) = update_focused_window_maps(state, fid, focus_changed || visible) else {
+        return;
+    };
+    focus::record_focus_history(state, ws, fid);
+}
+
+fn update_focused_window_maps(
+    state: &mut CompositorState,
+    fid: crate::geometry::WindowId,
+    clear_urgent: bool,
+) -> Option<u32> {
+    let win = state.windows.get_mut(&fid)?;
+    let ws = win.workspace;
+    if clear_urgent {
+        win.urgent = false;
+    }
+    if win.fullscreen {
+        state.last_fullscreen_focus.insert(ws, fid);
+    }
+    if is_maximized_tiled(win) {
+        state.last_maximized_focus.insert(ws, fid);
+    }
+    if win.floating {
+        state.last_floating_focus.insert(ws, fid);
+    } else {
+        state.last_tiled_focus.insert(ws, fid);
+    }
+    Some(ws)
+}
+
+fn is_maximized_tiled(win: &crate::state::WindowState) -> bool {
+    win.maximized && !win.fullscreen && !win.floating
+}
+
+fn emit_configure_effects_if_needed(ctx: &mut ReduceCtx<'_, '_>) {
+    if !ctx.configure_dirty || ctx.state.overview.active {
+        return;
+    }
+    if matches!(ctx.state.active_grab, Some(ActiveGrab::Move { .. })) {
+        return;
+    }
+    let visible_workspaces: Vec<u32> = if ctx.state.outputs.is_empty() {
+        vec![ctx.state.active_workspace]
+    } else {
+        ctx.state.active_workspaces()
+    };
+    let floating_ws: Vec<u32> = visible_workspaces
+        .iter()
+        .copied()
+        .filter(|&ws| ctx.state.is_workspace_floating_layout(ws))
+        .collect();
+    let order = ctx.state.order.clone();
+    for id in order {
+        emit_configure_for_window(ctx, id, &visible_workspaces, &floating_ws);
+    }
+}
+
+fn emit_configure_for_window(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: crate::geometry::WindowId,
+    visible_workspaces: &[u32],
+    floating_ws: &[u32],
+) {
+    let should_activate = ctx.state.focused == Some(id);
+    let Some(win) = ctx.state.windows.get_mut(&id) else {
+        return;
+    };
+    if win.stashed {
+        return;
+    }
+    if !visible_workspaces.contains(&win.workspace) {
+        deactivate_offscreen_window(win, &mut ctx.effects);
+        return;
+    }
+    let is_floating_layout = floating_ws.contains(&win.workspace);
+    let next = DesiredConfigure {
+        size: Size::new(
+            (win.desired_pose.rect.width.round() as i32).max(1),
+            (win.desired_pose.rect.height.round() as i32).max(1),
+        ),
+        activated: should_activate,
+        tiled: !win.floating && !win.fullscreen && !is_floating_layout,
+        fullscreen: win.fullscreen,
+        maximized: win.maximized && !win.fullscreen,
+        suspended: false,
+    };
+    if apply_window_configure(win, next) {
+        ctx.effects.push(Effect::ConfigureWindow {
+            id,
+            size: next.size,
+            activated: next.activated,
+            tiled: next.tiled,
+            fullscreen: next.fullscreen,
+            maximized: next.maximized,
+            suspended: next.suspended,
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DesiredConfigure {
+    size: Size,
+    activated: bool,
+    tiled: bool,
+    fullscreen: bool,
+    maximized: bool,
+    suspended: bool,
+}
+
+fn apply_window_configure(win: &mut crate::state::WindowState, next: DesiredConfigure) -> bool {
+    let current = DesiredConfigure {
+        size: win.configured_size,
+        activated: win.activated,
+        tiled: win.configured_tiled,
+        fullscreen: win.configured_fullscreen,
+        maximized: win.configured_maximized,
+        suspended: win.configured_suspended,
+    };
+    if current == next {
+        return false;
+    }
+    win.configured_size = next.size;
+    win.activated = next.activated;
+    win.configured_tiled = next.tiled;
+    win.configured_fullscreen = next.fullscreen;
+    win.configured_maximized = next.maximized;
+    win.configured_suspended = next.suspended;
+    true
+}
+
+fn deactivate_offscreen_window(win: &mut crate::state::WindowState, effects: &mut Vec<Effect>) {
+    if !win.activated && !win.configured_suspended {
+        return;
+    }
+    win.activated = false;
+    win.configured_suspended = false;
+    effects.push(Effect::ConfigureWindow {
+        id: win.id,
+        size: win.configured_size,
+        activated: false,
+        tiled: win.configured_tiled,
+        fullscreen: win.configured_fullscreen,
+        maximized: win.configured_maximized,
+        suspended: false,
+    });
+}

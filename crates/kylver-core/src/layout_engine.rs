@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use crate::geometry::{DecorationStyle, Rect, Size, WindowId, WindowPose};
 use crate::layout_contract::{LayoutEffects, LayoutEvent, LayoutValue};
 use crate::overview::{OverviewLayout, OverviewLayoutInput};
-use crate::{FLOATING_BASE_Z, FLOATING_LAYOUT_ID, MAX_MASTER_RATIO, MIN_MASTER_RATIO};
+use crate::state::FLOATING_BASE_Z;
+use crate::{FLOATING_LAYOUT_ID, MAX_MASTER_RATIO, MIN_MASTER_RATIO};
 
 /// Snapshot of a single workspace window passed into a [`LayoutEngine`].
 #[derive(Debug, Clone, PartialEq)]

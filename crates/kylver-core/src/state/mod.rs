@@ -300,8 +300,8 @@ impl CompositorState {
         self.overview.cell_size = clamped_cell;
         self.overview.max_ghost_cards = clamped_ghosts;
         if self.overview.active {
-            crate::apply_overview_filter(self, &mut None, false);
-            crate::apply_layout(self, &mut None);
+            crate::reducer::overview::apply_overview_filter(self, &mut None, false);
+            crate::reducer::layout_apply::apply_layout(self, &mut None);
         }
     }
 
