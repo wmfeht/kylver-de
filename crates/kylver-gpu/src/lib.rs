@@ -64,7 +64,7 @@ pub use dmabuf_bridge::{
 pub use error::GpuError;
 pub use explicit_sync::{
     AcquireSyncHandle, DEFAULT_MAX_SYNC_POOL_SIZE, ExplicitSyncPool, ReleaseSyncHandle, SyncMode,
-    SyncPoolStats,
+    SyncPoolStats, WgpuSyncSubmitResult,
 };
 pub use format_table::{
     CLIENT_FORMAT_TABLE, ClientFormatInfo, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB2101010,
@@ -79,9 +79,11 @@ pub use panel_host::{
 };
 pub use scanout_target::{
     ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSlot, ScanoutSwapchain,
-    copy_packed_pixels_to_strided, encode_scanout_acquire, encode_scanout_release,
-    record_scanout_acquire, record_scanout_release, scanout_acquire_barrier,
-    scanout_release_barrier, validate_scanout_modifier_props,
+    copy_packed_pixels_to_strided, encode_composited_acquire_barriers,
+    encode_composited_release_barriers, encode_scanout_acquire, encode_scanout_release,
+    record_composited_acquire_barriers, record_composited_release_barriers, record_scanout_acquire,
+    record_scanout_release, scanout_acquire_barrier, scanout_release_barrier,
+    validate_scanout_modifier_props,
 };
 
 #[cfg(test)]

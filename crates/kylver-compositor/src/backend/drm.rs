@@ -37,8 +37,8 @@ use kylver_gpu::{
     OverlayPromotionCandidate, PanelId, PanelTargetMode, ScanoutCandidateSurface,
     ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutFormatModifier, ScanoutSwapchain,
     SceneTextureKey, TearingPolicy, VulkanHostContext, copy_packed_pixels_to_strided,
-    encode_scanout_acquire, encode_scanout_release, evaluate_hardware_cursor,
-    evaluate_multi_plane_scanout, fourcc_to_client_format,
+    encode_scanout_release, evaluate_hardware_cursor, evaluate_multi_plane_scanout,
+    fourcc_to_client_format,
 };
 use kylver_protocol::{
     ipc::{OutputModeSummary, OutputSummary},
@@ -118,7 +118,8 @@ use crate::{
     ShellSupervisor,
     autostart::AutostartRunner,
     backend::scene::{
-        CURSOR_HEIGHT, CURSOR_WIDTH, OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost,
+        CURSOR_HEIGHT, CURSOR_WIDTH, OutputRenderTargetSpec, StageBExplicitSyncBatch,
+        StageBExplicitSyncOutcome, StageBRenderOptions, StageBScanoutSubmission, StageBSceneHost,
     },
     build_session_env,
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
@@ -5999,30 +6000,20 @@ fn render_composited_dmabuf_frame_for_slot(
     };
 
     // Collect committed client explicit-sync timeline points for surfaces visible on this output
-    // and submit Vulkan acquire waits on the shared queue before sampling DMA-BUFs.
+    // and import their acquire `SYNC_FD`s into pooled semaphores staged directly onto the single
+    // `wgpu::Queue::submit` call below (eliminating the separate pre-scene `vkQueueSubmit`).
     let scene_output_id = slot.mirror_of.unwrap_or(slot.output_id);
     let client_syncs = collect_composited_explicit_sync_points_for_output(
         &rt.state,
         scene_output_id,
         pointer_on_this_output,
     );
-    if let Err(err) = submit_composited_acquire_waits(
-        rt.panel_host.context(),
-        &mut rt.explicit_sync,
-        &client_syncs,
-    ) {
-        if matches!(err, GpuError::DeviceLost) {
-            signal_all_client_releases(&client_syncs);
-            return Err(CompositedFrameError::DeviceLost);
-        }
-        warn!(
-            error = %err,
-            "failed to submit composited explicit-sync acquire waits; continuing frame"
-        );
-    }
+    let has_client_release_points = client_syncs.iter().any(|pts| pts.release_point.is_some());
 
     // Check capture work before encoding so steady-state composited frames (the 99.9% case)
-    // batch scanout acquire + Stage B scene/blur + scanout release into ONE `queue.submit` call!
+    // merge scanout + client DMA-BUF barriers into 1 pre-scene and 1 post-scene CommandEncoder
+    // (3 encoders total instead of 5) AND attach acquire wait + release signal semaphores onto
+    // ONE `wgpu::Queue::submit` call (1 `vkQueueSubmit` instead of 3–4)!
     let is_primary_capture_slot = rt
         .state
         .primary_output()
@@ -6039,9 +6030,42 @@ fn render_composited_dmabuf_frame_for_slot(
             && (rt.state.capture.has_work_due()
                 || rt.state.has_due_image_copy_captures()
                 || rt.scene.capture_readback.in_flight_count() > 0));
-    let acquire_cmd = encode_scanout_acquire(rt.panel_host.context(), scanout_slot);
-    let release_cmd = if !had_capture_work {
-        encode_scanout_release(rt.panel_host.context(), scanout_slot)
+
+    let need_release_sync =
+        rt.explicit_sync.is_explicit() && (has_client_release_points || slot.supports_in_fence);
+    let acquire_waits = match prepare_composited_acquire_waits(&mut rt.explicit_sync, &client_syncs)
+    {
+        Ok(waits) => waits,
+        Err(GpuError::DeviceLost) => {
+            signal_all_client_releases(&client_syncs);
+            return Err(CompositedFrameError::DeviceLost);
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to import composited explicit-sync acquire waits; continuing frame"
+            );
+            Vec::new()
+        }
+    };
+    let release_signal = if !had_capture_work && need_release_sync {
+        match rt.explicit_sync.prepare_release_sync() {
+            Ok(handle) => Some(handle),
+            Err(GpuError::DeviceLost) => {
+                for handle in acquire_waits {
+                    rt.explicit_sync.cancel_acquire(handle);
+                }
+                signal_all_client_releases(&client_syncs);
+                return Err(CompositedFrameError::DeviceLost);
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "prepare_release_sync failed; will fall back to device poll before KMS flip"
+                );
+                None
+            }
+        }
     } else {
         None
     };
@@ -6071,8 +6095,9 @@ fn render_composited_dmabuf_frame_for_slot(
         mirror_source: slot.mirror_of,
         color_matrix: slot.shader_ctm.map(|ctm| ctm.to_f32_array()),
     };
+    let mut sync_outcome = StageBExplicitSyncOutcome::NotSignaled;
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
-    let render_res = rt.scene.render_output_frame_into_view_with_cmds(
+    let render_res = rt.scene.render_output_frame_into_view_with_scanout(
         &mut rt.state,
         &mut rt.panel_host,
         scanout_slot.view(),
@@ -6085,22 +6110,42 @@ fn render_composited_dmabuf_frame_for_slot(
             only_window: None,
             target_source_key: scanout_source_key,
         },
-        acquire_cmd,
-        release_cmd,
+        StageBScanoutSubmission {
+            acquire_slot: Some(scanout_slot),
+            release_slot: (!had_capture_work).then_some(scanout_slot),
+            explicit_sync: Some(StageBExplicitSyncBatch {
+                pool: &mut rt.explicit_sync,
+                waits: acquire_waits,
+                signal: release_signal,
+                outcome: &mut sync_outcome,
+            }),
+        },
     );
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
     if let Err(err) = render_res {
-        signal_all_client_releases(&client_syncs);
         return Err(match err {
-            GpuError::DeviceLost => CompositedFrameError::DeviceLost,
+            GpuError::DeviceLost => {
+                signal_all_client_releases(&client_syncs);
+                CompositedFrameError::DeviceLost
+            }
             other => {
+                // `render_output_frame_into_view_with_scanout` may have already submitted
+                // `scene_cmd` (sampling client DMA-BUFs) before explicit-sync export failed; wait
+                // for GPU completion so clients cannot reuse buffers while the GPU is still
+                // reading them.
+                let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+                signal_all_client_releases(&client_syncs);
                 CompositedFrameError::RetryLater(format!("Stage B scene render failed: {other}"))
             }
         });
     }
 
     // Run due screenshots / screencopy / async recordings while the rendered scanout texture is
-    // still owned by our Vulkan queue so zero-re-render reuse works cleanly, then release for KMS.
+    // still owned by our Vulkan queue so zero-re-render reuse works cleanly, then release for KMS
+    // (batching the post-capture release signal semaphore onto the scanout release submit).
     if had_capture_work {
         let rendered_target = (scanout_slot.supports_copy_src()
             || scanout_slot.supports_sampling())
@@ -6118,9 +6163,63 @@ fn render_composited_dmabuf_frame_for_slot(
             // COPY_SRC or TEXTURE_BINDING capture pass transitioned its Vulkan layout.
             restore_color_attachment_layout(rt.panel_host.context(), scanout_slot.view());
         }
-        if let Some(post_capture_release) =
-            encode_scanout_release(rt.panel_host.context(), scanout_slot)
-        {
+        let post_capture_release = encode_scanout_release(rt.panel_host.context(), scanout_slot);
+        let post_capture_signal = if need_release_sync {
+            match rt.explicit_sync.prepare_release_sync() {
+                Ok(handle) => Some(handle),
+                Err(GpuError::DeviceLost) => {
+                    signal_all_client_releases(&client_syncs);
+                    return Err(CompositedFrameError::DeviceLost);
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "post-capture prepare_release_sync failed; falling back to device poll"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(sig_handle) = post_capture_signal {
+            let requested_signal = !sig_handle.is_noop();
+            match rt.explicit_sync.submit_wgpu_with_sync(
+                rt.panel_host.context(),
+                post_capture_release,
+                Vec::new(),
+                Some(sig_handle),
+            ) {
+                Ok(res) => {
+                    sync_outcome = match res.release_sync_fd {
+                        Some(fd) => StageBExplicitSyncOutcome::SyncFd(fd),
+                        None if requested_signal => StageBExplicitSyncOutcome::AlreadySignaled,
+                        None => StageBExplicitSyncOutcome::NotSignaled,
+                    };
+                }
+                Err(GpuError::DeviceLost) => {
+                    signal_all_client_releases(&client_syncs);
+                    return Err(CompositedFrameError::DeviceLost);
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "post-capture staged release sync submit failed; waiting for GPU before retrying frame"
+                    );
+                    // `scene_cmd` was already submitted on the GPU and may still be sampling
+                    // client DMA-BUFs; wait for GPU completion before signaling client releases.
+                    let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    });
+                    signal_all_client_releases(&client_syncs);
+                    return Err(CompositedFrameError::RetryLater(format!(
+                        "post-capture scanout release submit failed: {err}"
+                    )));
+                }
+            }
+        } else if let Some(post_capture_release) = post_capture_release {
             let _ = rt
                 .panel_host
                 .context()
@@ -6129,53 +6228,37 @@ fn render_composited_dmabuf_frame_for_slot(
         }
     }
 
-    // Bridge compositor release `SYNC_FD` back into each composited client's explicit release
-    // timeline point via `PendingReleaseSyncQueue` (non-blocking) before handing off to KMS.
-    let release_sync = match attach_composited_release_syncs(
-        rt.panel_host.context(),
-        &mut rt.explicit_sync,
-        &mut rt.pending_release_syncs,
-        client_syncs,
-    ) {
-        Ok(res) => res,
-        Err(GpuError::DeviceLost) => return Err(CompositedFrameError::DeviceLost),
-        Err(_) => CompositedReleaseSyncResult::NoTargets,
-    };
-
-    // Synchronize GPU writes with KMS scanout: reuse the completion `SYNC_FD` already exported for
-    // client release syncs when available (saving 2 `vkQueueSubmit`s + `vkGetFenceFdKHR`),
-    // otherwise export a fence `SYNC_FD` or fall back cleanly to `wgpu::Device::poll(Wait)`.
-    let in_fence = match release_sync {
-        CompositedReleaseSyncResult::SyncFd(fd) if slot.supports_in_fence => Some(fd),
-        CompositedReleaseSyncResult::AlreadySignaled => None,
-        _ if slot.supports_in_fence
-            && rt.explicit_sync.is_explicit()
-            && rt.explicit_sync.supports_fence_sync_fd_export() =>
-        {
-            match rt
-                .explicit_sync
-                .export_fence_sync_fd(rt.panel_host.context())
-            {
-                Ok(fd) => fd,
-                Err(GpuError::DeviceLost) => return Err(CompositedFrameError::DeviceLost),
-                Err(err) => {
-                    debug!(
-                        error = %err,
-                        "export_fence_sync_fd failed; falling back to wgpu device poll before KMS flip"
-                    );
-                    let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
-                        submission_index: None,
-                        timeout: None,
-                    });
-                    None
-                }
+    // Bridge the single exported completion `SYNC_FD` back into each composited client's explicit
+    // release timeline point via `PendingReleaseSyncQueue` (non-blocking) AND reuse it directly as
+    // KMS `IN_FENCE_FD` (zero extra `vkQueueSubmit`s!), falling back cleanly to
+    // `wgpu::Device::poll(Wait)` whenever explicit sync or `IN_FENCE_FD` is unavailable.
+    let in_fence = match sync_outcome {
+        StageBExplicitSyncOutcome::SyncFd(master_fd) => {
+            attach_release_sync_fd_to_clients(
+                &mut rt.pending_release_syncs,
+                client_syncs,
+                &master_fd,
+            );
+            if slot.supports_in_fence {
+                Some(master_fd)
+            } else {
+                let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+                None
             }
         }
-        _ => {
+        StageBExplicitSyncOutcome::AlreadySignaled => {
+            signal_all_client_releases(&client_syncs);
+            None
+        }
+        StageBExplicitSyncOutcome::NotSignaled => {
             let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: None,
             });
+            signal_all_client_releases(&client_syncs);
             None
         }
     };
@@ -6271,20 +6354,21 @@ fn render_composited_cpu_fallback_frame_for_slot(
         scene_output_id,
         pointer_on_this_output,
     );
-    if let Err(err) = submit_composited_acquire_waits(
-        rt.panel_host.context(),
-        &mut rt.explicit_sync,
-        &client_syncs,
-    ) {
-        if matches!(err, GpuError::DeviceLost) {
+    let acquire_waits = match prepare_composited_acquire_waits(&mut rt.explicit_sync, &client_syncs)
+    {
+        Ok(waits) => waits,
+        Err(GpuError::DeviceLost) => {
             signal_all_client_releases(&client_syncs);
             return Err(GpuError::DeviceLost);
         }
-        warn!(
-            error = %err,
-            "failed to submit CPU-fallback explicit-sync acquire waits; continuing frame"
-        );
-    }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to import CPU-fallback explicit-sync acquire waits; continuing frame"
+            );
+            Vec::new()
+        }
+    };
 
     let include_cursor = if slot.hw_cursor.is_active() {
         false
@@ -6305,8 +6389,9 @@ fn render_composited_cpu_fallback_frame_for_slot(
         mirror_source: slot.mirror_of,
         color_matrix: slot.shader_ctm.map(|ctm| ctm.to_f32_array()),
     };
+    let mut sync_outcome = StageBExplicitSyncOutcome::NotSignaled;
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
-    let render_res = rt.scene.render_output_frame_into_view(
+    let render_res = rt.scene.render_output_frame_into_view_with_scanout(
         &mut rt.state,
         &mut rt.panel_host,
         target_view,
@@ -6319,9 +6404,25 @@ fn render_composited_cpu_fallback_frame_for_slot(
             only_window: None,
             target_source_key: None,
         },
+        StageBScanoutSubmission {
+            acquire_slot: None,
+            release_slot: None,
+            explicit_sync: Some(StageBExplicitSyncBatch {
+                pool: &mut rt.explicit_sync,
+                waits: acquire_waits,
+                signal: None,
+                outcome: &mut sync_outcome,
+            }),
+        },
     );
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
     if let Err(err) = render_res {
+        if !matches!(err, GpuError::DeviceLost) {
+            let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }
         signal_all_client_releases(&client_syncs);
         return Err(err);
     }
@@ -6359,13 +6460,19 @@ fn render_composited_cpu_fallback_frame_for_slot(
     {
         Ok(pixels) => pixels,
         Err(err) => {
+            if !matches!(err, GpuError::DeviceLost) {
+                let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+            }
             signal_all_client_releases(&client_syncs);
             return Err(err);
         }
     };
 
     // Readback waited for GPU completion; bridge or signal client release timeline points cleanly.
-    let _ = attach_composited_release_syncs(
+    attach_composited_release_syncs(
         rt.panel_host.context(),
         &mut rt.explicit_sync,
         &mut rt.pending_release_syncs,
@@ -6659,15 +6766,14 @@ fn signal_surface_tree_explicit_sync_points(roots: &[WlSurface]) {
     signal_all_client_releases(&pending);
 }
 
-/// Imports every client acquire timeline point's `SYNC_FD` into `explicit_sync` and submits a
-/// batched wait on `ctx`'s Vulkan queue before compositing samples those buffers.
-fn submit_composited_acquire_waits(
-    ctx: &VulkanHostContext,
+/// Imports every client acquire timeline point's `SYNC_FD` into pooled `explicit_sync` semaphores
+/// ready to be staged directly onto the frame's `wgpu::Queue::submit` call.
+fn prepare_composited_acquire_waits(
     explicit_sync: &mut ExplicitSyncPool,
     client_syncs: &[SurfaceSyncPoints],
-) -> Result<(), GpuError> {
+) -> Result<Vec<AcquireSyncHandle>, GpuError> {
     if client_syncs.is_empty() || !explicit_sync.is_explicit() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let mut waits: Vec<AcquireSyncHandle> = Vec::new();
@@ -6699,29 +6805,44 @@ fn submit_composited_acquire_waits(
         }
     }
 
-    if waits.is_empty() {
-        return Ok(());
-    }
-
-    if let Err(err) = explicit_sync.submit_wait_and_signal_batch(ctx, &waits, None) {
-        for handle in waits {
-            explicit_sync.cancel_acquire(handle);
-        }
-        return Err(err);
-    }
-
-    Ok(())
+    Ok(waits)
 }
 
-/// Outcome of [`attach_composited_release_syncs`], allowing the caller to reuse the exported
-/// GPU-completion `SYNC_FD` directly as KMS `IN_FENCE_FD` without a second Vulkan fence export.
-enum CompositedReleaseSyncResult {
-    /// No composited client had an explicit-sync release point (or explicit sync fell back).
-    NoTargets,
-    /// GPU work was already complete when release sync ran (`fd == -1` or waited via `poll(Wait)`).
-    AlreadySignaled,
-    /// Live `sync_file` FD signaling completion of the composited frame on the Vulkan queue.
-    SyncFd(OwnedFd),
+/// Duplicates `master_fd` and attaches it to every client surface's explicit-sync release timeline
+/// point via `PendingReleaseSyncQueue` (non-blocking), falling back to immediate signaling per
+/// surface if `dup` or syncobj import fails.
+fn attach_release_sync_fd_to_clients(
+    pending_release_syncs: &mut PendingReleaseSyncQueue,
+    client_syncs: Vec<SurfaceSyncPoints>,
+    master_fd: &OwnedFd,
+) {
+    for points in client_syncs {
+        if points.release_point.is_none() {
+            continue;
+        }
+        let dup_fd = match fcntl_dupfd_cloexec(master_fd, 0) {
+            Ok(fd) => fd,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to dup release SYNC_FD; signaling client release point directly"
+                );
+                let _ = points.signal_release();
+                continue;
+            }
+        };
+        match points.import_release_sync_file(dup_fd) {
+            Ok(ReleaseSyncOutcome::Pending(pending)) => pending_release_syncs.push(pending),
+            Ok(ReleaseSyncOutcome::SignaledImmediately | ReleaseSyncOutcome::NoReleasePoint) => {}
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to attach release SYNC_FD to client timeline point; signaling directly"
+                );
+                let _ = points.signal_release();
+            }
+        }
+    }
 }
 
 /// Signals a compositor release semaphore after compositing and attaches the resulting `SYNC_FD` to
@@ -6731,13 +6852,13 @@ fn attach_composited_release_syncs(
     explicit_sync: &mut ExplicitSyncPool,
     pending_release_syncs: &mut PendingReleaseSyncQueue,
     client_syncs: Vec<SurfaceSyncPoints>,
-) -> Result<CompositedReleaseSyncResult, GpuError> {
+) -> Result<(), GpuError> {
     let release_targets: Vec<SurfaceSyncPoints> = client_syncs
         .into_iter()
         .filter(|pts| pts.release_point.is_some())
         .collect();
     if release_targets.is_empty() {
-        return Ok(CompositedReleaseSyncResult::NoTargets);
+        return Ok(());
     }
 
     if !explicit_sync.is_explicit() {
@@ -6746,7 +6867,7 @@ fn attach_composited_release_syncs(
             timeout: None,
         });
         signal_all_client_releases(&release_targets);
-        return Ok(CompositedReleaseSyncResult::AlreadySignaled);
+        return Ok(());
     }
 
     let release_handle = match explicit_sync.prepare_release_sync() {
@@ -6765,7 +6886,7 @@ fn attach_composited_release_syncs(
                 timeout: None,
             });
             signal_all_client_releases(&release_targets);
-            return Ok(CompositedReleaseSyncResult::AlreadySignaled);
+            return Ok(());
         }
     };
 
@@ -6790,42 +6911,19 @@ fn attach_composited_release_syncs(
                 timeout: None,
             });
             signal_all_client_releases(&release_targets);
-            return Ok(CompositedReleaseSyncResult::AlreadySignaled);
+            return Ok(());
         }
     };
 
     let Some(master_fd) = exported_fd else {
         // Already signaled (`fd == -1`); signal all client release points immediately.
         signal_all_client_releases(&release_targets);
-        return Ok(CompositedReleaseSyncResult::AlreadySignaled);
+        return Ok(());
     };
 
-    for points in release_targets {
-        let dup_fd = match fcntl_dupfd_cloexec(&master_fd, 0) {
-            Ok(fd) => fd,
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to dup release SYNC_FD; signaling client release point directly"
-                );
-                let _ = points.signal_release();
-                continue;
-            }
-        };
-        match points.import_release_sync_file(dup_fd) {
-            Ok(ReleaseSyncOutcome::Pending(pending)) => pending_release_syncs.push(pending),
-            Ok(ReleaseSyncOutcome::SignaledImmediately | ReleaseSyncOutcome::NoReleasePoint) => {}
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to attach release SYNC_FD to client timeline point; signaling directly"
-                );
-                let _ = points.signal_release();
-            }
-        }
-    }
+    attach_release_sync_fd_to_clients(pending_release_syncs, release_targets, &master_fd);
 
-    Ok(CompositedReleaseSyncResult::SyncFd(master_fd))
+    Ok(())
 }
 
 fn signal_all_client_releases(client_syncs: &[SurfaceSyncPoints]) {

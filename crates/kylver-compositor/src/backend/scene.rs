@@ -12,6 +12,7 @@
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
+    os::fd::OwnedFd,
     time::{Duration, Instant},
 };
 
@@ -20,18 +21,20 @@ use kylver_core::{
     TabStripSpec, WindowDecorationContext, WindowId, WindowPose,
 };
 use kylver_gpu::{
-    AsyncCaptureReadback, BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats,
-    CaptureBlitReport, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult,
+    AcquireSyncHandle, AsyncCaptureReadback, BackdropBlurPipeline, BackdropBlurRegion,
+    BlurPassStats, CaptureBlitReport, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult,
     CaptureSlotTicket, ClientBufferId, ClientDmabufDesc, DecorationDrawOutput,
     DecorationRenderHost, DecorationSurfaceId, DirectScanoutDecision, DirectScanoutFallbackReason,
-    DirectScanoutStats, DmabufCaptureBlitter, DmabufImportCache, DmabufPlaneDesc,
+    DirectScanoutStats, DmabufCaptureBlitter, DmabufImportCache, DmabufPlaneDesc, ExplicitSyncPool,
     ExternalTextureRef, GpuError, GradientRingDraw, ImportedClientTexture, MAX_DMABUF_PLANES,
     MemfdPanelHost, OutputScanoutCaps, OutputTransform, OverlayBlocker, OverlayBlockerKind,
-    PanelId, ScanoutCandidateSurface, ScanoutDmabufDesc, SceneCompositor, SceneCompositorStats,
-    SceneFrame, SceneItem, SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey,
-    ShmPixelFormat, ShmTextureCache, SinglePixelTextureCache, SsdDrawItem, VulkanHostContext,
-    encode_foreign_queue_acquire, encode_foreign_queue_release, evaluate_direct_scanout,
-    fourcc_to_client_format, is_identity_color_matrix, select_capture_blit_plan,
+    PanelId, ReleaseSyncHandle, ScanoutCandidateSurface, ScanoutDmabufDesc, ScanoutSlot,
+    SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem, SceneLoadOp, SceneQuad,
+    SceneQuadFlags, SceneResources, SceneTextureKey, ShmPixelFormat, ShmTextureCache,
+    SinglePixelTextureCache, SsdDrawItem, VulkanHostContext, encode_composited_acquire_barriers,
+    encode_composited_release_barriers, encode_foreign_queue_acquire, encode_foreign_queue_release,
+    evaluate_direct_scanout, fourcc_to_client_format, is_identity_color_matrix,
+    select_capture_blit_plan,
 };
 use kylver_protocol::{
     shm_ring::PanelGlassSpec,
@@ -318,6 +321,80 @@ pub struct StageBFrameReport {
     /// Whether an intermediate texture was used because the output target lacked
     /// [`wgpu::TextureUsages::TEXTURE_BINDING`].
     pub used_intermediate_blur_target: bool,
+    /// Number of `wgpu::CommandBuffer`s submitted in the frame's `wgpu::Queue::submit` batch
+    /// (`1..=3` on the merged scanout/DMA-BUF path: `[pre_barriers?, scene, post_barriers?]`).
+    pub submitted_command_buffers: usize,
+}
+
+/// Outcome of explicit-sync semaphore signaling recorded on [`StageBExplicitSyncBatch`].
+#[derive(Debug, Default)]
+pub enum StageBExplicitSyncOutcome {
+    /// No release signal semaphore was requested (or explicit sync was inactive).
+    #[default]
+    NotSignaled,
+    /// The staged release semaphore was signaled on the frame submission and exported as a live
+    /// Linux `SYNC_FD`.
+    SyncFd(OwnedFd),
+    /// The staged release semaphore was signaled and Vulkan reported `fd == -1` (already signaled).
+    AlreadySignaled,
+}
+
+/// Explicit-sync wait/signal semaphore batch attached directly to [`StageBSceneHost`]'s single
+/// `wgpu::Queue::submit` call via [`ExplicitSyncPool::submit_wgpu_with_sync`].
+///
+/// Any unsubmitted handles are automatically cancelled back into `pool` on [`Drop`] so early
+/// errors inside frame encoding can never leak pooled `VkSemaphore`s.
+pub struct StageBExplicitSyncBatch<'a> {
+    /// Pool owning the acquire/release semaphore handles.
+    pub pool: &'a mut ExplicitSyncPool,
+    /// Client acquire wait semaphores to stage before `wgpu::Queue::submit`.
+    pub waits: Vec<AcquireSyncHandle>,
+    /// Optional compositor release signal semaphore to stage on `wgpu::Queue::submit`.
+    pub signal: Option<ReleaseSyncHandle>,
+    /// Output slot populated with the release signaling outcome after submission.
+    pub outcome: &'a mut StageBExplicitSyncOutcome,
+}
+
+impl StageBExplicitSyncBatch<'_> {
+    /// Cancels any unsubmitted acquire/release handles back into `self.pool`.
+    pub fn cancel_unsubmitted(&mut self) {
+        for handle in self.waits.drain(..) {
+            self.pool.cancel_acquire(handle);
+        }
+        if let Some(handle) = self.signal.take() {
+            self.pool.cancel_release(handle);
+        }
+    }
+}
+
+impl Drop for StageBExplicitSyncBatch<'_> {
+    fn drop(&mut self) {
+        self.cancel_unsubmitted();
+    }
+}
+
+/// Optional scanout barrier slots and explicit-sync attachments merged into a single
+/// [`StageBSceneHost`] frame submission (at most `3` `CommandEncoder`s and `1` `vkQueueSubmit`).
+#[derive(Default)]
+pub struct StageBScanoutSubmission<'a> {
+    /// Scanout slot whose acquire barrier is merged into the single pre-scene barrier
+    /// `CommandEncoder` alongside any active client DMA-BUF acquire barriers.
+    pub acquire_slot: Option<&'a ScanoutSlot>,
+    /// Scanout slot whose release barrier is merged into the single post-scene barrier
+    /// `CommandEncoder` alongside any active client DMA-BUF release barriers.
+    pub release_slot: Option<&'a ScanoutSlot>,
+    /// Optional explicit-sync wait/signal semaphores staged onto `wgpu_hal::vulkan::Queue`.
+    pub explicit_sync: Option<StageBExplicitSyncBatch<'a>>,
+}
+
+/// Internal submission hook differentiating legacy pre/post command buffers from merged scanout
+/// barrier + explicit-sync submission.
+enum StageBSubmitHooks<'a> {
+    CommandBuffers {
+        pre: Option<wgpu::CommandBuffer>,
+        post: Option<wgpu::CommandBuffer>,
+    },
+    Scanout(StageBScanoutSubmission<'a>),
 }
 
 /// Resolved GPU texture metadata for a single committed Wayland surface after
@@ -2219,7 +2296,7 @@ impl StageBSceneHost {
         spec: OutputRenderTargetSpec,
         options: StageBRenderOptions,
     ) -> Result<StageBFrameReport, GpuError> {
-        self.render_output_frame_into_view_with_cmds(
+        self.render_output_frame_into_view_with_scanout(
             state,
             panel_host,
             target_view,
@@ -2227,8 +2304,7 @@ impl StageBSceneHost {
             target_format,
             spec,
             options,
-            None,
-            None,
+            StageBScanoutSubmission::default(),
         )
     }
 
@@ -2256,6 +2332,72 @@ impl StageBSceneHost {
         pre_submit_cmd: Option<wgpu::CommandBuffer>,
         post_submit_cmd: Option<wgpu::CommandBuffer>,
     ) -> Result<StageBFrameReport, GpuError> {
+        self.render_output_frame_into_view_inner(
+            state,
+            panel_host,
+            target_view,
+            target_texture,
+            target_format,
+            spec,
+            options,
+            StageBSubmitHooks::CommandBuffers {
+                pre: pre_submit_cmd,
+                post: post_submit_cmd,
+            },
+        )
+    }
+
+    /// Encodes and submits a complete per-output Stage B compositor frame into `target_view` with
+    /// merged pre-scene/post-scene scanout + client DMA-BUF barrier encoders (`5 -> 3`
+    /// `CommandEncoder`s) and optional staged explicit-sync wait/signal semaphores (`3 -> 1`
+    /// `vkQueueSubmit`).
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`], [`GpuError::InvalidDimensions`], [`GpuError::SyncObj`],
+    /// or any encoding/renderer initialization error from [`MemfdPanelHost`], [`SceneCompositor`],
+    /// or [`BackdropBlurPipeline`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the per-output Stage B single-submit presentation contract with merged scanout barriers and explicit sync"
+    )]
+    pub fn render_output_frame_into_view_with_scanout(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target_view: &wgpu::TextureView,
+        target_texture: Option<&wgpu::Texture>,
+        target_format: wgpu::TextureFormat,
+        spec: OutputRenderTargetSpec,
+        options: StageBRenderOptions,
+        scanout: StageBScanoutSubmission<'_>,
+    ) -> Result<StageBFrameReport, GpuError> {
+        self.render_output_frame_into_view_inner(
+            state,
+            panel_host,
+            target_view,
+            target_texture,
+            target_format,
+            spec,
+            options,
+            StageBSubmitHooks::Scanout(scanout),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared Stage B frame encoding core parameterized by submission hooks"
+    )]
+    fn render_output_frame_into_view_inner(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target_view: &wgpu::TextureView,
+        target_texture: Option<&wgpu::Texture>,
+        target_format: wgpu::TextureFormat,
+        spec: OutputRenderTargetSpec,
+        options: StageBRenderOptions,
+        hooks: StageBSubmitHooks<'_>,
+    ) -> Result<StageBFrameReport, GpuError> {
         if panel_host.gpu_lost() {
             return Err(GpuError::DeviceLost);
         }
@@ -2269,15 +2411,14 @@ impl StageBSceneHost {
 
         let _ = state.poll_session_lock();
         if state.core.is_locked() {
-            return self.render_locked_output_frame_into_view_with_cmds(
+            return self.render_locked_output_frame_into_view_inner(
                 state,
                 panel_host,
                 target_view,
                 target_format,
                 spec,
                 options,
-                pre_submit_cmd,
-                post_submit_cmd,
+                hooks,
             );
         }
 
@@ -3475,8 +3616,8 @@ impl StageBSceneHost {
             scene_passes_encoded += 1;
         }
 
-        // 6. Bracket with DMA-BUF foreign-queue acquire/release barriers and any caller-provided
-        //    pre/post scanout barriers, submitting ALL command buffers in ONE `ctx.queue().submit`.
+        // 6. Bracket with merged scanout + client DMA-BUF foreign-queue acquire/release barriers
+        //    and optional staged explicit-sync semaphores in ONE `wgpu::Queue::submit` call.
         let active_dmabuf_textures: Vec<&ImportedClientTexture> = synced
             .active_dmabuf_ids
             .iter()
@@ -3484,18 +3625,9 @@ impl StageBSceneHost {
             .collect();
         let active_dmabuf_count = active_dmabuf_textures.len();
 
-        let acquire_cmd = encode_foreign_queue_acquire(ctx, &active_dmabuf_textures);
         let scene_cmd = encoder.finish();
-        let release_cmd = encode_foreign_queue_release(ctx, &active_dmabuf_textures);
-
-        let submit_cmds = [
-            pre_submit_cmd,
-            acquire_cmd,
-            Some(scene_cmd),
-            release_cmd,
-            post_submit_cmd,
-        ];
-        let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
+        let submitted_command_buffers =
+            submit_stage_b_commands(ctx, scene_cmd, &active_dmabuf_textures, hooks)?;
 
         Ok(StageBFrameReport {
             dirty_panels_encoded,
@@ -3504,6 +3636,7 @@ impl StageBSceneHost {
             compositor_stats: self.compositor.stats(),
             active_dmabuf_count,
             used_intermediate_blur_target: use_intermediate,
+            submitted_command_buffers,
         })
     }
 
@@ -3518,9 +3651,9 @@ impl StageBSceneHost {
     /// `LockedCrashed`, renders solid opaque black (plus optional cursor) only.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors render_output_frame_into_view_with_cmds single-submit contract for locked frames"
+        reason = "mirrors render_output_frame_into_view_inner single-submit contract for locked frames"
     )]
-    fn render_locked_output_frame_into_view_with_cmds(
+    fn render_locked_output_frame_into_view_inner(
         &mut self,
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,
@@ -3528,8 +3661,7 @@ impl StageBSceneHost {
         target_format: wgpu::TextureFormat,
         spec: OutputRenderTargetSpec,
         options: StageBRenderOptions,
-        pre_submit_cmd: Option<wgpu::CommandBuffer>,
-        post_submit_cmd: Option<wgpu::CommandBuffer>,
+        hooks: StageBSubmitHooks<'_>,
     ) -> Result<StageBFrameReport, GpuError> {
         const LOCK_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
@@ -3873,18 +4005,9 @@ impl StageBSceneHost {
             .collect();
         let active_dmabuf_count = active_dmabuf_textures.len();
 
-        let acquire_cmd = encode_foreign_queue_acquire(ctx, &active_dmabuf_textures);
         let scene_cmd = encoder.finish();
-        let release_cmd = encode_foreign_queue_release(ctx, &active_dmabuf_textures);
-
-        let submit_cmds = [
-            pre_submit_cmd,
-            acquire_cmd,
-            Some(scene_cmd),
-            release_cmd,
-            post_submit_cmd,
-        ];
-        let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
+        let submitted_command_buffers =
+            submit_stage_b_commands(ctx, scene_cmd, &active_dmabuf_textures, hooks)?;
 
         Ok(StageBFrameReport {
             dirty_panels_encoded,
@@ -3896,6 +4019,7 @@ impl StageBSceneHost {
             compositor_stats: self.compositor.stats(),
             active_dmabuf_count,
             used_intermediate_blur_target: use_intermediate,
+            submitted_command_buffers,
         })
     }
 
@@ -5171,6 +5295,62 @@ impl StageBSceneHost {
             geo_offset: f.old_geo_offset,
             alpha,
         })
+    }
+}
+
+/// Submits a finished Stage B scene `CommandBuffer` bracketed by pre/post acquire/release barrier
+/// command buffers (merged into at most `3` command buffers total on the [`StageBSubmitHooks::Scanout`]
+/// path) and optional staged explicit-sync wait/signal semaphores in **one** `wgpu::Queue::submit`.
+fn submit_stage_b_commands(
+    ctx: &VulkanHostContext,
+    scene_cmd: wgpu::CommandBuffer,
+    active_dmabuf_textures: &[&ImportedClientTexture],
+    hooks: StageBSubmitHooks<'_>,
+) -> Result<usize, GpuError> {
+    match hooks {
+        StageBSubmitHooks::CommandBuffers { pre, post } => {
+            let acquire_cmd = encode_foreign_queue_acquire(ctx, active_dmabuf_textures);
+            let release_cmd = encode_foreign_queue_release(ctx, active_dmabuf_textures);
+            let submit_cmds = [pre, acquire_cmd, Some(scene_cmd), release_cmd, post];
+            let submitted_count = submit_cmds.iter().filter(|cmd| cmd.is_some()).count();
+            let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
+            Ok(submitted_count)
+        }
+        StageBSubmitHooks::Scanout(mut scanout) => {
+            let pre_barrier_cmd = encode_composited_acquire_barriers(
+                ctx,
+                scanout.acquire_slot,
+                active_dmabuf_textures,
+            );
+            let post_barrier_cmd = encode_composited_release_barriers(
+                ctx,
+                scanout.release_slot,
+                active_dmabuf_textures,
+            );
+            let submit_cmds = [pre_barrier_cmd, Some(scene_cmd), post_barrier_cmd];
+            let submitted_count = submit_cmds.iter().filter(|cmd| cmd.is_some()).count();
+
+            if let Some(mut sync) = scanout.explicit_sync.take() {
+                let waits = std::mem::take(&mut sync.waits);
+                let signal = sync.signal.take();
+                let requested_signal = signal.as_ref().is_some_and(|s| !s.is_noop());
+                let res = sync.pool.submit_wgpu_with_sync(
+                    ctx,
+                    submit_cmds.into_iter().flatten(),
+                    waits,
+                    signal,
+                )?;
+                *sync.outcome = match res.release_sync_fd {
+                    Some(fd) => StageBExplicitSyncOutcome::SyncFd(fd),
+                    None if requested_signal => StageBExplicitSyncOutcome::AlreadySignaled,
+                    None => StageBExplicitSyncOutcome::NotSignaled,
+                };
+            } else {
+                let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
+            }
+
+            Ok(submitted_count)
+        }
     }
 }
 
@@ -10949,7 +11129,151 @@ mod tests {
         assert_eq!(
             pixel_at(&rgba_1x_reloaded, 96, 40, 40),
             [0, 0, 255, 255],
-            "cursor_generation bump must reload theme and update rendered 1.0x pixels"
+            "cursor_generation bump must reload theme and update rendered 1x pixels"
         );
+    }
+
+    #[test]
+    fn render_output_frame_into_view_with_scanout_reports_command_count_and_cancels_sync_on_error()
+    {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-scanout-submit-test".to_owned(),
+            Size::new(64, 64),
+            true,
+            None,
+            None,
+            None,
+            kylver_tokens::ThemeStore::new(SemanticTokens::dark_default()),
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_offscreen(ctx);
+        let mut explicit_sync = ExplicitSyncPool::with_max_pool_size(panel_host.context(), 4);
+        let mut host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        let tex = panel_host
+            .context()
+            .device()
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("kylver-test-scanout-submit-target"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let focused = state.core.focused_output();
+
+        // 1. Steady-state frame with no scanout slot and no DMA-BUF surfaces submits ONLY 1
+        //    CommandBuffer (no empty pre/post barrier encoders allocated).
+        let mut outcome = StageBExplicitSyncOutcome::NotSignaled;
+        let signal = explicit_sync
+            .prepare_release_sync()
+            .expect("prepare release sync");
+        let report = host
+            .render_output_frame_into_view_with_scanout(
+                &mut state,
+                &mut panel_host,
+                &view,
+                Some(&tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                OutputRenderTargetSpec::unscaled(focused, (64, 64)),
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+                StageBScanoutSubmission {
+                    acquire_slot: None,
+                    release_slot: None,
+                    explicit_sync: Some(StageBExplicitSyncBatch {
+                        pool: &mut explicit_sync,
+                        waits: Vec::new(),
+                        signal: Some(signal),
+                        outcome: &mut outcome,
+                    }),
+                },
+            )
+            .expect("render frame with scanout submission");
+        assert_eq!(
+            report.submitted_command_buffers, 1,
+            "zero scanout/DMA-BUF barriers must submit only the scene CommandBuffer"
+        );
+        if explicit_sync.is_explicit() {
+            assert!(
+                matches!(
+                    outcome,
+                    StageBExplicitSyncOutcome::SyncFd(_)
+                        | StageBExplicitSyncOutcome::AlreadySignaled
+                ),
+                "explicit sync submission with release handle must report SyncFd or AlreadySignaled"
+            );
+            for _ in 0..200 {
+                let _ = explicit_sync.reclaim_completed(panel_host.context());
+                if explicit_sync.stats().in_flight_semaphores == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(explicit_sync.stats().in_flight_semaphores, 0);
+        } else {
+            assert!(matches!(outcome, StageBExplicitSyncOutcome::NotSignaled));
+        }
+
+        // 2. Early InvalidDimensions error must automatically cancel any unsubmitted release
+        //    semaphore back to idle via `StageBExplicitSyncBatch::drop`.
+        let stats_before_err = explicit_sync.stats();
+        let err_signal = explicit_sync
+            .prepare_release_sync()
+            .expect("prepare release sync for error path");
+        let mut err_outcome = StageBExplicitSyncOutcome::NotSignaled;
+        let err = host.render_output_frame_into_view_with_scanout(
+            &mut state,
+            &mut panel_host,
+            &view,
+            Some(&tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            OutputRenderTargetSpec::unscaled(focused, (0, 64)),
+            StageBRenderOptions::display(),
+            StageBScanoutSubmission {
+                acquire_slot: None,
+                release_slot: None,
+                explicit_sync: Some(StageBExplicitSyncBatch {
+                    pool: &mut explicit_sync,
+                    waits: Vec::new(),
+                    signal: Some(err_signal),
+                    outcome: &mut err_outcome,
+                }),
+            },
+        );
+        assert!(matches!(
+            err,
+            Err(GpuError::InvalidDimensions {
+                width: 0,
+                height: 64
+            })
+        ));
+        assert_eq!(
+            explicit_sync.stats().in_flight_semaphores,
+            stats_before_err.in_flight_semaphores,
+            "early render error must never leave unsubmitted semaphores in-flight"
+        );
+        assert_eq!(
+            explicit_sync.stats().idle_semaphores,
+            stats_before_err.idle_semaphores,
+            "early render error must return unsubmitted release semaphore to idle"
+        );
+
+        explicit_sync.destroy();
     }
 }
