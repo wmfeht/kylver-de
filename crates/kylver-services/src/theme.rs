@@ -708,6 +708,17 @@ impl ThemeService {
         paths
     }
 
+    /// Returns all available themes (bundled presets, system themes, and custom user themes)
+    /// paired with their derived 15-color [`ThemePaletteSummary`].
+    #[must_use]
+    pub fn available_theme_palettes(&self) -> Vec<(String, ThemePaletteSummary)> {
+        self.store
+            .available_theme_catalog()
+            .into_iter()
+            .map(|info| (info.slug, ThemePaletteSummary::from_tokens(&info.tokens)))
+            .collect()
+    }
+
     /// Lists all available themes enriched with 15-color palette summaries, user/stock/deletable
     /// ownership flags, active status (reflecting the committed persisted theme), and
     /// theme-matched wallpaper metadata.
@@ -1974,5 +1985,104 @@ mod tests {
                 .any(|e| e.slug == "sunset-glow")
         );
         assert!(!hub.available_themes().contains(&"sunset-glow".to_owned()));
+    }
+
+    #[test]
+    fn launcher_theme_palettes_include_dark_light_and_custom_themes_and_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = crate::ServicePaths::in_dir(dir.path());
+        let user_themes = dir.path().join("config/themes");
+        fs::create_dir_all(&user_themes).expect("mkdir user themes");
+
+        let custom_file = user_themes.join("my-sunset.toml");
+        fs::write(
+            &custom_file,
+            r##"
+name = "My Sunset"
+is_light = false
+
+[surface]
+base = "#1c1418"
+elevated = "#2f2229"
+accent = "#e87a5d"
+
+[text]
+strong = "#f5e6d3"
+danger = "#e05a6d"
+warning = "#f2c14e"
+success = "#7bc47f"
+"##,
+        )
+        .expect("write custom theme");
+
+        let hub = crate::ServiceHub::with_paths(paths);
+        let snap = hub.snapshot();
+
+        // Dark bundled preset.
+        let tokyo = snap
+            .launcher
+            .theme_palettes
+            .get("tokyo-night")
+            .expect("tokyo-night palette in launcher snapshot");
+        assert_full_palette(tokyo);
+        assert_eq!(tokyo.background, "#1a1b26");
+        assert_eq!(tokyo.accent, "#7aa2f7");
+        assert_eq!(tokyo.foreground, "#c0caf5");
+
+        // Light bundled preset.
+        let light = snap
+            .launcher
+            .theme_palettes
+            .get("kylver-light")
+            .expect("kylver-light palette in launcher snapshot");
+        assert_full_palette(light);
+        let light_tokens = preset_by_name("kylver-light").expect("kylver-light preset");
+        assert_eq!(light.background, light_tokens.surface.base.to_hex_rgb());
+        assert_eq!(light.foreground, light_tokens.text.strong.to_hex_rgb());
+        assert_eq!(light.accent, light_tokens.surface.accent.to_hex_rgb());
+
+        // Custom user theme.
+        let custom = snap
+            .launcher
+            .theme_palettes
+            .get("my-sunset")
+            .expect("my-sunset palette in launcher snapshot");
+        assert_full_palette(custom);
+        assert_eq!(custom.background, "#1c1418");
+        assert_eq!(custom.lighter_background, "#2f2229");
+        assert_eq!(custom.foreground, "#f5e6d3");
+        assert_eq!(custom.accent, "#e87a5d");
+        assert_eq!(custom.red, "#e05a6d");
+        assert_eq!(custom.yellow, "#f2c14e");
+        assert_eq!(custom.green, "#7bc47f");
+
+        // Updating custom theme on disk and calling reload_theme refreshes launcher theme_palettes.
+        fs::write(
+            &custom_file,
+            r##"
+name = "My Sunset"
+is_light = false
+
+[surface]
+base = "#241920"
+elevated = "#382832"
+accent = "#ff8c69"
+
+[text]
+strong = "#fff2e0"
+"##,
+        )
+        .expect("update custom theme");
+
+        let _ = hub.reload_theme();
+        let reloaded = hub.snapshot();
+        let updated_custom = reloaded
+            .launcher
+            .theme_palettes
+            .get("my-sunset")
+            .expect("updated my-sunset palette");
+        assert_eq!(updated_custom.background, "#241920");
+        assert_eq!(updated_custom.accent, "#ff8c69");
+        assert_eq!(updated_custom.foreground, "#fff2e0");
     }
 }

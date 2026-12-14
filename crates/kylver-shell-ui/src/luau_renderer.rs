@@ -3845,6 +3845,9 @@ pub fn resolve_color(token: &str, look: &KylverLook) -> Color {
 #[must_use]
 pub fn parse_hex_color(raw: &str) -> Option<Color> {
     let hex = raw.trim().strip_prefix('#')?;
+    if !hex.is_ascii() {
+        return None;
+    }
     let (r, g, b, a) = match hex.len() {
         3 => {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -4110,6 +4113,13 @@ mod tests {
         assert!(parse_hex_color("#f08").is_some());
         assert!(parse_hex_color("#ff0088cc").is_some());
         assert!(parse_hex_color("not-hex").is_none());
+        // Multi-byte UTF-8 inputs of byte lengths 3, 4, 6, and 8 must return None without panicking.
+        for non_ascii in ["#€", "#éa", "#😀", "#ééé", "#😀😀", "#€€"] {
+            assert!(
+                parse_hex_color(non_ascii).is_none(),
+                "non-ASCII hex input {non_ascii:?} must be rejected safely"
+            );
+        }
 
         assert_eq!(resolve_color("accent", &look), look.accent);
         assert_eq!(resolve_color("bar.bg", &look), look.bg_bar);

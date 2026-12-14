@@ -7,7 +7,7 @@ use kylver_kit::scrollbar::{ScrollBarLook, bounded_scroll_with_bar};
 use kylver_services::launcher::{
     AppBadge, DisplayRow, LauncherActionKind, MenuKind, PowerActionKind,
 };
-use kylver_services::{LauncherLayout, PinnedLayout};
+use kylver_services::{LauncherLayout, PinnedLayout, ThemePaletteSummary};
 use kylver_shell_core::{ComponentHost, ShellAction, SurfaceContext};
 use rune::{
     Color, Cursor, Cx, El, Family, KeyEvent, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx,
@@ -15,12 +15,13 @@ use rune::{
 };
 use rune_kit::{MenuItem as KitMenuItem, TableStyle, context_menu, root};
 
+use crate::luau_renderer::parse_hex_color;
 use crate::readable_accent_ink;
 use crate::start_menu::state::{
     ContextMenuOrigin, FOOTER_POWER_ACTIONS, HomeFocus, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY,
     PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY, SETTINGS_BUTTON_KEY, SearchRow,
     SearchSection, StartMenuState, TreeRow, TreeRowKind, ViewMode, monogram_for, panel_size,
-    pinned_tile_key, row_element_key, session_power_action_for, tree_row_key,
+    pinned_tile_key, row_element_key, session_power_action_for, theme_swatch_key, tree_row_key,
 };
 
 const MENU_COL_WIDTH: f32 = 347.0;
@@ -525,16 +526,13 @@ fn component_browse_body(state: &StartMenuState, breadcrumbs: &[String], look: &
 
     for (idx, item) in state.browse_rows.iter().take(12).enumerate() {
         let active = idx == state.browse_selected;
-        let is_active_theme = matches!(
-            &item.action_kind,
-            kylver_services::launcher::LauncherActionKind::SwitchTheme { preset }
-                if preset == &state.active_theme_name
-        );
+        let (is_active_theme, theme_preview) = row_theme_preview(state, &item.action_kind);
         list_col = list_col.child(display_list_row_visual(
             item,
             idx,
             active,
             is_active_theme,
+            theme_preview,
             look,
         ));
     }
@@ -571,16 +569,13 @@ fn component_search_body(state: &StartMenuState, look: &KylverLook) -> El {
             last_section = Some(*section);
         }
         let active = idx == state.search_selected;
-        let is_active_theme = matches!(
-            &row.action_kind,
-            LauncherActionKind::SwitchTheme { preset }
-                if preset == &state.active_theme_name
-        );
+        let (is_active_theme, theme_preview) = row_theme_preview(state, &row.action_kind);
         list_col = list_col.child(display_list_row_visual(
             row,
             idx,
             active,
             is_active_theme,
+            theme_preview,
             look,
         ));
     }
@@ -1246,6 +1241,17 @@ fn tree_row_visual(item: &TreeRow, selected: bool, recent_expanded: bool, look: 
                         .min_w(0.0),
                 );
 
+                if let (LauncherActionKind::SwitchTheme { preset }, Some(palette)) =
+                    (&item.action_kind, item.theme_palette.as_ref())
+                {
+                    row_el = row_el.child(theme_palette_swatch_el(
+                        preset,
+                        palette,
+                        item.active_theme,
+                        look,
+                    ));
+                }
+
                 if item.active_theme {
                     row_el = row_el.child(look.icon_el(IconName::Check, 13.0, kit.c.icon_accent));
                 }
@@ -1878,16 +1884,13 @@ fn browse_body(state: &StartMenuState, breadcrumbs: &[String], look: &KylverLook
 
     for (idx, item) in state.browse_rows.iter().enumerate() {
         let active = idx == state.browse_selected;
-        let is_active_theme = matches!(
-            &item.action_kind,
-            kylver_services::launcher::LauncherActionKind::SwitchTheme { preset }
-                if preset == &state.active_theme_name
-        );
+        let (is_active_theme, theme_preview) = row_theme_preview(state, &item.action_kind);
         list_col = list_col.child(display_list_row(
             item,
             idx,
             active,
             is_active_theme,
+            theme_preview,
             look,
             ListRowTarget::Browse,
         ));
@@ -1951,16 +1954,13 @@ fn search_body(state: &StartMenuState, look: &KylverLook) -> El {
             last_section = Some(*section);
         }
         let active = idx == state.search_selected;
-        let is_active_theme = matches!(
-            &row.action_kind,
-            LauncherActionKind::SwitchTheme { preset }
-                if preset == &state.active_theme_name
-        );
+        let (is_active_theme, theme_preview) = row_theme_preview(state, &row.action_kind);
         list_col = list_col.child(display_list_row(
             row,
             idx,
             active,
             is_active_theme,
+            theme_preview,
             look,
             ListRowTarget::Search,
         ));
@@ -2139,11 +2139,86 @@ fn calculator_result_card_visual(
         .child(copy_pill)
 }
 
+fn row_theme_preview<'a>(
+    state: &'a StartMenuState,
+    action_kind: &'a LauncherActionKind,
+) -> (bool, Option<(&'a str, &'a ThemePaletteSummary)>) {
+    match action_kind {
+        LauncherActionKind::SwitchTheme { preset } => (
+            state.is_active_theme(preset),
+            state
+                .theme_palette_for(preset)
+                .map(|palette| (preset.as_str(), palette)),
+        ),
+        _ => (false, None),
+    }
+}
+
+fn theme_palette_swatch_el(
+    preset: &str,
+    palette: &ThemePaletteSummary,
+    active_theme: bool,
+    look: &KylverLook,
+) -> El {
+    let kit = &look.kit;
+    let bg = parse_hex_color(&palette.background).unwrap_or(look.bg_base);
+    let surface = parse_hex_color(&palette.lighter_background).unwrap_or(look.bg_raised);
+    let fg = parse_hex_color(&palette.foreground).unwrap_or(look.text_strong);
+    let accent = parse_hex_color(&palette.accent).unwrap_or(look.accent);
+    let red = parse_hex_color(&palette.red).unwrap_or(look.text_danger);
+    let yellow = parse_hex_color(&palette.yellow).unwrap_or(look.text_warning);
+    let green = parse_hex_color(&palette.green).unwrap_or(look.text_success);
+
+    let pill_border = if active_theme {
+        kit.c.border_focus
+    } else {
+        look.border_base
+    };
+    let dot_radius = look.round(999.0).min(4.0);
+    let base_key = theme_swatch_key(preset);
+    let subtle_ring = kit.alpha(fg, 0.28);
+
+    let dots: Vec<El> = [
+        ("surface", surface, true),
+        ("fg", fg, false),
+        ("accent", accent, false),
+        ("red", red, false),
+        ("yellow", yellow, false),
+        ("green", green, false),
+    ]
+    .into_iter()
+    .map(|(slot, color, bordered)| {
+        let mut dot = el()
+            .key(format!("{base_key}-{slot}"))
+            .size(8.0, 8.0)
+            .radius(dot_radius)
+            .fill(color);
+        if bordered {
+            dot = dot.border(1.0, subtle_ring);
+        }
+        dot
+    })
+    .collect();
+
+    row()
+        .key(base_key)
+        .h(20.0)
+        .px(5.0)
+        .gap(3.0)
+        .items_center()
+        .radius(look.round(5.0))
+        .fill(bg)
+        .border(if active_theme { 1.5 } else { 1.0 }, pill_border)
+        .a11y_hidden()
+        .children(dots)
+}
+
 fn display_list_row_visual(
     item: &DisplayRow,
     idx: usize,
     active: bool,
     active_theme: bool,
+    theme_preview: Option<(&str, &ThemePaletteSummary)>,
     look: &KylverLook,
 ) -> El {
     if item.kind == MenuKind::Calculator {
@@ -2242,6 +2317,10 @@ fn display_list_row_visual(
         .child(tile)
         .child(text_col);
 
+    if let Some((preset, palette)) = theme_preview {
+        row_el = row_el.child(theme_palette_swatch_el(preset, palette, active_theme, look));
+    }
+
     if active_theme {
         row_el = row_el.child(look.icon_el(IconName::Check, 13.0, kit.c.icon_accent));
     }
@@ -2287,6 +2366,7 @@ fn display_list_row(
     idx: usize,
     active: bool,
     active_theme: bool,
+    theme_preview: Option<(&str, &ThemePaletteSummary)>,
     look: &KylverLook,
     target: ListRowTarget,
 ) -> El {
@@ -2297,7 +2377,7 @@ fn display_list_row(
         MenuKind::Window | MenuKind::RecentFile | MenuKind::Calculator | MenuKind::Command
     );
 
-    let mut row_el = display_list_row_visual(item, idx, active, active_theme, look);
+    let mut row_el = display_list_row_visual(item, idx, active, active_theme, theme_preview, look);
 
     row_el = row_el
         .cursor(Cursor::Pointer)

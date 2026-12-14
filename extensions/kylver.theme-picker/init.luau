@@ -835,18 +835,90 @@ function M.on_ipc(state: ThemePickerState, action: string, args: any): any
 	return { ok = false, error = "unknown action '" .. action .. "'" }
 end
 
+local function active_bar_theme(state: ThemePickerState): ThemeEntry?
+	if state.preview_active and state.preview_slug ~= nil then
+		local preview_idx = find_index_by_slug(state.themes, state.preview_slug)
+		if preview_idx ~= nil then
+			return state.themes[preview_idx]
+		end
+	end
+	for _, entry in ipairs(state.themes) do
+		if entry.is_active == true then
+			return entry
+		end
+	end
+	return state.themes[1]
+end
+
 function M.render_bar(state: ThemePickerState, monitor_ctx: any): ViewNode
 	local vertical = type(monitor_ctx) == "table" and monitor_ctx.vertical == true
-	local bar_padding: EdgeInsets = if vertical then { v = 4, h = 4 } else { v = 2, h = 6 }
-	return ui.bar_icon_button({
-		key = "theme-picker-bar-widget",
+	local active = active_bar_theme(state)
+
+	local swatch_bg = "surface.base"
+	local swatch_accent = "accent"
+	local swatch_fg = "text.strong"
+	local swatch_border = "border.base"
+	local tooltip = "Theme Picker"
+	if active ~= nil then
+		local is_light = active.is_light == true
+		swatch_bg = Card.palette_color(active.palette, "background", is_light)
+		swatch_accent = Card.palette_color(active.palette, "accent", is_light)
+		swatch_fg = Card.palette_color(active.palette, "foreground", is_light)
+		swatch_border = if is_light then "#00000033" else "#ffffff33"
+		tooltip = "Theme Picker — " .. active.name
+	end
+
+	local palette_icon = ui.icon({
+		key = "theme-picker-bar-icon",
 		glyph = "󰏘",
-		slot = "icon",
-		active = state.opened,
-		padding = bar_padding,
-		tooltip = "Theme Picker",
-		on_press = ui.action("toggle_modal"),
+		size = 14,
+		color = if state.opened then "accent.fg" else "bar.fg",
 	})
+
+	local swatch_pill = ui.row({
+		key = "theme-picker-bar-swatch",
+		align = "center",
+		justify = "center",
+		gap = 2,
+		padding = { v = 2, h = 3 },
+		radius = 999,
+		bg = swatch_bg,
+		border_width = 1,
+		border_color = swatch_border,
+	}, {
+		ui.box({
+			key = "theme-picker-bar-swatch-accent",
+			width = 6,
+			height = 6,
+			radius = 999,
+			bg = swatch_accent,
+		}),
+		ui.box({
+			key = "theme-picker-bar-swatch-fg",
+			width = 6,
+			height = 6,
+			radius = 999,
+			bg = swatch_fg,
+		}),
+	})
+
+	local container_props: ContainerProps = {
+		key = "theme-picker-bar-widget",
+		align = "center",
+		justify = "center",
+		gap = if vertical then 3 else 5,
+		padding = if vertical then { v = 4, h = 4 } else { v = 3, h = 7 },
+		radius = 6,
+		bg = if state.opened then "accent.bg" else nil,
+		hover_bg = "hover",
+		tooltip = tooltip,
+		on_press = ui.action("toggle_modal"),
+	}
+
+	if vertical then
+		return ui.col(container_props, { palette_icon, swatch_pill })
+	end
+	return ui.row(container_props, { palette_icon, swatch_pill })
 end
 
 return M

@@ -8652,8 +8652,10 @@ accent = "#e87a5d"
             .expect("custom my-sunset entry");
         assert_eq!(custom["is_user"], json!(true));
         assert_eq!(custom["deletable"], json!(true));
-        assert!(custom["palette"]["background"].as_str().is_some());
-        assert!(custom["palette"]["accent"].as_str().is_some());
+        assert_eq!(custom["palette"]["background"], json!("#1c1418"));
+        assert_eq!(custom["palette"]["accent"], json!("#e87a5d"));
+        assert!(custom["palette"]["foreground"].as_str().is_some());
+        assert!(custom["palette"]["lighter_background"].as_str().is_some());
 
         let stock = entries
             .iter()
@@ -8662,6 +8664,51 @@ accent = "#e87a5d"
         assert_eq!(stock["is_stock"], json!(true));
         assert_eq!(stock["is_active"], json!(true));
         assert_eq!(stock["deletable"], json!(false));
+        assert_eq!(stock["palette"]["background"], json!("#1a1b26"));
+        assert_eq!(stock["palette"]["foreground"], json!("#c0caf5"));
+        assert_eq!(stock["palette"]["accent"], json!("#7aa2f7"));
+
+        let light = entries
+            .iter()
+            .find(|e| e["slug"] == "kylver-light")
+            .expect("stock kylver-light entry");
+        assert_eq!(light["is_light"], json!(true));
+        assert_eq!(light["is_stock"], json!(true));
+        assert_ne!(
+            light["palette"]["background"],
+            stock["palette"]["background"]
+        );
+        assert_ne!(
+            light["palette"]["foreground"],
+            stock["palette"]["foreground"]
+        );
+
+        // Launcher snapshot carries matching palette previews for dark, light, and custom themes.
+        let launcher_palettes = &hub.snapshot().launcher.theme_palettes;
+        assert_eq!(
+            launcher_palettes
+                .get("my-sunset")
+                .map(|p| p.background.as_str()),
+            Some("#1c1418")
+        );
+        assert_eq!(
+            launcher_palettes
+                .get("my-sunset")
+                .map(|p| p.accent.as_str()),
+            Some("#e87a5d")
+        );
+        assert_eq!(
+            launcher_palettes
+                .get("tokyo-night")
+                .map(|p| p.background.as_str()),
+            Some("#1a1b26")
+        );
+        assert_eq!(
+            launcher_palettes
+                .get("kylver-light")
+                .map(|p| p.background.as_str()),
+            light["palette"]["background"].as_str()
+        );
 
         // 2. theme.current returns committed ThemeCurrentInfo.
         let current = bridge

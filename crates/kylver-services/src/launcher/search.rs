@@ -920,6 +920,7 @@ mod tests {
             menu_tree: tree,
             command_history,
             path_executables: vec!["htop-custom".to_owned(), "foot".to_owned()],
+            ..LauncherSnapshot::default()
         };
 
         let mut registry = built_in_registry();

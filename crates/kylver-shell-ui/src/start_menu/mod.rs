@@ -3454,4 +3454,282 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn start_menu_themes_display_inline_color_swatches_for_dark_light_and_custom_themes() {
+        use std::collections::BTreeMap;
+
+        use kylver_services::launcher::build_kylver_menu_tree;
+        use kylver_services::{ServiceHub, ServicePaths, ThemePaletteSummary};
+
+        use crate::luau_renderer::parse_hex_color;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = ServicePaths::in_dir(dir.path());
+        let user_themes = dir.path().join("config/themes");
+        std::fs::create_dir_all(&user_themes).expect("mkdir user themes");
+        std::fs::write(
+            user_themes.join("my-sunset.toml"),
+            r##"
+name = "My Sunset"
+is_light = false
+
+[surface]
+base = "#1c1418"
+elevated = "#2f2229"
+accent = "#e87a5d"
+
+[text]
+strong = "#f5e6d3"
+danger = "#e05a6d"
+warning = "#f2c14e"
+success = "#7bc47f"
+"##,
+        )
+        .expect("write custom sunset theme");
+        std::fs::write(
+            dir.path().join("config/theme.toml"),
+            "preset = \"my-sunset\"\n",
+        )
+        .expect("write user theme.toml");
+
+        let hub = ServiceHub::with_paths(paths);
+        let snap = hub.snapshot();
+        assert_eq!(snap.theme.active_preset, "my-sunset");
+        assert!(snap.launcher.theme_palettes.contains_key("my-sunset"));
+        assert!(snap.launcher.theme_palettes.contains_key("tokyo-night"));
+        assert!(snap.launcher.theme_palettes.contains_key("kylver-light"));
+
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let mut panel = StartMenu::from_state(StartMenuState::from_snapshot(&snap))
+            .into_rune_panel()
+            .expect("create start menu panel from snapshot");
+        panel.set_viewport((1280.0, 900.0), 1.0);
+        panel.set_visible(true);
+
+        // Verify custom theme active matching uses canonical preset slug even when display name differs.
+        assert!(
+            panel
+                .cpu_runtime()
+                .runtime()
+                .state
+                .is_active_theme("my-sunset")
+        );
+        assert!(
+            !panel
+                .cpu_runtime()
+                .runtime()
+                .state
+                .is_active_theme("tokyo-night")
+        );
+
+        let ctx = SurfaceContext::new(
+            START_MENU_ID,
+            Arc::new(snap.clone()),
+            None,
+            (1280.0, 900.0),
+            1.0,
+            true,
+        );
+        panel.on_context(&ctx);
+
+        let verify_palette_rendered =
+            |panel: &kylver_shell_core::RunePanelComponent<StartMenuState>,
+             slug: &str,
+             palette: &ThemePaletteSummary| {
+                let srgb = panel.cpu_runtime().runtime().srgb_blend();
+                let base_key = state::theme_swatch_key(slug);
+                let (pill_rect, _) = panel
+                    .cpu_runtime()
+                    .runtime()
+                    .presented(&base_key)
+                    .unwrap_or_else(|| panic!("expected theme swatch pill '{base_key}'"));
+                let pill_inst = find_rect_instance(panel.cpu_runtime().instances(), pill_rect)
+                    .unwrap_or_else(|| panic!("expected painted rect for '{base_key}'"));
+                let exp_bg = parse_hex_color(&palette.background).expect("parse bg hex");
+                assert!(
+                    approx_rgba(pill_inst.fill, expected_premul(exp_bg, srgb), 0.02),
+                    "{base_key} bg fill {:?} != expected {:?}",
+                    pill_inst.fill,
+                    expected_premul(exp_bg, srgb)
+                );
+
+                for (slot, hex) in [
+                    ("surface", palette.lighter_background.as_str()),
+                    ("fg", palette.foreground.as_str()),
+                    ("accent", palette.accent.as_str()),
+                    ("red", palette.red.as_str()),
+                    ("yellow", palette.yellow.as_str()),
+                    ("green", palette.green.as_str()),
+                ] {
+                    let dot_key = format!("{base_key}-{slot}");
+                    let (dot_rect, _) = panel
+                        .cpu_runtime()
+                        .runtime()
+                        .presented(&dot_key)
+                        .unwrap_or_else(|| panic!("expected swatch dot '{dot_key}'"));
+                    let dot_inst = find_rect_instance(panel.cpu_runtime().instances(), dot_rect)
+                        .unwrap_or_else(|| panic!("expected painted rect for '{dot_key}'"));
+                    let exp_color = parse_hex_color(hex).expect("parse slot hex");
+                    assert!(
+                        approx_rgba(dot_inst.fill, expected_premul(exp_color, srgb), 0.02),
+                        "{dot_key} fill {:?} != expected {:?}",
+                        dot_inst.fill,
+                        expected_premul(exp_color, srgb)
+                    );
+                }
+            };
+
+        // 1. Browse view (`appearance.themes`): renders swatches for dark, light, and custom themes.
+        let _ = panel
+            .on_command("show", &["appearance.themes".to_owned()], &dispatcher)
+            .expect("show appearance.themes");
+        panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("render browse themes");
+
+        for slug in ["tokyo-night", "kylver-light", "my-sunset"] {
+            let pal = snap
+                .launcher
+                .theme_palettes
+                .get(slug)
+                .unwrap_or_else(|| panic!("palette for {slug}"));
+            verify_palette_rendered(&panel, slug, pal);
+        }
+
+        // 2. Search view: searching for custom theme renders its inline palette swatch.
+        panel.cpu_runtime_mut().runtime_mut().state.query.text = "sunset".to_owned();
+        panel.cpu_runtime_mut().runtime_mut().state.rebuild_all();
+        panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("render search themes");
+        let sunset_pal = snap
+            .launcher
+            .theme_palettes
+            .get("my-sunset")
+            .expect("my-sunset palette");
+        verify_palette_rendered(&panel, "my-sunset", sunset_pal);
+
+        // 3. Home left-column submenu drilldown (`Appearance -> Themes`): renders TreeRow swatches.
+        let mut custom_launcher = fixture_launcher();
+        let theme_names = ["tokyo-night", "kylver-light", "my-sunset"];
+        custom_launcher.menu_tree = build_kylver_menu_tree(&custom_launcher.apps, &theme_names);
+        let mut palettes = BTreeMap::new();
+        for slug in theme_names {
+            if let Some(pal) = snap.launcher.theme_palettes.get(slug) {
+                palettes.insert(slug.to_owned(), pal.clone());
+            }
+        }
+        custom_launcher.theme_palettes = palettes;
+
+        let mut tree_state = StartMenuState::new(
+            KylverLook::default(),
+            custom_launcher,
+            LauncherConfig::default(),
+        );
+        tree_state.visible = true;
+        tree_state.mode = ViewMode::Home;
+        tree_state.menu_folder = "appearance.themes".to_owned();
+        tree_state.rebuild_all();
+
+        let (tx2, _rx2) = mpsc::channel();
+        let disp2 = ShellDispatcher::from_mpsc(tx2);
+        let mut tree_panel = StartMenu::from_state(tree_state)
+            .into_rune_panel()
+            .expect("create home submenu panel");
+        tree_panel.set_viewport((1280.0, 900.0), 1.0);
+        tree_panel.set_visible(true);
+        tree_panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let _ = tree_panel
+            .step_frame(1.0 / 60.0, &disp2)
+            .expect("render home themes submenu");
+
+        for slug in theme_names {
+            let pal = snap
+                .launcher
+                .theme_palettes
+                .get(slug)
+                .unwrap_or_else(|| panic!("palette for {slug}"));
+            verify_palette_rendered(&tree_panel, slug, pal);
+        }
+
+        // 4. Malformed / non-ASCII UTF-8 palette fields must fall back cleanly to KylverLook without panicking.
+        let mut bad_launcher = fixture_launcher();
+        bad_launcher.menu_tree = build_kylver_menu_tree(&bad_launcher.apps, &["broken-theme"]);
+        bad_launcher.theme_palettes.insert(
+            "broken-theme".to_owned(),
+            ThemePaletteSummary {
+                background: "#€".to_owned(),
+                dark_background: "#éa".to_owned(),
+                darker_background: "#😀".to_owned(),
+                lighter_background: "#ééé".to_owned(),
+                foreground: "#😀😀".to_owned(),
+                accent: "not-a-color".to_owned(),
+                selection: "   ".to_owned(),
+                muted: "#12345".to_owned(),
+                red: "#€".to_owned(),
+                orange: "#éa".to_owned(),
+                yellow: "#😀".to_owned(),
+                green: "#ééé".to_owned(),
+                cyan: "".to_owned(),
+                blue: "#zzzzzz".to_owned(),
+                magenta: "#".to_owned(),
+            },
+        );
+        let fallback_look = KylverLook::default();
+        let mut bad_state = StartMenuState::new(
+            fallback_look.clone(),
+            bad_launcher,
+            LauncherConfig::default(),
+        );
+        bad_state.open_route("appearance.themes", None);
+        let (tx3, _rx3) = mpsc::channel();
+        let disp3 = ShellDispatcher::from_mpsc(tx3);
+        let mut bad_panel = StartMenu::from_state(bad_state)
+            .into_rune_panel()
+            .expect("create panel with malformed palette");
+        bad_panel.set_viewport((1280.0, 900.0), 1.0);
+        bad_panel.set_visible(true);
+        bad_panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let _ = bad_panel
+            .step_frame(1.0 / 60.0, &disp3)
+            .expect("render malformed palette without panicking");
+
+        let bad_srgb = bad_panel.cpu_runtime().runtime().srgb_blend();
+        let bad_base = state::theme_swatch_key("broken-theme");
+        let (bad_pill_rect, _) = bad_panel
+            .cpu_runtime()
+            .runtime()
+            .presented(&bad_base)
+            .expect("malformed theme swatch pill must still render");
+        let bad_pill_inst = find_rect_instance(bad_panel.cpu_runtime().instances(), bad_pill_rect)
+            .expect("malformed theme swatch pill rect");
+        assert!(
+            approx_rgba(
+                bad_pill_inst.fill,
+                expected_premul(fallback_look.bg_base, bad_srgb),
+                0.02
+            ),
+            "malformed background must fall back to look.bg_base"
+        );
+        let (bad_accent_rect, _) = bad_panel
+            .cpu_runtime()
+            .runtime()
+            .presented(&format!("{bad_base}-accent"))
+            .expect("malformed theme accent dot must still render");
+        let bad_accent_inst =
+            find_rect_instance(bad_panel.cpu_runtime().instances(), bad_accent_rect)
+                .expect("malformed theme accent dot rect");
+        assert!(
+            approx_rgba(
+                bad_accent_inst.fill,
+                expected_premul(fallback_look.accent, bad_srgb),
+                0.02
+            ),
+            "malformed accent must fall back to look.accent"
+        );
+    }
 }

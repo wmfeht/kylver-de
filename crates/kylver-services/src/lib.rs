@@ -1021,8 +1021,28 @@ impl ServiceHubInner {
             snap.theme = next.clone();
             true
         });
+        self.refresh_launcher_themes();
         self.request_sync(false);
         next
+    }
+
+    fn refresh_launcher_themes(&self) {
+        let theme_entries = self.theme.available_theme_palettes();
+        let theme_names: Vec<String> = theme_entries.iter().map(|(slug, _)| slug.clone()).collect();
+        let theme_palettes: BTreeMap<String, ThemePaletteSummary> =
+            theme_entries.into_iter().collect();
+        self.mutate_slice(ServiceSlice::Launcher, |snap| {
+            let next_tree = launcher::build_kylver_menu_tree(&snap.launcher.apps, &theme_names);
+            if snap.launcher.theme_palettes != theme_palettes
+                || snap.launcher.menu_tree != next_tree
+            {
+                snap.launcher.theme_palettes = theme_palettes;
+                snap.launcher.menu_tree = next_tree;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     fn apply_theme_toml(&self, toml_payload: &str) -> Result<ThemeSnapshot, ServiceError> {
@@ -1075,7 +1095,10 @@ impl ServiceHubInner {
 
     fn refresh_launcher(&self) {
         let max_recent = self.snapshot().config.launcher.max_recent;
-        let theme_names = self.theme.available_themes();
+        let theme_entries = self.theme.available_theme_palettes();
+        let theme_names: Vec<String> = theme_entries.iter().map(|(slug, _)| slug.clone()).collect();
+        let theme_palettes: BTreeMap<String, ThemePaletteSummary> =
+            theme_entries.into_iter().collect();
         let disk_command_history = self
             .paths
             .command_history
@@ -1091,6 +1114,7 @@ impl ServiceHubInner {
             Some(&self.icon_cache),
             &theme_names,
         )
+        .with_theme_palettes(theme_palettes)
         .with_command_runner_data(
             disk_command_history.clone().unwrap_or_default(),
             path_executables,
@@ -1230,7 +1254,10 @@ impl ServiceHub {
         };
 
         let compositor = KylverCompositorSnapshot::disconnected();
-        let theme_names = theme.available_themes();
+        let theme_entries = theme.available_theme_palettes();
+        let theme_names: Vec<String> = theme_entries.iter().map(|(slug, _)| slug.clone()).collect();
+        let theme_palettes: BTreeMap<String, ThemePaletteSummary> =
+            theme_entries.into_iter().collect();
         let command_history = paths
             .command_history
             .as_deref()
@@ -1246,6 +1273,7 @@ impl ServiceHub {
             Some(&icon_cache),
             &theme_names,
         )
+        .with_theme_palettes(theme_palettes)
         .with_command_runner_data(command_history, path_executables);
 
         let tray = TrayService::with_icon_paths(
@@ -2296,6 +2324,13 @@ impl ServiceHub {
     #[must_use]
     pub fn available_themes(&self) -> Vec<String> {
         self.inner.theme.available_themes()
+    }
+
+    /// Returns all available themes (bundled presets, system themes, and custom user themes)
+    /// paired with their derived 15-color [`ThemePaletteSummary`].
+    #[must_use]
+    pub fn available_theme_palettes(&self) -> Vec<(String, ThemePaletteSummary)> {
+        self.inner.theme.available_theme_palettes()
     }
 
     /// Lists all available themes enriched with 15-color [`ThemePaletteSummary`] palettes,
