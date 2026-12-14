@@ -42,9 +42,9 @@ use kylver_services::launcher::{LauncherActionKind, MenuKind};
 use kylver_services::pipewire::{VOLUME_MAX, VOLUME_MIN, volume_to_percent};
 use kylver_services::polkit::PolkitPromptKind;
 use kylver_services::{
-    BarLayoutConfig, BarZone, IdleAction, IdleNotificationKind, IncomingNotification,
-    MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT, NotificationUrgency, PlaybackStatus,
-    ServiceHub, ServiceSlice, SessionPowerAction, ShellSnapshot, SliceRevisions,
+    BarDisplayMode, BarLayoutConfig, BarZone, IdleAction, IdleNotificationKind,
+    IncomingNotification, MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT, NotificationUrgency,
+    PlaybackStatus, ServiceHub, ServiceSlice, SessionPowerAction, ShellSnapshot, SliceRevisions,
 };
 use rune::{KeyEvent, PointerButton};
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -773,9 +773,7 @@ impl ShellHost {
                 );
             }
         }
-        for output in initial_outputs.values() {
-            runtime.mount_bar_for_output(output);
-        }
+        runtime.reconcile_bar_outputs();
 
         // Arm initial ext-idle-notify-v1 timeout stages and process any events captured during the
         // initial roundtrip (e.g. initial state_snapshot or theme_changed) before entering the
@@ -1642,6 +1640,176 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
+    fn resolve_primary_output_gid(&self) -> Option<u32> {
+        let comp_outputs = self.latest_snapshot.compositor.outputs();
+        if !comp_outputs.is_empty() {
+            let matching_gid = |summary: &kylver_protocol::ipc::OutputSummary| {
+                self.outputs
+                    .values()
+                    .find(|out| out.connector_name == summary.name)
+                    .map(|out| out.global_name)
+            };
+            if let Some(gid) = comp_outputs
+                .iter()
+                .filter(|s| s.enabled && s.mirror_of.is_none() && s.x == 0 && s.y == 0)
+                .find_map(matching_gid)
+            {
+                return Some(gid);
+            }
+            if let Some(gid) = comp_outputs
+                .iter()
+                .filter(|s| s.enabled && s.mirror_of.is_none())
+                .find_map(matching_gid)
+            {
+                return Some(gid);
+            }
+            if let Some(gid) = comp_outputs
+                .iter()
+                .filter(|s| s.enabled)
+                .find_map(matching_gid)
+            {
+                return Some(gid);
+            }
+            if let Some(gid) = comp_outputs.iter().find_map(matching_gid) {
+                return Some(gid);
+            }
+        }
+        self.outputs.keys().next().copied()
+    }
+
+    fn desired_bar_output_gids(&self) -> BTreeSet<u32> {
+        let mut desired = BTreeSet::new();
+        if self.outputs.is_empty() {
+            return desired;
+        }
+        let bar_cfg = &self.latest_snapshot.config.bar;
+        match bar_cfg.display_mode {
+            BarDisplayMode::All => {
+                desired.extend(self.outputs.keys().copied());
+            }
+            BarDisplayMode::Primary => {
+                if let Some(primary) = self.resolve_primary_output_gid() {
+                    desired.insert(primary);
+                }
+            }
+            BarDisplayMode::Output => {
+                let comp_outputs = self.latest_snapshot.compositor.outputs();
+                let target = bar_cfg
+                    .display_output
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|connector| {
+                        let available = match comp_outputs.iter().find(|s| s.name == connector) {
+                            Some(summary) => summary.enabled && summary.mirror_of.is_none(),
+                            None => true,
+                        };
+                        available.then(|| {
+                            self.outputs
+                                .values()
+                                .find(|out| out.connector_name == connector)
+                                .map(|out| out.global_name)
+                        })?
+                    })
+                    .or_else(|| self.resolve_primary_output_gid());
+                if let Some(gid) = target {
+                    desired.insert(gid);
+                }
+            }
+        }
+        desired
+    }
+
+    fn unmount_bar_panel(&mut self, panel_id: &str) {
+        let Some(panel) = self.panels.remove(panel_id) else {
+            return;
+        };
+        if let Some(out) = &panel.output {
+            self.bar_anchors.clear_monitor(&out.connector_name);
+        }
+        let mut dismissed_popup = false;
+        if let Some(gid) = panel.output_global_name {
+            self.bar_anchors.clear_monitor_global_id(gid);
+            let mut popups = self
+                .popups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            dismissed_popup = popups.dismiss_for_monitor(gid).is_some();
+            popups.clear_bar_targets_for_monitor(Some(gid));
+        }
+
+        let surface_key = panel.wayland.surface_key();
+        self.clear_held_repeat_for_surface(&surface_key);
+        if self.focused_keyboard_panel.as_deref() == Some(panel_id) {
+            self.focused_keyboard_panel = None;
+        }
+        if self.focused_ime_panel.as_deref() == Some(panel_id) {
+            self.focused_ime_panel = None;
+        }
+        let cleared_hover = self.hovered_panel_id.as_deref() == Some(panel_id);
+        if cleared_hover {
+            self.hovered_panel_id = None;
+            self.hovered_panel_surface = None;
+        }
+        let tooltip_affected = cleared_hover
+            || self.tooltip_source_panel_id.as_deref() == Some(panel_id)
+            || panel.output_global_name.is_some_and(|gid| {
+                self.tooltips
+                    .pending_or_visible_request()
+                    .is_some_and(|req| req.monitor_global_id == Some(gid) && !req.is_panel)
+            });
+
+        if panel.last_exclusive_zone.is_some() {
+            panel.wayland.set_exclusive_zone(None);
+        }
+        if panel.last_visible != Some(false) {
+            panel.wayland.set_visible(false);
+        }
+        self.wayland.unregister_surface(&surface_key);
+        drop(panel.wayland);
+
+        if tooltip_affected {
+            self.dismiss_tooltip_at(Instant::now(), false);
+        }
+        if dismissed_popup {
+            if self.panels.contains_key(LUAU_PANEL_SURFACE_ID) {
+                self.set_panel_visibility(LUAU_PANEL_SURFACE_ID, false);
+            } else {
+                self.refresh_bar_popout_owners();
+            }
+        }
+    }
+
+    fn reconcile_bar_outputs(&mut self) {
+        let desired_gids = self.desired_bar_output_gids();
+
+        let to_unmount: Vec<String> = self
+            .panels
+            .iter()
+            .filter_map(|(id, panel)| {
+                if panel.driver.spec().role == PanelRole::Bar
+                    && let Some(gid) = panel.output_global_name
+                    && !desired_gids.contains(&gid)
+                {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for panel_id in to_unmount {
+            self.unmount_bar_panel(&panel_id);
+        }
+
+        let outputs_to_mount: Vec<OutputInfo> = desired_gids
+            .iter()
+            .filter_map(|gid| self.outputs.get(gid).cloned())
+            .collect();
+        for output in outputs_to_mount {
+            self.mount_bar_for_output(&output);
+        }
+    }
+
     fn mount_bar_for_output(&mut self, output: &OutputInfo) {
         let Some(factory) = &self.bar_factory else {
             return;
@@ -1889,6 +2057,9 @@ impl<T: HostTransport> HostRuntime<T> {
         let config_changed = snapshot
             .slices
             .any_changed(&prev_slices, &[ServiceSlice::Config]);
+        let compositor_changed = snapshot
+            .slices
+            .any_changed(&prev_slices, &[ServiceSlice::Compositor]);
         let theme_changed = snapshot
             .slices
             .any_changed(&prev_slices, &[ServiceSlice::Theme]);
@@ -1978,6 +2149,10 @@ impl<T: HostTransport> HostRuntime<T> {
         {
             let recording = snapshot.capture.status.recording;
             self.set_panel_visibility(CAPTURE_HUD_SURFACE_ID, recording);
+        }
+
+        if config_changed || compositor_changed {
+            self.reconcile_bar_outputs();
         }
 
         let panel_ids: Vec<String> = self.panels.keys().cloned().collect();
@@ -2078,6 +2253,7 @@ impl<T: HostTransport> HostRuntime<T> {
                         .sync_from_compositor_snapshot(snapshot.locked, next_dpms_on);
                     self.idle_daemon.sync_to_service(self.hub.idle());
                     self.hub.update_compositor_snapshot(*snapshot);
+                    self.apply_service_snapshot(Arc::new(self.hub.snapshot()));
                     if was_dpms_on && !next_dpms_on {
                         self.hub.monitors().invalidate_cache(None);
                     } else if !was_dpms_on && next_dpms_on {
@@ -2917,8 +3093,8 @@ impl<T: HostTransport> HostRuntime<T> {
     fn handle_output_change(&mut self, change: OutputChangeEvent) {
         match change {
             OutputChangeEvent::Added(info) => {
-                self.outputs.insert(info.global_name, info.clone());
-                self.mount_bar_for_output(&info);
+                self.outputs.insert(info.global_name, info);
+                self.reconcile_bar_outputs();
             }
             OutputChangeEvent::Updated(info) => {
                 let gid = info.global_name;
@@ -2958,6 +3134,7 @@ impl<T: HostTransport> HostRuntime<T> {
                         self.panels.insert(id, panel);
                     }
                 }
+                self.reconcile_bar_outputs();
             }
             OutputChangeEvent::Removed {
                 global_name,
@@ -2966,14 +3143,15 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.outputs.remove(&global_name);
                 self.bar_anchors.clear_monitor(&connector_name);
                 self.bar_anchors.clear_monitor_global_id(global_name);
-                {
+                let dismissed_popup = {
                     let mut popups = self
                         .popups
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let _ = popups.dismiss_for_monitor(global_name);
+                    let dismissed = popups.dismiss_for_monitor(global_name).is_some();
                     popups.clear_bar_targets_for_monitor(Some(global_name));
-                }
+                    dismissed
+                };
 
                 let doomed: Vec<String> = self
                     .panels
@@ -3016,13 +3194,30 @@ impl<T: HostTransport> HostRuntime<T> {
                         self.hovered_panel_id = None;
                         self.hovered_panel_surface = None;
                     }
+                    if self.focused_keyboard_panel.as_deref() == Some(id.as_str()) {
+                        self.focused_keyboard_panel = None;
+                    }
+                    if self.focused_ime_panel.as_deref() == Some(id.as_str()) {
+                        self.focused_ime_panel = None;
+                    }
                     if let Some(panel) = self.panels.remove(&id) {
                         let surface_key = panel.wayland.surface_key();
                         self.clear_held_repeat_for_surface(&surface_key);
+                        if panel.last_exclusive_zone.is_some() {
+                            panel.wayland.set_exclusive_zone(None);
+                        }
                         self.wayland.unregister_surface(&surface_key);
                         drop(panel.wayland);
                     }
                 }
+                if dismissed_popup {
+                    if self.panels.contains_key(LUAU_PANEL_SURFACE_ID) {
+                        self.set_panel_visibility(LUAU_PANEL_SURFACE_ID, false);
+                    } else {
+                        self.refresh_bar_popout_owners();
+                    }
+                }
+                self.reconcile_bar_outputs();
             }
         }
     }
@@ -4225,6 +4420,7 @@ impl<T: HostTransport> HostRuntime<T> {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     sync_extensions_config(&mut mgr, &cfg.extensions);
                 }
+                self.apply_service_snapshot(Arc::new(self.hub.snapshot()));
                 self.refresh_visible_panels();
                 Ok(serde_json::json!({ "reloaded": true }))
             }
@@ -5965,6 +6161,7 @@ mod tests {
         ring_attachments: Vec<String>,
         commits: Vec<(String, FrameCommitMeta)>,
         geometries: Vec<(String, (i32, i32, u32, u32))>,
+        exclusive_zones: Vec<(String, Option<(BarEdge, u32)>)>,
         keyboard_modes: Vec<(String, KeyboardMode)>,
         visibilities: Vec<(String, bool)>,
         input_regions: Vec<RecordedInputRegion>,
@@ -6010,7 +6207,13 @@ mod tests {
                 .push((self.panel_id.clone(), (x, y, width, height)));
         }
 
-        fn set_exclusive_zone(&self, _zone: Option<(BarEdge, u32)>) {}
+        fn set_exclusive_zone(&self, zone: Option<(BarEdge, u32)>) {
+            self.records
+                .lock()
+                .expect("records lock")
+                .exclusive_zones
+                .push((self.panel_id.clone(), zone));
+        }
 
         fn set_keyboard_interactivity(&self, mode: KeyboardMode) {
             self.records
@@ -11145,6 +11348,474 @@ return Sync
             records.lock().expect("records").input_regions.last(),
             Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), Some(Vec::new()))),
             "panic recovery must install empty click-through input region"
+        );
+    }
+
+    #[test]
+    fn bar_display_mode_live_switching_mounts_unmounts_and_releases_exclusive_zones() {
+        use kylver_protocol::ipc::{CompositorSnapshot, OutputSummary};
+        use kylver_services::{ServicePaths, ShellConfig};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+        let cfg_path = paths.shell_config.clone().expect("shell_config path");
+        let hub = ServiceHub::with_paths(paths);
+        let (mut host, records) =
+            new_test_host_with_hub(hub.clone(), DisplayCutouts::empty(), tmp.path().join("sa"));
+
+        let dp1 = OutputInfo::new(1, "DP-1", 1920.0, 1080.0, 1.0, 60_000);
+        let dp2 = OutputInfo::new(2, "DP-2", 2560.0, 1440.0, 1.0, 120_000);
+        host.handle_output_change(OutputChangeEvent::Added(dp1));
+        host.handle_output_change(OutputChangeEvent::Added(dp2));
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            outputs: vec![
+                OutputSummary {
+                    name: "DP-1".to_owned(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    enabled: true,
+                    focused: true,
+                    ..OutputSummary::default()
+                },
+                OutputSummary {
+                    name: "DP-2".to_owned(),
+                    x: 1920,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                    enabled: true,
+                    ..OutputSummary::default()
+                },
+            ],
+            ..CompositorSnapshot::default()
+        });
+        host.apply_service_snapshot(Arc::new(hub.snapshot()));
+
+        // Default `All` mode mounts bars with exclusive zones on both outputs.
+        assert!(host.panels.contains_key("bar:DP-1"));
+        assert!(host.panels.contains_key("bar:DP-2"));
+        {
+            let rec = records.lock().expect("records");
+            assert!(
+                rec.exclusive_zones
+                    .contains(&("bar:DP-1".to_owned(), Some((BarEdge::Top, 30))))
+            );
+            assert!(
+                rec.exclusive_zones
+                    .contains(&("bar:DP-2".to_owned(), Some((BarEdge::Top, 30))))
+            );
+        }
+
+        // Switch live to `Primary`: secondary bar unmounts and releases its exclusive zone.
+        let mut cfg = ShellConfig::default();
+        cfg.bar.display_mode = BarDisplayMode::Primary;
+        cfg.save_atomic(&cfg_path).expect("save primary config");
+        host.handle_shell_command(1, "shell", "reload", "[]");
+
+        assert!(host.panels.contains_key("bar:DP-1"));
+        assert!(!host.panels.contains_key("bar:DP-2"));
+        {
+            let rec = records.lock().expect("records");
+            assert!(rec.destroyed_panels.contains(&"bar:DP-2".to_owned()));
+            assert_eq!(
+                rec.exclusive_zones
+                    .iter()
+                    .rev()
+                    .find(|(id, _)| id == "bar:DP-2"),
+                Some(&("bar:DP-2".to_owned(), None)),
+                "disabling bar on secondary output must explicitly release its exclusive zone"
+            );
+            assert_eq!(
+                rec.created_panels
+                    .iter()
+                    .filter(|id| id.as_str() == "bar:DP-1")
+                    .count(),
+                1,
+                "primary bar must not be recreated when switching All -> Primary"
+            );
+        }
+
+        // Switch live to `Output("DP-2")`: primary bar unmounts + releases zone, DP-2 mounts.
+        cfg.bar.display_mode = BarDisplayMode::Output;
+        cfg.bar.display_output = Some("DP-2".to_owned());
+        cfg.save_atomic(&cfg_path).expect("save output config");
+        let _ = hub.reload_config();
+        host.apply_service_snapshot(Arc::new(hub.snapshot()));
+
+        assert!(!host.panels.contains_key("bar:DP-1"));
+        assert!(host.panels.contains_key("bar:DP-2"));
+        {
+            let rec = records.lock().expect("records");
+            assert!(rec.destroyed_panels.contains(&"bar:DP-1".to_owned()));
+            assert_eq!(
+                rec.exclusive_zones
+                    .iter()
+                    .rev()
+                    .find(|(id, _)| id == "bar:DP-1"),
+                Some(&("bar:DP-1".to_owned(), None)),
+                "unmounting DP-1 bar must release its exclusive zone"
+            );
+            assert_eq!(
+                rec.exclusive_zones
+                    .iter()
+                    .rev()
+                    .find(|(id, _)| id == "bar:DP-2"),
+                Some(&("bar:DP-2".to_owned(), Some((BarEdge::Top, 30))))
+            );
+        }
+
+        // Switch back to `All`: both outputs have bars again.
+        cfg.bar.display_mode = BarDisplayMode::All;
+        cfg.save_atomic(&cfg_path).expect("save all config");
+        let _ = hub.reload_config();
+        host.apply_service_snapshot(Arc::new(hub.snapshot()));
+
+        assert!(host.panels.contains_key("bar:DP-1"));
+        assert!(host.panels.contains_key("bar:DP-2"));
+    }
+
+    #[test]
+    fn bar_display_mode_hotplug_primary_promotion_and_disconnected_target_fallback() {
+        use kylver_protocol::ipc::{CompositorSnapshot, OutputSummary};
+        use kylver_services::{ServicePaths, ShellConfig};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+        let cfg_path = paths.shell_config.clone().expect("shell_config path");
+
+        let mut cfg = ShellConfig::default();
+        cfg.bar.display_mode = BarDisplayMode::Primary;
+        cfg.save_atomic(&cfg_path).expect("save primary config");
+
+        let hub = ServiceHub::with_paths(paths);
+        let (mut host, records) =
+            new_test_host_with_hub(hub.clone(), DisplayCutouts::empty(), tmp.path().join("sa"));
+
+        // Startup in Primary mode with DP-1, then hotplug DP-2 -> only DP-1 gets a bar.
+        let dp1 = OutputInfo::new(1, "DP-1", 1920.0, 1080.0, 1.0, 60_000);
+        let dp2 = OutputInfo::new(2, "DP-2", 2560.0, 1440.0, 1.0, 60_000);
+        host.handle_output_change(OutputChangeEvent::Added(dp1.clone()));
+        host.handle_output_change(OutputChangeEvent::Added(dp2));
+        assert!(host.panels.contains_key("bar:DP-1"));
+        assert!(!host.panels.contains_key("bar:DP-2"));
+
+        // Disconnect primary DP-1 -> remaining DP-2 is promoted and gets a bar immediately.
+        host.handle_output_change(OutputChangeEvent::Removed {
+            global_name: 1,
+            connector_name: "DP-1".to_owned(),
+        });
+        assert!(!host.panels.contains_key("bar:DP-1"));
+        assert!(host.panels.contains_key("bar:DP-2"));
+
+        // Reconnect DP-1 at (0, 0) via CompositorSnapshot -> DP-1 reclaims primary, DP-2 releases zone.
+        host.handle_output_change(OutputChangeEvent::Added(dp1));
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            outputs: vec![
+                OutputSummary {
+                    name: "DP-1".to_owned(),
+                    x: 0,
+                    y: 0,
+                    enabled: true,
+                    ..OutputSummary::default()
+                },
+                OutputSummary {
+                    name: "DP-2".to_owned(),
+                    x: 1920,
+                    y: 0,
+                    enabled: true,
+                    ..OutputSummary::default()
+                },
+            ],
+            ..CompositorSnapshot::default()
+        });
+        host.apply_service_snapshot(Arc::new(hub.snapshot()));
+        assert!(host.panels.contains_key("bar:DP-1"));
+        assert!(!host.panels.contains_key("bar:DP-2"));
+        assert_eq!(
+            records
+                .lock()
+                .expect("records")
+                .exclusive_zones
+                .iter()
+                .rev()
+                .find(|(id, _)| id == "bar:DP-2"),
+            Some(&("bar:DP-2".to_owned(), None))
+        );
+
+        // Switch to Output mode targeting currently disconnected HDMI-A-1 -> gracefully falls back to DP-1.
+        cfg.bar.display_mode = BarDisplayMode::Output;
+        cfg.bar.display_output = Some("HDMI-A-1".to_owned());
+        cfg.save_atomic(&cfg_path).expect("save output config");
+        let _ = hub.reload_config();
+        host.apply_service_snapshot(Arc::new(hub.snapshot()));
+        assert!(host.panels.contains_key("bar:DP-1"));
+        assert!(!host.panels.contains_key("bar:DP-2"));
+
+        // Hotplug HDMI-A-1 -> bar moves from fallback DP-1 to HDMI-A-1 and releases DP-1 exclusive zone.
+        let hdmi = OutputInfo::new(3, "HDMI-A-1", 1920.0, 1080.0, 1.0, 60_000);
+        host.handle_output_change(OutputChangeEvent::Added(hdmi));
+        assert!(!host.panels.contains_key("bar:DP-1"));
+        assert!(host.panels.contains_key("bar:HDMI-A-1"));
+        assert_eq!(
+            records
+                .lock()
+                .expect("records")
+                .exclusive_zones
+                .iter()
+                .rev()
+                .find(|(id, _)| id == "bar:DP-1"),
+            Some(&("bar:DP-1".to_owned(), None))
+        );
+
+        // Unplug HDMI-A-1 -> falls back to primary DP-1 immediately.
+        host.handle_output_change(OutputChangeEvent::Removed {
+            global_name: 3,
+            connector_name: "HDMI-A-1".to_owned(),
+        });
+        assert!(!host.panels.contains_key("bar:HDMI-A-1"));
+        assert!(host.panels.contains_key("bar:DP-1"));
+    }
+
+    #[test]
+    fn bar_display_mode_primary_change_and_focus_independence() {
+        use kylver_protocol::ipc::{CompositorSnapshot, OutputSummary};
+        use kylver_services::{ServicePaths, ShellConfig};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+        let cfg_path = paths.shell_config.clone().expect("shell_config path");
+        let mut cfg = ShellConfig::default();
+        cfg.bar.display_mode = BarDisplayMode::Primary;
+        cfg.save_atomic(&cfg_path).expect("save primary config");
+
+        let hub = ServiceHub::with_paths(paths);
+        let (mut host, records) =
+            new_test_host_with_hub(hub.clone(), DisplayCutouts::empty(), tmp.path().join("sa"));
+
+        host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
+            1, "DP-1", 1920.0, 1080.0, 1.0, 60_000,
+        )));
+        host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
+            2, "DP-2", 2560.0, 1440.0, 1.0, 60_000,
+        )));
+
+        // Moving pointer/window focus to DP-2 must NOT move the Primary bar off DP-1.
+        host.wayland
+            .push_event(WaylandEvent::StateSnapshot(Box::new(CompositorSnapshot {
+                outputs: vec![
+                    OutputSummary {
+                        name: "DP-1".to_owned(),
+                        x: 0,
+                        y: 0,
+                        enabled: true,
+                        focused: false,
+                        ..OutputSummary::default()
+                    },
+                    OutputSummary {
+                        name: "DP-2".to_owned(),
+                        x: 1920,
+                        y: 0,
+                        enabled: true,
+                        focused: true,
+                        ..OutputSummary::default()
+                    },
+                ],
+                ..CompositorSnapshot::default()
+            })));
+        host.process_wayland_events();
+        assert!(host.panels.contains_key("bar:DP-1"));
+        assert!(!host.panels.contains_key("bar:DP-2"));
+
+        // Rearranging DP-2 to origin (0, 0) promotes DP-2 to primary -> DP-1 releases exclusive zone.
+        host.wayland
+            .push_event(WaylandEvent::StateSnapshot(Box::new(CompositorSnapshot {
+                outputs: vec![
+                    OutputSummary {
+                        name: "DP-2".to_owned(),
+                        x: 0,
+                        y: 0,
+                        enabled: true,
+                        focused: true,
+                        ..OutputSummary::default()
+                    },
+                    OutputSummary {
+                        name: "DP-1".to_owned(),
+                        x: 2560,
+                        y: 0,
+                        enabled: true,
+                        focused: false,
+                        ..OutputSummary::default()
+                    },
+                ],
+                ..CompositorSnapshot::default()
+            })));
+        host.process_wayland_events();
+        assert!(!host.panels.contains_key("bar:DP-1"));
+        assert!(host.panels.contains_key("bar:DP-2"));
+        assert_eq!(
+            records
+                .lock()
+                .expect("records")
+                .exclusive_zones
+                .iter()
+                .rev()
+                .find(|(id, _)| id == "bar:DP-1"),
+            Some(&("bar:DP-1".to_owned(), None))
+        );
+
+        // Disabling DP-2 in compositor snapshot promotes DP-1 back to primary cleanly.
+        host.wayland
+            .push_event(WaylandEvent::StateSnapshot(Box::new(CompositorSnapshot {
+                outputs: vec![
+                    OutputSummary {
+                        name: "DP-2".to_owned(),
+                        x: 0,
+                        y: 0,
+                        enabled: false,
+                        ..OutputSummary::default()
+                    },
+                    OutputSummary {
+                        name: "DP-1".to_owned(),
+                        x: 2560,
+                        y: 0,
+                        enabled: true,
+                        ..OutputSummary::default()
+                    },
+                ],
+                ..CompositorSnapshot::default()
+            })));
+        host.process_wayland_events();
+        assert!(host.panels.contains_key("bar:DP-1"));
+        assert!(!host.panels.contains_key("bar:DP-2"));
+    }
+
+    #[test]
+    fn bar_display_mode_unmount_cleans_popups_anchors_tooltips_and_respects_bar_hidden() {
+        use kylver_services::{ServicePaths, ShellConfig};
+        use tempfile::TempDir;
+
+        use crate::overlay_host::{PopoutKind, PopupCardSpec};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = ServicePaths::in_dir(tmp.path());
+        let cfg_path = paths.shell_config.clone().expect("shell_config path");
+        let hub = ServiceHub::with_paths(paths);
+        let (mut host, _records) =
+            new_test_host_with_hub(hub.clone(), DisplayCutouts::empty(), tmp.path().join("sa"));
+
+        // Mount overlay panels alongside two per-output bars.
+        let mut popup_spec = SurfaceSpec::launcher(LUAU_PANEL_SURFACE_ID);
+        popup_spec.role = PanelRole::Panel;
+        popup_spec.initially_visible = false;
+        host.mount_panel(build_mock_panel(popup_spec, "LuauPanel"), None)
+            .expect("mount luau-panel");
+        host.mount_panel(build_mock_panel(SurfaceSpec::tooltip(), "Tooltip"), None)
+            .expect("mount tooltip");
+
+        host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
+            1, "DP-1", 1920.0, 1080.0, 1.0, 60_000,
+        )));
+        host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
+            2, "DP-2", 2560.0, 1440.0, 1.0, 60_000,
+        )));
+
+        // Record bar anchor, open popup, hover bar:DP-2, and show tooltip on DP-2.
+        host.bar_anchors.record(BarWidgetAnchor {
+            owner_id: "kylver.clock".to_owned(),
+            monitor_name: "DP-2".to_owned(),
+            monitor_global_id: Some(2),
+            section: BarSection::Center,
+            order: 0,
+            rect: LogicalRect::from_array([1200.0, 0.0, 120.0, 30.0]),
+            has_panel: true,
+        });
+        let now = Instant::now();
+        let _ = host.popups.lock().expect("popups").request_popout(
+            PopoutKind::Card(PopupCardSpec {
+                owner_id: "kylver.clock".to_owned(),
+                panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+                section: BarSection::Center,
+                anchor_rect: LogicalRect::from_array([1200.0, 0.0, 120.0, 30.0]),
+                size: (300.0, 260.0),
+                max_height: None,
+                bar_edge: BarEdge::Top,
+                bar_thickness: 30.0,
+                gaps_out: 8.0,
+                monitor_size: (2560.0, 1440.0),
+                monitor_global_id: Some(2),
+                outside_click_dismiss: true,
+            }),
+            false,
+            now,
+        );
+        host.handle_action(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
+        assert!(host.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible());
+
+        let bar2_key = host.panels["bar:DP-2"].wayland.surface_key();
+        host.handle_pointer_move_at(bar2_key, 1220.0, 15.0, now);
+        host.handle_show_tooltip_at(
+            ShowTooltipParams {
+                owner: "kylver.clock".to_owned(),
+                text: "Clock on DP-2".to_owned(),
+                anchor_rect: None,
+                monitor_name: Some("DP-2".to_owned()),
+                monitor_global_id: Some(2),
+                is_panel: false,
+            },
+            now,
+        );
+        host.tick_timers(now + TOOLTIP_INITIAL_DELAY + Duration::from_millis(5));
+        assert!(host.panels[TOOLTIP_SURFACE_ID].driver.is_visible());
+
+        // Switch to Primary -> bar:DP-2 unmounts and cleans anchors, popup, hover, and tooltip.
+        let mut cfg = ShellConfig::default();
+        cfg.bar.display_mode = BarDisplayMode::Primary;
+        cfg.save_atomic(&cfg_path).expect("save primary config");
+        let _ = hub.reload_config();
+        host.apply_service_snapshot(Arc::new(hub.snapshot()));
+
+        assert!(!host.panels.contains_key("bar:DP-2"));
+        assert!(
+            host.bar_anchors
+                .anchors_for_monitor(Some("DP-2"), Some(2))
+                .is_empty(),
+            "unmounted bar anchors must be cleared"
+        );
+        assert!(
+            host.popups.lock().expect("popups").active().is_none(),
+            "popout anchored to unmounted bar must be dismissed"
+        );
+        assert!(
+            !host.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible(),
+            "luau-panel must hide when its host bar unmounts"
+        );
+        assert_eq!(host.hovered_panel_id, None);
+        assert!(!host.panels[TOOLTIP_SURFACE_ID].driver.is_visible());
+
+        // Hide the status bar, then switch back to All -> newly mounted bar:DP-2 must stay hidden.
+        host.handle_bar_command("hide");
+        assert!(!host.panels["bar:DP-1"].driver.is_visible());
+        cfg.bar.display_mode = BarDisplayMode::All;
+        cfg.save_atomic(&cfg_path).expect("save all config");
+        let _ = hub.reload_config();
+        host.apply_service_snapshot(Arc::new(hub.snapshot()));
+
+        assert!(host.panels.contains_key("bar:DP-2"));
+        assert!(!host.panels["bar:DP-2"].driver.is_visible());
+        assert_eq!(host.panels["bar:DP-2"].last_exclusive_zone, None);
+
+        // Showing the bar reveals both bars and restores exclusive zones.
+        host.handle_bar_command("show");
+        assert!(host.panels["bar:DP-1"].driver.is_visible());
+        assert!(host.panels["bar:DP-2"].driver.is_visible());
+        assert_eq!(
+            host.panels["bar:DP-2"].last_exclusive_zone,
+            Some((BarEdge::Top, 30))
         );
     }
 }

@@ -5,7 +5,9 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_services::{BarBackgroundMode, BarPosition, BarZone};
+use kylver_services::{
+    BarBackgroundMode, BarDisplayMode, BarPosition, BarZone, primary_output_summary,
+};
 use kylver_tokens::SurfaceEffectsOverride;
 use rune::{El, Tx, col, row, text};
 
@@ -20,12 +22,27 @@ use crate::state::SettingsState;
 const SCALE_SNAPS: &[f64] = &[1.0];
 
 /// Searchable keywords for global settings search across the Bar page.
-pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border show status bar clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move reset";
+pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border show status bar monitors monitor display displays single primary specific output target screen multi-monitor clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move reset";
 
-/// Returns `true` if `needle` (already lowercased) matches any bar setting or placed widget ID.
+/// Returns `true` if `needle` (already lowercased) matches any bar setting, connected/target
+/// monitor connector, or placed widget ID.
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
+        return true;
+    }
+    if state
+        .displays
+        .outputs
+        .iter()
+        .any(|o| o.name.to_ascii_lowercase().contains(needle))
+        || state
+            .shell_config
+            .bar
+            .display_output
+            .as_deref()
+            .is_some_and(|name| name.to_ascii_lowercase().contains(needle))
+    {
         return true;
     }
     let layout = state.effective_bar_layout();
@@ -59,7 +76,7 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         out.push(card);
     }
 
-    if let Some(card) = behavior_section(state, look, &matches) {
+    if let Some(card) = behavior_section(state, look, &matches, &needle, menu_layer) {
         out.push(section_heading(look, "BEHAVIOR & DISPLAYS", first));
         first = false;
         out.push(card);
@@ -282,10 +299,21 @@ fn placement_section(
     group_card(look, rows)
 }
 
+fn format_output_choice_label(connector: &str, is_primary: bool, enabled: bool) -> String {
+    match (is_primary, enabled) {
+        (true, true) => format!("{connector} (Primary)"),
+        (true, false) => format!("{connector} (Primary, Disabled)"),
+        (false, true) => connector.to_owned(),
+        (false, false) => format!("{connector} (Disabled)"),
+    }
+}
+
 fn behavior_section(
     state: &SettingsState,
     look: &KylverLook,
     matches: &impl Fn(&str) -> bool,
+    needle: &str,
+    menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows = Vec::new();
     let bar = &state.shell_config.bar;
@@ -300,6 +328,145 @@ fn behavior_section(
             ),
             !state.diagnostics.bar_hidden,
             |s, visible, _| s.set_bar_visible(visible),
+        )));
+    }
+
+    if matches(
+        "bar display displays monitors monitor all single primary specific output target screen multi-monitor",
+    ) {
+        let mode = bar.display_mode;
+        let control = segmented_toggles(
+            look,
+            "settings-bar-display-mode",
+            vec![
+                (
+                    "All monitors",
+                    mode == BarDisplayMode::All,
+                    Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                        s.set_bar_display_mode(BarDisplayMode::All);
+                    }) as PickHandler,
+                ),
+                (
+                    "Primary",
+                    mode == BarDisplayMode::Primary,
+                    Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                        s.set_bar_display_mode(BarDisplayMode::Primary);
+                    }),
+                ),
+                (
+                    "Specific",
+                    mode == BarDisplayMode::Output,
+                    Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                        s.set_bar_display_mode(BarDisplayMode::Output);
+                    }),
+                ),
+            ],
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "bar-display-mode",
+                "Display on monitors",
+                "Show the status bar on every connected monitor, only the primary monitor, or a single selected display.",
+            ),
+            control,
+        )));
+    }
+
+    let output_matches_needle = !needle.is_empty()
+        && (state
+            .displays
+            .outputs
+            .iter()
+            .any(|o| o.name.to_ascii_lowercase().contains(needle))
+            || bar
+                .display_output
+                .as_deref()
+                .is_some_and(|o| o.to_ascii_lowercase().contains(needle)));
+    if output_matches_needle
+        || matches("bar target monitor specific output display connector screen single primary")
+    {
+        let disabled = bar.display_mode != BarDisplayMode::Output;
+        let primary_name = primary_output_summary(&state.displays.outputs).map(|o| o.name.as_str());
+        let saved_target = bar.display_output.as_deref();
+        let target_connected = saved_target.is_some_and(|target| {
+            state
+                .displays
+                .outputs
+                .iter()
+                .any(|o| o.name == target && o.enabled && o.mirror_of.is_none())
+        });
+        let target_disconnected = saved_target.is_some() && !target_connected;
+
+        let current_label = match saved_target {
+            Some(target) => {
+                if let Some(found) = state.displays.outputs.iter().find(|o| o.name == target) {
+                    format_output_choice_label(
+                        &found.name,
+                        primary_name == Some(found.name.as_str()),
+                        found.enabled,
+                    )
+                } else {
+                    format!("{target} (disconnected)")
+                }
+            }
+            None => primary_name
+                .map(|p| format!("{p} (Primary)"))
+                .unwrap_or_else(|| "Primary monitor".to_owned()),
+        };
+
+        let control = if state.displays.outputs.is_empty() {
+            badge_pill(
+                look,
+                saved_target.map_or_else(
+                    || "No displays detected".to_owned(),
+                    |target| format!("{target} (disconnected)"),
+                ),
+                BadgeTone::Muted,
+            )
+        } else {
+            let options: Vec<ChoiceOption> = state
+                .displays
+                .outputs
+                .iter()
+                .map(|out| {
+                    let conn = out.name.clone();
+                    let label = format_output_choice_label(
+                        &out.name,
+                        primary_name == Some(out.name.as_str()),
+                        out.enabled,
+                    );
+                    let selected = saved_target == Some(out.name.as_str());
+                    ChoiceOption::new(label, selected, move |s, _| {
+                        s.set_bar_display_output(&conn);
+                    })
+                })
+                .collect();
+            choice_menu(
+                state,
+                look,
+                ChoiceSpec {
+                    id: Cow::Borrowed("settings-bar-display-output"),
+                    title: Cow::Borrowed("Target monitor"),
+                    current: current_label,
+                    disabled,
+                    options,
+                },
+                menu_layer,
+            )
+        };
+
+        let desc = if !disabled && target_disconnected {
+            "Selected display is currently unavailable — falling back to the primary monitor until reconnected."
+        } else {
+            "Monitor connector that hosts the status bar in Specific mode (falls back to primary if disconnected)."
+        };
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new("bar-display-output", "Target monitor", desc)
+                .indented()
+                .disabled(disabled),
+            control,
         )));
     }
 
@@ -603,4 +770,132 @@ fn zone_builder_sections(
     }
 
     cards
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kylver_protocol::ipc::OutputSummary;
+    use kylver_protocol::shm_ring::PanelGlassSpec;
+    use kylver_shell_core::CpuPanelRuntime;
+    use rune::FontSmoothing;
+
+    use super::*;
+    use crate::host::{InMemorySettingsHost, KylverSettingsHost};
+    use crate::state::{SettingsPage, SettingsState};
+    use crate::{APP_ID, SETTINGS_HEIGHT, SETTINGS_WIDTH, view};
+
+    #[test]
+    fn bar_display_mode_controls_update_and_persist_shell_config() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let trait_host: Arc<dyn KylverSettingsHost> =
+            Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
+        let mut state = SettingsState::new(trait_host, SettingsPage::Bar);
+
+        // Seed two connected monitors with eDP-1 as primary at (0, 0).
+        state.displays.outputs = vec![
+            OutputSummary {
+                name: "eDP-1".to_owned(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+            OutputSummary {
+                name: "HDMI-A-1".to_owned(),
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        ];
+
+        assert_eq!(state.shell_config.bar.display_mode, BarDisplayMode::All);
+        assert_eq!(state.shell_config.bar.display_output, None);
+
+        // Switch to Primary mode.
+        state.set_bar_display_mode(BarDisplayMode::Primary);
+        assert_eq!(state.shell_config.bar.display_mode, BarDisplayMode::Primary);
+        assert_eq!(
+            host.shell_config().bar.display_mode,
+            BarDisplayMode::Primary
+        );
+
+        // Switch to Specific mode with no prior connector -> auto-seeds primary connected output.
+        state.set_bar_display_mode(BarDisplayMode::Output);
+        assert_eq!(state.shell_config.bar.display_mode, BarDisplayMode::Output);
+        assert_eq!(
+            state.shell_config.bar.display_output.as_deref(),
+            Some("eDP-1")
+        );
+        assert_eq!(
+            host.shell_config().bar.display_output.as_deref(),
+            Some("eDP-1")
+        );
+
+        // Select a specific external connector -> updates both display_mode and display_output.
+        state.set_bar_display_output("  HDMI-A-1  ");
+        assert_eq!(state.shell_config.bar.display_mode, BarDisplayMode::Output);
+        assert_eq!(
+            state.shell_config.bar.display_output.as_deref(),
+            Some("HDMI-A-1")
+        );
+        assert_eq!(
+            host.shell_config().bar.display_output.as_deref(),
+            Some("HDMI-A-1")
+        );
+
+        // Switching to All preserves the saved output choice if the user toggles back later.
+        state.set_bar_display_mode(BarDisplayMode::All);
+        assert_eq!(state.shell_config.bar.display_mode, BarDisplayMode::All);
+        assert_eq!(host.shell_config().bar.display_mode, BarDisplayMode::All);
+
+        // Search keywords & connector names match and render cleanly.
+        for word in ["monitors", "primary", "specific", "hdmi-a-1", "target"] {
+            assert!(matches_search(&state, word), "must match `{word}`");
+            state.search_query.replace_text(word.to_owned());
+            let mut menu_layer = Vec::new();
+            assert!(!build(&state, &mut menu_layer).is_empty());
+        }
+    }
+
+    #[test]
+    fn headless_cpu_panel_runtime_renders_bar_page_across_display_modes() {
+        for (mode, output, with_displays) in [
+            (BarDisplayMode::All, None, true),
+            (BarDisplayMode::Primary, None, true),
+            (BarDisplayMode::Output, Some("HDMI-A-1"), true),
+            (BarDisplayMode::Output, Some("DP-9"), true),
+            (BarDisplayMode::Output, Some("DP-9"), false),
+        ] {
+            let host = Arc::new(InMemorySettingsHost::new());
+            let trait_host: Arc<dyn KylverSettingsHost> =
+                Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
+            let mut state = SettingsState::new(trait_host, SettingsPage::Bar);
+            if !with_displays {
+                state.displays.outputs.clear();
+            }
+            state.update_shell_config(|cfg| {
+                cfg.bar.display_mode = mode;
+                cfg.bar.display_output = output.map(str::to_owned);
+            });
+
+            let mut rt =
+                CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+                    .expect("create CpuPanelRuntime for Bar");
+            assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
+
+            let commit = rt
+                .step_frame(0.0, PanelGlassSpec::default())
+                .expect("step Bar page frame")
+                .expect("Bar page frame commit");
+            assert!(commit.instance_count > 10);
+            rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+        }
+    }
 }
