@@ -1458,6 +1458,7 @@ pub(crate) fn order_display_layout_commands(
                 mirror_of: Some(mirror),
                 enabled: Some(output.enabled),
                 vrr: Some(output.vrr),
+                tearing: Some(output.tearing),
             }
         })
         .collect())
@@ -4071,6 +4072,8 @@ fn default_fixture_displays() -> DisplaysSnapshot {
         vrr: VrrMode::Off,
         vrr_capable: false,
         vrr_active: false,
+        tearing: kylver_protocol::ipc::TearingPolicy::Off,
+        async_flip_capable: false,
     };
     let dp = OutputSummary {
         name: "DP-1".to_owned(),
@@ -4128,6 +4131,8 @@ fn default_fixture_displays() -> DisplaysSnapshot {
         vrr: VrrMode::Off,
         vrr_capable: true,
         vrr_active: false,
+        tearing: kylver_protocol::ipc::TearingPolicy::Off,
+        async_flip_capable: true,
     };
     let mut ddc_brightness = BTreeMap::new();
     ddc_brightness.insert("DP-1".to_owned(), 80);
@@ -5489,6 +5494,7 @@ impl KylverSettingsHost for InMemorySettingsHost {
                 mirror_of,
                 enabled,
                 vrr,
+                tearing,
             } => {
                 let target = name.trim();
                 let enabled_count = g.displays.outputs.iter().filter(|o| o.enabled).count();
@@ -5530,6 +5536,9 @@ impl KylverSettingsHost for InMemorySettingsHost {
                     out.vrr = v;
                 }
                 out.vrr_active = out.enabled && out.vrr_capable && matches!(out.vrr, VrrMode::On);
+                if let Some(policy) = tearing {
+                    out.tearing = policy;
+                }
                 Ok(out.clone())
             }
         }
@@ -6876,11 +6885,16 @@ mod tests {
                 mirror_of: None,
                 enabled: None,
                 vrr: Some(VrrMode::FullscreenOnly),
+                tearing: Some(kylver_protocol::ipc::TearingPolicy::Fullscreen),
             })
             .expect("apply monitor set");
         assert_eq!(updated_dp.scale_120, 150);
         assert_eq!(updated_dp.transform, 1);
         assert_eq!(updated_dp.vrr, VrrMode::FullscreenOnly);
+        assert_eq!(
+            updated_dp.tearing,
+            kylver_protocol::ipc::TearingPolicy::Fullscreen
+        );
 
         let bl = host.set_backlight_percent(55).expect("set backlight");
         assert_eq!(bl.percent, 55);
@@ -7247,14 +7261,16 @@ mod tests {
             vrr: VrrMode::Off,
             vrr_capable: false,
             vrr_active: false,
+            tearing: kylver_protocol::ipc::TearingPolicy::Off,
+            async_flip_capable: false,
         };
 
-        // Swapping the active output: DP-1 (enabled independent) must be sent before eDP-1 (disabled).
-        let swapped = order_display_layout_commands(&[
-            make_out("eDP-1", false, None),
-            make_out("DP-1", true, None),
-        ])
-        .expect("valid active swap");
+        // Swapping the active output: DP-1 (enabled independent) must be sent before eDP-1 (disabled),
+        // and per-output tearing policy must be forwarded in MonitorCommand::Set.
+        let mut dp1 = make_out("DP-1", true, None);
+        dp1.tearing = kylver_protocol::ipc::TearingPolicy::Fullscreen;
+        let swapped = order_display_layout_commands(&[make_out("eDP-1", false, None), dp1])
+            .expect("valid active swap");
         let names: Vec<&str> = swapped
             .iter()
             .filter_map(|cmd| match cmd {
@@ -7263,6 +7279,20 @@ mod tests {
             })
             .collect();
         assert_eq!(names, vec!["DP-1", "eDP-1"]);
+        assert!(matches!(
+            &swapped[0],
+            MonitorCommand::Set {
+                tearing: Some(kylver_protocol::ipc::TearingPolicy::Fullscreen),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &swapped[1],
+            MonitorCommand::Set {
+                tearing: Some(kylver_protocol::ipc::TearingPolicy::Off),
+                ..
+            }
+        ));
 
         // Swapping mirror roles + disabling third display:
         // independent -> mirrored -> disabled.

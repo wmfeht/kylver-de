@@ -1610,6 +1610,7 @@ mod tests {
                     mirror_of: None,
                     enabled: Some(false),
                     vrr: None,
+                    tearing: None,
                 },
             },
         )
@@ -1638,6 +1639,7 @@ mod tests {
                     mirror_of: None,
                     enabled: Some(false),
                     vrr: None,
+                    tearing: None,
                 },
             },
         )

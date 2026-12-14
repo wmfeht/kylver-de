@@ -8,7 +8,7 @@ use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget, ControlRequest,
     DecorationCommand, Direction, DpmsAction, InputCommand, LauncherAction, LockAction,
     MonitorCommand, NightLightCommand, OverviewAction, SyncCommand, SyncTargetMode,
-    SyncToneOverride, ThemeCommand, WallpaperCommand, default_socket_path,
+    SyncToneOverride, TearingPolicy, ThemeCommand, WallpaperCommand, default_socket_path,
 };
 use kylver_tokens::{
     AccelProfile, ClickMethod, MAX_ACCEL_SPEED, MAX_CURSOR_SIZE, MAX_REPEAT_DELAY_MS,
@@ -858,6 +858,10 @@ pub enum MonitorSubcommand {
         /// Variable Refresh Rate (VRR / Adaptive Sync) mode (`off`, `fullscreen_only`, or `on`).
         #[arg(long, value_parser = parse_vrr_mode)]
         vrr: Option<kylver_protocol::ipc::VrrMode>,
+
+        /// Asynchronous page-flip (tearing) policy (`off`, `fullscreen`, or `always`).
+        #[arg(long, value_parser = parse_tearing_policy)]
+        tearing: Option<TearingPolicy>,
     },
 }
 
@@ -879,6 +883,7 @@ impl MonitorSubcommand {
                 y,
                 mirror_of,
                 vrr,
+                tearing,
             } => MonitorCommand::Set {
                 name: name.clone(),
                 width: *width,
@@ -891,6 +896,7 @@ impl MonitorSubcommand {
                 mirror_of: mirror_of.clone(),
                 enabled: None,
                 vrr: *vrr,
+                tearing: *tearing,
             },
         };
         ControlRequest::Monitor { command }
@@ -901,6 +907,10 @@ fn parse_vrr_mode(raw: &str) -> Result<kylver_protocol::ipc::VrrMode, String> {
     kylver_protocol::ipc::VrrMode::parse(raw).ok_or_else(|| {
         format!("invalid VRR mode `{raw}` (expected `off`, `fullscreen_only`, or `on`)")
     })
+}
+
+fn parse_tearing_policy(raw: &str) -> Result<TearingPolicy, String> {
+    raw.parse()
 }
 
 fn parse_refresh_mhz(raw: &str) -> Result<u32, String> {
@@ -2883,6 +2893,8 @@ mod tests {
                 "0",
                 "--y",
                 "0",
+                "--tearing",
+                "fullscreen",
             ])
             .expect("monitor set")
             .to_request()
@@ -2900,9 +2912,13 @@ mod tests {
                     mirror_of: None,
                     enabled: None,
                     vrr: None,
+                    tearing: Some(TearingPolicy::Fullscreen),
                 },
             }
         );
+        assert!(parse(&["monitor", "set", "DP-1", "--tearing", "always"]).is_ok());
+        assert!(parse(&["monitor", "set", "DP-1", "--tearing", "off"]).is_ok());
+        assert!(parse(&["monitor", "set", "DP-1", "--tearing", "bogus"]).is_err());
         assert_eq!(
             parse(&["monitor", "set", "DP-1", "--vrr", "fullscreen_only"])
                 .expect("monitor set --vrr fullscreen_only")
@@ -2921,6 +2937,7 @@ mod tests {
                     mirror_of: None,
                     enabled: None,
                     vrr: Some(kylver_protocol::ipc::VrrMode::FullscreenOnly),
+                    tearing: None,
                 },
             }
         );
@@ -2942,6 +2959,7 @@ mod tests {
                     mirror_of: None,
                     enabled: None,
                     vrr: Some(kylver_protocol::ipc::VrrMode::On),
+                    tearing: None,
                 },
             }
         );

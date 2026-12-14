@@ -917,6 +917,7 @@ fn validate_configuration(state: &KylverState, config: &PendingConfiguration) ->
             enabled: next.enabled,
             mirror_of: next.mirror_of.clone(),
             vrr: next.vrr,
+            tearing: next.tearing,
         };
 
         planned.push(PlannedHeadUpdate {
@@ -1098,17 +1099,25 @@ fn handle_config_commit(
                 if !changed {
                     continue;
                 }
+                let preserved_tearing =
+                    if item.next_summary.tearing != crate::monitors::TearingPolicy::Off {
+                        item.next_summary.tearing
+                    } else {
+                        state
+                            .monitor_store
+                            .get_for_output(
+                                &item.next_summary.name,
+                                (!item.next_summary.serial.trim().is_empty())
+                                    .then_some(item.next_summary.serial.as_str()),
+                            )
+                            .map_or(crate::monitors::TearingPolicy::Off, |cfg| cfg.tearing)
+                    };
                 if let Some(managed) = state.outputs.get_mut(item.output_id) {
-                    managed.pending_change = Some(item.pending_change.clone());
+                    let mut pending = item.pending_change.clone();
+                    pending.tearing = preserved_tearing;
+                    managed.info.tearing = preserved_tearing;
+                    managed.pending_change = Some(pending);
                 }
-                let existing_tearing = state
-                    .monitor_store
-                    .get_for_output(
-                        &item.next_summary.name,
-                        (!item.next_summary.serial.trim().is_empty())
-                            .then_some(item.next_summary.serial.as_str()),
-                    )
-                    .map_or(crate::monitors::TearingPolicy::Off, |cfg| cfg.tearing);
                 let saved = SavedMonitorConfig {
                     name: item.next_summary.name.clone(),
                     width: Some(item.next_summary.width),
@@ -1122,7 +1131,7 @@ fn handle_config_commit(
                     enabled: Some(item.next_summary.enabled),
                     serial: (!item.next_summary.serial.trim().is_empty())
                         .then(|| item.next_summary.serial.clone()),
-                    tearing: existing_tearing,
+                    tearing: preserved_tearing,
                     vrr: item.next_summary.vrr,
                 };
                 if let Err(err) = state.monitor_store.upsert_and_save(saved) {
@@ -2656,6 +2665,7 @@ mod tests {
                 enabled: next_summary.enabled,
                 mirror_of: next_summary.mirror_of.clone(),
                 vrr: next_summary.vrr,
+                tearing: next_summary.tearing,
             },
             next_summary,
         };
@@ -3059,5 +3069,115 @@ mod tests {
         let dp1_after = &comp.outputs.get(dp1_id).expect("DP-1").info;
         assert!(!dp1_after.enabled);
         assert!(!dp1_after.vrr_active);
+    }
+
+    #[test]
+    fn zwlr_output_management_apply_preserves_tearing_policy() {
+        use tempfile::TempDir;
+
+        use crate::monitors::{MonitorConfigStore, TearingPolicy};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let monitors_path = tmp.path().join("monitors.toml");
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut comp = KylverState::new(
+            display.handle(),
+            "kylver-om-tearing-test".to_owned(),
+            Size::new(2560, 1440),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        comp.monitor_store = MonitorConfigStore::load_from_path(&monitors_path);
+
+        let dp1_id = comp.primary_output().expect("primary").id;
+        let dp1_name = comp.primary_output().expect("primary").info.name.clone();
+        comp.outputs
+            .get_mut(dp1_id)
+            .expect("dp1 mut")
+            .info
+            .async_flip_capable = true;
+        let _ = comp
+            .apply_monitor_set(
+                &dp1_name,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(TearingPolicy::Fullscreen),
+            )
+            .expect("seed fullscreen tearing");
+        let _ = comp.take_pending_output_change();
+
+        let mut client = OmHarness::connect(&mut display);
+        client.pump(&mut display, &mut comp);
+        let (mgr, log) = client.bind_manager();
+        client.pump(&mut display, &mut comp);
+
+        let (serial, head_id) = {
+            let guard = log.lock().expect("lock");
+            let head = guard
+                .heads
+                .values()
+                .find(|h| h.name == dp1_name && !h.finished)
+                .expect("dp1 head");
+            (
+                *guard.done_serials.last().expect("serial"),
+                head.id.clone().expect("head id"),
+            )
+        };
+
+        let (cfg, res) = client.create_config(&mgr, serial);
+        let ch = client.enable_head(&cfg, &head_id);
+        let backend = client.conn.backend();
+        // Change scale to 1.5x (384 / 256) via zwlr_output_management_v1.
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: ch,
+                    opcode: 4, // set_scale
+                    args: [Argument::Fixed(384)].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("set_scale");
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: cfg,
+                    opcode: 2, // apply
+                    args: Default::default(),
+                },
+                None,
+                None,
+            )
+            .expect("apply");
+        client.pump(&mut display, &mut comp);
+
+        assert!(res.lock().expect("lock").succeeded);
+        let updated = &comp.outputs.get(dp1_id).expect("dp1").info;
+        assert_eq!(updated.scale_120, 180);
+        assert_eq!(updated.tearing, TearingPolicy::Fullscreen);
+        assert!(updated.async_flip_capable);
+
+        let pending = comp
+            .take_pending_output_change()
+            .expect("pending change after wlr-output-management apply");
+        assert_eq!(pending.tearing, TearingPolicy::Fullscreen);
+
+        let reloaded = MonitorConfigStore::load_from_path(&monitors_path);
+        assert_eq!(
+            reloaded.get(&dp1_name).expect("persisted dp1").tearing,
+            TearingPolicy::Fullscreen
+        );
     }
 }

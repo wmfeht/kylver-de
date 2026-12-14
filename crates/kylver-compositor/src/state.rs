@@ -8129,6 +8129,7 @@ impl KylverState {
         mirror_of: Option<String>,
         enabled: Option<bool>,
         vrr: Option<crate::monitors::VrrMode>,
+        tearing: Option<TearingPolicy>,
     ) -> Result<OutputSummary, String> {
         let trimmed = name.trim();
         let target_id = if trimmed.is_empty() {
@@ -8232,6 +8233,18 @@ impl KylverState {
         if !next.enabled {
             next.vrr_active = false;
         }
+        if let Some(policy) = tearing {
+            next.tearing = policy;
+        } else if next.tearing == TearingPolicy::Off {
+            let stored = self
+                .monitor_store
+                .get_for_output(
+                    &next.name,
+                    (!next.serial.trim().is_empty()).then_some(next.serial.as_str()),
+                )
+                .map_or(TearingPolicy::Off, |cfg| cfg.tearing);
+            next.tearing = stored;
+        }
 
         let updated = self.reconfigure_output(target_id, next)?;
 
@@ -8248,16 +8261,10 @@ impl KylverState {
                 enabled: updated.enabled,
                 mirror_of: updated.mirror_of.clone(),
                 vrr: updated.vrr,
+                tearing: updated.tearing,
             });
         }
 
-        let existing_tearing = self
-            .monitor_store
-            .get_for_output(
-                &updated.name,
-                (!updated.serial.trim().is_empty()).then_some(updated.serial.as_str()),
-            )
-            .map_or(TearingPolicy::Off, |cfg| cfg.tearing);
         let saved = SavedMonitorConfig {
             name: updated.name.clone(),
             width: Some(updated.width),
@@ -8270,7 +8277,7 @@ impl KylverState {
             mirror_of: updated.mirror_of.clone(),
             enabled: Some(updated.enabled),
             serial: (!updated.serial.trim().is_empty()).then(|| updated.serial.clone()),
-            tearing: existing_tearing,
+            tearing: updated.tearing,
             vrr: updated.vrr,
         };
         if let Err(err) = self.monitor_store.upsert_and_save(saved) {
@@ -25013,6 +25020,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .expect_err("out-of-range monitor mode must be rejected");
             assert!(
@@ -25044,6 +25052,7 @@ mod tests {
                 Some(2560),
                 Some(1440),
                 Some(120_000),
+                None,
                 None,
                 None,
                 None,
@@ -25108,6 +25117,7 @@ mod tests {
                     Some(self_target.clone()),
                     None,
                     None,
+                    None,
                 )
                 .expect_err("self-mirroring must be rejected");
             assert!(
@@ -25151,6 +25161,7 @@ mod tests {
                 Some("  HDMI-A-1  ".to_owned()),
                 None,
                 None,
+                None,
             )
             .expect("mirroring a different connector should succeed");
         assert_eq!(mirrored.mirror_of.as_deref(), Some("HDMI-A-1"));
@@ -25177,6 +25188,7 @@ mod tests {
                 None,
                 None,
                 Some("   ".to_owned()),
+                None,
                 None,
                 None,
             )
@@ -25241,6 +25253,7 @@ mod tests {
                 None,
                 None,
                 Some(VrrMode::FullscreenOnly),
+                None,
             )
             .expect("apply FullscreenOnly VRR");
         assert_eq!(updated.vrr, VrrMode::FullscreenOnly);
@@ -25282,6 +25295,7 @@ mod tests {
                 None,
                 None,
                 Some(VrrMode::Off),
+                None,
             )
             .expect("apply Off VRR");
         assert_eq!(turned_off.vrr, VrrMode::Off);
@@ -25290,6 +25304,132 @@ mod tests {
         assert_eq!(
             reloaded_off.get(&name).expect("persisted monitor off").vrr,
             VrrMode::Off
+        );
+    }
+
+    #[test]
+    fn apply_monitor_set_persists_and_preserves_tearing_policy_and_capability() {
+        use smithay::reexports::wayland_server::Display;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let monitors_path = tmp.path().join("monitors.toml");
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-monitor-tearing-test".to_owned(),
+            Size::new(2560, 1440),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.monitor_store = MonitorConfigStore::load_from_path(&monitors_path);
+
+        let primary_id = state.primary_output().expect("primary").id;
+        let name = state.primary_output().expect("primary").info.name.clone();
+        state
+            .outputs
+            .get_mut(primary_id)
+            .expect("primary mut")
+            .info
+            .async_flip_capable = true;
+
+        // 1. Setting tearing = Fullscreen updates OutputSummary, queues PendingOutputChange,
+        //    persists monitors.toml, and preserves read-only async_flip_capable.
+        let updated = state
+            .apply_monitor_set(
+                &name,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(TearingPolicy::Fullscreen),
+            )
+            .expect("set tearing fullscreen");
+        assert_eq!(updated.tearing, TearingPolicy::Fullscreen);
+        assert!(updated.async_flip_capable);
+
+        let pending = state
+            .take_pending_output_change()
+            .expect("pending output change queued");
+        assert_eq!(pending.tearing, TearingPolicy::Fullscreen);
+
+        let reloaded = MonitorConfigStore::load_from_path(&monitors_path);
+        assert_eq!(
+            reloaded.get(&name).expect("persisted monitor").tearing,
+            TearingPolicy::Fullscreen
+        );
+
+        // 2. Subsequent resolution/scale/position update with tearing = None MUST preserve
+        //    the configured tearing policy and async_flip_capable flag.
+        let resized = state
+            .apply_monitor_set(
+                &name,
+                Some(1920),
+                Some(1080),
+                Some(144_000),
+                Some(150),
+                None,
+                Some(100),
+                Some(50),
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("resize preserving tearing");
+        assert_eq!(resized.tearing, TearingPolicy::Fullscreen);
+        assert!(resized.async_flip_capable);
+        let pending_resize = state
+            .take_pending_output_change()
+            .expect("pending resize change");
+        assert_eq!(pending_resize.tearing, TearingPolicy::Fullscreen);
+        let reloaded_after_resize = MonitorConfigStore::load_from_path(&monitors_path);
+        assert_eq!(
+            reloaded_after_resize
+                .get(&name)
+                .expect("persisted monitor after resize")
+                .tearing,
+            TearingPolicy::Fullscreen
+        );
+
+        // 3. Explicitly setting tearing = Off reverts cleanly across live state and disk.
+        let disabled = state
+            .apply_monitor_set(
+                &name,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(TearingPolicy::Off),
+            )
+            .expect("set tearing off");
+        assert_eq!(disabled.tearing, TearingPolicy::Off);
+        assert_eq!(
+            state
+                .take_pending_output_change()
+                .expect("pending off change")
+                .tearing,
+            TearingPolicy::Off
+        );
+        let reloaded_off = MonitorConfigStore::load_from_path(&monitors_path);
+        assert_eq!(
+            reloaded_off.get(&name).expect("persisted off").tearing,
+            TearingPolicy::Off
         );
     }
 

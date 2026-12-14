@@ -2512,6 +2512,8 @@ struct DrmOutputSlot {
     first_frame: bool,
     last_frame_direct_scanout: bool,
     last_frame_async_flip: bool,
+    last_direct_scanout_format: Option<ScanoutFormatModifier>,
+    rejected_async_flip_formats: HashSet<ScanoutFormatModifier>,
     scanout_stats: DirectScanoutStats,
     shader_ctm: Option<ColorTransformMatrix>,
     has_ctm_color_override: bool,
@@ -2526,6 +2528,14 @@ impl DrmOutputSlot {
     /// in DPMS off).
     const fn is_active(&self) -> bool {
         self.enabled && !self.dpms_off
+    }
+
+    /// Returns `true` when this DRM surface and primary plane can submit asynchronous tearing
+    /// page flips.
+    fn async_flip_capable(&self, caps: DrmAsyncFlipCaps) -> bool {
+        let is_legacy = self.drm_surface.is_legacy();
+        caps.supports_for_surface(is_legacy)
+            && (is_legacy || self.primary_async_props.fb_id.is_some())
     }
 
     /// Discards any `wp_presentation_feedback` callbacks queued on the pending frame without
@@ -3033,13 +3043,12 @@ fn slot_candidate_wants_async_flip(state: &KylverState, output_id: OutputId) -> 
         })
 }
 
-fn slot_bypass_late_latch(
+fn slot_direct_scanout_tearing_active(
     state: &KylverState,
     slot: &DrmOutputSlot,
     async_flip_caps: DrmAsyncFlipCaps,
 ) -> bool {
-    let driver_supports_async_flip =
-        async_flip_caps.supports_for_surface(slot.drm_surface.is_legacy());
+    let driver_supports_async_flip = slot.async_flip_capable(async_flip_caps);
     let has_direct_scanout_candidate = slot.mirror_of.is_none()
         && slot.tearing_policy != TearingPolicy::Off
         && driver_supports_async_flip
@@ -3051,7 +3060,7 @@ fn slot_bypass_late_latch(
     let candidate_wants_async = has_direct_scanout_candidate
         && slot.tearing_policy == TearingPolicy::Fullscreen
         && slot_candidate_wants_async_flip(state, slot.output_id);
-    let direct_scanout_tearing_active = is_direct_scanout_tearing_eligible(
+    is_direct_scanout_tearing_eligible(
         slot.mirror_of.is_some(),
         state.core.is_locked(),
         driver_supports_async_flip,
@@ -3059,7 +3068,16 @@ fn slot_bypass_late_latch(
         has_direct_scanout_candidate,
         candidate_wants_async,
         slot.last_frame_direct_scanout && slot.last_frame_async_flip,
-    );
+    )
+}
+
+fn slot_bypass_late_latch(
+    state: &KylverState,
+    slot: &DrmOutputSlot,
+    async_flip_caps: DrmAsyncFlipCaps,
+) -> bool {
+    let direct_scanout_tearing_active =
+        slot_direct_scanout_tearing_active(state, slot, async_flip_caps);
     let vrr_active_or_entering = slot.vrr.is_active() || slot.desired_vrr(state);
     LateLatchBypassContext {
         first_frame: slot.first_frame,
@@ -3231,6 +3249,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         let tearing_policy = saved_cfg.as_ref().map_or(TearingPolicy::Off, |c| c.tearing);
         let vrr_mode = saved_cfg.as_ref().map_or(VrrMode::Off, |c| c.vrr);
 
+        let driver_async_capable = async_flip_caps.supports_for_surface(!drm.is_atomic());
+
         if let Some(&crtc_handle) = allocated_map.get(&disc.connector) {
             let summary = build_output_summary_for_connector(
                 disc,
@@ -3243,6 +3263,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 !first_configured,
                 mirror_name,
                 vrr_mode,
+                tearing_policy,
+                driver_async_capable,
             );
             let output_id = if !first_configured {
                 state.configure_primary_output(summary);
@@ -3270,6 +3292,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 vrr_mode,
             ) {
                 Ok(slot) => {
+                    let slot_async_capable = slot.async_flip_capable(async_flip_caps);
+                    if let Some(managed) = state.outputs.get_mut(output_id) {
+                        managed.info.async_flip_capable = slot_async_capable;
+                    }
                     state.set_output_gamma_size(output_id, slot.gamma.gamma_size());
                     let _ = state.set_output_vrr_state(
                         output_id,
@@ -3291,6 +3317,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         hw_cursor = slot.hw_cursor.is_available(),
                         hw_ctm = slot.ctm.supported(),
                         hw_content_type = slot.content_type.supported(),
+                        async_flip_capable = slot_async_capable,
                         tearing = ?slot.tearing_policy,
                         vrr_mode = ?slot.vrr.mode(),
                         vrr_capable = slot.vrr.is_capable(),
@@ -3340,6 +3367,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 false,
                 mirror_name,
                 vrr_mode,
+                tearing_policy,
+                driver_async_capable,
             );
             let output_id = state.add_output(summary);
             state.set_output_gamma_size(output_id, 0);
@@ -3489,6 +3518,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.session_lock_frame_pending = false;
                     slot.last_frame_direct_scanout = false;
                     slot.last_frame_async_flip = false;
+                    slot.last_direct_scanout_format = None;
+                    slot.rejected_async_flip_formats.clear();
                     slot.active_overlay_planes.clear();
                     slot.pending_frame = None;
                     slot.current_frame = None;
@@ -3600,6 +3631,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.current_frame = None;
                     slot.last_frame_direct_scanout = false;
                     slot.last_frame_async_flip = false;
+                    slot.last_direct_scanout_format = None;
+                    slot.rejected_async_flip_formats.clear();
                     slot.active_overlay_planes.clear();
                     pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                     slot.scanout_swapchain.clear();
@@ -4670,6 +4703,8 @@ fn build_output_summary_for_connector(
     focused: bool,
     mirror_of: Option<String>,
     vrr: VrrMode,
+    tearing: TearingPolicy,
+    async_flip_capable: bool,
 ) -> OutputSummary {
     let (mode_w, mode_h) = mode.size();
     let refresh_mhz = u32::try_from(mode_refresh_mhz(&mode).max(1_000)).unwrap_or(60_000);
@@ -4696,6 +4731,8 @@ fn build_output_summary_for_connector(
         vrr,
         vrr_capable: disc.vrr_capable,
         vrr_active: false,
+        tearing,
+        async_flip_capable,
         ..OutputSummary::default()
     }
 }
@@ -4846,6 +4883,8 @@ fn create_drm_output_slot(
         first_frame: true,
         last_frame_direct_scanout: false,
         last_frame_async_flip: false,
+        last_direct_scanout_format: None,
+        rejected_async_flip_formats: HashSet::new(),
         scanout_stats: DirectScanoutStats::new(),
         shader_ctm: None,
         has_ctm_color_override: false,
@@ -5065,7 +5104,10 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                         slot.vblank_pending = false;
                         slot.scheduler.reset_vblank_phase();
                         slot.vrr.reset_committed_state();
+                        slot.last_frame_direct_scanout = false;
                         slot.last_frame_async_flip = false;
+                        slot.last_direct_scanout_format = None;
+                        slot.rejected_async_flip_formats.clear();
                         slot.session_lock_frame_pending = false;
                         slot.busy_retry_at = None;
                         slot.first_frame = true;
@@ -5169,7 +5211,10 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             slot.vblank_pending = false;
             slot.scheduler.reset_vblank_phase();
             slot.vrr.reset_committed_state();
+            slot.last_frame_direct_scanout = false;
             slot.last_frame_async_flip = false;
+            slot.last_direct_scanout_format = None;
+            slot.rejected_async_flip_formats.clear();
             slot.busy_retry_at = None;
             slot.last_night_light_sync = None;
             slot.first_frame = true;
@@ -5224,6 +5269,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
         let mirror_name = saved_cfg.as_ref().and_then(|c| c.mirror_of.clone());
         let tearing_policy = saved_cfg.as_ref().map_or(TearingPolicy::Off, |c| c.tearing);
         let vrr_mode = saved_cfg.as_ref().map_or(VrrMode::Off, |c| c.vrr);
+        let driver_async_capable = rt.async_flip_caps.supports_for_surface(!rt.drm.is_atomic());
         let summary = build_output_summary_for_connector(
             &disc,
             mode,
@@ -5235,6 +5281,8 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             false,
             mirror_name,
             vrr_mode,
+            tearing_policy,
+            driver_async_capable,
         );
         match create_drm_output_slot(
             &mut rt.drm,
@@ -5253,6 +5301,8 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
         ) {
             Ok(mut slot) => {
                 rt.overflow_connectors.remove(&output_id);
+                let mut summary = summary;
+                summary.async_flip_capable = slot.async_flip_capable(rt.async_flip_caps);
                 if let Err(err) = rt.state.reconfigure_output(output_id, summary) {
                     warn!(?output_id, connector = %disc.name, error = %err, "failed to enable promoted DRM output in OutputRegistry");
                 }
@@ -5312,6 +5362,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
         let mirror_name = saved_cfg.as_ref().and_then(|c| c.mirror_of.clone());
         let tearing_policy = saved_cfg.as_ref().map_or(TearingPolicy::Off, |c| c.tearing);
         let vrr_mode = saved_cfg.as_ref().map_or(VrrMode::Off, |c| c.vrr);
+        let driver_async_capable = rt.async_flip_caps.supports_for_surface(!rt.drm.is_atomic());
 
         if let Some(&crtc_handle) = allocated_map.get(&disc.connector) {
             let summary = build_output_summary_for_connector(
@@ -5325,6 +5376,8 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 rt.outputs.is_empty(),
                 mirror_name,
                 vrr_mode,
+                tearing_policy,
+                driver_async_capable,
             );
             let output_id = rt.state.add_output(summary);
             match create_drm_output_slot(
@@ -5343,6 +5396,10 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 vrr_mode,
             ) {
                 Ok(slot) => {
+                    let slot_async_capable = slot.async_flip_capable(rt.async_flip_caps);
+                    if let Some(managed) = rt.state.outputs.get_mut(output_id) {
+                        managed.info.async_flip_capable = slot_async_capable;
+                    }
                     rt.state
                         .set_output_gamma_size(output_id, slot.gamma.gamma_size());
                     let _ = rt.state.set_output_vrr_state(
@@ -5361,6 +5418,8 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                         scale = f64::from(slot.scale_120) / 120.0,
                         vrr_mode = ?slot.vrr.mode(),
                         vrr_capable = slot.vrr.is_capable(),
+                        async_flip_capable = slot_async_capable,
+                        tearing = ?slot.tearing_policy,
                         gamma_size = slot.gamma.gamma_size(),
                         "hotplugged new DRM output slot"
                     );
@@ -5406,6 +5465,8 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 false,
                 mirror_name,
                 vrr_mode,
+                tearing_policy,
+                driver_async_capable,
             );
             let output_id = rt.state.add_output(summary);
             rt.state.set_output_gamma_size(output_id, 0);
@@ -5724,6 +5785,7 @@ fn power_off_drm_slots(
         slot.scheduler.reset_vblank_phase();
         slot.vrr.reset_committed_state();
         slot.last_frame_async_flip = false;
+        slot.last_direct_scanout_format = None;
         slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
         slot.locked_frame_presented = false;
@@ -5850,6 +5912,8 @@ fn wake_drm_slots(
         slot.active_overlay_planes.clear();
         slot.last_frame_direct_scanout = false;
         slot.last_frame_async_flip = false;
+        slot.last_direct_scanout_format = None;
+        slot.rejected_async_flip_formats.clear();
         slot.hw_cursor.reinitialize();
         slot.ctm.reset(&rt.drm, slot.crtc);
         slot.content_type.reset(&rt.drm, slot.connector);
@@ -7153,9 +7217,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
             supports_explicit_sync: slot.supports_in_fence && rt.explicit_sync.is_explicit(),
             has_hardware_cursor: slot.hw_cursor.is_active(),
             has_ctm_color_override: slot.has_ctm_color_override,
-            supports_async_flip: rt
-                .async_flip_caps
-                .supports_for_surface(slot.drm_surface.is_legacy()),
+            supports_async_flip: slot.async_flip_capable(rt.async_flip_caps),
             tearing_policy: slot.tearing_policy,
         };
         evaluate_drm_multi_plane_scanout(
@@ -7218,6 +7280,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
     // panel updates are never suppressed on composited frames.
     slot.last_frame_direct_scanout = false;
     slot.last_frame_async_flip = false;
+    slot.last_direct_scanout_format = None;
 
     // 4. Composited Path: single-pass Vulkan/wgpu render into pre-imported GBM ScanoutSlot (with
     //    transparent CPU dumb-buffer fallback on software Vulkan).
@@ -7311,14 +7374,10 @@ enum CompositedFrameError {
     RetryLater(String),
 }
 
-/// Evaluates all runtime DRM/KMS safety guards before attempting a primary-plane-only asynchronous
-/// tearing page flip.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "async page-flip eligibility combines independent KMS surface, VRR, transform, overlay, cursor, and driver capability guards"
-)]
-#[must_use]
-const fn can_attempt_drm_async_flip(
+/// Independent KMS runtime conditions governing whether a Direct Scanout frame may attempt a
+/// primary-plane-only asynchronous tearing page flip (`DRM_MODE_PAGE_FLIP_ASYNC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrmAsyncFlipAttemptArgs {
     allow_async_flip: bool,
     first_frame: bool,
     commit_pending: bool,
@@ -7329,17 +7388,40 @@ const fn can_attempt_drm_async_flip(
     has_active_overlays: bool,
     cursor_has_pending_atomic_update: bool,
     driver_supports_async_flip: bool,
-) -> bool {
-    allow_async_flip
-        && !first_frame
-        && !commit_pending
-        && surface_is_active
-        && !vrr_enabled
-        && matches!(primary_kms_transform, Transform::Normal)
-        && !has_new_overlays
-        && !has_active_overlays
-        && !cursor_has_pending_atomic_update
-        && driver_supports_async_flip
+    last_frame_direct_scanout: bool,
+    last_direct_scanout_format: Option<ScanoutFormatModifier>,
+    current_format: ScanoutFormatModifier,
+    format_rejected_for_async_flip: bool,
+}
+
+/// Evaluates all runtime DRM/KMS safety guards before attempting a primary-plane-only asynchronous
+/// tearing page flip.
+///
+/// Requires steady-state Direct Scanout (`last_frame_direct_scanout` with matching `(fourcc,
+/// modifier)`) because KMS atomic async commits reject format, modifier, plane-property, or
+/// overlay transitions.
+#[must_use]
+fn can_attempt_drm_async_flip(args: DrmAsyncFlipAttemptArgs) -> bool {
+    args.allow_async_flip
+        && !args.first_frame
+        && !args.commit_pending
+        && args.surface_is_active
+        && !args.vrr_enabled
+        && matches!(args.primary_kms_transform, Transform::Normal)
+        && !args.has_new_overlays
+        && !args.has_active_overlays
+        && !args.cursor_has_pending_atomic_update
+        && args.driver_supports_async_flip
+        && args.last_frame_direct_scanout
+        && args.last_direct_scanout_format == Some(args.current_format)
+        && !args.format_rejected_for_async_flip
+}
+
+/// Returns `true` when an async page-flip rejection error indicates a persistent driver/modifier
+/// incompatibility (such as `EINVAL` or `EOPNOTSUPP`) rather than a transient `EBUSY` timing race.
+#[must_use]
+fn should_blacklist_async_flip_format(err: &std::io::Error) -> bool {
+    !is_io_error_busy(err) && err.kind() != std::io::ErrorKind::WouldBlock
 }
 
 #[expect(
@@ -7659,19 +7741,22 @@ fn try_direct_scanout_frame_for_slot(
     let fb_handle: framebuffer::Handle = *fb.as_ref().as_ref();
     let cursor_was_active = slot.hw_cursor.is_active();
     let vrr_commit = prepare_slot_vrr_for_commit(slot, desired_vrr);
-    let can_attempt_async_flip = can_attempt_drm_async_flip(
+    let can_attempt_async_flip = can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
         allow_async_flip,
-        slot.first_frame,
-        slot.drm_surface.commit_pending() || vrr_commit.toggled,
-        slot.drm_surface.is_active(),
-        slot.vrr.is_active() || vrr_commit.target_enabled,
-        primary_transform_plan.kms_transform,
-        !overlays.is_empty(),
-        !slot.active_overlay_planes.is_empty(),
-        slot.hw_cursor.has_pending_atomic_update(),
-        rt.async_flip_caps
-            .supports_for_surface(slot.drm_surface.is_legacy()),
-    );
+        first_frame: slot.first_frame,
+        commit_pending: slot.drm_surface.commit_pending() || vrr_commit.toggled,
+        surface_is_active: slot.drm_surface.is_active(),
+        vrr_enabled: slot.vrr.is_active() || vrr_commit.target_enabled,
+        primary_kms_transform: primary_transform_plan.kms_transform,
+        has_new_overlays: !overlays.is_empty(),
+        has_active_overlays: !slot.active_overlay_planes.is_empty(),
+        cursor_has_pending_atomic_update: slot.hw_cursor.has_pending_atomic_update(),
+        driver_supports_async_flip: slot.async_flip_capable(rt.async_flip_caps),
+        last_frame_direct_scanout: slot.last_frame_direct_scanout,
+        last_direct_scanout_format: slot.last_direct_scanout_format,
+        current_format: format,
+        format_rejected_for_async_flip: slot.rejected_async_flip_formats.contains(&format),
+    });
 
     let mut was_async_flip = false;
     let queue_res = if can_attempt_async_flip {
@@ -7689,10 +7774,15 @@ fn try_direct_scanout_frame_for_slot(
                 Ok(())
             }
             Err(err) => {
+                if should_blacklist_async_flip_format(&err) {
+                    slot.rejected_async_flip_formats.insert(format);
+                }
                 debug!(
                     ?window_id,
                     connector = %slot.name,
                     fb = ?fb_handle,
+                    fourcc = format_args!("{:#010x}", format.fourcc),
+                    modifier = format_args!("{:#x}", format.modifier),
                     error = %err,
                     "DRM async page flip rejected; retrying synchronized page flip on same frame"
                 );
@@ -7812,6 +7902,7 @@ fn try_direct_scanout_frame_for_slot(
     ));
     slot.vblank_pending = true;
     slot.last_frame_async_flip = was_async_flip;
+    slot.last_direct_scanout_format = Some(format);
     let frame_interval = slot_frame_interval(slot);
     let sched_cfg = rt.effective_frame_scheduling_config();
     slot.scheduler.record_frame_submitted(
@@ -8495,6 +8586,8 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
         slot.gbm_swapchain.reset_buffers();
         slot.last_frame_direct_scanout = false;
         slot.last_frame_async_flip = false;
+        slot.last_direct_scanout_format = None;
+        slot.rejected_async_flip_formats.clear();
         slot.scheduler.reset_vblank_phase();
         slot.vrr.reset_committed_state();
         reset_vrr_ids.push((output_id, slot.vrr.is_capable()));
@@ -11265,6 +11358,7 @@ enum DrmOutputChangeDispatchPlan {
         scale_120: u32,
         transform: u8,
         mirror_of: Option<OutputId>,
+        tearing_policy: TearingPolicy,
     },
 }
 
@@ -11306,6 +11400,7 @@ fn plan_drm_output_change_dispatch(
         } else {
             None
         },
+        tearing_policy: change.tearing,
     }
 }
 
@@ -11338,71 +11433,80 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
         .collect();
 
     let plan = plan_drm_output_change_dispatch(&dispatch_slots, change);
-    let (target_id, disable_crtc, enable_crtc, target_scale_120, target_transform, target_mirror) =
-        match plan {
-            DrmOutputChangeDispatchPlan::UnknownOutput => {
+    let (
+        target_id,
+        disable_crtc,
+        enable_crtc,
+        target_scale_120,
+        target_transform,
+        target_mirror,
+        target_tearing_policy,
+    ) = match plan {
+        DrmOutputChangeDispatchPlan::UnknownOutput => {
+            warn!(
+                connector = %change.name,
+                "ignoring PendingOutputChange for unknown DRM connector"
+            );
+            return;
+        }
+        DrmOutputChangeDispatchPlan::PromoteOverflow { output_id } => {
+            info!(
+                ?output_id,
+                connector = %change.name,
+                "attempting CRTC reconciliation to enable CRTC-starved DRM output"
+            );
+            reconcile_drm_outputs(rt, false);
+            if !rt.outputs.contains_key(&output_id) {
                 warn!(
-                    connector = %change.name,
-                    "ignoring PendingOutputChange for unknown DRM connector"
-                );
-                return;
-            }
-            DrmOutputChangeDispatchPlan::PromoteOverflow { output_id } => {
-                info!(
                     ?output_id,
                     connector = %change.name,
-                    "attempting CRTC reconciliation to enable CRTC-starved DRM output"
+                    "no free CRTC available to enable overflow DRM connector; keeping disabled"
                 );
-                reconcile_drm_outputs(rt, false);
-                if !rt.outputs.contains_key(&output_id) {
-                    warn!(
-                        ?output_id,
-                        connector = %change.name,
-                        "no free CRTC available to enable overflow DRM connector; keeping disabled"
-                    );
-                    if let Some(mut summary) =
-                        rt.state.outputs.get(output_id).map(|m| m.info.clone())
-                        && summary.enabled
-                    {
-                        summary.enabled = false;
-                        let _ = rt.state.reconfigure_output(output_id, summary);
-                    }
-                    return;
+                if let Some(mut summary) = rt.state.outputs.get(output_id).map(|m| m.info.clone())
+                    && summary.enabled
+                {
+                    summary.enabled = false;
+                    let _ = rt.state.reconfigure_output(output_id, summary);
                 }
-                let mirror_id = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
-                (
-                    output_id,
-                    false,
-                    true,
-                    change.scale_120.clamp(60, 480),
-                    change.transform % 4,
-                    mirror_id,
-                )
-            }
-            DrmOutputChangeDispatchPlan::KeepOverflowDisabled { output_id } => {
-                debug!(
-                    ?output_id,
-                    connector = %change.name,
-                    "overflow DRM connector remains disabled"
-                );
                 return;
             }
-            DrmOutputChangeDispatchPlan::UpdateSlot {
+            let mirror_id = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
+            (
                 output_id,
-                disable_crtc,
-                enable_crtc,
-                scale_120,
-                transform,
-                mirror_of,
-            } => (
-                output_id,
-                disable_crtc,
-                enable_crtc,
-                scale_120,
-                transform,
-                mirror_of,
-            ),
-        };
+                false,
+                true,
+                change.scale_120.clamp(60, 480),
+                change.transform % 4,
+                mirror_id,
+                change.tearing,
+            )
+        }
+        DrmOutputChangeDispatchPlan::KeepOverflowDisabled { output_id } => {
+            debug!(
+                ?output_id,
+                connector = %change.name,
+                "overflow DRM connector remains disabled"
+            );
+            return;
+        }
+        DrmOutputChangeDispatchPlan::UpdateSlot {
+            output_id,
+            disable_crtc,
+            enable_crtc,
+            scale_120,
+            transform,
+            mirror_of,
+            tearing_policy,
+        } => (
+            output_id,
+            disable_crtc,
+            enable_crtc,
+            scale_120,
+            transform,
+            mirror_of,
+            tearing_policy,
+        ),
+    };
 
     let mut mode_switched = false;
     let mut actual_mode_info: Option<(u32, u32, u32)> = None;
@@ -11429,6 +11533,9 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
             slot.last_frame_direct_scanout = false;
             slot.last_frame_async_flip = false;
+            slot.last_direct_scanout_format = None;
+            slot.rejected_async_flip_formats.clear();
+            slot.tearing_policy = target_tearing_policy;
             slot.backdrop_blur.invalidate();
             let _ = rt
                 .scene
@@ -11527,12 +11634,17 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             let scale_or_transform_changed =
                 slot.scale_120 != target_scale_120 || slot.transform != target_transform;
 
+            if slot.tearing_policy != target_tearing_policy {
+                slot.tearing_policy = target_tearing_policy;
+                slot.rejected_async_flip_formats.clear();
+            }
             slot.scale_120 = target_scale_120;
             slot.transform = target_transform;
             slot.mirror_of = target_mirror;
             slot.vrr.set_mode(change.vrr);
             slot.last_frame_direct_scanout = false;
             slot.last_frame_async_flip = false;
+            slot.last_direct_scanout_format = None;
 
             if mode_switched || size_changed || enable_crtc {
                 slot.physical_size = new_phys_size;
@@ -11555,6 +11667,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.session_lock_frame_pending = false;
                 slot.busy_retry_at = None;
                 slot.first_frame = true;
+                slot.rejected_async_flip_formats.clear();
                 clear_overlay_cache = true;
             } else if scale_or_transform_changed {
                 slot.backdrop_blur.invalidate();
@@ -13235,6 +13348,7 @@ mod tests {
             enabled: false,
             mirror_of: Some("DP-1".to_owned()),
             vrr: VrrMode::Off,
+            tearing: kylver_gpu::TearingPolicy::Fullscreen,
         };
         assert_eq!(
             plan_drm_output_change_dispatch(&slots, &disable_hdmi),
@@ -13245,6 +13359,7 @@ mod tests {
                 scale_120: 180,
                 transform: 1,
                 mirror_of: None,
+                tearing_policy: kylver_gpu::TearingPolicy::Fullscreen,
             }
         );
 
@@ -13262,6 +13377,7 @@ mod tests {
                 scale_120: 180,
                 transform: 1,
                 mirror_of: Some(OutputId(1)),
+                tearing_policy: kylver_gpu::TearingPolicy::Fullscreen,
             }
         );
 
@@ -13278,6 +13394,7 @@ mod tests {
             enabled: true,
             mirror_of: None,
             vrr: VrrMode::Off,
+            tearing: kylver_gpu::TearingPolicy::Always,
         };
         assert_eq!(
             plan_drm_output_change_dispatch(&slots, &enable_overflow),
@@ -13314,6 +13431,7 @@ mod tests {
             enabled,
             mirror_of: None,
             vrr: VrrMode::Off,
+            tearing: kylver_gpu::TearingPolicy::Off,
         };
 
         let mut batch = vec![
@@ -14269,146 +14387,138 @@ mod tests {
     }
 
     #[test]
-    fn drm_async_flip_guards_block_vrr_inactive_rotated_overlays_and_pending_cursor_updates() {
+    fn drm_async_flip_guards_block_vrr_inactive_rotated_overlays_modifier_changes_and_backoff() {
+        use std::io;
+
+        use kylver_gpu::ScanoutFormatModifier;
         use smithay::utils::Transform;
 
-        use super::can_attempt_drm_async_flip;
+        use super::{
+            DrmAsyncFlipAttemptArgs, DrmAsyncFlipCaps, can_attempt_drm_async_flip,
+            should_blacklist_async_flip_format,
+        };
 
-        // Baseline: all conditions satisfied -> async flip allowed.
-        assert!(can_attempt_drm_async_flip(
-            true,
-            false,
-            false,
-            true,
-            false,
-            Transform::Normal,
-            false,
-            false,
-            false,
-            true,
-        ));
+        let linear_xrgb =
+            ScanoutFormatModifier::new(super::DRM_FORMAT_XRGB8888, super::DRM_FORMAT_MOD_LINEAR);
+        let tiled_xrgb =
+            ScanoutFormatModifier::new(super::DRM_FORMAT_XRGB8888, 0x0100_0000_0000_0001);
+
+        let base = DrmAsyncFlipAttemptArgs {
+            allow_async_flip: true,
+            first_frame: false,
+            commit_pending: false,
+            surface_is_active: true,
+            vrr_enabled: false,
+            primary_kms_transform: Transform::Normal,
+            has_new_overlays: false,
+            has_active_overlays: false,
+            cursor_has_pending_atomic_update: false,
+            driver_supports_async_flip: true,
+            last_frame_direct_scanout: true,
+            last_direct_scanout_format: Some(linear_xrgb),
+            current_format: linear_xrgb,
+            format_rejected_for_async_flip: false,
+        };
+
+        // Baseline: all steady-state conditions satisfied -> async flip allowed.
+        assert!(can_attempt_drm_async_flip(base));
 
         // Each individual guard must block async flip cleanly.
-        assert!(!can_attempt_drm_async_flip(
-            false,
-            false,
-            false,
-            true,
-            false,
-            Transform::Normal,
-            false,
-            false,
-            false,
-            true,
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            allow_async_flip: false,
+            ..base
+        }));
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            first_frame: true,
+            ..base
+        }));
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            commit_pending: true,
+            ..base
+        }));
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            surface_is_active: false,
+            ..base
+        }));
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            vrr_enabled: true,
+            ..base
+        }));
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            primary_kms_transform: Transform::_90,
+            ..base
+        }));
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            has_new_overlays: true,
+            ..base
+        }));
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            has_active_overlays: true,
+            ..base
+        }));
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            cursor_has_pending_atomic_update: true,
+            ..base
+        }));
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            driver_supports_async_flip: false,
+            ..base
+        }));
+        // Transition from compositing -> Direct Scanout must flip synchronously first.
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            last_frame_direct_scanout: false,
+            ..base
+        }));
+        // Modifier/format transition must flip synchronously first.
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            last_direct_scanout_format: Some(tiled_xrgb),
+            ..base
+        }));
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            last_direct_scanout_format: None,
+            ..base
+        }));
+        // Previously rejected modifier stays on synchronized flips until reset.
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            format_rejected_for_async_flip: true,
+            ..base
+        }));
+
+        // Rejection backoff classification: EBUSY (16) / ResourceBusy / WouldBlock are transient,
+        // while EINVAL (22) / Unsupported blacklist the modifier until reset.
+        assert!(!should_blacklist_async_flip_format(
+            &io::Error::from_raw_os_error(16)
         ));
-        assert!(!can_attempt_drm_async_flip(
-            true,
-            true,
-            false,
-            true,
-            false,
-            Transform::Normal,
-            false,
-            false,
-            false,
-            true,
+        assert!(!should_blacklist_async_flip_format(&io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "busy"
+        )));
+        assert!(!should_blacklist_async_flip_format(&io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "would block"
+        )));
+        assert!(should_blacklist_async_flip_format(
+            &io::Error::from_raw_os_error(22)
         ));
-        assert!(!can_attempt_drm_async_flip(
-            true,
-            false,
-            true,
-            true,
-            false,
-            Transform::Normal,
-            false,
-            false,
-            false,
-            true,
-        ));
-        assert!(!can_attempt_drm_async_flip(
-            true,
-            false,
-            false,
-            false,
-            false,
-            Transform::Normal,
-            false,
-            false,
-            false,
-            true,
-        ));
-        assert!(!can_attempt_drm_async_flip(
-            true,
-            false,
-            false,
-            true,
-            true,
-            Transform::Normal,
-            false,
-            false,
-            false,
-            true,
-        ));
-        assert!(!can_attempt_drm_async_flip(
-            true,
-            false,
-            false,
-            true,
-            false,
-            Transform::_90,
-            false,
-            false,
-            false,
-            true,
-        ));
-        assert!(!can_attempt_drm_async_flip(
-            true,
-            false,
-            false,
-            true,
-            false,
-            Transform::Normal,
-            true,
-            false,
-            false,
-            true,
-        ));
-        assert!(!can_attempt_drm_async_flip(
-            true,
-            false,
-            false,
-            true,
-            false,
-            Transform::Normal,
-            false,
-            true,
-            false,
-            true,
-        ));
-        assert!(!can_attempt_drm_async_flip(
-            true,
-            false,
-            false,
-            true,
-            false,
-            Transform::Normal,
-            false,
-            false,
-            true,
-            true,
-        ));
-        assert!(!can_attempt_drm_async_flip(
-            true,
-            false,
-            false,
-            true,
-            false,
-            Transform::Normal,
-            false,
-            false,
-            false,
-            false,
-        ));
+        assert!(should_blacklist_async_flip_format(&io::Error::new(
+            io::ErrorKind::Unsupported,
+            "missing FB_ID"
+        )));
+
+        // Atomic devices without DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP must NOT report async capability
+        // merely because legacy DRM_CAP_ASYNC_PAGE_FLIP is advertised.
+        let legacy_only_caps = DrmAsyncFlipCaps {
+            atomic_async_flip: false,
+            legacy_async_flip: true,
+        };
+        assert!(!legacy_only_caps.supports_for_surface(false));
+        assert!(legacy_only_caps.supports_for_surface(true));
+        let atomic_only_caps = DrmAsyncFlipCaps {
+            atomic_async_flip: true,
+            legacy_async_flip: false,
+        };
+        assert!(atomic_only_caps.supports_for_surface(false));
+        assert!(!atomic_only_caps.supports_for_surface(true));
     }
 
     struct SyntheticXcursorFrame {

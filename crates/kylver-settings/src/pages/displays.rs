@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_protocol::ipc::{OutputModeSummary, OutputSummary, VrrMode};
+use kylver_protocol::ipc::{OutputModeSummary, OutputSummary, TearingPolicy, VrrMode};
 use rune::{Color, El, Tx, col, el, row, text};
 
 use crate::controls::{
@@ -22,7 +22,7 @@ use crate::host::NightLightSettings;
 use crate::state::{DisplayRevertPending, SettingsState};
 
 /// Searchable keywords for global settings search across the Displays & Color page.
-pub const SEARCH_KEYWORDS: &str = "displays display monitors monitor arrangement position align snap left right top center resolution refresh rate hz high refresh 120hz 144hz 240hz vrr variable refresh rate adaptive sync freesync gsync scale scaling rotation transform orientation mirror duplicate brightness backlight ddc internal external night light color temperature kelvin warm amber schedule sunset sunrise custom manual ctm";
+pub const SEARCH_KEYWORDS: &str = "displays display monitors monitor arrangement position align snap left right top center resolution refresh rate hz high refresh 120hz 144hz 240hz vrr variable refresh rate adaptive sync freesync gsync scale scaling rotation transform orientation mirror duplicate tearing screen tearing async page flip vsync low latency gaming brightness backlight ddc internal external night light color temperature kelvin warm amber schedule sunset sunrise custom manual ctm";
 
 /// Quick-pick fractional scale presets (`scale_120`, label) shown above the fine-grained scale
 /// slider.
@@ -898,6 +898,12 @@ fn selected_display_section(
                 format!("Mirror of {target}"),
                 BadgeTone::Accent,
             ));
+        } else if selected.async_flip_capable && selected.tearing != TearingPolicy::Off {
+            badges = badges.child(badge_pill(
+                look,
+                format!("Tearing: {}", selected.tearing.label()),
+                BadgeTone::Accent,
+            ));
         }
 
         let mut header = col()
@@ -1371,6 +1377,63 @@ fn selected_display_section(
             look,
             RowSpec::new("displays-mirror", "Mirror display", desc).disabled(!can_mirror),
             picker,
+        )));
+    }
+
+    if matches(
+        "displays display monitor tearing screen tearing async page flip vsync low latency gaming fullscreen always",
+    ) {
+        let is_mirrored = selected
+            .mirror_of
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let supported = selected.async_flip_capable;
+        let disabled = !selected.enabled || is_mirrored || !supported;
+        let desc = if !supported {
+            "Unavailable on this driver or display backend (requires DRM async page-flip capability)."
+        } else if !selected.enabled {
+            "Enable this display to configure asynchronous page flips."
+        } else if is_mirrored {
+            "Asynchronous page flips are unavailable while mirroring another display."
+        } else {
+            "Allow immediate fullscreen Direct Scanout page flips to reduce latency (Off: VSync, Fullscreen: apps requesting tearing, Always: force fullscreen tearing)."
+        };
+
+        let control = if !supported {
+            badge_pill(look, "Unsupported", BadgeTone::Muted)
+        } else if disabled {
+            let labels: Vec<&str> = TearingPolicy::ALL.iter().map(|p| p.label()).collect();
+            let active_idx = TearingPolicy::ALL
+                .iter()
+                .position(|&p| p == selected.tearing);
+            disabled_segmented_preview(look, &labels, active_idx)
+        } else {
+            let conn = selected.name.clone();
+            let choices: Vec<OwnedSegmentChoice> = TearingPolicy::ALL
+                .iter()
+                .map(|&policy| {
+                    let target_conn = conn.clone();
+                    (
+                        policy.label().to_owned(),
+                        selected.tearing == policy,
+                        Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                            s.update_display_draft(&target_conn, |out| out.tearing = policy);
+                        }) as PickHandler,
+                    )
+                })
+                .collect();
+            segmented_toggles_owned(
+                look,
+                &format!("displays-tearing-{}", selected.name),
+                choices,
+            )
+        };
+
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new("displays-tearing", "Screen tearing", desc).disabled(disabled),
+            control,
         )));
     }
 
@@ -1982,6 +2045,8 @@ mod tests {
             vrr: VrrMode::Off,
             vrr_capable: false,
             vrr_active: false,
+            tearing: TearingPolicy::Off,
+            async_flip_capable: false,
         }
     }
 
@@ -2151,6 +2216,9 @@ mod tests {
             "arrangement",
             "backlight",
             "schedule",
+            "tearing",
+            "async page flip",
+            "vsync",
         ] {
             assert!(
                 matches_search(&state, query),
@@ -2546,5 +2614,89 @@ mod tests {
                 .find("settings-choice-displays-refresh-rate-DP-1-toggle")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn headless_cpu_runtime_renders_and_applies_screen_tearing_for_capable_and_unsupported_outputs()
+    {
+        // 1. Default eDP-1 fixture (`async_flip_capable = false`) renders the tearing row in its
+        //    clean unsupported state without interactive segmented buttons or live-only warnings.
+        let host = Arc::new(InMemorySettingsHost::new());
+        let host_dyn: Arc<dyn KylverSettingsHost> =
+            Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
+        let mut state = SettingsState::new(host_dyn, SettingsPage::Displays);
+        state.select_display("eDP-1");
+        assert!(
+            !state
+                .selected_display_draft()
+                .expect("eDP-1 selected")
+                .async_flip_capable
+        );
+
+        let mut rt =
+            CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+                .expect("create displays tearing runtime");
+        let meta = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("render unsupported tearing state")
+            .expect("initial frame commits");
+        assert!(meta.instance_count > 20);
+        assert!(
+            rt.runtime().live_only_warnings().is_empty(),
+            "unexpected live_only_warnings on unsupported tearing output: {:?}",
+            rt.runtime().live_only_warnings()
+        );
+        assert!(rt.runtime().find("settings-row-displays-tearing").is_some());
+        assert!(
+            rt.runtime().find("displays-tearing-eDP-1-0").is_none(),
+            "unsupported output must not expose interactive tearing toggle buttons"
+        );
+
+        // 2. Switching to DP-1 (`async_flip_capable = true`) renders all three segmented options
+        //    (Off / Fullscreen / Always), applies cleanly, and preserves zero live_only_warnings.
+        let _ = rt.update_state(|s, _| {
+            s.select_display("DP-1");
+            true
+        });
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("render capable tearing state");
+        assert!(
+            rt.runtime().live_only_warnings().is_empty(),
+            "unexpected live_only_warnings on capable tearing output: {:?}",
+            rt.runtime().live_only_warnings()
+        );
+        for idx in 0..3 {
+            assert!(
+                rt.runtime()
+                    .find(&format!("displays-tearing-DP-1-{idx}"))
+                    .is_some(),
+                "expected tearing segmented option {idx} on capable output DP-1"
+            );
+        }
+
+        // Stage Fullscreen tearing -> apply -> confirm -> verify persisted in host.
+        let _ = rt.update_state(|s, _| {
+            s.update_display_draft("DP-1", |out| out.tearing = TearingPolicy::Fullscreen);
+            assert!(s.display_draft_has_changes());
+            s.apply_display_draft();
+            s.keep_display_changes();
+            true
+        });
+        let _ = rt
+            .step_frame(0.032, PanelGlassSpec::default())
+            .expect("render active fullscreen tearing badge");
+        assert!(
+            rt.runtime().live_only_warnings().is_empty(),
+            "unexpected live_only_warnings after applying tearing policy: {:?}",
+            rt.runtime().live_only_warnings()
+        );
+        let applied = host
+            .load_displays()
+            .outputs
+            .into_iter()
+            .find(|o| o.name == "DP-1")
+            .expect("DP-1 after applying tearing");
+        assert_eq!(applied.tearing, TearingPolicy::Fullscreen);
     }
 }

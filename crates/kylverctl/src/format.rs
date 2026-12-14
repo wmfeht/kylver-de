@@ -554,11 +554,18 @@ fn format_monitor_list(message: Option<&str>, data: Option<&Value>) -> String {
                 format!("{:.2}x", f64::from(out.scale_120) / 120.0),
                 format!("{}°", u16::from(out.transform % 4) * 90),
                 format!("{},{}", out.x, out.y),
+                if out.async_flip_capable {
+                    out.tearing.as_str().to_owned()
+                } else {
+                    format!("{} (unsupported)", out.tearing.as_str())
+                },
             ]
         })
         .collect();
     format_table(
-        &["", "NAME", "MODE", "REFRESH", "SCALE", "ROT", "POS"],
+        &[
+            "", "NAME", "MODE", "REFRESH", "SCALE", "ROT", "POS", "TEARING",
+        ],
         &rows,
     )
 }
@@ -568,8 +575,13 @@ fn format_monitor_get(message: Option<&str>, data: Option<&Value>) -> String {
     else {
         return fallback_text(message, data, "No monitor found.");
     };
+    let tearing_desc = if out.async_flip_capable {
+        out.tearing.as_str().to_owned()
+    } else {
+        format!("{} (unsupported)", out.tearing.as_str())
+    };
     format!(
-        "Monitor: {} ({}x{} @ {:.2} Hz, scale {:.2}x, rot {}°, pos {},{}, {} modes)",
+        "Monitor: {} ({}x{} @ {:.2} Hz, scale {:.2}x, rot {}°, pos {},{}, tearing {}, {} modes)",
         out.name,
         out.width,
         out.height,
@@ -578,6 +590,7 @@ fn format_monitor_get(message: Option<&str>, data: Option<&Value>) -> String {
         u16::from(out.transform % 4) * 90,
         out.x,
         out.y,
+        tearing_desc,
         out.available_modes.len(),
     )
 }
@@ -3274,5 +3287,71 @@ mod tests {
             skipped_human,
             "Nothing to revert for kylver.zed (status: skipped)."
         );
+    }
+
+    #[test]
+    fn monitor_list_and_get_format_tearing_policy_and_capability() {
+        let capable = OutputSummary {
+            name: "DP-1".to_owned(),
+            width: 2560,
+            height: 1440,
+            refresh_mhz: 144_000,
+            scale_120: 120,
+            focused: true,
+            tearing: kylver_protocol::ipc::TearingPolicy::Fullscreen,
+            async_flip_capable: true,
+            ..OutputSummary::default()
+        };
+        let unsupported = OutputSummary {
+            name: "eDP-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            tearing: kylver_protocol::ipc::TearingPolicy::Off,
+            async_flip_capable: false,
+            ..OutputSummary::default()
+        };
+
+        let list_out = format_response(
+            &ControlRequest::Monitor {
+                command: MonitorCommand::List,
+            },
+            &ControlResponse::ok_data(
+                "ok",
+                serde_json::to_value(vec![capable.clone(), unsupported.clone()])
+                    .expect("serialize outputs"),
+            ),
+            false,
+        )
+        .expect("format monitor list");
+        assert!(list_out.contains("TEARING"));
+        assert!(list_out.contains("fullscreen"));
+        assert!(list_out.contains("off (unsupported)"));
+
+        let get_capable = format_response(
+            &ControlRequest::Monitor {
+                command: MonitorCommand::Get {
+                    name: Some("DP-1".to_owned()),
+                },
+            },
+            &ControlResponse::ok_data("ok", serde_json::to_value(&capable).expect("ser")),
+            false,
+        )
+        .expect("format monitor get capable");
+        assert!(get_capable.contains("tearing fullscreen"));
+        assert!(!get_capable.contains("(unsupported)"));
+
+        let get_unsupported = format_response(
+            &ControlRequest::Monitor {
+                command: MonitorCommand::Get {
+                    name: Some("eDP-1".to_owned()),
+                },
+            },
+            &ControlResponse::ok_data("ok", serde_json::to_value(&unsupported).expect("ser")),
+            false,
+        )
+        .expect("format monitor get unsupported");
+        assert!(get_unsupported.contains("tearing off (unsupported)"));
     }
 }

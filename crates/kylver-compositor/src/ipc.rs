@@ -1775,6 +1775,7 @@ fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> C
             mirror_of,
             enabled,
             vrr,
+            tearing,
         } => match state.apply_monitor_set(
             &name,
             width,
@@ -1787,11 +1788,12 @@ fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> C
             mirror_of,
             enabled,
             vrr,
+            tearing,
         ) {
             Ok(updated) => match serde_json::to_value(&updated) {
                 Ok(data) => ControlResponse::ok_data(
                     format!(
-                        "Monitor {} set to {}x{}@{:.2}Hz (scale {:.2}x, rot {}°, {}, vrr {})",
+                        "Monitor {} set to {}x{}@{:.2}Hz (scale {:.2}x, rot {}°, {}, vrr {}, tearing {})",
                         updated.name,
                         updated.width,
                         updated.height,
@@ -1804,6 +1806,7 @@ fn handle_monitor_command(state: &mut KylverState, command: MonitorCommand) -> C
                             "disabled"
                         },
                         updated.vrr,
+                        updated.tearing.as_str(),
                     ),
                     data,
                 ),

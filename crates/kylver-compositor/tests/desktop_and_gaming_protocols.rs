@@ -1362,7 +1362,39 @@ fn wp_presentation_time_tearing_control_and_content_type_wire_round_trips() {
     );
     assert!(surface_wants_async_flip(&server_surface));
 
-    // Destroy + commit reverts cleanly to Vsync, and re-attaching succeeds.
+    // Explicit `set_presentation_hint(Vsync)` is also double-buffered and reverts on commit.
+    tc1.set_presentation_hint(wp_tearing_control_v1::PresentationHint::Vsync);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert!(
+        surface_wants_async_flip(&server_surface),
+        "reverting to Vsync must stay double-buffered until wl_surface::commit"
+    );
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        surface_presentation_hint(&server_surface),
+        server_tearing::PresentationHint::Vsync
+    );
+    assert!(!surface_wants_async_flip(&server_surface));
+
+    // Re-enable Async, then destroy + commit reverts cleanly to Vsync, and re-attaching succeeds.
+    tc1.set_presentation_hint(wp_tearing_control_v1::PresentationHint::Async);
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert!(surface_wants_async_flip(&server_surface));
+
     tc1.destroy();
     surf.commit();
     pump_desktop(
