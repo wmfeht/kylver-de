@@ -369,6 +369,57 @@ impl BarLayoutConfig {
         true
     }
 
+    /// Moves an existing `widget_id` to `target_zone` at insertion slot `target_slot` (`0..=len`
+    /// in the target zone's pre-move ordering, clamped to bounds).
+    ///
+    /// - Within the same zone, dropping on the item's own slot (`source_idx`) or the immediately
+    ///   following slot (`source_idx + 1`) is a no-op returning `false`; dropping at a later slot
+    ///   adjusts cleanly for removing the source entry.
+    /// - Across different zones (including empty target zones), removes `widget_id` from its
+    ///   source zone and inserts it at `target_slot.min(target_len)` in `target_zone`.
+    /// - Returns `false` if `widget_id` is blank or not currently placed in any zone.
+    pub fn move_to_zone_at(
+        &mut self,
+        widget_id: &str,
+        target_zone: BarZone,
+        target_slot: usize,
+    ) -> bool {
+        let needle = widget_id.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let Some(source_zone) = self.contains(needle) else {
+            return false;
+        };
+        if source_zone == target_zone {
+            let list = self.zone_mut(source_zone);
+            let Some(source_idx) = list.iter().position(|id| id == needle) else {
+                return false;
+            };
+            let clamped_slot = target_slot.min(list.len());
+            if clamped_slot == source_idx || clamped_slot == source_idx + 1 {
+                return false;
+            }
+            let insert_idx = if clamped_slot > source_idx {
+                clamped_slot - 1
+            } else {
+                clamped_slot
+            };
+            let item = list.remove(source_idx);
+            list.insert(insert_idx, item);
+            true
+        } else {
+            let id = needle.to_owned();
+            if !self.remove_from_zone(source_zone, &id) {
+                return false;
+            }
+            let list = self.zone_mut(target_zone);
+            let insert_idx = target_slot.min(list.len());
+            list.insert(insert_idx, id);
+            true
+        }
+    }
+
     /// Returns a normalized copy with whitespace trimmed, empty IDs dropped, and duplicate widget
     /// IDs deduplicated across all five zones in [`BarZone::ALL`] order.
     #[must_use]
@@ -1765,6 +1816,53 @@ display_output = "   "
 
         assert!(layout.remove_from_zone(BarZone::CenterBegin, "kylver.perf"));
         assert_eq!(layout.contains("kylver.perf"), None);
+    }
+
+    #[test]
+    fn bar_layout_config_move_to_zone_at_handles_intra_zone_cross_zone_empty_and_noops() {
+        let mut layout = BarLayoutConfig {
+            left: vec![
+                "w.a".to_owned(),
+                "w.b".to_owned(),
+                "w.c".to_owned(),
+                "w.d".to_owned(),
+            ],
+            center_begin: Vec::new(),
+            center: vec!["w.clock".to_owned()],
+            center_end: Vec::new(),
+            right: vec!["w.tray".to_owned(), "w.power".to_owned()],
+        };
+
+        // Same-zone no-op slots (own index and index + 1) do not mutate ordering.
+        assert!(!layout.move_to_zone_at("w.b", BarZone::Left, 1));
+        assert!(!layout.move_to_zone_at("w.b", BarZone::Left, 2));
+        assert_eq!(layout.zone(BarZone::Left), &["w.a", "w.b", "w.c", "w.d"]);
+
+        // Intra-zone move earlier -> later (slot 3 means between c and d -> index 2 after removal).
+        assert!(layout.move_to_zone_at("w.b", BarZone::Left, 3));
+        assert_eq!(layout.zone(BarZone::Left), &["w.a", "w.c", "w.b", "w.d"]);
+
+        // Intra-zone move earlier -> end (clamped past len).
+        assert!(layout.move_to_zone_at("w.a", BarZone::Left, 99));
+        assert_eq!(layout.zone(BarZone::Left), &["w.c", "w.b", "w.d", "w.a"]);
+
+        // Intra-zone move later -> earlier (slot 0 -> front).
+        assert!(layout.move_to_zone_at("w.a", BarZone::Left, 0));
+        assert_eq!(layout.zone(BarZone::Left), &["w.a", "w.c", "w.b", "w.d"]);
+
+        // Cross-zone drop into an empty zone.
+        assert!(layout.move_to_zone_at("w.c", BarZone::CenterBegin, 0));
+        assert_eq!(layout.zone(BarZone::Left), &["w.a", "w.b", "w.d"]);
+        assert_eq!(layout.zone(BarZone::CenterBegin), &["w.c"]);
+
+        // Cross-zone drop into the middle of another populated zone.
+        assert!(layout.move_to_zone_at("w.c", BarZone::Right, 1));
+        assert!(layout.zone(BarZone::CenterBegin).is_empty());
+        assert_eq!(layout.zone(BarZone::Right), &["w.tray", "w.c", "w.power"]);
+
+        // Unknown and blank IDs return false cleanly.
+        assert!(!layout.move_to_zone_at("w.missing", BarZone::CenterEnd, 0));
+        assert!(!layout.move_to_zone_at("   ", BarZone::CenterEnd, 0));
     }
 
     #[test]

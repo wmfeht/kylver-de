@@ -882,6 +882,14 @@ pub fn dispatch_pointer_button(
     button: PointerButton,
     pressed: bool,
 ) {
+    if button == PointerButton::Secondary
+        && pressed
+        && runtime.inspect_state(|s| s.bar_widget_drag.is_active())
+    {
+        runtime.runtime_mut().cancel_pointer();
+        let _ = runtime.update_state(|state, _| state.cancel_bar_widget_drag());
+        return;
+    }
     runtime.pointer_button(x, y, button, pressed);
     if pressed {
         let _ = runtime.update_state(|state, _| {

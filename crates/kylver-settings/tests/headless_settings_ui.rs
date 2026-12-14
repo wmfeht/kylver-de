@@ -2687,3 +2687,270 @@ fn app_sync_summary_counts_do_not_double_count_force_enabled_undetected_targets(
     assert_eq!(conflicts_after, conflicts_before);
     assert!(active_after + not_detected_after <= state.sync_targets.len());
 }
+
+#[test]
+fn bar_widget_drag_and_drop_headless_pointer_end_to_end() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut state = SettingsState::new(
+        Arc::clone(&host) as Arc<dyn KylverSettingsHost>,
+        SettingsPage::Bar,
+    );
+    state.update_shell_config(|cfg| {
+        cfg.bar.layout = Some(kylver_services::BarLayoutConfig {
+            left: vec!["kylver.workspaces".to_owned(), "kylver.media".to_owned()],
+            center_begin: Vec::new(),
+            center: vec!["kylver.clock".to_owned()],
+            center_end: Vec::new(),
+            right: vec![
+                "kylver.tray".to_owned(),
+                "kylver.audio".to_owned(),
+                "kylver.power".to_owned(),
+            ],
+        });
+    });
+
+    // Tall viewport so placement, behavior, and all 5 bar zone cards are simultaneously visible.
+    let mut rt = CpuPanelRuntime::new(
+        kylver_settings::APP_ID,
+        state,
+        view,
+        (SETTINGS_WIDTH, 2400.0),
+        1.0,
+    )
+    .expect("create tall Bar CpuPanelRuntime");
+    rt.runtime_mut().on_key =
+        Some(|s: &mut SettingsState, ev: &KeyEvent, tx: &mut rune::Tx| s.handle_key(ev, tx));
+
+    // Initial layout frame lays out elements and queues `on_layout_tx`; the follow-up frame drains
+    // those layout callbacks to populate `viewport_rect`, `zone_rects`, and `row_rects`.
+    let _ = step_expect_frame(&mut rt, "bar dnd initial layout frame");
+    if rt.needs_frame() {
+        let _ = step_expect_frame(&mut rt, "bar dnd drain on_layout_tx frame");
+    }
+    assert!(
+        rt.inspect_state(|s| s.bar_widget_drag.viewport_rect.is_some()),
+        "scroll viewport rect must be recorded"
+    );
+    for zone in BarZone::ALL {
+        assert!(
+            rt.inspect_state(|s| {
+                s.bar_widget_drag.zone_rects[kylver_settings::BarWidgetDragState::zone_index(zone)]
+                    .is_some()
+            }),
+            "zone card rect for {zone:?} must be recorded via on_layout_tx"
+        );
+    }
+
+    // 1. Intra-zone drag-and-drop: drag `kylver.tray` (Right[0]) below `kylver.power` (Right[2]).
+    let (start_x, start_y) = rt
+        .runtime()
+        .find("bar-widget-drag-kylver.tray")
+        .expect("tray drag handle");
+    let power_row = rt
+        .inspect_state(|s| s.bar_widget_drag.row_rect(BarZone::Right, "kylver.power"))
+        .expect("power row rect");
+    let drop_x = power_row[0] + 60.0;
+    let drop_y = power_row[1] + power_row[3] - 4.0;
+
+    dispatch_pointer_button(&mut rt, start_x, start_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "bar dnd intra down");
+    rt.pointer_move(drop_x, drop_y);
+    let _ = step_expect_frame(&mut rt, "bar dnd intra move");
+
+    assert!(
+        rt.inspect_state(|s| s.bar_widget_drag.is_dragging()),
+        "pointer drag past threshold must enter active dragging state"
+    );
+    assert!(
+        rt.runtime().find("bar-widget-drag-ghost").is_some(),
+        "floating ghost overlay must render while dragging"
+    );
+    assert!(
+        rt.runtime().find("bar-drop-indicator-bottom").is_some(),
+        "bottom insertion indicator must render when dropping after last row"
+    );
+
+    dispatch_pointer_button(&mut rt, drop_x, drop_y, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "bar dnd intra drop");
+    assert!(!rt.inspect_state(|s| s.bar_widget_drag.is_active()));
+    assert!(rt.runtime().find("bar-widget-drag-ghost").is_none());
+    assert_eq!(
+        host.shell_config()
+            .bar
+            .layout
+            .expect("persisted layout")
+            .zone(BarZone::Right),
+        &[
+            "kylver.audio".to_owned(),
+            "kylver.power".to_owned(),
+            "kylver.tray".to_owned(),
+        ]
+    );
+
+    // 2. Cross-zone drag-and-drop into an EMPTY zone: drag `kylver.media` (Left[1]) into `CenterBegin`.
+    let (m_x, m_y) = rt
+        .runtime()
+        .find("bar-widget-drag-kylver.media")
+        .expect("media drag handle");
+    let (cb_x, cb_y) = rt
+        .runtime()
+        .find("bar-zone-card-center_begin")
+        .expect("empty center_begin card");
+
+    dispatch_pointer_button(&mut rt, m_x, m_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "bar dnd empty down");
+    rt.pointer_move(cb_x, cb_y);
+    let _ = step_expect_frame(&mut rt, "bar dnd empty move");
+    assert!(
+        rt.runtime()
+            .find("bar-zone-empty-drop-center_begin")
+            .is_some(),
+        "hovered empty zone must render highlighted empty-drop target cue"
+    );
+    dispatch_pointer_button(&mut rt, cb_x, cb_y, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "bar dnd empty drop");
+
+    let after_empty_drop = host
+        .shell_config()
+        .bar
+        .layout
+        .expect("persisted layout after empty zone drop");
+    assert_eq!(
+        after_empty_drop.zone(BarZone::Left),
+        &["kylver.workspaces".to_owned()]
+    );
+    assert_eq!(
+        after_empty_drop.zone(BarZone::CenterBegin),
+        &["kylver.media".to_owned()]
+    );
+
+    // 3. Escape key cancels an active drag cleanly without closing Settings or changing layout.
+    let (c_x, c_y) = rt
+        .runtime()
+        .find("bar-widget-drag-kylver.clock")
+        .expect("clock drag handle");
+    let (ce_x, ce_y) = rt
+        .runtime()
+        .find("bar-zone-card-center_end")
+        .expect("center_end card");
+
+    dispatch_pointer_button(&mut rt, c_x, c_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "bar dnd esc down");
+    rt.pointer_move(ce_x, ce_y);
+    let _ = step_expect_frame(&mut rt, "bar dnd esc move");
+    assert!(rt.inspect_state(|s| s.bar_widget_drag.is_dragging()));
+
+    let _ = rt.key_event(
+        KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        },
+        true,
+        false,
+    );
+    let _ = step_expect_frame(&mut rt, "bar dnd esc cancel");
+    assert!(!rt.inspect_state(|s| s.bar_widget_drag.is_active()));
+    assert!(
+        !rt.inspect_state(|s| s.should_close),
+        "Escape during drag must not close Settings"
+    );
+    // Releasing mouse after Escape cancel must remain a no-op.
+    dispatch_pointer_button(&mut rt, ce_x, ce_y, PointerButton::Primary, false);
+    if let Ok(Some(commit)) = rt.step_frame(0.016, PanelGlassSpec::default()) {
+        rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    }
+    assert_eq!(
+        host.shell_config().bar.layout.expect("layout after esc"),
+        after_empty_drop
+    );
+
+    // 4. Right-click cancels an active drag cleanly without mutating layout.
+    let (c_x, c_y) = rt
+        .runtime()
+        .find("bar-widget-drag-kylver.clock")
+        .expect("clock drag handle before rclick");
+    let (ce_x, ce_y) = rt
+        .runtime()
+        .find("bar-zone-card-center_end")
+        .expect("center_end card before rclick");
+    dispatch_pointer_button(&mut rt, c_x, c_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "bar dnd rclick down");
+    assert!(rt.inspect_state(|s| s.bar_widget_drag.is_active()));
+    rt.pointer_move(ce_x, ce_y);
+    let _ = step_expect_frame(&mut rt, "bar dnd rclick move");
+    assert!(rt.inspect_state(|s| s.bar_widget_drag.is_dragging()));
+    dispatch_pointer_button(&mut rt, ce_x, ce_y, PointerButton::Secondary, true);
+    let _ = step_expect_frame(&mut rt, "bar dnd rclick cancel");
+    assert!(!rt.inspect_state(|s| s.bar_widget_drag.is_active()));
+    dispatch_pointer_button(&mut rt, ce_x, ce_y, PointerButton::Primary, false);
+    if let Ok(Some(commit)) = rt.step_frame(0.016, PanelGlassSpec::default()) {
+        rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    }
+    assert_eq!(
+        host.shell_config().bar.layout.expect("layout after rclick"),
+        after_empty_drop
+    );
+
+    // 5. Releasing outside any valid drop zone (over left navigation rail at x = 80.0) cancels cleanly.
+    let (c_x, c_y) = rt
+        .runtime()
+        .find("bar-widget-drag-kylver.clock")
+        .expect("clock drag handle before invalid drop");
+    dispatch_pointer_button(&mut rt, c_x, c_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "bar dnd invalid down");
+    rt.pointer_move(80.0, 200.0);
+    let _ = step_expect_frame(&mut rt, "bar dnd invalid move");
+    assert!(rt.inspect_state(|s| s.bar_widget_drag.is_dragging()));
+    assert!(
+        rt.inspect_state(|s| {
+            s.bar_widget_drag
+                .active
+                .as_ref()
+                .and_then(|a| a.drop_target)
+                .is_none()
+        }),
+        "pointer over left rail must not match any bar zone"
+    );
+    dispatch_pointer_button(&mut rt, 80.0, 200.0, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "bar dnd invalid release");
+    assert!(!rt.inspect_state(|s| s.bar_widget_drag.is_active()));
+    assert_eq!(
+        host.shell_config()
+            .bar
+            .layout
+            .expect("layout after invalid drop"),
+        after_empty_drop
+    );
+
+    // 6. Accessible fallback buttons (down button on Right[0] `kylver.audio`) still click cleanly
+    //    without triggering drag-and-drop.
+    let (bx, by) = rt
+        .runtime()
+        .find("bar-zone-right-0-down")
+        .expect("right-0 down button");
+    dispatch_pointer_button(&mut rt, bx, by, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "bar fallback btn down");
+    assert!(
+        !rt.inspect_state(|s| s.bar_widget_drag.is_active()),
+        "clicking fallback button must not start widget drag"
+    );
+    dispatch_pointer_button(&mut rt, bx, by, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "bar fallback btn up");
+    assert_eq!(
+        host.shell_config()
+            .bar
+            .layout
+            .expect("layout after fallback button")
+            .zone(BarZone::Right),
+        &[
+            "kylver.power".to_owned(),
+            "kylver.audio".to_owned(),
+            "kylver.tray".to_owned(),
+        ]
+    );
+    assert!(
+        rt.runtime().live_only_warnings().is_empty(),
+        "on_layout_tx live_only must produce zero stale-view warnings: {:?}",
+        rt.runtime().live_only_warnings()
+    );
+}

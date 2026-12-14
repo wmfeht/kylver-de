@@ -287,6 +287,8 @@ define_icons! {
     CornerDownRight = "corner-down-right" => lucide_svg!(r#"<polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/>"#),
     /// Overflow horizontal ellipsis.
     MoreHorizontal = "more-horizontal" => lucide_svg!(r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#),
+    /// Vertical 6-dot drag handle grip.
+    GripVertical = "grip-vertical" => lucide_svg!(r#"<circle cx="9" cy="12" r="1"/><circle cx="9" cy="5" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="19" r="1"/>"#),
 
     // Compositor workspace layout icons
     /// Master-stack tiling layout (one primary column on left, stacked column on right).
@@ -672,11 +674,17 @@ mod tests {
             (IconName::Plus, "plus"),
             (IconName::Close, "close"),
             (IconName::FileCode, "file-code"),
+            (IconName::GripVertical, "grip-vertical"),
         ];
         for (variant, id) in expected {
             assert_eq!(variant.id(), id);
             assert_eq!(IconName::from_id(id), Some(variant));
         }
+        let grip_cov = rune::text::icon_coverage(icon(IconName::GripVertical), 24);
+        assert!(
+            grip_cov.iter().any(|&px| px > 0),
+            "grip-vertical icon must rasterize non-empty coverage"
+        );
     }
 
     #[test]
