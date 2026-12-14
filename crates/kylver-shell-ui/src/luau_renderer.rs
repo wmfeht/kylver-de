@@ -48,14 +48,14 @@ use crate::bar::status_bar::{StatusBarActionSink, StatusBarState};
 
 /// Default maximum decoded images cached in a [`ScaledImagePool`].
 pub const DEFAULT_IMAGE_POOL_CAPACITY: usize = 48;
-/// Upper bound on decoded source image file size (16 MiB).
-const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Upper bound on decoded source image file size (64 MiB — accommodates lossless 4K/5K/8K PNGs).
+const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound on requested/output decode width/height in pixels.
 const MAX_DECODE_DIMENSION: u32 = 1024;
-/// Upper bound on input image dimensions accepted by the decoder before downscaling.
-const MAX_DECODE_SOURCE_DIMENSION: u32 = 4096;
-/// Upper bound on memory allocated during a single image decode (64 MiB).
-const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound on input image dimensions accepted by the decoder before downscaling (8K).
+const MAX_DECODE_SOURCE_DIMENSION: u32 = 8192;
+/// Upper bound on memory allocated during a single image decode (256 MiB — accommodates 8K RGBA).
+const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 /// Default pixel threshold per discrete wheel step in [`WheelAccumulator`].
 ///
 /// A single standard Wayland mouse wheel detent delivers `15.0` logical pixels (`v120 = 120`),
@@ -272,15 +272,30 @@ pub struct CachedPixels {
     pub height: u32,
     /// Raw RGBA8 bytes (`width * height * 4`).
     pub rgba: Arc<[u8]>,
+    /// Stable Rune [`Pixels`] handle sharing `rgba` with zero per-frame copy or atlas churn.
+    pixels: Pixels,
 }
 
 impl CachedPixels {
-    /// Builds a Rune [`Pixels`] handle populated with this cached RGBA8 image.
+    /// Constructs a [`CachedPixels`] backed by a shared zero-copy Rune [`Pixels`] handle.
+    #[must_use]
+    pub fn new(width: u32, height: u32, rgba: Arc<[u8]>) -> Self {
+        let pixels = Pixels::from_shared(width, height, Arc::clone(&rgba));
+        Self {
+            width,
+            height,
+            rgba,
+            pixels,
+        }
+    }
+
+    /// Returns a cheap clone of the cached Rune [`Pixels`] handle populated with this RGBA8 image.
+    ///
+    /// Keeping a stable [`Pixels`] identity across frames lets Rune's `ImageAtlas` keep the
+    /// uploaded slot resident without copying or re-uploading pixels on every animation frame.
     #[must_use]
     pub fn to_rune_pixels(&self) -> Pixels {
-        let px = Pixels::new();
-        px.set(self.width, self.height, self.rgba.to_vec());
-        px
+        self.pixels.clone()
     }
 }
 
@@ -459,20 +474,50 @@ impl ImagePoolInner {
 }
 
 fn decode_raster_file(path: &Path, target_w: u32, target_h: u32) -> Option<CachedPixels> {
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            tracing::debug!(path = %path.display(), error = %err, "raster image stat failed");
+            return None;
+        }
+    };
     if !meta.is_file() || meta.len() > MAX_IMAGE_FILE_BYTES {
+        tracing::warn!(
+            path = %path.display(),
+            bytes = meta.len(),
+            max_bytes = MAX_IMAGE_FILE_BYTES,
+            "skipping raster image outside size limits"
+        );
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "failed to read raster image");
+            return None;
+        }
+    };
+    let mut reader = match image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "failed to probe raster image format");
+            return None;
+        }
+    };
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_SOURCE_DIMENSION);
     limits.max_image_height = Some(MAX_DECODE_SOURCE_DIMENSION);
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
     reader.limits(limits);
-    let dyn_img = reader.decode().ok()?;
+    let dyn_img = match reader.decode() {
+        Ok(img) => img,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "failed to decode raster image");
+            return None;
+        }
+    };
     let (src_w, src_h) = (dyn_img.width(), dyn_img.height());
     if src_w == 0 || src_h == 0 {
         return None;
@@ -494,11 +539,7 @@ fn decode_raster_file(path: &Path, target_w: u32, target_h: u32) -> Option<Cache
     };
     let rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
-    Some(CachedPixels {
-        width: w,
-        height: h,
-        rgba: Arc::from(rgba.into_raw()),
-    })
+    Some(CachedPixels::new(w, h, Arc::from(rgba.into_raw())))
 }
 
 /// Creates a shared bounded [`ScaledImagePool`] with `capacity`.
@@ -3818,11 +3859,7 @@ mod tests {
     #[test]
     fn scaled_image_pool_enforces_lru_eviction() {
         let pool = ScaledImagePool::new(2);
-        let img = CachedPixels {
-            width: 2,
-            height: 2,
-            rgba: Arc::from(vec![255u8; 16]),
-        };
+        let img = CachedPixels::new(2, 2, Arc::from(vec![255u8; 16]));
         pool.insert_ready("a.png", 16, 16, img.clone());
         pool.insert_ready("b.png", 16, 16, img.clone());
         assert_eq!(pool.len(), 2);

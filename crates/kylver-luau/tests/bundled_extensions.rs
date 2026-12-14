@@ -838,6 +838,7 @@ fn extract_id_param(params: &Value, keys: &[&str]) -> Option<String> {
 #[derive(Default)]
 struct RealisticMockHostBridge {
     state: Mutex<MockHostState>,
+    fail_timers: std::sync::atomic::AtomicBool,
 }
 
 impl RealisticMockHostBridge {
@@ -847,6 +848,15 @@ impl RealisticMockHostBridge {
 }
 
 impl HostBridge for RealisticMockHostBridge {
+    fn timer_schedule(&self, _ext_id: &str, _spec: kylver_luau::TimerSpec) -> HostResult<String> {
+        if self.fail_timers.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(HostError::OperationFailed(
+                "timer quota exhausted".to_owned(),
+            ));
+        }
+        Err(HostError::Unsupported("timer_schedule".to_owned()))
+    }
+
     fn config_get(&self, ext_id: &str) -> HostResult<Value> {
         let s = self.lock_state();
         Ok(s.configs.get(ext_id).cloned().unwrap_or_else(|| json!({})))
@@ -2610,6 +2620,70 @@ fn wallpaper_picker_modal_renders_carousel_and_applies_selection() {
         }),
         "Enter must close modal; ui_commands={:?}",
         state.ui_commands
+    );
+}
+
+#[test]
+fn wallpaper_picker_timer_failure_activates_immediate_direct_fallback() {
+    fn collect_image_sources<'a>(node: &'a ViewNode, out: &mut Vec<&'a str>) {
+        match node {
+            ViewNode::Image { source, .. } => out.push(source.as_str()),
+            ViewNode::Box { children, .. }
+            | ViewNode::Row { children, .. }
+            | ViewNode::Col { children, .. }
+            | ViewNode::Stack { children, .. }
+            | ViewNode::Scroll { children, .. } => {
+                for child in children {
+                    collect_image_sources(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let bridge = Arc::new(RealisticMockHostBridge::default());
+    bridge
+        .fail_timers
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::clone(&bridge) as Arc<dyn HostBridge>,
+        Some(bundled_extensions_dir()),
+        None,
+    );
+    let load_errors = mgr.discover_and_load();
+    assert!(
+        load_errors.is_empty(),
+        "bundled extensions must load cleanly: {load_errors:?}"
+    );
+
+    let modal_ctx = ModalCtx {
+        monitor_name: "DP-1".to_owned(),
+        monitor_width: 1920,
+        monitor_height: 1080,
+        scale: 1.0,
+        font_scale: 1.0,
+        corner_radius: 8.0,
+        reduce_motion: false,
+        is_light: false,
+        args: json!({}),
+        open_generation: 1,
+    };
+
+    // Must not throw `attempt to call a nil value` when `shell.timer.after_ms` fails on open,
+    // and must immediately enable direct image fallback for the >1 MiB unthumbnailed wallpaper.
+    let open = mgr
+        .on_modal_open("kylver.wallpaper-picker", json!({}), &modal_ctx)
+        .expect("wallpaper picker on_open must succeed even when timer scheduling fails");
+    assert!(!open.cancel);
+
+    let modal_tree = mgr
+        .render_modal("kylver.wallpaper-picker", &modal_ctx)
+        .expect("wallpaper picker render_modal");
+    let mut sources = Vec::new();
+    collect_image_sources(&modal_tree, &mut sources);
+    assert!(
+        sources.contains(&"/home/tester/.config/kylver/wallpapers/02-ridge.webp"),
+        "timer-failure fallback must immediately render >1 MiB wallpaper directly, got sources={sources:?}"
     );
 }
 

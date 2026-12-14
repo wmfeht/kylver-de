@@ -23,6 +23,7 @@ use crate::atlas_mirror::MirrorAtlas;
 use crate::device::VulkanHostContext;
 use crate::dmabuf_bridge::{ExportedDmabuf, PanelRenderOutput, PanelRenderTarget};
 use crate::error::GpuError;
+use crate::image_atlas_mirror::MirrorImageAtlas;
 
 // Compile-time ABI guard: the `memfd` ring wire format packs 128-byte `rune::render::Instance`
 // records directly with zero per-field marshaling.
@@ -217,6 +218,7 @@ pub struct MemfdPanelSurface {
     clear_color: [f32; 4],
     ring: Option<ShmRingReader>,
     atlas: MirrorAtlas,
+    image_atlas: MirrorImageAtlas,
     renderer: Option<Renderer>,
     target: PanelBackingTarget,
     target_generation: u64,
@@ -241,6 +243,7 @@ impl fmt::Debug for MemfdPanelSurface {
             .field("has_ring", &self.ring.is_some())
             .field("has_renderer", &self.renderer.is_some())
             .field("atlas", &self.atlas)
+            .field("image_atlas", &self.image_atlas)
             .field("target", &self.target)
             .field("target_generation", &self.target_generation)
             .field("last_frame_seq", &self.last_frame_seq)
@@ -702,6 +705,7 @@ impl MemfdPanelHost {
             clear_color: [0.0, 0.0, 0.0, 0.0],
             ring: None,
             atlas: MirrorAtlas::new(),
+            image_atlas: MirrorImageAtlas::new(),
             renderer: None,
             target,
             target_generation: next_generation,
@@ -768,6 +772,7 @@ impl MemfdPanelHost {
             .ok_or(GpuError::PanelNotFound(id))?;
         panel.ring = Some(reader);
         panel.atlas.reset();
+        panel.image_atlas.reset();
         panel.last_frame_seq = None;
         panel.pending_commit = None;
         panel.needs_rerender = true;
@@ -1061,6 +1066,7 @@ impl MemfdPanelHost {
                 panel.target = target;
                 panel.target_generation = panel.target_generation.wrapping_add(1).max(1);
                 panel.atlas.invalidate();
+                panel.image_atlas.invalidate();
                 panel.last_frame_seq = None;
                 panel.last_output = None;
                 panel.pending_commit = None;
@@ -1095,14 +1101,16 @@ fn sync_superseded_pending_commit(panel: &mut MemfdPanelSurface) -> Result<(), G
     if let Some(ring) = panel.ring.as_ref() {
         ring.layout().validate_commit(&prev)?;
         let _dirty = panel.atlas.sync_from_ring(ring, &prev)?;
+        let _img_dirty = panel.image_atlas.sync_from_ring(ring, &prev)?;
     }
     Ok(())
 }
 
 /// Validates and decodes a panel commit from its `ShmRingReader`, lazily checks out a Rune
-/// `Renderer` from `idle_renderers` when needed (invalidating `MirrorAtlas` on checkout so stale
-/// glyphs from another panel can never bleed through), syncs `MirrorAtlas`, prepares Rune's
-/// `Renderer`, and encodes its render pass directly into `encoder`.
+/// `Renderer` from `idle_renderers` when needed (invalidating `MirrorAtlas` and `MirrorImageAtlas`
+/// on checkout so stale glyphs or image pages from another panel can never bleed through), syncs
+/// `MirrorAtlas` and `MirrorImageAtlas`, prepares Rune's `Renderer`, uploads RGBA8 image pages,
+/// and encodes its render pass directly into `encoder`.
 fn encode_panel_commit(
     ctx: &VulkanHostContext,
     idle_renderers: &mut Vec<Renderer>,
@@ -1140,13 +1148,15 @@ fn encode_panel_commit(
             Renderer::try_new(ctx.device(), OFFSCREEN_FORMAT).map_err(GpuError::RendererInit)?
         };
         // A recycled or freshly created Renderer does not hold this panel's cached R8 glyph atlas
-        // rows. Invalidating MirrorAtlas before `sync_from_ring` forces a full `0..max_seen_row`
-        // upload into the checked-out Renderer even when `commit` carries `0..0` dirty rows.
+        // rows or RGBA8 image atlas pages. Invalidating both mirrors before sync forces a full
+        // re-upload into the checked-out Renderer even when `commit` carries zero incremental diffs.
         panel.atlas.invalidate();
+        panel.image_atlas.invalidate();
         panel.renderer = Some(renderer);
     }
 
     let _atlas_dirty = panel.atlas.sync_from_ring(ring, commit)?;
+    let _images_dirty = panel.image_atlas.sync_from_ring(ring, commit)?;
 
     let Some(renderer) = panel.renderer.as_mut() else {
         return Err(GpuError::RendererInit(
@@ -1164,6 +1174,7 @@ fn encode_panel_commit(
         &[panel.instances.as_slice()],
         viewport,
     );
+    renderer.upload_images(device, queue, panel.image_atlas.prepare_for_upload());
 
     renderer.draw(encoder, panel.target.render_view(), panel.clear_color);
 
@@ -1908,6 +1919,197 @@ mod tests {
             actual_b4_rgba,
             expected_grown_rgba.as_slice(),
             "fresh 256-row Renderer checked out onto >256-row panel must grow and upload all rows cleanly on 0..0 dirty commit"
+        );
+    }
+
+    #[test]
+    fn memfd_panel_host_renders_kind_image_textures_and_survives_renderer_recycling_and_gpu_reset()
+    {
+        use kylver_protocol::shm_ring::ImagePageUpdate;
+        use rune::{Pixels, SurfaceFit};
+
+        let ctx = VulkanHostContext::new().expect("create VulkanHostContext");
+        let mut host = MemfdPanelHost::new_offscreen(ctx);
+        host.set_max_idle_renderers(1);
+
+        let (width, height) = (160_u32, 90_u32);
+        let panel_a = PanelId(201);
+        let panel_b = PanelId(202);
+        host.register_panel(panel_a, "wallpaper-a", width, height)
+            .expect("register A");
+        host.register_panel(panel_b, "wallpaper-b", width, height)
+            .expect("register B");
+
+        #[derive(Clone)]
+        struct ImgScene {
+            pixels: Option<Pixels>,
+        }
+        fn img_view(s: &ImgScene, _: &mut Cx<ImgScene>) -> El {
+            let mut root = el().w_full().h_full().fill(Color {
+                r: 0.05,
+                g: 0.05,
+                b: 0.08,
+                a: 1.0,
+            });
+            if let Some(px) = s.pixels.as_ref() {
+                root = root.child(
+                    el().size(120.0, 68.0)
+                        .absolute(20.0, 11.0)
+                        .pixels_fit(px, SurfaceFit::Fill),
+                );
+            }
+            root
+        }
+
+        let make_solid_pixels = |rgba: [u8; 4]| -> Pixels {
+            let mut buf = Vec::with_capacity(64 * 36 * 4);
+            for _ in 0..(64 * 36) {
+                buf.extend_from_slice(&rgba);
+            }
+            Pixels::from_rgba(64, 36, buf)
+        };
+
+        let mut rt_a = Runtime::new(
+            ImgScene {
+                pixels: Some(make_solid_pixels([230, 35, 195, 255])),
+            },
+            img_view,
+            (width as f32, height as f32),
+            Env::new(true, 1.0),
+        );
+        rt_a.set_font_smoothing(FontSmoothing::Off);
+        rt_a.set_transparent(true);
+        let _ = rt_a.frame(0.0);
+
+        let mut rt_b = Runtime::new(
+            ImgScene {
+                pixels: Some(make_solid_pixels([25, 215, 235, 255])),
+            },
+            img_view,
+            (width as f32, height as f32),
+            Env::new(true, 1.0),
+        );
+        rt_b.set_font_smoothing(FontSmoothing::Off);
+        rt_b.set_transparent(true);
+        let _ = rt_b.frame(0.0);
+
+        let layout =
+            RingLayout::with_image_region(256, ATLAS_SIZE, 256, 4 * 1024 * 1024).expect("v2");
+        let writer_a = ShmRingWriter::create("img-panel-a", layout).expect("writer A");
+        let writer_b = ShmRingWriter::create("img-panel-b", layout).expect("writer B");
+        host.attach_ring(
+            panel_a,
+            ShmRingReader::from_fd(writer_a.try_clone_fd().expect("fd A"), writer_a.byte_size())
+                .expect("reader A"),
+        )
+        .expect("attach A");
+        host.attach_ring(
+            panel_b,
+            ShmRingReader::from_fd(writer_b.try_clone_fd().expect("fd B"), writer_b.byte_size())
+                .expect("reader B"),
+        )
+        .expect("attach B");
+
+        let write_img_commit = |rt: &mut Runtime<ImgScene>,
+                                writer: &ShmRingWriter,
+                                slot_idx: usize,
+                                frame_seq: u32,
+                                send_full_images: bool|
+         -> FrameCommitMeta {
+            let meta = write_runtime_commit(rt, writer, slot_idx, frame_seq);
+            let page_count = rt.images.pages.len() as u32;
+            let updates: Vec<ImagePageUpdate<'_>> = if send_full_images {
+                rt.images
+                    .pages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.is_active())
+                    .map(|(idx, p)| ImagePageUpdate {
+                        page_idx: idx as u32,
+                        active: true,
+                        width: p.width,
+                        height: p.height,
+                        dirty_y_start: 0,
+                        dirty_y_end: p.height,
+                        rgba: &p.data,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            writer
+                .write_slot_image_delta(slot_idx, send_full_images, page_count, &updates)
+                .expect("write image delta");
+            meta
+        };
+
+        // 1. Render Panel A (magenta image): center pixel must be vivid magenta, NOT dark bg!
+        let c_a1 = write_img_commit(&mut rt_a, &writer_a, 0, 1, true);
+        assert!(host.ingest_commit(panel_a, &c_a1).expect("ingest A1"));
+        let a1_rgba = host
+            .panel(panel_a)
+            .and_then(|p| p.output())
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("A1 pixels")
+            .to_vec();
+        let center_idx = ((height / 2) * width + (width / 2)) as usize * 4;
+        assert!(
+            a1_rgba[center_idx] > 180
+                && a1_rgba[center_idx + 1] < 80
+                && a1_rgba[center_idx + 2] > 150
+                && a1_rgba[center_idx + 3] > 240,
+            "expected vivid magenta wallpaper pixels at center of Panel A, got {:?}",
+            &a1_rgba[center_idx..center_idx + 4]
+        );
+
+        // 2. Release Panel A's Renderer, let Panel B (cyan) borrow that recycled Renderer, then release B.
+        assert!(host.release_panel_renderer(panel_a));
+        let c_b1 = write_img_commit(&mut rt_b, &writer_b, 0, 1, true);
+        assert!(host.ingest_commit(panel_b, &c_b1).expect("ingest B1"));
+        let b1_rgba = host
+            .panel(panel_b)
+            .and_then(|p| p.output())
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("B1 pixels")
+            .to_vec();
+        assert!(
+            b1_rgba[center_idx] < 80
+                && b1_rgba[center_idx + 1] > 170
+                && b1_rgba[center_idx + 2] > 180,
+            "expected vivid cyan wallpaper pixels at center of Panel B, got {:?}",
+            &b1_rgba[center_idx..center_idx + 4]
+        );
+        assert!(host.release_panel_renderer(panel_b));
+
+        // 3. Re-render Panel A with 0 incremental image updates on the recycled Renderer (which
+        //    previously held Panel B's cyan texture): Panel A must still paint exact magenta!
+        let c_a2 = write_img_commit(&mut rt_a, &writer_a, 1, 2, false);
+        assert!(host.ingest_commit(panel_a, &c_a2).expect("ingest A2"));
+        let a2_rgba = host
+            .panel(panel_a)
+            .and_then(|p| p.output())
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("A2 pixels");
+        assert_eq!(
+            a2_rgba,
+            a1_rgba.as_slice(),
+            "recycled Renderer must re-upload Panel A's mirrored ImageAtlas pages with zero cyan bleed"
+        );
+
+        // 4. GPU reset recovery: re-rendering Panel A with 0 incremental image updates must
+        //    reproduce the exact magenta image on the recreated VkDevice.
+        host.handle_gpu_reset().expect("handle gpu reset");
+        let c_a3 = write_img_commit(&mut rt_a, &writer_a, 0, 3, false);
+        assert!(host.ingest_commit(panel_a, &c_a3).expect("ingest A3"));
+        let a3_rgba = host
+            .panel(panel_a)
+            .and_then(|p| p.output())
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("A3 pixels");
+        assert_eq!(
+            a3_rgba,
+            a1_rgba.as_slice(),
+            "GPU reset recovery must re-upload mirrored ImageAtlas pages cleanly"
         );
     }
 }
