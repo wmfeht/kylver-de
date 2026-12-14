@@ -235,6 +235,272 @@ pub fn compute_output_ndc_basis(
     }
 }
 
+/// Axis-aligned integer rectangle in physical framebuffer pixel coordinates
+/// (`[x, x + width) × [y, y + height)`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct PhysicalRect {
+    /// Left edge X coordinate in physical framebuffer pixels.
+    pub x: u32,
+    /// Top edge Y coordinate in physical framebuffer pixels.
+    pub y: u32,
+    /// Width in physical framebuffer pixels (`0` represents an empty rectangle).
+    pub width: u32,
+    /// Height in physical framebuffer pixels (`0` represents an empty rectangle).
+    pub height: u32,
+}
+
+impl PhysicalRect {
+    /// Creates a new [`PhysicalRect`] from origin `(x, y)` and extent `(width, height)`.
+    #[must_use]
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Creates a full-output [`PhysicalRect`] covering `(0, 0, width, height)`.
+    #[must_use]
+    pub const fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    /// Returns `true` when either dimension is zero.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// Returns the exclusive right edge `x + width` (saturating on overflow).
+    #[must_use]
+    pub const fn right(self) -> u32 {
+        self.x.saturating_add(self.width)
+    }
+
+    /// Returns the exclusive bottom edge `y + height` (saturating on overflow).
+    #[must_use]
+    pub const fn bottom(self) -> u32 {
+        self.y.saturating_add(self.height)
+    }
+
+    /// Returns the pixel area `width * height` in `u64` without overflow.
+    #[must_use]
+    pub const fn area(self) -> u64 {
+        (self.width as u64) * (self.height as u64)
+    }
+
+    /// Clamps this rectangle strictly inside `[0..max_width) × [0..max_height)`.
+    ///
+    /// Returns `None` if the clamped rectangle has zero width or zero height.
+    #[must_use]
+    pub fn clamp_to(self, max_width: u32, max_height: u32) -> Option<Self> {
+        if self.is_empty() || max_width == 0 || max_height == 0 {
+            return None;
+        }
+        let x0 = self.x.min(max_width);
+        let y0 = self.y.min(max_height);
+        let x1 = self.right().min(max_width);
+        let y1 = self.bottom().min(max_height);
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        (w > 0 && h > 0).then_some(Self::new(x0, y0, w, h))
+    }
+
+    /// Returns `true` when `self` and `other` share at least one physical pixel.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+
+    /// Returns `true` when `self` completely contains `other`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        if other.is_empty() {
+            return true;
+        }
+        if self.is_empty() {
+            return false;
+        }
+        self.x <= other.x
+            && self.y <= other.y
+            && self.right() >= other.right()
+            && self.bottom() >= other.bottom()
+    }
+
+    /// Returns the smallest bounding [`PhysicalRect`] enclosing both `self` and `other`.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self.right().max(other.right());
+        let y1 = self.bottom().max(other.bottom());
+        Self::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+    }
+
+    /// Returns `true` when this rectangle covers the entire `[0..output_width) × [0..output_height)`
+    /// framebuffer.
+    #[must_use]
+    pub const fn covers_output(self, output_width: u32, output_height: u32) -> bool {
+        output_width > 0
+            && output_height > 0
+            && self.x == 0
+            && self.y == 0
+            && self.width >= output_width
+            && self.height >= output_height
+    }
+
+    /// Expands this rectangle outward by `pad` pixels on all four sides and clamps it to
+    /// `[0..max_width) × [0..max_height)`.
+    #[must_use]
+    pub fn inflate(self, pad: u32, max_width: u32, max_height: u32) -> Option<Self> {
+        if self.is_empty() || max_width == 0 || max_height == 0 {
+            return None;
+        }
+        let x0 = self.x.saturating_sub(pad).min(max_width);
+        let y0 = self.y.saturating_sub(pad).min(max_height);
+        let x1 = self.right().saturating_add(pad).min(max_width);
+        let y1 = self.bottom().saturating_add(pad).min(max_height);
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        (w > 0 && h > 0).then_some(Self::new(x0, y0, w, h))
+    }
+}
+
+/// Sanitizes physical scissor rectangles into pairwise-disjoint, non-empty rectangles strictly
+/// clamped inside `[0..output_width) × [0..output_height)` so `wgpu::RenderPass::set_scissor_rect`
+/// never panics and semi-transparent draws are never double-blended in overlapping regions.
+#[must_use]
+pub fn sanitize_scissor_rects(
+    rects: &[PhysicalRect],
+    output_width: u32,
+    output_height: u32,
+) -> Vec<PhysicalRect> {
+    if output_width == 0 || output_height == 0 || rects.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<PhysicalRect> = Vec::with_capacity(rects.len());
+    for rect in rects {
+        let Some(clamped) = rect.clamp_to(output_width, output_height) else {
+            continue;
+        };
+        if clamped.covers_output(output_width, output_height) {
+            return vec![PhysicalRect::full(output_width, output_height)];
+        }
+        out.push(clamped);
+    }
+    merge_overlapping_physical_rects(&mut out, output_width, output_height);
+    out
+}
+
+/// Iteratively merges any overlapping (or edge-adjacent matching-span) rectangles in `rects`
+/// until all remaining entries are pairwise disjoint.
+fn merge_overlapping_physical_rects(
+    rects: &mut Vec<PhysicalRect>,
+    output_width: u32,
+    output_height: u32,
+) {
+    loop {
+        let mut merged_any = false;
+        'outer: for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let a = rects[i];
+                let b = rects[j];
+                let touching_x =
+                    (a.right() == b.x || b.right() == a.x) && a.y == b.y && a.height == b.height;
+                let touching_y =
+                    (a.bottom() == b.y || b.bottom() == a.y) && a.x == b.x && a.width == b.width;
+                if a.intersects(b) || touching_x || touching_y {
+                    let combined = a.union(b);
+                    if combined.covers_output(output_width, output_height) {
+                        rects.clear();
+                        rects.push(PhysicalRect::full(output_width, output_height));
+                        return;
+                    }
+                    rects[i] = combined;
+                    let _ = rects.swap_remove(j);
+                    merged_any = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !merged_any {
+            break;
+        }
+    }
+}
+
+/// Computes the conservative physical pixel bounding box of a transformed [`WindowPose`] under
+/// `basis`, inflated by 1 physical pixel for anti-aliasing / rasterizer boundary safety and
+/// clamped to `[0..output_width) × [0..output_height)`.
+fn compute_pose_physical_bounds(
+    pose: &WindowPose,
+    basis: &OutputNdcBasis,
+    output_width: u32,
+    output_height: u32,
+) -> Option<PhysicalRect> {
+    if output_width == 0 || output_height == 0 {
+        return None;
+    }
+    let anchor_x = pose.rect.width * pose.anchor.x;
+    let anchor_y = pose.rect.height * pose.anchor.y;
+    let (sin_r, cos_r) = pose.rotation.sin_cos();
+    let pw = output_width as f32;
+    let ph = output_height as f32;
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for (ux, uy) in [(0.0_f32, 0.0_f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        let local_x = ux * pose.rect.width;
+        let local_y = uy * pose.rect.height;
+        let rel_x = (local_x - anchor_x) * pose.scale;
+        let rel_y = (local_y - anchor_y) * pose.scale;
+        let rot_x = rel_x * cos_r - rel_y * sin_r;
+        let rot_y = rel_x * sin_r + rel_y * cos_r;
+        let logical_x = pose.rect.x + anchor_x + rot_x;
+        let logical_y = pose.rect.y + anchor_y + rot_y;
+        let ndc = basis.project_logical_point(logical_x, logical_y);
+        let px = (ndc[0] + 1.0) * 0.5 * pw;
+        let py = (1.0 - ndc[1]) * 0.5 * ph;
+        if !px.is_finite() || !py.is_finite() {
+            return Some(PhysicalRect::full(output_width, output_height));
+        }
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+
+    let x0 = (min_x.floor() - 1.0).clamp(0.0, pw) as u32;
+    let y0 = (min_y.floor() - 1.0).clamp(0.0, ph) as u32;
+    let x1 = (max_x.ceil() + 1.0).clamp(0.0, pw) as u32;
+    let y1 = (max_y.ceil() + 1.0).clamp(0.0, ph) as u32;
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    (w > 0 && h > 0).then_some(PhysicalRect::new(x0, y0, w, h))
+}
+
 /// Computes the HiDPI physical pixel dimensions `ceil(logical_dim * output_scale)` for an
 /// offscreen SSD or decoration texture, clamped cleanly to `1..=max_texture_dim`.
 #[must_use]
@@ -664,6 +930,11 @@ pub struct SceneCompositorStats {
     /// Number of post-composite [`ColorMatrixPass`] passes executed in the current/last frame
     /// (`0` whenever `color_matrix` is `None` or identity).
     pub color_matrix_passes_last_frame: usize,
+    /// Number of scissor-clipped partial compositing passes executed in the current/last frame
+    /// (`0` when full-frame rendering is used).
+    pub partial_passes_last_frame: usize,
+    /// Total number of scissor rectangles drawn across partial passes in the current/last frame.
+    pub scissor_rects_last_frame: usize,
     /// Total number of cached texture bind groups currently resident.
     pub cached_bind_groups: usize,
     /// Current dynamic uniform slab capacity in draw slots.
@@ -1063,12 +1334,14 @@ impl SsdGpuHost {
 struct PreparedDraw {
     slot_index: usize,
     bind_group_index: Option<usize>,
+    bounds: Option<PhysicalRect>,
 }
 
 /// Owned GPU state rebuilt cleanly on initialization and `GPU_LOST` recovery.
 struct GpuState {
     // Field order keeps views/bind groups/pipelines dropped ahead of underlying textures/buffers.
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    clear_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     uniform_bind_layout: wgpu::BindGroupLayout,
@@ -1204,6 +1477,7 @@ impl GpuState {
 
         Ok(Self {
             pipelines: HashMap::new(),
+            clear_pipelines: HashMap::new(),
             pipeline_layout,
             shader,
             uniform_bind_layout,
@@ -1258,6 +1532,49 @@ impl GpuState {
             cache: None,
         });
         self.pipelines.insert(format, pipeline);
+    }
+
+    /// Lazily creates a `BlendState::REPLACE` variant of the scene pipeline used solely to clear
+    /// damaged scissor rectangles to `frame.clear_color` inside a `LoadOp::Load` partial pass
+    /// with exact parity to `LoadOp::Clear` (even for transparent clear colors).
+    fn ensure_clear_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.clear_pipelines.contains_key(&format) {
+            return;
+        }
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kylver-scene-compositor-clear-pipeline"),
+            layout: Some(&self.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.clear_pipelines.insert(format, pipeline);
     }
 
     /// Ensures the uniform slab holds at least `required_slots`. Returns `true` if the slab buffer
@@ -1836,6 +2153,53 @@ impl SceneCompositor {
         resources: &mut SceneResources<'_>,
         load_op: SceneLoadOp,
     ) -> Result<(), GpuError> {
+        self.encode_pass_with_damage(
+            ctx,
+            encoder,
+            target_view,
+            target_format,
+            frame,
+            resources,
+            load_op,
+            None,
+        )
+    }
+
+    /// Encodes a scene pass into `encoder` with optional physical-pixel scissor-clipped partial
+    /// compositing (`damage_rects`).
+    ///
+    /// - When `damage_rects` is `None` (or when `damage_rects` covers the entire output, or when a
+    ///   non-identity `frame.color_matrix` post-composite pass is active), falls back transparently
+    ///   to full-frame compositing identical to [`Self::encode_pass`].
+    /// - When `damage_rects` is `Some(rects)` and strictly smaller than the full framebuffer:
+    ///   - Opens the render pass with `wgpu::LoadOp::Load` so untouched swapchain pixels are
+    ///     preserved.
+    ///   - Sanitizes `rects` into pairwise-disjoint, framebuffer-clamped scissor regions so
+    ///     `wgpu::RenderPass::set_scissor_rect` never panics and semi-transparent draws never
+    ///     double-blend.
+    ///   - Inside each scissor rect, emits a `BlendState::REPLACE` background clear quad when
+    ///     `load_op == SceneLoadOp::Clear`, then draws only scene items whose conservative
+    ///     physical bounding box intersects that scissor rect.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DeviceLost`] if `ctx.gpu_lost()`, [`GpuError::InvalidDimensions`] if
+    /// `frame.output_width == 0 || frame.output_height == 0`, or [`GpuError::RendererInit`] if
+    /// lazily initializing the Rune SSD renderer fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "encode_pass_with_damage extends encode_pass with optional physical damage scissor rects"
+    )]
+    pub fn encode_pass_with_damage(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        frame: &SceneFrame<'_>,
+        resources: &mut SceneResources<'_>,
+        load_op: SceneLoadOp,
+        damage_rects: Option<&[PhysicalRect]>,
+    ) -> Result<(), GpuError> {
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
         }
@@ -1866,6 +2230,7 @@ impl SceneCompositor {
                 frame,
                 resources,
                 SceneLoadOp::Clear,
+                None,
             );
             let ctm_res = match scene_res {
                 Ok(()) => self.encode_color_matrix_pass(
@@ -1892,6 +2257,7 @@ impl SceneCompositor {
             frame,
             resources,
             load_op,
+            damage_rects,
         )
     }
 
@@ -1912,7 +2278,7 @@ impl SceneCompositor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal direct render-pass encoder mirroring encode_pass parameters"
+        reason = "internal direct render-pass encoder mirroring encode_pass_with_damage parameters"
     )]
     fn encode_pass_direct(
         &mut self,
@@ -1923,6 +2289,7 @@ impl SceneCompositor {
         frame: &SceneFrame<'_>,
         resources: &mut SceneResources<'_>,
         load_op: SceneLoadOp,
+        damage_rects: Option<&[PhysicalRect]>,
     ) -> Result<(), GpuError> {
         let device = ctx.device();
         let queue = ctx.queue();
@@ -1934,7 +2301,22 @@ impl SceneCompositor {
             frame.output_transform,
         );
 
+        let partial_scissors = damage_rects.and_then(|raw| {
+            let sanitized = sanitize_scissor_rects(raw, frame.output_width, frame.output_height);
+            if sanitized.len() == 1
+                && sanitized[0].covers_output(frame.output_width, frame.output_height)
+            {
+                None
+            } else {
+                Some(sanitized)
+            }
+        });
+
         self.gpu.ensure_pipeline(device, target_format);
+        if partial_scissors.as_ref().is_some_and(|s| !s.is_empty()) && load_op == SceneLoadOp::Clear
+        {
+            self.gpu.ensure_clear_pipeline(device, target_format);
+        }
 
         // Phase 1: Fan out shared CPU atlas dirty rows to per-window SSD surfaces, then rasterize
         // any dirty in-compositor Rune SSD overlays BEFORE opening the main scene render pass
@@ -1968,11 +2350,24 @@ impl SceneCompositor {
             }
         }
 
+        // Fast-path: partial compositing with 0 damaged pixels preserves existing framebuffer
+        // pixels untouched without issuing any fragment work.
+        if let Some(ref scissors) = partial_scissors
+            && scissors.is_empty()
+        {
+            self.stats.partial_passes_last_frame =
+                self.stats.partial_passes_last_frame.saturating_add(1);
+            self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
+            self.stats.uniform_slab_capacity = self.gpu.uniform_capacity;
+            return Ok(());
+        }
+
         // Phase 2: Build uniform records & ensure cached texture bind groups (0 per-frame
         // allocations in steady state).
         let stride = self.gpu.uniform_stride as usize;
         self.uniform_staging.clear();
         self.prepared_draws.clear();
+        let compute_bounds = partial_scissors.is_some();
 
         for item in frame.items {
             match item {
@@ -1984,6 +2379,19 @@ impl SceneCompositor {
                     if !pose_is_drawable(pose, None) {
                         continue;
                     }
+                    let bounds = if compute_bounds {
+                        let Some(b) = compute_pose_physical_bounds(
+                            pose,
+                            &basis,
+                            frame.output_width,
+                            frame.output_height,
+                        ) else {
+                            continue;
+                        };
+                        Some(b)
+                    } else {
+                        None
+                    };
                     let uniforms = QuadUniforms {
                         ndc_x_axis: basis.ndc_x_axis,
                         ndc_y_axis: basis.ndc_y_axis,
@@ -2012,12 +2420,26 @@ impl SceneCompositor {
                     self.prepared_draws.push(PreparedDraw {
                         slot_index,
                         bind_group_index: None,
+                        bounds,
                     });
                 }
                 SceneItem::TexturedQuad { texture, quad } => {
                     if !pose_is_drawable(&quad.pose, quad.opacity_override) {
                         continue;
                     }
+                    let bounds = if compute_bounds {
+                        let Some(b) = compute_pose_physical_bounds(
+                            &quad.pose,
+                            &basis,
+                            frame.output_width,
+                            frame.output_height,
+                        ) else {
+                            continue;
+                        };
+                        Some(b)
+                    } else {
+                        None
+                    };
                     let (clip_flag, clip_rect_local, clip_radius) = match quad.clip_rect {
                         Some(clip) => {
                             if !clip.rect.x.is_finite()
@@ -2094,12 +2516,26 @@ impl SceneCompositor {
                     self.prepared_draws.push(PreparedDraw {
                         slot_index,
                         bind_group_index: Some(bg_idx),
+                        bounds,
                     });
                 }
                 SceneItem::SsdOverlay(ssd_item) => {
                     if ssd_item.instances.is_empty() || !pose_is_drawable(&ssd_item.pose, None) {
                         continue;
                     }
+                    let bounds = if compute_bounds {
+                        let Some(b) = compute_pose_physical_bounds(
+                            &ssd_item.pose,
+                            &basis,
+                            frame.output_width,
+                            frame.output_height,
+                        ) else {
+                            continue;
+                        };
+                        Some(b)
+                    } else {
+                        None
+                    };
                     let Some((view, generation)) = self.ssd.view(ssd_item.window_id) else {
                         continue;
                     };
@@ -2142,6 +2578,7 @@ impl SceneCompositor {
                     self.prepared_draws.push(PreparedDraw {
                         slot_index,
                         bind_group_index: Some(bg_idx),
+                        bounds,
                     });
                 }
                 SceneItem::PhysicalTexturedQuad { texture, phys_rect } => {
@@ -2149,6 +2586,16 @@ impl SceneCompositor {
                     if pw == 0 || ph == 0 {
                         continue;
                     }
+                    let bounds = if compute_bounds {
+                        let Some(b) = PhysicalRect::new(px, py, pw, ph)
+                            .clamp_to(frame.output_width, frame.output_height)
+                        else {
+                            continue;
+                        };
+                        Some(b)
+                    } else {
+                        None
+                    };
                     let Some((view, generation, fmt_flags)) =
                         resolve_scene_texture(*texture, resources)
                     else {
@@ -2196,15 +2643,50 @@ impl SceneCompositor {
                     self.prepared_draws.push(PreparedDraw {
                         slot_index,
                         bind_group_index: Some(bg_idx),
+                        bounds,
                     });
                 }
             }
         }
 
-        let draw_count = self.prepared_draws.len();
+        // For partial scissor-clipped `SceneLoadOp::Clear` passes, append one full-output solid
+        // clear quad uniform so each scissor rect is cleared with `BlendState::REPLACE` inside a
+        // `wgpu::LoadOp::Load` render pass.
+        let clear_slot_index = if partial_scissors.is_some() && load_op == SceneLoadOp::Clear {
+            let slot_index = self.prepared_draws.len();
+            let clear_uniforms = QuadUniforms {
+                ndc_x_axis: basis.ndc_x_axis,
+                ndc_y_axis: basis.ndc_y_axis,
+                ndc_origin: basis.ndc_origin,
+                rect_origin: [0.0, 0.0],
+                rect_size: basis.effective_logical_size,
+                anchor_px: [0.0, 0.0],
+                scale: 1.0,
+                rotation: 0.0,
+                corner_radius_px: 0.0,
+                opacity: 1.0,
+                uv_origin: [0.0, 0.0],
+                uv_size: [1.0, 1.0],
+                solid_color: frame.clear_color,
+                output_scale: basis.effective_output_scale,
+                flags: FLAG_SOLID_COLOR,
+                clip_corner_radius_px: 0.0,
+                _pad0: 0,
+                clip_rect: [0.0; 4],
+            };
+            push_aligned_uniform(&mut self.uniform_staging, &clear_uniforms, stride);
+            Some(slot_index)
+        } else {
+            None
+        };
+
+        let staged_slot_count = self
+            .prepared_draws
+            .len()
+            .saturating_add(usize::from(clear_slot_index.is_some()));
         let mut base_slot = self.slot_cursor;
-        if draw_count > 0 {
-            let needed = base_slot.saturating_add(draw_count);
+        if staged_slot_count > 0 {
+            let needed = base_slot.saturating_add(staged_slot_count);
             if self.gpu.ensure_uniform_capacity(device, needed) {
                 // Reallocating the uniform buffer gives a brand-new `wgpu::Buffer`; earlier passes
                 // already bound the previous buffer in the encoder, so start writing at offset 0.
@@ -2213,23 +2695,28 @@ impl SceneCompositor {
             }
             let byte_offset = (base_slot as u64).saturating_mul(self.gpu.uniform_stride);
             queue.write_buffer(&self.gpu.uniform_buffer, byte_offset, &self.uniform_staging);
-            self.slot_cursor = base_slot.saturating_add(draw_count);
+            self.slot_cursor = base_slot.saturating_add(staged_slot_count);
         }
 
         // Phase 3: Encode the single render pass into `encoder`.
-        // `frame.clear_color` is documented as straight RGBA; premultiply RGB by alpha to match
-        // the premultiplied-alpha render target and `BlendState::PREMULTIPLIED_ALPHA_BLENDING`.
-        let load = match load_op {
-            SceneLoadOp::Clear => {
-                let a = clamp_opacity(frame.clear_color[3]);
-                wgpu::LoadOp::Clear(wgpu::Color {
-                    r: f64::from(frame.clear_color[0] * a),
-                    g: f64::from(frame.clear_color[1] * a),
-                    b: f64::from(frame.clear_color[2] * a),
-                    a: f64::from(a),
-                })
+        // Partial compositing always uses `wgpu::LoadOp::Load` so untouched pixels remain intact.
+        let load = if partial_scissors.is_some() {
+            wgpu::LoadOp::Load
+        } else {
+            match load_op {
+                SceneLoadOp::Clear => {
+                    // `frame.clear_color` is documented as straight RGBA; premultiply RGB by alpha
+                    // to match the premultiplied-alpha target and `PREMULTIPLIED_ALPHA_BLENDING`.
+                    let a = clamp_opacity(frame.clear_color[3]);
+                    wgpu::LoadOp::Clear(wgpu::Color {
+                        r: f64::from(frame.clear_color[0] * a),
+                        g: f64::from(frame.clear_color[1] * a),
+                        b: f64::from(frame.clear_color[2] * a),
+                        a: f64::from(a),
+                    })
+                }
+                SceneLoadOp::Load => wgpu::LoadOp::Load,
             }
-            SceneLoadOp::Load => wgpu::LoadOp::Load,
         };
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2249,7 +2736,75 @@ impl SceneCompositor {
             multiview_mask: None,
         });
 
-        if let Some(pipeline) = self.gpu.pipelines.get(&target_format)
+        let mut draws_emitted = 0_usize;
+        if let Some(ref scissors) = partial_scissors {
+            let clear_dyn_offset = match clear_slot_index {
+                Some(idx) => {
+                    let slot = base_slot.saturating_add(idx);
+                    Some(
+                        u32::try_from((slot as u64) * self.gpu.uniform_stride).map_err(|_| {
+                            GpuError::ShaderCompile(
+                                "dynamic uniform buffer offset overflowed u32".to_owned(),
+                            )
+                        })?,
+                    )
+                }
+                None => None,
+            };
+            let pipeline = self.gpu.pipelines.get(&target_format);
+            let clear_pipeline = self.gpu.clear_pipelines.get(&target_format);
+
+            for scissor in scissors {
+                pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+
+                if let (Some(cp), Some(clear_off)) = (clear_pipeline, clear_dyn_offset) {
+                    pass.set_pipeline(cp);
+                    pass.set_bind_group(0, &self.gpu.uniform_bind_group, &[clear_off]);
+                    pass.set_bind_group(1, &self.gpu.solid_bind_group, &[]);
+                    pass.draw(0..4, 0..1);
+                }
+
+                if let Some(p) = pipeline
+                    && !self.prepared_draws.is_empty()
+                {
+                    pass.set_pipeline(p);
+                    let mut last_bound_tex: Option<Option<usize>> = None;
+                    for draw in &self.prepared_draws {
+                        if draw.bounds.is_some_and(|b| !b.intersects(*scissor)) {
+                            continue;
+                        }
+                        let slot = base_slot.saturating_add(draw.slot_index);
+                        let dynamic_offset = u32::try_from((slot as u64) * self.gpu.uniform_stride)
+                            .map_err(|_| {
+                                GpuError::ShaderCompile(
+                                    "dynamic uniform buffer offset overflowed u32".to_owned(),
+                                )
+                            })?;
+                        pass.set_bind_group(0, &self.gpu.uniform_bind_group, &[dynamic_offset]);
+                        if last_bound_tex != Some(draw.bind_group_index) {
+                            let tex_bg = match draw.bind_group_index {
+                                Some(idx) => self
+                                    .gpu
+                                    .cached_bind_groups
+                                    .get_by_index(idx)
+                                    .unwrap_or(&self.gpu.solid_bind_group),
+                                None => &self.gpu.solid_bind_group,
+                            };
+                            pass.set_bind_group(1, tex_bg, &[]);
+                            last_bound_tex = Some(draw.bind_group_index);
+                        }
+                        pass.draw(0..4, 0..1);
+                        draws_emitted = draws_emitted.saturating_add(1);
+                    }
+                }
+            }
+            self.stats.partial_passes_last_frame =
+                self.stats.partial_passes_last_frame.saturating_add(1);
+            self.stats.scissor_rects_last_frame = self
+                .stats
+                .scissor_rects_last_frame
+                .saturating_add(scissors.len());
+        } else if let Some(pipeline) = self.gpu.pipelines.get(&target_format)
             && !self.prepared_draws.is_empty()
         {
             pass.set_pipeline(pipeline);
@@ -2276,11 +2831,12 @@ impl SceneCompositor {
                     last_bound_tex = Some(draw.bind_group_index);
                 }
                 pass.draw(0..4, 0..1);
+                draws_emitted = draws_emitted.saturating_add(1);
             }
         }
         drop(pass);
 
-        self.stats.draws_last_frame = self.stats.draws_last_frame.saturating_add(draw_count);
+        self.stats.draws_last_frame = self.stats.draws_last_frame.saturating_add(draws_emitted);
         self.stats.render_passes_last_frame = self.stats.render_passes_last_frame.saturating_add(1);
         self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
         self.stats.uniform_slab_capacity = self.gpu.uniform_capacity;
@@ -5201,5 +5757,397 @@ mod tests {
                 "snapped physical column {i} at 1.25x scale must be exact {expected} without blur, got {px:?}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_scissor_rects_clamps_merges_overlaps_and_collapses_full_screen() {
+        use super::{PhysicalRect, sanitize_scissor_rects};
+
+        // Out-of-bounds and empty rects are dropped cleanly.
+        let empty = sanitize_scissor_rects(
+            &[
+                PhysicalRect::new(0, 0, 0, 10),
+                PhysicalRect::new(100, 100, 20, 20),
+                PhysicalRect::new(200, 0, 50, 50),
+            ],
+            100,
+            100,
+        );
+        assert!(empty.is_empty());
+
+        // Overlapping + partially out-of-bounds rects clamp and merge into pairwise-disjoint rects.
+        let merged = sanitize_scissor_rects(
+            &[
+                PhysicalRect::new(10, 10, 30, 30),
+                PhysicalRect::new(25, 20, 30, 30),
+                PhysicalRect::new(90, 90, 50, 50),
+            ],
+            100,
+            100,
+        );
+        assert_eq!(merged.len(), 2);
+        assert!(merged.contains(&PhysicalRect::new(10, 10, 45, 40)));
+        assert!(merged.contains(&PhysicalRect::new(90, 90, 10, 10)));
+        assert!(!merged[0].intersects(merged[1]));
+
+        // Full-output coverage collapses to a single full-output rect.
+        let full = sanitize_scissor_rects(
+            &[
+                PhysicalRect::new(0, 0, 60, 100),
+                PhysicalRect::new(60, 0, 40, 100),
+            ],
+            100,
+            100,
+        );
+        assert_eq!(full, vec![PhysicalRect::full(100, 100)]);
+    }
+
+    #[test]
+    fn partial_scissor_compositing_matches_full_frame_across_buffer_ages_1_and_2() {
+        use super::{PhysicalRect, SceneLoadOp};
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+        let (w, h) = (160_u32, 120_u32);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+
+        let make_target = |label: &str| {
+            let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+
+        // 2-buffer swapchain (slot_a, slot_b) + reference full-frame target.
+        let (slot_a_tex, slot_a_view) = make_target("partial-slot-a");
+        let (slot_b_tex, slot_b_view) = make_target("partial-slot-b");
+        let (ref_tex, ref_view) = make_target("partial-ref");
+
+        let render_into = |comp: &mut SceneCompositor,
+                           view: &wgpu::TextureView,
+                           frame: &SceneFrame<'_>,
+                           damage: Option<&[PhysicalRect]>| {
+            let mut resources = SceneResources::default();
+            let mut encoder =
+                ctx.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("partial-test-encoder"),
+                    });
+            comp.begin_frame();
+            comp.encode_pass_with_damage(
+                &ctx,
+                &mut encoder,
+                view,
+                format,
+                frame,
+                &mut resources,
+                SceneLoadOp::Clear,
+                damage,
+            )
+            .expect("encode_pass_with_damage");
+            let _ = ctx.queue().submit([encoder.finish()]);
+        };
+
+        let clear = [0.12, 0.18, 0.28, 1.0];
+
+        // Frame 1 (slot A, buffer_age = 0 -> full render):
+        // Static left window + movable window at (50, 20) + translucent overlay badge.
+        let static_win = SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(8.0, 10.0, 32.0, 90.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [0.85, 0.20, 0.20, 1.0],
+        };
+        let movable_f1 = SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(50.0, 20.0, 40.0, 30.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [0.15, 0.75, 0.30, 1.0],
+        };
+        let overlay_f1 = SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(70.0, 30.0, 40.0, 40.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [0.20, 0.40, 0.95, 0.5],
+        };
+        let items_f1 = [static_win.clone(), movable_f1, overlay_f1.clone()];
+        let frame1 = SceneFrame::new(w, h, clear, &items_f1);
+        render_into(&mut compositor, &slot_a_view, &frame1, None);
+        assert_eq!(compositor.stats().partial_passes_last_frame, 0);
+
+        // Frame 2 (slot B, buffer_age = 0 -> full render):
+        // Movable window moves from (50, 20, 40, 30) to (64, 24, 40, 30).
+        // D2 = old (50,20,40,30) ∪ new (64,24,40,30).
+        let movable_f2 = SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(64.0, 24.0, 40.0, 30.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [0.15, 0.75, 0.30, 1.0],
+        };
+        let items_f2 = [static_win.clone(), movable_f2, overlay_f1.clone()];
+        let frame2 = SceneFrame::new(w, h, clear, &items_f2);
+        render_into(&mut compositor, &slot_b_view, &frame2, None);
+        let d2 = [
+            PhysicalRect::new(50, 20, 40, 30),
+            PhysicalRect::new(64, 24, 40, 30),
+        ];
+
+        // Frame 3 (slot A, buffer_age = 2 -> partial scissor render with D2 ∪ D3):
+        // Movable window disappears (restoring background + translucent overlay!) AND a new yellow
+        // quad appears at bottom-right (120, 80, 30, 25).
+        // D3 = old (64,24,40,30) ∪ new (120,80,30,25).
+        let yellow_f3 = SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(120.0, 80.0, 30.0, 25.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [0.95, 0.85, 0.10, 1.0],
+        };
+        let items_f3 = [static_win.clone(), overlay_f1.clone(), yellow_f3.clone()];
+        let frame3 = SceneFrame::new(w, h, clear, &items_f3);
+        // Union of D2 and D3 (deliberately passing overlapping rects to verify sanitize merges them
+        // so the 50%-alpha overlay is NEVER double-blended!).
+        let render_damage_age2 = [
+            d2[0],
+            d2[1],
+            PhysicalRect::new(64, 24, 40, 30),
+            PhysicalRect::new(120, 80, 30, 25),
+        ];
+        render_into(
+            &mut compositor,
+            &slot_a_view,
+            &frame3,
+            Some(&render_damage_age2),
+        );
+        assert_eq!(compositor.stats().partial_passes_last_frame, 1);
+        assert_eq!(compositor.stats().scissor_rects_last_frame, 2);
+        // Full-frame reference render of Frame 3:
+        render_into(&mut compositor, &ref_view, &frame3, None);
+
+        let partial_f3_rgba = readback_texture_rgba(&ctx, &slot_a_tex, w, h).expect("readback f3");
+        let ref_f3_rgba = readback_texture_rgba(&ctx, &ref_tex, w, h).expect("readback ref f3");
+        assert_eq!(
+            partial_f3_rgba, ref_f3_rgba,
+            "age-2 partial scissor compositing must match full-frame LoadOp::Clear bit-for-bit"
+        );
+
+        // Frame 4 (slot A reused directly, buffer_age = 1 -> partial render with D4 only):
+        // Yellow quad changes color to cyan in place at (120, 80, 30, 25).
+        let cyan_f4 = SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(120.0, 80.0, 30.0, 25.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [0.10, 0.90, 0.90, 1.0],
+        };
+        let items_f4 = [static_win.clone(), overlay_f1.clone(), cyan_f4];
+        let frame4 = SceneFrame::new(w, h, clear, &items_f4);
+        let d4 = [PhysicalRect::new(120, 80, 30, 25)];
+        render_into(&mut compositor, &slot_a_view, &frame4, Some(&d4));
+        assert_eq!(compositor.stats().partial_passes_last_frame, 1);
+        assert_eq!(compositor.stats().scissor_rects_last_frame, 1);
+        // Per-draw culling must skip static_win and overlay_f1 outside (120, 80, 30, 25), drawing only cyan_f4!
+        assert_eq!(compositor.stats().draws_last_frame, 1);
+        render_into(&mut compositor, &ref_view, &frame4, None);
+
+        let partial_f4_rgba = readback_texture_rgba(&ctx, &slot_a_tex, w, h).expect("readback f4");
+        let ref_f4_rgba = readback_texture_rgba(&ctx, &ref_tex, w, h).expect("readback ref f4");
+        assert_eq!(
+            partial_f4_rgba, ref_f4_rgba,
+            "age-1 partial scissor compositing must match full-frame LoadOp::Clear bit-for-bit"
+        );
+
+        // Frame 5 (empty damage slice -> 0 draws, preserves existing pixels bit-for-bit).
+        render_into(&mut compositor, &slot_a_view, &frame4, Some(&[]));
+        assert_eq!(compositor.stats().partial_passes_last_frame, 1);
+        assert_eq!(compositor.stats().draws_last_frame, 0);
+        let unchanged_rgba = readback_texture_rgba(&ctx, &slot_a_tex, w, h).expect("readback f5");
+        assert_eq!(unchanged_rgba, ref_f4_rgba);
+
+        // Transparent clear_color [0, 0, 0, 0] must also clear restored regions bit-for-bit via
+        // BlendState::REPLACE (never blending over stale opaque pixels!).
+        let clear_transparent = [0.0, 0.0, 0.0, 0.0];
+        let items_trans_1 = [SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(20.0, 20.0, 40.0, 40.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [1.0, 0.0, 0.0, 1.0],
+        }];
+        let frame_t1 = SceneFrame::new(w, h, clear_transparent, &items_trans_1);
+        render_into(&mut compositor, &slot_b_view, &frame_t1, None);
+        let frame_t2 = SceneFrame::new(w, h, clear_transparent, &[]);
+        render_into(
+            &mut compositor,
+            &slot_b_view,
+            &frame_t2,
+            Some(&[PhysicalRect::new(20, 20, 40, 40)]),
+        );
+        render_into(&mut compositor, &ref_view, &frame_t2, None);
+        let trans_partial = readback_texture_rgba(&ctx, &slot_b_tex, w, h).expect("readback t2");
+        let trans_ref = readback_texture_rgba(&ctx, &ref_tex, w, h).expect("readback ref t2");
+        assert_eq!(
+            trans_partial, trans_ref,
+            "transparent clear_color inside partial scissor must replace pixels to exact zero"
+        );
+    }
+
+    #[test]
+    fn partial_scissor_compositing_matches_full_frame_under_rotate90_and_fractional_scale() {
+        use super::{PhysicalRect, SceneLoadOp};
+        use crate::backdrop_blur::logical_rect_to_physical_transformed;
+        use crate::direct_scanout::OutputTransform;
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+        let (pw, ph) = (120_u32, 180_u32);
+        let scale = 1.5_f32;
+        let transform = OutputTransform::Rotate90;
+        let logical_size = [ph as f32 / scale, pw as f32 / scale]; // [120.0, 80.0]
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+
+        let make_target = |label: &str| {
+            let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: pw,
+                    height: ph,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+
+        let (partial_tex, partial_view) = make_target("rot90-partial");
+        let (ref_tex, ref_view) = make_target("rot90-ref");
+
+        let base_quad = SceneItem::SolidRect {
+            pose: WindowPose {
+                rect: Rect::new(4.0, 4.0, 40.0, 30.0),
+                ..WindowPose::default()
+            },
+            corner_radius_px: 0.0,
+            color: [0.9, 0.3, 0.1, 1.0],
+        };
+        let moved_logical_old = Rect::new(60.0, 10.0, 30.0, 24.0);
+        let moved_logical_new = Rect::new(68.0, 36.0, 30.0, 24.0);
+
+        let items_f1 = [
+            base_quad.clone(),
+            SceneItem::SolidRect {
+                pose: WindowPose {
+                    rect: moved_logical_old,
+                    ..WindowPose::default()
+                },
+                corner_radius_px: 0.0,
+                color: [0.1, 0.8, 0.5, 1.0],
+            },
+        ];
+        let items_f2 = [
+            base_quad,
+            SceneItem::SolidRect {
+                pose: WindowPose {
+                    rect: moved_logical_new,
+                    ..WindowPose::default()
+                },
+                corner_radius_px: 0.0,
+                color: [0.2, 0.5, 0.95, 1.0],
+            },
+        ];
+        let frame1 = SceneFrame {
+            output_width: pw,
+            output_height: ph,
+            logical_size,
+            output_scale: scale,
+            output_transform: transform,
+            color_matrix: None,
+            clear_color: [0.08, 0.10, 0.14, 1.0],
+            items: &items_f1,
+        };
+        let frame2 = SceneFrame {
+            items: &items_f2,
+            ..frame1
+        };
+
+        let project = |r: Rect| {
+            let p =
+                logical_rect_to_physical_transformed(r, logical_size, (pw, ph), scale, transform);
+            let x0 = (p.x.floor() - 1.0).clamp(0.0, pw as f32) as u32;
+            let y0 = (p.y.floor() - 1.0).clamp(0.0, ph as f32) as u32;
+            let x1 = ((p.x + p.width).ceil() + 1.0).clamp(0.0, pw as f32) as u32;
+            let y1 = ((p.y + p.height).ceil() + 1.0).clamp(0.0, ph as f32) as u32;
+            PhysicalRect::new(x0, y0, x1 - x0, y1 - y0)
+        };
+        let damage = [project(moved_logical_old), project(moved_logical_new)];
+
+        let encode = |comp: &mut SceneCompositor,
+                      view: &wgpu::TextureView,
+                      frame: &SceneFrame<'_>,
+                      dmg: Option<&[PhysicalRect]>| {
+            let mut resources = SceneResources::default();
+            let mut encoder =
+                ctx.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("rot90-test-encoder"),
+                    });
+            comp.begin_frame();
+            comp.encode_pass_with_damage(
+                &ctx,
+                &mut encoder,
+                view,
+                format,
+                frame,
+                &mut resources,
+                SceneLoadOp::Clear,
+                dmg,
+            )
+            .expect("encode_pass_with_damage");
+            let _ = ctx.queue().submit([encoder.finish()]);
+        };
+
+        // Frame 1 full -> Frame 2 partial on Rotate90 + 1.5x scale.
+        encode(&mut compositor, &partial_view, &frame1, None);
+        encode(&mut compositor, &partial_view, &frame2, Some(&damage));
+        assert_eq!(compositor.stats().partial_passes_last_frame, 1);
+
+        // Full-frame reference render of Frame 2.
+        encode(&mut compositor, &ref_view, &frame2, None);
+
+        let partial_rgba = readback_texture_rgba(&ctx, &partial_tex, pw, ph).expect("readback");
+        let ref_rgba = readback_texture_rgba(&ctx, &ref_tex, pw, ph).expect("readback ref");
+        assert_eq!(
+            partial_rgba, ref_rgba,
+            "Rotate90 + 1.5x partial scissor compositing must match full-frame bit-for-bit"
+        );
     }
 }

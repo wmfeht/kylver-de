@@ -34,10 +34,10 @@ use kylver_gpu::{
     DirectScanoutStats, DmabufCaptureBlitter, DmabufImportCache, DmabufPlaneDesc, ExplicitSyncPool,
     ExternalTextureRef, GpuError, GradientRingDraw, ImportedClientTexture, MAX_DMABUF_PLANES,
     MAX_SHADOW_RADIUS_PX, MemfdPanelHost, OutputScanoutCaps, OutputTransform, OverlayBlocker,
-    OverlayBlockerKind, PanelId, ReleaseSyncHandle, RoundedClipRect, ScanoutCandidateSurface,
-    ScanoutDmabufDesc, ScanoutSlot, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem,
-    SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, ShmPixelFormat,
-    ShmTextureCache, SinglePixelTextureCache, SsdDrawItem, VulkanHostContext,
+    OverlayBlockerKind, PanelId, PhysicalRect, ReleaseSyncHandle, RoundedClipRect,
+    ScanoutCandidateSurface, ScanoutDmabufDesc, ScanoutSlot, SceneCompositor, SceneCompositorStats,
+    SceneFrame, SceneItem, SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey,
+    ShmPixelFormat, ShmTextureCache, SinglePixelTextureCache, SsdDrawItem, VulkanHostContext,
     backdrop_blur_halo_px, encode_composited_acquire_barriers, encode_composited_release_barriers,
     encode_foreign_queue_acquire, encode_foreign_queue_release, evaluate_direct_scanout,
     fourcc_to_client_format, is_identity_color_matrix, logical_rect_to_physical_transformed,
@@ -82,6 +82,11 @@ use smithay::{
 use tracing::{debug, trace, warn};
 
 use crate::{
+    backend::damage::{
+        DamageElementKey, OutputDamageTracker, OutputFrameDamagePlan, OutputSceneGlobalState,
+        OutputSceneSnapshot, TrackedDamageElement, project_buffer_damage_to_logical,
+        project_logical_rect_to_physical,
+    },
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
     cursor_theme::{CursorThemeCache, ssd_cursor_to_cursor_icon},
     rune_surface::MAX_RUNE_SURFACE_DIMENSION,
@@ -379,8 +384,23 @@ impl Drop for StageBExplicitSyncBatch<'_> {
     }
 }
 
-/// Optional scanout barrier slots and explicit-sync attachments merged into a single
-/// [`StageBSceneHost`] frame submission (at most `3` `CommandEncoder`s and `1` `vkQueueSubmit`).
+/// Optional per-output damage tracking hook enabling atomic KMS `FB_DAMAGE_CLIPS` and GPU
+/// scissor-clipped partial compositing on scanout swapchain slots.
+pub struct StageBDamageHook<'a> {
+    /// Per-output damage tracker consulted (read-only during frame encoding) to diff the current
+    /// scene snapshot and compute `scanout_damage_clips` + `render_damage_rects`.
+    pub tracker: &'a OutputDamageTracker,
+    /// Stable swapchain buffer slot key whose tracked `buffer_age` determines GPU render damage.
+    pub slot_key: u64,
+    /// Output slot populated with the computed [`OutputFrameDamagePlan`] so the caller can attach
+    /// `scanout_damage_clips` to KMS and call [`OutputDamageTracker::commit`] only after KMS
+    /// submission succeeds.
+    pub plan_out: &'a mut Option<OutputFrameDamagePlan>,
+}
+
+/// Optional scanout barrier slots, explicit-sync attachments, and per-output damage tracking hook
+/// merged into a single [`StageBSceneHost`] frame submission (at most `3` `CommandEncoder`s and
+/// `1` `vkQueueSubmit`).
 #[derive(Default)]
 pub struct StageBScanoutSubmission<'a> {
     /// Scanout slot whose acquire barrier is merged into the single pre-scene barrier
@@ -391,6 +411,9 @@ pub struct StageBScanoutSubmission<'a> {
     pub release_slot: Option<&'a ScanoutSlot>,
     /// Optional explicit-sync wait/signal semaphores staged onto `wgpu_hal::vulkan::Queue`.
     pub explicit_sync: Option<StageBExplicitSyncBatch<'a>>,
+    /// Optional per-output damage tracking hook for `FB_DAMAGE_CLIPS` and partial scissor
+    /// compositing.
+    pub damage: Option<StageBDamageHook<'a>>,
 }
 
 /// Internal submission hook differentiating legacy pre/post command buffers from merged scanout
@@ -3315,7 +3338,7 @@ impl StageBSceneHost {
         target_format: wgpu::TextureFormat,
         spec: OutputRenderTargetSpec,
         options: StageBRenderOptions,
-        hooks: StageBSubmitHooks<'_>,
+        mut hooks: StageBSubmitHooks<'_>,
     ) -> Result<StageBFrameReport, GpuError> {
         if panel_host.gpu_lost() {
             return Err(GpuError::DeviceLost);
@@ -4669,23 +4692,96 @@ impl StageBSceneHost {
         drawn_dmabuf_set.clear();
         let mut drawn_dmabuf_ids: Vec<ClientBufferId> = Vec::new();
 
+        // Compute per-output damage plan (scanout `FB_DAMAGE_CLIPS` + GPU scissor-clipped partial
+        // compositing) before encoding Stage 2 passes when the caller supplies a `StageBDamageHook`.
+        let any_dirty_backdrop = planned_backdrops.iter().any(|b| b.cached_hit.is_none());
+        let partial_render_damage: Option<Vec<PhysicalRect>> =
+            if let StageBSubmitHooks::Scanout(ref mut scanout) = hooks
+                && let Some(ref mut damage_hook) = scanout.damage
+            {
+                let has_visual_bell = !isolating_window
+                    && !state.core.is_locked()
+                    && state.last_visual_bell().is_some()
+                    && state.visual_bell_alpha(now) > 0.0;
+                let has_drop_preview =
+                    !isolating_window && !overview_active && state.core.drop_preview().is_some();
+                let is_workspace_sliding_snap = state.reconciler.is_workspace_sliding();
+                let force_full_frame = mirror_letterbox.is_some()
+                    || isolating_window
+                    || overview_active
+                    || is_workspace_sliding_snap
+                    || state.reconciler.is_animating()
+                    || !active_fades.is_empty()
+                    || self.has_active_wallpaper_animation()
+                    || has_drop_preview
+                    || has_visual_bell;
+                let px_per_logical_snap =
+                    physical_pixels_per_logical(scene_phys_size, src_logical_size, scene_transform);
+                let snapshot = build_output_damage_snapshot(
+                    damage_hook.tracker,
+                    state,
+                    panel_host_ref,
+                    &synced,
+                    &ordered_windows,
+                    &window_ssd_specs,
+                    &self.window_decorations,
+                    &self.deco_view_ids,
+                    &panel_specs,
+                    &ssd_metrics,
+                    spec,
+                    (src_origin_x, src_origin_y),
+                    src_logical_size,
+                    scene_phys_size,
+                    scene_scale,
+                    scene_transform,
+                    px_per_logical_snap,
+                    multi_output,
+                    scene_output_id,
+                    target_workspace,
+                    theme_revision ^ state.decoration_registry.revision().rotate_left(32),
+                    [self.wallpaper_slots[0].1, self.wallpaper_slots[1].1],
+                    has_fullscreen,
+                    active_color_matrix,
+                    force_full_frame,
+                    software_cursor_metrics,
+                    self.ssd_hover.cursor_icon(),
+                    overview_active,
+                    isolating_window,
+                    is_workspace_sliding_snap,
+                );
+                let plan = damage_hook
+                    .tracker
+                    .plan_frame(damage_hook.slot_key, snapshot);
+                let render_rects = (!use_intermediate && !any_dirty_backdrop)
+                    .then(|| plan.render_damage_rects.clone())
+                    .flatten();
+                *damage_hook.plan_out = Some(plan);
+                render_rects
+            } else {
+                None
+            };
+
         let mut pass_items: Vec<SceneItem<'_>> =
             Vec::with_capacity(pending_items.len() + planned_backdrops.len());
 
-        // Helper to flush `pass_items` to `active_view` via `SceneCompositor::encode_pass`.
+        // Helper to flush `pass_items` to `active_view` via `SceneCompositor::encode_pass_with_damage`.
         macro_rules! flush_pass_items {
             ($force_clear_if_uninitialized:expr) => {{
                 let must_run = !pass_items.is_empty()
                     || ($force_clear_if_uninitialized && !has_cleared_target);
                 if must_run {
-                    for item in &pass_items {
-                        if let SceneItem::TexturedQuad {
-                            texture: SceneTextureKey::ClientBuffer(buf_id),
-                            ..
-                        } = item
-                            && drawn_dmabuf_set.insert(*buf_id)
-                        {
-                            drawn_dmabuf_ids.push(*buf_id);
+                    let skip_dmabuf_barriers =
+                        partial_render_damage.as_ref().is_some_and(Vec::is_empty);
+                    if !skip_dmabuf_barriers {
+                        for item in &pass_items {
+                            if let SceneItem::TexturedQuad {
+                                texture: SceneTextureKey::ClientBuffer(buf_id),
+                                ..
+                            } = item
+                                && drawn_dmabuf_set.insert(*buf_id)
+                            {
+                                drawn_dmabuf_ids.push(*buf_id);
+                            }
                         }
                     }
                     let load_op = if has_cleared_target {
@@ -4715,7 +4811,7 @@ impl StageBSceneHost {
                         backdrop_blur: Some(&self.backdrop_blur),
                         ssd_atlas: Some(self.ssd_builder.atlas_mut()),
                     };
-                    let res = self.compositor.encode_pass(
+                    let res = self.compositor.encode_pass_with_damage(
                         ctx,
                         &mut encoder,
                         active_view,
@@ -4723,6 +4819,7 @@ impl StageBSceneHost {
                         &frame,
                         &mut resources,
                         load_op,
+                        partial_render_damage.as_deref(),
                     );
                     if let Err(err) = res {
                         if let Some(inter) = taken_intermediate {
@@ -9341,6 +9438,925 @@ fn collect_surface_damage_since(
             .collect()
     })
     .unwrap_or_default()
+}
+
+fn commit_counter_to_u64(commit: CommitCounter) -> Option<u64> {
+    commit
+        .distance(Some(CommitCounter::default()))
+        .and_then(|d| u64::try_from(d).ok())
+}
+
+fn u64_to_commit_counter(raw: u64) -> Option<CommitCounter> {
+    usize::try_from(raw).ok().map(CommitCounter::from)
+}
+
+fn hash_object_id(id: &ObjectId) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+
+    struct FnvHasher(u64);
+    impl std::hash::Hasher for FnvHasher {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+
+    let mut hasher = FnvHasher(0xcbf2_9ce4_8422_2325);
+    id.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn expand_rect_by_render_mode_bleed(rect: Rect, mode: RenderMode) -> Rect {
+    let bleed = match mode {
+        RenderMode::NineSlice { bleed, .. } | RenderMode::FullFrame { bleed, .. } => bleed,
+    };
+    Rect::new(
+        rect.x - bleed.left as f32,
+        rect.y - bleed.top as f32,
+        rect.width + (bleed.left + bleed.right) as f32,
+        rect.height + (bleed.top + bleed.bottom) as f32,
+    )
+}
+
+fn hash_scene_texture_key(hash: &mut u64, key: SceneTextureKey) {
+    match key {
+        SceneTextureKey::ClientBuffer(id) => {
+            fnv1a_mix_u64(hash, 1);
+            fnv1a_mix_u64(hash, id.0);
+        }
+        SceneTextureKey::ShmBuffer(id) => {
+            fnv1a_mix_u64(hash, 2);
+            fnv1a_mix_u64(hash, id.0);
+        }
+        SceneTextureKey::SinglePixel(rgba) => {
+            fnv1a_mix_u64(hash, 3);
+            for c in rgba {
+                fnv1a_mix_u64(hash, u64::from(c));
+            }
+        }
+        SceneTextureKey::ShellPanel(id) => {
+            fnv1a_mix_u64(hash, 4);
+            fnv1a_mix_u64(hash, id.0);
+        }
+        SceneTextureKey::ExternalView(id) => {
+            fnv1a_mix_u64(hash, 5);
+            fnv1a_mix_u64(hash, id);
+        }
+        SceneTextureKey::CachedBackdrop(cache_key) => {
+            fnv1a_mix_u64(hash, 6);
+            fnv1a_mix_u64(hash, u64::from(cache_key.output_id));
+            fnv1a_mix_u64(hash, cache_key.panel_id);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "surface damage element builder needs tracker, surface metadata, resolved buffer, draw/clip rects, and output projection parameters"
+)]
+fn build_surface_damage_element(
+    tracker: &OutputDamageTracker,
+    key: DamageElementKey,
+    surface: &WlSurface,
+    resolved: &ResolvedSurfaceBuffer,
+    draw_rect: Rect,
+    uv_rect: Rect,
+    opacity: f32,
+    corner_radius_px: f32,
+    src_logical_size: [f32; 2],
+    scene_phys_size: (u32, u32),
+    scene_scale: f32,
+    scene_transform: OutputTransform,
+) -> Option<TrackedDamageElement> {
+    let visual_bounds = project_logical_rect_to_physical(
+        draw_rect,
+        src_logical_size,
+        scene_phys_size,
+        scene_scale,
+        scene_transform,
+        1,
+    )?;
+
+    let mut state_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_mix_u64(
+        &mut state_hash,
+        u64::from(resolved.buffer_size.0) | (u64::from(resolved.buffer_size.1) << 32),
+    );
+    fnv1a_mix_u64(
+        &mut state_hash,
+        u64::from(resolved.surface_size.0 as u32)
+            | (u64::from(resolved.surface_size.1 as u32) << 32),
+    );
+    fnv1a_mix_u64(&mut state_hash, u64::from(uv_rect.x.to_bits()));
+    fnv1a_mix_u64(&mut state_hash, u64::from(uv_rect.y.to_bits()));
+    fnv1a_mix_u64(&mut state_hash, u64::from(uv_rect.width.to_bits()));
+    fnv1a_mix_u64(&mut state_hash, u64::from(uv_rect.height.to_bits()));
+    fnv1a_mix_u64(&mut state_hash, u64::from(resolved.buffer_transform as u8));
+    fnv1a_mix_u64(&mut state_hash, u64::from(resolved.is_opaque));
+    fnv1a_mix_u64(&mut state_hash, u64::from(opacity.to_bits()));
+    fnv1a_mix_u64(&mut state_hash, u64::from(corner_radius_px.to_bits()));
+
+    let surface_commit = resolved.commit.and_then(commit_counter_to_u64);
+    // Double/triple-buffered Wayland DMA-BUF and `wl_shm` clients cycle `wl_buffer` IDs on every
+    // frame while posting incremental sub-surface damage; only include `texture_key` in the
+    // structural hash when no `CommitCounter` is available or for single-pixel/panel textures.
+    if surface_commit.is_none()
+        || matches!(
+            resolved.texture_key,
+            SceneTextureKey::SinglePixel(_) | SceneTextureKey::ShellPanel(_)
+        )
+    {
+        hash_scene_texture_key(&mut state_hash, resolved.texture_key);
+    }
+
+    let prev_commit = tracker.prev_surface_commit(key);
+    let committed_damage = if let (Some(prev_raw), Some(cur_raw)) = (prev_commit, surface_commit)
+        && prev_raw != cur_raw
+        && let Some(prev_cc) = u64_to_commit_counter(prev_raw)
+    {
+        let raw_buf_rects = collect_surface_damage_since(surface, Some(prev_cc));
+        let mut phys_rects = Vec::with_capacity(raw_buf_rects.len());
+        for buf_rect in raw_buf_rects {
+            if let Some(logical_dmg) = project_buffer_damage_to_logical(
+                buf_rect,
+                resolved.buffer_size,
+                uv_rect,
+                resolved.buffer_transform,
+                draw_rect,
+            ) && let Some(phys_dmg) = project_logical_rect_to_physical(
+                logical_dmg,
+                src_logical_size,
+                scene_phys_size,
+                scene_scale,
+                scene_transform,
+                1,
+            ) {
+                // Clamp sub-surface damage strictly inside the clipped surface's physical bounds.
+                let x0 = phys_dmg.x.max(visual_bounds.x);
+                let y0 = phys_dmg.y.max(visual_bounds.y);
+                let x1 = phys_dmg.right().min(visual_bounds.right());
+                let y1 = phys_dmg.bottom().min(visual_bounds.bottom());
+                if x1 > x0 && y1 > y0 {
+                    phys_rects.push(PhysicalRect::new(x0, y0, x1 - x0, y1 - y0));
+                }
+            }
+        }
+        Some(phys_rects)
+    } else {
+        None
+    };
+
+    Some(TrackedDamageElement {
+        key,
+        visual_bounds,
+        content_bounds: Some(visual_bounds),
+        blur_halo_bounds: None,
+        state_hash,
+        surface_commit,
+        committed_damage,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "snapshot builder summarizes the full per-output Stage B scene graph in one pass without duplicating state"
+)]
+fn build_output_damage_snapshot(
+    tracker: &OutputDamageTracker,
+    state: &KylverState,
+    panel_host: &MemfdPanelHost,
+    synced: &SyncedSurfaceBuffers,
+    ordered_windows: &[OrderedVisibleWindow],
+    window_ssd_specs: &HashMap<WindowId, (SsdWindowSpec, Option<PendingSsdDraw>)>,
+    window_decorations: &HashMap<WindowId, WindowDecorationPlan>,
+    deco_view_ids: &HashMap<DecorationSurfaceId, (u64, u64)>,
+    panel_specs: &[PanelDrawSpec],
+    ssd_metrics: &SsdMetrics,
+    spec: OutputRenderTargetSpec,
+    src_origin: (f32, f32),
+    src_logical_size: [f32; 2],
+    scene_phys_size: (u32, u32),
+    scene_scale: f32,
+    scene_transform: OutputTransform,
+    px_per_logical: (f32, f32),
+    multi_output: bool,
+    scene_output_id: OutputId,
+    target_workspace: u32,
+    theme_revision: u64,
+    wallpaper_generations: [Option<u64>; 2],
+    has_fullscreen: bool,
+    active_color_matrix: Option<[f32; 9]>,
+    force_full_frame: bool,
+    software_cursor_metrics: Option<(u32, u32, i32, i32)>,
+    ssd_hover_cursor: SsdCursorIcon,
+    overview_active: bool,
+    isolating_window: bool,
+    is_workspace_sliding: bool,
+) -> OutputSceneSnapshot {
+    let global = OutputSceneGlobalState {
+        physical_size: spec.physical_size,
+        scale_120: scale_to_scale_120(spec.effective_scale()),
+        transform: spec.transform as u8,
+        mirror_of: spec.mirror_source.map(|id| u64::from(id.0)),
+        theme_revision,
+        wallpaper_generations,
+        active_workspace: target_workspace,
+        has_fullscreen,
+        shader_ctm_bits: active_color_matrix.map(|m| m.map(f32::to_bits)),
+        force_full_frame,
+    };
+
+    if force_full_frame {
+        return OutputSceneSnapshot {
+            global,
+            elements: Vec::new(),
+        };
+    }
+
+    let (src_origin_x, src_origin_y) = src_origin;
+    let [src_logical_w, src_logical_h] = src_logical_size;
+    let mut elements: Vec<TrackedDamageElement> =
+        Vec::with_capacity(ordered_windows.len() * 2 + panel_specs.len() + 8);
+
+    let push_panel_layer_elements = |layer: PanelLayer, out: &mut Vec<TrackedDamageElement>| {
+        for panel in panel_specs.iter().filter(|p| p.layer == layer) {
+            let br = &panel.blur_region;
+            let has_shadow = br.shadow_radius_px > 0.0 && br.shadow_color[3] > 0.0;
+            let has_blur = br.blur_px > 0;
+            let shadow_pad = if has_shadow {
+                br.shadow_radius_px + br.shadow_offset[0].abs().max(br.shadow_offset[1].abs()) + 2.0
+            } else {
+                0.0
+            };
+            let visual_logical = Rect::new(
+                panel.rect.x - shadow_pad,
+                panel.rect.y - shadow_pad,
+                panel.rect.width + shadow_pad * 2.0,
+                panel.rect.height + shadow_pad * 2.0,
+            );
+            let Some(visual_bounds) = project_logical_rect_to_physical(
+                visual_logical,
+                src_logical_size,
+                scene_phys_size,
+                scene_scale,
+                scene_transform,
+                1,
+            ) else {
+                continue;
+            };
+            let blur_halo_bounds = if has_blur || has_shadow {
+                let halo_pad = (br.blur_px as f32).max(shadow_pad) + 2.0;
+                let halo_logical = Rect::new(
+                    panel.rect.x - halo_pad,
+                    panel.rect.y - halo_pad,
+                    panel.rect.width + halo_pad * 2.0,
+                    panel.rect.height + halo_pad * 2.0,
+                );
+                project_logical_rect_to_physical(
+                    halo_logical,
+                    src_logical_size,
+                    scene_phys_size,
+                    scene_scale,
+                    scene_transform,
+                    1,
+                )
+            } else {
+                None
+            };
+
+            let mut state_hash: u64 = 0xcbf2_9ce4_8422_2325;
+            fnv1a_mix_u64(&mut state_hash, panel.layer as u64);
+            fnv1a_mix_u64(&mut state_hash, u64::from(br.blur_px));
+            fnv1a_mix_u64(&mut state_hash, u64::from(br.corner_radius_px.to_bits()));
+            fnv1a_mix_u64(&mut state_hash, u64::from(br.shadow_radius_px.to_bits()));
+            fnv1a_mix_u64(&mut state_hash, u64::from(br.opacity_u8));
+            for c in br.tint_rgba {
+                fnv1a_mix_u64(&mut state_hash, u64::from(c.to_bits()));
+            }
+            for c in br.shadow_color {
+                fnv1a_mix_u64(&mut state_hash, u64::from(c.to_bits()));
+            }
+            if let Some(surf) = panel_host.panel(panel.panel_id) {
+                fnv1a_mix_u64(&mut state_hash, surf.target_generation());
+                fnv1a_mix_u64(
+                    &mut state_hash,
+                    surf.last_frame_seq().map_or(u64::MAX, u64::from),
+                );
+            }
+            out.push(TrackedDamageElement {
+                key: DamageElementKey::ShellPanel(panel.panel_id.0),
+                visual_bounds,
+                content_bounds: Some(visual_bounds),
+                blur_halo_bounds,
+                state_hash,
+                surface_commit: None,
+                committed_damage: None,
+            });
+        }
+    };
+
+    // Layer 1 & 2: Background & Bottom panels.
+    push_panel_layer_elements(PanelLayer::Background, &mut elements);
+    push_panel_layer_elements(PanelLayer::Bottom, &mut elements);
+
+    // Layer 3: Managed windows back-to-front.
+    let sliding_this_output =
+        is_workspace_sliding && (!multi_output || state.core.focused_output() == scene_output_id);
+    for item in ordered_windows {
+        let win_id = item.id;
+        let raw_pose = &item.pose;
+        let committed_size = item.committed_size;
+        let is_fullscreen = item.fullscreen;
+
+        let deco_plan = window_decorations.get(&win_id).copied();
+        let (insets, ssd_radius_px, pending_ssd) =
+            if let Some((ssd_spec, pending)) = window_ssd_specs.get(&win_id) {
+                let use_insets = pending.is_some();
+                let insets = if use_insets {
+                    ssd_metrics.insets(ssd_spec.style, ssd_spec.state)
+                } else {
+                    kylver_ssd::SsdInsets::ZERO
+                };
+                let radius = if is_fullscreen {
+                    0.0
+                } else {
+                    ssd_metrics.content_radius(ssd_spec.style, ssd_spec.state)
+                };
+                (insets, radius, pending.as_ref())
+            } else {
+                (kylver_ssd::SsdInsets::ZERO, 0.0, None)
+            };
+
+        let snap_pixel_grid = should_snap_window_to_pixel_grid(
+            raw_pose,
+            item.in_overview,
+            item.outgoing,
+            overview_active,
+            sliding_this_output,
+            state.reconciler.is_window_geometry_animating(win_id),
+        );
+        let (effective_pose, content_rect) = if snap_pixel_grid {
+            snap_window_pose_and_content_rect(raw_pose, insets, px_per_logical)
+        } else {
+            (raw_pose.clone(), insets.content_rect(raw_pose.rect))
+        };
+        let pose = &effective_pose;
+
+        let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
+        let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
+        let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
+        let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
+        if vis_y_f + vis_h_f <= 0.0 || vis_y_f >= src_logical_h {
+            continue;
+        }
+        let visual_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
+
+        let deco_radius_px = if is_fullscreen {
+            0.0
+        } else {
+            let raw_max = deco_plan.map_or(0.0_f32, |p| {
+                p.client_radii.into_iter().fold(0.0_f32, f32::max)
+            });
+            if pose.scale < 0.999 {
+                raw_max * pose.scale.clamp(0.35, 1.0)
+            } else {
+                raw_max
+            }
+        };
+        let content_radius_px = ssd_radius_px.max(deco_radius_px);
+
+        // Expand chrome bounding rect by Luau underlay/overlay decoration bleed and tab strip.
+        let mut chrome_logical = visual_rect;
+        let union_rect = |a: Rect, b: Rect| -> Rect {
+            let x0 = a.x.min(b.x);
+            let y0 = a.y.min(b.y);
+            let x1 = (a.x + a.width).max(b.x + b.width);
+            let y1 = (a.y + a.height).max(b.y + b.height);
+            Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+        };
+        let mut chrome_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv1a_mix_u64(&mut chrome_hash, u64::from(pose.rect.x.to_bits()));
+        fnv1a_mix_u64(&mut chrome_hash, u64::from(pose.rect.y.to_bits()));
+        fnv1a_mix_u64(&mut chrome_hash, u64::from(pose.rect.width.to_bits()));
+        fnv1a_mix_u64(&mut chrome_hash, u64::from(pose.rect.height.to_bits()));
+        fnv1a_mix_u64(&mut chrome_hash, u64::from(pose.scale.to_bits()));
+        fnv1a_mix_u64(&mut chrome_hash, u64::from(pose.rotation.to_bits()));
+        fnv1a_mix_u64(&mut chrome_hash, u64::from(pose.opacity.to_bits()));
+        fnv1a_mix_u64(&mut chrome_hash, u64::from(content_radius_px.to_bits()));
+        fnv1a_mix_u64(&mut chrome_hash, u64::from(committed_size.width as u32));
+        fnv1a_mix_u64(&mut chrome_hash, u64::from(committed_size.height as u32));
+        fnv1a_mix_u64(
+            &mut chrome_hash,
+            u64::from(state.has_active_modal_child(win_id)),
+        );
+        if let Some(ssd) = pending_ssd {
+            fnv1a_mix_u64(&mut chrome_hash, ssd.content_revision);
+        }
+        if let Some(plan) = deco_plan {
+            if let Some((surf_id, mode, _, _)) = plan.underlay {
+                chrome_logical = union_rect(
+                    chrome_logical,
+                    expand_rect_by_render_mode_bleed(visual_rect, mode),
+                );
+                if let Some(&(ext_id, generation)) = deco_view_ids.get(&surf_id) {
+                    fnv1a_mix_u64(&mut chrome_hash, ext_id);
+                    fnv1a_mix_u64(&mut chrome_hash, generation);
+                }
+            }
+            if let Some((surf_id, mode, _, _)) = plan.overlay {
+                chrome_logical = union_rect(
+                    chrome_logical,
+                    expand_rect_by_render_mode_bleed(visual_rect, mode),
+                );
+                if let Some(&(ext_id, generation)) = deco_view_ids.get(&surf_id) {
+                    fnv1a_mix_u64(&mut chrome_hash, ext_id);
+                    fnv1a_mix_u64(&mut chrome_hash, generation);
+                }
+            }
+            if let Some((tab_id, off_x, off_y, cw, ch, _, _)) = plan.tab_indicator {
+                let tab_rect = Rect::new(
+                    vis_x_f + off_x as f32,
+                    vis_y_f + off_y as f32,
+                    cw.max(1) as f32,
+                    ch.max(1) as f32,
+                );
+                chrome_logical = union_rect(chrome_logical, tab_rect);
+                if let Some(&(ext_id, generation)) = deco_view_ids.get(&tab_id) {
+                    fnv1a_mix_u64(&mut chrome_hash, ext_id);
+                    fnv1a_mix_u64(&mut chrome_hash, generation);
+                }
+            }
+        }
+
+        let resize_anchor = state.content_resize_anchor(win_id);
+        let anchor_offset =
+            compute_resize_anchor_offset(content_rect, committed_size, resize_anchor);
+
+        // Emit window chrome element first, followed by client surface tree nodes.
+        if let Some(chrome_bounds) = project_logical_rect_to_physical(
+            chrome_logical,
+            src_logical_size,
+            scene_phys_size,
+            scene_scale,
+            scene_transform,
+            1,
+        ) {
+            let content_bounds = project_logical_rect_to_physical(
+                content_rect,
+                src_logical_size,
+                scene_phys_size,
+                scene_scale,
+                scene_transform,
+                1,
+            );
+            elements.push(TrackedDamageElement {
+                key: DamageElementKey::WindowChrome(win_id.0),
+                visual_bounds: chrome_bounds,
+                content_bounds,
+                blur_halo_bounds: None,
+                state_hash: chrome_hash,
+                surface_commit: None,
+                committed_damage: None,
+            });
+        }
+
+        if let Some(window) = state.windows.get(&win_id)
+            && let Some(wl_surface) = window.wl_surface()
+        {
+            let geo_offset = match window {
+                ManagedWindow::Wayland(_) => window_geometry_offset(&wl_surface),
+                ManagedWindow::X11(_) => (0, 0).into(),
+            };
+
+            if let ManagedWindow::Wayland(_) = window
+                && let Some(rune_surf) = state.rune_surfaces.surface(&wl_surface.id())
+            {
+                if let Some(panel_surf) = panel_host.panel(rune_surf.id)
+                    && let Some(rune_bounds) = project_logical_rect_to_physical(
+                        content_rect,
+                        src_logical_size,
+                        scene_phys_size,
+                        scene_scale,
+                        scene_transform,
+                        1,
+                    )
+                {
+                    let mut rune_hash: u64 = 0xcbf2_9ce4_8422_2325;
+                    fnv1a_mix_u64(&mut rune_hash, rune_surf.id.0);
+                    fnv1a_mix_u64(&mut rune_hash, panel_surf.target_generation());
+                    fnv1a_mix_u64(
+                        &mut rune_hash,
+                        panel_surf.last_frame_seq().map_or(u64::MAX, u64::from),
+                    );
+                    elements.push(TrackedDamageElement {
+                        key: DamageElementKey::WindowSurface {
+                            window_id: win_id.0,
+                            surface_hash: hash_object_id(&wl_surface.id()),
+                        },
+                        visual_bounds: rune_bounds,
+                        content_bounds: Some(rune_bounds),
+                        blur_halo_bounds: None,
+                        state_hash: rune_hash,
+                        surface_commit: None,
+                        committed_damage: None,
+                    });
+                }
+            } else {
+                let root_id = wl_surface.id();
+                for (surf, sub_offset) in collect_surface_tree_back_to_front(&wl_surface, (0, 0)) {
+                    let Some(resolved) = synced.get(&surf) else {
+                        continue;
+                    };
+                    let quad = if surf.id() == root_id {
+                        build_root_surface_quad(
+                            pose,
+                            content_rect,
+                            content_rect,
+                            content_radius_px,
+                            resolved,
+                            geo_offset,
+                            anchor_offset,
+                            px_per_logical,
+                            snap_pixel_grid,
+                        )
+                    } else {
+                        build_subsurface_quad(
+                            pose,
+                            content_rect,
+                            content_rect,
+                            content_radius_px,
+                            resolved,
+                            sub_offset,
+                            geo_offset,
+                            anchor_offset,
+                            px_per_logical,
+                            snap_pixel_grid,
+                        )
+                    };
+                    if let Some(quad) = quad {
+                        let key = DamageElementKey::WindowSurface {
+                            window_id: win_id.0,
+                            surface_hash: hash_object_id(&surf.id()),
+                        };
+                        if let Some(elem) = build_surface_damage_element(
+                            tracker,
+                            key,
+                            &surf,
+                            resolved,
+                            quad.pose.rect,
+                            quad.uv_rect,
+                            quad.effective_opacity(),
+                            quad.corner_radius_px,
+                            src_logical_size,
+                            scene_phys_size,
+                            scene_scale,
+                            scene_transform,
+                        ) {
+                            elements.push(elem);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Layer 4: Docked status bar panels.
+    push_panel_layer_elements(PanelLayer::Bar, &mut elements);
+
+    // Layer 5: Active `xdg_popup` trees.
+    for item in ordered_windows {
+        if item.outgoing {
+            continue;
+        }
+        let win_id = item.id;
+        let pose = &item.pose;
+        let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {
+            continue;
+        };
+        let insets = window_ssd_specs
+            .get(&win_id)
+            .filter(|(_, pending)| pending.is_some())
+            .map(|(ssd_spec, _)| ssd_metrics.insets(ssd_spec.style, ssd_spec.state))
+            .unwrap_or(kylver_ssd::SsdInsets::ZERO);
+        let content_rect = insets.content_rect(pose.rect);
+        let win_x = content_rect.x.round() as i32;
+        let win_y = content_rect.y.round() as i32;
+        for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+            let popup_geo_loc = popup.geometry().loc;
+            let px = win_x + popup_loc.x - popup_geo_loc.x;
+            let py = win_y + popup_loc.y - popup_geo_loc.y;
+            for (surf, sub_offset) in
+                collect_surface_tree_back_to_front(popup.wl_surface(), (px, py))
+            {
+                let Some(resolved) = synced.get(&surf) else {
+                    continue;
+                };
+                let dst = Rect::new(
+                    sub_offset.x as f32,
+                    sub_offset.y as f32,
+                    resolved.surface_size.0.max(1) as f32,
+                    resolved.surface_size.1.max(1) as f32,
+                );
+                let key = DamageElementKey::PopupSurface(hash_object_id(&surf.id()));
+                if let Some(elem) = build_surface_damage_element(
+                    tracker,
+                    key,
+                    &surf,
+                    resolved,
+                    dst,
+                    resolved.src_uv,
+                    pose.opacity,
+                    0.0,
+                    src_logical_size,
+                    scene_phys_size,
+                    scene_scale,
+                    scene_transform,
+                ) {
+                    elements.push(elem);
+                }
+            }
+        }
+    }
+
+    // Layer 6: XWayland override-redirect windows.
+    for or_win in &state.override_redirect_windows {
+        if !or_win.alive() {
+            continue;
+        }
+        let Some(wl_surface) = or_win.wl_surface() else {
+            continue;
+        };
+        let geo = state.x11_surface_logical_rect(or_win);
+        let local_x = snap_coord_to_physical_grid(geo.x - src_origin_x, px_per_logical.0);
+        let local_y = snap_coord_to_physical_grid(geo.y - src_origin_y, px_per_logical.1);
+        if multi_output {
+            let or_rect = Rect::new(local_x, local_y, geo.width.max(1.0), geo.height.max(1.0));
+            if or_rect.x >= src_logical_w
+                || or_rect.x + or_rect.width <= 0.0
+                || or_rect.y >= src_logical_h
+                || or_rect.y + or_rect.height <= 0.0
+            {
+                continue;
+            }
+        }
+        for (surf, sub_offset) in collect_surface_tree_back_to_front(&wl_surface, (0, 0)) {
+            let Some(resolved) = synced.get(&surf) else {
+                continue;
+            };
+            let (eff_w, eff_h, _, _) =
+                resolve_surface_logical_draw_size(resolved, px_per_logical, true);
+            let dst = Rect::new(
+                local_x + sub_offset.x as f32,
+                local_y + sub_offset.y as f32,
+                eff_w,
+                eff_h,
+            );
+            let key = DamageElementKey::OverrideRedirectSurface(hash_object_id(&surf.id()));
+            if let Some(elem) = build_surface_damage_element(
+                tracker,
+                key,
+                &surf,
+                resolved,
+                dst,
+                resolved.src_uv,
+                1.0,
+                0.0,
+                src_logical_size,
+                scene_phys_size,
+                scene_scale,
+                scene_transform,
+            ) {
+                elements.push(elem);
+            }
+        }
+    }
+
+    // Layer 7 & 8: Top & Overlay shell panels.
+    push_panel_layer_elements(PanelLayer::Top, &mut elements);
+    push_panel_layer_elements(PanelLayer::Overlay, &mut elements);
+
+    // Layer 8.5: Active IME candidate popups.
+    if !state.core.is_locked() && !isolating_window {
+        let ime_popups = if multi_output {
+            state.ime.visible_popups_for_output(scene_output_id)
+        } else {
+            state.ime.visible_popups()
+        };
+        for popup in ime_popups {
+            for (surf, sub_offset) in collect_surface_tree_back_to_front(
+                popup.surface.wl_surface(),
+                (popup.origin.x, popup.origin.y),
+            ) {
+                let Some(resolved) = synced.get(&surf) else {
+                    continue;
+                };
+                let dst = Rect::new(
+                    sub_offset.x as f32,
+                    sub_offset.y as f32,
+                    resolved.surface_size.0.max(1) as f32,
+                    resolved.surface_size.1.max(1) as f32,
+                );
+                let key = DamageElementKey::ImePopupSurface(hash_object_id(&surf.id()));
+                if let Some(elem) = build_surface_damage_element(
+                    tracker,
+                    key,
+                    &surf,
+                    resolved,
+                    dst,
+                    resolved.src_uv,
+                    1.0,
+                    0.0,
+                    src_logical_size,
+                    scene_phys_size,
+                    scene_scale,
+                    scene_transform,
+                ) {
+                    elements.push(elem);
+                }
+            }
+        }
+    }
+
+    let local_pointer = Point::<f64, Logical>::from((
+        state.pointer_location.x - f64::from(src_origin_x),
+        state.pointer_location.y - f64::from(src_origin_y),
+    ));
+    let pointer_on_output = !multi_output
+        || (local_pointer.x >= -64.0
+            && local_pointer.y >= -64.0
+            && local_pointer.x <= f64::from(src_logical_w) + 64.0
+            && local_pointer.y <= f64::from(src_logical_h) + 64.0);
+
+    // Layer 9: Drag-and-drop preview icon.
+    if pointer_on_output
+        && let Some(ref dnd_icon) = state.dnd_icon
+        && dnd_icon.surface.alive()
+    {
+        let icon_x = local_pointer.x.round() as i32 + dnd_icon.offset.x;
+        let icon_y = local_pointer.y.round() as i32 + dnd_icon.offset.y;
+        for (surf, sub_offset) in
+            collect_surface_tree_back_to_front(&dnd_icon.surface, (icon_x, icon_y))
+        {
+            let Some(resolved) = synced.get(&surf) else {
+                continue;
+            };
+            let dst = Rect::new(
+                sub_offset.x as f32,
+                sub_offset.y as f32,
+                resolved.surface_size.0.max(1) as f32,
+                resolved.surface_size.1.max(1) as f32,
+            );
+            let key = DamageElementKey::DndIconSurface(hash_object_id(&surf.id()));
+            if let Some(elem) = build_surface_damage_element(
+                tracker,
+                key,
+                &surf,
+                resolved,
+                dst,
+                resolved.src_uv,
+                1.0,
+                0.0,
+                src_logical_size,
+                scene_phys_size,
+                scene_scale,
+                scene_transform,
+            ) {
+                elements.push(elem);
+            }
+        }
+    }
+
+    // Layer 10: Software / client pointer cursor (only when hardware cursor plane is inactive).
+    if pointer_on_output
+        && let Some((cursor_w, cursor_h, cursor_hx, cursor_hy)) = software_cursor_metrics
+    {
+        let force_default_cursor = state.shell.has_visible_overlay_or_launcher() || overview_active;
+        let ssd_override = !force_default_cursor && ssd_hover_cursor != SsdCursorIcon::Default;
+        let locked_hidden = !force_default_cursor && state.is_pointer_locked();
+        match &state.cursor_status {
+            _ if locked_hidden => {}
+            CursorImageStatus::Hidden if !force_default_cursor => {}
+            CursorImageStatus::Surface(cursor_surface)
+                if !force_default_cursor && !ssd_override =>
+            {
+                let hotspot = with_states(cursor_surface, |states| {
+                    states
+                        .data_map
+                        .get::<CursorImageSurfaceData>()
+                        .map(|data| data.lock().map(|g| g.hotspot).unwrap_or_default())
+                        .unwrap_or_default()
+                });
+                let cx = local_pointer.x.round() as i32 - hotspot.x;
+                let cy = local_pointer.y.round() as i32 - hotspot.y;
+                let mut pushed_client = false;
+                for (surf, sub_offset) in
+                    collect_surface_tree_back_to_front(cursor_surface, (cx, cy))
+                {
+                    let Some(resolved) = synced.get(&surf) else {
+                        continue;
+                    };
+                    let dst = Rect::new(
+                        sub_offset.x as f32,
+                        sub_offset.y as f32,
+                        resolved.surface_size.0.max(1) as f32,
+                        resolved.surface_size.1.max(1) as f32,
+                    );
+                    if let Some(elem) = build_surface_damage_element(
+                        tracker,
+                        DamageElementKey::ClientCursorSurface(hash_object_id(&surf.id())),
+                        &surf,
+                        resolved,
+                        dst,
+                        resolved.src_uv,
+                        1.0,
+                        0.0,
+                        src_logical_size,
+                        scene_phys_size,
+                        scene_scale,
+                        scene_transform,
+                    ) {
+                        elements.push(elem);
+                        pushed_client = true;
+                    }
+                }
+                if !pushed_client {
+                    let dst = Rect::new(
+                        local_pointer.x.round() as f32 - cursor_hx as f32,
+                        local_pointer.y.round() as f32 - cursor_hy as f32,
+                        cursor_w as f32,
+                        cursor_h as f32,
+                    );
+                    if let Some(bounds) = project_logical_rect_to_physical(
+                        dst,
+                        src_logical_size,
+                        scene_phys_size,
+                        scene_scale,
+                        scene_transform,
+                        1,
+                    ) {
+                        let mut cur_hash: u64 = 0xcbf2_9ce4_8422_2325;
+                        fnv1a_mix_u64(&mut cur_hash, state.cursor_generation());
+                        fnv1a_mix_u64(&mut cur_hash, u64::from(cursor_w));
+                        fnv1a_mix_u64(&mut cur_hash, u64::from(cursor_h));
+                        fnv1a_mix_u64(&mut cur_hash, u64::from(cursor_hx as u32));
+                        fnv1a_mix_u64(&mut cur_hash, u64::from(cursor_hy as u32));
+                        elements.push(TrackedDamageElement {
+                            key: DamageElementKey::SoftwareCursor,
+                            visual_bounds: bounds,
+                            content_bounds: Some(bounds),
+                            blur_halo_bounds: None,
+                            state_hash: cur_hash,
+                            surface_commit: None,
+                            committed_damage: None,
+                        });
+                    }
+                }
+            }
+            _ => {
+                let dst = Rect::new(
+                    local_pointer.x.round() as f32 - cursor_hx as f32,
+                    local_pointer.y.round() as f32 - cursor_hy as f32,
+                    cursor_w as f32,
+                    cursor_h as f32,
+                );
+                if let Some(bounds) = project_logical_rect_to_physical(
+                    dst,
+                    src_logical_size,
+                    scene_phys_size,
+                    scene_scale,
+                    scene_transform,
+                    1,
+                ) {
+                    let mut cur_hash: u64 = 0xcbf2_9ce4_8422_2325;
+                    fnv1a_mix_u64(&mut cur_hash, state.cursor_generation());
+                    fnv1a_mix_u64(&mut cur_hash, u64::from(cursor_w));
+                    fnv1a_mix_u64(&mut cur_hash, u64::from(cursor_h));
+                    fnv1a_mix_u64(&mut cur_hash, u64::from(cursor_hx as u32));
+                    fnv1a_mix_u64(&mut cur_hash, u64::from(cursor_hy as u32));
+                    fnv1a_mix_u64(&mut cur_hash, ssd_hover_cursor as u64);
+                    if let CursorImageStatus::Named(named) = state.cursor_status {
+                        fnv1a_mix_u64(&mut cur_hash, named as u64);
+                    }
+                    elements.push(TrackedDamageElement {
+                        key: DamageElementKey::SoftwareCursor,
+                        visual_bounds: bounds,
+                        content_bounds: Some(bounds),
+                        blur_halo_bounds: None,
+                        state_hash: cur_hash,
+                        surface_commit: None,
+                        committed_damage: None,
+                    });
+                }
+            }
+        }
+    }
+
+    OutputSceneSnapshot { global, elements }
 }
 
 struct SurfaceScanoutInfo {
@@ -15098,6 +16114,7 @@ mod tests {
                         signal: Some(signal),
                         outcome: &mut outcome,
                     }),
+                    damage: None,
                 },
             )
             .expect("render frame with scanout submission");
@@ -15150,6 +16167,7 @@ mod tests {
                     signal: Some(err_signal),
                     outcome: &mut err_outcome,
                 }),
+                damage: None,
             },
         );
         assert!(matches!(
@@ -15255,6 +16273,7 @@ mod tests {
                             signal: Some(signal),
                             outcome: &mut outcome,
                         }),
+                        damage: None,
                     },
                 )
                 .expect("render sustained frame");
@@ -18297,5 +19316,432 @@ mod tests {
             w_client,
             display,
         ));
+    }
+
+    #[test]
+    fn stage_b_damage_hook_partial_compositing_matches_full_frame_for_client_damage_buffer() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        use std::os::fd::AsFd as _;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use kylver_gpu::readback_texture_rgba;
+        use wayland_client::{
+            Connection, Dispatch, EventQueue, QueueHandle,
+            protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        use super::{
+            OutputDamageTracker, OutputFrameDamagePlan, OutputRenderTargetSpec, StageBDamageHook,
+            StageBRenderOptions, StageBScanoutSubmission, StageBSceneHost,
+        };
+        use crate::state::ClientState;
+
+        #[derive(Default)]
+        struct DamageClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            shm: Option<wl_shm::WlShm>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            configured: bool,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for DamageClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for DamageClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for DamageClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm::WlShm, ()> for DamageClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm::WlShm,
+                _: wl_shm::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm_pool::WlShmPool, ()> for DamageClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm_pool::WlShmPool,
+                _: wl_shm_pool::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_buffer::WlBuffer, ()> for DamageClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_buffer::WlBuffer,
+                _: wl_buffer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for DamageClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                ev: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for DamageClient {
+            fn event(
+                state: &mut Self,
+                xdg: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    xdg.ack_configure(serial);
+                    state.configured = true;
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for DamageClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut EventQueue<DamageClient>,
+                    client: &mut DamageClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch clients");
+                display.flush_clients().expect("flush clients");
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        let (out_w, out_h) = (200_u32, 160_u32);
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-damage-hook-test".to_owned(),
+            Size::new(out_w as i32, out_h as i32),
+            true,
+            None,
+            None,
+            None,
+            kylver_tokens::ThemeStore::new(SemanticTokens::dark_default()),
+        )
+        .expect("init state");
+        state.headless_mode = true;
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("pair");
+        let _sc = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(client_sock).expect("conn");
+        let mut queue = conn.new_event_queue::<DamageClient>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = DamageClient::default();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let comp = client.compositor.as_ref().expect("compositor").clone();
+        let shm = client.shm.as_ref().expect("wl_shm").clone();
+        let wm = client.wm_base.as_ref().expect("xdg_wm_base").clone();
+
+        let surf = comp.create_surface(&qh, ());
+        let xdg_surf = wm.get_xdg_surface(&surf, &qh, ());
+        let _toplevel = xdg_surf.get_toplevel(&qh, ());
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(client.configured);
+
+        let (buf_w, buf_h) = (out_w as i32, out_h as i32);
+        let stride = buf_w * 4;
+        let buf_bytes = (stride * buf_h) as usize;
+        let mut pixels = vec![0_u8; buf_bytes];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            *px = [200, 40, 20, 255]; // BGRA blue-ish base
+        }
+        let mut shm_file = tempfile::tempfile().expect("shm tempfile");
+        shm_file.write_all(&pixels).expect("write shm");
+        shm_file.flush().expect("flush shm");
+        let pool = shm.create_pool(shm_file.as_fd(), buf_bytes as i32, &qh, ());
+        let buffer = pool.create_buffer(0, buf_w, buf_h, stride, wl_shm::Format::Xrgb8888, &qh, ());
+
+        surf.attach(Some(&buffer), 0, 0);
+        surf.damage_buffer(0, 0, buf_w, buf_h);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        // Settle spring animations deterministically so steady-state partial compositing is eligible.
+        for _ in 0..240 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(
+            !state.reconciler.is_animating(),
+            "springs must be settled before steady-state partial compositing"
+        );
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+        let focused = state.core.focused_output();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+
+        let make_target = |label: &str| {
+            let tex = panel_host
+                .context()
+                .device()
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: out_w,
+                        height: out_h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+
+        let (slot_a_tex, slot_a_view) = make_target("stageb-slot-a");
+        let (slot_b_tex, slot_b_view) = make_target("stageb-slot-b");
+        let (ref_tex, ref_view) = make_target("stageb-ref");
+
+        let mut tracker = OutputDamageTracker::new();
+        let spec = OutputRenderTargetSpec::unscaled(focused, (out_w, out_h));
+        let opts = StageBRenderOptions {
+            include_cursor: false,
+            ..StageBRenderOptions::display()
+        };
+
+        // Frame 1 -> slot A (age 0, full render).
+        let mut plan1: Option<OutputFrameDamagePlan> = None;
+        let _r1 = host
+            .render_output_frame_into_view_with_scanout(
+                &mut state,
+                &mut panel_host,
+                &slot_a_view,
+                Some(&slot_a_tex),
+                format,
+                spec,
+                opts,
+                StageBScanoutSubmission {
+                    damage: Some(StageBDamageHook {
+                        tracker: &tracker,
+                        slot_key: 1,
+                        plan_out: &mut plan1,
+                    }),
+                    ..StageBScanoutSubmission::default()
+                },
+            )
+            .expect("render frame 1");
+        let plan1 = plan1.expect("plan1");
+        assert_eq!(plan1.buffer_age, 0);
+        assert_eq!(plan1.scanout_damage_clips, None);
+        assert_eq!(plan1.render_damage_rects, None);
+        tracker.commit(plan1.pending_commit);
+
+        // Frame 2 -> slot B (age 0): paint a green 20x20 patch at (24, 24) with damage_buffer.
+        for y in 24..44_usize {
+            for x in 24..44_usize {
+                let p = y * (stride as usize) + x * 4;
+                pixels[p..p + 4].copy_from_slice(&[20, 230, 30, 255]);
+            }
+        }
+        shm_file.seek(SeekFrom::Start(0)).expect("seek");
+        shm_file.write_all(&pixels).expect("write f2");
+        shm_file.flush().expect("flush f2");
+        surf.attach(Some(&buffer), 0, 0);
+        surf.damage_buffer(24, 24, 20, 20);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let mut plan2: Option<OutputFrameDamagePlan> = None;
+        let _r2 = host
+            .render_output_frame_into_view_with_scanout(
+                &mut state,
+                &mut panel_host,
+                &slot_b_view,
+                Some(&slot_b_tex),
+                format,
+                spec,
+                opts,
+                StageBScanoutSubmission {
+                    damage: Some(StageBDamageHook {
+                        tracker: &tracker,
+                        slot_key: 2,
+                        plan_out: &mut plan2,
+                    }),
+                    ..StageBScanoutSubmission::default()
+                },
+            )
+            .expect("render frame 2");
+        let plan2 = plan2.expect("plan2");
+        assert_eq!(plan2.buffer_age, 0);
+        assert!(
+            plan2
+                .scanout_damage_clips
+                .as_ref()
+                .is_some_and(|c| c.len() == 1 && c[0].width < out_w && c[0].height < out_h),
+            "Frame 2 scanout clips must be strictly partial, got {:?}",
+            plan2.scanout_damage_clips
+        );
+        assert_eq!(plan2.render_damage_rects, None);
+        tracker.commit(plan2.pending_commit);
+
+        // Frame 3 -> slot A (age 2!): paint a red 16x16 patch at (120, 90) with damage_buffer.
+        for y in 90..106_usize {
+            for x in 120..136_usize {
+                let p = y * (stride as usize) + x * 4;
+                pixels[p..p + 4].copy_from_slice(&[10, 20, 240, 255]);
+            }
+        }
+        shm_file.seek(SeekFrom::Start(0)).expect("seek");
+        shm_file.write_all(&pixels).expect("write f3");
+        shm_file.flush().expect("flush f3");
+        surf.attach(Some(&buffer), 0, 0);
+        surf.damage_buffer(120, 90, 16, 16);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let mut plan3: Option<OutputFrameDamagePlan> = None;
+        let r3 = host
+            .render_output_frame_into_view_with_scanout(
+                &mut state,
+                &mut panel_host,
+                &slot_a_view,
+                Some(&slot_a_tex),
+                format,
+                spec,
+                opts,
+                StageBScanoutSubmission {
+                    damage: Some(StageBDamageHook {
+                        tracker: &tracker,
+                        slot_key: 1,
+                        plan_out: &mut plan3,
+                    }),
+                    ..StageBScanoutSubmission::default()
+                },
+            )
+            .expect("render frame 3");
+        let plan3 = plan3.expect("plan3");
+        assert_eq!(plan3.buffer_age, 2);
+        assert_eq!(
+            plan3.scanout_damage_clips.as_ref().map(Vec::len),
+            Some(1),
+            "scanout FB_DAMAGE_CLIPS must carry ONLY Frame 3's single patch"
+        );
+        assert_eq!(
+            plan3.render_damage_rects.as_ref().map(Vec::len),
+            Some(2),
+            "age-2 render damage must union BOTH Frame 2's and Frame 3's disjoint patches"
+        );
+        assert_eq!(r3.compositor_stats.partial_passes_last_frame, 1);
+        assert_eq!(r3.compositor_stats.scissor_rects_last_frame, 2);
+        tracker.commit(plan3.pending_commit);
+
+        // Full-frame reference render of Frame 3 (no damage hook -> LoadOp::Clear full pass).
+        let _r_ref = host
+            .render_output_frame_into_view_with_scanout(
+                &mut state,
+                &mut panel_host,
+                &ref_view,
+                Some(&ref_tex),
+                format,
+                spec,
+                opts,
+                StageBScanoutSubmission::default(),
+            )
+            .expect("render full-frame reference");
+
+        let partial_rgba = readback_texture_rgba(panel_host.context(), &slot_a_tex, out_w, out_h)
+            .expect("readback partial slot A");
+        let ref_rgba = readback_texture_rgba(panel_host.context(), &ref_tex, out_w, out_h)
+            .expect("readback ref");
+        assert_eq!(
+            partial_rgba, ref_rgba,
+            "end-to-end Stage B age-2 partial compositing must match full-frame compositing bit-for-bit"
+        );
     }
 }

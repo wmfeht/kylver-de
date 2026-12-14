@@ -34,11 +34,11 @@ use kylver_gpu::{
     ExportedDmabuf, GpuError, HardwareCursorCandidate, HardwareCursorCaps, MAX_DMABUF_PLANES,
     MemfdPanelHost, MemfdPanelSurface, MultiPlaneScanoutDecision, OutputScanoutCaps,
     OutputTransform, OverlayBlocker, OverlayBlockerKind, OverlayPlaneAssignment, OverlayPlaneCaps,
-    OverlayPromotionCandidate, PanelId, PanelTargetMode, ReclaimReport, ScanoutCandidateSurface,
-    ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutFormatModifier, ScanoutSwapchain,
-    SceneTextureKey, TearingPolicy, VulkanHostContext, copy_packed_pixels_to_strided,
-    encode_scanout_release, evaluate_hardware_cursor, evaluate_multi_plane_scanout,
-    fourcc_to_client_format,
+    OverlayPromotionCandidate, PanelId, PanelTargetMode, PhysicalRect, ReclaimReport,
+    ScanoutCandidateSurface, ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutFormatModifier,
+    ScanoutSwapchain, SceneTextureKey, TearingPolicy, VulkanHostContext,
+    copy_packed_pixels_to_strided, encode_scanout_release, evaluate_hardware_cursor,
+    evaluate_multi_plane_scanout, fourcc_to_client_format,
 };
 use kylver_protocol::{
     ipc::{OutputModeSummary, OutputSummary, VrrMode},
@@ -53,7 +53,7 @@ use smithay::{
         },
         drm::{
             DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, DrmSurface, NodeType, PlaneConfig,
-            PlaneInfo, PlaneState, VrrSupport,
+            PlaneDamageClips, PlaneInfo, PlaneState, VrrSupport,
             exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter},
             gbm::{GbmFramebuffer, framebuffer_from_dmabuf},
         },
@@ -124,9 +124,13 @@ use crate::{
     CompositorConfig, LockerPollOutcome, LockerSupervisor, SdNotifyGuard, ShellOwnershipMode,
     ShellSupervisor,
     autostart::AutostartRunner,
-    backend::scene::{
-        CURSOR_HEIGHT, CURSOR_WIDTH, OutputRenderTargetSpec, StageBExplicitSyncBatch,
-        StageBExplicitSyncOutcome, StageBRenderOptions, StageBScanoutSubmission, StageBSceneHost,
+    backend::{
+        damage::{OutputDamageTracker, OutputFrameDamagePlan},
+        scene::{
+            CURSOR_HEIGHT, CURSOR_WIDTH, OutputRenderTargetSpec, StageBDamageHook,
+            StageBExplicitSyncBatch, StageBExplicitSyncOutcome, StageBRenderOptions,
+            StageBScanoutSubmission, StageBSceneHost,
+        },
     },
     build_session_env,
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
@@ -2227,16 +2231,34 @@ enum PresentedBuffer {
     },
 }
 
-/// Active or pending DRM CRTC frame bundling framebuffer lifetime ownership with its drained
+/// Active or pending DRM CRTC frame bundling framebuffer lifetime ownership, optional atomic
+/// `FB_DAMAGE_CLIPS` property blob ownership (destroyed automatically on [`Drop`]), and drained
 /// `wp_presentation_feedback` callbacks.
 struct PresentedFrame {
     buffer: PresentedBuffer,
     feedbacks: PendingPresentationFeedbacks,
+    _damage_clips: Option<PlaneDamageClips>,
 }
 
 impl PresentedFrame {
     const fn new(buffer: PresentedBuffer, feedbacks: PendingPresentationFeedbacks) -> Self {
-        Self { buffer, feedbacks }
+        Self {
+            buffer,
+            feedbacks,
+            _damage_clips: None,
+        }
+    }
+
+    const fn new_with_damage_clips(
+        buffer: PresentedBuffer,
+        feedbacks: PendingPresentationFeedbacks,
+        damage_clips: Option<PlaneDamageClips>,
+    ) -> Self {
+        Self {
+            buffer,
+            feedbacks,
+            _damage_clips: damage_clips,
+        }
     }
 
     const fn dumb_slot_index(&self) -> Option<usize> {
@@ -2486,7 +2508,8 @@ impl DrmAsyncFlipIdleCbState {
 }
 
 /// Per-output DRM/KMS runtime state owning its dedicated CRTC, `DrmSurface`, swapchains,
-/// hardware cursor, CTM/gamma/content-type controllers, backdrop blur cache, and VBlank pacing state.
+/// hardware cursor, VRR/CTM/gamma/content-type controllers, backdrop blur cache, damage tracker,
+/// and VBlank pacing state.
 struct DrmOutputSlot {
     output_id: OutputId,
     name: String,
@@ -2503,6 +2526,8 @@ struct DrmOutputSlot {
     primary_plane_formats: Vec<ScanoutFormatModifier>,
     primary_plane_supported_transforms: Vec<OutputTransform>,
     primary_async_props: DrmPrimaryPlaneAsyncProps,
+    primary_fb_damage_clips_prop: Option<property::Handle>,
+    primary_plane_has_damage_clips: bool,
     overlay_plane_handles: Vec<plane::Handle>,
     overlay_plane_caps: Vec<OverlayPlaneCaps>,
     overlay_plane_supported_transforms: Vec<Vec<OutputTransform>>,
@@ -2521,6 +2546,7 @@ struct DrmOutputSlot {
     cpu_dumb_ring: CpuDumbRing,
     cpu_fallback: ScanoutCpuFallback,
     backdrop_blur: BackdropBlurPipeline,
+    damage_tracker: OutputDamageTracker,
     current_frame: Option<PresentedFrame>,
     pending_frame: Option<PresentedFrame>,
     last_vblank: Option<LastVBlankSample>,
@@ -3554,6 +3580,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.clear_async_flip_state();
                     slot.last_direct_scanout_format = None;
                     slot.rejected_async_flip_formats.clear();
+                    slot.primary_plane_has_damage_clips = false;
+                    slot.damage_tracker.invalidate_full();
                     slot.active_overlay_planes.clear();
                     slot.pending_frame = None;
                     slot.current_frame = None;
@@ -3667,6 +3695,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.clear_async_flip_state();
                     slot.last_direct_scanout_format = None;
                     slot.rejected_async_flip_formats.clear();
+                    slot.primary_plane_has_damage_clips = false;
                     slot.active_overlay_planes.clear();
                     pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                     slot.scanout_swapchain.clear();
@@ -3677,6 +3706,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         .scene
                         .compositor
                         .evict_cached_backdrops_for_output(slot.output_id.0);
+                    slot.damage_tracker.invalidate_full();
                     slot.last_night_light_sync = None;
                     slot.vblank_pending = false;
                     slot.scheduler.reset_vblank_phase();
@@ -4828,6 +4858,11 @@ fn create_drm_output_slot(
     } else {
         DrmPrimaryPlaneAsyncProps::probe(&drm_surface, drm_surface.plane())
     };
+    let primary_fb_damage_clips_prop = if drm_surface.is_legacy() {
+        None
+    } else {
+        probe_plane_fb_damage_clips_prop(&drm_surface, drm_surface.plane())
+    };
     let (overlay_plane_handles, overlay_plane_caps, overlay_plane_supported_transforms) =
         if drm_surface.is_legacy() {
             (Vec::new(), Vec::new(), Vec::new())
@@ -4905,6 +4940,8 @@ fn create_drm_output_slot(
         primary_plane_formats,
         primary_plane_supported_transforms,
         primary_async_props,
+        primary_fb_damage_clips_prop,
+        primary_plane_has_damage_clips: false,
         overlay_plane_handles,
         overlay_plane_caps,
         overlay_plane_supported_transforms,
@@ -4923,6 +4960,7 @@ fn create_drm_output_slot(
         cpu_dumb_ring: CpuDumbRing::new(),
         cpu_fallback: ScanoutCpuFallback::new(),
         backdrop_blur: BackdropBlurPipeline::new(),
+        damage_tracker: OutputDamageTracker::new(),
         current_frame: None,
         pending_frame: None,
         last_vblank: None,
@@ -5152,6 +5190,8 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                             .scene
                             .compositor
                             .evict_cached_backdrops_for_output(slot.output_id.0);
+                        slot.damage_tracker.invalidate_full();
+                        slot.primary_plane_has_damage_clips = false;
                         slot.hw_cursor.reinitialize();
                         slot.current_frame = None;
                         slot.pending_frame = None;
@@ -5270,6 +5310,8 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             slot.clear_async_flip_state();
             slot.last_direct_scanout_format = None;
             slot.rejected_async_flip_formats.clear();
+            slot.primary_plane_has_damage_clips = false;
+            slot.damage_tracker.invalidate_full();
             slot.busy_retry_at = None;
             slot.last_night_light_sync = None;
             slot.first_frame = true;
@@ -5841,6 +5883,8 @@ fn power_off_drm_slots(
         slot.vrr.reset_committed_state();
         slot.clear_async_flip_state();
         slot.last_direct_scanout_format = None;
+        slot.primary_plane_has_damage_clips = false;
+        slot.damage_tracker.invalidate_full();
         slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
         slot.locked_frame_presented = false;
@@ -5969,6 +6013,8 @@ fn wake_drm_slots(
         slot.clear_async_flip_state();
         slot.last_direct_scanout_format = None;
         slot.rejected_async_flip_formats.clear();
+        slot.primary_plane_has_damage_clips = false;
+        slot.damage_tracker.invalidate_full();
         slot.hw_cursor.reinitialize();
         slot.ctm.reset(&rt.drm, slot.crtc);
         slot.content_type.reset(&rt.drm, slot.connector);
@@ -7462,6 +7508,7 @@ struct DrmAsyncFlipAttemptArgs {
     has_new_overlays: bool,
     has_active_overlays: bool,
     cursor_has_pending_atomic_update: bool,
+    primary_plane_has_damage_clips: bool,
     driver_supports_async_flip: bool,
     last_frame_direct_scanout: bool,
     last_direct_scanout_format: Option<ScanoutFormatModifier>,
@@ -7473,8 +7520,8 @@ struct DrmAsyncFlipAttemptArgs {
 /// tearing page flip.
 ///
 /// Requires steady-state Direct Scanout (`last_frame_direct_scanout` with matching `(fourcc,
-/// modifier)`) because KMS atomic async commits reject format, modifier, plane-property, or
-/// overlay transitions.
+/// modifier)` and cleared `FB_DAMAGE_CLIPS`) because KMS atomic async commits reject format,
+/// modifier, plane-property, or overlay transitions.
 #[must_use]
 fn can_attempt_drm_async_flip(args: DrmAsyncFlipAttemptArgs) -> bool {
     args.allow_async_flip
@@ -7486,6 +7533,7 @@ fn can_attempt_drm_async_flip(args: DrmAsyncFlipAttemptArgs) -> bool {
         && !args.has_new_overlays
         && !args.has_active_overlays
         && !args.cursor_has_pending_atomic_update
+        && !args.primary_plane_has_damage_clips
         && args.driver_supports_async_flip
         && args.last_frame_direct_scanout
         && args.last_direct_scanout_format == Some(args.current_format)
@@ -7826,6 +7874,7 @@ fn try_direct_scanout_frame_for_slot(
         has_new_overlays: !overlays.is_empty(),
         has_active_overlays: !slot.active_overlay_planes.is_empty(),
         cursor_has_pending_atomic_update: slot.hw_cursor.has_pending_atomic_update(),
+        primary_plane_has_damage_clips: slot.primary_plane_has_damage_clips,
         driver_supports_async_flip: slot.async_flip_capable(rt.async_flip_caps),
         last_frame_direct_scanout: slot.last_frame_direct_scanout,
         last_direct_scanout_format: slot.last_direct_scanout_format,
@@ -7871,6 +7920,7 @@ fn try_direct_scanout_frame_for_slot(
                     fb_handle,
                     primary_transform_plan.kms_transform,
                     acquire_fence.as_ref().map(AsFd::as_fd),
+                    None,
                     overlay_plane_configs,
                     &slot.active_overlay_planes,
                     &assigned_overlay_handles,
@@ -7890,6 +7940,7 @@ fn try_direct_scanout_frame_for_slot(
             fb_handle,
             primary_transform_plan.kms_transform,
             acquire_fence.as_ref().map(AsFd::as_fd),
+            None,
             overlay_plane_configs,
             &slot.active_overlay_planes,
             &assigned_overlay_handles,
@@ -7966,7 +8017,11 @@ fn try_direct_scanout_frame_for_slot(
     slot.active_overlay_planes = assigned_overlay_handles;
     if !was_async_flip {
         slot.hw_cursor.mark_atomic_commit_applied();
+        slot.primary_plane_has_damage_clips = false;
     }
+    // Direct Scanout bypasses our composited swapchain, so reset composited damage history and
+    // swapchain buffer ages for a clean full redraw whenever returning to compositing.
+    slot.damage_tracker.invalidate_full();
     slot.pending_frame = Some(PresentedFrame::new(
         PresentedBuffer::DirectScanout {
             _fb: fb,
@@ -8031,6 +8086,9 @@ fn render_composited_dmabuf_frame_for_slot(
         .scanout_swapchain
         .get_slot(slot_key)
         .is_none_or(|s| s.width() != output_u32.0 || s.height() != output_u32.1);
+    if needs_import {
+        slot.damage_tracker.invalidate_slot(slot_key);
+    }
     let scanout_slot = if needs_import {
         let dmabuf = gbm_slot.export().map_err(|err| {
             CompositedFrameError::FallbackToCpu(format!("GBM slot DMA-BUF export failed: {err}"))
@@ -8154,6 +8212,7 @@ fn render_composited_dmabuf_frame_for_slot(
         color_matrix: slot.shader_ctm.map(|ctm| ctm.to_f32_array()),
     };
     let mut sync_outcome = StageBExplicitSyncOutcome::NotSignaled;
+    let mut damage_plan: Option<OutputFrameDamagePlan> = None;
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
     let render_res = rt.scene.render_output_frame_into_view_with_scanout(
         &mut rt.state,
@@ -8177,11 +8236,17 @@ fn render_composited_dmabuf_frame_for_slot(
                 signal: release_signal,
                 outcome: &mut sync_outcome,
             }),
+            damage: Some(StageBDamageHook {
+                tracker: &slot.damage_tracker,
+                slot_key,
+                plan_out: &mut damage_plan,
+            }),
         },
     );
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
     rt.wgpu_maintenance.mark_dirty();
     if let Err(err) = render_res {
+        slot.damage_tracker.invalidate_full();
         return Err(match err {
             GpuError::DeviceLost => {
                 signal_all_client_releases(&client_syncs);
@@ -8337,6 +8402,27 @@ fn render_composited_dmabuf_frame_for_slot(
         false,
         false,
     );
+    // Attach atomic `FB_DAMAGE_CLIPS` property blob on steady-state partial updates when the
+    // primary plane advertises the property; modeset / first-frame / VRR-toggle / full-screen
+    // commits pass `None` so Smithay explicitly clears `FB_DAMAGE_CLIPS` to `Blob(0)`.
+    let vrr_unchanged = matches!(
+        slot.vrr.plan_commit(desired_vrr),
+        VrrCommitPlan::Unchanged { .. }
+    );
+    let scanout_clips = (!slot.first_frame && !slot.drm_surface.commit_pending() && vrr_unchanged)
+        .then(|| {
+            damage_plan
+                .as_ref()
+                .and_then(|plan| plan.scanout_damage_clips.as_deref())
+        })
+        .flatten();
+    let damage_clips_blob = build_primary_plane_damage_clips(
+        &rt.drm_fd,
+        slot.drm_surface.is_legacy(),
+        slot.primary_fb_damage_clips_prop.is_some(),
+        output_u32,
+        scanout_clips,
+    );
     let cursor_failed = queue_composited_planes(
         &slot.drm_surface,
         &slot.name,
@@ -8346,11 +8432,15 @@ fn render_composited_dmabuf_frame_for_slot(
         fb_handle,
         primary_plan.kms_transform,
         in_fence.as_ref().map(AsFd::as_fd),
+        damage_clips_blob.as_ref().map(PlaneDamageClips::blob),
         &slot.active_overlay_planes,
         &mut slot.hw_cursor,
         slot.first_frame,
     )
     .map_err(|err| {
+        // Conservatively reset damage history on failed/EBUSY commits so the rendered swapchain
+        // slot cannot desynchronize buffer ages or scanout state on retry.
+        slot.damage_tracker.invalidate_full();
         if is_drm_error_busy(&err) {
             CompositedFrameError::Busy
         } else {
@@ -8360,11 +8450,18 @@ fn render_composited_dmabuf_frame_for_slot(
         }
     })?;
 
+    slot.primary_plane_has_damage_clips = damage_clips_blob.is_some();
+    if let Some(plan) = damage_plan {
+        slot.damage_tracker.commit(plan.pending_commit);
+    } else {
+        slot.damage_tracker.invalidate_full();
+    }
     slot.active_overlay_planes.clear();
     slot.gbm_swapchain.submitted(&gbm_slot);
-    slot.pending_frame = Some(PresentedFrame::new(
+    slot.pending_frame = Some(PresentedFrame::new_with_damage_clips(
         PresentedBuffer::CompositedGbm { _slot: gbm_slot },
         feedbacks,
+        damage_clips_blob,
     ));
     slot.vblank_pending = true;
     slot.clear_async_flip_state();
@@ -8494,6 +8591,7 @@ fn render_composited_cpu_fallback_frame_for_slot(
                 signal: None,
                 outcome: &mut sync_outcome,
             }),
+            damage: None,
         },
     );
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
@@ -8592,6 +8690,7 @@ fn render_composited_cpu_fallback_frame_for_slot(
         fb_handle,
         primary_plan.kms_transform,
         None,
+        None,
         &slot.active_overlay_planes,
         &mut slot.hw_cursor,
         slot.first_frame,
@@ -8613,6 +8712,8 @@ fn render_composited_cpu_fallback_frame_for_slot(
         }
     };
 
+    slot.primary_plane_has_damage_clips = false;
+    slot.damage_tracker.invalidate_full();
     slot.active_overlay_planes.clear();
     slot.pending_frame = Some(PresentedFrame::new(
         PresentedBuffer::CompositedDumb { slot_index },
@@ -8660,6 +8761,8 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
         // Preserve `slot.active_overlay_planes` so the next atomic commit disables any overlay
         // planes still active on the CRTC before clearing the tracked list.
         slot.gbm_swapchain.reset_buffers();
+        slot.damage_tracker.invalidate_full();
+        slot.primary_plane_has_damage_clips = false;
         slot.last_frame_direct_scanout = false;
         slot.clear_async_flip_state();
         slot.last_direct_scanout_format = None;
@@ -9448,18 +9551,84 @@ fn submit_planes_with_vrr_fallback<'a, S: DrmVrrSurfaceOps<'a>>(
     }
 }
 
+/// Probes whether `plane` advertises the atomic KMS `"FB_DAMAGE_CLIPS"` property handle.
+///
+/// Falls back cleanly to `None` when the DRM driver or plane does not expose `"FB_DAMAGE_CLIPS"`.
+#[must_use]
+fn probe_plane_fb_damage_clips_prop(
+    drm: &impl ControlDevice,
+    plane: plane::Handle,
+) -> Option<property::Handle> {
+    let props = drm.get_properties(plane).ok()?;
+    for (&handle, _) in props.iter() {
+        let Ok(info) = drm.get_property(handle) else {
+            continue;
+        };
+        if info.name().to_bytes() == b"FB_DAMAGE_CLIPS" {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+/// Builds a kernel `FB_DAMAGE_CLIPS` property blob wrapped in RAII [`PlaneDamageClips`] when
+/// `supports_fb_damage_clips` is `true` and `clips` contains non-empty physical rectangles.
+///
+/// Returns `None` on legacy KMS, unsupported planes, empty/full-frame updates, or kernel blob
+/// allocation errors so the commit cleanly resets `FB_DAMAGE_CLIPS` to `0` without failing.
+fn build_primary_plane_damage_clips(
+    drm_fd: &DrmDeviceFd,
+    is_legacy: bool,
+    supports_fb_damage_clips: bool,
+    output_size: (u32, u32),
+    clips: Option<&[PhysicalRect]>,
+) -> Option<PlaneDamageClips> {
+    if is_legacy || !supports_fb_damage_clips {
+        return None;
+    }
+    let rects = clips?;
+    if rects.is_empty() {
+        return None;
+    }
+    let w_i32 = i32::try_from(output_size.0).ok()?;
+    let h_i32 = i32::try_from(output_size.1).ok()?;
+    if w_i32 <= 0 || h_i32 <= 0 {
+        return None;
+    }
+    let src = Rectangle::from_size((f64::from(w_i32), f64::from(h_i32)).into());
+    let dst = Rectangle::from_size((w_i32, h_i32).into());
+    let smithay_rects = rects.iter().filter_map(|r| {
+        let x = i32::try_from(r.x).ok()?;
+        let y = i32::try_from(r.y).ok()?;
+        let w = i32::try_from(r.width).ok()?;
+        let h = i32::try_from(r.height).ok()?;
+        (w > 0 && h > 0).then_some(Rectangle::new((x, y).into(), (w, h).into()))
+    });
+    match PlaneDamageClips::from_damage(drm_fd, src, dst, smithay_rects) {
+        Ok(blob) => blob,
+        Err(err) => {
+            debug!(
+                error = %err,
+                "DRM create_property_blob for FB_DAMAGE_CLIPS failed; falling back to full-frame KMS commit"
+            );
+            None
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "atomic KMS multi-plane commit needs primary FB/transform/fence, VRR state, overlay plane configs, previously active overlay planes to disable, cursor plane state, and modeset flag"
+    reason = "atomic KMS multi-plane commit needs primary FB/transform/fence/damage clips, VRR state, overlay plane configs, previously active overlay planes to disable, cursor plane state, and modeset flag"
 )]
-fn queue_direct_scanout_planes(
+fn queue_direct_scanout_planes<'a>(
     drm_surface: &DrmSurface,
     vrr: &mut DrmVrrController,
     vrr_commit: PreparedVrrCommit,
     output_size: (u32, u32),
     primary_fb: framebuffer::Handle,
     primary_transform: Transform,
-    primary_fence: Option<BorrowedFd<'_>>,
+    primary_fence: Option<BorrowedFd<'a>>,
+    primary_damage_clips: Option<property::Value<'a>>,
     overlay_plane_configs: Vec<(plane::Handle, PlaneConfig<'static>)>,
     previously_active_overlays: &[plane::Handle],
     assigned_overlay_handles: &[plane::Handle],
@@ -9471,7 +9640,7 @@ fn queue_direct_scanout_planes(
         i32::try_from(output_size.1).unwrap_or(1),
     );
     let build_planes = || {
-        let mut planes: Vec<PlaneState<'_>> = Vec::with_capacity(
+        let mut planes: Vec<PlaneState<'a>> = Vec::with_capacity(
             1 + overlay_plane_configs.len() + previously_active_overlays.len() + 1,
         );
         planes.push(PlaneState {
@@ -9481,7 +9650,7 @@ fn queue_direct_scanout_planes(
                 dst: Rectangle::from_size(size_i32.into()),
                 transform: primary_transform,
                 alpha: 1.0,
-                damage_clips: None,
+                damage_clips: primary_damage_clips,
                 fb: primary_fb,
                 fence: primary_fence,
             }),
@@ -9512,8 +9681,8 @@ fn queue_direct_scanout_planes(
     submit_planes_with_vrr_fallback(drm_surface, vrr, vrr_commit, first_frame, build_planes)
 }
 
-/// Queues a composited primary plane framebuffer together with atomic disables for any previously
-/// active overlay planes and the current hardware cursor plane state.
+/// Queues a composited primary plane framebuffer together with optional atomic `FB_DAMAGE_CLIPS`,
+/// disables for any previously active overlay planes, and the current hardware cursor plane state.
 ///
 /// Re-prepares VRR from `desired_vrr` prior to any cursor-disabled retry so an unrelated cursor
 /// atomic-commit rejection never reuses a stale `PreparedVrrCommit` or loses `VRR_ENABLED`.
@@ -9522,9 +9691,9 @@ fn queue_direct_scanout_planes(
 /// should schedule a redraw so the software cursor appears immediately on the next frame).
 #[expect(
     clippy::too_many_arguments,
-    reason = "composited plane submission forwards primary surface, connector name, VRR controller, desired VRR, size, FB, transform, fence, active overlays, cursor, and modeset flag"
+    reason = "composited plane submission forwards primary surface, connector name, VRR controller, desired VRR, size, FB, transform, fence, damage clips, active overlays, cursor, and modeset flag"
 )]
-fn queue_composited_planes(
+fn queue_composited_planes<'a>(
     drm_surface: &DrmSurface,
     connector_name: &str,
     vrr: &mut DrmVrrController,
@@ -9532,7 +9701,8 @@ fn queue_composited_planes(
     output_size: (u32, u32),
     primary_fb: framebuffer::Handle,
     primary_transform: Transform,
-    primary_fence: Option<BorrowedFd<'_>>,
+    primary_fence: Option<BorrowedFd<'a>>,
+    primary_damage_clips: Option<property::Value<'a>>,
     previously_active_overlays: &[plane::Handle],
     hw_cursor: &mut DrmHardwareCursor,
     first_frame: bool,
@@ -9547,6 +9717,7 @@ fn queue_composited_planes(
         primary_fb,
         primary_transform,
         primary_fence,
+        primary_damage_clips,
         Vec::new(),
         previously_active_overlays,
         &[],
@@ -9582,6 +9753,7 @@ fn queue_composited_planes(
                 primary_fb,
                 primary_transform,
                 primary_fence,
+                primary_damage_clips,
                 Vec::new(),
                 previously_active_overlays,
                 &[],
@@ -11633,6 +11805,8 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             slot.session_lock_frame_pending = false;
             slot.mirror_of = None;
             slot.needs_redraw = false;
+            slot.primary_plane_has_damage_clips = false;
+            slot.damage_tracker.invalidate_full();
             slot.last_night_light_sync = None;
             rt.dpms.unregister_output(&slot.name);
             clear_overlay_cache = true;
@@ -11733,6 +11907,8 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                     .scene
                     .compositor
                     .evict_cached_backdrops_for_output(slot.output_id.0);
+                slot.damage_tracker.invalidate_full();
+                slot.primary_plane_has_damage_clips = false;
                 slot.hw_cursor.reinitialize();
                 slot.current_frame = None;
                 slot.pending_frame = None;
@@ -11751,6 +11927,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                     .scene
                     .compositor
                     .evict_cached_backdrops_for_output(slot.output_id.0);
+                slot.damage_tracker.invalidate_full();
             }
 
             slot.last_night_light_sync = None;
@@ -11800,6 +11977,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
         let registry_mirror = rt.state.outputs.get(slot_id).and_then(|m| m.mirror_of);
         if slot.mirror_of != registry_mirror {
             slot.mirror_of = registry_mirror;
+            slot.damage_tracker.invalidate_full();
             if slot.is_active() {
                 slot.needs_redraw = true;
             }
@@ -14463,7 +14641,8 @@ mod tests {
     }
 
     #[test]
-    fn drm_async_flip_guards_block_vrr_inactive_rotated_overlays_modifier_changes_and_backoff() {
+    fn drm_async_flip_guards_block_vrr_inactive_rotated_overlays_damage_clips_modifier_changes_and_backoff()
+     {
         use std::io;
 
         use kylver_gpu::ScanoutFormatModifier;
@@ -14489,6 +14668,7 @@ mod tests {
             has_new_overlays: false,
             has_active_overlays: false,
             cursor_has_pending_atomic_update: false,
+            primary_plane_has_damage_clips: false,
             driver_supports_async_flip: true,
             last_frame_direct_scanout: true,
             last_direct_scanout_format: Some(linear_xrgb),
@@ -14499,7 +14679,8 @@ mod tests {
         // Baseline: all steady-state conditions satisfied -> async flip allowed.
         assert!(can_attempt_drm_async_flip(base));
 
-        // Each individual guard must block async flip cleanly.
+        // Each individual guard must block async flip cleanly (including non-zero primary plane
+        // `FB_DAMAGE_CLIPS` so Direct Scanout always clears stale damage clips to 0 on transition).
         assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
             allow_async_flip: false,
             ..base
@@ -14534,6 +14715,11 @@ mod tests {
         }));
         assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
             cursor_has_pending_atomic_update: true,
+            ..base
+        }));
+        // Primary plane still holds non-zero FB_DAMAGE_CLIPS -> must use sync flip to clear to 0!
+        assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+            primary_plane_has_damage_clips: true,
             ..base
         }));
         assert!(!can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
@@ -18213,5 +18399,40 @@ mod tests {
         assert!(!missed);
         assert_eq!(scheduler.missed_vblanks(), 0);
         assert_eq!(scheduler.safety_headroom_us(), DEFAULT_SAFETY_HEADROOM_US);
+    }
+
+    #[test]
+    fn probe_plane_fb_damage_clips_prop_falls_back_cleanly_when_unsupported() {
+        use std::fs::File;
+        use std::num::NonZeroU32;
+        use std::os::fd::{AsFd, BorrowedFd};
+
+        use smithay::reexports::drm::{
+            Device as BasicDrmDevice,
+            control::{Device as ControlDevice, plane},
+        };
+
+        use super::probe_plane_fb_damage_clips_prop;
+
+        struct UnsupportedDrmDevice {
+            fd: File,
+        }
+        impl AsFd for UnsupportedDrmDevice {
+            fn as_fd(&self) -> BorrowedFd<'_> {
+                self.fd.as_fd()
+            }
+        }
+        impl BasicDrmDevice for UnsupportedDrmDevice {}
+        impl ControlDevice for UnsupportedDrmDevice {}
+
+        let dev = UnsupportedDrmDevice {
+            fd: File::open("/dev/null").expect("open /dev/null"),
+        };
+        let primary = plane::Handle::from(NonZeroU32::new(31).expect("non-zero plane"));
+        assert_eq!(
+            probe_plane_fb_damage_clips_prop(&dev, primary),
+            None,
+            "probing FB_DAMAGE_CLIPS on a driver/plane without support must fall back cleanly to None"
+        );
     }
 }
