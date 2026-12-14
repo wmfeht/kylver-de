@@ -9,8 +9,9 @@
 //!   kernel sysfs backlights with external DDC/CI monitors over Linux I2C buses (`/dev/i2c-*`):
 //!   - Fast DRM sysfs connector-to-I2C discovery (`/sys/class/drm/card*-<connector>/{ddc/,}i2c-*`)
 //!     with `ddcutil detect --terse` EDID fallback when sysfs lacks a `ddc` symlink.
-//!   - Per-connector brightness cache with 30 s refresh TTL and 1.5 s post-write readback holdoff
-//!     to eliminate slider flicker during rapid drags.
+//!   - Per-connector brightness cache with 30 s on-demand refresh TTL (no unconditional background
+//!     polling while idle) and 1.5 s post-write readback holdoff to eliminate slider flicker during
+//!     rapid drags.
 //!   - Per-bus coalesced latest-value writer (`tokio::sync::watch`) with 150 ms debounce,
 //!     guaranteeing at most one in-flight `ddcutil` command per physical I2C bus.
 
@@ -1681,7 +1682,63 @@ struct ServiceState {
     runtime_handle: Option<tokio::runtime::Handle>,
     workers: BTreeMap<u32, BusWorker>,
     bus_locks: BTreeMap<u32, Arc<AsyncMutex<()>>>,
+    in_flight_refreshes: BTreeSet<String>,
+    refresh_tasks: Vec<tokio::task::JoinHandle<()>>,
     subscribers: Vec<BrightnessSubscriber>,
+}
+
+fn is_entry_stale(
+    entry: &ConnectorEntry,
+    now: Instant,
+    cache_ttl: Duration,
+    write_holdoff: Duration,
+) -> bool {
+    if matches!(entry.info.backend, BrightnessBackend::Unavailable) {
+        return false;
+    }
+    if entry
+        .last_write_at
+        .is_some_and(|w| now.saturating_duration_since(w) < write_holdoff)
+    {
+        return false;
+    }
+    entry
+        .last_refreshed
+        .is_none_or(|t| now.saturating_duration_since(t) >= cache_ttl)
+}
+
+struct RefreshFlightGuard {
+    inner: Arc<MonitorBrightnessServiceInner>,
+    connectors: BTreeSet<String>,
+}
+
+impl RefreshFlightGuard {
+    fn mark_done(&mut self, connector: &str) {
+        if self.connectors.remove(connector) {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_flight_refreshes.remove(connector);
+        }
+    }
+}
+
+impl Drop for RefreshFlightGuard {
+    fn drop(&mut self) {
+        if self.connectors.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for conn in &self.connectors {
+            guard.in_flight_refreshes.remove(conn);
+        }
+    }
 }
 
 struct MonitorBrightnessServiceInner {
@@ -1727,19 +1784,24 @@ impl MonitorBrightnessServiceInner {
     fn stop_all_workers(&self) {
         self.active.store(false, Ordering::Release);
         self.stop_notify.notify_waiters();
-        let (workers, discovery_task) = {
+        let (workers, discovery_task, refresh_tasks) = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.pending_connector_set = None;
             guard.bus_locks.clear();
+            guard.in_flight_refreshes.clear();
             (
                 std::mem::take(&mut guard.workers),
                 guard.discovery_task.take(),
+                std::mem::take(&mut guard.refresh_tasks),
             )
         };
         if let Some(task) = discovery_task {
+            task.abort();
+        }
+        for task in refresh_tasks {
             task.abort();
         }
         for (_, worker) in workers {
@@ -1787,8 +1849,9 @@ impl Drop for MonitorBrightnessServiceInner {
 }
 
 /// Asynchronous per-connector brightness service supporting internal sysfs backlights and
-/// external DDC/CI displays with 30 s caching, 1.5 s post-write readback holdoff, and per-bus
-/// coalesced writes (`150 ms` debounce, at most one in-flight `ddcutil` command per I2C bus).
+/// external DDC/CI displays with on-demand 30 s TTL caching (zero idle polling), 1.5 s post-write
+/// readback holdoff, and per-bus coalesced writes (`150 ms` debounce, at most one in-flight
+/// `ddcutil` command per I2C bus).
 #[derive(Clone)]
 pub struct MonitorBrightnessService {
     inner: Arc<MonitorBrightnessServiceInner>,
@@ -1839,6 +1902,8 @@ impl MonitorBrightnessService {
                     runtime_handle: None,
                     workers: BTreeMap::new(),
                     bus_locks: BTreeMap::new(),
+                    in_flight_refreshes: BTreeSet::new(),
+                    refresh_tasks: Vec::new(),
                     subscribers: Vec::new(),
                 }),
                 write_gen: AtomicU64::new(0),
@@ -1895,6 +1960,8 @@ impl MonitorBrightnessService {
                     runtime_handle,
                     workers: BTreeMap::new(),
                     bus_locks: BTreeMap::new(),
+                    in_flight_refreshes: BTreeSet::new(),
+                    refresh_tasks: Vec::new(),
                     subscribers: Vec::new(),
                 }),
                 write_gen: AtomicU64::new(0),
@@ -1985,8 +2052,13 @@ impl MonitorBrightnessService {
         }
     }
 
-    /// Starts live background discovery and periodic TTL refresh on `rt` until `running` becomes
-    /// `false` or [`Self::stop`] is called.
+    /// Starts live monitor brightness management on `rt` and performs one-shot initial discovery
+    /// for `initial_outputs` (if non-empty).
+    ///
+    /// Does **not** spawn an unconditional periodic polling loop: subsequent DDC/CI brightness
+    /// reads happen on-demand via [`Self::on_outputs_changed`], [`Self::request_refresh_if_stale`],
+    /// [`Self::request_connector_refresh_if_stale`], or explicit [`Self::refresh_all`] /
+    /// [`Self::refresh_connector`] calls so idle sessions incur zero `ddcutil` subprocess overhead.
     ///
     /// If the service was initially created offline (default in [`crate::ServiceHub`]), starting
     /// upgrades its configuration to live `/sys/class/drm`, `/sys/class/backlight`, and
@@ -1998,7 +2070,7 @@ impl MonitorBrightnessService {
         running: Arc<AtomicBool>,
         initial_outputs: Vec<OutputSummary>,
     ) -> tokio::task::JoinHandle<()> {
-        let refresh_interval = {
+        {
             let mut guard = self
                 .inner
                 .state
@@ -2011,39 +2083,174 @@ impl MonitorBrightnessService {
                 guard.transport = Arc::new(DdcutilTransport::new());
             }
             guard.runtime_handle = Some(rt.clone());
-            guard.cache_ttl.max(Duration::from_secs(1))
-        };
+        }
         self.inner.active.store(true, Ordering::Release);
 
         let service = self.clone();
         rt.spawn(async move {
-            if !initial_outputs.is_empty() {
-                let _ = service.discover_and_refresh(&initial_outputs).await;
+            if initial_outputs.is_empty()
+                || !running.load(Ordering::Acquire)
+                || !service.inner.active.load(Ordering::Acquire)
+            {
+                return;
             }
-            while running.load(Ordering::Acquire) && service.inner.active.load(Ordering::Acquire) {
-                let stop_fut = service.inner.stop_notify.notified();
-                tokio::pin!(stop_fut);
-                stop_fut.as_mut().enable();
-                if !running.load(Ordering::Acquire) || !service.inner.active.load(Ordering::Acquire)
-                {
-                    break;
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(refresh_interval) => {}
-                    () = &mut stop_fut => {
-                        break;
-                    }
-                }
-                if !running.load(Ordering::Acquire) || !service.inner.active.load(Ordering::Acquire)
-                {
-                    break;
-                }
-                let _ = service.refresh_all(false).await;
+            let stop_fut = service.inner.stop_notify.notified();
+            tokio::pin!(stop_fut);
+            stop_fut.as_mut().enable();
+            if !running.load(Ordering::Acquire) || !service.inner.active.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::select! {
+                _ = service.discover_and_refresh(&initial_outputs) => {}
+                () = &mut stop_fut => {}
             }
         })
     }
 
-    /// Stops all per-bus write workers and background refresh loops cleanly.
+    /// Marks cached brightness as stale for `connector` (or all tracked connectors when `None`)
+    /// without performing any I/O or clearing active post-write holdoffs.
+    ///
+    /// Call this when displays power off (DPMS off / suspend) so the next wake or brightness UI
+    /// query refreshes hardware brightness once on demand.
+    pub fn invalidate_cache(&self, connector: Option<&str>) {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match connector.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => {
+                if let Some(entry) = guard.entries.get_mut(name) {
+                    entry.last_refreshed = None;
+                }
+            }
+            None => {
+                for entry in guard.entries.values_mut() {
+                    entry.last_refreshed = None;
+                }
+            }
+        }
+    }
+
+    /// Schedules a non-blocking background refresh for any tracked connectors whose cached
+    /// brightness is stale (older than the configured cache TTL, outside post-write holdoff,
+    /// backed by a controllable backend, and not already refreshing).
+    ///
+    /// Returns `true` if a refresh task was scheduled, or `false` when offline, inactive, all
+    /// tracked entries are still fresh/in-holdoff, or a refresh is already in flight.
+    #[must_use]
+    pub fn request_refresh_if_stale(&self) -> bool {
+        if !self.inner.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.offline || !self.inner.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let ttl = guard.cache_ttl;
+        let holdoff = guard.write_holdoff;
+        let stale: Vec<String> = guard
+            .entries
+            .iter()
+            .filter(|(conn, entry)| {
+                !guard.in_flight_refreshes.contains(*conn)
+                    && is_entry_stale(entry, now, ttl, holdoff)
+            })
+            .map(|(conn, _)| conn.clone())
+            .collect();
+        if stale.is_empty() {
+            return false;
+        }
+        let Some(rt) = guard
+            .runtime_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return false;
+        };
+        for conn in &stale {
+            guard.in_flight_refreshes.insert(conn.clone());
+        }
+        self.spawn_refresh_connectors_locked(&mut guard, stale, rt);
+        true
+    }
+
+    /// Schedules a non-blocking background refresh for a single `connector` if its cached
+    /// brightness is stale (older than cache TTL, outside post-write holdoff, controllable, and
+    /// not already refreshing).
+    ///
+    /// Returns `true` if a refresh task was scheduled, or `false` otherwise.
+    #[must_use]
+    pub fn request_connector_refresh_if_stale(&self, connector: &str) -> bool {
+        let trimmed = connector.trim();
+        if trimmed.is_empty() || !self.inner.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.offline
+            || !self.inner.active.load(Ordering::Acquire)
+            || guard.in_flight_refreshes.contains(trimmed)
+        {
+            return false;
+        }
+        let ttl = guard.cache_ttl;
+        let holdoff = guard.write_holdoff;
+        let Some(entry) = guard.entries.get(trimmed) else {
+            return false;
+        };
+        if !is_entry_stale(entry, now, ttl, holdoff) {
+            return false;
+        }
+        let Some(rt) = guard
+            .runtime_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return false;
+        };
+        let conn = trimmed.to_owned();
+        guard.in_flight_refreshes.insert(conn.clone());
+        self.spawn_refresh_connectors_locked(&mut guard, vec![conn], rt);
+        true
+    }
+
+    fn spawn_refresh_connectors_locked(
+        &self,
+        guard: &mut ServiceState,
+        connectors: Vec<String>,
+        rt: tokio::runtime::Handle,
+    ) {
+        let flight_set: BTreeSet<String> = connectors.iter().cloned().collect();
+        let service = self.clone();
+        let handle = rt.spawn(async move {
+            let mut flight = RefreshFlightGuard {
+                inner: Arc::clone(&service.inner),
+                connectors: flight_set,
+            };
+            for conn in connectors {
+                if !service.inner.active.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = service.refresh_connector(&conn, false).await;
+                flight.mark_done(&conn);
+            }
+        });
+
+        guard.refresh_tasks.retain(|h| !h.is_finished());
+        guard.refresh_tasks.push(handle);
+    }
+
+    /// Stops all per-bus write workers, discovery tasks, and on-demand refresh tasks cleanly.
     pub fn stop(&self) {
         self.inner.stop_all_workers();
     }
@@ -2524,8 +2731,9 @@ impl MonitorBrightnessService {
             } => {
                 let _bus_guard = bus_lock.lock().await;
 
-                // Re-check write holdoff & connector binding after acquiring the per-bus I2C
-                // lock so refreshes queued behind a write skip without touching I2C.
+                // Re-check write holdoff, cache TTL, & connector binding after acquiring the
+                // per-bus I2C lock so refreshes queued behind a write or another refresh skip
+                // without touching I2C.
                 {
                     let guard = self
                         .inner
@@ -2541,13 +2749,17 @@ impl MonitorBrightnessService {
                             w >= started_at
                                 || recheck_at.saturating_duration_since(w) < guard.write_holdoff
                         })
+                        || (!force
+                            && entry.last_refreshed.is_some_and(|t| {
+                                t >= started_at
+                                    || recheck_at.saturating_duration_since(t) < guard.cache_ttl
+                            }))
                     {
                         return Some(entry.info.clone());
                     }
                 }
 
                 let read_result = transport.get_brightness(bus).await;
-                drop(_bus_guard);
 
                 let done_at = Instant::now();
                 let (result, changed) = {
@@ -2605,6 +2817,7 @@ impl MonitorBrightnessService {
                     }
                     (info, changed)
                 };
+                drop(_bus_guard);
                 if changed {
                     self.inner.notify_subscribers();
                 }
@@ -2814,9 +3027,9 @@ impl MonitorBrightnessService {
                 };
 
                 let write_res = transport.set_brightness(bus, target_percent).await;
-                drop(_bus_guard);
 
                 let Some(service_inner) = weak_inner.upgrade() else {
+                    drop(_bus_guard);
                     break;
                 };
 
@@ -2857,6 +3070,7 @@ impl MonitorBrightnessService {
                         }
                     }
                 }
+                drop(_bus_guard);
                 if notify {
                     service_inner.notify_subscribers();
                     break;
@@ -3941,11 +4155,42 @@ Display 2
     }
 
     #[tokio::test]
-    async fn stop_wakes_background_refresh_loop_immediately_and_saturates_extreme_delta() {
+    async fn stop_interrupts_slow_initial_discovery_immediately_and_saturates_extreme_delta() {
         let drm_dir = TempDir::new().expect("drm tempdir");
         let bl_dir = TempDir::new().expect("bl tempdir");
         fs::create_dir_all(drm_dir.path().join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
 
+        // 1. Slow initial discovery is interrupted immediately on stop().
+        let slow_transport = Arc::new(
+            InMemoryDdcTransport::new()
+                .with_bus(7, 50)
+                .with_get_delay(Duration::from_secs(5)),
+        );
+        let slow_service = MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            slow_transport,
+            Duration::from_secs(30),
+            DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(20),
+            Some(tokio::runtime::Handle::current()),
+        );
+        let running = Arc::new(AtomicBool::new(true));
+        let slow_handle = slow_service.start(
+            &tokio::runtime::Handle::current(),
+            Arc::clone(&running),
+            vec![sample_output("DP-1", false)],
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stop_started = Instant::now();
+        slow_service.stop();
+        tokio::time::timeout(Duration::from_millis(300), slow_handle)
+            .await
+            .expect("startup discovery must exit promptly on stop()")
+            .expect("startup task join");
+        assert!(stop_started.elapsed() < Duration::from_millis(300));
+
+        // 2. Fast initial discovery completes and extreme adjust deltas saturate cleanly.
         let transport = Arc::new(InMemoryDdcTransport::new().with_bus(7, 50));
         let service = MonitorBrightnessService::with_deps(
             drm_dir.path().to_path_buf(),
@@ -3956,18 +4201,15 @@ Display 2
             Duration::from_millis(20),
             Some(tokio::runtime::Handle::current()),
         );
-        let running = Arc::new(AtomicBool::new(true));
         let handle = service.start(
             &tokio::runtime::Handle::current(),
             Arc::clone(&running),
             vec![sample_output("DP-1", false)],
         );
-
-        // Wait until initial discovery completes and loop enters the 30s sleep.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while service.get_cached("DP-1").is_none() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("one-shot initial discovery must complete without polling forever")
+            .expect("startup task join");
         assert_eq!(
             service
                 .adjust_brightness("DP-1", i32::MAX)
@@ -3982,15 +4224,213 @@ Display 2
                 .percent,
             1
         );
+        service.stop();
+    }
 
-        // Stopping must wake the 30s sleep immediately instead of lingering.
+    #[tokio::test]
+    async fn idle_service_does_not_poll_ddc_while_on_demand_queries_hotplug_and_wake_refresh_stale_entries()
+     {
+        let drm_dir = TempDir::new().expect("drm tempdir");
+        let bl_dir = TempDir::new().expect("bl tempdir");
+        fs::create_dir_all(drm_dir.path().join("card0-DP-1/ddc/i2c-7")).expect("mkdir DP-1");
+        fs::create_dir_all(drm_dir.path().join("card0-HDMI-A-1/ddc/i2c-9")).expect("mkdir HDMI");
+
+        let transport = Arc::new(
+            InMemoryDdcTransport::new()
+                .with_bus(7, 50)
+                .with_bus(9, 44)
+                .with_get_delay(Duration::from_millis(25)),
+        );
+        let cache_ttl = Duration::from_millis(45);
+        let service = MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            transport.clone(),
+            cache_ttl,
+            Duration::from_millis(40),
+            Duration::from_millis(10),
+            Some(tokio::runtime::Handle::current()),
+        );
+
+        let running = Arc::new(AtomicBool::new(true));
+        let start_handle = service.start(
+            &tokio::runtime::Handle::current(),
+            Arc::clone(&running),
+            vec![sample_output("DP-1", false)],
+        );
+        tokio::time::timeout(Duration::from_secs(1), start_handle)
+            .await
+            .expect("initial discovery must finish")
+            .expect("join initial discovery");
+
+        assert_eq!(
+            service.get_cached("DP-1").map(|info| info.percent),
+            Some(50)
+        );
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // Stay idle across 5x TTL: ZERO background DDC/CI polling reads may occur.
+        tokio::time::sleep(cache_ttl * 5).await;
+        assert_eq!(
+            transport.get_calls(),
+            vec![7],
+            "idle MonitorBrightnessService must never poll ddcutil in the background"
+        );
+
+        // External OSD changed brightness to 82%; on-demand query refreshes once and deduplicates
+        // concurrent requests while the refresh is in flight.
+        transport.set_bus_value(7, 82);
+        assert!(service.request_refresh_if_stale());
+        assert!(
+            !service.request_refresh_if_stale(),
+            "duplicate refresh while in-flight must be coalesced"
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while service.get_cached("DP-1").map(|i| i.percent) != Some(82) && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(service.get_cached("DP-1").map(|i| i.percent), Some(82));
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        // While fresh (within TTL), on-demand queries do not spawn any DDC/CI reads.
+        transport.set_bus_value(7, 19);
+        assert!(!service.request_refresh_if_stale());
+        assert!(!service.request_connector_refresh_if_stale("DP-1"));
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        // Simulating DPMS off (invalidate_cache) + wake refreshes immediately without waiting TTL.
+        service.invalidate_cache(Some("DP-1"));
+        transport.set_bus_value(7, 61);
+        assert!(service.request_connector_refresh_if_stale("DP-1"));
+        let wake_deadline = Instant::now() + Duration::from_secs(1);
+        while service.get_cached("DP-1").map(|i| i.percent) != Some(61)
+            && Instant::now() < wake_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(service.get_cached("DP-1").map(|i| i.percent), Some(61));
+        assert_eq!(transport.get_calls(), vec![7, 7, 7]);
+
+        // Hotplugging HDMI-A-1 discovers and reads HDMI-A-1 while keeping fresh DP-1 cached.
+        assert!(service.on_outputs_changed(&[
+            sample_output("DP-1", false),
+            sample_output("HDMI-A-1", false),
+        ]));
+        let hotplug_deadline = Instant::now() + Duration::from_secs(1);
+        while service
+            .get_cached("HDMI-A-1")
+            .is_none_or(|i| !i.available || i.percent != 44)
+            && Instant::now() < hotplug_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(service.get_cached("HDMI-A-1").map(|i| i.percent), Some(44));
+        assert_eq!(transport.get_calls(), vec![7, 7, 7, 9]);
+
+        // Staying idle again across multiple TTLs incurs zero further reads.
+        tokio::time::sleep(cache_ttl * 4).await;
+        assert_eq!(transport.get_calls(), vec![7, 7, 7, 9]);
+
+        service.stop();
+    }
+
+    #[tokio::test]
+    async fn stop_aborts_in_flight_slow_on_demand_refresh_cleanly() {
+        let drm_dir = TempDir::new().expect("drm tempdir");
+        let bl_dir = TempDir::new().expect("bl tempdir");
+        fs::create_dir_all(drm_dir.path().join("card0-DP-1/ddc/i2c-7")).expect("mkdir DP-1");
+
+        let slow_transport = Arc::new(
+            InMemoryDdcTransport::new()
+                .with_bus(7, 88)
+                .with_get_delay(Duration::from_millis(80)),
+        );
+        let service = MonitorBrightnessService::with_deps(
+            drm_dir.path().to_path_buf(),
+            bl_dir.path().to_path_buf(),
+            slow_transport.clone(),
+            Duration::from_millis(40),
+            DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
+            Duration::from_millis(10),
+            Some(tokio::runtime::Handle::current()),
+        );
+
+        service.set_connector_info(DisplayBrightnessInfo {
+            connector: "DP-1".to_owned(),
+            available: true,
+            percent: 50,
+            backend: BrightnessBackend::DdcCi { bus: 7 },
+        });
+        service.invalidate_cache(Some("DP-1"));
+
+        assert!(service.request_refresh_if_stale());
+        assert!(
+            !service.request_refresh_if_stale(),
+            "duplicate request while slow refresh is in flight must coalesce"
+        );
+        {
+            let guard = service
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(guard.refresh_tasks.len(), 1);
+            assert!(guard.in_flight_refreshes.contains("DP-1"));
+        }
+
+        // Wait until the spawned refresh task has entered `get_brightness` and is suspended.
+        let started_deadline = Instant::now() + Duration::from_secs(1);
+        while slow_transport.get_calls().is_empty() && Instant::now() < started_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            slow_transport.get_calls(),
+            vec![7],
+            "slow refresh must be genuinely in flight before stop()"
+        );
+
         let stop_started = Instant::now();
         service.stop();
-        tokio::time::timeout(Duration::from_millis(300), handle)
-            .await
-            .expect("background refresh loop must exit promptly on stop()")
-            .expect("loop task join");
-        assert!(stop_started.elapsed() < Duration::from_millis(300));
+        assert!(stop_started.elapsed() < Duration::from_millis(100));
+
+        // Sleep past the 80ms transport delay to prove the aborted task never completes or
+        // overwrites the cached brightness.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        {
+            let guard = service
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                guard.refresh_tasks.is_empty(),
+                "stop() must drain and abort all refresh tasks"
+            );
+            assert!(
+                guard.in_flight_refreshes.is_empty(),
+                "stop() must leave in_flight_refreshes empty"
+            );
+        }
+        assert_eq!(
+            service.get_cached("DP-1").map(|i| i.percent),
+            Some(50),
+            "aborted slow refresh must not overwrite cached brightness"
+        );
+
+        // Post-stop refresh requests are rejected and leave tracking state empty.
+        assert!(!service.request_refresh_if_stale());
+        assert!(!service.request_connector_refresh_if_stale("DP-1"));
+        {
+            let guard = service
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(guard.refresh_tasks.is_empty());
+            assert!(guard.in_flight_refreshes.is_empty());
+        }
     }
 
     #[test]

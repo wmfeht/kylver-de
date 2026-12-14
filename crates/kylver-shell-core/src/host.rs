@@ -1610,11 +1610,18 @@ impl<T: HostTransport> HostRuntime<T> {
             match event {
                 WaylandEvent::OutputChanged(change) => self.handle_output_change(change),
                 WaylandEvent::StateSnapshot(snapshot) => {
+                    let was_dpms_on = self.idle_daemon.lock_status().dpms_on;
+                    let next_dpms_on = snapshot.dpms_on;
                     let _ = self
                         .idle_daemon
-                        .sync_from_compositor_snapshot(snapshot.locked, snapshot.dpms_on);
+                        .sync_from_compositor_snapshot(snapshot.locked, next_dpms_on);
                     self.idle_daemon.sync_to_service(self.hub.idle());
                     self.hub.update_compositor_snapshot(*snapshot);
+                    if was_dpms_on && !next_dpms_on {
+                        self.hub.monitors().invalidate_cache(None);
+                    } else if !was_dpms_on && next_dpms_on {
+                        let _ = self.hub.monitors().request_refresh_if_stale();
+                    }
                 }
                 WaylandEvent::ThemeChanged(toml_payload) => {
                     if let Err(err) = self.hub.apply_theme_toml(&toml_payload) {
@@ -1657,6 +1664,18 @@ impl<T: HostTransport> HostRuntime<T> {
                 } => {
                     let _ = self.idle_daemon.on_dpms_changed(&output_name, powered);
                     self.idle_daemon.sync_to_service(self.hub.idle());
+                    let trimmed = output_name.trim();
+                    let target = (!trimmed.is_empty()).then_some(trimmed);
+                    if !powered {
+                        self.hub.monitors().invalidate_cache(target);
+                    } else if let Some(connector) = target {
+                        let _ = self
+                            .hub
+                            .monitors()
+                            .request_connector_refresh_if_stale(connector);
+                    } else {
+                        let _ = self.hub.monitors().request_refresh_if_stale();
+                    }
                 }
                 WaylandEvent::LockStateChanged { locked, secure } => {
                     let _ = self.idle_daemon.on_lock_state_changed(locked, secure);
@@ -3897,6 +3916,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 Ok(serde_json::json!({ "ok": true, "cleared": cleared }))
             }
             "monitors-brightness" => {
+                let _ = self.hub.monitors().request_refresh_if_stale();
                 let map = self.hub.snapshot().brightness_by_connector;
                 serde_json::to_value(&map)
                     .map_err(|err| format!("failed to serialize monitor brightness: {err}"))
@@ -8801,5 +8821,114 @@ return M
             read_iface_mac_address(&tmp.path().join("sys_net"), "../etc"),
             None
         );
+    }
+
+    #[test]
+    fn host_monitors_brightness_and_dpms_wake_refresh_stale_ddc_on_demand() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let drm_dir = tmp.path().join("drm");
+        let bl_dir = tmp.path().join("backlight");
+        std::fs::create_dir_all(drm_dir.join("card0-DP-1/ddc/i2c-7")).expect("mkdir ddc");
+        std::fs::create_dir_all(&bl_dir).expect("mkdir backlight");
+
+        let transport = Arc::new(kylver_services::InMemoryDdcTransport::new().with_bus(7, 65));
+        let ttl = Duration::from_millis(45);
+        let monitors = kylver_services::MonitorBrightnessService::with_deps(
+            drm_dir,
+            bl_dir,
+            transport.clone(),
+            ttl,
+            Duration::from_millis(40),
+            Duration::from_millis(15),
+            None,
+        );
+        let hub = ServiceHub::offline_with_monitors(monitors);
+        let (mut host, _records) = new_test_host_with_hub(
+            hub.clone(),
+            DisplayCutouts::empty(),
+            tmp.path().join("stay-awake"),
+        );
+
+        hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
+            outputs: vec![kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                internal: false,
+                focused: true,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            }],
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        });
+        let init_deadline = Instant::now() + Duration::from_secs(2);
+        while hub
+            .snapshot()
+            .brightness_by_connector
+            .get("DP-1")
+            .is_none_or(|b| !b.available || b.percent != 65)
+            && Instant::now() < init_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // Idle across 3x TTL: zero background reads.
+        std::thread::sleep(ttl * 3);
+        assert_eq!(transport.get_calls(), vec![7]);
+
+        // Opening Settings -> Displays (`monitors-brightness`) lazily refreshes stale DP-1.
+        transport.set_bus_value(7, 38);
+        let _ = host
+            .handle_settings_command("monitors-brightness", &[])
+            .expect("monitors-brightness");
+        let settings_deadline = Instant::now() + Duration::from_secs(2);
+        while hub
+            .snapshot()
+            .brightness_by_connector
+            .get("DP-1")
+            .map(|b| b.percent)
+            != Some(38)
+            && Instant::now() < settings_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        // Immediate repeat query within TTL produces no extra read.
+        let second = host
+            .handle_settings_command("monitors-brightness", &[])
+            .expect("fresh monitors-brightness");
+        assert_eq!(second["DP-1"]["percent"], 38);
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        // DPMS off invalidates cache without reading; DPMS wake refreshes even before TTL elapses.
+        host.wayland.push_event(WaylandEvent::DpmsChanged {
+            output_name: "DP-1".to_owned(),
+            powered: false,
+        });
+        host.process_wayland_events();
+        assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        transport.set_bus_value(7, 91);
+        host.wayland.push_event(WaylandEvent::DpmsChanged {
+            output_name: "DP-1".to_owned(),
+            powered: true,
+        });
+        host.process_wayland_events();
+        let wake_deadline = Instant::now() + Duration::from_secs(2);
+        while hub
+            .snapshot()
+            .brightness_by_connector
+            .get("DP-1")
+            .map(|b| b.percent)
+            != Some(91)
+            && Instant::now() < wake_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.get_calls(), vec![7, 7, 7]);
+
+        hub.stop();
     }
 }
