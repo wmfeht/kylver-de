@@ -642,6 +642,18 @@ struct ActiveKeyRepeat {
     interval: Duration,
 }
 
+/// Tracks an unmapped Wayland `xdg_toplevel` until its first buffer commit or explicit user move
+/// so a subsequent `xdg_toplevel::set_parent` can relocate the child onto its parent's workspace
+/// and output while cleanly restoring focus and any temporarily exited fullscreen state on the
+/// previously active workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingToplevelPlacement {
+    initial_workspace: u32,
+    prev_focus: Option<WindowId>,
+    exited_fullscreen: Vec<WindowId>,
+    prev_last_fullscreen_focus: Option<WindowId>,
+}
+
 /// Unified Smithay + [`kylver_core`] compositor state shared by nested and headless backends.
 pub struct KylverState {
     /// Pure Elm compositor model.
@@ -790,6 +802,9 @@ pub struct KylverState {
     pub foreign_toplevels: ForeignToplevelRegistry,
     /// Set of currently modal `xdg_dialog_v1` managed windows.
     pub modal_windows: HashSet<WindowId>,
+    /// Newly created unmapped Wayland toplevels eligible for parent-workspace placement on
+    /// `xdg_toplevel::set_parent`.
+    pending_toplevel_placement: HashMap<WindowId, PendingToplevelPlacement>,
     /// Timestamp of the most recent visual bell pulse (for scene flash and shell hooks).
     pub last_visual_bell: Option<Instant>,
     /// Cumulative number of accepted `xdg_system_bell_v1::ring` requests.
@@ -1442,6 +1457,7 @@ impl KylverState {
             foreign_toplevel_list,
             foreign_toplevels,
             modal_windows: HashSet::new(),
+            pending_toplevel_placement: HashMap::new(),
             last_visual_bell: None,
             system_bell_count: 0,
             pending_bell_event: None,
@@ -2052,10 +2068,30 @@ impl KylverState {
                 self.execute_effect(effect);
             }
         }
+        if !self.core.is_locked() {
+            match &action {
+                Action::MoveFocusedToWorkspace(_) => {
+                    if let Some(focused) = self.core.focused_window() {
+                        self.pending_toplevel_placement.remove(&focused);
+                    }
+                }
+                Action::MoveWindowsToWorkspace { windows, .. } => {
+                    for id in windows {
+                        self.pending_toplevel_placement.remove(id);
+                    }
+                }
+                Action::MoveWindowToOutput { window, .. } => {
+                    self.pending_toplevel_placement.remove(window);
+                }
+                _ => {}
+            }
+        }
         if matches!(
             action,
             Action::WindowMetadataChanged { .. }
                 | Action::WindowAdded { .. }
+                | Action::WindowAddedOnWorkspace { .. }
+                | Action::RelocateWindowToWorkspace { .. }
                 | Action::WindowRemoved { .. }
                 | Action::ToggleFloating { .. }
                 | Action::ToggleFocusedFloating
@@ -3915,7 +3951,7 @@ impl KylverState {
         }
     }
 
-    fn usable_rect_for_window(&self, win_id: WindowId) -> Rect {
+    pub(crate) fn usable_rect_for_window(&self, win_id: WindowId) -> Rect {
         self.core
             .output_for_window(win_id)
             .and_then(|oid| self.core.output(oid))
@@ -3932,6 +3968,145 @@ impl KylverState {
             })
     }
 
+    fn resolve_pending_prev_focus(
+        &self,
+        workspace: u32,
+        start: Option<WindowId>,
+    ) -> Option<WindowId> {
+        let mut cur = start;
+        let max_steps = self.pending_toplevel_placement.len().saturating_add(1);
+        for _ in 0..max_steps {
+            let id = cur?;
+            let Some(pending) = self.pending_toplevel_placement.get(&id) else {
+                return Some(id);
+            };
+            if pending.initial_workspace != workspace {
+                return Some(id);
+            }
+            cur = pending.prev_focus;
+        }
+        None
+    }
+
+    fn relocate_unmapped_child_to_parent_workspace(&mut self, id: WindowId) -> bool {
+        if !self.pending_toplevel_placement.contains_key(&id) {
+            return false;
+        }
+        let Some(parent_id) = self.modal_parent_window(id) else {
+            return false;
+        };
+        let Some(parent_ws) = self.core.window(parent_id).map(|w| w.workspace) else {
+            return false;
+        };
+        let Some(win_ws) = self.core.window(id).map(|w| w.workspace) else {
+            return false;
+        };
+        if win_ws == parent_ws {
+            return false;
+        }
+
+        // Include any unmapped transitive children still sitting on `win_ws` (e.g., if a nested
+        // dialog attached to `id` before `id` attached to `parent_id`).
+        let mut to_move = vec![id];
+        let mut scan_idx = 0usize;
+        while scan_idx < to_move.len() {
+            let parent_cursor = to_move[scan_idx];
+            scan_idx += 1;
+            let mut children: Vec<WindowId> = self
+                .pending_toplevel_placement
+                .keys()
+                .copied()
+                .filter(|&cand| {
+                    !to_move.contains(&cand)
+                        && self
+                            .core
+                            .window(cand)
+                            .is_some_and(|w| w.workspace == win_ws)
+                        && self.modal_parent_window(cand) == Some(parent_cursor)
+                })
+                .collect();
+            children.sort_unstable();
+            to_move.extend(children);
+        }
+
+        let focused_moved_entry = self
+            .core
+            .focused_window()
+            .filter(|fid| to_move.contains(fid))
+            .and_then(|focused_moved| self.pending_toplevel_placement.get(&focused_moved))
+            .filter(|entry| entry.initial_workspace == win_ws)
+            .cloned();
+
+        let restore_focus = focused_moved_entry
+            .as_ref()
+            .and_then(|entry| self.resolve_pending_prev_focus(win_ws, entry.prev_focus))
+            .filter(|&prev_id| {
+                !to_move.contains(&prev_id)
+                    && self
+                        .core
+                        .window(prev_id)
+                        .is_some_and(|w| w.workspace == win_ws)
+            });
+        let restore_fullscreen: Vec<WindowId> = focused_moved_entry
+            .as_ref()
+            .map(|entry| {
+                entry
+                    .exited_fullscreen
+                    .iter()
+                    .copied()
+                    .filter(|&fs_id| {
+                        !to_move.contains(&fs_id)
+                            && self
+                                .core
+                                .window(fs_id)
+                                .is_some_and(|w| w.workspace == win_ws)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let restore_last_fullscreen_focus = focused_moved_entry
+            .as_ref()
+            .and_then(|entry| entry.prev_last_fullscreen_focus)
+            .filter(|&fs_id| {
+                !to_move.contains(&fs_id)
+                    && self
+                        .core
+                        .window(fs_id)
+                        .is_some_and(|w| w.workspace == win_ws)
+            });
+
+        self.dispatch(Action::RelocateWindowToWorkspace {
+            windows: to_move.clone(),
+            workspace: parent_ws,
+            restore_focus,
+            restore_fullscreen,
+            restore_last_fullscreen_focus,
+        });
+
+        for &wid in &to_move {
+            if let Some(entry) = self.pending_toplevel_placement.get_mut(&wid) {
+                entry.initial_workspace = parent_ws;
+                entry.prev_focus = None;
+                entry.exited_fullscreen.clear();
+                entry.prev_last_fullscreen_focus = None;
+            }
+        }
+        for entry in self.pending_toplevel_placement.values_mut() {
+            if entry.prev_focus.is_some_and(|fid| to_move.contains(&fid)) {
+                entry.prev_focus = restore_focus;
+            }
+        }
+
+        for &wid in &to_move {
+            if self.modal_windows.contains(&wid)
+                && let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&wid).cloned()
+            {
+                self.apply_modal_presentation(wid, &toplevel);
+            }
+        }
+        true
+    }
+
     fn apply_modal_presentation(&mut self, id: WindowId, toplevel: &ToplevelSurface) {
         let Some(win) = self.core.window(id) else {
             return;
@@ -3943,9 +4118,22 @@ impl KylverState {
                 .window(pid)
                 .is_some_and(|pw| pw.workspace == win_ws)
         });
+        // Use the parent's workspace-local desired rect (falling back to the non-slid reconciler
+        // pose) so active workspace-slide offsets never push the anchor off-screen.
         let anchor_rect = same_ws_parent
-            .and_then(|pid| self.visual_pose(pid))
-            .map_or(usable, |pose| pose.rect);
+            .and_then(|pid| {
+                self.core
+                    .window(pid)
+                    .map(|pw| pw.desired_pose.rect)
+                    .filter(|r| r.width >= 1.0 && r.height >= 1.0)
+                    .or_else(|| {
+                        self.reconciler
+                            .visual_pose_ref(pid)
+                            .map(|(pose, _)| pose.rect)
+                            .filter(|r| r.width >= 1.0 && r.height >= 1.0)
+                    })
+            })
+            .unwrap_or(usable);
 
         let insets = crate::ssd_input::floating_window_ssd_insets(
             self,
@@ -4004,7 +4192,7 @@ impl KylverState {
             && self.core.is_workspace_visible(win_ws)
             && (focused == Some(id)
                 || same_ws_parent.is_some_and(|pid| focused == Some(pid))
-                || focused.is_none());
+                || (focused.is_none() && win_ws == self.core.active_workspace()));
         if can_focus {
             self.dispatch(Action::FocusWindow { id });
         } else if !self.core.is_locked() {
@@ -9933,13 +10121,17 @@ impl CompositorHandler for KylverState {
                         .surface(&surface.id())
                         .and_then(RuneSurfaceRecord::logical_size)
                 });
-        if let Some(size) = committed_size
-            && self
+        if let Some(size) = committed_size {
+            // Once a toplevel commits its first mapped buffer/frame, its initial workspace
+            // placement is settled so late `set_parent` calls never teleport mapped windows.
+            self.pending_toplevel_placement.remove(&win_id);
+            if self
                 .core
                 .window(win_id)
                 .is_none_or(|w| w.committed_size != size)
-        {
-            self.dispatch(Action::WindowCommittedSize { id: win_id, size });
+            {
+                self.dispatch(Action::WindowCommittedSize { id: win_id, size });
+            }
         }
 
         // For floating Wayland windows with fixed client dimensions (`min_size == max_size > 0`,
@@ -10070,6 +10262,30 @@ impl XdgShellHandler for KylverState {
         let id = self.core.allocate_window_id();
         let wl_surface = surface.wl_surface().clone();
         let wl_id = wl_surface.id();
+        let initial_workspace = self.core.active_workspace();
+        let raw_prev_focus = self.core.focused_window();
+        let prev_focus = self.resolve_pending_prev_focus(initial_workspace, raw_prev_focus);
+        let inherited_fullscreen = raw_prev_focus
+            .and_then(|pf| self.pending_toplevel_placement.get(&pf))
+            .filter(|entry| entry.initial_workspace == initial_workspace)
+            .map(|entry| {
+                (
+                    entry.exited_fullscreen.clone(),
+                    entry.prev_last_fullscreen_focus,
+                )
+            });
+        let pre_fullscreen: Vec<WindowId> = self
+            .core
+            .window_order()
+            .iter()
+            .copied()
+            .filter(|&wid| {
+                self.core
+                    .window(wid)
+                    .is_some_and(|w| w.workspace == initial_workspace && w.fullscreen)
+            })
+            .collect();
+        let pre_last_fullscreen_focus = self.core.last_fullscreen_focus(initial_workspace);
         self.enter_surface_on_focused_output(&wl_surface);
         self.windows.insert(id, ManagedWindow::Wayland(surface));
         self.surface_to_window.insert(wl_id, id);
@@ -10080,6 +10296,36 @@ impl XdgShellHandler for KylverState {
             .unwrap_or_default();
         info!(?id, "new xdg_toplevel");
         self.dispatch(Action::WindowAdded { id });
+        let mut exited_fullscreen: Vec<WindowId> = pre_fullscreen
+            .into_iter()
+            .filter(|&wid| {
+                self.core
+                    .window(wid)
+                    .is_some_and(|w| w.workspace == initial_workspace && !w.fullscreen)
+            })
+            .collect();
+        let mut prev_last_fullscreen_focus = (!exited_fullscreen.is_empty())
+            .then_some(pre_last_fullscreen_focus)
+            .flatten();
+        if let Some((inherited_fs, inherited_lff)) = inherited_fullscreen {
+            for wid in inherited_fs {
+                if !exited_fullscreen.contains(&wid) {
+                    exited_fullscreen.push(wid);
+                }
+            }
+            if prev_last_fullscreen_focus.is_none() {
+                prev_last_fullscreen_focus = inherited_lff;
+            }
+        }
+        self.pending_toplevel_placement.insert(
+            id,
+            PendingToplevelPlacement {
+                initial_workspace,
+                prev_focus,
+                exited_fullscreen,
+                prev_last_fullscreen_focus,
+            },
+        );
         self.foreign_toplevels
             .register::<Self>(&mut self.foreign_toplevel_list, id, title, app_id);
         self.sync_window_output_membership(id);
@@ -10097,6 +10343,7 @@ impl XdgShellHandler for KylverState {
             } else {
                 None
             };
+            self.pending_toplevel_placement.remove(&id);
             self.surface_to_window.remove(&wl_id);
             self.windows.remove(&id);
             if was_modal || !self.modal_windows.is_empty() {
@@ -10371,9 +10618,11 @@ impl XdgShellHandler for KylverState {
         if !self.modal_windows.is_empty() {
             self.sync_core_modal_parents();
         }
-        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id())
-            && self.modal_windows.contains(&id)
-        {
+        let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) else {
+            return;
+        };
+        let relocated = self.relocate_unmapped_child_to_parent_workspace(id);
+        if !relocated && self.modal_windows.contains(&id) {
             self.apply_modal_presentation(id, &surface);
         }
     }

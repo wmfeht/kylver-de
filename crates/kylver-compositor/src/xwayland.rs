@@ -1382,6 +1382,12 @@ impl KylverState {
         let initial_geo = window.geometry();
         let title = window.title();
         let class = window.class();
+        let transient_parent = window
+            .is_transient_for()
+            .and_then(|parent_x11_id| self.x11_to_window.get(&parent_x11_id).copied())
+            .filter(|&pid| pid != id && self.core.window(pid).is_some());
+        let target_workspace =
+            transient_parent.and_then(|pid| self.core.window(pid).map(|w| w.workspace));
 
         if let Some(wl) = window.wl_surface() {
             let bounds = Rect::new(
@@ -1402,16 +1408,26 @@ impl KylverState {
             %class,
             %title,
             auto_float,
+            ?transient_parent,
+            ?target_workspace,
             "mapped X11 window"
         );
-        self.dispatch(Action::WindowAdded { id });
+        if let Some(workspace) = target_workspace {
+            self.dispatch(Action::WindowAddedOnWorkspace { id, workspace });
+        } else {
+            self.dispatch(Action::WindowAdded { id });
+        }
         self.foreign_toplevels
             .register::<Self>(&mut self.foreign_toplevel_list, id, title, class);
         self.sync_window_output_membership(id);
         let _ = self.sync_window_metadata(id);
 
+        let is_target_floating_layout = target_workspace.map_or_else(
+            || self.core.is_floating_layout(),
+            |ws| self.core.is_workspace_floating_layout(ws),
+        );
         let honor_floating_size = auto_float
-            || (self.core.is_floating_layout()
+            || (is_target_floating_layout
                 && initial_geo.size.w >= 160
                 && initial_geo.size.h >= 120);
         if honor_floating_size {
@@ -1420,10 +1436,11 @@ impl KylverState {
                 id,
                 kylver_ssd::SsdNegotiationPolicy::default(),
             );
-            let out = self.core.output_size();
-            let top = self.core.top_inset();
-            let max_w = out.width.max(200);
-            let max_h = (out.height - top).max(120);
+            let usable = self.usable_rect_for_window(id);
+            let usable_x = usable.x.round() as i32;
+            let usable_y = usable.y.round() as i32;
+            let max_w = (usable.width.round() as i32).max(200);
+            let max_h = (usable.height.round() as i32).max(120);
             let extra_w = (insets.left + insets.right).round() as i32;
             let extra_h = (insets.top + insets.bottom).round() as i32;
             let w = initial_geo
@@ -1438,17 +1455,28 @@ impl KylverState {
                 .max(120)
                 .saturating_add(extra_h)
                 .min(max_h);
+            let anchor_rect = transient_parent
+                .and_then(|pid| self.core.window(pid).map(|pw| pw.desired_pose.rect))
+                .filter(|r| r.width >= 1.0 && r.height >= 1.0)
+                .unwrap_or(usable);
             let desired_x = initial_geo.loc.x - insets.left.round() as i32;
             let desired_y = initial_geo.loc.y - insets.top.round() as i32;
-            let x = if initial_geo.loc.x > 0 && desired_x >= 0 && desired_x + w <= out.width {
+            let max_x = (usable_x + max_w - w).max(usable_x);
+            let max_y = (usable_y + max_h - h).max(usable_y);
+            let x = if initial_geo.loc.x > usable_x && desired_x >= usable_x && desired_x <= max_x {
                 desired_x
             } else {
-                ((out.width - w) / 2).max(0)
+                let centered =
+                    (anchor_rect.x + (anchor_rect.width - w as f32) * 0.5).round() as i32;
+                centered.clamp(usable_x, max_x)
             };
-            let y = if initial_geo.loc.y >= top && desired_y >= top && desired_y + h <= out.height {
+            let y = if initial_geo.loc.y >= usable_y && desired_y >= usable_y && desired_y <= max_y
+            {
                 desired_y
             } else {
-                (top + ((out.height - top - h) / 2).max(0)).max(top)
+                let centered =
+                    (anchor_rect.y + (anchor_rect.height - h as f32) * 0.5).round() as i32;
+                centered.clamp(usable_y, max_y)
             };
             self.dispatch(Action::SetFloatingRect {
                 id,
