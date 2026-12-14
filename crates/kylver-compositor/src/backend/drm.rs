@@ -6941,7 +6941,7 @@ fn signal_all_client_releases(client_syncs: &[SurfaceSyncPoints]) {
 /// override-redirect window, or native `xdg_popup` lies beneath the current logical pointer
 /// position (in which case pointer clicks must target that overlay rather than window SSD chrome).
 fn pointer_obstructed_above_windows(state: &KylverState) -> bool {
-    if state.core.is_overview_active() {
+    if state.core.is_overview_active() || state.has_active_pointer_constraint() {
         return true;
     }
     let px = state.pointer_location.x;

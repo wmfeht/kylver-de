@@ -29,7 +29,12 @@ use wayland_client::{
     },
 };
 use wayland_protocols::{
-    wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+    wp::{
+        fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+        pointer_constraints::zv1::client::{
+            zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+        },
+    },
     xdg::{
         decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
         shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
@@ -109,7 +114,14 @@ struct TestClient {
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     seat: Option<wl_seat::WlSeat>,
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pointer: Option<wl_pointer::WlPointer>,
+    pointer_buttons: Vec<(u32, wl_pointer::ButtonState)>,
+    last_pointer_enter_serial: Option<u32>,
+    pointer_locked: bool,
+    pointer_unlock_count: usize,
+    pointer_confined: bool,
+    pointer_unconfine_count: usize,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keyboard_entered: bool,
     keyboard_enter_keys: Vec<Vec<u32>>,
@@ -284,6 +296,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
                     let _ =
                         registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
                 }
+                "zwp_pointer_constraints_v1" => {
+                    state.pointer_constraints = Some(
+                        registry.bind::<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
                 _ => {}
             }
         }
@@ -388,6 +410,51 @@ wayland_client::delegate_noop!(TestClient: ignore wl_seat::WlSeat);
 wayland_client::delegate_noop!(TestClient: ignore wl_output::WlOutput);
 wayland_client::delegate_noop!(TestClient: ignore wl_data_device_manager::WlDataDeviceManager);
 wayland_client::delegate_noop!(TestClient: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+wayland_client::delegate_noop!(TestClient: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
+
+impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
+        event: zwp_locked_pointer_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_locked_pointer_v1::Event::Locked => {
+                state.pointer_locked = true;
+            }
+            zwp_locked_pointer_v1::Event::Unlocked => {
+                state.pointer_locked = false;
+                state.pointer_unlock_count += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_confined_pointer_v1::ZwpConfinedPointerV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_confined_pointer_v1::ZwpConfinedPointerV1,
+        event: zwp_confined_pointer_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_confined_pointer_v1::Event::Confined => {
+                state.pointer_confined = true;
+            }
+            zwp_confined_pointer_v1::Event::Unconfined => {
+                state.pointer_confined = false;
+                state.pointer_unconfine_count += 1;
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
     fn event(
@@ -399,12 +466,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TestClient {
         _: &QueueHandle<Self>,
     ) {
         match event {
+            wl_pointer::Event::Enter { serial, .. } => {
+                state.last_pointer_enter_serial = Some(serial);
+            }
             wl_pointer::Event::Button {
                 serial,
-                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                button,
+                state: WEnum::Value(btn_state),
                 ..
             } => {
-                state.last_button_press_serial = Some(serial);
+                state.pointer_buttons.push((button, btn_state));
+                if btn_state == wl_pointer::ButtonState::Pressed {
+                    state.last_button_press_serial = Some(serial);
+                }
             }
             wl_pointer::Event::Motion { .. } => {
                 state.pointer_motion_count += 1;
@@ -3958,5 +4032,517 @@ fn overview_key_release_does_not_leak_to_clients() {
 
     w1.destroy();
     let _ = w1_cleanup_noop(&mut queue, &mut state);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn cursor_position_hint_over_floating_window_does_not_steal_focus_or_break_pointer_lock() {
+    const BTN_LEFT: u32 = 0x110;
+
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.tiling"));
+    let (_conn_a, mut queue_a, mut client_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut client_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    client_a.pointer = Some(
+        client_a
+            .seat
+            .as_ref()
+            .expect("client A wl_seat")
+            .get_pointer(&qh_a, ()),
+    );
+    client_b.pointer = Some(
+        client_b
+            .seat
+            .as_ref()
+            .expect("client B wl_seat")
+            .get_pointer(&qh_b, ()),
+    );
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("client A pointer bind");
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("client B pointer bind");
+
+    // Map tiled window A (window 1) and second window B (window 2).
+    let win_a = ManagedTestWindow::create(1, &mut client_a, &qh_a);
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut client_a);
+    queue_a.roundtrip(&mut client_a).expect("commit A");
+
+    let win_b = ManagedTestWindow::create(2, &mut client_b, &qh_b);
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut client_b);
+    queue_b.roundtrip(&mut client_b).expect("commit B");
+
+    // Float window B so it overlaps tiled window A at a higher z-index.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+V").expect("parse Mod+V"))
+        .expect("float window B");
+
+    // Wait for floating B's visual pose to settle above tiled A.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (id_a, id_b, rect_a, rect_b) = loop {
+        let _ = queue_a.roundtrip(&mut client_a);
+        let _ = queue_b.roundtrip(&mut client_b);
+        let poses = harness.handle.window_poses().expect("query window poses");
+        if poses.len() == 2 {
+            let mut sorted = poses;
+            sorted.sort_by_key(|p| p.id);
+            let pose_a = &sorted[0];
+            let pose_b = &sorted[1];
+            if pose_b.visual.z_index > pose_a.visual.z_index
+                && pose_a.visual.opacity > 0.9
+                && pose_b.visual.opacity > 0.9
+                && pose_b.visual.rect.width > 100.0
+                && pose_b.visual.rect.height > 100.0
+            {
+                break (pose_a.id, pose_b.id, pose_a.visual.rect, pose_b.visual.rect);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for tiled A + overlapping floating B poses"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // Pick a point strictly inside A and outside B, and a hint point inside both A and B.
+    let a_only_x = f64::from(rect_a.x + 24.0);
+    let a_only_y = f64::from(rect_a.y + 24.0);
+    assert!(
+        a_only_x < f64::from(rect_b.x) || a_only_y < f64::from(rect_b.y),
+        "expected uncovered corner of tiled A ({rect_a:?}) outside floating B ({rect_b:?})"
+    );
+    let overlap_x =
+        f64::from(rect_b.x + rect_b.width * 0.5).min(f64::from(rect_a.x + rect_a.width - 10.0));
+    let overlap_y =
+        f64::from(rect_b.y + rect_b.height * 0.5).min(f64::from(rect_a.y + rect_a.height - 10.0));
+    assert!(
+        overlap_x >= f64::from(rect_b.x)
+            && overlap_x < f64::from(rect_b.x + rect_b.width)
+            && overlap_y >= f64::from(rect_b.y)
+            && overlap_y < f64::from(rect_b.y + rect_b.height),
+        "overlap point ({overlap_x}, {overlap_y}) must lie inside floating B ({rect_b:?})"
+    );
+
+    // Move pointer into uncovered region of tiled A and click to focus A cleanly.
+    harness
+        .handle
+        .send_pointer_motion(a_only_x, a_only_y)
+        .expect("move pointer into A");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press A");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release A");
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.activated)
+    });
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| !w.activated)
+    });
+    assert_eq!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snapshot")
+            .focused_window_id,
+        Some(id_a.0)
+    );
+
+    // Lock the pointer on tiled window A.
+    let constraints_a = client_a
+        .pointer_constraints
+        .as_ref()
+        .expect("client A zwp_pointer_constraints_v1");
+    let pointer_a = client_a.pointer.as_ref().expect("client A wl_pointer");
+    let locked_pointer = constraints_a.lock_pointer(
+        &win_a.surface,
+        pointer_a,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &qh_a,
+        (),
+    );
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.pointer_locked
+    });
+
+    // Set cursor position hint to a surface-local coordinate on A that falls inside floating B's
+    // visual bounds, then commit while keeping the lock active.
+    client_a.pointer_buttons.clear();
+    client_b.pointer_buttons.clear();
+    let hint_local_x = overlap_x - f64::from(rect_a.x);
+    let hint_local_y = overlap_y - f64::from(rect_a.y);
+    locked_pointer.set_cursor_position_hint(hint_local_x, hint_local_y);
+    win_a.surface.commit();
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("commit cursor_position_hint");
+    assert!(
+        client_a.pointer_locked,
+        "pointer lock must remain active after cursor_position_hint commit"
+    );
+
+    // Clicking while locked must NOT steal focus to floating B or deactivate A's pointer lock,
+    // and the button press+release must be delivered to A (not B).
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press while locked");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release while locked");
+    // Drain the FIFO `control_tx` channel before Wayland roundtrips so both button events are
+    // guaranteed processed and flushed on the compositor loop.
+    let snap_locked = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after locked click");
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("roundtrip A after locked click");
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("roundtrip B after locked click");
+
+    assert_eq!(
+        snap_locked.focused_window_id,
+        Some(id_a.0),
+        "click while pointer lock is active must keep focus on A"
+    );
+    assert!(
+        client_a.windows.get(&1).is_some_and(|w| w.activated),
+        "window A must remain activated after click during pointer lock"
+    );
+    assert!(
+        client_b.windows.get(&2).is_some_and(|w| !w.activated),
+        "overlapping floating window B must NOT become activated during A's pointer lock"
+    );
+    assert!(
+        client_a.pointer_locked && client_a.pointer_unlock_count == 0,
+        "pointer lock on A must stay active (locked={}, unlocks={})",
+        client_a.pointer_locked,
+        client_a.pointer_unlock_count
+    );
+    assert_eq!(
+        client_a.pointer_buttons,
+        vec![
+            (BTN_LEFT, wl_pointer::ButtonState::Pressed),
+            (BTN_LEFT, wl_pointer::ButtonState::Released),
+        ],
+        "locked window A must receive the pointer button press+release"
+    );
+    assert!(
+        client_b.pointer_buttons.is_empty(),
+        "overlapping floating window B must NOT receive clicks while A holds a pointer lock: {:?}",
+        client_b.pointer_buttons
+    );
+
+    // Once A destroys the pointer lock, clicking at the hinted location inside floating B must
+    // focus B and deliver the button event to B (not A) with a strictly monotonic button serial.
+    locked_pointer.destroy();
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("roundtrip A after unlock");
+    client_a.pointer_buttons.clear();
+    client_b.pointer_buttons.clear();
+    client_b.last_pointer_enter_serial = None;
+    client_b.last_button_press_serial = None;
+
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press B after unlock");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release B after unlock");
+    let snap_unlocked = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after clicking B");
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("roundtrip B after clicking B");
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("roundtrip A after clicking B");
+
+    assert_eq!(
+        snap_unlocked.focused_window_id,
+        Some(id_b.0),
+        "clicking overlapping floating window B after unlock must focus B"
+    );
+    assert!(
+        client_b.windows.get(&2).is_some_and(|w| w.activated),
+        "window B must activate once clicked after unlock"
+    );
+    assert_eq!(
+        client_b.pointer_buttons,
+        vec![
+            (BTN_LEFT, wl_pointer::ButtonState::Pressed),
+            (BTN_LEFT, wl_pointer::ButtonState::Released),
+        ],
+        "window B must receive the post-unlock press+release"
+    );
+    let enter_serial = client_b
+        .last_pointer_enter_serial
+        .expect("client B must receive wl_pointer.enter on stale focus resync");
+    let button_serial = client_b
+        .last_button_press_serial
+        .expect("client B must receive wl_pointer.button press serial");
+    assert!(
+        button_serial > enter_serial,
+        "wl_pointer.button serial ({button_serial}) must be strictly newer than resynced wl_pointer.enter serial ({enter_serial})"
+    );
+    assert!(
+        client_a.windows.get(&1).is_some_and(|w| !w.activated),
+        "window A must deactivate once B is clicked after unlock"
+    );
+    assert!(
+        client_a.pointer_buttons.is_empty(),
+        "window A must NOT receive the post-unlock click that targeted B: {:?}",
+        client_a.pointer_buttons
+    );
+
+    win_b.destroy();
+    win_a.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut client_b);
+    let _ = w1_cleanup_noop(&mut queue_a, &mut client_a);
+    harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[test]
+fn confined_pointer_over_overlapping_floating_window_keeps_focus_and_confinement() {
+    const BTN_LEFT: u32 = 0x110;
+
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.tiling"));
+    let (_conn_a, mut queue_a, mut client_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut client_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    client_a.pointer = Some(
+        client_a
+            .seat
+            .as_ref()
+            .expect("client A wl_seat")
+            .get_pointer(&qh_a, ()),
+    );
+    client_b.pointer = Some(
+        client_b
+            .seat
+            .as_ref()
+            .expect("client B wl_seat")
+            .get_pointer(&qh_b, ()),
+    );
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("client A pointer bind");
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("client B pointer bind");
+
+    let win_a = ManagedTestWindow::create(1, &mut client_a, &qh_a);
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut client_a);
+    queue_a.roundtrip(&mut client_a).expect("commit A");
+
+    let win_b = ManagedTestWindow::create(2, &mut client_b, &qh_b);
+    pump_until(&mut queue_b, &mut client_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut client_b);
+    queue_b.roundtrip(&mut client_b).expect("commit B");
+
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+V").expect("parse Mod+V"))
+        .expect("float window B");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (id_a, id_b, rect_a, rect_b) = loop {
+        let _ = queue_a.roundtrip(&mut client_a);
+        let _ = queue_b.roundtrip(&mut client_b);
+        let poses = harness.handle.window_poses().expect("query window poses");
+        if poses.len() == 2 {
+            let mut sorted = poses;
+            sorted.sort_by_key(|p| p.id);
+            let pose_a = &sorted[0];
+            let pose_b = &sorted[1];
+            if pose_b.visual.z_index > pose_a.visual.z_index
+                && pose_a.visual.opacity > 0.9
+                && pose_b.visual.opacity > 0.9
+                && pose_b.visual.rect.width > 100.0
+                && pose_b.visual.rect.height > 100.0
+            {
+                break (pose_a.id, pose_b.id, pose_a.visual.rect, pose_b.visual.rect);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for tiled A + overlapping floating B poses"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let a_only_x = f64::from(rect_a.x + 24.0);
+    let a_only_y = f64::from(rect_a.y + 24.0);
+    let overlap_x =
+        f64::from(rect_b.x + rect_b.width * 0.5).min(f64::from(rect_a.x + rect_a.width - 10.0));
+    let overlap_y =
+        f64::from(rect_b.y + rect_b.height * 0.5).min(f64::from(rect_a.y + rect_a.height - 10.0));
+
+    harness
+        .handle
+        .send_pointer_motion(a_only_x, a_only_y)
+        .expect("move pointer into A");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press A");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release A");
+    assert_eq!(
+        harness
+            .handle
+            .compositor_snapshot()
+            .expect("snapshot after focusing A")
+            .focused_window_id,
+        Some(id_a.0)
+    );
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.activated)
+    });
+
+    // Confine the pointer to tiled window A.
+    let constraints_a = client_a
+        .pointer_constraints
+        .as_ref()
+        .expect("client A zwp_pointer_constraints_v1");
+    let pointer_a = client_a.pointer.as_ref().expect("client A wl_pointer");
+    let confined_pointer = constraints_a.confine_pointer(
+        &win_a.surface,
+        pointer_a,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        &qh_a,
+        (),
+    );
+    pump_until(&mut queue_a, &mut client_a, Duration::from_secs(2), |s| {
+        s.pointer_confined
+    });
+
+    // Move pointer into the region of A covered by floating B and click while confined.
+    client_a.pointer_buttons.clear();
+    client_b.pointer_buttons.clear();
+    harness
+        .handle
+        .send_pointer_motion(overlap_x, overlap_y)
+        .expect("move confined pointer into overlap");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press while confined");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release while confined");
+    // Drain the FIFO `control_tx` channel before Wayland roundtrips so motion + both button events
+    // are guaranteed processed and flushed on the compositor loop.
+    let snap_confined = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after confined click");
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("roundtrip A after confined click");
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("roundtrip B after confined click");
+
+    assert_eq!(
+        snap_confined.focused_window_id,
+        Some(id_a.0),
+        "click while pointer confinement is active must keep focus on A"
+    );
+    assert!(
+        client_a.pointer_confined && client_a.pointer_unconfine_count == 0,
+        "pointer confinement on A must remain active (confined={}, unconfines={})",
+        client_a.pointer_confined,
+        client_a.pointer_unconfine_count
+    );
+    assert_eq!(
+        client_a.pointer_buttons,
+        vec![
+            (BTN_LEFT, wl_pointer::ButtonState::Pressed),
+            (BTN_LEFT, wl_pointer::ButtonState::Released),
+        ],
+        "confined window A must receive the button event"
+    );
+    assert!(
+        client_b.pointer_buttons.is_empty(),
+        "overlapping floating window B must NOT steal clicks while A is confined"
+    );
+
+    // Destroy confinement; clicking at the overlap now focuses B and delivers to B.
+    confined_pointer.destroy();
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("roundtrip A after unconfine");
+    client_a.pointer_buttons.clear();
+    client_b.pointer_buttons.clear();
+
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("press B after unconfine");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("release B after unconfine");
+    let snap_unconfined = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snapshot after clicking B");
+    queue_b
+        .roundtrip(&mut client_b)
+        .expect("roundtrip B after clicking B");
+    queue_a
+        .roundtrip(&mut client_a)
+        .expect("roundtrip A after clicking B");
+
+    assert_eq!(snap_unconfined.focused_window_id, Some(id_b.0));
+    assert!(client_b.windows.get(&2).is_some_and(|w| w.activated));
+    assert_eq!(
+        client_b.pointer_buttons,
+        vec![
+            (BTN_LEFT, wl_pointer::ButtonState::Pressed),
+            (BTN_LEFT, wl_pointer::ButtonState::Released),
+        ]
+    );
+    assert!(client_a.pointer_buttons.is_empty());
+
+    win_b.destroy();
+    win_a.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut client_b);
+    let _ = w1_cleanup_noop(&mut queue_a, &mut client_a);
     harness.handle.stop().expect("clean headless shutdown");
 }
