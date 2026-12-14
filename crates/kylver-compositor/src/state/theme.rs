@@ -1,0 +1,438 @@
+//! Theme presets, decoration packs, wallpapers, roundness, workspace layouts, and workflow
+//! reloading on [`KylverState`].
+
+use std::{path::Path, sync::Arc};
+
+use kylver_core::{Action, WindowId};
+use kylver_luau::WorkspaceLayoutConfig;
+use kylver_tokens::{
+    ThemeOverride, ThemeSnapshot, WallpaperEntry, WallpaperFit, discover_wallpapers_in_dirs,
+    is_supported_wallpaper_path,
+};
+use tracing::{debug, info, warn};
+
+use super::{KylverState, managed_window_metadata};
+
+impl KylverState {
+    fn broadcast_theme_snapshot(&mut self, snap: &ThemeSnapshot) {
+        let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
+        self.shell.broadcast_theme_changed(&payload);
+        self.push_shell_state_snapshot();
+        self.decorations_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    pub(super) fn apply_reloaded_theme_snapshot(&mut self, snap: &ThemeSnapshot) {
+        self.sync_motion_config();
+        self.sync_window_gaps_from_theme();
+        self.decoration_registry
+            .sync_from_theme(&snap.tokens.decoration);
+        self.broadcast_theme_snapshot(snap);
+    }
+
+    /// Serializes the active `kylver_tokens::SemanticTokens` snapshot to TOML for
+    /// `kylver_shell_manager_v1.theme_changed`.
+    #[must_use]
+    pub fn theme_toml_payload(&self) -> String {
+        let snap = self.theme_store.snapshot();
+        toml::to_string_pretty(&snap.tokens).unwrap_or_default()
+    }
+
+    /// Synchronizes motion tokens (such as `motion.workspace_slide_gap`) from the active theme
+    /// snapshot into [`Self::reconciler`]'s `SpringConfig`.
+    pub fn sync_motion_config(&mut self) {
+        let gap = self
+            .theme_store
+            .snapshot()
+            .tokens
+            .motion
+            .workspace_slide_gap;
+        let mut cfg = self.reconciler.config();
+        if (cfg.workspace_slide_gap - gap).abs() > f32::EPSILON {
+            cfg.workspace_slide_gap = gap;
+            self.reconciler.set_config(cfg);
+        }
+    }
+
+    /// Synchronizes tiled window spacing (`space.inner_gap`, `space.outer_gap`) from the active
+    /// theme snapshot into [`Self::core`], re-laying out active workspaces live when changed.
+    pub fn sync_window_gaps_from_theme(&mut self) {
+        let space = self.theme_store.snapshot().tokens.space;
+        let inner_gap = space.inner_gap_px();
+        let outer_gap = space.outer_gap_px();
+        if self.core.inner_gap() != inner_gap || self.core.outer_gap() != outer_gap {
+            self.dispatch(Action::SetWindowGaps {
+                inner_gap,
+                outer_gap,
+            });
+        }
+    }
+
+    /// Reloads layered system/user theme TOML files and broadcasts `theme_changed` +
+    /// `state_snapshot` to any connected `kylver-shell`.
+    pub fn reload_theme(&mut self) -> Arc<ThemeSnapshot> {
+        let snap = self.theme_store.reload();
+        self.apply_reloaded_theme_snapshot(&snap);
+        snap
+    }
+
+    fn persist_theme_preset(&self, slug: &str) -> bool {
+        if self.theme_store.user_path().is_none() {
+            return false;
+        }
+        match self.theme_store.persist_user_preset(slug) {
+            Ok(()) => {
+                if let Some(watcher) = &self.theme_watcher {
+                    watcher.drain();
+                }
+                true
+            }
+            Err(err) => {
+                warn!(
+                    preset = %slug,
+                    error = %err,
+                    "failed to persist theme preset to theme.toml; applying in memory"
+                );
+                false
+            }
+        }
+    }
+
+    /// Switches the active theme to a recognized custom theme (`~/.config/kylver/themes/*.toml`)
+    /// or bundled preset (e.g. `"everforest"`, `"nord"`, `"tokyo-night"`), persists `preset` into
+    /// the configured user `theme.toml`, and broadcasts `theme_changed` + `state_snapshot`.
+    ///
+    /// # Errors
+    /// Returns an error string if `name` does not match any custom or built-in theme.
+    pub fn set_theme_preset(&mut self, name: &str) -> Result<Arc<ThemeSnapshot>, String> {
+        let Some((slug, _)) = self.theme_store.resolve_theme(name) else {
+            return Err(format!("unknown theme preset `{name}`"));
+        };
+        let snap = if self.persist_theme_preset(&slug) {
+            self.theme_store.reload()
+        } else {
+            self.theme_store
+                .set_theme(&slug)
+                .map_err(|err| err.to_string())?
+        };
+        self.apply_reloaded_theme_snapshot(&snap);
+        Ok(snap)
+    }
+
+    /// Switches the active `.luau` window decoration pack by ID or short alias (e.g. `"neon"` ->
+    /// `"kylver.neon"`), persists `decoration` into user `theme.toml`, synchronizes the active
+    /// theme token snapshot, and triggers a redraw.
+    ///
+    /// # Errors
+    /// Returns an error message if no matching decoration pack exists or loading fails.
+    pub fn set_decoration_pack(&mut self, requested: &str) -> Result<String, String> {
+        let canonical = self
+            .decoration_registry
+            .set_active(requested)
+            .map_err(|err| err.to_string())?;
+        if let Err(err) = self.theme_store.persist_user_decoration(&canonical) {
+            warn!(
+                decoration = %canonical,
+                error = %err,
+                "failed to persist decoration pack to theme.toml; applying in memory"
+            );
+        } else if let Some(watcher) = &self.theme_watcher {
+            watcher.drain();
+        }
+        let snap = self.theme_store.apply_override(&ThemeOverride {
+            decoration: Some(canonical.clone()),
+            ..ThemeOverride::default()
+        });
+        self.broadcast_theme_snapshot(&snap);
+        Ok(canonical)
+    }
+
+    /// Rescans and reloads all `.luau` window decoration packs from disk.
+    pub fn reload_decorations(&mut self) {
+        self.decoration_registry.rescan_and_reload();
+        self.decorations_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    /// Lists discovered Kylver wallpapers for the active theme and global wallpaper folders.
+    #[must_use]
+    pub fn list_wallpapers(&self, include_all_themes: bool) -> Vec<WallpaperEntry> {
+        let active_theme = self.theme_store.snapshot().active_preset.clone();
+        discover_wallpapers_in_dirs(
+            self.theme_store.wallpaper_dirs(),
+            Some(&active_theme),
+            include_all_themes,
+        )
+    }
+
+    fn persist_wallpaper_selection(
+        &self,
+        active_preset: &str,
+        canon_str: &str,
+        fit: Option<WallpaperFit>,
+    ) -> bool {
+        if self.theme_store.wallpaper_state_path().is_none() {
+            return false;
+        }
+        match self
+            .theme_store
+            .persist_user_wallpaper(active_preset, Some(canon_str), fit)
+        {
+            Ok(()) => {
+                if let Some(watcher) = &self.theme_watcher {
+                    watcher.drain();
+                }
+                true
+            }
+            Err(err) => {
+                warn!(
+                    wallpaper = %canon_str,
+                    error = %err,
+                    "failed to persist wallpaper selection; applying in memory"
+                );
+                false
+            }
+        }
+    }
+
+    /// Sets the active theme's desktop wallpaper to `path` (with optional `fit`), persists the
+    /// per-theme selection to `wallpapers.toml`, and broadcasts `theme_changed` + `state_snapshot`.
+    ///
+    /// # Errors
+    /// Returns an error string if `path` does not exist or is not a supported still-image format.
+    pub fn set_wallpaper(
+        &mut self,
+        path: &str,
+        fit: Option<WallpaperFit>,
+    ) -> Result<Arc<ThemeSnapshot>, String> {
+        let raw = Path::new(path.trim());
+        if !raw.is_file() {
+            return Err(format!("wallpaper file not found: {}", raw.display()));
+        }
+        if !is_supported_wallpaper_path(raw) {
+            return Err(format!(
+                "unsupported wallpaper format (expected png, jpg, jpeg, webp, bmp, or gif): {}",
+                raw.display()
+            ));
+        }
+        let canonical = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+        let canon_str = canonical.to_string_lossy().into_owned();
+        let active_preset = self.theme_store.snapshot().active_preset.clone();
+        let snap = if self.persist_wallpaper_selection(&active_preset, &canon_str, fit) {
+            self.theme_store.reload()
+        } else {
+            self.theme_store.apply_override(&ThemeOverride {
+                wallpaper: Some(canon_str),
+                wallpaper_fit: fit,
+                ..ThemeOverride::default()
+            })
+        };
+        self.sync_motion_config();
+        self.sync_window_gaps_from_theme();
+        self.broadcast_theme_snapshot(&snap);
+        Ok(snap)
+    }
+
+    /// Clears the active theme's wallpaper back to the solid theme backdrop (`surface.base`).
+    pub fn clear_wallpaper(&mut self) -> Arc<ThemeSnapshot> {
+        let active_preset = self.theme_store.snapshot().active_preset.clone();
+        if let Err(err) = self
+            .theme_store
+            .persist_user_wallpaper(&active_preset, None, None)
+        {
+            warn!(
+                theme = %active_preset,
+                error = %err,
+                "failed to clear persisted wallpaper selection"
+            );
+        } else if let Some(watcher) = &self.theme_watcher {
+            watcher.drain();
+        }
+        let snap = self.theme_store.apply_override(&ThemeOverride {
+            wallpaper: Some(String::new()),
+            ..ThemeOverride::default()
+        });
+        self.broadcast_theme_snapshot(&snap);
+        snap
+    }
+
+    /// Cycles forward (`delta > 0`) or backward (`delta < 0`) through discovered wallpapers for
+    /// the active theme and global folders.
+    ///
+    /// # Errors
+    /// Returns an error string if no wallpapers are found in the configured Kylver directories.
+    pub fn cycle_wallpaper(&mut self, delta: isize) -> Result<Arc<ThemeSnapshot>, String> {
+        let entries = self.list_wallpapers(false);
+        if entries.is_empty() {
+            return Err(
+                "no wallpapers found in ~/.config/kylver/wallpapers or ~/Pictures/Wallpapers"
+                    .to_owned(),
+            );
+        }
+        let current = self.theme_store.snapshot().tokens.wallpaper.clone();
+        let current_idx = current.as_deref().and_then(|cur| {
+            let cur_canon = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.into());
+            entries
+                .iter()
+                .position(|e| e.path == cur_canon || e.path.to_string_lossy() == cur)
+        });
+        let len = entries.len() as isize;
+        let next_idx = match current_idx {
+            Some(idx) => ((idx as isize + delta).rem_euclid(len)) as usize,
+            None if delta < 0 => entries.len() - 1,
+            None => 0,
+        };
+        let target = entries[next_idx].path.to_string_lossy().into_owned();
+        self.set_wallpaper(&target, None)
+    }
+
+    /// Requests `kylver-shell` to toggle the interactive `kylver.wallpaper-picker` modal.
+    pub fn open_wallpaper_picker(&mut self) -> bool {
+        if !self.shell.is_connected() {
+            debug!("ignoring OpenWallpaperPicker while kylver-shell is not connected");
+            return false;
+        }
+        let seq = self.shell.next_command_seq();
+        let args_json = r#"["kylver.wallpaper-picker"]"#;
+        self.shell
+            .send_shell_command(seq, "luau-modal", "toggle", args_json);
+        true
+    }
+
+    /// Updates the `0-200%` parametric roundness multiplier, persists it to user `theme.toml`,
+    /// and broadcasts `theme_changed` + `state_snapshot`.
+    pub fn set_theme_roundness(&mut self, percent: u16) -> Arc<ThemeSnapshot> {
+        let clamped_pct = percent.min(200);
+        let roundness = f32::from(clamped_pct) / 100.0;
+        if let Err(err) = self.theme_store.persist_user_roundness(roundness) {
+            warn!(
+                roundness_percent = clamped_pct,
+                error = %err,
+                "failed to persist roundness to theme.toml; applying in memory"
+            );
+        } else if let Some(watcher) = &self.theme_watcher {
+            watcher.drain();
+        }
+        let snap = self.theme_store.apply_override(&ThemeOverride {
+            roundness: Some(roundness),
+            ..ThemeOverride::default()
+        });
+        self.broadcast_theme_snapshot(&snap);
+        snap
+    }
+
+    /// Activates a named layout plugin on the active workspace (accepting either full plugin IDs
+    /// such as `"kylver.dwindle"` or short suffixes like `"dwindle"`).
+    ///
+    /// # Errors
+    /// Returns an error message if no registered layout plugin matches `requested`.
+    pub fn set_layout(&mut self, requested: &str) -> Result<String, String> {
+        let needle = requested.trim();
+        let available = self.core.available_layouts();
+        let resolved = available
+            .iter()
+            .find(|id| id.eq_ignore_ascii_case(needle))
+            .or_else(|| {
+                let prefixed = format!("kylver.{needle}");
+                available
+                    .iter()
+                    .find(|id| id.eq_ignore_ascii_case(&prefixed))
+            })
+            .cloned()
+            .ok_or_else(|| format!("layout `{needle}` is not registered"))?;
+
+        if self.core.active_layout_id() != resolved {
+            self.dispatch(Action::SetWorkspaceLayout(resolved.clone()));
+        }
+        Ok(resolved)
+    }
+
+    /// Focuses window `id`, switching to its workspace first if needed. Returns `true` if the
+    /// window exists and is not stashed.
+    pub fn focus_window(&mut self, id: WindowId) -> bool {
+        let Some(workspace) = self
+            .core
+            .window(id)
+            .filter(|w| !w.stashed)
+            .map(|w| w.workspace)
+        else {
+            return false;
+        };
+        if workspace != self.core.active_workspace() {
+            self.dispatch(Action::SwitchWorkspace(workspace));
+        }
+        self.dispatch(Action::FocusWindow { id });
+        true
+    }
+
+    /// Finds the first managed window matching `app_id` (checking live Wayland/X11 surface
+    /// metadata first and falling back to `kylver_core::WindowState::app_id`).
+    #[must_use]
+    pub fn find_window_by_app_id(&self, app_id: &str) -> Option<WindowId> {
+        let needle = app_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.core.window_order().iter().copied().find(|&id| {
+            if let Some(managed) = self.windows.get(&id) {
+                let (live_app_id, _) = managed_window_metadata(managed);
+                if live_app_id == needle {
+                    return true;
+                }
+            }
+            self.core.window(id).is_some_and(|win| win.app_id == needle)
+        })
+    }
+
+    /// Persists the current per-workspace layout map atomically to `~/.config/kylver/layouts.toml`.
+    pub(super) fn persist_workspace_layouts(&self) {
+        let Some(ref path) = self.workspace_layouts_path else {
+            return;
+        };
+        let cfg = WorkspaceLayoutConfig {
+            workspaces: self.core.workspace_layouts().clone(),
+        };
+        if let Err(err) = cfg.save_atomic(path) {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to persist workspace layouts to layouts.toml"
+            );
+        } else if let Some(watcher) = &self.layouts_config_watcher {
+            watcher.drain();
+        }
+    }
+
+    /// Reloads persisted per-workspace layout assignments from `layouts.toml`, if configured.
+    pub fn reload_workspace_layouts(&mut self) {
+        let Some(ref path) = self.workspace_layouts_path else {
+            return;
+        };
+        match WorkspaceLayoutConfig::load_from_path(path) {
+            Ok(cfg) => {
+                let resolved = cfg.resolve_against(self.core.available_layouts());
+                self.dispatch(Action::SetWorkspaceLayouts(resolved));
+            }
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to reload layouts.toml; keeping current workspace layouts"
+                );
+            }
+        }
+    }
+
+    /// Reloads `.luau` keybind/workflow plugins and `keybinds.toml` overrides from disk.
+    pub fn reload_workflows(&mut self) {
+        self.workflow_registry.rescan_and_reload();
+        if let Some(watcher) = &self.keybinds_watcher {
+            watcher.drain();
+        }
+        info!(
+            workflows = ?self.workflow_registry.loaded_ids(),
+            overrides = self.workflow_registry.overrides().bindings.len(),
+            "reloaded Luau workflows and keybinds.toml overrides"
+        );
+    }
+}

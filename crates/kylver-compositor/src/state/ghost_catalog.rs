@@ -1,0 +1,170 @@
+//! Ghost-card launch workspace affinity and synced Start Menu app catalog metadata on
+//! [`KylverState`].
+
+use std::{collections::HashMap, time::Instant};
+
+use kylver_core::{Action, OutputId, WindowId};
+use kylver_protocol::ipc::AppCatalogWireEntry;
+use tracing::info;
+
+use super::{
+    CachedGhostAppMeta, GHOST_LAUNCH_AFFINITY_TTL, KylverState,
+    MAX_PENDING_GHOST_LAUNCH_AFFINITIES, PendingGhostLaunchAffinity,
+};
+
+fn non_empty_or(value: &str, fallback: &str) -> String {
+    if value.trim().is_empty() {
+        fallback.to_owned()
+    } else {
+        value.to_owned()
+    }
+}
+
+impl KylverState {
+    pub(super) fn record_ghost_launch_affinity(
+        &mut self,
+        desktop_id: &str,
+        target: (u32, OutputId),
+        now: Instant,
+    ) {
+        let (target_workspace, target_output) = target;
+        self.pending_ghost_launches
+            .retain(|entry| entry.expires_at > now);
+        while self.pending_ghost_launches.len() >= MAX_PENDING_GHOST_LAUNCH_AFFINITIES {
+            self.pending_ghost_launches.remove(0);
+        }
+        let meta = self.ghost_app_meta(desktop_id);
+        let app_id = meta
+            .as_ref()
+            .map_or_else(|| desktop_id.to_owned(), |m| m.app_id.clone());
+        let exec_basename = meta
+            .as_ref()
+            .map_or_else(String::new, |m| m.exec_basename.clone());
+        self.pending_ghost_launches
+            .push(PendingGhostLaunchAffinity {
+                desktop_id: desktop_id.to_owned(),
+                app_id,
+                exec_basename,
+                target_workspace: target_workspace.max(1),
+                target_output,
+                expires_at: now + GHOST_LAUNCH_AFFINITY_TTL,
+            });
+    }
+
+    pub(super) fn try_apply_ghost_launch_affinity(
+        &mut self,
+        id: WindowId,
+        app_id: &str,
+        now: Instant,
+    ) {
+        self.pending_ghost_launches
+            .retain(|entry| entry.expires_at > now);
+        let Some(idx) = self
+            .pending_ghost_launches
+            .iter()
+            .position(|entry| entry.matches_app_id(app_id))
+        else {
+            return;
+        };
+        let affinity = self.pending_ghost_launches.remove(idx);
+        let current_ws = self
+            .core
+            .window(id)
+            .filter(|w| !w.stashed)
+            .map(|w| w.workspace);
+        if let Some(ws) = current_ws
+            && ws != affinity.target_workspace
+        {
+            info!(
+                ?id,
+                app_id,
+                desktop_id = %affinity.desktop_id,
+                from_workspace = ws,
+                target_workspace = affinity.target_workspace,
+                target_output = ?affinity.target_output,
+                "routing newly mapped ghost-launched window to launch affinity workspace"
+            );
+            self.dispatch(Action::MoveWindowsToWorkspace {
+                windows: vec![id],
+                workspace: affinity.target_workspace,
+            });
+            self.sync_window_output_membership(id);
+        }
+    }
+
+    /// Ingests a synced Start Menu application catalog from `kylver-shell` (`sync_app_catalog_fd`
+    /// v6), caches display metadata & fallback `exec_argv` keyed by `desktop_id`, and dispatches
+    /// [`Action::SyncAppCatalog`] so `Mod+O` ghost cards evaluate synchronously at 0 ms latency.
+    pub fn on_shell_app_catalog_sync(&mut self, wire_entries: Vec<AppCatalogWireEntry>) {
+        let mut next_cache = HashMap::with_capacity(wire_entries.len());
+        let mut core_entries = Vec::with_capacity(wire_entries.len());
+
+        for entry in wire_entries {
+            let desktop_id = entry.desktop_id.trim();
+            if desktop_id.is_empty() {
+                continue;
+            }
+            let desktop_id = desktop_id.to_owned();
+            let app_id = non_empty_or(&entry.app_id, &desktop_id);
+            let name = non_empty_or(&entry.name, &desktop_id);
+            let icon_path = entry
+                .icon_path
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty());
+
+            next_cache.insert(
+                desktop_id.clone(),
+                CachedGhostAppMeta {
+                    desktop_id: desktop_id.clone(),
+                    name: name.clone(),
+                    app_id: app_id.clone(),
+                    exec_basename: entry.exec_basename.clone(),
+                    icon_name: entry.icon_name.clone(),
+                    icon_path: icon_path.clone(),
+                    exec_argv: entry.exec_argv,
+                    terminal: entry.terminal,
+                },
+            );
+
+            core_entries.push(kylver_core::AppCatalogEntry {
+                desktop_id,
+                name,
+                generic_name: entry.generic_name,
+                app_id,
+                keywords: entry.keywords,
+                exec_basename: entry.exec_basename,
+                icon_name: entry.icon_name,
+                icon_path,
+                pinned: entry.pinned,
+                recent_rank: entry.recent_rank,
+            });
+        }
+
+        self.app_catalog_cache = next_cache;
+        self.metadata_revision = self.metadata_revision.wrapping_add(1);
+        self.dispatch(Action::SyncAppCatalog(core_entries));
+    }
+
+    /// Looks up cached ghost launcher metadata for `desktop_id` (falling back to any entry synced
+    /// directly via [`Action::SyncAppCatalog`]).
+    #[must_use]
+    pub fn ghost_app_meta(&self, desktop_id: &str) -> Option<CachedGhostAppMeta> {
+        if let Some(meta) = self.app_catalog_cache.get(desktop_id) {
+            return Some(meta.clone());
+        }
+        self.core
+            .app_catalog()
+            .iter()
+            .find(|e| e.desktop_id == desktop_id)
+            .map(|e| CachedGhostAppMeta {
+                desktop_id: e.desktop_id.clone(),
+                name: non_empty_or(&e.name, &e.desktop_id),
+                app_id: non_empty_or(&e.app_id, &e.desktop_id),
+                exec_basename: e.exec_basename.clone(),
+                icon_name: e.icon_name.clone(),
+                icon_path: e.icon_path.clone(),
+                exec_argv: Vec::new(),
+                terminal: false,
+            })
+    }
+}

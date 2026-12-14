@@ -1,0 +1,219 @@
+//! Compositor state snapshots, window summaries, and shell supervisor telemetry on
+//! [`KylverState`].
+
+use kylver_protocol::ipc::{
+    CompositorSnapshot, CursorSnapshot, InputSnapshot, OverviewSnapshot, WindowSummary,
+    WorkspaceSnapshot,
+};
+
+use crate::shell_supervisor::{ShellOwnershipMode, SupervisorStatus};
+
+use super::{KylverState, managed_window_metadata};
+
+impl KylverState {
+    fn build_overview_snapshot(&self) -> Option<OverviewSnapshot> {
+        if !self.core.is_overview_active() {
+            return None;
+        }
+        let ov = self.core.overview();
+        let ghost_app_ids: Vec<String> = ov
+            .filtered_items
+            .iter()
+            .filter_map(|item| item.ghost_app_id().map(str::to_owned))
+            .collect();
+        let selected_ghost_app_id = ov
+            .selected_item
+            .as_ref()
+            .and_then(|item| item.ghost_app_id().map(str::to_owned));
+        Some(OverviewSnapshot {
+            active: ov.active,
+            workspace: ov.workspace,
+            selected_window_id: ov.selected.map(|id| id.0),
+            window_ids: ov.items.iter().map(|id| id.0).collect(),
+            filter_query: ov.filter_query.clone(),
+            total_window_count: ov.all_items.len(),
+            ghost_app_ids,
+            selected_ghost_app_id,
+            scroll_x: ov.camera_x,
+            scroll_y: ov.camera_y,
+            stashed_window_count: self.core.stash_len(),
+        })
+    }
+
+    fn build_input_snapshot(&self) -> InputSnapshot {
+        let (cursor_theme, cursor_size) = self.effective_cursor_config();
+        InputSnapshot {
+            keyboard: self.xkb_runtime.snapshot().clone(),
+            cursor: CursorSnapshot {
+                theme: cursor_theme,
+                size: cursor_size,
+            },
+            devices: self.device_summaries.clone(),
+        }
+    }
+
+    fn build_workspace_snapshots(&self) -> Vec<WorkspaceSnapshot> {
+        self.core
+            .configured_workspace_summaries()
+            .into_iter()
+            .map(|ws| WorkspaceSnapshot {
+                id: ws.id,
+                name: ws.id.to_string(),
+                layout_id: self.core.workspace_layout_id(ws.id).to_owned(),
+                window_count: ws.window_count,
+                active: ws.active,
+                urgent: self.core.workspace_has_urgent(ws.id),
+            })
+            .collect()
+    }
+
+    /// Builds a structured [`CompositorSnapshot`] reflecting live workspaces, layouts, open
+    /// windows, outputs, theme metadata, and mounted `kylver-shell` panels.
+    #[must_use]
+    pub fn compositor_snapshot(&self) -> CompositorSnapshot {
+        let theme = self.theme_store.snapshot();
+        let roundness_percent = (theme.tokens.roundness * 100.0).round().clamp(0.0, 200.0) as u16;
+        let perf_snap = self.perf.snapshot();
+
+        CompositorSnapshot {
+            wayland_display: self.socket_name.clone(),
+            xwayland_display: self.xwayland_display.clone(),
+            active_workspace: self.core.active_workspace(),
+            active_layout: self.core.active_layout_id().to_owned(),
+            available_layouts: self.core.available_layouts().to_vec(),
+            focused_window_id: self.core.focused_window().map(|id| id.0),
+            shell_connected: self.shell.is_connected(),
+            theme_name: theme.tokens.name.clone(),
+            roundness_percent,
+            workspace_count: self.core.workspace_count(),
+            workspaces: self.build_workspace_snapshots(),
+            windows: self.window_summaries(),
+            outputs: self.ordered_output_summaries(),
+            panels: self.shell.panel_summaries(),
+            capture: self.capture.status_snapshot(),
+            overview: self.build_overview_snapshot(),
+            night_light: Some(self.night_light_snapshot()),
+            compositor_fps: perf_snap.fps,
+            compositor_cpu_tenths: perf_snap.cpu_tenths,
+            shell_ownership_mode: Some(self.shell_ownership_mode.as_str().to_owned()),
+            shell_supervisor_state: Some(self.shell_supervisor_status.as_str().to_owned()),
+            shell_restart_count: Some(self.shell_restart_count),
+            xwayland_restart_count: Some(self.xwayland_restart_count),
+            locked: self.core.is_locked(),
+            dpms_on: self.core.is_dpms_on(),
+            input: self.build_input_snapshot(),
+            keyboard_locks: self.keyboard_locks,
+        }
+    }
+
+    /// Returns `true` while the compositor session is in any locked phase (`Locking`, `Locked`, or
+    /// `LockedCrashed`).
+    #[must_use]
+    pub const fn is_session_locked(&self) -> bool {
+        self.core.is_locked()
+    }
+
+    /// Builds a security-redacted [`CompositorSnapshot`] suitable for external control IPC and
+    /// session D-Bus consumers.
+    ///
+    /// While the session is locked (`Locking`, `Locked`, or `LockedCrashed`), open window titles,
+    /// app IDs, focused window ID, overview state, and connected input devices are redacted so
+    /// background processes cannot enumerate desktop contents or attached hardware (keyboard layout
+    /// state remains available for lock-screen indicators).
+    #[must_use]
+    pub fn public_compositor_snapshot(&self) -> CompositorSnapshot {
+        let mut snapshot = self.compositor_snapshot();
+        if self.core.is_locked() {
+            snapshot.windows.clear();
+            snapshot.focused_window_id = None;
+            snapshot.overview = None;
+            snapshot.input.devices.clear();
+            snapshot.locked = true;
+        }
+        snapshot
+    }
+
+    /// Synchronizes live [`crate::shell_supervisor::ShellSupervisor`] ownership mode, status, and
+    /// restart count into [`KylverState`] telemetry fields exposed by [`Self::compositor_snapshot`].
+    pub fn sync_shell_supervisor_telemetry(
+        &mut self,
+        mode: ShellOwnershipMode,
+        status: SupervisorStatus,
+        restart_count: u32,
+    ) {
+        self.shell_ownership_mode = mode;
+        self.shell_supervisor_status = status;
+        self.shell_restart_count = restart_count;
+    }
+
+    /// Consumes and returns any queued `ControlRequest::ShellRestart` request.
+    #[must_use]
+    pub fn take_pending_shell_restart(&mut self) -> bool {
+        std::mem::take(&mut self.pending_shell_restart)
+    }
+
+    /// Records a presented compositor frame for live FPS telemetry.
+    pub fn record_presented_frame(&mut self) {
+        self.perf.record_frame();
+    }
+
+    /// Returns structured summaries of all managed top-level windows across all workspaces.
+    #[must_use]
+    pub fn window_summaries(&self) -> Vec<WindowSummary> {
+        let focused = self.core.focused_window();
+        self.core
+            .window_order()
+            .iter()
+            .copied()
+            .chain(self.core.stashed_window_order())
+            .filter_map(|id| {
+                let win_state = self.core.window(id)?;
+                let (app_id, title) = self
+                    .windows
+                    .get(&id)
+                    .map(managed_window_metadata)
+                    .unwrap_or_default();
+                let pose = self
+                    .visual_pose(id)
+                    .unwrap_or_else(|| win_state.desired_pose.clone());
+                let vis_w_f = (pose.rect.width * pose.scale).max(0.0);
+                let vis_h_f = (pose.rect.height * pose.scale).max(0.0);
+                let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
+                let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
+                let geometry = [
+                    vis_x_f.round() as i32,
+                    vis_y_f.round() as i32,
+                    (vis_w_f.round() as i32).max(0),
+                    (vis_h_f.round() as i32).max(0),
+                ];
+                Some(WindowSummary {
+                    id: id.0,
+                    app_id,
+                    title,
+                    workspace_id: win_state.workspace,
+                    focused: focused == Some(id),
+                    floating: win_state.floating,
+                    fullscreen: win_state.fullscreen,
+                    maximized: win_state.maximized,
+                    urgent: win_state.urgent,
+                    geometry,
+                    stashed: win_state.stashed,
+                    suspend_state: win_state.stash_suspend_state.as_str().to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    /// Pushes an updated JSON [`CompositorSnapshot`] over `kylver_shell_v1` if any trusted shell
+    /// client is connected and the snapshot changed.
+    pub fn push_shell_state_snapshot(&mut self) {
+        self.state_revision = self.state_revision.wrapping_add(1);
+        if !self.shell.is_connected() {
+            return;
+        }
+        let snapshot = self.compositor_snapshot();
+        if let Ok(json) = serde_json::to_string(&snapshot) {
+            self.shell.broadcast_state_snapshot(json);
+        }
+    }
+}

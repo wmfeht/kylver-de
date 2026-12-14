@@ -1,0 +1,668 @@
+//! Decomposed `wl_surface.commit()` handling: buffer/syncobj tracking, capture damage, lock
+//! surfaces, popups/subsurfaces, unmap/remap lifecycle, committed size reconciliation, and
+//! floating Wayland frame auto-sizing on [`KylverState`].
+
+use std::time::Instant;
+
+use kylver_core::{Action, Rect, Size, WindowId, WindowSizeHints};
+use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelRole;
+use smithay::{
+    backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
+    desktop::PopupKind,
+    input::pointer::CursorImageStatus,
+    reexports::wayland_server::{
+        Resource,
+        protocol::{wl_buffer, wl_output, wl_surface::WlSurface},
+    },
+    utils::{Logical, Point, Serial},
+    wayland::{
+        compositor::{BufferAssignment, SurfaceAttributes, SurfaceData, get_parent, with_states},
+        shell::xdg::XdgToplevelSurfaceData,
+        single_pixel_buffer::get_single_pixel_buffer,
+    },
+};
+use tracing::warn;
+
+use crate::{
+    rune_surface::RuneSurfaceRecord,
+    syncobj::{clear_surface_sync_points, snapshot_surface_sync_points},
+    xwayland::ManagedWindow,
+};
+
+use super::{
+    CachedSurfaceBufferSize, KylverState, PendingBufferCommitKind, PendingCommitBufferFlag,
+    PendingCommitInfo, SurfaceContentCommitSeq, raw_managed_window_size_hints,
+    resolve_committed_surface_size,
+};
+
+struct SurfaceCommitSnapshot {
+    fallback_size: Option<Size>,
+    committed_buffer: Option<wl_buffer::WlBuffer>,
+    commit_info: PendingCommitInfo,
+    buffer_delta: Option<Point<i32, Logical>>,
+}
+
+struct FloatingSizeInputs {
+    commit_kind: PendingBufferCommitKind,
+    prev_committed: Option<Size>,
+    committed_size: Option<Size>,
+    has_pending_resize: bool,
+}
+
+fn buffer_swaps_axes(transform: wl_output::Transform) -> bool {
+    matches!(
+        transform,
+        wl_output::Transform::_90
+            | wl_output::Transform::_270
+            | wl_output::Transform::Flipped90
+            | wl_output::Transform::Flipped270
+    )
+}
+
+fn pop_pending_commit_info(states: &SurfaceData) -> PendingCommitInfo {
+    states
+        .data_map
+        .get::<PendingCommitBufferFlag>()
+        .and_then(|flag| {
+            flag.commits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+        })
+        .unwrap_or(PendingCommitInfo {
+            kind: PendingBufferCommitKind::None,
+            visual_dirty: true,
+            input_region_changed: false,
+        })
+}
+
+fn bump_content_commit_seq(states: &SurfaceData, info: PendingCommitInfo) {
+    if !info.visual_dirty && info.kind == PendingBufferCommitKind::None {
+        return;
+    }
+    states
+        .data_map
+        .insert_if_missing_threadsafe(SurfaceContentCommitSeq::default);
+    if let Some(seq) = states.data_map.get::<SurfaceContentCommitSeq>() {
+        seq.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn update_cached_surface_buffer_size(
+    states: &SurfaceData,
+    kind: PendingBufferCommitKind,
+    size: Option<Size>,
+) {
+    states
+        .data_map
+        .insert_if_missing_threadsafe(CachedSurfaceBufferSize::default);
+    let Some(cached_size) = states.data_map.get::<CachedSurfaceBufferSize>() else {
+        return;
+    };
+    let Ok(mut slot) = cached_size.logical_buffer_size.lock() else {
+        return;
+    };
+    match kind {
+        PendingBufferCommitKind::Removed => *slot = None,
+        PendingBufferCommitKind::NewBuffer => *slot = size,
+        PendingBufferCommitKind::None => {
+            if let Some(sz) = size {
+                *slot = Some(sz);
+            }
+        }
+    }
+}
+
+fn read_buffer_size_and_attachment(
+    attrs: &SurfaceAttributes,
+    kind: PendingBufferCommitKind,
+) -> (Option<Size>, Option<wl_buffer::WlBuffer>) {
+    let Some(BufferAssignment::NewBuffer(buf)) = attrs.buffer.as_ref() else {
+        return (None, None);
+    };
+    let scale = attrs.buffer_scale.max(1);
+    let swaps_axes = buffer_swaps_axes(attrs.buffer_transform);
+    let size = buf
+        .is_alive()
+        .then(|| smithay::backend::renderer::buffer_dimensions(buf))
+        .flatten()
+        .map(|dims| {
+            let (bw, bh) = if swaps_axes {
+                (dims.h, dims.w)
+            } else {
+                (dims.w, dims.h)
+            };
+            Size::new((bw / scale).max(1), (bh / scale).max(1))
+        });
+    let newly_attached = (kind == PendingBufferCommitKind::NewBuffer).then(|| buf.clone());
+    (size, newly_attached)
+}
+
+fn extract_surface_commit_snapshot(surface: &WlSurface) -> SurfaceCommitSnapshot {
+    with_states(surface, |states| {
+        let commit_info = pop_pending_commit_info(states);
+        let mut guard = states.cached_state.get::<SurfaceAttributes>();
+        let attrs = guard.current();
+        let (fallback_size, committed_buffer) =
+            read_buffer_size_and_attachment(attrs, commit_info.kind);
+        let buffer_delta = attrs.buffer_delta;
+        drop(guard);
+        bump_content_commit_seq(states, commit_info);
+        update_cached_surface_buffer_size(states, commit_info.kind, fallback_size);
+        SurfaceCommitSnapshot {
+            fallback_size,
+            committed_buffer,
+            commit_info,
+            buffer_delta,
+        }
+    })
+}
+
+fn toplevel_configure_serial_is_pending(surface: &WlSurface, req_serial: Serial) -> bool {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .and_then(|mutex| mutex.lock().ok())
+            .is_some_and(|guard| {
+                guard
+                    .pending_configures()
+                    .iter()
+                    .any(|cfg| cfg.serial == req_serial)
+            })
+    })
+}
+
+impl KylverState {
+    pub(super) fn handle_surface_commit(&mut self, surface: &WlSurface) {
+        let snap = extract_surface_commit_snapshot(surface);
+        self.handle_commit_damage_and_sync(surface, &snap);
+
+        if self.session_lock.contains_surface(&surface.id()) {
+            let has_valid = self.surface_has_live_buffer(surface, &snap);
+            self.on_lock_surface_commit(surface, has_valid);
+            return;
+        }
+
+        self.handle_popup_and_subsurface_commit(surface, &snap);
+        if self.handle_unmap_or_remap_toplevel_commit(surface, &snap) {
+            return;
+        }
+        if let Some(&win_id) = self.surface_to_window.get(&surface.id()) {
+            self.handle_managed_window_commit(win_id, surface, &snap);
+        }
+    }
+
+    fn mark_commit_damage_for_capture(
+        &mut self,
+        surface: &WlSurface,
+        owning_window: Option<WindowId>,
+        surface_visible: bool,
+    ) {
+        if let Some(win_id) = owning_window {
+            self.image_capture.mark_window_dirty(win_id);
+            if !surface_visible {
+                return;
+            }
+            if let Some(out_name) = self
+                .core
+                .output_for_window(win_id)
+                .and_then(|oid| self.outputs.get(oid))
+                .map(|out| out.info.name.clone())
+            {
+                self.image_capture.mark_output_dirty(&out_name);
+            } else {
+                self.image_capture.mark_all_outputs_dirty();
+            }
+            return;
+        }
+        let is_cursor_surf =
+            matches!(self.cursor_status, CursorImageStatus::Surface(ref cs) if cs == surface);
+        if is_cursor_surf {
+            self.image_capture.mark_cursor_dirty(true);
+        } else if surface_visible {
+            self.image_capture.mark_all_outputs_dirty();
+        }
+    }
+
+    fn apply_dnd_icon_buffer_delta(
+        &mut self,
+        surface: &WlSurface,
+        delta: Option<Point<i32, Logical>>,
+    ) {
+        let Some(delta) = delta else {
+            return;
+        };
+        if let Some(ref mut dnd_icon) = self.dnd_icon
+            && dnd_icon.surface == *surface
+        {
+            dnd_icon.offset += delta;
+        }
+    }
+
+    fn track_commit_buffer_and_syncobj(
+        &mut self,
+        surface: &WlSurface,
+        snap: &SurfaceCommitSnapshot,
+    ) {
+        match snap.commit_info.kind {
+            PendingBufferCommitKind::NewBuffer => {
+                if let Some(ref buf) = snap.committed_buffer
+                    && get_single_pixel_buffer(buf).is_err()
+                {
+                    let _ = self.client_buffer_id(buf);
+                }
+                let _ = snapshot_surface_sync_points(surface, !self.track_renderer_buffers);
+            }
+            PendingBufferCommitKind::Removed => clear_surface_sync_points(surface),
+            PendingBufferCommitKind::None => {}
+        }
+        self.apply_dnd_icon_buffer_delta(surface, snap.buffer_delta);
+        if self.track_renderer_buffers {
+            on_commit_buffer_handler::<Self>(surface);
+        }
+    }
+
+    fn update_redraw_flag_for_commit(
+        &mut self,
+        surface_visible: bool,
+        commit_info: PendingCommitInfo,
+    ) {
+        if surface_visible {
+            if commit_info.visual_dirty {
+                self.needs_redraw = true;
+            }
+        } else if commit_info.kind == PendingBufferCommitKind::NewBuffer {
+            self.inactive_sync_commit = true;
+        }
+    }
+
+    fn handle_commit_damage_and_sync(&mut self, surface: &WlSurface, snap: &SurfaceCommitSnapshot) {
+        let owning_window = self.window_id_for_surface(surface);
+        let surface_visible = owning_window.is_none_or(|id| self.is_window_visible(id));
+        self.update_redraw_flag_for_commit(surface_visible, snap.commit_info);
+        let track_capture = snap.commit_info.visual_dirty
+            && !self.core.is_locked()
+            && self.image_capture.has_damage_tracking_sessions();
+        if track_capture {
+            self.mark_commit_damage_for_capture(surface, owning_window, surface_visible);
+        }
+        self.track_commit_buffer_and_syncobj(surface, snap);
+    }
+
+    fn surface_has_live_buffer(&self, surface: &WlSurface, snap: &SurfaceCommitSnapshot) -> bool {
+        let has_new_wl_buf = snap.commit_info.kind == PendingBufferCommitKind::NewBuffer
+            && snap
+                .committed_buffer
+                .as_ref()
+                .is_some_and(Resource::is_alive);
+        if has_new_wl_buf || snap.fallback_size.is_some() {
+            return true;
+        }
+        self.track_renderer_buffers
+            && with_renderer_surface_state(surface, |s| s.buffer().is_some()).unwrap_or(false)
+    }
+
+    fn sync_popup_initial_configure(&mut self, surface: &WlSurface) {
+        let Some(PopupKind::Xdg(ref popup)) = self.popups.find_popup(surface) else {
+            return;
+        };
+        if !popup.is_initial_configure_sent()
+            && let Err(err) = popup.send_configure()
+        {
+            warn!(error = %err, "failed to send initial xdg_popup configure on commit");
+        }
+    }
+
+    fn is_visible_bar_panel_surface(&self, surface: &WlSurface) -> bool {
+        self.shell
+            .panels()
+            .any(|p| p.visible && p.role == PanelRole::Bar && p.surface == *surface)
+    }
+
+    fn sync_subsurface_and_idle_on_commit(
+        &mut self,
+        surface: &WlSurface,
+        commit_kind: PendingBufferCommitKind,
+    ) {
+        let is_subsurface = get_parent(surface).is_some();
+        if is_subsurface {
+            if let Some(win_id) = self.window_id_for_surface(surface) {
+                self.sync_window_output_membership(win_id);
+            } else if matches!(self.cursor_status, CursorImageStatus::Surface(_)) {
+                self.sync_cursor_output_membership();
+            }
+        }
+        let should_recompute_idle = is_subsurface
+            || commit_kind == PendingBufferCommitKind::Removed
+            || self.idle_tracker.is_inhibited();
+        if self.idle_tracker.inhibitor_surface_count() > 0 && should_recompute_idle {
+            self.recompute_idle_inhibition(Instant::now());
+        }
+        self.sync_committed_panel_output(surface);
+    }
+
+    fn handle_popup_and_subsurface_commit(
+        &mut self,
+        surface: &WlSurface,
+        snap: &SurfaceCommitSnapshot,
+    ) {
+        self.popups.commit(surface);
+        let _ = crate::ime::on_ime_popup_commit(self, surface, snap.fallback_size);
+        let is_popup = self.popups.find_popup(surface).is_some();
+        self.sync_popup_initial_configure(surface);
+
+        let needs_focus_sync = is_popup
+            || snap.commit_info.kind == PendingBufferCommitKind::Removed
+            || snap.commit_info.input_region_changed;
+        if needs_focus_sync {
+            self.sync_pointer_focus_if_changed(self.elapsed_ms());
+        }
+        if snap.commit_info.input_region_changed && self.is_visible_bar_panel_surface(surface) {
+            self.needs_redraw = true;
+        }
+        self.sync_subsurface_and_idle_on_commit(surface, snap.commit_info.kind);
+    }
+
+    fn sync_committed_panel_output(&self, surface: &WlSurface) {
+        let panel_target_id = self
+            .shell
+            .panels()
+            .find(|panel| panel.surface == *surface)
+            .and_then(|panel| {
+                panel
+                    .output_id
+                    .and_then(|oid| self.outputs.get(oid))
+                    .filter(|out| out.is_independent())
+                    .or_else(|| self.focused_output())
+                    .or_else(|| self.primary_output())
+                    .map(|out| out.id)
+            });
+        if let Some(oid) = panel_target_id {
+            self.sync_surface_outputs_exact(surface, &[oid]);
+        }
+    }
+
+    fn handle_removed_buffer_toplevel_commit(&mut self, surface: &WlSurface) -> bool {
+        let is_managed_wayland = self
+            .surface_to_window
+            .get(&surface.id())
+            .is_some_and(|id| matches!(self.windows.get(id), Some(ManagedWindow::Wayland(_))));
+        if is_managed_wayland {
+            self.unmap_wayland_toplevel(surface);
+            return true;
+        }
+        if let Some(unmapped) = self.unmapped_wayland_toplevels.get(&surface.id()) {
+            unmapped.surface.reset_initial_configure_sent();
+            return true;
+        }
+        false
+    }
+
+    fn has_remap_live_buffer(&self, surface: &WlSurface, snap: &SurfaceCommitSnapshot) -> bool {
+        if snap.commit_info.kind == PendingBufferCommitKind::NewBuffer
+            && self.surface_has_live_buffer(surface, snap)
+        {
+            return true;
+        }
+        self.rune_surfaces
+            .surface(&surface.id())
+            .and_then(RuneSurfaceRecord::logical_size)
+            .is_some()
+    }
+
+    fn handle_unmap_or_remap_toplevel_commit(
+        &mut self,
+        surface: &WlSurface,
+        snap: &SurfaceCommitSnapshot,
+    ) -> bool {
+        if snap.commit_info.kind == PendingBufferCommitKind::Removed {
+            return self.handle_removed_buffer_toplevel_commit(surface);
+        }
+        if !self.unmapped_wayland_toplevels.contains_key(&surface.id()) {
+            return false;
+        }
+        if self.has_remap_live_buffer(surface, snap) {
+            if let Some(unmapped) = self.unmapped_wayland_toplevels.remove(&surface.id()) {
+                let _ = self.register_wayland_toplevel(
+                    unmapped.surface,
+                    unmapped.requested_maximized,
+                    unmapped.requested_fullscreen,
+                );
+            }
+            return false;
+        }
+        if let Some(unmapped) = self.unmapped_wayland_toplevels.get(&surface.id())
+            && !unmapped.surface.is_initial_configure_sent()
+        {
+            unmapped.surface.send_configure();
+        }
+        true
+    }
+
+    fn reconcile_pending_resize_anchor(
+        &mut self,
+        win_id: WindowId,
+        surface: &WlSurface,
+        committed_size: Option<Size>,
+    ) {
+        if self.core.grabbed_window() == Some(win_id) {
+            return;
+        }
+        let Some(anchor_entry) = self.pending_resize_anchors.get(&win_id).copied() else {
+            return;
+        };
+        let serial_still_pending = anchor_entry
+            .serial
+            .is_some_and(|req| toplevel_configure_serial_is_pending(surface, req));
+        let committed_matches_target = committed_size.is_some_and(|sz| {
+            (sz.width - anchor_entry.target_content_size.width).abs() <= 1
+                && (sz.height - anchor_entry.target_content_size.height).abs() <= 1
+        });
+        if !serial_still_pending || committed_matches_target {
+            self.pending_resize_anchors.remove(&win_id);
+        }
+    }
+
+    fn reconcile_pending_resize_state(
+        &mut self,
+        win_id: WindowId,
+        surface: &WlSurface,
+        committed_size: Option<Size>,
+    ) -> bool {
+        let has_pending_compositor_resize =
+            if let Some(&req_serial) = self.pending_compositor_resize_serial.get(&win_id) {
+                let still_pending = toplevel_configure_serial_is_pending(surface, req_serial);
+                if !still_pending {
+                    self.pending_compositor_resize_serial.remove(&win_id);
+                }
+                still_pending
+            } else {
+                false
+            };
+        self.reconcile_pending_resize_anchor(win_id, surface, committed_size);
+        has_pending_compositor_resize
+    }
+
+    fn can_auto_resize_floating_wayland_window(&self, win_id: WindowId) -> bool {
+        if !matches!(self.windows.get(&win_id), Some(ManagedWindow::Wayland(_))) {
+            return false;
+        }
+        if self.core.grabbed_window() == Some(win_id) {
+            return false;
+        }
+        let Some(win) = self.core.window(win_id) else {
+            return false;
+        };
+        let blocked_state = win.fullscreen || win.maximized || win.stashed;
+        if blocked_state {
+            return false;
+        }
+        win.floating || self.core.is_workspace_floating_layout(win.workspace)
+    }
+
+    fn compute_floating_target_client_size(
+        &self,
+        win_id: WindowId,
+        inputs: &FloatingSizeInputs,
+    ) -> Option<(i32, i32)> {
+        let clamped_raw_hints = self
+            .windows
+            .get(&win_id)
+            .map(raw_managed_window_size_hints)
+            .unwrap_or(WindowSizeHints::UNCONSTRAINED);
+        if clamped_raw_hints.is_fixed_width() && clamped_raw_hints.is_fixed_height() {
+            return Some((clamped_raw_hints.min_width, clamped_raw_hints.min_height));
+        }
+        let sz = inputs.committed_size?;
+        if inputs.has_pending_resize {
+            return None;
+        }
+        let size_changed = inputs.commit_kind == PendingBufferCommitKind::NewBuffer
+            || inputs.prev_committed != Some(sz);
+        size_changed.then_some((sz.width, sz.height))
+    }
+
+    fn compute_floating_frame_rect(
+        &self,
+        win_id: WindowId,
+        cur_rect: Rect,
+        target_outer: (f32, f32),
+    ) -> Rect {
+        let usable = self.usable_rect_for_window(win_id);
+        let (target_outer_w, target_outer_h) = target_outer;
+        let max_x = (usable.x + usable.width.max(1.0) - target_outer_w).max(usable.x);
+        let max_y = (usable.y + usable.height.max(1.0) - target_outer_h).max(usable.y);
+        let (raw_x, raw_y) = if self.modal_windows.contains(&win_id) {
+            (
+                (cur_rect.x + (cur_rect.width - target_outer_w) * 0.5).round(),
+                (cur_rect.y + (cur_rect.height - target_outer_h) * 0.5).round(),
+            )
+        } else {
+            (cur_rect.x, cur_rect.y)
+        };
+        Rect::new(
+            raw_x.clamp(usable.x, max_x),
+            raw_y.clamp(usable.y, max_y),
+            target_outer_w,
+            target_outer_h,
+        )
+    }
+
+    fn dispatch_floating_rect_without_resize_serial(&mut self, win_id: WindowId, rect: Rect) {
+        let prev_suppress = self.suppress_compositor_resize_serial_for;
+        self.suppress_compositor_resize_serial_for = Some(win_id);
+        self.dispatch(Action::UpdateFloatingRect { id: win_id, rect });
+        self.suppress_compositor_resize_serial_for = prev_suppress;
+    }
+
+    fn sync_floating_wayland_frame_for_commit(
+        &mut self,
+        win_id: WindowId,
+        client_size: (i32, i32),
+    ) {
+        let Some(win) = self.core.window(win_id) else {
+            return;
+        };
+        let insets = crate::ssd_input::floating_window_ssd_insets(
+            self,
+            win_id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let usable = self.usable_rect_for_window(win_id);
+        let target_outer_w =
+            (client_size.0 as f32 + insets.left + insets.right).min(usable.width.max(1.0));
+        let target_outer_h =
+            (client_size.1 as f32 + insets.top + insets.bottom).min(usable.height.max(1.0));
+        let cur_rect = win.floating_rect.unwrap_or(win.desired_pose.rect);
+        let unchanged = (cur_rect.width - target_outer_w).abs() <= 0.5
+            && (cur_rect.height - target_outer_h).abs() <= 0.5;
+        if unchanged {
+            return;
+        }
+        let rect =
+            self.compute_floating_frame_rect(win_id, cur_rect, (target_outer_w, target_outer_h));
+        self.dispatch_floating_rect_without_resize_serial(win_id, rect);
+    }
+
+    fn resolve_window_committed_size(
+        &self,
+        surface: &WlSurface,
+        snap: &SurfaceCommitSnapshot,
+    ) -> Option<Size> {
+        let rune_fallback_size = self
+            .rune_surfaces
+            .surface(&surface.id())
+            .and_then(RuneSurfaceRecord::logical_size);
+        resolve_committed_surface_size(
+            surface,
+            self.track_renderer_buffers,
+            snap.fallback_size.or(rune_fallback_size),
+        )
+        .map(|sz| match self.xwayland_surface_scale(surface) {
+            Some((sx, sy)) => Size::new(
+                (f64::from(sz.width.max(1)) / sx).round().max(1.0) as i32,
+                (f64::from(sz.height.max(1)) / sy).round().max(1.0) as i32,
+            ),
+            None => sz,
+        })
+    }
+
+    fn ensure_initial_wayland_configure(&self, win_id: WindowId) {
+        if let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&win_id)
+            && !toplevel.is_initial_configure_sent()
+        {
+            toplevel.send_configure();
+        }
+    }
+
+    fn apply_committed_window_size(&mut self, win_id: WindowId, committed_size: Option<Size>) {
+        let Some(size) = committed_size else {
+            return;
+        };
+        self.pending_toplevel_placement.remove(&win_id);
+        if self
+            .core
+            .window(win_id)
+            .is_none_or(|w| w.committed_size != size)
+        {
+            self.dispatch(Action::WindowCommittedSize { id: win_id, size });
+        }
+    }
+
+    fn handle_managed_window_commit(
+        &mut self,
+        win_id: WindowId,
+        surface: &WlSurface,
+        snap: &SurfaceCommitSnapshot,
+    ) {
+        self.ensure_initial_wayland_configure(win_id);
+        self.sync_window_metadata(win_id);
+        self.sync_window_size_hints(win_id);
+        if self.core.is_overview_active() && !self.recent_overview_close_requests.is_empty() {
+            let _ = self.maybe_rescue_overview_close_modal_for_child(win_id);
+        }
+
+        let prev_committed = self
+            .core
+            .window(win_id)
+            .map(|w| w.committed_size)
+            .filter(|s| s.width > 0 && s.height > 0);
+        let committed_size = self.resolve_window_committed_size(surface, snap);
+        self.apply_committed_window_size(win_id, committed_size);
+
+        let has_pending_resize =
+            self.reconcile_pending_resize_state(win_id, surface, committed_size);
+        let inputs = FloatingSizeInputs {
+            commit_kind: snap.commit_info.kind,
+            prev_committed,
+            committed_size,
+            has_pending_resize,
+        };
+        if self.can_auto_resize_floating_wayland_window(win_id)
+            && let Some(client_size) = self.compute_floating_target_client_size(win_id, &inputs)
+        {
+            self.sync_floating_wayland_frame_for_commit(win_id, client_size);
+        }
+    }
+}
