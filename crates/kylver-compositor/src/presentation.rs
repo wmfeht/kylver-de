@@ -554,13 +554,16 @@ impl TearingControlSurfaceData {
         *guard = Some(id);
     }
 
-    fn clear_if_matching(&self, id: &ObjectId) {
+    fn clear_if_matching(&self, id: &ObjectId) -> bool {
         let mut guard = self
             .attached_object
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.as_ref() == Some(id) {
             *guard = None;
+            true
+        } else {
+            false
         }
     }
 }
@@ -706,8 +709,16 @@ impl Dispatch<WpTearingControlV1, Weak<WlSurface>> for KylverState {
         };
         let obj_id = resource.id();
         with_states(&surface, |states| {
-            if let Some(surface_data) = states.data_map.get::<TearingControlSurfaceData>() {
-                surface_data.clear_if_matching(&obj_id);
+            let cleared = states
+                .data_map
+                .get::<TearingControlSurfaceData>()
+                .is_some_and(|surface_data| surface_data.clear_if_matching(&obj_id));
+            if cleared {
+                states
+                    .cached_state
+                    .get::<TearingControlCachedState>()
+                    .pending()
+                    .hint = PresentationHint::Vsync;
             }
         });
     }

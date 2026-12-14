@@ -2463,6 +2463,7 @@ fn mirrored_output_hides_wl_output_global_while_preserving_management_and_restor
             Some(String::new()),
             None,
             None,
+            None,
         )
         .expect("unmirror HDMI-A-1");
     pump_client(&mut display, &mut state, &conn, &mut queue, &mut obs, 5);
@@ -2519,6 +2520,7 @@ fn mirrored_output_hides_wl_output_global_while_preserving_management_and_restor
             None,
             None,
             Some("DP-1".to_owned()),
+            None,
             None,
             None,
         )
@@ -2605,6 +2607,7 @@ fn mirrored_output_hides_wl_output_global_while_preserving_management_and_restor
             None,
             None,
             Some(false),
+            None,
             None,
         )
         .expect("disable mirror source HDMI-A-1 while DP-3 remains independent");

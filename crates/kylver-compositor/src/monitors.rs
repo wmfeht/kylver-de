@@ -87,6 +87,8 @@ pub struct PendingOutputChange {
     pub mirror_of: Option<String>,
     /// Target Variable Refresh Rate (VRR / Adaptive Sync) mode.
     pub vrr: VrrMode,
+    /// Target asynchronous page-flip (tearing) policy for this output.
+    pub tearing: TearingPolicy,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

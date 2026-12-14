@@ -8,7 +8,7 @@
 use std::fmt;
 
 use kylver_core::{Rect, Size, WindowId};
-use serde::{Deserialize, Serialize};
+pub use kylver_protocol::ipc::TearingPolicy;
 
 use crate::device::DrmFormatModifier;
 
@@ -21,21 +21,6 @@ const TRANSFORM_EPSILON: f32 = 1e-4;
 
 /// Minimum surface opacity considered fully opaque for Direct Scanout.
 const OPACITY_OPAQUE_THRESHOLD: f32 = 0.999;
-
-/// User-configured asynchronous page-flip (tearing) policy for a display output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TearingPolicy {
-    /// Always synchronize presentation to VBlank (tearing disabled).
-    #[default]
-    Off,
-    /// Allow asynchronous tearing flips during unobstructed fullscreen Direct Scanout when the
-    /// client requests `wp_tearing_control_v1::PresentationHint::Async`.
-    Fullscreen,
-    /// Always allow asynchronous tearing flips during unobstructed fullscreen Direct Scanout
-    /// regardless of the client's `wp_tearing_control_v1` presentation hint.
-    Always,
-}
 
 /// Linux DRM `(fourcc, modifier)` format pair supported by a KMS primary plane or client buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

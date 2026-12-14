@@ -600,6 +600,74 @@ impl fmt::Display for VrrMode {
     }
 }
 
+/// User-configured asynchronous page-flip (tearing) policy for a display output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TearingPolicy {
+    /// Always synchronize presentation to VBlank (tearing disabled).
+    #[default]
+    Off,
+    /// Allow asynchronous tearing flips during unobstructed fullscreen Direct Scanout when the
+    /// client requests `wp_tearing_control_v1::PresentationHint::Async`.
+    Fullscreen,
+    /// Always allow asynchronous tearing flips during unobstructed fullscreen Direct Scanout
+    /// regardless of the client's `wp_tearing_control_v1` presentation hint.
+    Always,
+}
+
+impl TearingPolicy {
+    /// All tearing policies in UI display order.
+    pub const ALL: [Self; 3] = [Self::Off, Self::Fullscreen, Self::Always];
+
+    /// Returns the canonical lowercase configuration/wire string (`"off"`, `"fullscreen"`, or
+    /// `"always"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fullscreen => "fullscreen",
+            Self::Always => "always",
+        }
+    }
+
+    /// Returns the human-readable label for UI controls (`"Off"`, `"Fullscreen"`, or `"Always"`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Fullscreen => "Fullscreen",
+            Self::Always => "Always",
+        }
+    }
+
+    /// Parses a case-insensitive policy name (`"off"`, `"fullscreen"`, or `"always"`).
+    #[must_use]
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "fullscreen" => Some(Self::Fullscreen),
+            "always" => Some(Self::Always),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for TearingPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TearingPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_opt(s).ok_or_else(|| {
+            format!("invalid tearing policy `{s}` (expected `off`, `fullscreen`, or `always`)")
+        })
+    }
+}
+
 /// Display monitor inspection and live reconfiguration subcommands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -612,7 +680,8 @@ pub enum MonitorCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    /// Apply and persist display mode, fractional scale, rotation, position, mirroring, or VRR.
+    /// Apply and persist display mode, fractional scale, rotation, position, mirroring, VRR, or
+    /// tearing.
     Set {
         /// Target connector name (e.g. `"DP-1"`, `"eDP-1"`).
         name: String,
@@ -647,6 +716,9 @@ pub enum MonitorCommand {
         /// or `"on"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vrr: Option<VrrMode>,
+        /// Optional asynchronous page-flip (tearing) policy (`"off"`, `"fullscreen"`, or `"always"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tearing: Option<TearingPolicy>,
     },
 }
 
@@ -1639,6 +1711,14 @@ pub struct OutputSummary {
     /// Whether hardware `VRR_ENABLED` is currently active on this output's CRTC.
     #[serde(default)]
     pub vrr_active: bool,
+    /// Configured asynchronous page-flip (tearing) policy for this output (`"off"`, `"fullscreen"`,
+    /// or `"always"`; defaults to `"off"`).
+    #[serde(default)]
+    pub tearing: TearingPolicy,
+    /// Whether the active DRM/KMS driver and surface support asynchronous tearing page flips on
+    /// this output (`DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP` / `DRM_CAP_ASYNC_PAGE_FLIP`).
+    #[serde(default)]
+    pub async_flip_capable: bool,
 }
 
 impl Default for OutputSummary {
@@ -1668,6 +1748,8 @@ impl Default for OutputSummary {
             vrr: VrrMode::Off,
             vrr_capable: false,
             vrr_active: false,
+            tearing: TearingPolicy::Off,
+            async_flip_capable: false,
         }
     }
 }
@@ -2632,6 +2714,7 @@ mod tests {
                     mirror_of: None,
                     enabled: Some(true),
                     vrr: Some(VrrMode::FullscreenOnly),
+                    tearing: Some(TearingPolicy::Fullscreen),
                 },
             },
             ControlRequest::NightLight {
@@ -3026,6 +3109,8 @@ mod tests {
         assert_eq!(legacy.outputs[0].vrr, VrrMode::Off);
         assert!(!legacy.outputs[0].vrr_capable);
         assert!(!legacy.outputs[0].vrr_active);
+        assert_eq!(legacy.outputs[0].tearing, TearingPolicy::Off);
+        assert!(!legacy.outputs[0].async_flip_capable);
 
         let with_ws_count = CompositorSnapshot {
             workspace_count: 8,
@@ -3060,11 +3145,48 @@ mod tests {
         assert_eq!(VrrMode::parse("always"), Some(VrrMode::On));
         assert_eq!(VrrMode::parse("invalid"), None);
 
-        // Legacy MonitorCommand::Set payload omitting `vrr` must deserialize with `vrr: None`.
-        let legacy_set: MonitorCommand =
-            serde_json::from_str(r#"{"op":"set","name":"DP-1","width":2560,"height":1440}"#)
-                .expect("deserialize legacy MonitorCommand::Set");
-        assert!(matches!(legacy_set, MonitorCommand::Set { vrr: None, .. }));
+        // Legacy MonitorCommand::Set payload omitting `vrr` and `tearing` must deserialize with None.
+        let legacy_set: ControlRequest = serde_json::from_str(
+            r#"{"cmd":"monitor","command":{"op":"set","name":"DP-1","width":2560,"height":1440}}"#,
+        )
+        .expect("deserialize legacy MonitorCommand::Set");
+        assert_eq!(
+            legacy_set,
+            ControlRequest::Monitor {
+                command: MonitorCommand::Set {
+                    name: "DP-1".to_owned(),
+                    width: Some(2560),
+                    height: Some(1440),
+                    refresh_mhz: None,
+                    scale_120: None,
+                    transform: None,
+                    x: None,
+                    y: None,
+                    mirror_of: None,
+                    enabled: None,
+                    vrr: None,
+                    tearing: None,
+                },
+            }
+        );
+
+        // TearingPolicy string parsing and serde round-trip.
+        for (raw, expected) in [
+            ("off", TearingPolicy::Off),
+            ("fullscreen", TearingPolicy::Fullscreen),
+            ("always", TearingPolicy::Always),
+        ] {
+            assert_eq!(
+                raw.parse::<TearingPolicy>().expect("parse tearing"),
+                expected
+            );
+            assert_eq!(expected.as_str(), raw);
+            let encoded = serde_json::to_string(&expected).expect("encode tearing");
+            assert_eq!(encoded, format!("\"{raw}\""));
+            let decoded: TearingPolicy = serde_json::from_str(&encoded).expect("decode tearing");
+            assert_eq!(decoded, expected);
+        }
+        assert!("invalid".parse::<TearingPolicy>().is_err());
     }
 
     #[test]

@@ -1113,6 +1113,13 @@ impl RealHostBridge {
                     .get("vrr")
                     .and_then(Value::as_str)
                     .and_then(kylver_protocol::ipc::VrrMode::parse);
+                let tearing = match params.get("tearing").and_then(Value::as_str) {
+                    Some(raw) => Some(
+                        raw.parse::<kylver_protocol::ipc::TearingPolicy>()
+                            .map_err(HostError::InvalidArgument)?,
+                    ),
+                    None => None,
+                };
 
                 let req = ControlRequest::Monitor {
                     command: MonitorCommand::Set {
@@ -1127,6 +1134,7 @@ impl RealHostBridge {
                         mirror_of,
                         enabled,
                         vrr,
+                        tearing,
                     },
                 };
                 let sock = resolve_compositor_control_socket(&snap);
