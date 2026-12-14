@@ -295,6 +295,7 @@ pub struct DpmsController {
     last_wake: Option<Instant>,
     wake_grace: Duration,
     lid_closed: bool,
+    lid_close_action: LidCloseAction,
     logind_lid_authoritative: bool,
     pending_first_wake_key: bool,
     swallowed_wake_keycode: Option<u32>,
@@ -326,6 +327,7 @@ impl DpmsController {
             last_wake: None,
             wake_grace: grace,
             lid_closed: false,
+            lid_close_action: LidCloseAction::LockAndSuspend,
             logind_lid_authoritative: false,
             pending_first_wake_key: false,
             swallowed_wake_keycode: None,
@@ -445,6 +447,18 @@ impl DpmsController {
     #[must_use]
     pub const fn is_lid_closed(&self) -> bool {
         self.lid_closed
+    }
+
+    /// Updates the configured [`LidCloseAction`] used to determine whether clamshell mode
+    /// suppresses waking internal laptop panels on non-lid input.
+    pub const fn set_lid_close_action(&mut self, action: LidCloseAction) {
+        self.lid_close_action = action;
+    }
+
+    /// Returns the configured [`LidCloseAction`] used for clamshell wake suppression.
+    #[must_use]
+    pub const fn lid_close_action(&self) -> LidCloseAction {
+        self.lid_close_action
     }
 
     /// Returns `true` when `org.freedesktop.login1.Manager.LidClosed` is currently authoritative
@@ -606,7 +620,8 @@ impl DpmsController {
     /// Returns `true` if `event_kind` should wake at least one currently sleeping wake-eligible
     /// output.
     ///
-    /// While `self.lid_closed` is `true` and an external display is connected, non-lid-open input
+    /// While `self.lid_closed` is `true`, `self.lid_close_action` is not
+    /// [`LidCloseAction::Ignore`], and an external display is connected, non-lid-open input
     /// (keyboard/pointer/touch/tablet) wakes sleeping external displays without waking the closed
     /// internal laptop panel. [`InputWakeKind::LidOpen`] wakes all sleeping outputs including
     /// internal panels.
@@ -636,10 +651,14 @@ impl DpmsController {
         if event_kind == InputWakeKind::LidOpen {
             return true;
         }
-        if self.lid_closed && is_internal_connector(connector_name) {
+        if is_internal_connector(connector_name) {
             let has_external =
                 has_external_connected_display(self.outputs.keys().map(String::as_str));
-            if has_external {
+            if should_keep_internal_clamshell_off(
+                self.lid_closed,
+                self.lid_close_action,
+                has_external,
+            ) {
                 return false;
             }
         }
@@ -1530,5 +1549,49 @@ lid_close_action = "disable_internal_panel"
         assert!(ctrl.apply_output_mode("eDP-1", DpmsMode::On, t0 + Duration::from_secs(30)));
         assert_eq!(ctrl.output_state("eDP-1"), OutputPowerState::On);
         assert_eq!(ctrl.output_state("DP-1"), OutputPowerState::On);
+    }
+
+    #[test]
+    fn lid_close_action_ignore_allows_input_dpms_wake_for_internal_panel_even_when_lid_closed() {
+        let t0 = Instant::now();
+        let mut ctrl = DpmsController::new();
+        assert_eq!(ctrl.lid_close_action(), LidCloseAction::LockAndSuspend);
+        ctrl.register_output("eDP-1", OutputPowerState::On);
+        ctrl.register_output("DP-1", OutputPowerState::On);
+        ctrl.set_lid_close_action(LidCloseAction::Ignore);
+        assert_eq!(ctrl.lid_close_action(), LidCloseAction::Ignore);
+
+        // Lid reported closed (e.g. stuck-closed lid sensor) with external monitor attached.
+        assert_eq!(
+            ctrl.apply_lid_state(LidStateSource::LogindSync, true),
+            LidStateTransition::SyncedClosed
+        );
+        assert!(ctrl.is_lid_closed());
+
+        // Idle DPMS powers off both outputs -> keyboard/pointer/touch/tablet input must wake
+        // internal `eDP-1` as well as external `DP-1` when `LidCloseAction::Ignore` is active.
+        assert!(ctrl.apply_mode(DpmsMode::Off, t0));
+        for kind in [
+            InputWakeKind::Keyboard,
+            InputWakeKind::Pointer,
+            InputWakeKind::Touch,
+            InputWakeKind::Tablet,
+        ] {
+            assert!(ctrl.should_wake_on_input(kind));
+            assert!(ctrl.connector_eligible_for_wake("eDP-1", kind));
+            assert!(ctrl.connector_eligible_for_wake("DP-1", kind));
+        }
+
+        // Even when only `eDP-1` is sleeping and `DP-1` is on, input wakes `eDP-1` under Ignore.
+        assert!(ctrl.apply_output_mode("DP-1", DpmsMode::On, t0 + Duration::from_secs(1)));
+        assert_eq!(ctrl.output_state("eDP-1"), OutputPowerState::Off);
+        assert!(ctrl.should_wake_on_input(InputWakeKind::Keyboard));
+        assert!(ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::Keyboard));
+
+        // Switching back to a clamshell-enforcing action suppresses non-lid wake on `eDP-1`.
+        ctrl.set_lid_close_action(LidCloseAction::LockAndSuspend);
+        assert!(!ctrl.should_wake_on_input(InputWakeKind::Keyboard));
+        assert!(!ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::Keyboard));
+        assert!(ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::LidOpen));
     }
 }

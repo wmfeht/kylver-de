@@ -3495,6 +3495,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let lock_policy = DrmLockPowerPolicy::load_default();
     let power_button_action = load_power_button_action_default();
     let mut dpms = DpmsController::with_wake_grace(lock_policy.wake_grace);
+    dpms.set_lid_close_action(lock_policy.lid_close_action);
     for slot in outputs.values() {
         dpms.register_output(&slot.name, OutputPowerState::On);
     }
