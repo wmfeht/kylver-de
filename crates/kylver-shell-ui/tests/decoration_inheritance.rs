@@ -791,3 +791,264 @@ fn notification_toast_surface_inherits_window_decorations_and_preserves_card_inp
 
     hub.stop();
 }
+
+#[test]
+fn component_panel_driver_bars_expand_geometry_and_clamp_input_region_on_top_and_bottom() {
+    use kylver_shell_ui::{LuauBarExtensions, LuauStatusBar};
+
+    let (_tmp, hub) = hub_with_bundled_decorations();
+    let ext_tmp = TempDir::new().expect("bar ext tempdir");
+    let ext_dir = ext_tmp.path().join("clock");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir bar ext");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.clock"
+name = "Clock"
+version = "0.1.0"
+kinds = ["bar"]
+bar_section = "center"
+"#,
+    )
+    .expect("write manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_bar(_state, _ctx)
+    return ui.text("12:00", { key = "clock-label" })
+end
+return M
+"#,
+    )
+    .expect("write init.luau");
+
+    let mut mgr_raw = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(ext_tmp.path().to_path_buf()),
+        None,
+    );
+    assert!(mgr_raw.discover_and_load().is_empty());
+    let mgr = Arc::new(Mutex::new(mgr_raw));
+
+    let dispatcher = ShellDispatcher::noop();
+    let output = (1920.0, 1080.0);
+
+    for edge in [BarEdge::Top, BarEdge::Bottom] {
+        let mut cfg = hub.snapshot().config;
+        cfg.bar.position = edge;
+        cfg.bar.floating = false;
+        cfg.bar.background = BarBackgroundMode::Opaque;
+        hub.set_config(cfg);
+        let snap = apply_pack_and_flags(&hub, "kylver.neon", true, false);
+
+        // 1. `StatusBar` mounted via `ComponentPanelDriver`
+        let sb_ctx = SurfaceContext::new(
+            "bar:DP-1",
+            Arc::new(snap.clone()),
+            None,
+            (1920.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+        let mut sb_driver = ComponentPanelDriver::new(
+            Box::new(StatusBar::new().with_panel_id("bar:DP-1")),
+            sb_ctx,
+            dispatcher.clone(),
+        )
+        .expect("mount StatusBar via ComponentPanelDriver");
+
+        let sb_geom = sb_driver.desired_geometry(output, false);
+        assert!(
+            sb_geom.height >= BAR_HEIGHT + 46.0 - 1e-3,
+            "StatusBar ComponentPanelDriver on {edge:?} must expand height for neon bleed, got {sb_geom:?}"
+        );
+        assert_eq!(sb_driver.desired_exclusive_zone(false), Some((edge, 30)));
+        if edge == BarEdge::Bottom {
+            assert!(
+                (sb_geom.y + sb_geom.height - output.1).abs() < 1e-3,
+                "Bottom StatusBar must stay flush with bottom edge: {sb_geom:?}"
+            );
+        }
+        sb_driver.set_viewport((sb_geom.width, sb_geom.height), 1.0);
+        sb_driver.on_context(&SurfaceContext::new(
+            "bar:DP-1",
+            Arc::new(snap.clone()),
+            None,
+            (sb_geom.width, sb_geom.height),
+            1.0,
+            true,
+        ));
+        step_and_settle(&mut sb_driver, &dispatcher);
+        let sb_input = sb_driver
+            .input_region()
+            .expect("StatusBar ComponentPanelDriver must expose click-through input_region");
+        assert_eq!(sb_input.len(), 1);
+        assert!((sb_input[0].height - BAR_HEIGHT).abs() < 1e-2);
+        let expected_local_y = match edge {
+            BarEdge::Top => 0.0,
+            BarEdge::Bottom => sb_geom.height - BAR_HEIGHT,
+            _ => unreachable!(),
+        };
+        assert!(
+            (sb_input[0].y - expected_local_y).abs() < 1e-2,
+            "StatusBar on {edge:?}: visible bar chrome must sit at local y={expected_local_y}, got {:?}",
+            sb_input[0]
+        );
+        // Verify bar chrome sits completely inside the expanded surface bounds (never off-screen!).
+        assert!(
+            sb_input[0].y >= 0.0 && sb_input[0].y + sb_input[0].height <= sb_geom.height + 1e-2
+        );
+
+        // 2. `LuauStatusBar` mounted via `ComponentPanelDriver`
+        let composer = LuauBarExtensions::new(
+            Arc::clone(&mgr),
+            Arc::new(BarAnchorRegistry::new()),
+            dispatcher.clone(),
+        );
+        let luau_bar = LuauStatusBar::new("luau-bar:DP-1", composer);
+        let lb_ctx = SurfaceContext::new(
+            "luau-bar:DP-1",
+            Arc::new(snap.clone()),
+            None,
+            (1920.0, BAR_HEIGHT),
+            1.0,
+            true,
+        );
+        let mut lb_driver =
+            ComponentPanelDriver::new(Box::new(luau_bar), lb_ctx, dispatcher.clone())
+                .expect("mount LuauStatusBar via ComponentPanelDriver");
+
+        let lb_geom = lb_driver.desired_geometry(output, false);
+        assert!(
+            lb_geom.height >= BAR_HEIGHT + 46.0 - 1e-3,
+            "LuauStatusBar on {edge:?} must expand height for neon bleed, got {lb_geom:?}"
+        );
+        assert_eq!(lb_driver.desired_exclusive_zone(false), Some((edge, 30)));
+        if edge == BarEdge::Bottom {
+            assert!(
+                (lb_geom.y + lb_geom.height - output.1).abs() < 1e-3,
+                "Bottom LuauStatusBar must stay flush with bottom edge: {lb_geom:?}"
+            );
+        }
+        lb_driver.set_viewport((lb_geom.width, lb_geom.height), 1.0);
+        lb_driver.on_context(&SurfaceContext::new(
+            "luau-bar:DP-1",
+            Arc::new(snap),
+            None,
+            (lb_geom.width, lb_geom.height),
+            1.0,
+            true,
+        ));
+        step_and_settle(&mut lb_driver, &dispatcher);
+        let lb_input = lb_driver
+            .input_region()
+            .expect("LuauStatusBar must expose click-through input_region");
+        assert_eq!(lb_input.len(), 1);
+        assert!((lb_input[0].height - BAR_HEIGHT).abs() < 1e-2);
+        assert!(
+            (lb_input[0].y - expected_local_y).abs() < 1e-2,
+            "LuauStatusBar on {edge:?}: visible bar chrome must sit at local y={expected_local_y}, got {:?}",
+            lb_input[0]
+        );
+        assert!(
+            lb_input[0].y >= 0.0 && lb_input[0].y + lb_input[0].height <= lb_geom.height + 1e-2
+        );
+    }
+
+    hub.stop();
+}
+
+#[test]
+fn lock_screen_view_inherits_window_decoration_chrome_when_enabled() {
+    use kylver_services::resolve_shell_decoration_from_roots;
+    use kylver_shell_core::{LockRuntimeConfig, LockSurfaceState};
+    use kylver_shell_ui::lock_screen_view;
+    use rune::{Env, Runtime};
+
+    let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../decorations");
+
+    // 1. Disabled (`shell_inherit_decorations = false`): no inner rim glow on auth card.
+    let mut tokens_off = kylver_tokens::SemanticTokens::dark_default();
+    tokens_off.decoration = "kylver.neon".to_owned();
+    tokens_off.effects.shell_inherit_decorations = false;
+    let neon_dec = resolve_shell_decoration_from_roots(vec![bundled.clone()], &tokens_off);
+    assert_eq!(neon_dec.pack_id, "kylver.neon");
+
+    let cfg_off = LockRuntimeConfig {
+        tokens: tokens_off,
+        ..LockRuntimeConfig::default()
+    }
+    .with_decoration(Some(neon_dec.clone()));
+    let state_off = LockSurfaceState::new(1, "eDP-1".to_owned(), 1280, 720, true, &cfg_off, None);
+    let mut rt_off = Runtime::new(
+        state_off,
+        lock_screen_view,
+        (1280.0, 720.0),
+        Env::new(false, 1.0),
+    );
+    rt_off.frame(1.0 / 60.0);
+    assert_eq!(
+        count_shadow_instances(&rt_off.instances).1,
+        0,
+        "LockScreenView must not emit inner rim glow when shell_inherit_decorations is false"
+    );
+
+    // 2. Enabled with `kylver.neon`: auth card inherits neon drop shadow + outer & inner glow +
+    //    2.5px gradient border!
+    let mut tokens_on = kylver_tokens::SemanticTokens::dark_default();
+    tokens_on.decoration = "kylver.neon".to_owned();
+    tokens_on.effects.shell_inherit_decorations = true;
+    let cfg_on = LockRuntimeConfig {
+        tokens: tokens_on,
+        ..LockRuntimeConfig::default()
+    }
+    .with_decoration(Some(neon_dec));
+    let state_on = LockSurfaceState::new(1, "eDP-1".to_owned(), 1280, 720, true, &cfg_on, None);
+    let mut rt_on = Runtime::new(
+        state_on,
+        lock_screen_view,
+        (1280.0, 720.0),
+        Env::new(false, 1.0),
+    );
+    rt_on.frame(1.0 / 60.0);
+    let (out_on, in_on) = count_shadow_instances(&rt_on.instances);
+    assert!(
+        out_on >= 2 && in_on >= 1,
+        "LockScreenView auth card must inherit neon shadows + outer/inner glows, got ({out_on}, {in_on})"
+    );
+    let auth_rect = rt_on
+        .presented("lock-auth-card")
+        .expect("lock-auth-card rect")
+        .0;
+    assert!(
+        max_border_width_near(&rt_on.instances, auth_rect) >= 2.0,
+        "LockScreenView auth card must inherit neon 2.5px border width"
+    );
+
+    // 3. Enabled with `kylver.minimal`: zero drop shadows & glows on auth card.
+    let mut tokens_min = kylver_tokens::SemanticTokens::dark_default();
+    tokens_min.decoration = "kylver.minimal".to_owned();
+    tokens_min.effects.shell_inherit_decorations = true;
+    let min_dec = resolve_shell_decoration_from_roots(vec![bundled], &tokens_min);
+    assert_eq!(min_dec.pack_id, "kylver.minimal");
+    let cfg_min = LockRuntimeConfig {
+        tokens: tokens_min,
+        ..LockRuntimeConfig::default()
+    }
+    .with_decoration(Some(min_dec));
+    let state_min = LockSurfaceState::new(1, "eDP-1".to_owned(), 1280, 720, true, &cfg_min, None);
+    let mut rt_min = Runtime::new(
+        state_min,
+        lock_screen_view,
+        (1280.0, 720.0),
+        Env::new(false, 1.0),
+    );
+    rt_min.frame(1.0 / 60.0);
+    assert_eq!(
+        count_shadow_instances(&rt_min.instances),
+        (0, 0),
+        "LockScreenView auth card with kylver.minimal must emit zero shadows and glows"
+    );
+}

@@ -12768,6 +12768,14 @@ impl CompositorHandler for KylverState {
             || commit_info.input_region_changed
         {
             self.sync_pointer_focus_if_changed(self.elapsed_ms());
+            if commit_info.input_region_changed
+                && self
+                    .shell
+                    .panels()
+                    .any(|p| p.visible && p.role == PanelRole::Bar && p.surface == *surface)
+            {
+                self.needs_redraw = true;
+            }
         }
 
         if get_parent(surface).is_some() {

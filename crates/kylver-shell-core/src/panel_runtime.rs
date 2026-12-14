@@ -1548,6 +1548,32 @@ impl PanelDriver for ComponentPanelDriver {
         let elements = self.runtime.runtime().elements();
         host.component.input_region(&host.ctx, &elements)
     }
+
+    fn desired_geometry(
+        &self,
+        output_size: (f32, f32),
+        floating: bool,
+    ) -> crate::overlay_host::LogicalRect {
+        let host = &self.runtime.runtime().state;
+        host.component
+            .desired_geometry(&host.ctx, output_size, floating)
+            .unwrap_or_else(|| self.spec.resolve_geometry(output_size, floating))
+    }
+
+    fn desired_exclusive_zone(&self, floating: bool) -> Option<(crate::surface::BarEdge, u32)> {
+        let host = &self.runtime.runtime().state;
+        if let Some(custom) =
+            host.component
+                .desired_exclusive_zone(&host.ctx, self.visible, floating)
+        {
+            return custom;
+        }
+        if self.visible && !floating {
+            self.spec.exclusive_zone
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]

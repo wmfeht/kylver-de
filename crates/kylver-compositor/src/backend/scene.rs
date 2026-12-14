@@ -69,7 +69,7 @@ use smithay::{
     utils::{IsAlive, Logical, Physical, Point, Rectangle, Transform},
     wayland::{
         compositor::{
-            BufferAssignment, SubsurfaceCachedState, SurfaceAttributes, SurfaceData,
+            BufferAssignment, RectangleKind, SubsurfaceCachedState, SurfaceAttributes, SurfaceData,
             TraversalAction, with_states, with_surface_tree_downward, with_surface_tree_upward,
         },
         dmabuf::get_dmabuf,
@@ -7234,7 +7234,6 @@ fn collect_visible_panel_draws_for_output(
             continue;
         }
 
-        let rect = panel_geometry_rect(panel);
         let glass = host_surface.glass_spec();
         let effective_glass = if glass.blur_px > 0 || glass.opacity_u8 != u8::MAX {
             glass
@@ -7242,81 +7241,163 @@ fn collect_visible_panel_draws_for_output(
             panel.last_glass
         };
 
-        let is_full_width_bar =
-            panel.role == PanelRole::Bar && panel.geometry.width >= logical_output_size.0;
-        let is_fullscreen_panel = panel.geometry.width >= logical_output_size.0
-            && panel.geometry.height >= logical_output_size.1;
-
-        let corner_radius_px = if is_full_width_bar || is_fullscreen_panel {
-            0.0
-        } else {
-            tokens.scaled_radius(tokens.base_radius * 2.0)
-        };
-
-        let base_tint = match panel.layer {
-            PanelLayer::Bar => tokens.surface.bar,
-            PanelLayer::Top | PanelLayer::Overlay => tokens.surface.overlay,
-            PanelLayer::Background | PanelLayer::Bottom => tokens.surface.raised,
-            _ => tokens.surface.overlay,
-        };
-        // Keep frosted-glass tint subtle so the live blurred scene shows cleanly behind the
-        // panel's own Rune surface.
-        let glass_tint_alpha = (1.0 - tokens.transparency.surface_opacity).clamp(0.08, 0.35);
-        let tint = Rgba {
-            r: base_tint.r,
-            g: base_tint.g,
-            b: base_tint.b,
-            a: glass_tint_alpha,
-        };
-
-        // Apply analytical drop shadows only to floating Top/Overlay panels (not bars, wallpapers,
-        // or fullscreen capture overlays).
-        let wants_shadow = matches!(panel.layer, PanelLayer::Top | PanelLayer::Overlay)
-            && !is_fullscreen_panel
-            && !is_full_width_bar
-            && !matches!(
-                panel.panel_key.as_str(),
-                CAPTURE_OVERLAY_PANEL_KEY | CAPTURE_HUD_PANEL_KEY
-            );
-        let shadow_color = if wants_shadow {
-            Rgba {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.38,
-            }
-        } else {
-            Rgba {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            }
-        };
-        let mut effects = tokens.effects;
-        if !wants_shadow {
-            effects.shadow_blur = 0.0;
-        }
-
-        let blur_region = BackdropBlurRegion::from_tokens(
-            rect,
-            corner_radius_px,
+        out.push(build_panel_draw_spec(
+            panel,
             effective_glass,
-            &tokens.transparency,
-            &effects,
-            tint,
-            shadow_color,
-        );
-
-        out.push(PanelDrawSpec {
-            panel_id: panel.id,
-            layer: panel.layer,
-            rect,
-            blur_region,
-        });
+            tokens,
+            logical_output_size,
+        ));
     }
 
     out
+}
+
+/// Resolves the visible bar chrome rectangle for a `PanelRole::Bar` surface's backdrop blur.
+///
+/// When a status bar expands `panel.geometry` to carry transparent shadow/glow bleed margins,
+/// `kylver-shell` commits a `wl_surface.set_input_region` bounding strictly the visible bar strip.
+/// Translating the union of positive `RectangleKind::Add` rects in that committed input region by
+/// `(panel.geometry.x, panel.geometry.y)` (clamped to `panel.geometry`) keeps compositor frosted
+/// glass strictly behind the bar pill instead of blurring the shadow bleed area, and preserves
+/// rounded corners on floating Glassy bars whose expanded bleed reaches full output width.
+fn bar_chrome_blur_rect(panel: &ShellPanelRecord) -> Rect {
+    let full = panel_geometry_rect(panel);
+    if panel.role != PanelRole::Bar {
+        return full;
+    }
+    let Some(local_bounds) = with_states(&panel.surface, |states| {
+        let mut guard = states.cached_state.get::<SurfaceAttributes>();
+        let region = guard.current().input_region.as_ref()?;
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for (kind, r) in &region.rects {
+            if !matches!(kind, RectangleKind::Add) || r.size.w <= 0 || r.size.h <= 0 {
+                continue;
+            }
+            min_x = min_x.min(r.loc.x);
+            min_y = min_y.min(r.loc.y);
+            max_x = max_x.max(r.loc.x.saturating_add(r.size.w));
+            max_y = max_y.max(r.loc.y.saturating_add(r.size.h));
+        }
+        if min_x < max_x && min_y < max_y {
+            Some((min_x, min_y, max_x - min_x, max_y - min_y))
+        } else {
+            None
+        }
+    }) else {
+        return full;
+    };
+
+    let (lx, ly, lw, lh) = local_bounds;
+    let x0 = panel.geometry.x.saturating_add(lx).max(panel.geometry.x);
+    let y0 = panel.geometry.y.saturating_add(ly).max(panel.geometry.y);
+    let max_x = panel.geometry.x.saturating_add(panel.geometry.width as i32);
+    let max_y = panel
+        .geometry
+        .y
+        .saturating_add(panel.geometry.height as i32);
+    let x1 = panel
+        .geometry
+        .x
+        .saturating_add(lx)
+        .saturating_add(lw)
+        .min(max_x);
+    let y1 = panel
+        .geometry
+        .y
+        .saturating_add(ly)
+        .saturating_add(lh)
+        .min(max_y);
+    if x1 <= x0 || y1 <= y0 {
+        return full;
+    }
+    Rect::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32)
+}
+
+fn build_panel_draw_spec(
+    panel: &ShellPanelRecord,
+    effective_glass: kylver_protocol::shm_ring::PanelGlassSpec,
+    tokens: &SemanticTokens,
+    logical_output_size: (u32, u32),
+) -> PanelDrawSpec {
+    let rect = panel_geometry_rect(panel);
+    let blur_rect = bar_chrome_blur_rect(panel);
+
+    let is_full_width_bar = panel.role == PanelRole::Bar
+        && (blur_rect.width >= logical_output_size.0 as f32
+            || blur_rect.height >= logical_output_size.1 as f32);
+    let is_fullscreen_panel = panel.geometry.width >= logical_output_size.0
+        && panel.geometry.height >= logical_output_size.1;
+
+    let corner_radius_px = if is_full_width_bar || is_fullscreen_panel {
+        0.0
+    } else {
+        tokens.scaled_radius(tokens.base_radius * 2.0)
+    };
+
+    let base_tint = match panel.layer {
+        PanelLayer::Bar => tokens.surface.bar,
+        PanelLayer::Top | PanelLayer::Overlay => tokens.surface.overlay,
+        PanelLayer::Background | PanelLayer::Bottom => tokens.surface.raised,
+        _ => tokens.surface.overlay,
+    };
+    // Keep frosted-glass tint subtle so the live blurred scene shows cleanly behind the
+    // panel's own Rune surface.
+    let glass_tint_alpha = (1.0 - tokens.transparency.surface_opacity).clamp(0.08, 0.35);
+    let tint = Rgba {
+        r: base_tint.r,
+        g: base_tint.g,
+        b: base_tint.b,
+        a: glass_tint_alpha,
+    };
+
+    // Apply analytical drop shadows only to floating Top/Overlay panels (not bars, wallpapers,
+    // or fullscreen capture overlays).
+    let wants_shadow = matches!(panel.layer, PanelLayer::Top | PanelLayer::Overlay)
+        && !is_fullscreen_panel
+        && !is_full_width_bar
+        && !matches!(
+            panel.panel_key.as_str(),
+            CAPTURE_OVERLAY_PANEL_KEY | CAPTURE_HUD_PANEL_KEY
+        );
+    let shadow_color = if wants_shadow {
+        Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.38,
+        }
+    } else {
+        Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        }
+    };
+    let mut effects = tokens.effects;
+    if !wants_shadow {
+        effects.shadow_blur = 0.0;
+    }
+
+    let blur_region = BackdropBlurRegion::from_tokens(
+        blur_rect,
+        corner_radius_px,
+        effective_glass,
+        &tokens.transparency,
+        &effects,
+        tint,
+        shadow_color,
+    );
+
+    PanelDrawSpec {
+        panel_id: panel.id,
+        layer: panel.layer,
+        rect,
+        blur_region,
+    }
 }
 
 fn can_reuse_rendered_output(
@@ -8896,6 +8977,18 @@ mod tests {
             _state: &mut Self,
             _proxy: &WlCompositor,
             _event: wayland_client::protocol::wl_compositor::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wayland_client::protocol::wl_region::WlRegion, ()> for MockShellClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wayland_client::protocol::wl_region::WlRegion,
+            _event: wayland_client::protocol::wl_region::Event,
             _data: &(),
             _conn: &Connection,
             _qh: &QueueHandle<Self>,
@@ -16540,5 +16633,140 @@ mod tests {
         .expect("root quad");
         assert_eq!(sub_quad.pose.rect, Rect::new(100.0, 100.0, 300.0, 30.0));
         assert_eq!(root_quad.pose.rect, Rect::new(100.0, 130.0, 300.0, 200.0));
+    }
+
+    #[test]
+    fn glassy_bar_blur_region_uses_visible_input_region_instead_of_shadow_bleed() {
+        use kylver_protocol::shm_ring::PanelGlassSpec;
+        use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
+            PanelLayer as ClientLayer, PanelRole as ClientRole,
+        };
+        use kylver_tokens::{SemanticTokens, ThemeStore};
+        use smithay::reexports::wayland_server::Display;
+        use wayland_client::protocol::wl_compositor::WlCompositor;
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let layouts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let theme_store = ThemeStore::load_from_paths(None, None);
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-glassy-bar-blur-test".to_owned(),
+            Size::new(1920, 1080),
+            false,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.master"),
+            theme_store,
+        )
+        .expect("init KylverState");
+
+        let (conn, mut queue, mut client) = connect_mock_shell(&mut display, &mut state);
+        let qh = queue.handle();
+        let compositor: WlCompositor = client.compositor.clone().expect("wl_compositor");
+        let mgr = client.manager.clone().expect("kylver_shell_manager_v1");
+
+        let surface = compositor.create_surface(&qh, ());
+        let panel = mgr.create_panel(
+            &surface,
+            None,
+            ClientRole::Bar,
+            ClientLayer::Bar,
+            "bar:DP-1".to_owned(),
+            &qh,
+            (),
+        );
+        panel.set_visible(1);
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<MockShellClient>,
+                    client: &mut MockShellClient| {
+            for _ in 0..3 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch");
+                display.flush_clients().expect("flush");
+                let _ = queue.dispatch_pending(client);
+            }
+        };
+
+        let tokens = SemanticTokens::dark_default();
+        let glass = PanelGlassSpec {
+            blur_px: 16,
+            opacity_u8: 184,
+        };
+        let out_size = (1920, 1080);
+
+        // 1. Docked Glassy Top bar expanded with 46px downward shadow bleed (1920x76),
+        //    with committed input_region strictly covering the visible bar strip (0, 0, 1920, 30).
+        panel.set_geometry(0, 0, 1920, 76);
+        let docked_region = compositor.create_region(&qh, ());
+        docked_region.add(0, 0, 1920, 30);
+        surface.set_input_region(Some(&docked_region));
+        surface.commit();
+        docked_region.destroy();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let docked_rec = state
+            .shell
+            .panels()
+            .find(|p| p.panel_key == "bar:DP-1")
+            .expect("docked bar record");
+        let docked_spec = build_panel_draw_spec(docked_rec, glass, &tokens, out_size);
+        // Full Rune surface quad stays 1920x76 so shadows render unclipped...
+        assert_eq!(docked_spec.rect, Rect::new(0.0, 0.0, 1920.0, 76.0));
+        // ...while frosted-glass backdrop blur is clipped strictly to the 1920x30 bar strip
+        // with sharp (0.0) full-width docked corners!
+        assert_eq!(
+            docked_spec.blur_region.rect,
+            Rect::new(0.0, 0.0, 1920.0, 30.0)
+        );
+        assert_eq!(docked_spec.blur_region.corner_radius_px, 0.0);
+        assert!(docked_spec.blur_region.blur_px > 0);
+
+        // 2. Floating Glassy Top bar whose bleed reaches full width (0, 0, 1920, 84),
+        //    with committed input_region strictly covering the floating pill (10, 8, 1900, 30).
+        panel.set_geometry(0, 0, 1920, 84);
+        let float_region = compositor.create_region(&qh, ());
+        float_region.add(10, 8, 1900, 30);
+        surface.set_input_region(Some(&float_region));
+        surface.commit();
+        float_region.destroy();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let float_rec = state
+            .shell
+            .panels()
+            .find(|p| p.panel_key == "bar:DP-1")
+            .expect("floating bar record");
+        let float_spec = build_panel_draw_spec(float_rec, glass, &tokens, out_size);
+        assert_eq!(float_spec.rect, Rect::new(0.0, 0.0, 1920.0, 84.0));
+        assert_eq!(
+            float_spec.blur_region.rect,
+            Rect::new(10.0, 8.0, 1900.0, 30.0)
+        );
+        assert!(
+            float_spec.blur_region.corner_radius_px > 0.0,
+            "floating Glassy bar with side bleed must preserve rounded blur corners, got {}",
+            float_spec.blur_region.corner_radius_px
+        );
+
+        // 3. Clearing input_region back to None falls back cleanly to full panel geometry.
+        panel.set_geometry(0, 0, 1920, 30);
+        surface.set_input_region(None);
+        surface.commit();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let fallback_rec = state
+            .shell
+            .panels()
+            .find(|p| p.panel_key == "bar:DP-1")
+            .expect("fallback bar record");
+        let fallback_spec = build_panel_draw_spec(fallback_rec, glass, &tokens, out_size);
+        assert_eq!(
+            fallback_spec.blur_region.rect,
+            Rect::new(0.0, 0.0, 1920.0, 30.0)
+        );
+        assert_eq!(fallback_spec.blur_region.corner_radius_px, 0.0);
     }
 }

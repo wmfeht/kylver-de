@@ -592,6 +592,28 @@ fn decoration_content_changed(
     prev.pack_id != next.pack_id || prev.spec != next.spec
 }
 
+/// Discovers `.luau` window decoration packs under `roots` and evaluates the focused shell
+/// [`ShellDecorationSnapshot`] matching `tokens.decoration` and `tokens.is_light`.
+#[must_use]
+pub fn resolve_shell_decoration_from_roots(
+    roots: Vec<PathBuf>,
+    tokens: &SemanticTokens,
+) -> ShellDecorationSnapshot {
+    let mut registry =
+        kylver_luau::DecorationPluginRegistry::discover(roots, Some(tokens.decoration.as_str()));
+    evaluate_shell_decoration(&mut registry, &tokens.decoration, 1, tokens.is_light)
+}
+
+/// Discovers `.luau` window decoration packs from the standard XDG / install search roots and
+/// evaluates the focused [`ShellDecorationSnapshot`] matching `tokens`.
+#[must_use]
+pub fn resolve_default_shell_decoration(tokens: &SemanticTokens) -> ShellDecorationSnapshot {
+    resolve_shell_decoration_from_roots(
+        kylver_luau::DecorationPluginRegistry::default_roots(None),
+        tokens,
+    )
+}
+
 /// Immutable reactive state snapshot shared across all mounted `kylver-shell` surfaces.
 #[derive(Clone, Debug)]
 pub struct ShellSnapshot {

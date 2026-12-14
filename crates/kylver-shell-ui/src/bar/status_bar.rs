@@ -1260,6 +1260,96 @@ impl ShellComponent for StatusBar {
         )])
     }
 
+    fn desired_geometry(
+        &self,
+        ctx: &SurfaceContext,
+        output_size: (f32, f32),
+        floating: bool,
+    ) -> Option<LogicalRect> {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        let edge = if self.edge_overridden {
+            self.edge
+        } else {
+            ctx.snapshot.config.bar.position
+        };
+        let background = if self.background_overridden {
+            self.background
+        } else {
+            ctx.snapshot.config.bar.background
+        };
+        let metrics = if self.metrics_overridden {
+            self.metrics
+        } else {
+            BarMetrics::from_look(&look).with_height_scale(ctx.snapshot.config.bar.bar_height_scale)
+        };
+        let base_thickness = metrics.bar_thickness(edge);
+        let thickness = if ctx.snapshot.config.bar.display_cutouts_enabled {
+            self.notch.as_ref().map_or(base_thickness, |n| {
+                n.effective_bar_size(edge, base_thickness)
+            })
+        } else {
+            base_thickness
+        };
+        let fx = ctx.snapshot.config.bar.floating_margin_x;
+        let fy = ctx.snapshot.config.bar.floating_margin_y;
+        let base_rect = SurfacePlacement::Bar {
+            edge,
+            thickness: thickness.max(1.0),
+            floating_margin_x: fx,
+            floating_margin_y: fy,
+        }
+        .resolve_rect(output_size, floating);
+        let bleed_px =
+            look.bar_shadow_bleed_px(floating, background == BarBackgroundMode::Transparent);
+        if bleed_px <= 0.0 {
+            return Some(base_rect);
+        }
+        let insets =
+            compute_bar_bleed_insets(edge, output_size, floating.then_some((fx, fy)), bleed_px);
+        Some(expand_bar_rect_with_bleed(
+            edge,
+            base_rect,
+            output_size,
+            insets,
+        ))
+    }
+
+    fn desired_exclusive_zone(
+        &self,
+        ctx: &SurfaceContext,
+        visible: bool,
+        floating: bool,
+    ) -> Option<Option<(BarEdge, u32)>> {
+        if !visible || floating {
+            return Some(None);
+        }
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        let edge = if self.edge_overridden {
+            self.edge
+        } else {
+            ctx.snapshot.config.bar.position
+        };
+        let metrics = if self.metrics_overridden {
+            self.metrics
+        } else {
+            BarMetrics::from_look(&look).with_height_scale(ctx.snapshot.config.bar.bar_height_scale)
+        };
+        let base_thickness = metrics.bar_thickness(edge);
+        let thickness = if ctx.snapshot.config.bar.display_cutouts_enabled {
+            self.notch.as_ref().map_or(base_thickness, |n| {
+                n.effective_bar_size(edge, base_thickness)
+            })
+        } else {
+            base_thickness
+        };
+        let zone_px = if thickness.is_finite() && thickness > 0.0 {
+            thickness.ceil() as u32
+        } else {
+            30
+        };
+        Some(Some((edge, zone_px)))
+    }
+
     fn on_command(
         &mut self,
         action: &str,
