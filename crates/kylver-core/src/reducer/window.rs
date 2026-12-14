@@ -1,0 +1,310 @@
+//! Window lifecycle (add, remove, commit, hints, metadata, urgent, close) and workspace slot
+//! ordering helpers.
+
+use crate::effect::Effect;
+use crate::geometry::{Rect, Size, WindowId, WindowPose, WindowSizeHints};
+use crate::layout_contract::LayoutEvent;
+use crate::overview::OverviewItemId;
+use crate::state::{CompositorState, SCROLL_LAYOUT_ID, StashSuspendState, WindowState};
+
+use super::ctx::ReduceCtx;
+use super::{focus, grab, layout_apply, overview};
+
+pub(crate) fn handle_window_added(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
+    let ws = ctx.state.active_workspace;
+    add_window_on_workspace_internal(ctx, id, ws);
+}
+
+pub(crate) fn handle_window_added_on_workspace(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: WindowId,
+    workspace: u32,
+) {
+    add_window_on_workspace_internal(ctx, id, workspace.max(1));
+}
+
+pub(crate) fn handle_window_removed(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
+    let Some(removed) = ctx.state.windows.remove(&id) else {
+        return;
+    };
+    let removed_ws = removed.workspace;
+    let was_stashed = removed.stashed;
+    let was_focused = ctx.state.focused == Some(id);
+    purge_removed_window_records(ctx.state, id, was_focused);
+    if !was_stashed {
+        let _ = layout_apply::dispatch_layout_event(
+            ctx,
+            removed_ws,
+            &LayoutEvent::WindowRemoved { id },
+        );
+    }
+    if was_focused && !ctx.state.is_locked() {
+        ctx.state.focused = focus::resolve_focus_after_loss(
+            ctx.state,
+            ctx.state.active_workspace,
+            ctx.state.focused,
+        );
+    }
+    if ctx.state.overview.active {
+        remove_window_from_overview(ctx, id);
+    }
+    ctx.layout_dirty = true;
+}
+
+fn purge_removed_window_records(state: &mut CompositorState, id: WindowId, was_focused: bool) {
+    state.order.retain(|w| *w != id);
+    state.stash_order.retain(|w| *w != id);
+    state.last_tiled_focus.retain(|_, w| *w != id);
+    state.last_floating_focus.retain(|_, w| *w != id);
+    state.last_fullscreen_focus.retain(|_, w| *w != id);
+    state.last_maximized_focus.retain(|_, w| *w != id);
+    focus::prune_window_from_focus_history(state, id);
+    state.modal_parents.remove(&id);
+    state.modal_parents.retain(|_, p| *p != id);
+    state.overview_saved_decorations.remove(&id);
+    state.overview_saved_poses.remove(&id);
+    if state.pre_lock_focus == Some(id) {
+        state.pre_lock_focus = None;
+    }
+    grab::clear_grab_references_for_window(state, id);
+    if was_focused {
+        state.focused = None;
+    }
+}
+
+fn remove_window_from_overview(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
+    let removed_item = OverviewItemId::Window(id);
+    ctx.state.overview.all_items.retain(|w| *w != id);
+    if let Some(pos) = ctx
+        .state
+        .overview
+        .filtered_items
+        .iter()
+        .position(|item| *item == removed_item)
+    {
+        ctx.state.overview.filtered_items.remove(pos);
+        if ctx.state.overview.selected_item.as_ref() == Some(&removed_item) {
+            let len = ctx.state.overview.filtered_items.len();
+            ctx.state.overview.selected_item =
+                (len > 0).then(|| ctx.state.overview.filtered_items[pos.min(len - 1)].clone());
+        }
+    }
+    if ctx.state.overview.hovered_item.as_ref() == Some(&removed_item) {
+        ctx.state.overview.hovered_item = None;
+    }
+    if ctx.state.overview.is_filtered() {
+        overview::apply_overview_filter(ctx.state, ctx.layout, false);
+    } else {
+        ctx.state.overview.sync_window_mirrors();
+    }
+}
+
+pub(crate) fn handle_window_committed_size(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, size: Size) {
+    ctx.state
+        .windows
+        .entry(id)
+        .and_modify(|win| win.committed_size = size);
+}
+
+pub(crate) fn handle_set_window_size_hints(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: WindowId,
+    hints: WindowSizeHints,
+) {
+    if !ctx.state.set_window_size_hints(id, hints) {
+        return;
+    }
+    if is_window_visible_on_desktop(ctx.state, id) {
+        ctx.layout_dirty = true;
+    }
+}
+
+pub(crate) fn handle_window_metadata_changed(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: WindowId,
+    app_id: String,
+    title: String,
+) {
+    if !update_window_metadata(ctx.state, id, app_id, title) {
+        return;
+    }
+    refilter_overview_after_metadata_change(ctx);
+}
+
+fn update_window_metadata(
+    state: &mut CompositorState,
+    id: WindowId,
+    app_id: String,
+    title: String,
+) -> bool {
+    let Some(win) = state.windows.get_mut(&id) else {
+        return false;
+    };
+    if win.app_id == app_id && win.title == title {
+        return false;
+    }
+    win.app_id = app_id;
+    win.title = title;
+    true
+}
+
+fn refilter_overview_after_metadata_change(ctx: &mut ReduceCtx<'_, '_>) {
+    if !ctx.state.overview.active || !ctx.state.overview.is_filtered() {
+        return;
+    }
+    let prev_items = ctx.state.overview.filtered_items.clone();
+    let prev_selected = ctx.state.overview.selected_item.clone();
+    let prev_hovered = ctx.state.overview.hovered_item.clone();
+    overview::apply_overview_filter(ctx.state, ctx.layout, false);
+    let items_changed = ctx.state.overview.filtered_items != prev_items;
+    let focus_changed = ctx.state.overview.selected_item != prev_selected
+        || ctx.state.overview.hovered_item != prev_hovered;
+    if items_changed || focus_changed {
+        ctx.layout_dirty = true;
+    }
+}
+
+pub(crate) fn handle_close_focused(ctx: &mut ReduceCtx<'_, '_>) {
+    if let Some(id) = ctx.state.focused {
+        ctx.effects.push(Effect::CloseWindow { id });
+    }
+}
+
+pub(crate) fn handle_set_urgent(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, urgent: bool) {
+    let focused_and_visible =
+        ctx.state.focused == Some(id) && is_window_visible_on_desktop(ctx.state, id);
+    if urgent && focused_and_visible {
+        return;
+    }
+    ctx.state
+        .windows
+        .entry(id)
+        .and_modify(|win| win.urgent = urgent);
+}
+
+fn is_window_visible_on_desktop(state: &CompositorState, id: WindowId) -> bool {
+    state
+        .windows
+        .get(&id)
+        .is_some_and(|w| !w.stashed && state.is_workspace_visible(w.workspace))
+}
+
+fn add_window_on_workspace_internal(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, workspace: u32) {
+    if ctx.state.windows.contains_key(&id) {
+        return;
+    }
+    let ws = workspace.max(1);
+    ctx.state.order.push(id);
+    ctx.state.windows.insert(id, new_window_state(id, ws));
+
+    if ws == ctx.state.active_workspace && !ctx.state.is_locked() {
+        ctx.state.focused = Some(id);
+        if !ctx.state.overview.active && focus::exit_obstructing_visibility_for_focus(ctx.state, id)
+        {
+            ctx.layout_dirty = true;
+        }
+    }
+    let _ = layout_apply::dispatch_layout_event(
+        ctx,
+        ws,
+        &LayoutEvent::WindowAdded {
+            id,
+            app_id: String::new(),
+            title: String::new(),
+        },
+    );
+    if ctx.state.overview.active {
+        overview::refresh_overview_items(ctx.state, ctx.layout);
+    }
+    if ctx.state.is_workspace_visible(ws) {
+        ctx.layout_dirty = true;
+    }
+}
+
+fn new_window_state(id: WindowId, workspace: u32) -> WindowState {
+    WindowState {
+        id,
+        workspace,
+        configured_size: Size::default(),
+        committed_size: Size::default(),
+        desired_pose: WindowPose::default(),
+        tiled_rect: Rect::default(),
+        floating: false,
+        fullscreen: false,
+        maximized: false,
+        floating_rect: None,
+        pre_maximize_floating_rect: None,
+        weight: 1.0,
+        activated: false,
+        configured_tiled: false,
+        configured_fullscreen: false,
+        configured_maximized: false,
+        configured_suspended: false,
+        stashed: false,
+        stash_origin_workspace: None,
+        stash_suspend_state: StashSuspendState::Active,
+        urgent: false,
+        app_id: String::new(),
+        title: String::new(),
+        size_hints: WindowSizeHints::UNCONSTRAINED,
+    }
+}
+
+/// Promotes `id` on its destination workspace according to per-layout semantics.
+pub(crate) fn promote_window_to_primary_slot(state: &mut CompositorState, id: WindowId) {
+    let Some((ws, is_floating)) = state
+        .windows
+        .get(&id)
+        .filter(|w| !w.stashed)
+        .map(|w| (w.workspace, w.floating))
+    else {
+        return;
+    };
+
+    if is_floating || state.is_workspace_floating_layout(ws) {
+        move_to_workspace_end(state, id, ws);
+        return;
+    }
+    if state.workspace_layout_id(ws) == SCROLL_LAYOUT_ID {
+        if !state.order.contains(&id) {
+            state.order.push(id);
+        }
+        return;
+    }
+    move_to_workspace_start(state, id, ws);
+}
+
+fn move_to_workspace_end(state: &mut CompositorState, id: WindowId, ws: u32) {
+    state.order.retain(|&w| w != id);
+    let insert_idx = state
+        .order
+        .iter()
+        .rposition(|&w| is_active_window_on(state, w, ws))
+        .map_or(state.order.len(), |last| last + 1);
+    state.order.insert(insert_idx, id);
+}
+
+fn move_to_workspace_start(state: &mut CompositorState, id: WindowId, ws: u32) {
+    state.order.retain(|&w| w != id);
+    let insert_idx = state
+        .order
+        .iter()
+        .position(|&w| is_active_window_on(state, w, ws))
+        .unwrap_or(state.order.len());
+    state.order.insert(insert_idx, id);
+}
+
+fn is_active_window_on(state: &CompositorState, id: WindowId, ws: u32) -> bool {
+    state
+        .windows
+        .get(&id)
+        .is_some_and(|win| !win.stashed && win.workspace == ws)
+}
+
+pub(crate) fn swap_window_order(order: &mut [WindowId], a: WindowId, b: WindowId) {
+    let pos_a = order.iter().position(|id| *id == a);
+    let pos_b = order.iter().position(|id| *id == b);
+    if let (Some(ia), Some(ib)) = (pos_a, pos_b) {
+        order.swap(ia, ib);
+    }
+}

@@ -1,0 +1,592 @@
+//! Global `Mod+O` overview lifecycle (open, close, abrupt close), section collection, filtering,
+//! and application catalog synchronization.
+
+use std::collections::BTreeSet;
+
+use crate::geometry::WindowId;
+use crate::layout_contract::{DragKind, LayoutEvent};
+use crate::layout_engine::LayoutEngine;
+use crate::output::OutputId;
+use crate::overview::{
+    AppCatalogEntry, GlobalOverviewSectionInput, GlobalOverviewWindow, OverviewItemId,
+    OverviewSectionKind, rank_global_overview_items,
+};
+use crate::state::{ActiveGrab, CloseOverviewMode, CompositorState};
+
+use super::ctx::ReduceCtx;
+use super::{monitor, stash, window, workspace, workspace_move};
+
+pub(crate) fn handle_toggle_overview(ctx: &mut ReduceCtx<'_, '_>) {
+    if ctx.state.overview.active {
+        close_overview_internal(ctx, CloseOverviewMode::Cancel);
+        ctx.check_obstructing_visibility = true;
+    } else {
+        open_overview_internal(ctx);
+    }
+}
+
+pub(crate) fn handle_open_overview(ctx: &mut ReduceCtx<'_, '_>) {
+    if !ctx.state.overview.active {
+        open_overview_internal(ctx);
+    }
+}
+
+pub(crate) fn handle_close_overview(ctx: &mut ReduceCtx<'_, '_>, mode: CloseOverviewMode) {
+    if ctx.state.overview.active {
+        close_overview_internal(ctx, mode);
+        ctx.check_obstructing_visibility = true;
+    }
+}
+
+pub(crate) fn handle_sync_app_catalog(ctx: &mut ReduceCtx<'_, '_>, entries: Vec<AppCatalogEntry>) {
+    let mut seen = BTreeSet::new();
+    ctx.state.app_catalog = entries
+        .into_iter()
+        .filter(|e| !e.desktop_id.is_empty() && seen.insert(e.desktop_id.clone()))
+        .collect();
+    if ctx.state.overview.active && ctx.state.overview.is_filtered() {
+        apply_overview_filter(ctx.state, ctx.layout, false);
+        ctx.layout_dirty = true;
+    }
+}
+
+pub(crate) fn close_overview_abruptly(state: &mut CompositorState) {
+    if !state.overview.active {
+        return;
+    }
+    reset_overview_state_fields(state);
+    state.overview.all_items.clear();
+}
+
+fn reset_overview_state_fields(state: &mut CompositorState) {
+    state.overview.active = false;
+    state.overview.selected = None;
+    state.overview.hovered = None;
+    state.overview.selected_item = None;
+    state.overview.hovered_item = None;
+    state.overview.filter_query.clear();
+    state.overview.items.clear();
+    state.overview.filtered_items.clear();
+    state.overview.sections.clear();
+    state.overview.cards.clear();
+    state.overview.manual_pan = false;
+    state.overview.manual_scroll = false;
+    state.overview.preferred_col = None;
+    state.overview.camera_x = 0.0;
+    state.overview.camera_y = 0.0;
+}
+
+fn cancel_active_grab_for_overview(ctx: &mut ReduceCtx<'_, '_>, ws: u32) {
+    let grab = ctx.state.active_grab.take();
+    let was_plugin = ctx.state.drag_plugin_handled;
+    ctx.state.drag_plugin_handled = false;
+    ctx.state.snap_tiled_springs = false;
+    ctx.state.drop_preview = None;
+    let Some(grab) = grab else {
+        return;
+    };
+    if !was_plugin {
+        return;
+    }
+    let (kind, window_id, pointer) = match grab {
+        ActiveGrab::Move {
+            window,
+            current_pointer,
+            ..
+        } => (DragKind::Move, window, current_pointer),
+        ActiveGrab::Resize {
+            window,
+            current_pointer,
+            ..
+        } => (DragKind::Resize, window, current_pointer),
+    };
+    let grab_ws = ctx
+        .state
+        .windows
+        .get(&window_id)
+        .map_or(ws, |w| w.workspace);
+    let (ox, oy) = ctx.state.output_layout_origin(grab_ws);
+    if let Some(engine) = ctx.layout.as_deref_mut() {
+        let input = ctx.state.layout_input_for_workspace(grab_ws);
+        let _ = engine.on_event(
+            grab_ws,
+            &LayoutEvent::DragEnd {
+                kind,
+                window: window_id,
+                pointer: (pointer.0 - ox, pointer.1 - oy),
+                cancelled: true,
+            },
+            &input,
+        );
+    }
+}
+
+fn open_overview_internal(ctx: &mut ReduceCtx<'_, '_>) {
+    let ws = ctx.state.active_workspace;
+    cancel_active_grab_for_overview(ctx, ws);
+
+    ctx.state.overview_saved_decorations.clear();
+    ctx.state.overview_saved_poses.clear();
+    ctx.state.overview.active = true;
+    ctx.state.overview.workspace = ws;
+    ctx.state.overview.origin_output = ctx.state.focused_output;
+    ctx.state.overview.origin_workspace = ws;
+    ctx.state.overview.origin_window = ctx.state.focused;
+    ctx.state.overview.hovered_item = None;
+    ctx.state.overview.manual_pan = false;
+    ctx.state.overview.manual_scroll = false;
+    ctx.state.overview.preferred_col = None;
+    ctx.state.overview.camera_x = 0.0;
+    ctx.state.overview.camera_y = 0.0;
+    ctx.state.overview.filter_query.clear();
+    refresh_overview_items(ctx.state, ctx.layout);
+
+    let initial_selected = ctx
+        .state
+        .focused
+        .map(OverviewItemId::Window)
+        .filter(|item| ctx.state.overview.filtered_items.contains(item))
+        .or_else(|| {
+            ctx.state
+                .workspace_window_order(ws)
+                .first()
+                .copied()
+                .map(OverviewItemId::Window)
+                .filter(|item| ctx.state.overview.filtered_items.contains(item))
+        });
+    ctx.state.overview.selected_item = initial_selected;
+    ctx.state.overview.sync_window_mirrors();
+    ctx.layout_dirty = true;
+}
+
+fn restore_overview_saved_decorations(state: &mut CompositorState) {
+    let saved_poses = std::mem::take(&mut state.overview_saved_poses);
+    for (id, saved_pose) in saved_poses {
+        state
+            .windows
+            .entry(id)
+            .and_modify(|win| win.desired_pose = saved_pose);
+    }
+    let saved_decos = std::mem::take(&mut state.overview_saved_decorations);
+    for (id, decorations) in saved_decos {
+        state
+            .windows
+            .entry(id)
+            .and_modify(|win| win.desired_pose.decorations = decorations);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OverviewOrigin {
+    output: OutputId,
+    workspace: u32,
+    window: Option<WindowId>,
+    preview_workspace: u32,
+}
+
+fn restore_overview_origin_context(ctx: &mut ReduceCtx<'_, '_>, origin: OverviewOrigin) {
+    if ctx.state.focused_output != origin.output {
+        monitor::focus_output_internal(ctx, origin.output);
+    }
+    if ctx.state.active_workspace != origin.workspace {
+        workspace::switch_workspace_internal(ctx, origin.workspace);
+    }
+}
+
+pub(crate) fn close_overview_internal(ctx: &mut ReduceCtx<'_, '_>, mode: CloseOverviewMode) {
+    let origin = OverviewOrigin {
+        output: ctx.state.overview.origin_output,
+        workspace: ctx.state.overview.origin_workspace,
+        window: ctx.state.overview.origin_window,
+        preview_workspace: ctx.state.overview.workspace,
+    };
+    let selected_item = ctx.state.overview.selected_item.clone();
+
+    reset_overview_state_fields(ctx.state);
+    restore_overview_saved_decorations(ctx.state);
+
+    match mode {
+        CloseOverviewMode::Cancel => close_overview_cancel(ctx, origin),
+        CloseOverviewMode::Confirm | CloseOverviewMode::PullToCurrent => {
+            close_overview_commit(ctx, mode, origin, selected_item);
+        }
+    }
+}
+
+fn close_overview_cancel(ctx: &mut ReduceCtx<'_, '_>, origin: OverviewOrigin) {
+    restore_overview_origin_context(ctx, origin);
+    let can_focus_origin = origin.window.is_some_and(|win_id| {
+        ctx.state
+            .windows
+            .get(&win_id)
+            .is_some_and(|w| !w.stashed && w.workspace == ctx.state.active_workspace)
+    });
+    if can_focus_origin {
+        ctx.state.focused = origin.window;
+    }
+    ctx.layout_dirty = true;
+}
+
+fn close_overview_commit(
+    ctx: &mut ReduceCtx<'_, '_>,
+    mode: CloseOverviewMode,
+    origin: OverviewOrigin,
+    selected_item: Option<OverviewItemId>,
+) {
+    if let Some(OverviewItemId::GhostApp(desktop_id)) = selected_item {
+        restore_overview_origin_context(ctx, origin);
+        ctx.effects.push(crate::effect::Effect::LaunchDesktopApp {
+            desktop_id,
+            target_workspace: origin.workspace,
+            target_output: origin.output,
+        });
+        ctx.layout_dirty = true;
+        return;
+    }
+
+    let selected_win = selected_item.and_then(|item| item.window_id());
+    let Some(win_id) = selected_win.filter(|id| ctx.state.windows.contains_key(id)) else {
+        close_overview_empty_selection(ctx, mode, origin);
+        return;
+    };
+
+    let is_stashed = ctx.state.is_window_stashed(win_id);
+    if is_stashed || mode == CloseOverviewMode::PullToCurrent {
+        close_overview_pull_window(ctx, origin, win_id, is_stashed);
+    } else {
+        close_overview_focus_in_place(ctx, origin, win_id);
+    }
+}
+
+fn close_overview_empty_selection(
+    ctx: &mut ReduceCtx<'_, '_>,
+    mode: CloseOverviewMode,
+    origin: OverviewOrigin,
+) {
+    if mode == CloseOverviewMode::PullToCurrent {
+        restore_overview_origin_context(ctx, origin);
+    } else if ctx.state.active_workspace != origin.preview_workspace {
+        workspace::switch_workspace_internal(ctx, origin.preview_workspace);
+    }
+    ctx.layout_dirty = true;
+}
+
+fn close_overview_pull_window(
+    ctx: &mut ReduceCtx<'_, '_>,
+    origin: OverviewOrigin,
+    win_id: WindowId,
+    is_stashed: bool,
+) {
+    restore_overview_origin_context(ctx, origin);
+    let dest_ws = ctx.state.active_workspace;
+
+    if is_stashed {
+        if stash::unstash_window_internal(ctx, win_id, dest_ws, true) && !ctx.state.is_locked() {
+            ctx.force_focus_event = true;
+        }
+        return;
+    }
+
+    let src_ws = ctx
+        .state
+        .windows
+        .get(&win_id)
+        .map_or(dest_ws, |w| w.workspace);
+    if src_ws != dest_ws {
+        workspace_move::move_windows_to_workspace_internal(ctx, &[win_id], dest_ws, None);
+    }
+    window::promote_window_to_primary_slot(ctx.state, win_id);
+    ctx.state.focused = Some(win_id);
+    ctx.force_focus_event = true;
+    ctx.layout_dirty = true;
+}
+
+fn close_overview_focus_in_place(
+    ctx: &mut ReduceCtx<'_, '_>,
+    origin: OverviewOrigin,
+    win_id: WindowId,
+) {
+    let target_ws = ctx
+        .state
+        .windows
+        .get(&win_id)
+        .map_or(origin.preview_workspace, |w| w.workspace);
+    let target_output = ctx.state.workspace_output(target_ws);
+    if ctx.state.focused_output != target_output {
+        monitor::focus_output_internal(ctx, target_output);
+    }
+    if ctx.state.active_workspace != target_ws {
+        let focused_out = ctx.state.focused_output;
+        workspace::switch_workspace_on_output_internal(ctx, focused_out, target_ws);
+    }
+    let raise_floating = ctx
+        .state
+        .windows
+        .get(&win_id)
+        .is_some_and(|w| w.floating || ctx.state.is_workspace_floating_layout(target_ws));
+    if raise_floating {
+        window::promote_window_to_primary_slot(ctx.state, win_id);
+    }
+    ctx.state.focused = Some(win_id);
+    ctx.force_focus_event = true;
+    ctx.layout_dirty = true;
+}
+
+pub(crate) fn collect_global_overview_sections(
+    state: &CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+) -> Vec<GlobalOverviewSectionInput> {
+    let mut workspaces = BTreeSet::new();
+    for win in state.windows.values().filter(|w| !w.stashed) {
+        workspaces.insert(win.workspace);
+    }
+    workspaces.insert(state.overview.origin_workspace);
+
+    let fallback_size = (
+        (state.output_size.width.max(1) as f32 * 0.5).max(1.0),
+        (state.output_size.height - state.top_inset.max(0)).max(1) as f32,
+    );
+
+    let mut sections = Vec::with_capacity(workspaces.len() + 1);
+    for ws in workspaces {
+        sections.push(build_workspace_overview_section(
+            state,
+            layout,
+            ws,
+            fallback_size,
+        ));
+    }
+
+    let stashed_ids = state.stashed_window_order();
+    if !stashed_ids.is_empty() {
+        let windows = stashed_ids
+            .into_iter()
+            .filter_map(|id| build_global_overview_window(state, id, fallback_size))
+            .collect();
+        sections.push(GlobalOverviewSectionInput {
+            kind: OverviewSectionKind::Stash,
+            windows,
+        });
+    }
+
+    sections
+}
+
+fn build_workspace_overview_section(
+    state: &CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    ws: u32,
+    fallback_size: (f32, f32),
+) -> GlobalOverviewSectionInput {
+    let ws_ids = ordered_overview_workspace_ids(state, layout, ws);
+    let out_id = state.workspace_output(ws);
+    let output_name = state.outputs.get(&out_id).map(|o| o.name.clone());
+    let windows = ws_ids
+        .into_iter()
+        .filter_map(|id| build_global_overview_window(state, id, fallback_size))
+        .collect();
+    GlobalOverviewSectionInput {
+        kind: OverviewSectionKind::Workspace {
+            workspace: ws,
+            output_name,
+            is_active: ws == state.overview.origin_workspace,
+        },
+        windows,
+    }
+}
+
+fn ordered_overview_workspace_ids(
+    state: &CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    ws: u32,
+) -> Vec<WindowId> {
+    let fallback = state.workspace_window_order(ws);
+    let mut ws_ids = Vec::with_capacity(fallback.len());
+    if let Some(plugin_order) = query_plugin_overview_order(state, layout, ws) {
+        append_valid_overview_ids(state, ws, plugin_order, &mut ws_ids);
+    }
+    append_missing_ids(fallback, &mut ws_ids);
+    ws_ids
+}
+
+fn query_plugin_overview_order(
+    state: &CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    ws: u32,
+) -> Option<Vec<WindowId>> {
+    let engine = layout.as_deref_mut()?;
+    let input = state.layout_input_for_workspace(ws);
+    engine.overview_order(ws, &input)
+}
+
+fn append_valid_overview_ids(
+    state: &CompositorState,
+    ws: u32,
+    candidates: Vec<WindowId>,
+    ws_ids: &mut Vec<WindowId>,
+) {
+    for id in candidates {
+        let valid = state
+            .windows
+            .get(&id)
+            .is_some_and(|w| !w.stashed && w.workspace == ws);
+        if valid && !ws_ids.contains(&id) {
+            ws_ids.push(id);
+        }
+    }
+}
+
+fn append_missing_ids(fallback: Vec<WindowId>, ws_ids: &mut Vec<WindowId>) {
+    for id in fallback {
+        if !ws_ids.contains(&id) {
+            ws_ids.push(id);
+        }
+    }
+}
+
+fn build_global_overview_window(
+    state: &CompositorState,
+    id: WindowId,
+    fallback_size: (f32, f32),
+) -> Option<GlobalOverviewWindow> {
+    let win = state.windows.get(&id)?;
+    let width = resolve_overview_dim(
+        win.desired_pose.rect.width,
+        win.configured_size.width,
+        fallback_size.0,
+    );
+    let height = resolve_overview_dim(
+        win.desired_pose.rect.height,
+        win.configured_size.height,
+        fallback_size.1,
+    );
+    let out_id = state.workspace_output(win.workspace);
+    let output_name = state.outputs.get(&out_id).map(|o| o.name.clone());
+    Some(GlobalOverviewWindow {
+        id,
+        workspace: win.workspace,
+        output_name,
+        width,
+        height,
+        title: win.title.clone(),
+        app_id: win.app_id.clone(),
+        stashed: win.stashed,
+        suspend_state: win.stash_suspend_state,
+    })
+}
+
+fn resolve_overview_dim(pose_dim: f32, configured_dim: i32, fallback: f32) -> f32 {
+    if pose_dim >= 1.0 {
+        pose_dim
+    } else if configured_dim > 0 {
+        configured_dim as f32
+    } else {
+        fallback
+    }
+}
+
+pub(crate) fn refresh_overview_items(
+    state: &mut CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+) {
+    let sections = collect_global_overview_sections(state, layout);
+    let mut all_items = Vec::new();
+    for sec in &sections {
+        for win in &sec.windows {
+            if !all_items.contains(&win.id) {
+                all_items.push(win.id);
+            }
+        }
+    }
+    state.overview.all_items = all_items;
+    apply_overview_filter_for_sections(state, &sections, false);
+}
+
+pub(crate) fn apply_overview_filter(
+    state: &mut CompositorState,
+    layout: &mut Option<&mut dyn LayoutEngine>,
+    reset_selection_to_top: bool,
+) {
+    let sections = collect_global_overview_sections(state, layout);
+    apply_overview_filter_for_sections(state, &sections, reset_selection_to_top);
+}
+
+fn apply_overview_filter_for_sections(
+    state: &mut CompositorState,
+    sections: &[GlobalOverviewSectionInput],
+    reset_selection_to_top: bool,
+) {
+    let ranked = rank_global_overview_items(
+        sections,
+        &state.app_catalog,
+        &state.overview.filter_query,
+        state.overview.max_ghost_cards,
+    );
+
+    let next_selected = resolve_filtered_selection(state, &ranked, reset_selection_to_top);
+    let next_hovered = state
+        .overview
+        .hovered_item
+        .as_ref()
+        .filter(|item| ranked.contains(item))
+        .cloned();
+
+    state.overview.filtered_items = ranked;
+    state.overview.selected_item = next_selected;
+    state.overview.hovered_item = next_hovered;
+    state.overview.sync_window_mirrors();
+}
+
+fn resolve_filtered_selection(
+    state: &mut CompositorState,
+    ranked: &[OverviewItemId],
+    reset_selection_to_top: bool,
+) -> Option<OverviewItemId> {
+    if ranked.is_empty() {
+        return None;
+    }
+    if !reset_selection_to_top {
+        return state
+            .overview
+            .selected_item
+            .as_ref()
+            .filter(|item| ranked.contains(item))
+            .cloned()
+            .or_else(|| ranked.first().cloned());
+    }
+    if state.overview.is_filtered() {
+        state.overview.preferred_col = Some(0);
+        return ranked.first().cloned();
+    }
+    state.overview.preferred_col = None;
+    restore_origin_workspace_selection(state, ranked)
+}
+
+fn restore_origin_workspace_selection(
+    state: &CompositorState,
+    ranked: &[OverviewItemId],
+) -> Option<OverviewItemId> {
+    let origin_ws = state.overview.origin_workspace;
+    let on_origin = |item: &OverviewItemId| {
+        ranked.contains(item)
+            && item.window_id().is_some_and(|id| {
+                state
+                    .windows
+                    .get(&id)
+                    .is_some_and(|w| !w.stashed && w.workspace == origin_ws)
+            })
+    };
+    state
+        .overview
+        .origin_window
+        .map(OverviewItemId::Window)
+        .filter(on_origin)
+        .or_else(|| {
+            state
+                .workspace_window_order(origin_ws)
+                .first()
+                .copied()
+                .map(OverviewItemId::Window)
+                .filter(|item| ranked.contains(item))
+        })
+}
