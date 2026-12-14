@@ -1570,6 +1570,7 @@ impl KylverState {
             self.shell.send_capture_event(&stop_event);
         }
         self.image_capture.abort_all_for_session_lock();
+        self.sync_x11_hidden_states();
 
         self.needs_redraw = true;
     }

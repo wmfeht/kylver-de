@@ -1905,13 +1905,33 @@ impl KylverState {
         }
         self.reevaluate_stashed_windows();
 
-        if let Some(xwm) = self.xwm.as_mut() {
-            if let Some(mimes) = offered_mimes {
-                if let Err(err) = xwm.new_selection(ty, Some(mimes)) {
-                    debug!(?ty, error = %err, "failed to advertise Wayland selection to X11");
+        let xwayland_focused = self.is_keyboard_focused_on_xwayland();
+        match offered_mimes {
+            Some(mimes) => {
+                let mut advertised_while_focused = false;
+                if let Some(xwm) = self.xwm.as_mut() {
+                    match xwm.new_selection(ty, Some(mimes.clone())) {
+                        Ok(()) => {
+                            advertised_while_focused = xwayland_focused;
+                        }
+                        Err(err) => {
+                            debug!(?ty, error = %err, "failed to advertise Wayland selection to X11");
+                        }
+                    }
                 }
-            } else if let Err(err) = xwm.new_selection(ty, None) {
-                debug!(?ty, error = %err, "failed to clear X11 selection");
+                self.xwayland_selection_bridge.record_wayland_selection(
+                    ty,
+                    Some(mimes),
+                    advertised_while_focused,
+                );
+            }
+            None => {
+                self.xwayland_selection_bridge.clear_selection(ty);
+                if let Some(xwm) = self.xwm.as_mut()
+                    && let Err(err) = xwm.new_selection(ty, None)
+                {
+                    debug!(?ty, error = %err, "failed to clear X11 selection");
+                }
             }
         }
     }
@@ -1945,6 +1965,7 @@ impl KylverState {
         self.primary_selection_owner_client = None;
         self.primary_selection_owner_source = None;
         self.clipboard_persistence.on_session_locked();
+        self.xwayland_selection_bridge.clear_all();
         clear_data_device_selection(&self.display_handle, &self.seat);
         clear_primary_selection(&self.display_handle, &self.seat);
         if let Some(xwm) = self.xwm.as_mut() {
@@ -2159,6 +2180,8 @@ impl KylverState {
         self.clipboard_owner_client = None;
         self.clipboard_owner_source = None;
         clear_data_device_selection(&self.display_handle, &self.seat);
+        self.xwayland_selection_bridge
+            .clear_selection(SelectionTarget::Clipboard);
         if let Some(xwm) = self.xwm.as_mut()
             && let Err(err) = xwm.new_selection(SelectionTarget::Clipboard, None)
         {
@@ -2177,6 +2200,8 @@ impl KylverState {
         self.primary_selection_owner_client = None;
         self.primary_selection_owner_source = None;
         clear_primary_selection(&self.display_handle, &self.seat);
+        self.xwayland_selection_bridge
+            .clear_selection(SelectionTarget::Primary);
         if let Some(xwm) = self.xwm.as_mut()
             && let Err(err) = xwm.new_selection(SelectionTarget::Primary, None)
         {
@@ -2260,15 +2285,27 @@ impl KylverState {
             mimes.clone(),
             SelectionOrigin::CompositorPersisted(generation),
         );
-        if let Some(xwm) = self.xwm.as_mut()
-            && let Err(err) = xwm.new_selection(SelectionTarget::Clipboard, Some(mimes))
-        {
-            debug!(
-                generation,
-                error = %err,
-                "failed to bridge persisted clipboard selection to X11"
-            );
+        let xwayland_focused = self.is_keyboard_focused_on_xwayland();
+        let mut advertised_while_focused = false;
+        if let Some(xwm) = self.xwm.as_mut() {
+            match xwm.new_selection(SelectionTarget::Clipboard, Some(mimes.clone())) {
+                Ok(()) => {
+                    advertised_while_focused = xwayland_focused;
+                }
+                Err(err) => {
+                    debug!(
+                        generation,
+                        error = %err,
+                        "failed to bridge persisted clipboard selection to X11"
+                    );
+                }
+            }
         }
+        self.xwayland_selection_bridge.record_wayland_selection(
+            SelectionTarget::Clipboard,
+            Some(mimes),
+            advertised_while_focused,
+        );
         self.reevaluate_stashed_windows();
         debug!(
             generation,
