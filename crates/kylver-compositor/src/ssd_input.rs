@@ -430,6 +430,38 @@ pub fn floating_window_ssd_insets(
     insets_for_resolved_style(state, style, ssd_state)
 }
 
+/// Returns the [`kylver_ssd::SsdInsets`] that `window_id` will receive during an interactive
+/// resize grab (`SsdWindowState::Grabbed`), selecting `DecorationStyle::FloatingTitlebar` when
+/// `as_floating` is `true` and preserving `desired_pose.decorations` otherwise.
+#[must_use]
+pub fn resize_window_content_insets(
+    state: &KylverState,
+    window_id: WindowId,
+    as_floating: bool,
+    policy: SsdNegotiationPolicy,
+) -> kylver_ssd::SsdInsets {
+    let Some(win) = state.core.window(window_id) else {
+        return kylver_ssd::SsdInsets::ZERO;
+    };
+    let client_prefers_csd = state
+        .windows
+        .get(&window_id)
+        .map(|w| extract_managed_window_ssd_flags(w).0)
+        .unwrap_or(false);
+    let requested_style = if as_floating {
+        DecorationStyle::FloatingTitlebar
+    } else {
+        win.desired_pose.decorations
+    };
+    let style = negotiate_decoration_style(
+        policy.mode,
+        requested_style,
+        client_prefers_csd,
+        win.fullscreen,
+    );
+    insets_for_resolved_style(state, style, SsdWindowState::Grabbed)
+}
+
 fn ssd_window_state_for(state: &KylverState, window_id: WindowId) -> SsdWindowState {
     if state.core.grabbed_window() == Some(window_id) {
         SsdWindowState::Grabbed

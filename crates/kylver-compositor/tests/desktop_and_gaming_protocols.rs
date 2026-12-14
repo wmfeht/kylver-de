@@ -106,6 +106,8 @@ struct DesktopClient {
     configure_count: usize,
     last_size: (i32, i32),
     last_states: Vec<u32>,
+    configure_sizes_by_toplevel:
+        std::collections::HashMap<wayland_client::backend::ObjectId, Vec<(i32, i32)>>,
     feedbacks: Vec<PresentationRecord>,
 }
 
@@ -259,7 +261,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for DesktopClient {
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for DesktopClient {
     fn event(
         state: &mut Self,
-        _: &xdg_toplevel::XdgToplevel,
+        toplevel: &xdg_toplevel::XdgToplevel,
         ev: xdg_toplevel::Event,
         _: &(),
         _: &Connection,
@@ -272,6 +274,11 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for DesktopClient {
         } = ev
         {
             state.last_size = (width, height);
+            state
+                .configure_sizes_by_toplevel
+                .entry(wayland_client::Proxy::id(toplevel))
+                .or_default()
+                .push((width, height));
             state.last_states = states
                 .as_chunks::<4>()
                 .0
@@ -2481,4 +2488,449 @@ fn background_child_preserves_active_workspace_maximized_window() {
     assert_eq!(state.core.last_maximized_focus(2), Some(w2_id));
 
     let _ = (p_tl, w2_tl, t_tl, m_dlg, m_tl);
+}
+
+#[test]
+fn interactive_resize_enforces_xdg_toplevel_min_and_max_size() {
+    use kylver_core::ResizeEdges;
+
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_inproc_client(Size::new(1600, 900));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.floating".to_owned()));
+    let qh = queue.handle();
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+
+    // 1. Fixed-size window (`min == max == 250x250`): cannot be dragged smaller and receives no
+    //    bogus configure below 250x250.
+    let f_surf = comp.create_surface(&qh, ());
+    let f_xdg = wm.get_xdg_surface(&f_surf, &qh, ());
+    let f_tl = f_xdg.get_toplevel(&qh, ());
+    f_tl.set_title("fixed-250".to_owned());
+    f_tl.set_min_size(250, 250);
+    f_tl.set_max_size(250, 250);
+    f_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _f_buf = attach_solid_shm(&shm, &qh, &f_surf, 250, 250);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let fixed_id = find_window_by_title(&state, "fixed-250");
+    let fixed_insets = kylver_compositor::ssd_input::desired_window_content_insets(
+        &state,
+        fixed_id,
+        kylver_ssd::SsdNegotiationPolicy::default(),
+    );
+    let expected_fixed_w = 250.0 + fixed_insets.left + fixed_insets.right;
+    let expected_fixed_h = 250.0 + fixed_insets.top + fixed_insets.bottom;
+    let fixed_before = state
+        .core
+        .window(fixed_id)
+        .expect("fixed")
+        .desired_pose
+        .rect;
+    assert_eq!(fixed_before.width, expected_fixed_w);
+    assert_eq!(fixed_before.height, expected_fixed_h);
+
+    let f_obj = wayland_client::Proxy::id(&f_tl);
+    client
+        .configure_sizes_by_toplevel
+        .entry(f_obj.clone())
+        .or_default()
+        .clear();
+
+    let br_x = fixed_before.x + fixed_before.width;
+    let br_y = fixed_before.y + fixed_before.height;
+    state.dispatch(Action::BeginResize {
+        window: fixed_id,
+        pointer: (br_x, br_y),
+        edges: Some(ResizeEdges {
+            left: false,
+            right: true,
+            top: false,
+            bottom: true,
+        }),
+    });
+    state.dispatch(Action::UpdateGrab {
+        pointer: (br_x - 150.0, br_y - 120.0),
+    });
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let fixed_during = state
+        .core
+        .window(fixed_id)
+        .expect("fixed")
+        .desired_pose
+        .rect;
+    assert_eq!(fixed_during.width, expected_fixed_w);
+    assert_eq!(fixed_during.height, expected_fixed_h);
+    state.dispatch(Action::EndGrab);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    for &(cw, ch) in client
+        .configure_sizes_by_toplevel
+        .get(&f_obj)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        assert_eq!(
+            (cw, ch),
+            (250, 250),
+            "fixed-size window must never get a configure other than 250x250"
+        );
+    }
+
+    // Floating keyboard resize must also leave fixed-size window unchanged.
+    state.dispatch(Action::ResizeFocused {
+        dx: -64.0,
+        dy: -64.0,
+    });
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let fixed_after_kb = state
+        .core
+        .window(fixed_id)
+        .expect("fixed")
+        .desired_pose
+        .rect;
+    assert_eq!(fixed_after_kb.width, expected_fixed_w);
+    assert_eq!(fixed_after_kb.height, expected_fixed_h);
+
+    // 2. Min-size window (`set_min_size(500, 400)`, no max): drag bottom-right (-800, -450)
+    //    must clamp frame to 500x400 + SSD insets and configure to 500x400.
+    let m_surf = comp.create_surface(&qh, ());
+    let m_xdg = wm.get_xdg_surface(&m_surf, &qh, ());
+    let m_tl = m_xdg.get_toplevel(&qh, ());
+    m_tl.set_title("min-500x400".to_owned());
+    m_tl.set_min_size(500, 400);
+    m_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let m_obj = wayland_client::Proxy::id(&m_tl);
+    let initial_cfg = *client
+        .configure_sizes_by_toplevel
+        .get(&m_obj)
+        .and_then(|v| v.last())
+        .expect("initial configure for min-500x400");
+    let _m_buf = attach_solid_shm(
+        &shm,
+        &qh,
+        &m_surf,
+        initial_cfg.0.max(500),
+        initial_cfg.1.max(400),
+    );
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let min_id = find_window_by_title(&state, "min-500x400");
+    let min_insets = kylver_compositor::ssd_input::desired_window_content_insets(
+        &state,
+        min_id,
+        kylver_ssd::SsdNegotiationPolicy::default(),
+    );
+    let min_before = state.core.window(min_id).expect("min").desired_pose.rect;
+    client
+        .configure_sizes_by_toplevel
+        .entry(m_obj.clone())
+        .or_default()
+        .clear();
+
+    let mbr_x = min_before.x + min_before.width;
+    let mbr_y = min_before.y + min_before.height;
+    state.dispatch(Action::BeginResize {
+        window: min_id,
+        pointer: (mbr_x, mbr_y),
+        edges: Some(ResizeEdges {
+            left: false,
+            right: true,
+            top: false,
+            bottom: true,
+        }),
+    });
+    state.dispatch(Action::UpdateGrab {
+        pointer: (mbr_x - 800.0, mbr_y - 450.0),
+    });
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let min_during = state.core.window(min_id).expect("min").desired_pose.rect;
+    assert_eq!(min_during.width, 500.0 + min_insets.left + min_insets.right);
+    assert_eq!(
+        min_during.height,
+        400.0 + min_insets.top + min_insets.bottom
+    );
+    state.dispatch(Action::EndGrab);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let min_after = state.core.window(min_id).expect("min").desired_pose.rect;
+    assert_eq!(min_after.width, 500.0 + min_insets.left + min_insets.right);
+    assert_eq!(min_after.height, 400.0 + min_insets.top + min_insets.bottom);
+    let min_cfgs = client
+        .configure_sizes_by_toplevel
+        .get(&m_obj)
+        .expect("min configures");
+    assert!(!min_cfgs.is_empty());
+    for &(cw, ch) in min_cfgs {
+        assert!(
+            cw >= 500 && ch >= 400,
+            "configure {cw}x{ch} went below min_size 500x400"
+        );
+    }
+    assert_eq!(*min_cfgs.last().expect("last"), (500, 400));
+
+    // 3. Bounded window (`min 500x400`, `max 700x550`) dragged from top-left: must clamp both
+    //    min and max AND keep the anchored bottom-right edge fixed (no window slide/drift).
+    m_tl.set_max_size(700, 550);
+    m_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    state.dispatch(Action::SetFloatingRect {
+        id: min_id,
+        rect: Rect::new(
+            200.0,
+            150.0,
+            600.0 + min_insets.left + min_insets.right,
+            480.0 + min_insets.top + min_insets.bottom,
+        ),
+    });
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let tl_start = state
+        .core
+        .window(min_id)
+        .expect("bounded")
+        .desired_pose
+        .rect;
+    let anchor_r = tl_start.x + tl_start.width;
+    let anchor_b = tl_start.y + tl_start.height;
+    client
+        .configure_sizes_by_toplevel
+        .entry(m_obj.clone())
+        .or_default()
+        .clear();
+
+    state.dispatch(Action::BeginResize {
+        window: min_id,
+        pointer: (tl_start.x, tl_start.y),
+        edges: Some(ResizeEdges {
+            left: true,
+            right: false,
+            top: true,
+            bottom: false,
+        }),
+    });
+    // Shrink past min via top-left edge.
+    state.dispatch(Action::UpdateGrab {
+        pointer: (tl_start.x + 400.0, tl_start.y + 400.0),
+    });
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let tl_min = state
+        .core
+        .window(min_id)
+        .expect("bounded")
+        .desired_pose
+        .rect;
+    assert_eq!(tl_min.width, 500.0 + min_insets.left + min_insets.right);
+    assert_eq!(tl_min.height, 400.0 + min_insets.top + min_insets.bottom);
+    assert!((tl_min.x + tl_min.width - anchor_r).abs() < 0.01);
+    assert!((tl_min.y + tl_min.height - anchor_b).abs() < 0.01);
+
+    // Grow past max via top-left edge.
+    state.dispatch(Action::UpdateGrab {
+        pointer: (tl_start.x - 400.0, tl_start.y - 400.0),
+    });
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let tl_max = state
+        .core
+        .window(min_id)
+        .expect("bounded")
+        .desired_pose
+        .rect;
+    assert_eq!(tl_max.width, 700.0 + min_insets.left + min_insets.right);
+    assert_eq!(tl_max.height, 550.0 + min_insets.top + min_insets.bottom);
+    assert!((tl_max.x + tl_max.width - anchor_r).abs() < 0.01);
+    assert!((tl_max.y + tl_max.height - anchor_b).abs() < 0.01);
+    state.dispatch(Action::EndGrab);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    for &(cw, ch) in client
+        .configure_sizes_by_toplevel
+        .get(&m_obj)
+        .expect("bounded configures")
+    {
+        assert!(
+            (500..=700).contains(&cw) && (400..=550).contains(&ch),
+            "bounded configure {cw}x{ch} outside [500..=700] x [400..=550]"
+        );
+    }
+
+    let _ = (f_tl, m_tl);
+}
+
+#[test]
+fn keyboard_resize_enforces_xdg_toplevel_min_size_across_tiled_layouts() {
+    for layout_id in ["kylver.dwindle", "kylver.master", "kylver.scroll"] {
+        let (mut display, mut state, conn, mut queue, mut client) =
+            setup_inproc_client(Size::new(1600, 900));
+        state.dispatch(Action::SetWorkspaceLayout(layout_id.to_owned()));
+        let qh = queue.handle();
+        let comp = client.compositor.clone().expect("wl_compositor");
+        let shm = client.shm.clone().expect("wl_shm");
+        let wm = client.wm_base.clone().expect("xdg_wm_base");
+
+        let w1_surf = comp.create_surface(&qh, ());
+        let w1_xdg = wm.get_xdg_surface(&w1_surf, &qh, ());
+        let w1_tl = w1_xdg.get_toplevel(&qh, ());
+        w1_tl.set_title("tiled-w1".to_owned());
+        w1_surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let _w1_buf = attach_solid_shm(&shm, &qh, &w1_surf, 700, 800);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+
+        let w2_surf = comp.create_surface(&qh, ());
+        let w2_xdg = wm.get_xdg_surface(&w2_surf, &qh, ());
+        let w2_tl = w2_xdg.get_toplevel(&qh, ());
+        w2_tl.set_title("tiled-w2".to_owned());
+        w2_tl.set_min_size(700, 600);
+        w2_surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let _w2_buf = attach_solid_shm(&shm, &qh, &w2_surf, 700, 800);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+
+        let w2_id = find_window_by_title(&state, "tiled-w2");
+        assert_eq!(
+            state.core.focused_window(),
+            Some(w2_id),
+            "{layout_id}: W2 must be focused"
+        );
+        let w2_obj = wayland_client::Proxy::id(&w2_tl);
+        client
+            .configure_sizes_by_toplevel
+            .entry(w2_obj.clone())
+            .or_default()
+            .clear();
+
+        let steps = [
+            (-64.0, 0.0, 10usize),
+            (64.0, 0.0, 10usize),
+            (0.0, -64.0, 5usize),
+            (0.0, 64.0, 5usize),
+        ];
+        for (dx, dy, count) in steps {
+            for step in 0..count {
+                state.dispatch(Action::ResizeFocused { dx, dy });
+                pump_desktop(
+                    &mut display,
+                    &mut state,
+                    &mut [(&conn, &mut queue, &mut client)],
+                );
+                let insets = kylver_compositor::ssd_input::desired_window_content_insets(
+                    &state,
+                    w2_id,
+                    kylver_ssd::SsdNegotiationPolicy::default(),
+                );
+                let pose = state.core.window(w2_id).expect("w2").desired_pose.rect;
+                let min_outer_w = 700.0 + insets.left + insets.right;
+                let min_outer_h = 600.0 + insets.top + insets.bottom;
+                assert!(
+                    pose.width >= min_outer_w - 0.5,
+                    "{layout_id} step ({dx},{dy})#{step}: W2 pose width {} dropped below min outer {min_outer_w}",
+                    pose.width
+                );
+                assert!(
+                    pose.height >= min_outer_h - 0.5,
+                    "{layout_id} step ({dx},{dy})#{step}: W2 pose height {} dropped below min outer {min_outer_h}",
+                    pose.height
+                );
+                if let Some(&(cw, ch)) = client
+                    .configure_sizes_by_toplevel
+                    .get(&w2_obj)
+                    .and_then(|v| v.last())
+                {
+                    assert!(
+                        cw >= 700,
+                        "{layout_id} step ({dx},{dy})#{step}: W2 configure width {cw} dropped below min_size 700"
+                    );
+                    assert!(
+                        ch >= 600,
+                        "{layout_id} step ({dx},{dy})#{step}: W2 configure height {ch} dropped below min_size 600"
+                    );
+                }
+            }
+        }
+
+        // Verify ALL recorded configures for W2 respected 700x600.
+        for &(cw, ch) in client
+            .configure_sizes_by_toplevel
+            .get(&w2_obj)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            assert!(
+                cw >= 700 && ch >= 600,
+                "{layout_id}: recorded configure {cw}x{ch} violated min_size 700x600"
+            );
+        }
+
+        let _ = (w1_tl, w2_tl);
+    }
 }

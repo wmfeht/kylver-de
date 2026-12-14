@@ -41,6 +41,10 @@ type LayoutWindow = {
 	floating: boolean,
 	fullscreen: boolean,
 	floating_rect: Rect?,
+	min_width: number?,
+	min_height: number?,
+	max_width: number?,
+	max_height: number?,
 }
 
 type LayoutContext = {
@@ -140,6 +144,30 @@ function DwindleLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 			if rw >= rh then
 				local avail_w = math.max(2, rw - inner)
 				local first_w = clamp(round(avail_w * ratio), 1, avail_w - 1)
+				if i == 1 then
+					local first_min_w = if type(win.min_width) == "number" and win.min_width > 0
+						then round(win.min_width)
+						else 0
+					local rest_min_w = 0
+					for j = 2, count do
+						local mw = tiled[j].min_width
+						if type(mw) == "number" and mw > 0 then
+							local rounded = round(mw)
+							if rounded > rest_min_w then
+								rest_min_w = rounded
+							end
+						end
+					end
+					if first_min_w > 0 or rest_min_w > 0 then
+						local ratio_lo_w = clamp(round(avail_w * min_ratio), 1, avail_w - 1)
+						local ratio_hi_w = clamp(round(avail_w * max_ratio), ratio_lo_w, avail_w - 1)
+						local lo_w = clamp(math.max(ratio_lo_w, first_min_w), ratio_lo_w, ratio_hi_w)
+						local hi_w = clamp(math.min(ratio_hi_w, avail_w - rest_min_w), ratio_lo_w, ratio_hi_w)
+						if lo_w <= hi_w then
+							first_w = clamp(first_w, lo_w, hi_w)
+						end
+					end
+				end
 				local rest_w = math.max(1, avail_w - first_w)
 				poses[win.id] = {
 					rect = {
@@ -161,6 +189,30 @@ function DwindleLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 			else
 				local avail_h = math.max(2, rh - inner)
 				local first_h = clamp(round(avail_h * ratio), 1, avail_h - 1)
+				if i == 1 then
+					local first_min_h = if type(win.min_height) == "number" and win.min_height > 0
+						then round(win.min_height)
+						else 0
+					local rest_min_h = 0
+					for j = 2, count do
+						local mh = tiled[j].min_height
+						if type(mh) == "number" and mh > 0 then
+							local rounded = round(mh)
+							if rounded > rest_min_h then
+								rest_min_h = rounded
+							end
+						end
+					end
+					if first_min_h > 0 or rest_min_h > 0 then
+						local ratio_lo_h = clamp(round(avail_h * min_ratio), 1, avail_h - 1)
+						local ratio_hi_h = clamp(round(avail_h * max_ratio), ratio_lo_h, avail_h - 1)
+						local lo_h = clamp(math.max(ratio_lo_h, first_min_h), ratio_lo_h, ratio_hi_h)
+						local hi_h = clamp(math.min(ratio_hi_h, avail_h - rest_min_h), ratio_lo_h, ratio_hi_h)
+						if lo_h <= hi_h then
+							first_h = clamp(first_h, lo_h, hi_h)
+						end
+					end
+				end
 				local rest_h = math.max(1, avail_h - first_h)
 				poses[win.id] = {
 					rect = {

@@ -104,9 +104,17 @@ impl LuauLayoutPlugin {
         })?;
 
         let lua = create_sandboxed_vm(&manifest.id)?;
+        let chunk_name = format!("@{}/{}", manifest.id, manifest.entry);
+        let chunk_fn = lua
+            .load(&source)
+            .set_name(&chunk_name)
+            .into_function()
+            .map_err(|source| LuauError::Runtime {
+                plugin_id: manifest.id.clone(),
+                source,
+            })?;
         let module: Table = run_with_budget(&lua, &manifest.id, budget, || {
-            let chunk_name = format!("@{}/{}", manifest.id, manifest.entry);
-            let value: Value = lua.load(&source).set_name(&chunk_name).eval()?;
+            let value: Value = chunk_fn.call(())?;
             match value {
                 Value::Table(tbl) => Ok(tbl),
                 other => Err(mlua::Error::RuntimeError(format!(
@@ -1200,7 +1208,7 @@ fn build_layout_ctx(lua: &Lua, input: &LayoutInput, defaults_tbl: Table) -> mlua
 
     let windows = lua.create_table_with_capacity(input.windows.len(), 0)?;
     for (idx, win) in input.windows.iter().enumerate() {
-        let entry = lua.create_table_with_capacity(0, 10)?;
+        let entry = lua.create_table_with_capacity(0, 14)?;
         entry.set("id", win.id.0)?;
         entry.set("order", idx + 1)?; // 1-based for idiomatic Luau
         entry.set("focused", win.focused)?;
@@ -1209,6 +1217,10 @@ fn build_layout_ctx(lua: &Lua, input: &LayoutInput, defaults_tbl: Table) -> mlua
         entry.set("title", win.title.as_str())?;
         entry.set("floating", win.floating)?;
         entry.set("fullscreen", win.fullscreen)?;
+        entry.set("min_width", win.min_width)?;
+        entry.set("min_height", win.min_height)?;
+        entry.set("max_width", win.max_width)?;
+        entry.set("max_height", win.max_height)?;
 
         let committed = lua.create_table_with_capacity(0, 2)?;
         committed.set("width", win.committed_size.width)?;
@@ -1792,6 +1804,10 @@ mod tests {
                     floating: false,
                     fullscreen: false,
                     floating_rect: None,
+                    min_width: 0,
+                    min_height: 0,
+                    max_width: 0,
+                    max_height: 0,
                 },
                 LayoutWindow {
                     id: WindowId(2),
@@ -1804,6 +1820,10 @@ mod tests {
                     floating: false,
                     fullscreen: false,
                     floating_rect: None,
+                    min_width: 0,
+                    min_height: 0,
+                    max_width: 0,
+                    max_height: 0,
                 },
             ],
         }
@@ -2046,7 +2066,7 @@ return M
         assert_eq!(hit[&WindowId(1)].rect.y, 1.0);
 
         type InputMutation = (&'static str, fn(&mut LayoutInput));
-        let mutations: [InputMutation; 16] = [
+        let mutations: [InputMutation; 18] = [
             ("workspace", |i| i.workspace = 2),
             ("output_size", |i| i.output_size = Size::new(2560, 1440)),
             ("top_inset", |i| i.top_inset = 40),
@@ -2068,6 +2088,14 @@ return M
                 i.windows[0].floating_rect = Some(Rect::new(40.0, 50.0, 500.0, 400.0));
             }),
             ("fullscreen", |i| i.windows[0].fullscreen = true),
+            ("min_size", |i| {
+                i.windows[0].min_width = 500;
+                i.windows[0].min_height = 400;
+            }),
+            ("max_size", |i| {
+                i.windows[0].max_width = 900;
+                i.windows[0].max_height = 700;
+            }),
             ("windows_len", |i| {
                 i.windows.push(LayoutWindow {
                     id: WindowId(3),
@@ -2080,6 +2108,10 @@ return M
                     floating: false,
                     fullscreen: false,
                     floating_rect: None,
+                    min_width: 0,
+                    min_height: 0,
+                    max_width: 0,
+                    max_height: 0,
                 });
             }),
         ];

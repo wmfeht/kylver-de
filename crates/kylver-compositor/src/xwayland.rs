@@ -1220,6 +1220,10 @@ impl XwmHandler for KylverState {
             && let Some(&win_id) = self.x11_to_window.get(&window.window_id())
         {
             let _ = self.sync_window_metadata(win_id);
+        } else if matches!(property, WmWindowProperty::NormalHints)
+            && let Some(&win_id) = self.x11_to_window.get(&window.window_id())
+        {
+            let _ = self.sync_window_size_hints(win_id);
         }
     }
 
@@ -1831,6 +1835,7 @@ impl KylverState {
             }
         }
 
+        let _ = self.sync_window_size_hints(id);
         self.sync_x11_geometries();
         if self.core.is_overview_active() && !self.recent_overview_close_requests.is_empty() {
             let _ = self.maybe_rescue_overview_close_modal_for_child(id);

@@ -217,6 +217,132 @@ impl WindowPose {
     }
 }
 
+/// Outer-frame size constraints for a managed window (client content `min_size` / `max_size`
+/// expanded by any active SSD chrome insets). A value of `0` on any field means unconstrained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowSizeHints {
+    /// Minimum outer frame width in logical pixels (`0` = unconstrained).
+    pub min_width: i32,
+    /// Minimum outer frame height in logical pixels (`0` = unconstrained).
+    pub min_height: i32,
+    /// Maximum outer frame width in logical pixels (`0` = unconstrained).
+    pub max_width: i32,
+    /// Maximum outer frame height in logical pixels (`0` = unconstrained).
+    pub max_height: i32,
+}
+
+impl WindowSizeHints {
+    /// Unconstrained size hints (`0` on all axes).
+    pub const UNCONSTRAINED: Self = Self {
+        min_width: 0,
+        min_height: 0,
+        max_width: 0,
+        max_height: 0,
+    };
+
+    /// Sanitizes raw outer-frame hints:
+    /// - Negative values become `0` (unconstrained).
+    /// - When both `min > 0` and `max > 0` with `min > max`, `max` is raised to `min` so bounds
+    ///   never invert.
+    #[must_use]
+    pub const fn normalized(self) -> Self {
+        let min_w = if self.min_width > 0 {
+            self.min_width
+        } else {
+            0
+        };
+        let min_h = if self.min_height > 0 {
+            self.min_height
+        } else {
+            0
+        };
+        let mut max_w = if self.max_width > 0 {
+            self.max_width
+        } else {
+            0
+        };
+        let mut max_h = if self.max_height > 0 {
+            self.max_height
+        } else {
+            0
+        };
+        if max_w > 0 && min_w > max_w {
+            max_w = min_w;
+        }
+        if max_h > 0 && min_h > max_h {
+            max_h = min_h;
+        }
+        Self {
+            min_width: min_w,
+            min_height: min_h,
+            max_width: max_w,
+            max_height: max_h,
+        }
+    }
+
+    /// Returns `true` when width is fixed (`min_width > 0 && min_width == max_width`).
+    #[must_use]
+    pub const fn is_fixed_width(self) -> bool {
+        let h = self.normalized();
+        h.min_width > 0 && h.min_width == h.max_width
+    }
+
+    /// Returns `true` when height is fixed (`min_height > 0 && min_height == max_height`).
+    #[must_use]
+    pub const fn is_fixed_height(self) -> bool {
+        let h = self.normalized();
+        h.min_height > 0 && h.min_height == h.max_height
+    }
+
+    /// Returns `true` when both width and height are fixed (`min == max > 0` on both axes).
+    #[must_use]
+    pub const fn is_fixed_size(self) -> bool {
+        self.is_fixed_width() && self.is_fixed_height()
+    }
+
+    /// Clamps a candidate floating width against `[effective_min, effective_max]`, floored by
+    /// [`MIN_WINDOW_WIDTH`] unless `max_width` is explicitly smaller than [`MIN_WINDOW_WIDTH`].
+    #[must_use]
+    pub fn clamp_floating_width(self, candidate: f32) -> f32 {
+        let h = self.normalized();
+        clamp_axis_floating(candidate, h.min_width, h.max_width, MIN_WINDOW_WIDTH)
+    }
+
+    /// Clamps a candidate floating height against `[effective_min, effective_max]`, floored by
+    /// [`MIN_WINDOW_HEIGHT`] unless `max_height` is explicitly smaller than [`MIN_WINDOW_HEIGHT`].
+    #[must_use]
+    pub fn clamp_floating_height(self, candidate: f32) -> f32 {
+        let h = self.normalized();
+        clamp_axis_floating(candidate, h.min_height, h.max_height, MIN_WINDOW_HEIGHT)
+    }
+}
+
+fn clamp_axis_floating(candidate: f32, min_px: i32, max_px: i32, core_min: f32) -> f32 {
+    if min_px > 0 && min_px == max_px {
+        return min_px as f32;
+    }
+    if max_px > 0 {
+        let hi = (max_px as f32).max(1.0);
+        let lo = if min_px > 0 {
+            if hi < core_min {
+                (min_px as f32).min(hi)
+            } else {
+                (min_px as f32).max(core_min).min(hi)
+            }
+        } else {
+            core_min.min(hi)
+        };
+        candidate.clamp(lo, hi)
+    } else {
+        let lo = if min_px > 0 {
+            (min_px as f32).max(core_min)
+        } else {
+            core_min
+        };
+        candidate.max(lo)
+    }
+}
+
 /// Snapshot of a single workspace window passed into a [`LayoutEngine`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutWindow {
@@ -242,6 +368,14 @@ pub struct LayoutWindow {
     /// [`CompositorState::output_layout_origin`] when present (for pinned floating windows or
     /// moved/resized windows in floating layouts).
     pub floating_rect: Option<Rect>,
+    /// Minimum outer frame width in logical pixels (`0` = unconstrained).
+    pub min_width: i32,
+    /// Minimum outer frame height in logical pixels (`0` = unconstrained).
+    pub min_height: i32,
+    /// Maximum outer frame width in logical pixels (`0` = unconstrained).
+    pub max_width: i32,
+    /// Maximum outer frame height in logical pixels (`0` = unconstrained).
+    pub max_height: i32,
 }
 
 /// Summary of a single workspace shown in the top-bar workspace switcher.
@@ -435,7 +569,26 @@ impl LayoutEngine for MasterFallbackLayout {
         } else if count >= 2 {
             let ratio = input.master_ratio.clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
             let avail_w = (usable_w - inner).max(2);
-            let master_w = ((avail_w as f32 * ratio).round() as i32).clamp(1, avail_w - 1);
+            let mut master_w = ((avail_w as f32 * ratio).round() as i32).clamp(1, avail_w - 1);
+            let master_min_w = tiled[0].min_width.max(0);
+            let stack_min_w = tiled[1..]
+                .iter()
+                .map(|w| w.min_width.max(0))
+                .max()
+                .unwrap_or(0);
+            if master_min_w > 0 || stack_min_w > 0 {
+                let ratio_lo_w =
+                    ((avail_w as f32 * MIN_MASTER_RATIO).round() as i32).clamp(1, avail_w - 1);
+                let ratio_hi_w = ((avail_w as f32 * MAX_MASTER_RATIO).round() as i32)
+                    .clamp(ratio_lo_w, avail_w - 1);
+                let lo_w = master_min_w.max(ratio_lo_w).clamp(ratio_lo_w, ratio_hi_w);
+                let hi_w = (avail_w - stack_min_w)
+                    .min(ratio_hi_w)
+                    .clamp(ratio_lo_w, ratio_hi_w);
+                if lo_w <= hi_w {
+                    master_w = master_w.clamp(lo_w, hi_w);
+                }
+            }
             let stack_w = (avail_w - master_w).max(1);
             let stack_x = outer + master_w + inner;
 
@@ -835,6 +988,9 @@ pub struct WindowState {
     pub app_id: String,
     /// Window title (empty when unset).
     pub title: String,
+    /// Outer-frame size constraints derived from client `min_size` / `max_size` plus active SSD
+    /// chrome insets (`0` = unconstrained).
+    pub size_hints: WindowSizeHints,
 }
 
 /// Pure compositor model driven by [`reduce`] / [`reduce_with_layout`].
@@ -1523,6 +1679,7 @@ impl CompositorState {
                             .then_some(win.desired_pose.rect)
                     })
                     .map(|r| Rect::new(r.x - origin_x, r.y - origin_y, r.width, r.height));
+                let hints = win.size_hints.normalized();
                 windows.push(LayoutWindow {
                     id,
                     order,
@@ -1534,6 +1691,10 @@ impl CompositorState {
                     floating: win.floating,
                     fullscreen: win.fullscreen,
                     floating_rect,
+                    min_width: hints.min_width,
+                    min_height: hints.min_height,
+                    max_width: hints.max_width,
+                    max_height: hints.max_height,
                 });
             }
         }
@@ -1574,6 +1735,126 @@ impl CompositorState {
             .values()
             .filter(|w| !w.stashed && w.workspace == workspace && !w.floating)
             .count()
+    }
+
+    /// Updates the outer-frame [`WindowSizeHints`] stored on `id`. Returns `true` if the
+    /// normalized hints changed.
+    pub fn set_window_size_hints(&mut self, id: WindowId, hints: WindowSizeHints) -> bool {
+        let normalized = hints.normalized();
+        let Some(win) = self.windows.get_mut(&id) else {
+            return false;
+        };
+        if win.size_hints == normalized {
+            return false;
+        }
+        win.size_hints = normalized;
+        true
+    }
+
+    /// Clamps a candidate `master_ratio` for `workspace` against the tiled windows'
+    /// [`WindowSizeHints`] (both `min` and `max` bounds) without ever inverting `lo > hi`.
+    fn clamp_master_ratio_for_size_hints(
+        &self,
+        workspace: u32,
+        cur_ratio: f32,
+        target_ratio: f32,
+    ) -> f32 {
+        let tiled: Vec<&WindowState> = self
+            .order
+            .iter()
+            .filter_map(|id| self.windows.get(id))
+            .filter(|w| !w.stashed && w.workspace == workspace && !w.floating)
+            .collect();
+        if tiled.len() < 2 {
+            return target_ratio.clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+        }
+
+        let (out_size, out_top_inset) = self.outputs.get(&self.workspace_output(workspace)).map_or(
+            (self.output_size, self.top_inset),
+            |out| {
+                let insets = out.insets.clamped();
+                let logical = out.logical_size();
+                (
+                    Size::new(
+                        (logical.width - insets.left - insets.right).max(1),
+                        (logical.height - insets.bottom).max(1),
+                    ),
+                    insets.top,
+                )
+            },
+        );
+        let usable_w = (out_size.width - self.outer_gap * 2).max(1);
+        let usable_h = (out_size.height - out_top_inset - self.outer_gap * 2).max(1);
+        let layout_id = self.workspace_layout_id(workspace);
+        let vertical_first_split = layout_id == DWINDLE_LAYOUT_ID && usable_h > usable_w;
+        let avail = if vertical_first_split {
+            (usable_h - self.inner_gap).max(2) as f32
+        } else {
+            (usable_w - self.inner_gap).max(2) as f32
+        };
+
+        let master_hints = tiled[0].size_hints.normalized();
+        let stack = &tiled[1..];
+        let (master_min, master_max, stack_min, stack_max) = if vertical_first_split {
+            let m_min = master_hints.min_height as f32;
+            let m_max = (master_hints.max_height > 0).then_some(master_hints.max_height as f32);
+            let s_min = stack
+                .iter()
+                .map(|w| w.size_hints.normalized().min_height)
+                .max()
+                .unwrap_or(0) as f32;
+            let s_max = if stack.len() == 1 {
+                let mh = stack[0].size_hints.normalized().max_height;
+                (mh > 0).then_some(mh as f32)
+            } else {
+                None
+            };
+            (m_min, m_max, s_min, s_max)
+        } else {
+            let m_min = master_hints.min_width as f32;
+            let m_max = (master_hints.max_width > 0).then_some(master_hints.max_width as f32);
+            let s_min = stack
+                .iter()
+                .map(|w| w.size_hints.normalized().min_width)
+                .max()
+                .unwrap_or(0) as f32;
+            let s_max = if stack.len() == 1 || layout_id != DWINDLE_LAYOUT_ID {
+                stack
+                    .iter()
+                    .filter_map(|w| {
+                        let mw = w.size_hints.normalized().max_width;
+                        (mw > 0).then_some(mw as f32)
+                    })
+                    .reduce(f32::min)
+            } else {
+                None
+            };
+            (m_min, m_max, s_min, s_max)
+        };
+
+        let soft_min_lo = if master_min > 0.0 {
+            master_min / avail
+        } else {
+            MIN_MASTER_RATIO
+        };
+        let soft_min_hi = if stack_min > 0.0 {
+            (avail - stack_min) / avail
+        } else {
+            MAX_MASTER_RATIO
+        };
+        let soft_max_hi = master_max.map(|m| m / avail);
+        let soft_max_lo = stack_max.map(|s| (avail - s) / avail);
+
+        clamp_bounded_value(
+            cur_ratio,
+            target_ratio,
+            MIN_MASTER_RATIO,
+            MAX_MASTER_RATIO,
+            soft_min_lo,
+            soft_min_hi,
+            soft_max_lo,
+            soft_max_hi,
+        )
     }
 
     fn tiled_slot_at_on(
@@ -1831,6 +2112,14 @@ pub enum Action {
         id: WindowId,
         /// Committed logical size.
         size: Size,
+    },
+    /// Updates a managed window's outer-frame [`WindowSizeHints`] (client `min_size`/`max_size`
+    /// expanded by active SSD chrome insets).
+    SetWindowSizeHints {
+        /// Target window ID.
+        id: WindowId,
+        /// Updated outer-frame size constraints (`0` = unconstrained per axis).
+        hints: WindowSizeHints,
     },
     /// Focus a specific window.
     FocusWindow {
@@ -2425,6 +2714,7 @@ const fn is_blocked_while_locked(action: &Action) -> bool {
         | Action::RelocateWindowToWorkspace { .. }
         | Action::WindowRemoved { .. }
         | Action::WindowCommittedSize { .. }
+        | Action::SetWindowSizeHints { .. }
         | Action::WindowMetadataChanged { .. }
         | Action::WindowSuspendStateChanged { .. }
         | Action::SyncAppCatalog(_)
@@ -2654,6 +2944,16 @@ pub fn reduce_with_layout(
                 if state.last_maximized_focus.get(&ws) == Some(&id) {
                     state.last_maximized_focus.remove(&ws);
                 }
+            }
+        }
+        Action::SetWindowSizeHints { id, hints } => {
+            if state.set_window_size_hints(id, hints)
+                && state
+                    .windows
+                    .get(&id)
+                    .is_some_and(|w| !w.stashed && state.is_workspace_visible(w.workspace))
+            {
+                layout_dirty = true;
             }
         }
         Action::WindowMetadataChanged { id, app_id, title } => {
@@ -3161,7 +3461,12 @@ pub fn reduce_with_layout(
             if delta.is_finite() {
                 let ws = state.active_workspace;
                 let cur = state.workspace_master_ratio(ws);
-                let next = (cur + delta).clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                let effective_cur = state.clamp_master_ratio_for_size_hints(ws, cur, cur);
+                let next = state.clamp_master_ratio_for_size_hints(
+                    ws,
+                    effective_cur,
+                    effective_cur + delta,
+                );
                 if (next - cur).abs() > f32::EPSILON {
                     state.set_workspace_master_ratio(ws, next);
                     layout_dirty = true;
@@ -3310,19 +3615,51 @@ pub fn reduce_with_layout(
                 } else {
                     let floating_mode =
                         win_floating || floating_layout || state.tiled_window_count_on(ws) <= 1;
-                    let horizontal_ratio_sign = if floating_mode {
-                        0
+                    let hints = state
+                        .windows
+                        .get(&window)
+                        .map_or(WindowSizeHints::UNCONSTRAINED, |w| {
+                            w.size_hints.normalized()
+                        });
+                    if floating_mode {
+                        let can_resize_x = (resolved_edges.left || resolved_edges.right)
+                            && !hints.is_fixed_width();
+                        let can_resize_y = (resolved_edges.top || resolved_edges.bottom)
+                            && !hints.is_fixed_height();
+                        if !can_resize_x && !can_resize_y {
+                            // Fixed-size window (or dragging only a fixed axis): keep rect fixed
+                            // and do not start an interactive resize grab.
+                            layout_dirty = false;
+                        } else {
+                            if let Some(win_mut) = state.windows.get_mut(&window) {
+                                if !floating_layout {
+                                    win_mut.floating = true;
+                                }
+                                win_mut.floating_rect = Some(start_rect);
+                            }
+                            state.active_grab = Some(ActiveGrab::Resize {
+                                window,
+                                start_pointer: pointer,
+                                current_pointer: pointer,
+                                start_rect,
+                                start_master_ratio: state.workspace_master_ratio(ws),
+                                horizontal_ratio_sign: 0,
+                                stack_divider: None,
+                                edges: resolved_edges,
+                                floating_mode: true,
+                            });
+                        }
                     } else {
-                        let is_master = state
-                            .order
-                            .iter()
-                            .filter_map(|id| state.windows.get(id))
-                            .find(|w| w.workspace == ws && !w.floating)
-                            .is_some_and(|w| w.id == window);
-                        tiled_horizontal_ratio_sign(is_master, resolved_edges)
-                    };
-                    let stack_divider =
-                        if floating_mode || (resolved_edges.top == resolved_edges.bottom) {
+                        let horizontal_ratio_sign = {
+                            let is_master = state
+                                .order
+                                .iter()
+                                .filter_map(|id| state.windows.get(id))
+                                .find(|w| !w.stashed && w.workspace == ws && !w.floating)
+                                .is_some_and(|w| w.id == window);
+                            tiled_horizontal_ratio_sign(is_master, resolved_edges)
+                        };
+                        let stack_divider = if resolved_edges.top == resolved_edges.bottom {
                             None
                         } else {
                             let probe_y = if resolved_edges.top {
@@ -3332,23 +3669,21 @@ pub fn reduce_with_layout(
                             };
                             compute_stack_divider_grab(state, window, start_rect, probe_y)
                         };
-                    if floating_mode && let Some(win_mut) = state.windows.get_mut(&window) {
-                        if !floating_layout {
-                            win_mut.floating = true;
-                        }
-                        win_mut.floating_rect = Some(start_rect);
+                        let cur_ratio = state.workspace_master_ratio(ws);
+                        let start_master_ratio =
+                            state.clamp_master_ratio_for_size_hints(ws, cur_ratio, cur_ratio);
+                        state.active_grab = Some(ActiveGrab::Resize {
+                            window,
+                            start_pointer: pointer,
+                            current_pointer: pointer,
+                            start_rect,
+                            start_master_ratio,
+                            horizontal_ratio_sign,
+                            stack_divider,
+                            edges: resolved_edges,
+                            floating_mode: false,
+                        });
                     }
-                    state.active_grab = Some(ActiveGrab::Resize {
-                        window,
-                        start_pointer: pointer,
-                        current_pointer: pointer,
-                        start_rect,
-                        start_master_ratio: state.workspace_master_ratio(ws),
-                        horizontal_ratio_sign,
-                        stack_divider,
-                        edges: resolved_edges,
-                        floating_mode,
-                    });
                 }
             }
         }
@@ -3475,21 +3810,34 @@ pub fn reduce_with_layout(
                             .get(&window)
                             .map_or(state.active_workspace, |w| w.workspace);
                         if floating_mode {
-                            let (new_x, new_w) = if edges.left && !edges.right {
-                                let w = (start_rect.width - dx).max(MIN_WINDOW_WIDTH);
+                            let hints = state
+                                .windows
+                                .get(&window)
+                                .map_or(WindowSizeHints::UNCONSTRAINED, |w| {
+                                    w.size_hints.normalized()
+                                });
+                            let (new_x, new_w) = if hints.is_fixed_width() {
+                                (start_rect.x, start_rect.width)
+                            } else if edges.left && !edges.right {
+                                let w = hints.clamp_floating_width(start_rect.width - dx);
                                 (start_rect.x + start_rect.width - w, w)
                             } else if edges.right && !edges.left {
-                                (start_rect.x, (start_rect.width + dx).max(MIN_WINDOW_WIDTH))
+                                (
+                                    start_rect.x,
+                                    hints.clamp_floating_width(start_rect.width + dx),
+                                )
                             } else {
                                 (start_rect.x, start_rect.width)
                             };
-                            let (new_y, new_h) = if edges.top && !edges.bottom {
-                                let h = (start_rect.height - dy).max(MIN_WINDOW_HEIGHT);
+                            let (new_y, new_h) = if hints.is_fixed_height() {
+                                (start_rect.y, start_rect.height)
+                            } else if edges.top && !edges.bottom {
+                                let h = hints.clamp_floating_height(start_rect.height - dy);
                                 (start_rect.y + start_rect.height - h, h)
                             } else if edges.bottom && !edges.top {
                                 (
                                     start_rect.y,
-                                    (start_rect.height + dy).max(MIN_WINDOW_HEIGHT),
+                                    hints.clamp_floating_height(start_rect.height + dy),
                                 )
                             } else {
                                 (start_rect.y, start_rect.height)
@@ -3526,8 +3874,11 @@ pub fn reduce_with_layout(
                                 let usable_w = (out_size.width - state.outer_gap * 2).max(1);
                                 let avail_w = (usable_w - state.inner_gap).max(2) as f32;
                                 let signed_dx = dx * f32::from(horizontal_ratio_sign);
-                                let next = (start_master_ratio + signed_dx / avail_w)
-                                    .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                                let next = state.clamp_master_ratio_for_size_hints(
+                                    ws,
+                                    start_master_ratio,
+                                    start_master_ratio + signed_dx / avail_w,
+                                );
                                 state.set_workspace_master_ratio(ws, next);
                             }
 
@@ -3551,14 +3902,26 @@ pub fn reduce_with_layout(
                                         (usable_h - inner_total).max(stack_count_i32) as f32;
 
                                     let pair_sum = div.start_upper_weight + div.start_lower_weight;
-                                    let min_weight = ((MIN_WINDOW_HEIGHT / avail_h)
-                                        * div.total_stack_weight)
-                                        .clamp(0.05, pair_sum * 0.45);
+                                    let upper_hints = state
+                                        .windows
+                                        .get(&div.upper)
+                                        .map_or(WindowSizeHints::UNCONSTRAINED, |w| w.size_hints);
+                                    let lower_hints = state
+                                        .windows
+                                        .get(&div.lower)
+                                        .map_or(WindowSizeHints::UNCONSTRAINED, |w| w.size_hints);
                                     let signed_dy = dy * f32::from(vertical_upper_sign);
                                     let delta_weight =
                                         (signed_dy / avail_h) * div.total_stack_weight;
-                                    let new_upper = (div.start_upper_weight + delta_weight)
-                                        .clamp(min_weight, pair_sum - min_weight);
+                                    let new_upper = clamp_stack_divider_upper_weight(
+                                        upper_hints,
+                                        lower_hints,
+                                        avail_h,
+                                        div.total_stack_weight,
+                                        div.start_upper_weight,
+                                        pair_sum,
+                                        div.start_upper_weight + delta_weight,
+                                    );
                                     let new_lower = pair_sum - new_upper;
 
                                     if let Some(upper_win) = state.windows.get_mut(&div.upper) {
@@ -5951,6 +6314,7 @@ fn add_window_on_workspace_internal(
             urgent: false,
             app_id: String::new(),
             title: String::new(),
+            size_hints: WindowSizeHints::UNCONSTRAINED,
         },
     );
     if ws == state.active_workspace && !state.is_locked() {
@@ -7520,6 +7884,110 @@ fn toggle_window_floating(state: &mut CompositorState, id: WindowId) -> Option<(
     Some((ws, floating))
 }
 
+/// Clamps `target` within `[hard_lo, hard_hi]` while honoring higher-priority minimum bounds
+/// `[soft_min_lo, soft_min_hi]` and optional maximum bounds `[soft_max_lo, soft_max_hi]` without
+/// ever panicking on inverted bounds (`lo > hi`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure scalar interval-clamping helper grouping hard, min-hint, and max-hint bounds"
+)]
+fn clamp_bounded_value(
+    cur: f32,
+    target: f32,
+    hard_lo: f32,
+    hard_hi: f32,
+    soft_min_lo: f32,
+    soft_min_hi: f32,
+    soft_max_lo: Option<f32>,
+    soft_max_hi: Option<f32>,
+) -> f32 {
+    if hard_lo >= hard_hi {
+        return hard_lo;
+    }
+    let cur_c = cur.clamp(hard_lo, hard_hi);
+    let tgt_c = target.clamp(hard_lo, hard_hi);
+    let lo_min = soft_min_lo.clamp(hard_lo, hard_hi);
+    let hi_min = soft_min_hi.clamp(hard_lo, hard_hi);
+
+    if lo_min <= hi_min {
+        let eff_max_lo = soft_max_lo.map_or(lo_min, |v| v.clamp(hard_lo, hard_hi));
+        let eff_max_hi = soft_max_hi.map_or(hi_min, |v| v.clamp(hard_lo, hard_hi));
+        let combined_lo = lo_min.max(eff_max_lo);
+        let combined_hi = hi_min.min(eff_max_hi);
+        if combined_lo <= combined_hi {
+            return tgt_c.clamp(combined_lo, combined_hi);
+        }
+        let base = tgt_c.clamp(lo_min, hi_min);
+        let cur_in_min = cur_c.clamp(lo_min, hi_min);
+        if base > cur_in_min
+            && let Some(mh) = soft_max_hi
+        {
+            let cap = mh.clamp(lo_min, hi_min).max(cur_in_min);
+            return base.min(cap);
+        }
+        if base < cur_in_min
+            && let Some(ml) = soft_max_lo
+        {
+            let floor = ml.clamp(lo_min, hi_min).min(cur_in_min);
+            return base.max(floor);
+        }
+        return base;
+    }
+
+    // Impossible to satisfy both sides' minimum bounds simultaneously (`lo_min > hi_min`).
+    // Never move deeper into an already-undersized side.
+    if cur_c < hi_min {
+        tgt_c.clamp(cur_c, hi_min)
+    } else if cur_c > lo_min {
+        tgt_c.clamp(lo_min, cur_c)
+    } else {
+        cur_c
+    }
+}
+
+fn clamp_stack_divider_upper_weight(
+    upper_hints: WindowSizeHints,
+    lower_hints: WindowSizeHints,
+    avail_h: f32,
+    total_stack_weight: f32,
+    start_upper_weight: f32,
+    pair_sum: f32,
+    target_upper_weight: f32,
+) -> f32 {
+    let base_min_weight =
+        ((MIN_WINDOW_HEIGHT / avail_h) * total_stack_weight).clamp(0.05, pair_sum * 0.45);
+    let hard_lo = base_min_weight;
+    let hard_hi = (pair_sum - base_min_weight).max(hard_lo);
+    let upper_h = upper_hints.normalized();
+    let lower_h = lower_hints.normalized();
+
+    let soft_min_lo = if upper_h.min_height > 0 {
+        ((upper_h.min_height as f32 / avail_h) * total_stack_weight).max(hard_lo)
+    } else {
+        hard_lo
+    };
+    let soft_min_hi = if lower_h.min_height > 0 {
+        pair_sum - ((lower_h.min_height as f32 / avail_h) * total_stack_weight).max(hard_lo)
+    } else {
+        hard_hi
+    };
+    let soft_max_hi = (upper_h.max_height > 0)
+        .then(|| (upper_h.max_height as f32 / avail_h) * total_stack_weight);
+    let soft_max_lo = (lower_h.max_height > 0)
+        .then(|| pair_sum - (lower_h.max_height as f32 / avail_h) * total_stack_weight);
+
+    clamp_bounded_value(
+        start_upper_weight,
+        target_upper_weight,
+        hard_lo,
+        hard_hi,
+        soft_min_lo,
+        soft_min_hi,
+        soft_max_lo,
+        soft_max_hi,
+    )
+}
+
 fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy: f32) -> bool {
     if !dx.is_finite() || !dy.is_finite() {
         return false;
@@ -7529,14 +7997,25 @@ fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy:
     };
     let ws = win.workspace;
     let start_rect = win.desired_pose.rect;
+    let hints = win.size_hints.normalized();
 
     if win.floating || state.is_workspace_floating_layout(ws) {
-        let new_rect = Rect::new(
-            start_rect.x,
-            start_rect.y,
-            (start_rect.width + dx).max(MIN_WINDOW_WIDTH),
-            (start_rect.height + dy).max(MIN_WINDOW_HEIGHT),
-        );
+        let new_w = if dx.abs() <= f32::EPSILON || hints.is_fixed_width() {
+            start_rect.width
+        } else {
+            hints.clamp_floating_width(start_rect.width + dx)
+        };
+        let new_h = if dy.abs() <= f32::EPSILON || hints.is_fixed_height() {
+            start_rect.height
+        } else {
+            hints.clamp_floating_height(start_rect.height + dy)
+        };
+        if (new_w - start_rect.width).abs() <= f32::EPSILON
+            && (new_h - start_rect.height).abs() <= f32::EPSILON
+        {
+            return false;
+        }
+        let new_rect = Rect::new(start_rect.x, start_rect.y, new_w, new_h);
         if let Some(win_mut) = state.windows.get_mut(&id) {
             win_mut.floating_rect = Some(new_rect);
             win_mut.desired_pose.rect = new_rect;
@@ -7563,12 +8042,22 @@ fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy:
         },
     );
 
+    let mut changed = false;
+
     if dx.abs() > f32::EPSILON {
         let usable_w = (out_size.width - state.outer_gap * 2).max(1);
         let avail_w = (usable_w - state.inner_gap).max(2) as f32;
         let cur = state.workspace_master_ratio(ws);
-        let next = (cur + dx / avail_w).clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
-        state.set_workspace_master_ratio(ws, next);
+        let effective_cur = state.clamp_master_ratio_for_size_hints(ws, cur, cur);
+        let next = state.clamp_master_ratio_for_size_hints(
+            ws,
+            effective_cur,
+            effective_cur + dx / avail_w,
+        );
+        if (next - cur).abs() > f32::EPSILON {
+            state.set_workspace_master_ratio(ws, next);
+            changed = true;
+        }
     }
 
     if dy.abs() > f32::EPSILON
@@ -7587,22 +8076,38 @@ fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy:
         let avail_h = (usable_h - inner_total).max(stack_count_i32) as f32;
 
         let pair_sum = div.start_upper_weight + div.start_lower_weight;
-        let min_weight =
-            ((MIN_WINDOW_HEIGHT / avail_h) * div.total_stack_weight).clamp(0.05, pair_sum * 0.45);
+        let upper_hints = state
+            .windows
+            .get(&div.upper)
+            .map_or(WindowSizeHints::UNCONSTRAINED, |w| w.size_hints);
+        let lower_hints = state
+            .windows
+            .get(&div.lower)
+            .map_or(WindowSizeHints::UNCONSTRAINED, |w| w.size_hints);
         let delta_weight = (dy / avail_h) * div.total_stack_weight;
-        let new_upper =
-            (div.start_upper_weight + delta_weight).clamp(min_weight, pair_sum - min_weight);
+        let new_upper = clamp_stack_divider_upper_weight(
+            upper_hints,
+            lower_hints,
+            avail_h,
+            div.total_stack_weight,
+            div.start_upper_weight,
+            pair_sum,
+            div.start_upper_weight + delta_weight,
+        );
         let new_lower = pair_sum - new_upper;
 
-        if let Some(upper_win) = state.windows.get_mut(&div.upper) {
-            upper_win.weight = new_upper;
-        }
-        if let Some(lower_win) = state.windows.get_mut(&div.lower) {
-            lower_win.weight = new_lower;
+        if (new_upper - div.start_upper_weight).abs() > f32::EPSILON {
+            if let Some(upper_win) = state.windows.get_mut(&div.upper) {
+                upper_win.weight = new_upper;
+            }
+            if let Some(lower_win) = state.windows.get_mut(&div.lower) {
+                lower_win.weight = new_lower;
+            }
+            changed = true;
         }
     }
 
-    true
+    changed
 }
 
 const fn tiled_horizontal_ratio_sign(is_master: bool, edges: ResizeEdges) -> i8 {
@@ -16041,5 +16546,386 @@ mod tests {
             state.window(w1).expect("w1").desired_pose.z_index,
             FLOATING_BASE_Z - 1
         );
+    }
+
+    #[test]
+    fn window_size_hints_normalization_and_floating_interactive_resize_clamping() {
+        // Normalization edge cases: negative -> 0, min > max -> max raised to min.
+        assert_eq!(
+            WindowSizeHints {
+                min_width: -10,
+                min_height: 0,
+                max_width: -5,
+                max_height: 200,
+            }
+            .normalized(),
+            WindowSizeHints {
+                min_width: 0,
+                min_height: 0,
+                max_width: 0,
+                max_height: 200,
+            }
+        );
+        let inverted = WindowSizeHints {
+            min_width: 600,
+            min_height: 400,
+            max_width: 400,
+            max_height: 300,
+        }
+        .normalized();
+        assert_eq!(inverted.min_width, 600);
+        assert_eq!(inverted.max_width, 600);
+        assert_eq!(inverted.min_height, 400);
+        assert_eq!(inverted.max_height, 400);
+        assert!(inverted.is_fixed_size());
+
+        // Fixed-size smaller than MIN_WINDOW_WIDTH must stay at its fixed size.
+        let tiny_fixed = WindowSizeHints {
+            min_width: 120,
+            min_height: 80,
+            max_width: 120,
+            max_height: 80,
+        };
+        assert_eq!(tiny_fixed.clamp_floating_width(50.0), 120.0);
+        assert_eq!(tiny_fixed.clamp_floating_height(200.0), 80.0);
+
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let _ = reduce(
+            &mut state,
+            Action::SetAvailableLayouts {
+                layouts: vec![DEFAULT_LAYOUT_ID.to_owned(), FLOATING_LAYOUT_ID.to_owned()],
+                default_layout: FLOATING_LAYOUT_ID.to_owned(),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetWorkspaceLayout(FLOATING_LAYOUT_ID.to_owned()),
+        );
+
+        // 1. Fixed-size floating window (254x284 outer): BeginResize must be a no-op.
+        let fixed = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: fixed });
+        let fixed_rect = Rect::new(300.0, 200.0, 254.0, 284.0);
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: fixed,
+                rect: fixed_rect,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetWindowSizeHints {
+                id: fixed,
+                hints: WindowSizeHints {
+                    min_width: 254,
+                    min_height: 284,
+                    max_width: 254,
+                    max_height: 284,
+                },
+            },
+        );
+        let begin_fx = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: fixed,
+                pointer: (554.0, 484.0),
+                edges: Some(ResizeEdges {
+                    left: false,
+                    right: true,
+                    top: false,
+                    bottom: true,
+                }),
+            },
+        );
+        assert!(
+            state.grabbed_window().is_none(),
+            "fixed-size window must not start interactive resize grab"
+        );
+        assert!(
+            !begin_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. })),
+            "fixed-size BeginResize must emit zero ConfigureWindow"
+        );
+        let update_fx = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (404.0, 364.0),
+            },
+        );
+        assert!(update_fx.is_empty());
+        assert_eq!(
+            state.window(fixed).expect("fixed").desired_pose.rect,
+            fixed_rect
+        );
+        // Keyboard resize on fixed-size floating window must also be a no-op.
+        let kb_fx = reduce(
+            &mut state,
+            Action::ResizeFocused {
+                dx: -64.0,
+                dy: -64.0,
+            },
+        );
+        assert!(kb_fx.is_empty());
+        assert_eq!(
+            state.window(fixed).expect("fixed").desired_pose.rect,
+            fixed_rect
+        );
+
+        // 2. Bounded floating window: bottom-right and top-left drags clamp to [min, max]
+        //    and top-left drag preserves anchored right/bottom edges without drifting.
+        let bounded = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: bounded });
+        let start_rect = Rect::new(200.0, 150.0, 600.0, 500.0);
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: bounded,
+                rect: start_rect,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetWindowSizeHints {
+                id: bounded,
+                hints: WindowSizeHints {
+                    min_width: 504,
+                    min_height: 434,
+                    max_width: 704,
+                    max_height: 584,
+                },
+            },
+        );
+
+        // Bottom-right shrink past min.
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: bounded,
+                pointer: (800.0, 650.0),
+                edges: Some(ResizeEdges {
+                    left: false,
+                    right: true,
+                    top: false,
+                    bottom: true,
+                }),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (100.0, 100.0),
+            },
+        );
+        let br_min = state.window(bounded).expect("bounded").desired_pose.rect;
+        assert_eq!(br_min, Rect::new(200.0, 150.0, 504.0, 434.0));
+        // Bottom-right grow past max.
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (1400.0, 900.0),
+            },
+        );
+        let br_max = state.window(bounded).expect("bounded").desired_pose.rect;
+        assert_eq!(br_max, Rect::new(200.0, 150.0, 704.0, 584.0));
+        let _ = reduce(&mut state, Action::EndGrab);
+
+        // Reset to start_rect and test top-left anchor preservation on both min and max clamp.
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: bounded,
+                rect: start_rect,
+            },
+        );
+        let anchor_right = start_rect.x + start_rect.width;
+        let anchor_bottom = start_rect.y + start_rect.height;
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: bounded,
+                pointer: (200.0, 150.0),
+                edges: Some(ResizeEdges {
+                    left: true,
+                    right: false,
+                    top: true,
+                    bottom: false,
+                }),
+            },
+        );
+        // Drag top-left far inward (shrink past min): right & bottom edges stay anchored.
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (700.0, 600.0),
+            },
+        );
+        let tl_min = state.window(bounded).expect("bounded").desired_pose.rect;
+        assert_eq!(tl_min.width, 504.0);
+        assert_eq!(tl_min.height, 434.0);
+        assert!((tl_min.x + tl_min.width - anchor_right).abs() < 0.01);
+        assert!((tl_min.y + tl_min.height - anchor_bottom).abs() < 0.01);
+
+        // Drag top-left far outward (grow past max): right & bottom edges still stay anchored.
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (-300.0, -300.0),
+            },
+        );
+        let tl_max = state.window(bounded).expect("bounded").desired_pose.rect;
+        assert_eq!(tl_max.width, 704.0);
+        assert_eq!(tl_max.height, 584.0);
+        assert!((tl_max.x + tl_max.width - anchor_right).abs() < 0.01);
+        assert!((tl_max.y + tl_max.height - anchor_bottom).abs() < 0.01);
+        let _ = reduce(&mut state, Action::EndGrab);
+
+        // Floating keyboard resize clamps cleanly against min and max.
+        for _ in 0..10 {
+            let _ = reduce(
+                &mut state,
+                Action::ResizeFocused {
+                    dx: -64.0,
+                    dy: -64.0,
+                },
+            );
+        }
+        let kb_min = state.window(bounded).expect("bounded").desired_pose.rect;
+        assert_eq!(kb_min.width, 504.0);
+        assert_eq!(kb_min.height, 434.0);
+        for _ in 0..10 {
+            let _ = reduce(&mut state, Action::ResizeFocused { dx: 64.0, dy: 64.0 });
+        }
+        let kb_max = state.window(bounded).expect("bounded").desired_pose.rect;
+        assert_eq!(kb_max.width, 704.0);
+        assert_eq!(kb_max.height, 584.0);
+    }
+
+    #[test]
+    fn tiled_keyboard_and_drag_resize_respect_size_hints_without_dead_zone_or_panic() {
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(
+            &mut state,
+            Action::SetWindowSizeHints {
+                id: w2,
+                hints: WindowSizeHints {
+                    min_width: 704,
+                    min_height: 604,
+                    max_width: 0,
+                    max_height: 0,
+                },
+            },
+        );
+
+        // Shrink master 10x, then grow master 10x: w2 must never drop below 704px outer width.
+        for _ in 0..10 {
+            let _ = reduce(&mut state, Action::ResizeFocused { dx: -64.0, dy: 0.0 });
+            assert!(
+                state.window(w2).expect("w2").desired_pose.rect.width >= 704.0,
+                "w2 shrunk below min_width on -64"
+            );
+        }
+        for _ in 0..10 {
+            let _ = reduce(&mut state, Action::ResizeFocused { dx: 64.0, dy: 0.0 });
+            assert!(
+                state.window(w2).expect("w2").desired_pose.rect.width >= 704.0,
+                "w2 shrunk below min_width on +64"
+            );
+        }
+        let at_clamp = state.window(w2).expect("w2").desired_pose.rect.width;
+        assert_eq!(at_clamp, 704.0);
+
+        // No dead-zone accumulation: single -64 immediately widens w2 above 704.
+        let _ = reduce(&mut state, Action::ResizeFocused { dx: -64.0, dy: 0.0 });
+        assert!(
+            state.window(w2).expect("w2").desired_pose.rect.width > 704.0,
+            "reversing after clamp must move immediately without dead-zone accumulation"
+        );
+
+        // ResizeMaster also respects w2.min_width.
+        for _ in 0..10 {
+            let _ = reduce(&mut state, Action::ResizeMaster { delta: 0.10 });
+            assert!(state.window(w2).expect("w2").desired_pose.rect.width >= 704.0);
+        }
+
+        // Add w3 so stack has two vertically stacked windows; test feasible vertical stack
+        // divider clamping on both w2 (min_height = 200) and w3 (min_height = 500).
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        let _ = reduce(
+            &mut state,
+            Action::SetWindowSizeHints {
+                id: w2,
+                hints: WindowSizeHints {
+                    min_width: 704,
+                    min_height: 200,
+                    max_width: 0,
+                    max_height: 0,
+                },
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetWindowSizeHints {
+                id: w3,
+                hints: WindowSizeHints {
+                    min_width: 0,
+                    min_height: 500,
+                    max_width: 0,
+                    max_height: 0,
+                },
+            },
+        );
+        let _ = reduce(&mut state, Action::FocusWindow { id: w2 });
+        for _ in 0..10 {
+            let _ = reduce(&mut state, Action::ResizeFocused { dx: 0.0, dy: 80.0 });
+        }
+        assert!(
+            state.window(w3).expect("w3").desired_pose.rect.height >= 499.0,
+            "vertical stack resize must not shrink w3 below min_height (got {})",
+            state.window(w3).expect("w3").desired_pose.rect.height
+        );
+        for _ in 0..10 {
+            let _ = reduce(&mut state, Action::ResizeFocused { dx: 0.0, dy: -80.0 });
+        }
+        assert!(
+            state.window(w2).expect("w2").desired_pose.rect.height >= 199.0,
+            "vertical stack resize must not shrink w2 below min_height (got {})",
+            state.window(w2).expect("w2").desired_pose.rect.height
+        );
+
+        // Conflicting impossible hints (sum of min_widths > output width) must not panic.
+        let _ = reduce(
+            &mut state,
+            Action::SetWindowSizeHints {
+                id: w1,
+                hints: WindowSizeHints {
+                    min_width: 1200,
+                    min_height: 0,
+                    max_width: 0,
+                    max_height: 0,
+                },
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetWindowSizeHints {
+                id: w2,
+                hints: WindowSizeHints {
+                    min_width: 1200,
+                    min_height: 0,
+                    max_width: 0,
+                    max_height: 0,
+                },
+            },
+        );
+        let _ = reduce(&mut state, Action::ResizeFocused { dx: 64.0, dy: 0.0 });
+        let _ = reduce(&mut state, Action::ResizeFocused { dx: -64.0, dy: 0.0 });
+        let _ = reduce(&mut state, Action::ResizeMaster { delta: 0.15 });
     }
 }

@@ -4001,3 +4001,157 @@ fn focus_cycle_with_mixed_tiled_floating_and_fullscreen_in_scroll() {
     assert!(win(&two_fs, 1).fullscreen && win(&two_fs, 2).fullscreen);
     assert!(pose(&two_fs, 1).z_index > pose(&two_fs, 2).z_index);
 }
+
+#[test]
+fn scroll_resize_respects_window_min_and_max_size_hints() {
+    use kylver_core::{ResizeEdges, WindowSizeHints};
+
+    let (mut state, mut reg) = new_scroll_harness(1600, 900);
+    add_win(&mut state, &mut reg, 1);
+    add_win(&mut state, &mut reg, 2);
+
+    // Give W2 outer min_width = 704 and max_width = 904.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetWindowSizeHints {
+            id: WindowId(2),
+            hints: WindowSizeHints {
+                min_width: 704,
+                min_height: 604,
+                max_width: 904,
+                max_height: 0,
+            },
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+
+    // Repeated ResizeFocused { dx: -64 } stops cleanly at 704 without accumulation.
+    for _ in 0..10 {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ResizeFocused { dx: -64.0, dy: 0.0 },
+            Some(&mut reg),
+        );
+        assert!(
+            pose(&state, 2).rect.width >= 704.0,
+            "scroll column must not shrink below min_width 704 (got {})",
+            pose(&state, 2).rect.width
+        );
+    }
+    assert_eq!(pose(&state, 2).rect.width, 704.0);
+
+    // Reversing immediately widens on the first step (no dead-zone accumulation).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ResizeFocused { dx: 64.0, dy: 0.0 },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 2).rect.width, 768.0);
+
+    // Growing past max_width stops cleanly at 904.
+    for _ in 0..10 {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ResizeFocused { dx: 64.0, dy: 0.0 },
+            Some(&mut reg),
+        );
+        assert!(
+            pose(&state, 2).rect.width <= 904.0,
+            "scroll column must not exceed max_width 904 (got {})",
+            pose(&state, 2).rect.width
+        );
+    }
+    assert_eq!(pose(&state, 2).rect.width, 904.0);
+
+    // Interactive drag resize also clamps to [704, 904].
+    let r = pose(&state, 2).rect;
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::BeginResize {
+            window: WindowId(2),
+            pointer: (r.x + r.width, r.y + r.height * 0.5),
+            edges: Some(ResizeEdges {
+                left: false,
+                right: true,
+                top: false,
+                bottom: false,
+            }),
+        },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (r.x + r.width - 500.0, r.y + r.height * 0.5),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 2).rect.width, 704.0);
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (r.x + r.width + 500.0, r.y + r.height * 0.5),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 2).rect.width, 904.0);
+    let _ = reduce_with_layout(&mut state, Action::EndGrab, Some(&mut reg));
+
+    // Stack W2 into W1's column and verify vertical min_height clamping on both windows.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::LayoutCommand {
+            command: "consume_or_expel_left".to_owned(),
+            args: BTreeMap::new(),
+        },
+        Some(&mut reg),
+    );
+    // W2 (stacked lower window) has min_height = 604; shrinking W2 vertically must stop >= 604.
+    for _ in 0..8 {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ResizeFocused { dx: 0.0, dy: -64.0 },
+            Some(&mut reg),
+        );
+        assert!(
+            pose(&state, 2).rect.height >= 604.0,
+            "stacked scroll window must not shrink below min_height 604 (got {})",
+            pose(&state, 2).rect.height
+        );
+    }
+    // Growing upper window W1 vertically must also not push W2 below min_height = 604.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    for _ in 0..8 {
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ResizeFocused { dx: 0.0, dy: 64.0 },
+            Some(&mut reg),
+        );
+        assert!(
+            pose(&state, 2).rect.height >= 604.0,
+            "growing sibling must not shrink stacked window below min_height 604 (got {})",
+            pose(&state, 2).rect.height
+        );
+    }
+
+    // Min width exceeding viewport width must clamp cleanly to viewport without panicking.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetWindowSizeHints {
+            id: WindowId(1),
+            hints: WindowSizeHints {
+                min_width: 3000,
+                min_height: 0,
+                max_width: 0,
+                max_height: 0,
+            },
+        },
+        Some(&mut reg),
+    );
+    assert!(pose(&state, 1).rect.width <= 1600.0);
+}
