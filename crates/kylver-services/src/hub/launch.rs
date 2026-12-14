@@ -1,0 +1,191 @@
+use std::collections::BTreeMap;
+
+use super::{ServiceHub, ServiceHubInner, ServiceSlice, snapshots};
+use crate::{
+    CommandHistoryStore, LauncherSnapshot, OpenWindowEntry, PinStore, ServiceError,
+    ThemePaletteSummary, scan_path_executables_from,
+};
+
+impl ServiceHubInner {
+    pub(super) fn refresh_launcher(&self) {
+        let max_recent = self.snapshot().config.launcher.max_recent;
+        let theme_entries = self.theme.available_theme_palettes();
+        let theme_names: Vec<String> = theme_entries.iter().map(|(slug, _)| slug.clone()).collect();
+        let theme_palettes: BTreeMap<String, ThemePaletteSummary> =
+            theme_entries.into_iter().collect();
+        let disk_command_history = self
+            .paths
+            .command_history
+            .as_deref()
+            .map(CommandHistoryStore::load_from_path);
+        let path_executables = scan_path_executables_from(&self.paths.path_dirs);
+        let mut next = LauncherSnapshot::load_from_with_themes(
+            &self.paths.app_dirs,
+            self.paths.pins.as_deref(),
+            self.paths.recent_xbel.as_deref(),
+            max_recent,
+            &[],
+            Some(&self.icon_cache),
+            &theme_names,
+        )
+        .with_theme_palettes(theme_palettes)
+        .with_command_runner_data(
+            disk_command_history.clone().unwrap_or_default(),
+            path_executables,
+        );
+        self.mutate_slice(ServiceSlice::Launcher, |snap| {
+            // Sync open_windows from the live compositor snapshot under the write lock so
+            // concurrent compositor updates during disk scanning are never clobbered.
+            next.open_windows = snap
+                .compositor
+                .visible_windows()
+                .into_iter()
+                .map(OpenWindowEntry::from)
+                .collect();
+            if disk_command_history.is_none() {
+                next.command_history = snap.launcher.command_history.clone();
+            }
+            snapshots::replace_changed(&mut snap.launcher, next)
+        });
+    }
+}
+
+impl ServiceHub {
+    /// Rescans desktop applications, `pins.toml`, and `recently-used.xbel`, waking
+    /// [`ServiceSlice::Launcher`] subscribers if anything changed.
+    pub fn refresh_launcher(&self) {
+        self.inner.refresh_launcher();
+    }
+
+    /// Replaces the in-memory [`LauncherSnapshot`] directly (ideal for deterministic offline
+    /// previews and tests) and wakes [`ServiceSlice::Launcher`] subscribers.
+    pub fn set_launcher_snapshot(&self, launcher: LauncherSnapshot) {
+        self.inner
+            .set_slice(ServiceSlice::Launcher, |snap| &mut snap.launcher, launcher);
+    }
+
+    /// Pins `item_id`, persists `pins.toml` when a pins path is configured, and wakes
+    /// [`ServiceSlice::Launcher`] subscribers.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if saving `pins.toml` fails.
+    pub fn pin_item(&self, item_id: &str) -> Result<bool, ServiceError> {
+        self.update_pins(|pins| pins.pin(item_id))
+    }
+
+    /// Unpins `item_id`, persists `pins.toml` when a pins path is configured, and wakes
+    /// [`ServiceSlice::Launcher`] subscribers.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if saving `pins.toml` fails.
+    pub fn unpin_item(&self, item_id: &str) -> Result<bool, ServiceError> {
+        self.update_pins(|pins| pins.unpin(item_id))
+    }
+
+    fn update_pins(
+        &self,
+        update: impl FnOnce(&mut PinStore) -> bool,
+    ) -> Result<bool, ServiceError> {
+        let mut changed = false;
+        let mut store_to_save = None;
+        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
+            if update(&mut snap.launcher.pins) {
+                changed = true;
+                store_to_save = Some(snap.launcher.pins.clone());
+                true
+            } else {
+                false
+            }
+        });
+        if let (Some(store), Some(path)) = (store_to_save, self.inner.paths.pins.as_deref()) {
+            store.save(path)?;
+        }
+        Ok(changed)
+    }
+
+    /// Toggles pin state for `item_id`, persists `pins.toml` when configured, and returns whether
+    /// `item_id` is now pinned. Invalid IDs (empty or `"root"`) are ignored as no-ops.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if saving `pins.toml` fails.
+    pub fn toggle_pin(&self, item_id: &str) -> Result<bool, ServiceError> {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() || trimmed == "root" {
+            return Ok(false);
+        }
+        let mut now_pinned = false;
+
+        self.update_pins(|pins| {
+            let before = pins.is_pinned(trimmed);
+            now_pinned = pins.toggle(trimmed);
+            now_pinned != before
+        })?;
+        Ok(now_pinned)
+    }
+
+    /// Records a command executed via the `>` command runner into
+    /// [`LauncherSnapshot::command_history`], wakes [`ServiceSlice::Launcher`] subscribers, and
+    /// persists `command-history.json` atomically when a path is configured (remaining purely
+    /// in-memory in [`ServiceHub::offline`] mode).
+    ///
+    /// Returns `Ok(false)` without mutating or writing when `command` is empty after trimming.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if persisting `command-history.json` fails.
+    pub fn record_command_history(
+        &self,
+        command: &str,
+        terminal: bool,
+    ) -> Result<bool, ServiceError> {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut recorded = false;
+        let mut store_to_save = None;
+        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
+            if snap
+                .launcher
+                .command_history
+                .record(command, terminal, now_unix)
+            {
+                recorded = true;
+                store_to_save = Some(snap.launcher.command_history.clone());
+                true
+            } else {
+                false
+            }
+        });
+        if let (Some(store), Some(path)) =
+            (store_to_save, self.inner.paths.command_history.as_deref())
+        {
+            store.save_to_path(path)?;
+        }
+        Ok(recorded)
+    }
+
+    /// Clears all entries from [`LauncherSnapshot::command_history`], wakes
+    /// [`ServiceSlice::Launcher`] subscribers if any entries were removed, and persists the empty
+    /// store to `command-history.json` when a path is configured (remaining purely in-memory in
+    /// [`ServiceHub::offline`] mode).
+    ///
+    /// Returns the number of cleared entries.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if persisting `command-history.json` fails.
+    pub fn clear_command_history(&self) -> Result<usize, ServiceError> {
+        let mut removed = 0;
+        let mut store_to_save = None;
+        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
+            removed = snap.launcher.command_history.len();
+            snap.launcher.command_history.clear();
+            store_to_save = Some(snap.launcher.command_history.clone());
+            removed > 0
+        });
+        if let (Some(store), Some(path)) =
+            (store_to_save, self.inner.paths.command_history.as_deref())
+        {
+            store.save_to_path(path)?;
+        }
+        Ok(removed)
+    }
+}
