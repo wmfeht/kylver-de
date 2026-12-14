@@ -7895,6 +7895,21 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
             .collect()
     };
 
+    let active_tiled_move_ws: Option<u32> = if let Some(ActiveGrab::Move {
+        window,
+        was_floating: false,
+        ..
+    }) = &state.active_grab
+    {
+        state
+            .windows
+            .get(window)
+            .filter(|w| !w.stashed && !w.floating)
+            .map(|w| w.workspace)
+    } else {
+        None
+    };
+
     let preview_swap: Option<(u32, WindowId, WindowId)> = if !state.drag_plugin_handled
         && let Some(ActiveGrab::Move {
             window,
@@ -7935,6 +7950,7 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
         } else {
             false
         };
+        let preserve_tiled_rect = is_preview_ws || active_tiled_move_ws == Some(ws);
         let computed_poses = if let Some(engine) = layout.as_deref_mut() {
             match engine.compute(&input) {
                 Ok(poses) => poses,
@@ -7996,7 +8012,7 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
                     }
                     win.desired_pose = pose;
                 } else {
-                    if !is_preview_ws {
+                    if !preserve_tiled_rect {
                         win.tiled_rect = pose.rect;
                     }
                     if win.maximized && !win.fullscreen {
@@ -8104,11 +8120,17 @@ fn apply_active_move_pose(state: &mut CompositorState) {
         start_pointer,
         start_rect,
         current_pointer,
+        was_floating,
         ..
     }) = state.active_grab.as_ref()
     else {
         return;
     };
+
+    let is_floating_ws = state
+        .windows
+        .get(&window)
+        .is_some_and(|w| state.is_workspace_floating_layout(w.workspace));
 
     if let Some(win) = state.windows.get_mut(&window)
         && !win.fullscreen
@@ -8123,16 +8145,27 @@ fn apply_active_move_pose(state: &mut CompositorState) {
         );
         win.desired_pose.z_index = DRAG_ACTIVE_Z;
         win.desired_pose.opacity = 0.94;
+        win.desired_pose.hidden = false;
+        win.desired_pose.tab_strip = None;
+        if win.desired_pose.decorations == DecorationStyle::None {
+            win.desired_pose.decorations = if was_floating || win.floating || is_floating_ws {
+                DecorationStyle::FloatingTitlebar
+            } else {
+                DecorationStyle::TilingBorder
+            };
+        }
     }
 }
 
 fn toggle_window_floating(state: &mut CompositorState, id: WindowId) -> Option<(u32, bool)> {
-    let ws = state.windows.get(&id)?.workspace;
+    let ws = state
+        .windows
+        .get(&id)
+        .filter(|w| !w.stashed)
+        .map(|w| w.workspace)?;
+    clear_grab_references_for_window(state, id);
     let usable = state.usable_rect_for_workspace(ws);
     let win = state.windows.get_mut(&id)?;
-    if win.stashed {
-        return None;
-    }
     win.floating = !win.floating;
     if win.floating {
         if win.maximized {
@@ -17761,5 +17794,77 @@ mod tests {
             "ActiveGrab::Resize MUST still emit ConfigureWindow live during UpdateGrab"
         );
         let _ = reduce(&mut state, Action::EndGrab);
+    }
+
+    #[test]
+    fn toggling_floating_mid_drag_clears_active_grab_and_reverts_live_preview() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let r1_orig = state.window(w1).expect("w1").desired_pose.rect;
+        let r2_orig = state.window(w2).expect("w2").desired_pose.rect;
+
+        // 1. Toggle floating on the actively grabbed window mid-drag -> clears grab cleanly.
+        let _ = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w2,
+                pointer: (r2_orig.x + 50.0, r2_orig.y + 50.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (r1_orig.x + 100.0, r1_orig.y + 100.0),
+            },
+        );
+        assert_eq!(state.window(w1).expect("w1").desired_pose.rect, r2_orig);
+
+        let _ = reduce(&mut state, Action::ToggleFloating { id: w2 });
+        assert!(
+            state.active_grab().is_none(),
+            "toggling floating on the grabbed window must clear active_grab"
+        );
+        assert_eq!(state.drop_preview(), None);
+        assert!(state.window(w2).expect("w2").floating);
+        let float_rect = state.window(w2).expect("w2").desired_pose.rect;
+        // Subsequent UpdateGrab must be a no-op (no stale grab movement!).
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (1600.0, 900.0),
+            },
+        );
+        assert_eq!(state.window(w2).expect("w2").desired_pose.rect, float_rect);
+
+        // 2. Re-tile w2, drag w2 onto w1, then toggle floating on the hovered target w1 ->
+        //    clears hovered_target cleanly while keeping state consistent.
+        let _ = reduce(&mut state, Action::ToggleFloating { id: w2 });
+        let r1_tiled = state.window(w1).expect("w1").desired_pose.rect;
+        let r2_tiled = state.window(w2).expect("w2").desired_pose.rect;
+        let _ = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w2,
+                pointer: (r2_tiled.x + 50.0, r2_tiled.y + 50.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (r1_tiled.x + 100.0, r1_tiled.y + 100.0),
+            },
+        );
+        assert_eq!(state.active_drop_target(), Some(w1));
+        let _ = reduce(&mut state, Action::ToggleFloating { id: w1 });
+        assert_eq!(
+            state.active_drop_target(),
+            None,
+            "toggling floating on hovered_target must clear hovered_target"
+        );
+        assert!(state.window(w1).expect("w1").floating);
+        let _ = reduce(&mut state, Action::CancelGrab);
     }
 }

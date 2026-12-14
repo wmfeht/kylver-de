@@ -2330,6 +2330,9 @@ function ScrollLayout.on_event(
 		return state, { handled = true }
 
 	elseif event.type == "window_floating_changed" then
+		if state.active_drag ~= nil and state.active_drag.window == event.id then
+			state.active_drag = nil
+		end
 		local win_map = build_window_map(ctx)
 		if event.floating then
 			local col_idx, win_idx = find_window(state, event.id)
@@ -3299,8 +3302,30 @@ function ScrollLayout.compute(ctx: LayoutContext, state_opt: ScrollWorkspaceStat
 				local sw = col.windows[j]
 				local is_active = (j == col.active_window_idx)
 				local is_focused = (sw.id == ctx_focus)
+				local is_dragged_move = active_drag ~= nil
+					and active_drag.kind == "move"
+					and sw.id == active_drag.window
 
-				if is_active and sw.maximized_to_edges then
+				if is_dragged_move then
+					-- Keep the actively dragged window visible with tiling border decorations even
+					-- when previewing a drop into a tabbed column as an inactive background tab.
+					poses[sw.id] = {
+						rect = {
+							x = col_x,
+							y = vp.y0,
+							width = col_w,
+							height = vp.h,
+						},
+						scale = 1.0,
+						anchor = { x = 0.5, y = 0.5 },
+						rotation = 0.0,
+						z_index = if is_focused then 10 else 0,
+						opacity = 1.0,
+						decorations = "tiling_border",
+						hidden = false,
+						hover_focusable = false,
+					}
+				elseif is_active and sw.maximized_to_edges then
 					poses[sw.id] = {
 						rect = {
 							x = 0,

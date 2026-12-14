@@ -4321,4 +4321,97 @@ fn live_move_preview_shifts_columns_stacks_freezes_hit_test_and_reverts_on_cance
         .overview_order(1, &state.layout_input_for_workspace(1))
         .expect("overview order after cancel");
     assert_eq!(post_cancel_order, vec![WindowId(1), WindowId(2)]);
+
+    // 5. Verify tiled_rect is preserved during scroll live preview, hovering over a tabbed column
+    //    keeps the dragged window visible with TilingBorder decorations, and toggling floating
+    //    mid-drag cleanly clears both core active_grab and scroll active_drag.
+    let w1_tiled_before = state.window(WindowId(1)).expect("w1").tiled_rect;
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    cmd0(&mut state, &mut reg, "toggle_column_tabbed_display");
+    let col1_rect = pose(&state, 1).rect;
+    let col2_rect = pose(&state, 2).rect;
+
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::BeginMove {
+            window: WindowId(2),
+            pointer: (col2_rect.x + 80.0, col2_rect.y + 200.0),
+        },
+        Some(&mut reg),
+    );
+    // Hover over the center of tabbed column 1 (resolves to drop_target.kind == "tab").
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (
+                col1_rect.x + col1_rect.width * 0.5,
+                col1_rect.y + col1_rect.height * 0.5,
+            ),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(
+        state.window(WindowId(1)).expect("w1").tiled_rect,
+        w1_tiled_before,
+        "scroll live preview must not overwrite win.tiled_rect with transient preview poses"
+    );
+    let dragged_pose = pose(&state, 2);
+    assert!(
+        !dragged_pose.hidden,
+        "dragged window must stay visible when hovering over a tabbed column"
+    );
+    assert_eq!(
+        dragged_pose.decorations,
+        DecorationStyle::TilingBorder,
+        "dragged window must retain TilingBorder decorations when hovering over a tabbed column"
+    );
+    assert!(
+        dragged_pose.tab_strip.is_none(),
+        "dragged window must not carry a tab_strip while floating under the cursor"
+    );
+    let col1_preview_pose = pose(&state, 1);
+    assert!(
+        !col1_preview_pose.hidden,
+        "hovered tabbed column's existing active tab must remain visible during preview"
+    );
+    assert_eq!(col1_preview_pose.decorations, DecorationStyle::TabStrip);
+    assert_eq!(
+        col1_preview_pose
+            .tab_strip
+            .as_ref()
+            .expect("hovered tabbed column must show preview tab_strip")
+            .tabs
+            .len(),
+        2
+    );
+
+    // Toggle floating on the dragged window mid-drag -> clears grab and scroll active_drag cleanly.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    assert!(
+        state.active_grab().is_none(),
+        "toggling floating mid-drag in scroll must clear core active_grab"
+    );
+    assert!(state.window(WindowId(2)).expect("w2").floating);
+    let w2_float_rect = pose(&state, 2).rect;
+    // Subsequent UpdateGrab must be ignored and col 1 must no longer show a 2-tab preview!
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::UpdateGrab {
+            pointer: (100.0, 100.0),
+        },
+        Some(&mut reg),
+    );
+    assert_eq!(pose(&state, 2).rect, w2_float_rect);
+    assert!(
+        pose(&state, 1).tab_strip.is_none(),
+        "clearing scroll active_drag on mid-drag float toggle must revert tabbed preview"
+    );
 }
