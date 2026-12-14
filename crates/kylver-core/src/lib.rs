@@ -1800,10 +1800,12 @@ pub enum Action {
         args: BTreeMap<String, LayoutValue>,
     },
     /// Move keyboard focus in a cardinal spatial direction (forwarded to the active layout plugin,
-    /// falling back to `FocusPrev`/`FocusNext` for stateless layouts).
+    /// falling back to spatial neighbor lookup by window geometry within the focused layer when
+    /// unhandled).
     FocusDirection(Direction),
     /// Move the focused window or container in a cardinal spatial direction (forwarded to the
-    /// active layout plugin, falling back to swapping tiled neighbors for stateless layouts).
+    /// active layout plugin, falling back to swapping the focused tiled window with its spatial
+    /// tiled neighbor in `dir` when unhandled).
     MoveDirection(Direction),
     /// Forward a multi-finger touchpad swipe gesture to the active layout plugin.
     LayoutGesture {
@@ -2659,30 +2661,8 @@ pub fn reduce_with_layout(
                 &mut effects,
                 &mut layout_dirty,
             );
-            if !handled && let Some(focused) = state.focused {
-                let tiled: Vec<WindowId> = state
-                    .layout_input()
-                    .windows
-                    .into_iter()
-                    .filter(|w| !w.floating)
-                    .map(|w| w.id)
-                    .collect();
-                if let Some(idx) = tiled.iter().position(|id| *id == focused) {
-                    let target = match dir {
-                        Direction::Left | Direction::Up => idx.checked_sub(1),
-                        Direction::Right | Direction::Down => {
-                            if idx + 1 < tiled.len() {
-                                Some(idx + 1)
-                            } else {
-                                None
-                            }
-                        }
-                    };
-                    if let Some(target_idx) = target {
-                        swap_window_order(&mut state.order, focused, tiled[target_idx]);
-                        layout_dirty = true;
-                    }
-                }
+            if !handled && move_direction_fallback(state, dir) {
+                layout_dirty = true;
             }
         }
         Action::LayoutCommand { command, args } => {
@@ -4092,51 +4072,59 @@ fn find_window_in_direction(state: &CompositorState, dir: Direction) -> Option<W
         let Some((ox, oy)) = rect_center(other_rect) else {
             continue;
         };
-        let (primary, cross, primary_sep, cross_sep) = match dir {
+        let (primary, cross, primary_sep, cross_overlap, cross_center_to_span) = match dir {
             Direction::Left => (
                 cx - ox,
                 (oy - cy).abs(),
                 cur_rect.x - (other_rect.x + other_rect.width),
-                (other_rect.y - (cur_rect.y + cur_rect.height))
-                    .max(cur_rect.y - (other_rect.y + other_rect.height))
+                (cur_rect.y + cur_rect.height).min(other_rect.y + other_rect.height)
+                    - cur_rect.y.max(other_rect.y),
+                (other_rect.y - cy)
+                    .max(cy - (other_rect.y + other_rect.height))
                     .max(0.0),
             ),
             Direction::Right => (
                 ox - cx,
                 (oy - cy).abs(),
                 other_rect.x - (cur_rect.x + cur_rect.width),
-                (other_rect.y - (cur_rect.y + cur_rect.height))
-                    .max(cur_rect.y - (other_rect.y + other_rect.height))
+                (cur_rect.y + cur_rect.height).min(other_rect.y + other_rect.height)
+                    - cur_rect.y.max(other_rect.y),
+                (other_rect.y - cy)
+                    .max(cy - (other_rect.y + other_rect.height))
                     .max(0.0),
             ),
             Direction::Up => (
                 cy - oy,
                 (ox - cx).abs(),
                 cur_rect.y - (other_rect.y + other_rect.height),
-                (other_rect.x - (cur_rect.x + cur_rect.width))
-                    .max(cur_rect.x - (other_rect.x + other_rect.width))
+                (cur_rect.x + cur_rect.width).min(other_rect.x + other_rect.width)
+                    - cur_rect.x.max(other_rect.x),
+                (other_rect.x - cx)
+                    .max(cx - (other_rect.x + other_rect.width))
                     .max(0.0),
             ),
             Direction::Down => (
                 oy - cy,
                 (ox - cx).abs(),
                 other_rect.y - (cur_rect.y + cur_rect.height),
-                (other_rect.x - (cur_rect.x + cur_rect.width))
-                    .max(cur_rect.x - (other_rect.x + other_rect.width))
+                (cur_rect.x + cur_rect.width).min(other_rect.x + other_rect.width)
+                    - cur_rect.x.max(other_rect.x),
+                (other_rect.x - cx)
+                    .max(cx - (other_rect.x + other_rect.width))
                     .max(0.0),
             ),
         };
         if primary <= 0.0 {
             continue;
         }
+        let off_axis = cross_overlap <= 0.0;
         // Accept candidates past the focused window's facing edge in `dir`, or overlapping
         // windows whose center displacement is predominantly along `dir`.
-        if primary_sep < -1.0 && (cross_sep > 0.0 || primary < cross) {
+        if primary_sep < -1.0 && (off_axis || primary < cross) {
             continue;
         }
 
-        let off_axis = cross_sep > 0.0;
-        let primary_score = primary_sep.max(0.0) + cross * 2.0;
+        let primary_score = primary_sep.max(0.0) + cross_center_to_span * 2.0;
         let center_score = primary + cross * 2.0;
         let is_better = match best {
             None => true,
@@ -4174,6 +4162,33 @@ fn focus_direction_fallback(state: &mut CompositorState, dir: Direction) {
         Direction::Left | Direction::Up => focus_cycle(state, false),
         Direction::Right | Direction::Down => focus_cycle(state, true),
     }
+}
+
+fn move_direction_fallback(state: &mut CompositorState, dir: Direction) -> bool {
+    let ws = state.active_workspace;
+    if state.is_workspace_floating_layout(ws) {
+        return false;
+    }
+    let Some(focused) = state.focused else {
+        return false;
+    };
+    let Some(cur) = state.windows.get(&focused) else {
+        return false;
+    };
+    if cur.workspace != ws || cur.floating || cur.desired_pose.hidden {
+        return false;
+    }
+    let Some(target) = find_window_in_direction(state, dir) else {
+        return false;
+    };
+    let Some(target_win) = state.windows.get(&target) else {
+        return false;
+    };
+    if target_win.workspace != ws || target_win.floating || target_win.desired_pose.hidden {
+        return false;
+    }
+    swap_window_order(&mut state.order, focused, target);
+    true
 }
 
 fn dispatch_layout_event(
@@ -10997,6 +11012,176 @@ mod tests {
         // Left from w3 returns to w1.
         let _ = reduce(&mut state, Action::FocusDirection(Direction::Left));
         assert_eq!(state.focused_window(), Some(w1));
+    }
+
+    #[test]
+    fn move_direction_fallback_swaps_spatial_tiled_neighbor_and_respects_boundaries() {
+        // Issue #126: 1920x1080 default master layout produces:
+        // w1: (12, 12, 1037, 1056) left
+        // w2: (1059, 12, 849, 523) top-right
+        // w3: (1059, 545, 849, 523) bottom-right
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        for id in [w1, w2, w3] {
+            let _ = reduce(&mut state, Action::WindowAdded { id });
+        }
+        let left_rect = Rect::new(12.0, 12.0, 1037.0, 1056.0);
+        let top_right_rect = Rect::new(1059.0, 12.0, 849.0, 523.0);
+        let bottom_right_rect = Rect::new(1059.0, 545.0, 849.0, 523.0);
+        assert_eq!(state.window(w1).expect("w1").desired_pose.rect, left_rect);
+        assert_eq!(
+            state.window(w2).expect("w2").desired_pose.rect,
+            top_right_rect
+        );
+        assert_eq!(
+            state.window(w3).expect("w3").desired_pose.rect,
+            bottom_right_rect
+        );
+
+        // MoveDirection(Left) from bottom-right w3 swaps with left w1 (NOT top-right w2).
+        assert_eq!(state.focused_window(), Some(w3));
+        let _ = reduce(&mut state, Action::MoveDirection(Direction::Left));
+        assert_eq!(state.focused_window(), Some(w3));
+        assert_eq!(state.active_workspace_window_order(), vec![w3, w2, w1]);
+        assert_eq!(state.window(w3).expect("w3").desired_pose.rect, left_rect);
+        assert_eq!(
+            state.window(w2).expect("w2").desired_pose.rect,
+            top_right_rect
+        );
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.rect,
+            bottom_right_rect
+        );
+
+        // Nothing exists below, above, or left of master slot w3 -> no-ops.
+        for dir in [Direction::Down, Direction::Up, Direction::Left] {
+            let _ = reduce(&mut state, Action::MoveDirection(dir));
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w3, w2, w1],
+                "MoveDirection({dir:?}) from master slot must be a no-op"
+            );
+        }
+
+        // MoveDirection(Up) from bottom-right w1 swaps with top-right w2; repeating Up or Right
+        // from top-right is a no-op.
+        let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+        let _ = reduce(&mut state, Action::MoveDirection(Direction::Up));
+        assert_eq!(state.active_workspace_window_order(), vec![w3, w1, w2]);
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.rect,
+            top_right_rect
+        );
+        assert_eq!(
+            state.window(w2).expect("w2").desired_pose.rect,
+            bottom_right_rect
+        );
+        for dir in [Direction::Up, Direction::Right] {
+            let _ = reduce(&mut state, Action::MoveDirection(dir));
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w3, w1, w2],
+                "MoveDirection({dir:?}) from top-right slot must be a no-op"
+            );
+        }
+
+        // Hidden tiled neighbor is skipped by MoveDirection.
+        state.windows.get_mut(&w3).expect("w3").desired_pose.hidden = true;
+        let _ = reduce(&mut state, Action::MoveDirection(Direction::Left));
+        assert_eq!(state.active_workspace_window_order(), vec![w3, w1, w2]);
+        state.windows.get_mut(&w3).expect("w3").desired_pose.hidden = false;
+
+        // Floating window MoveDirection is a no-op and never mutates tiled order.
+        let f1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: f1 });
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: f1,
+                rect: Rect::new(400.0, 200.0, 500.0, 400.0),
+            },
+        );
+        let order_before_float_move = state.active_workspace_window_order();
+        for dir in [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ] {
+            let _ = reduce(&mut state, Action::MoveDirection(dir));
+            assert_eq!(
+                state.active_workspace_window_order(),
+                order_before_float_move
+            );
+            assert_eq!(
+                state.window(f1).expect("f1").desired_pose.rect,
+                Rect::new(400.0, 200.0, 500.0, 400.0)
+            );
+        }
+
+        // Floating layout workspace treats MoveDirection as a no-op even for unpinned windows.
+        let mut float_state = CompositorState::new(Size::new(1920, 1080));
+        let _ = reduce(
+            &mut float_state,
+            Action::SetAvailableLayouts {
+                layouts: vec!["kylver.floating".to_owned()],
+                default_layout: "kylver.floating".to_owned(),
+            },
+        );
+        let fw1 = float_state.allocate_window_id();
+        let fw2 = float_state.allocate_window_id();
+        let _ = reduce(&mut float_state, Action::WindowAdded { id: fw1 });
+        let _ = reduce(&mut float_state, Action::WindowAdded { id: fw2 });
+        float_state
+            .windows
+            .get_mut(&fw1)
+            .expect("fw1")
+            .desired_pose
+            .rect = Rect::new(100.0, 100.0, 400.0, 300.0);
+        float_state
+            .windows
+            .get_mut(&fw2)
+            .expect("fw2")
+            .desired_pose
+            .rect = Rect::new(700.0, 100.0, 400.0, 300.0);
+        let _ = reduce(&mut float_state, Action::FocusWindow { id: fw2 });
+        let _ = reduce(&mut float_state, Action::MoveDirection(Direction::Left));
+        assert_eq!(float_state.active_workspace_window_order(), vec![fw1, fw2]);
+    }
+
+    #[test]
+    fn find_window_in_direction_handles_zero_gap_edges_and_tall_adjacent_windows() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        for id in [w1, w2, w3] {
+            let _ = reduce(&mut state, Action::WindowAdded { id });
+        }
+
+        // Zero-gap touching edge: narrow tall w1 (x=0..200, y=0..1080) touching small bottom-right
+        // w2 (x=200..400, y=900..1080). Down from w1 must NOT jump sideways across the shared edge.
+        state.windows.get_mut(&w1).expect("w1").desired_pose.rect =
+            Rect::new(0.0, 0.0, 200.0, 1080.0);
+        state.windows.get_mut(&w2).expect("w2").desired_pose.rect =
+            Rect::new(200.0, 900.0, 200.0, 180.0);
+        state.windows.get_mut(&w3).expect("w3").desired_pose.hidden = true;
+        state.focused = Some(w1);
+        assert_eq!(find_window_in_direction(&state, Direction::Down), None);
+
+        // Tall adjacent w2 immediately left of small bottom w3, with same-row w1 behind w2:
+        // Left from w3 must select immediately adjacent w2, never skipping over it to w1.
+        state.windows.get_mut(&w3).expect("w3").desired_pose.hidden = false;
+        state.windows.get_mut(&w1).expect("w1").desired_pose.rect =
+            Rect::new(12.0, 900.0, 1032.0, 168.0);
+        state.windows.get_mut(&w2).expect("w2").desired_pose.rect =
+            Rect::new(1054.0, 12.0, 200.0, 1056.0);
+        state.windows.get_mut(&w3).expect("w3").desired_pose.rect =
+            Rect::new(1264.0, 900.0, 644.0, 168.0);
+        state.focused = Some(w3);
+        assert_eq!(find_window_in_direction(&state, Direction::Left), Some(w2));
     }
 
     #[test]
