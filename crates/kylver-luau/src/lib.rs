@@ -3648,4 +3648,226 @@ return M
             ]
         );
     }
+
+    #[test]
+    fn bundled_layouts_fullscreen_focus_cycling_direction_and_new_windows_exit_fullscreen() {
+        use kylver_core::{Action, CompositorState, Direction, Effect, Size, reduce_with_layout};
+
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        for layout_id in [
+            DEFAULT_MASTER_LAYOUT_ID,
+            DEFAULT_DWINDLE_LAYOUT_ID,
+            DEFAULT_SCROLL_LAYOUT_ID,
+        ] {
+            let mut reg = LayoutPluginRegistry::discover(vec![layouts_root.clone()], None);
+            let available = reg.ordered_layout_ids();
+            let mut state = CompositorState::new(Size::new(1280, 720));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: available,
+                    default_layout: layout_id.to_owned(),
+                },
+                Some(&mut reg),
+            );
+
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut reg));
+            }
+
+            // Issue #79: SetFullscreen{3, true} -> FocusNext twice must exit fullscreen so w1/w2
+            // never receive keyboard focus while hidden behind w3.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetFullscreen {
+                    id: w3,
+                    fullscreen: true,
+                },
+                Some(&mut reg),
+            );
+            assert!(state.window(w3).expect("w3").fullscreen, "{layout_id}");
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+
+            let next1_fx = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+            assert_eq!(state.focused_window(), Some(w1), "{layout_id}");
+            assert!(
+                !state.window(w3).expect("w3").fullscreen,
+                "{layout_id}: FocusNext must exit fullscreen on w3"
+            );
+            assert!(
+                next1_fx.iter().any(|e| matches!(
+                    e,
+                    Effect::ConfigureWindow {
+                        id,
+                        fullscreen: false,
+                        ..
+                    } if *id == w3
+                )),
+                "{layout_id}: FocusNext must emit ConfigureWindow(fullscreen=false) for w3"
+            );
+            let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+            assert_eq!(state.focused_window(), Some(w2), "{layout_id}");
+            assert!(!state.has_active_fullscreen(), "{layout_id}");
+
+            // FocusDirection(Left) from fullscreen w3 must exit fullscreen in master, dwindle, and scroll.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetFullscreen {
+                    id: w3,
+                    fullscreen: true,
+                },
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Left),
+                Some(&mut reg),
+            );
+            assert_ne!(
+                state.focused_window(),
+                Some(w3),
+                "{layout_id}: FocusDirection(Left) from w3 should move focus"
+            );
+            assert!(
+                !state.window(w3).expect("w3").fullscreen,
+                "{layout_id}: FocusDirection must exit fullscreen on w3"
+            );
+
+            // WindowAdded{4} during fullscreen must exit fullscreen so w4 is visible both tiled and floating.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetFullscreen {
+                    id: w3,
+                    fullscreen: true,
+                },
+                Some(&mut reg),
+            );
+            let w4 = state.allocate_window_id();
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: w4 }, Some(&mut reg));
+            assert_eq!(state.focused_window(), Some(w4), "{layout_id}");
+            assert!(
+                !state.window(w3).expect("w3").fullscreen,
+                "{layout_id}: WindowAdded must exit fullscreen on w3"
+            );
+
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::ToggleFloating { id: w4 },
+                Some(&mut reg),
+            );
+            assert!(state.window(w4).expect("w4").floating, "{layout_id}");
+            assert_eq!(
+                state.windows_back_to_front().last().map(|w| w.id),
+                Some(w4),
+                "{layout_id}: floated w4 must stack on top"
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_layouts_two_fullscreen_windows_stacking_follows_focus() {
+        use kylver_core::{Action, CompositorState, Direction, Size, reduce_with_layout};
+
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        for layout_id in [
+            DEFAULT_MASTER_LAYOUT_ID,
+            DEFAULT_DWINDLE_LAYOUT_ID,
+            DEFAULT_SCROLL_LAYOUT_ID,
+        ] {
+            let mut reg = LayoutPluginRegistry::discover(vec![layouts_root.clone()], None);
+            let available = reg.ordered_layout_ids();
+            let mut state = CompositorState::new(Size::new(1280, 720));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: available,
+                    default_layout: layout_id.to_owned(),
+                },
+                Some(&mut reg),
+            );
+
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: w1 }, Some(&mut reg));
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: w2 }, Some(&mut reg));
+
+            // Issue #90: SetFullscreen{1, true}, SetFullscreen{2, true}, FocusWindow{1},
+            // FocusNext, FocusDirection(Left) across all three bundled layouts.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetFullscreen {
+                    id: w1,
+                    fullscreen: true,
+                },
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetFullscreen {
+                    id: w2,
+                    fullscreen: true,
+                },
+                Some(&mut reg),
+            );
+            assert!(state.window(w1).expect("w1").fullscreen, "{layout_id}");
+            assert!(state.window(w2).expect("w2").fullscreen, "{layout_id}");
+            assert_eq!(state.focused_window(), Some(w2), "{layout_id}");
+            assert!(
+                state.window(w2).expect("w2").desired_pose.z_index
+                    > state.window(w1).expect("w1").desired_pose.z_index,
+                "{layout_id}: newly fullscreened w2 must have strictly higher z_index than w1"
+            );
+            assert_eq!(
+                state.windows_back_to_front().last().map(|w| w.id),
+                Some(w2),
+                "{layout_id}"
+            );
+
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+            assert_eq!(state.focused_window(), Some(w1), "{layout_id}");
+            assert!(
+                state.window(w1).expect("w1").desired_pose.z_index
+                    > state.window(w2).expect("w2").desired_pose.z_index,
+                "{layout_id}: FocusWindow(w1) must raise w1 strictly above w2"
+            );
+            assert_eq!(
+                state.windows_back_to_front().last().map(|w| w.id),
+                Some(w1),
+                "{layout_id}: w1 must draw on top after FocusWindow(w1)"
+            );
+
+            let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+            assert_eq!(state.focused_window(), Some(w2), "{layout_id}");
+            assert!(
+                state.window(w2).expect("w2").desired_pose.z_index
+                    > state.window(w1).expect("w1").desired_pose.z_index,
+                "{layout_id}: FocusNext must raise w2 strictly above w1"
+            );
+            assert_eq!(
+                state.windows_back_to_front().last().map(|w| w.id),
+                Some(w2),
+                "{layout_id}"
+            );
+
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Left),
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(w1), "{layout_id}");
+            assert!(
+                state.window(w1).expect("w1").desired_pose.z_index
+                    > state.window(w2).expect("w2").desired_pose.z_index,
+                "{layout_id}: FocusDirection(Left) must raise w1 strictly above w2"
+            );
+            assert_eq!(
+                state.windows_back_to_front().last().map(|w| w.id),
+                Some(w1),
+                "{layout_id}"
+            );
+        }
+    }
 }

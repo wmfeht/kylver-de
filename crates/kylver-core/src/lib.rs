@@ -543,10 +543,14 @@ const DETACH_DRAG_THRESHOLD_PX: f32 = 8.0;
 const MAXIMIZED_TILED_Z: i32 = 50;
 /// Elevated `z_index` for floating windows.
 const FLOATING_BASE_Z: i32 = 100;
+/// Elevated `z_index` for background fullscreen windows behind the active fullscreen window.
+const FULLSCREEN_INACTIVE_Z: i32 = FULLSCREEN_Z - 1;
 /// Elevated `z_index` for fullscreen windows covering the entire output.
 const FULLSCREEN_Z: i32 = 500;
 /// Elevated `z_index` for the actively dragged window.
 const DRAG_ACTIVE_Z: i32 = 1000;
+/// Maximum modal parent chain depth traversed when checking modal ancestry (matches compositor).
+const MAX_MODAL_ANCESTOR_HOPS: usize = 16;
 
 /// Adjacent pair of stack windows sharing a horizontal divider during a tiled resize grab.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -784,6 +788,8 @@ pub struct CompositorState {
     focused: Option<WindowId>,
     last_tiled_focus: BTreeMap<u32, WindowId>,
     last_floating_focus: BTreeMap<u32, WindowId>,
+    last_fullscreen_focus: BTreeMap<u32, WindowId>,
+    modal_parents: BTreeMap<WindowId, WindowId>,
     active_grab: Option<ActiveGrab>,
     drag_plugin_handled: bool,
     snap_tiled_springs: bool,
@@ -825,6 +831,8 @@ impl CompositorState {
             focused: None,
             last_tiled_focus: BTreeMap::new(),
             last_floating_focus: BTreeMap::new(),
+            last_fullscreen_focus: BTreeMap::new(),
+            modal_parents: BTreeMap::new(),
             active_grab: None,
             drag_plugin_handled: false,
             snap_tiled_springs: false,
@@ -1098,6 +1106,24 @@ impl CompositorState {
         self.windows
             .values()
             .any(|w| w.workspace == out.active_workspace && w.fullscreen)
+    }
+
+    /// Records or clears the active modal parent for `child` so fullscreen focus rules keep
+    /// a fullscreen ancestor intact while one of its modal dialogs is focused above it.
+    pub fn set_modal_parent(&mut self, child: WindowId, parent: Option<WindowId>) {
+        match parent {
+            Some(pid) if pid != child => {
+                self.modal_parents.insert(child, pid);
+            }
+            _ => {
+                self.modal_parents.remove(&child);
+            }
+        }
+    }
+
+    /// Clears all recorded modal parent links (used by the compositor before re-syncing).
+    pub fn clear_modal_parents(&mut self) {
+        self.modal_parents.clear();
     }
 
     /// Returns `true` if any managed window on workspace `ws` is currently marked urgent.
@@ -2160,6 +2186,7 @@ pub fn reduce_with_layout(
     let mut layout_dirty = false;
     let mut configure_dirty = false;
     let mut force_focus_event = false;
+    let mut check_obstructing_fullscreen = false;
     let prev_focus = state.focused;
 
     match action {
@@ -2419,6 +2446,9 @@ pub fn reduce_with_layout(
                 );
                 if !state.is_locked() {
                     state.focused = Some(id);
+                    if !state.overview.active && exit_obstructing_fullscreen_for_focus(state, id) {
+                        layout_dirty = true;
+                    }
                 }
                 let _ = dispatch_layout_event(
                     state,
@@ -2445,6 +2475,9 @@ pub fn reduce_with_layout(
                 state.order.retain(|w| *w != id);
                 state.last_tiled_focus.retain(|_, w| *w != id);
                 state.last_floating_focus.retain(|_, w| *w != id);
+                state.last_fullscreen_focus.retain(|_, w| *w != id);
+                state.modal_parents.remove(&id);
+                state.modal_parents.retain(|_, p| *p != id);
                 state.overview_saved_decorations.remove(&id);
                 if state.pre_lock_focus == Some(id) {
                     state.pre_lock_focus = None;
@@ -2478,7 +2511,9 @@ pub fn reduce_with_layout(
                     &mut layout_dirty,
                 );
                 if was_focused && state.focused.is_none() && !state.is_locked() {
-                    state.focused = state.active_workspace_window_order().last().copied();
+                    state.focused =
+                        preferred_fullscreen_on_workspace(state, state.active_workspace)
+                            .or_else(|| state.active_workspace_window_order().last().copied());
                 }
                 if state.overview.active && removed_ws == state.overview.workspace {
                     state.overview.all_items.retain(|w| *w != id);
@@ -2527,6 +2562,7 @@ pub fn reduce_with_layout(
                     effects.push(Effect::OutputFocusChanged { output: out_id });
                 }
                 state.focused = Some(id);
+                check_obstructing_fullscreen = true;
             }
         }
         Action::FocusNext => {
@@ -2706,7 +2742,16 @@ pub fn reduce_with_layout(
             if let Some(id) = state.focused
                 && let Some(win) = state.windows.get_mut(&id)
             {
+                let ws = win.workspace;
                 win.fullscreen = !win.fullscreen;
+                if win.fullscreen {
+                    state.last_fullscreen_focus.insert(ws, id);
+                } else {
+                    if state.last_fullscreen_focus.get(&ws) == Some(&id) {
+                        state.last_fullscreen_focus.remove(&ws);
+                    }
+                    check_obstructing_fullscreen = true;
+                }
                 layout_dirty = true;
             }
         }
@@ -3381,9 +3426,16 @@ pub fn reduce_with_layout(
             {
                 let ws = win.workspace;
                 win.fullscreen = fullscreen;
+                if fullscreen {
+                    state.last_fullscreen_focus.insert(ws, id);
+                } else if state.last_fullscreen_focus.get(&ws) == Some(&id) {
+                    state.last_fullscreen_focus.remove(&ws);
+                }
                 if state.is_workspace_visible(ws) && !state.overview.active {
                     if fullscreen && !state.is_locked() {
                         state.focused = Some(id);
+                    } else if !fullscreen && state.focused == Some(id) {
+                        check_obstructing_fullscreen = true;
                     }
                     layout_dirty = true;
                 }
@@ -3399,6 +3451,7 @@ pub fn reduce_with_layout(
                     &mut layout_dirty,
                     &mut force_focus_event,
                 );
+                check_obstructing_fullscreen = true;
             } else {
                 open_overview_internal(state, &mut layout, &mut layout_dirty);
             }
@@ -3418,6 +3471,7 @@ pub fn reduce_with_layout(
                     &mut layout_dirty,
                     &mut force_focus_event,
                 );
+                check_obstructing_fullscreen = true;
             }
         }
         Action::OverviewSelectDelta(delta) => {
@@ -3691,6 +3745,15 @@ pub fn reduce_with_layout(
         state.focused = None;
     }
 
+    if !state.overview.active
+        && !state.is_locked()
+        && (state.focused != prev_focus || check_obstructing_fullscreen)
+        && let Some(fid) = state.focused
+        && exit_obstructing_fullscreen_for_focus(state, fid)
+    {
+        layout_dirty = true;
+    }
+
     if (state.focused != prev_focus || force_focus_event)
         && !state.overview.active
         && !state.is_locked()
@@ -3709,6 +3772,11 @@ pub fn reduce_with_layout(
         );
         // Focus-driven layouts (e.g. `kylver.scroll`) shift window poses when focus changes.
         layout_dirty = true;
+        if let Some(fid) = state.focused
+            && exit_obstructing_fullscreen_for_focus(state, fid)
+        {
+            layout_dirty = true;
+        }
     }
 
     // Defense-in-depth: never allow layout hooks or post-action logic to assign window focus
@@ -3719,9 +3787,9 @@ pub fn reduce_with_layout(
 
     let focus_changed = state.focused != prev_focus;
 
-    // Track last focused tiled/floating window per workspace AFTER `WindowFocused` dispatch so
-    // any focus override returned by the layout plugin is recorded accurately, and clear urgency
-    // automatically whenever a window holds or receives focus.
+    // Track last focused tiled/floating/fullscreen window per workspace AFTER `WindowFocused`
+    // dispatch so any focus override returned by the layout plugin is recorded accurately, and
+    // clear urgency automatically whenever a window holds or receives focus.
     if let Some(fid) = state.focused {
         let visible = state
             .windows
@@ -3730,6 +3798,9 @@ pub fn reduce_with_layout(
         if let Some(win) = state.windows.get_mut(&fid) {
             if focus_changed || visible {
                 win.urgent = false;
+            }
+            if win.fullscreen {
+                state.last_fullscreen_focus.insert(win.workspace, fid);
             }
             if win.floating {
                 state.last_floating_focus.insert(win.workspace, fid);
@@ -3855,6 +3926,9 @@ fn set_window_maximized(
                 win.pre_maximize_floating_rect = saved;
             }
             win.fullscreen = false;
+            if state.last_fullscreen_focus.get(&ws) == Some(&id) {
+                state.last_fullscreen_focus.remove(&ws);
+            }
             win.maximized = true;
             if treat_as_floating {
                 win.floating_rect = Some(usable);
@@ -3863,6 +3937,14 @@ fn set_window_maximized(
             if changed {
                 *layout_dirty = true;
             }
+        }
+        if was_fullscreen
+            && state.focused == Some(id)
+            && !state.overview.active
+            && !state.is_locked()
+            && exit_obstructing_fullscreen_for_focus(state, id)
+        {
+            *layout_dirty = true;
         }
     } else if was_maximized {
         let usable = state.usable_rect_for_workspace(ws);
@@ -3919,7 +4001,7 @@ fn find_window_in_direction(state: &CompositorState, dir: Direction) -> Option<W
     if cur.workspace != ws {
         return None;
     }
-    let cur_rect = cur.desired_pose.rect;
+    let cur_rect = spatial_rect_for_focus(cur);
     let (cx, cy) = rect_center(cur_rect)?;
     let floating_ws = state.is_workspace_floating_layout(ws);
 
@@ -3934,7 +4016,7 @@ fn find_window_in_direction(state: &CompositorState, dir: Direction) -> Option<W
         if !floating_ws && other.floating != cur.floating {
             continue;
         }
-        let other_rect = other.desired_pose.rect;
+        let other_rect = spatial_rect_for_focus(other);
         let Some((ox, oy)) = rect_center(other_rect) else {
             continue;
         };
@@ -4114,11 +4196,19 @@ fn apply_layout_effects(
         && let Some(win) = state.windows.get_mut(&fs_id)
         && win.fullscreen != fullscreen
     {
-        let on_active_ws = win.workspace == state.active_workspace;
+        let ws = win.workspace;
+        let on_active_ws = ws == state.active_workspace;
         win.fullscreen = fullscreen;
+        if fullscreen {
+            state.last_fullscreen_focus.insert(ws, fs_id);
+        } else if state.last_fullscreen_focus.get(&ws) == Some(&fs_id) {
+            state.last_fullscreen_focus.remove(&ws);
+        }
         if on_active_ws && !state.overview.active {
             if fullscreen {
                 state.focused = Some(fs_id);
+            } else if state.focused == Some(fs_id) {
+                let _ = exit_obstructing_fullscreen_for_focus(state, fs_id);
             }
             *layout_dirty = true;
         }
@@ -4152,12 +4242,151 @@ fn apply_layout_effects(
     }
 }
 
-fn resolve_focus_for_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
+fn spatial_rect_for_focus(win: &WindowState) -> Rect {
+    if win.fullscreen {
+        if win.floating {
+            if let Some(rect) = win.floating_rect
+                && rect.width >= 1.0
+                && rect.height >= 1.0
+            {
+                return rect;
+            }
+        } else if win.tiled_rect.width >= 1.0 && win.tiled_rect.height >= 1.0 {
+            return win.tiled_rect;
+        } else if let Some(rect) = win.floating_rect
+            && rect.width >= 1.0
+            && rect.height >= 1.0
+        {
+            return rect;
+        }
+    }
+    win.desired_pose.rect
+}
+
+fn is_modal_descendant_of(state: &CompositorState, child: WindowId, ancestor: WindowId) -> bool {
+    let Some(ws) = state.windows.get(&child).map(|w| w.workspace) else {
+        return false;
+    };
+    let mut cur = child;
+    for _ in 0..MAX_MODAL_ANCESTOR_HOPS {
+        let Some(&parent) = state.modal_parents.get(&cur) else {
+            return false;
+        };
+        if state.windows.get(&parent).map(|w| w.workspace) != Some(ws) {
+            return false;
+        }
+        if parent == ancestor {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+fn fullscreen_modal_ancestor(
+    state: &CompositorState,
+    child: WindowId,
+    ws: u32,
+) -> Option<WindowId> {
+    let mut cur = child;
+    for _ in 0..MAX_MODAL_ANCESTOR_HOPS {
+        let &parent = state.modal_parents.get(&cur)?;
+        let pwin = state.windows.get(&parent)?;
+        if pwin.workspace != ws {
+            return None;
+        }
+        if pwin.fullscreen {
+            return Some(parent);
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn exit_obstructing_fullscreen_for_focus(
+    state: &mut CompositorState,
+    focused_id: WindowId,
+) -> bool {
+    let Some((ws, is_fullscreen)) = state
+        .windows
+        .get(&focused_id)
+        .map(|w| (w.workspace, w.fullscreen))
+    else {
+        return false;
+    };
+    if is_fullscreen {
+        return false;
+    }
+    let to_exit: Vec<WindowId> = state
+        .windows
+        .values()
+        .filter(|w| {
+            w.workspace == ws
+                && w.id != focused_id
+                && w.fullscreen
+                && !is_modal_descendant_of(state, focused_id, w.id)
+        })
+        .map(|w| w.id)
+        .collect();
+    if to_exit.is_empty() {
+        return false;
+    }
+    for id in to_exit {
+        if let Some(win) = state.windows.get_mut(&id) {
+            win.fullscreen = false;
+        }
+        if state.last_fullscreen_focus.get(&ws) == Some(&id) {
+            state.last_fullscreen_focus.remove(&ws);
+        }
+    }
+    true
+}
+
+fn preferred_fullscreen_on_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
     state
-        .last_tiled_focus
+        .last_fullscreen_focus
         .get(&ws)
         .copied()
-        .filter(|id| state.windows.get(id).is_some_and(|w| w.workspace == ws))
+        .filter(|id| {
+            state
+                .windows
+                .get(id)
+                .is_some_and(|w| w.workspace == ws && w.fullscreen)
+        })
+        .or_else(|| {
+            state.order.iter().rev().copied().find(|id| {
+                state
+                    .windows
+                    .get(id)
+                    .is_some_and(|w| w.workspace == ws && w.fullscreen)
+            })
+        })
+}
+
+fn top_fullscreen_on_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
+    if let Some(fid) = state.focused
+        && let Some(fwin) = state.windows.get(&fid)
+        && fwin.workspace == ws
+    {
+        if fwin.fullscreen {
+            return Some(fid);
+        }
+        if let Some(fs_ancestor) = fullscreen_modal_ancestor(state, fid, ws) {
+            return Some(fs_ancestor);
+        }
+    }
+    preferred_fullscreen_on_workspace(state, ws)
+}
+
+fn resolve_focus_for_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
+    preferred_fullscreen_on_workspace(state, ws)
+        .or_else(|| {
+            state
+                .last_tiled_focus
+                .get(&ws)
+                .copied()
+                .filter(|id| state.windows.get(id).is_some_and(|w| w.workspace == ws))
+        })
         .or_else(|| {
             state
                 .last_floating_focus
@@ -4910,6 +5139,7 @@ fn move_windows_to_workspace_internal(
                         .get(fid)
                         .is_some_and(|w| w.workspace == state.active_workspace)
                 })
+                .or_else(|| preferred_fullscreen_on_workspace(state, state.active_workspace))
                 .or_else(|| state.active_workspace_window_order().last().copied());
         }
     }
@@ -4975,6 +5205,12 @@ fn move_windows_to_workspace_internal(
     }
 
     if moved_any {
+        state.last_fullscreen_focus.retain(|&ws, w| {
+            state
+                .windows
+                .get(w)
+                .is_some_and(|win| win.workspace == ws && win.fullscreen)
+        });
         if moved_from_active || moved_to_active {
             let active_still_valid = state.focused.is_some_and(|fid| {
                 state
@@ -4990,6 +5226,7 @@ fn move_windows_to_workspace_internal(
                             .get(fid)
                             .is_some_and(|w| w.workspace == state.active_workspace)
                     })
+                    .or_else(|| preferred_fullscreen_on_workspace(state, state.active_workspace))
                     .or_else(|| state.active_workspace_window_order().last().copied());
             }
         }
@@ -5473,14 +5710,20 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
             out_rect.width.max(1.0),
             out_rect.height.max(1.0),
         );
+        let top_fullscreen = top_fullscreen_on_workspace(state, ws);
         for &id in &state.order {
             if let Some(win) = state.windows.get_mut(&id)
                 && win.workspace == ws
                 && win.fullscreen
             {
+                let z_index = if top_fullscreen == Some(id) {
+                    FULLSCREEN_Z
+                } else {
+                    FULLSCREEN_INACTIVE_Z
+                };
                 win.desired_pose = WindowPose {
                     rect: fs_rect,
-                    z_index: FULLSCREEN_Z,
+                    z_index,
                     decorations: DecorationStyle::None,
                     ..WindowPose::default()
                 };
@@ -11054,5 +11297,333 @@ mod tests {
         let clamped_set = state.window(w1).expect("w1").desired_pose.rect;
         assert!(clamped_set.x + clamped_set.width >= MIN_FLOATING_VISIBLE_X);
         assert!(clamped_set.y >= 36.0 && clamped_set.y <= 1080.0 - MIN_FLOATING_VISIBLE_Y);
+    }
+
+    #[test]
+    fn fullscreen_exits_when_focus_cycles_or_moves_to_hidden_window_and_on_window_added() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+
+        // Issue #79 repro: w3 fullscreen, then FocusNext twice -> w3 must exit fullscreen so w1
+        // and w2 are never focused behind a z=500 fullscreen window.
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w3,
+                fullscreen: true,
+            },
+        );
+        assert!(state.window(w3).expect("w3").fullscreen);
+        assert_eq!(state.focused_window(), Some(w3));
+
+        let next1_fx = reduce(&mut state, Action::FocusNext);
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(
+            !state.window(w3).expect("w3").fullscreen,
+            "FocusNext must exit fullscreen on w3 so w1 is visible"
+        );
+        assert!(next1_fx.iter().any(|e| matches!(
+            e,
+            Effect::ConfigureWindow {
+                id,
+                fullscreen: false,
+                ..
+            } if *id == w3
+        )));
+        assert!(
+            state.window(w1).expect("w1").desired_pose.z_index < FULLSCREEN_Z
+                && state.window(w3).expect("w3").desired_pose.z_index < FULLSCREEN_Z
+        );
+
+        let _ = reduce(&mut state, Action::FocusNext);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(!state.has_active_fullscreen());
+
+        // FocusPrev while w3 is fullscreen also exits fullscreen on w3.
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w3,
+                fullscreen: true,
+            },
+        );
+        let _ = reduce(&mut state, Action::FocusPrev);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(!state.window(w3).expect("w3").fullscreen);
+
+        // FocusDirection while w3 is fullscreen moves to a neighbor and exits fullscreen on w3.
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w3,
+                fullscreen: true,
+            },
+        );
+        let dir_fx = reduce(&mut state, Action::FocusDirection(Direction::Left));
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(!state.window(w3).expect("w3").fullscreen);
+        assert!(dir_fx.iter().any(|e| matches!(
+            e,
+            Effect::ConfigureWindow {
+                id,
+                fullscreen: false,
+                ..
+            } if *id == w3
+        )));
+
+        // FocusWindow to a non-fullscreen window exits fullscreen on w3.
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w3,
+                fullscreen: true,
+            },
+        );
+        let _ = reduce(&mut state, Action::FocusWindow { id: w2 });
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(!state.window(w3).expect("w3").fullscreen);
+
+        // WindowAdded (tiled and then floated) during fullscreen exits fullscreen so the new
+        // window is immediately visible and not hidden behind w3.
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w3,
+                fullscreen: true,
+            },
+        );
+        let w4 = state.allocate_window_id();
+        let add_fx = reduce(&mut state, Action::WindowAdded { id: w4 });
+        assert_eq!(state.focused_window(), Some(w4));
+        assert!(!state.window(w3).expect("w3").fullscreen);
+        assert!(add_fx.iter().any(|e| matches!(
+            e,
+            Effect::ConfigureWindow {
+                id,
+                fullscreen: false,
+                ..
+            } if *id == w3
+        )));
+        let _ = reduce(&mut state, Action::ToggleFloating { id: w4 });
+        assert!(state.window(w4).expect("w4").floating);
+        assert_eq!(
+            state.windows_back_to_front().last().map(|w| w.id),
+            Some(w4),
+            "floated new window must draw on top once fullscreen exited"
+        );
+
+        // MoveDirection while fullscreen and closing a hidden window keep fullscreen and focus.
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w3,
+                fullscreen: true,
+            },
+        );
+        let _ = reduce(&mut state, Action::MoveDirection(Direction::Left));
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(state.window(w3).expect("w3").fullscreen);
+
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w1 });
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(state.window(w3).expect("w3").fullscreen);
+    }
+
+    #[test]
+    fn fullscreen_preserved_for_modal_descendant_and_other_output_but_exits_for_unrelated_window() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let out1 = OutputId(1);
+        let out2 = OutputId(2);
+        let _ = reduce(
+            &mut state,
+            Action::OutputAdded(make_output(2, "DP-2", 1280.0, 0.0, 1280.0, 720.0, 2)),
+        );
+        let _ = reduce(&mut state, Action::FocusOutput { id: out1 });
+        let parent = state.allocate_window_id();
+        let modal = state.allocate_window_id();
+        let unrelated = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: parent });
+        let _ = reduce(&mut state, Action::WindowAdded { id: modal });
+        let _ = reduce(&mut state, Action::ToggleFloating { id: modal });
+        let _ = reduce(&mut state, Action::WindowAdded { id: unrelated });
+        state.set_modal_parent(modal, Some(parent));
+
+        let _ = reduce(&mut state, Action::FocusOutput { id: out2 });
+        let other_out_win = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: other_out_win });
+
+        let _ = reduce(&mut state, Action::FocusOutput { id: out1 });
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: parent,
+                fullscreen: true,
+            },
+        );
+        assert!(state.window(parent).expect("parent").fullscreen);
+
+        // Focusing modal descendant of fullscreen parent must preserve parent's fullscreen state.
+        let _ = reduce(&mut state, Action::FocusWindow { id: modal });
+        assert_eq!(state.focused_window(), Some(modal));
+        assert!(
+            state.window(parent).expect("parent").fullscreen,
+            "fullscreen parent must stay fullscreen while its modal child is focused"
+        );
+        assert_eq!(
+            state.window(parent).expect("parent").desired_pose.z_index,
+            FULLSCREEN_Z
+        );
+
+        // Focusing a window on another output must preserve fullscreen on out1.
+        let _ = reduce(&mut state, Action::FocusWindow { id: other_out_win });
+        assert_eq!(state.focused_window(), Some(other_out_win));
+        assert!(
+            state.window(parent).expect("parent").fullscreen,
+            "fullscreen on out1 must remain active when focusing a window on out2"
+        );
+
+        // Focusing an unrelated non-fullscreen window on out1 must exit fullscreen on parent.
+        let _ = reduce(&mut state, Action::FocusWindow { id: unrelated });
+        assert_eq!(state.focused_window(), Some(unrelated));
+        assert!(
+            !state.window(parent).expect("parent").fullscreen,
+            "focusing an unrelated window on the same workspace must exit fullscreen"
+        );
+    }
+
+    #[test]
+    fn two_fullscreen_windows_stacking_order_follows_focus() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+
+        // Issue #90 repro: both w1 and w2 fullscreen; w2 is most recently fullscreened and on top.
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w2,
+                fullscreen: true,
+            },
+        );
+        assert!(state.window(w1).expect("w1").fullscreen);
+        assert!(state.window(w2).expect("w2").fullscreen);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert_eq!(
+            state.window(w2).expect("w2").desired_pose.z_index,
+            FULLSCREEN_Z
+        );
+        assert!(
+            state.window(w2).expect("w2").desired_pose.z_index
+                > state.window(w1).expect("w1").desired_pose.z_index
+        );
+        assert_eq!(state.windows_back_to_front().last().map(|w| w.id), Some(w2));
+
+        // FocusWindow(w1) raises w1 strictly above w2 (even though w1.id < w2.id) while keeping
+        // both windows fullscreen.
+        let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(state.window(w1).expect("w1").fullscreen);
+        assert!(state.window(w2).expect("w2").fullscreen);
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.z_index,
+            FULLSCREEN_Z
+        );
+        assert!(
+            state.window(w1).expect("w1").desired_pose.z_index
+                > state.window(w2).expect("w2").desired_pose.z_index
+        );
+        assert_eq!(state.windows_back_to_front().last().map(|w| w.id), Some(w1));
+
+        // FocusNext cycles to w2 and raises w2 strictly above w1.
+        let _ = reduce(&mut state, Action::FocusNext);
+        assert_eq!(state.focused_window(), Some(w2));
+        assert!(
+            state.window(w2).expect("w2").desired_pose.z_index
+                > state.window(w1).expect("w1").desired_pose.z_index
+        );
+        assert_eq!(state.windows_back_to_front().last().map(|w| w.id), Some(w2));
+
+        // FocusDirection(Left) navigates back to w1 (using underlying tiled rects) and raises w1.
+        let _ = reduce(&mut state, Action::FocusDirection(Direction::Left));
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(
+            state.window(w1).expect("w1").desired_pose.z_index
+                > state.window(w2).expect("w2").desired_pose.z_index
+        );
+        assert_eq!(state.windows_back_to_front().last().map(|w| w.id), Some(w1));
+
+        // Switching to ws 2 and back to ws 1 preserves w1 as focused and on top.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.focused_window(), Some(w1));
+        assert_eq!(state.windows_back_to_front().last().map(|w| w.id), Some(w1));
+
+        // ToggleFullscreen on focused w1 must also clear w2's fullscreen so w1 is not hidden.
+        let _ = reduce(&mut state, Action::ToggleFullscreen);
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(!state.window(w1).expect("w1").fullscreen);
+        assert!(
+            !state.window(w2).expect("w2").fullscreen,
+            "exiting fullscreen on focused w1 must not leave w2 fullscreen hiding w1"
+        );
+    }
+
+    #[test]
+    fn closing_focused_fullscreen_window_prefers_peer_fullscreen_over_non_fullscreen() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+
+        // Order is [w1(fs), w2, w3(fs)] with w3 focused.
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetFullscreen {
+                id: w3,
+                fullscreen: true,
+            },
+        );
+        assert_eq!(state.focused_window(), Some(w3));
+        assert!(state.window(w1).expect("w1").fullscreen);
+        assert!(!state.window(w2).expect("w2").fullscreen);
+        assert!(state.window(w3).expect("w3").fullscreen);
+
+        // Removing focused fullscreen w3 must focus peer fullscreen w1 (not w2) and keep w1
+        // fullscreen at FULLSCREEN_Z.
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w3 });
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(
+            state.window(w1).expect("w1").fullscreen,
+            "peer fullscreen w1 must stay fullscreen when focused fullscreen w3 closes"
+        );
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.z_index,
+            FULLSCREEN_Z
+        );
+        assert_eq!(state.windows_back_to_front().last().map(|w| w.id), Some(w1));
     }
 }
