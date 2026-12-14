@@ -1,0 +1,191 @@
+//! Launcher commands, app and file actions, clipboard and command history.
+
+use std::path::PathBuf;
+
+use kylver_services::launcher::actions::{open_recent_file_with_env, spawn_command_line_with_env};
+
+use crate::surface::PanelRole;
+
+use super::HostRuntime;
+use super::launch::spawn_detached_app;
+use super::panels::guard_panel_call;
+use super::transport::HostTransport;
+
+impl<T: HostTransport> HostRuntime<T> {
+    pub(super) fn handle_launcher_command(&mut self, action: &str, route: Option<&str>) {
+        let id = self.launcher_panel_id.clone();
+
+        let action = match action {
+            "toggle" if self.panels.get(&id).is_some_and(|p| p.driver.is_visible()) => "close",
+            "toggle" => "show",
+            other => other,
+        };
+        match action {
+            "show" => {
+                let args: Vec<String> = route.into_iter().map(str::to_owned).collect();
+
+                self.send_launcher_command(LauncherCommand::Show, &args);
+                self.set_panel_visibility(&id, true);
+            }
+            "close" | "hide" => {
+                self.set_panel_visibility(&id, false);
+
+                self.send_launcher_command(LauncherCommand::Close, &[]);
+            }
+            "refresh" => {
+                self.hub.refresh_launcher();
+
+                self.send_launcher_command(LauncherCommand::Refresh, &[]);
+            }
+            "pin" => {
+                if let Some(item_id) = route
+                    && let Err(err) = self.hub.pin_item(item_id)
+                {
+                    tracing::warn!(target: super::LOG_TARGET, item_id, error = %err, "failed to pin item from launcher_command");
+                }
+            }
+            "unpin" => {
+                if let Some(item_id) = route
+                    && let Err(err) = self.hub.unpin_item(item_id)
+                {
+                    tracing::warn!(target: super::LOG_TARGET, item_id, error = %err, "failed to unpin item from launcher_command");
+                }
+            }
+            other => {
+                let args: Vec<String> = route.into_iter().map(str::to_owned).collect();
+
+                self.send_launcher_command(LauncherCommand::Other(other), &args);
+            }
+        }
+    }
+
+    fn send_launcher_command(&mut self, command: LauncherCommand<'_>, args: &[String]) {
+        let (action, op) = command.labels();
+        let id = &self.launcher_panel_id;
+        if let Some(panel) = self.panels.get_mut(id) {
+            let _ = guard_panel_call(id, op, || {
+                let _ = panel.driver.on_command(action, args, &self.dispatcher);
+            });
+        }
+    }
+
+    pub(super) fn handle_bar_command(&mut self, action: &str) {
+        let next_hidden = match action {
+            "show" => false,
+            "hide" => true,
+            "toggle" => !self.bar_hidden,
+            other => {
+                tracing::warn!(target: super::LOG_TARGET, action = other, "ignoring unknown bar_command action");
+                return;
+            }
+        };
+        self.bar_hidden = next_hidden;
+        let bar_ids: Vec<String> = self
+            .panels
+            .iter()
+            .filter(|(_, p)| p.driver.spec().role == PanelRole::Bar)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in bar_ids {
+            self.set_panel_visibility(&id, !next_hidden);
+        }
+    }
+
+    pub(super) fn launch_app(&self, program: String, args: Vec<String>, terminal: bool) {
+        let displays = self.displays();
+        self.hub.spawn_blocking(move || {
+            if let Err(err) = spawn_detached_app(&program, &args, terminal, &displays) {
+                tracing::warn!(target: super::LOG_TARGET, program = %program, error = %err, "failed to launch app");
+            }
+        });
+    }
+
+    pub(super) fn open_file(&self, path: String) {
+        let displays = self.displays();
+        self.hub.spawn_blocking(move || {
+            let path_buf = PathBuf::from(&path);
+            if let Err(err) = open_recent_file_with_env(
+                &path_buf,
+                None,
+                displays.wayland_display.as_deref(),
+                displays.xwayland_display.as_deref(),
+            ) {
+                tracing::warn!(target: super::LOG_TARGET, path = %path, error = %err, "failed to open file");
+            }
+        });
+    }
+
+    pub(super) fn copy_text(&self, text: String, feedback: String) {
+        let hub = self.hub.clone();
+        let comp = self.latest_snapshot.compositor.raw();
+        let wayland_display =
+            (!comp.wayland_display.is_empty()).then(|| comp.wayland_display.clone());
+        drop(self.hub.spawn_blocking(move || {
+            if let Err(err) = hub.clipboard().copy_text(&text, wayland_display.as_deref()) {
+                tracing::warn!(
+                    target: super::LOG_TARGET,
+                    feedback = %feedback,
+                    error = %err,
+                    "failed to copy text to clipboard"
+                );
+            } else {
+                tracing::debug!(target: super::LOG_TARGET, feedback = %feedback, "copied text to clipboard");
+            }
+        }));
+    }
+
+    pub(super) fn run_command(&self, command: &str, terminal: bool) {
+        let trimmed = command.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let hub = self.hub.clone();
+        let displays = self.displays();
+        drop(self.hub.spawn_blocking(move || {
+            match spawn_command_line_with_env(
+                &trimmed,
+                terminal,
+                None,
+                displays.wayland_display.as_deref(),
+                displays.xwayland_display.as_deref(),
+            ) {
+                Ok(()) => {
+                    if let Err(err) = hub.record_command_history(&trimmed, terminal) {
+                        tracing::warn!(
+                            target: super::LOG_TARGET,
+                            command = %trimmed,
+                            error = %err,
+                            "failed to persist command runner history"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: super::LOG_TARGET,
+                        command = %trimmed,
+                        error = %err,
+                        "failed to run launcher command"
+                    );
+                }
+            }
+        }));
+    }
+}
+
+enum LauncherCommand<'a> {
+    Show,
+    Close,
+    Refresh,
+    Other(&'a str),
+}
+
+impl<'a> LauncherCommand<'a> {
+    fn labels(self) -> (&'a str, &'static str) {
+        match self {
+            Self::Show => ("show", "on_command(show)"),
+            Self::Close => ("close", "on_command(close)"),
+            Self::Refresh => ("refresh", "on_command(refresh)"),
+            Self::Other(other) => (other, "on_command"),
+        }
+    }
+}

@@ -1,0 +1,113 @@
+use super::*;
+
+#[test]
+fn compute_panel_rect_preserves_floating_margins_on_bottom_and_right_bars_with_cutouts() {
+    let mut cutouts = DisplayCutouts::empty();
+    cutouts.insert(NotchSpec {
+        connector: "eDP-1".to_owned(),
+        height: 40.0,
+        width: 180.0,
+        edge: BarEdge::Bottom,
+        notch_floor: None,
+    });
+    cutouts.insert(NotchSpec {
+        connector: "eDP-2".to_owned(),
+        height: 44.0,
+        width: 180.0,
+        edge: BarEdge::Right,
+        notch_floor: None,
+    });
+    let (host, _records) = new_test_host(cutouts);
+
+    // Floating bottom bar on an output WITHOUT cutout keeps its outer floating_margin_y (6px).
+    let dp1 = OutputInfo::new(1, "DP-1", 1920.0, 1080.0, 1.0, 60_000);
+    check_bottom(&host, &dp1);
+    check_right(&host, &dp1);
+}
+
+fn check_bottom(host: &TestHost, dp1: &OutputInfo) {
+    let bottom_bar = build_mock_panel(
+        SurfaceSpec::bar("bar:DP-1", BarEdge::Bottom, 30.0),
+        "bottom",
+    );
+    let rect_no_cutout = host.compute_panel_rect(
+        &*bottom_bar,
+        Some(dp1),
+        PanelLayout {
+            output_size: (1920.0, 1080.0),
+            floating: true,
+        },
+    );
+    assert_eq!(
+        rect_no_cutout,
+        LogicalRect {
+            x: 8.0,
+            y: 1080.0 - 30.0 - 6.0,
+            width: 1904.0,
+            height: 30.0,
+        }
+    );
+
+    // Floating bottom bar on eDP-1 (40px bottom cutout) grows by +10px inward while keeping 6px outer margin.
+    let edp1 = OutputInfo::new(2, "eDP-1", 1920.0, 1080.0, 1.0, 60_000);
+    let rect_with_cutout = host.compute_panel_rect(
+        &*bottom_bar,
+        Some(&edp1),
+        PanelLayout {
+            output_size: (1920.0, 1080.0),
+            floating: true,
+        },
+    );
+    assert_eq!(
+        rect_with_cutout,
+        LogicalRect {
+            x: 8.0,
+            y: 1080.0 - 40.0 - 6.0,
+            width: 1904.0,
+            height: 40.0,
+        }
+    );
+}
+
+fn check_right(host: &TestHost, dp1: &OutputInfo) {
+    // Floating right bar without cutout keeps outer floating_margin_x (8px); with 44px cutout grows inward by +12px.
+    let right_bar = build_mock_panel(
+        SurfaceSpec::bar("bar:DP-1-r", BarEdge::Right, 32.0),
+        "right",
+    );
+    let right_no_cutout = host.compute_panel_rect(
+        &*right_bar,
+        Some(dp1),
+        PanelLayout {
+            output_size: (1920.0, 1080.0),
+            floating: true,
+        },
+    );
+    assert_eq!(
+        right_no_cutout,
+        LogicalRect {
+            x: 1920.0 - 32.0 - 8.0,
+            y: 6.0,
+            width: 32.0,
+            height: 1068.0,
+        }
+    );
+    let edp2 = OutputInfo::new(3, "eDP-2", 1920.0, 1080.0, 1.0, 60_000);
+    let right_with_cutout = host.compute_panel_rect(
+        &*right_bar,
+        Some(&edp2),
+        PanelLayout {
+            output_size: (1920.0, 1080.0),
+            floating: true,
+        },
+    );
+    assert_eq!(
+        right_with_cutout,
+        LogicalRect {
+            x: 1920.0 - 44.0 - 8.0,
+            y: 6.0,
+            width: 44.0,
+            height: 1068.0,
+        }
+    );
+}

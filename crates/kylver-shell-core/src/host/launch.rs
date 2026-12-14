@@ -1,0 +1,338 @@
+//! Resolve desktop entries and launch child processes with the session display environment.
+
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use kylver_services::ShellSnapshot;
+use kylver_services::launcher::actions::{detect_terminal_command, parse_exec_argv};
+use kylver_services::launcher::{LauncherActionKind, MenuKind};
+
+use super::transport::HostTransport;
+use super::{Displays, HostRuntime};
+
+impl<T: HostTransport> HostRuntime<T> {
+    pub(super) fn displays(&self) -> Displays {
+        let comp = self.latest_snapshot.compositor.raw();
+        let wayland_display =
+            (!comp.wayland_display.is_empty()).then(|| comp.wayland_display.clone());
+        let xwayland_display = comp.xwayland_display.clone();
+        Displays {
+            wayland_display,
+            xwayland_display,
+        }
+    }
+
+    pub(super) fn handle_launch_desktop_app(&mut self, desktop_id: &str, target_workspace: u32) {
+        let Some((resolved_id, program, args, terminal)) =
+            resolve_desktop_app_launch(&self.latest_snapshot, desktop_id)
+        else {
+            tracing::warn!(
+                target: super::LOG_TARGET,
+                %desktop_id,
+                target_workspace,
+                "cannot launch desktop app requested by compositor: no matching entry in launcher catalog"
+            );
+            return;
+        };
+
+        #[cfg(test)]
+        if let Some(ref recorder) = self.launched_desktop_apps {
+            recorder.lock().expect("launched_desktop_apps lock").push((
+                resolved_id,
+                target_workspace,
+                program,
+                args,
+                terminal,
+            ));
+            return;
+        }
+
+        let displays = self.displays();
+        tracing::info!(
+            target: super::LOG_TARGET,
+            desktop_id = %resolved_id,
+            target_workspace,
+            program = %program,
+            terminal,
+            "launching desktop app requested via kylver_shell_v1.launch_desktop_app"
+        );
+        self.hub.spawn_blocking(move || {
+            let app = AppCommand {
+                program: &program,
+                args: &args,
+                terminal,
+            };
+            if let Err(err) = spawn_desktop_app_scoped(&resolved_id, app, &displays) {
+                tracing::warn!(
+                    target: super::LOG_TARGET,
+                    desktop_id = %resolved_id,
+                    program = %program,
+                    error = %err,
+                    "failed to launch desktop app from overview ghost card"
+                );
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AppCommand<'a> {
+    pub(super) program: &'a str,
+    pub(super) args: &'a [String],
+    pub(super) terminal: bool,
+}
+
+static HOST_SPAWNED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+pub(super) fn reap_host_children() {
+    let mut guard = HOST_SPAWNED_CHILDREN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+}
+
+pub(super) fn build_detached_app_command(
+    program: &str,
+    args: &[String],
+    terminal: bool,
+    displays: &Displays,
+) -> Result<Command, String> {
+    if program.trim().is_empty() {
+        return Err("empty program name".to_owned());
+    }
+    let cmd = if terminal {
+        let (term_bin, term_args) = detect_terminal_command()
+            .ok_or_else(|| "no terminal emulator found in $TERMINAL or $PATH".to_owned())?;
+        let mut c = Command::new(term_bin);
+        c.args(term_args).arg(program).args(args);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    };
+    Ok(configure_command(cmd, displays))
+}
+
+fn configure_command(mut cmd: Command, displays: &Displays) -> Command {
+    let wayland_display = displays.wayland_display.as_deref();
+    let xwayland_display = displays.xwayland_display.as_deref();
+    // Strip `kylver-shell`'s private pre-authenticated `WAYLAND_SOCKET` env var so launched apps
+    // (including `kylver-settings`) always open a fresh client connection via `WAYLAND_DISPLAY`
+    // instead of attempting to reuse or clobber `kylver-shell`'s Wayland FD, and explicitly export
+    // Kylver's live XWayland `DISPLAY` so X11 apps (Steam, Proton, legacy X11 tools) work on VT
+    // and never leak an outer host `DISPLAY` in nested mode.
+    cmd.env("XDG_SESSION_TYPE", "wayland")
+        .env("MOZ_ENABLE_WAYLAND", "1")
+        .env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    // Do not leak Kylver's compositor-scoped `RUST_LOG` filter (e.g. `kylver=info,...` from
+    // `mise.toml`) into launched Rust apps such as Discord Phoenix, which would otherwise silence
+    // the app's own diagnostics and crash/error logs.
+    if std::env::var("RUST_LOG")
+        .ok()
+        .is_some_and(|v| v.starts_with("kylver="))
+    {
+        cmd.env_remove("RUST_LOG");
+    }
+    if let Some(wd) = wayland_display.filter(|s| !s.is_empty()) {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    if let Some(xd) = xwayland_display.filter(|s| !s.is_empty()) {
+        cmd.env("DISPLAY", xd);
+    } else {
+        cmd.env_remove("DISPLAY");
+    }
+    cmd
+}
+
+static SCOPE_LAUNCH_COUNTER: AtomicU64 = AtomicU64::new(1);
+fn resolve_desktop_app_launch(
+    snapshot: &ShellSnapshot,
+    desktop_id: &str,
+) -> Option<(String, String, Vec<String>, bool)> {
+    let needle = desktop_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+
+    if let Some(app) = snapshot
+        .launcher
+        .apps
+        .iter()
+        .find(|app| app.id == needle || app.desktop_id.eq_ignore_ascii_case(needle))
+    {
+        return launch_args(&app.desktop_id, &app.exec, app.terminal);
+    }
+
+    resolve_menu_app(snapshot, needle)
+}
+
+fn resolve_menu_app(
+    snapshot: &ShellSnapshot,
+    needle: &str,
+) -> Option<(String, String, Vec<String>, bool)> {
+    for item_id in &snapshot.launcher.menu_tree.order {
+        let Some(item) = snapshot.launcher.menu_tree.items.get(item_id) else {
+            continue;
+        };
+        if item.kind != MenuKind::App {
+            continue;
+        }
+        let item_desktop_id = super::catalog::menu_desktop_id(&item.app_id, &item.id);
+        let matches = item.id == needle || item_desktop_id.eq_ignore_ascii_case(needle);
+        if matches && let LauncherActionKind::LaunchApp { exec, terminal, .. } = &item.action_kind {
+            return launch_args(item_desktop_id, exec, *terminal);
+        }
+    }
+
+    None
+}
+
+fn launch_args(
+    id: &str,
+    exec: &str,
+    terminal: bool,
+) -> Option<(String, String, Vec<String>, bool)> {
+    let argv = parse_exec_argv(exec);
+    let (program, args) = argv.split_first()?;
+    if program.trim().is_empty() {
+        return None;
+    }
+    Some((id.to_owned(), program.clone(), args.to_vec(), terminal))
+}
+
+fn sanitize_systemd_scope_unit(desktop_id: &str, seq: u64) -> String {
+    let mut slug = String::new();
+    for ch in desktop_id.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            slug.push(ch);
+        } else {
+            slug.push('_');
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches(|c| c == '.' || c == '-' || c == '_');
+    let slug = if slug.is_empty() { "desktop" } else { slug };
+    format!("app-kylver-{slug}-{}-{seq}.scope", std::process::id())
+}
+
+fn is_systemd_user_active() -> bool {
+    let runtime_dir = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => return false,
+    };
+    let has_systemd_socket = runtime_dir.join("systemd/private").exists();
+    if !has_systemd_socket {
+        return false;
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join("systemd-run").is_file())
+}
+
+pub(super) fn build_scoped_desktop_app_command(
+    desktop_id: &str,
+    app: AppCommand<'_>,
+    displays: &Displays,
+    use_systemd_scope: bool,
+) -> Result<Command, String> {
+    let AppCommand {
+        program,
+        args,
+        terminal,
+    } = app;
+    if !use_systemd_scope {
+        return build_detached_app_command(program, args, terminal, displays);
+    }
+    if program.trim().is_empty() {
+        return Err("empty program name".to_owned());
+    }
+
+    let seq = SCOPE_LAUNCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let unit_name = sanitize_systemd_scope_unit(desktop_id, seq);
+
+    let mut cmd = Command::new("systemd-run");
+    cmd.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        &format!("--unit={unit_name}"),
+        "--",
+    ]);
+
+    if terminal {
+        let (term_bin, term_args) = detect_terminal_command()
+            .ok_or_else(|| "no terminal emulator found in $TERMINAL or $PATH".to_owned())?;
+        cmd.arg(term_bin).args(term_args).arg(program).args(args);
+    } else {
+        cmd.arg(program).args(args);
+    }
+    Ok(configure_command(cmd, displays))
+}
+
+fn spawn_desktop_app_scoped(
+    desktop_id: &str,
+    app: AppCommand<'_>,
+    displays: &Displays,
+) -> Result<(), String> {
+    let AppCommand {
+        program,
+        args,
+        terminal,
+    } = app;
+    if is_systemd_user_active()
+        && let Ok(mut scoped_cmd) =
+            build_scoped_desktop_app_command(desktop_id, app, displays, true)
+    {
+        match scoped_cmd.spawn() {
+            Ok(child) => {
+                track_child(child);
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::debug!(
+                    target: super::LOG_TARGET,
+                    desktop_id,
+                    program,
+                    error = %err,
+                    "systemd-run --user --scope launch failed; falling back to direct spawn"
+                );
+            }
+        }
+    }
+    spawn_detached_app(program, args, terminal, displays)
+}
+
+pub(super) fn spawn_detached_app(
+    program: &str,
+    args: &[String],
+    terminal: bool,
+    displays: &Displays,
+) -> Result<(), String> {
+    let mut cmd = build_detached_app_command(program, args, terminal, displays)?;
+    let child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
+
+    track_child(child);
+    Ok(())
+}
+
+fn track_child(child: Child) {
+    let mut guard = HOST_SPAWNED_CHILDREN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain_mut(|existing| matches!(existing.try_wait(), Ok(None)));
+    guard.push(child);
+}

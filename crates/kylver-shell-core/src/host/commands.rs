@@ -1,0 +1,244 @@
+//! Route shell commands and deliver immediate and deferred replies on the host loop.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use kylver_protocol::ipc::SyncCommand;
+use kylver_services::ServiceHub;
+
+use crate::surface::ShellDispatcher;
+
+use super::panels::{guard_panel_call, panic_payload_message};
+use super::transport::HostTransport;
+use super::{
+    CommandResult, CommandRoute, DeferredShellReply, HostRuntime, POLKIT_MODAL_EXTENSION_ID,
+    PORTAL_PICKER_MODAL_EXTENSION_ID, SYNC_SHELL_COMMAND_ACTION, SYNC_SHELL_COMMAND_TARGET,
+};
+
+pub(super) fn parse_command_args(args_json: &str) -> Vec<String> {
+    let trimmed = args_json.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Array(items)) => items
+            .into_iter()
+            .map(|v| match v {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            })
+            .collect(),
+        Ok(serde_json::Value::String(s)) => vec![s],
+        Ok(serde_json::Value::Null) => Vec::new(),
+        Ok(other) => vec![other.to_string()],
+        Err(_) => vec![trimmed.to_owned()],
+    }
+}
+
+fn parse_sync_shell_command(
+    route: CommandRoute<'_>,
+    args_json: &str,
+) -> Result<SyncCommand, String> {
+    let action = route.action;
+    if action != SYNC_SHELL_COMMAND_ACTION {
+        return Err(format!("unknown sync command action `{action}`"));
+    }
+    let cmd: SyncCommand = serde_json::from_str(args_json.trim())
+        .map_err(|err| format!("invalid sync command payload: {err}"))?;
+    cmd.validate().map_err(str::to_owned)?;
+    Ok(cmd)
+}
+
+fn encode_shell_command_reply(result: Result<serde_json::Value, String>) -> (bool, String) {
+    match result {
+        Ok(val) => {
+            let payload = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+            (true, payload)
+        }
+        Err(err_msg) => {
+            let payload = serde_json::json!({ "error": err_msg }).to_string();
+            (false, payload)
+        }
+    }
+}
+
+impl<T: HostTransport> HostRuntime<T> {
+    pub(super) fn handle_shell_command(&mut self, route: CommandRoute<'_>, args_json: &str) {
+        let CommandRoute { target, action, .. } = route;
+        if target == SYNC_SHELL_COMMAND_TARGET {
+            self.dispatch_sync_shell_command(route, args_json);
+            return;
+        }
+
+        let args = parse_command_args(args_json);
+        let result: Result<serde_json::Value, String> = match target {
+            "shell" => self.handle_builtin_shell_command(action, &args),
+            "settings" => self.handle_settings_command(action, &args),
+            "bar" => {
+                self.handle_bar_command(action);
+                Ok(serde_json::json!({ "bar_hidden": self.bar_hidden }))
+            }
+            "polkit" | POLKIT_MODAL_EXTENSION_ID => self.handle_polkit_command(action, &args),
+            "portal-picker" | PORTAL_PICKER_MODAL_EXTENSION_ID => {
+                self.handle_portal_picker_command(action, &args)
+            }
+            t if crate::hardware_dispatch::is_hardware_command_target(t) => {
+                self.hardware_command(route, &args)
+            }
+            t if t == self.launcher_panel_id => {
+                self.handle_launcher_command(action, args.first().map(String::as_str));
+                let visible = self
+                    .panels
+                    .get(&self.launcher_panel_id)
+                    .is_some_and(|p| p.driver.is_visible());
+                Ok(serde_json::json!({ "panel_id": self.launcher_panel_id, "visible": visible }))
+            }
+
+            _ => self.panel_command(route, &args),
+        };
+        self.finish_shell_command_reply(route, result);
+    }
+
+    fn hardware_command(&mut self, route: CommandRoute<'_>, args: &[String]) -> CommandResult {
+        let CommandRoute {
+            target: t, action, ..
+        } = route;
+        let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+        let local_dispatcher = ShellDispatcher::from_mpsc(queued_tx);
+        let res = crate::hardware_dispatch::dispatch_hardware_command(
+            &self.hub,
+            &local_dispatcher,
+            t,
+            action,
+            args,
+        );
+        drop(local_dispatcher);
+        while let Ok(queued_action) = queued_rx.try_recv() {
+            self.handle_action(queued_action);
+        }
+        res
+    }
+
+    fn panel_command(&mut self, route: CommandRoute<'_>, args: &[String]) -> CommandResult {
+        let CommandRoute {
+            target: panel_id,
+            action,
+            ..
+        } = route;
+        match self.panels.get_mut(panel_id) {
+            Some(panel) => {
+                match guard_panel_call(panel_id, "on_command", || {
+                    panel.driver.on_command(action, args, &self.dispatcher)
+                }) {
+                    Some(res) => res,
+                    None => {
+                        self.recover_from_panel_panic(panel_id);
+                        Err(format!(
+                            "panel `{panel_id}` panicked while handling command `{action}`"
+                        ))
+                    }
+                }
+            }
+            None => Err(format!("unknown shell panel `{panel_id}`")),
+        }
+    }
+
+    fn finish_shell_command_reply(&self, route: CommandRoute<'_>, result: CommandResult) {
+        let CommandRoute {
+            seq,
+            target,
+            action,
+        } = route;
+        if seq == 0 {
+            if let Err(err_msg) = result {
+                tracing::debug!(
+                    target: super::LOG_TARGET,
+                    target,
+                    action,
+                    error = %err_msg,
+                    "fire-and-forget shell_command failed"
+                );
+            }
+            return;
+        }
+
+        let (ok, payload) = encode_shell_command_reply(result);
+        self.wayland.shell_reply(seq, ok, &payload);
+    }
+
+    fn dispatch_sync_shell_command(&self, route: CommandRoute<'_>, args_json: &str) {
+        let CommandRoute { seq, action, .. } = route;
+        let cmd = match parse_sync_shell_command(route, args_json) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                self.finish_shell_command_reply(route, Err(err));
+                return;
+            }
+        };
+
+        // Live `calloop` hosts offload disk I/O, Luau reducer evaluation, and `gsettings`/reload
+        // hooks onto `ServiceHub`'s blocking worker pool so UI frames never stall, delivering the
+        // completed reply back onto the `calloop` thread via `sync_reply_tx`.
+        if let Some(reply_tx) = self.sync_reply_tx.clone() {
+            let hub = self.hub.clone();
+            let action_owned = action.to_owned();
+            drop(self.hub.spawn_blocking(move || {
+                let result = run_sync(&hub, &cmd);
+                if seq == 0 {
+                    if let Err(err_msg) = result {
+                        tracing::debug!(
+                            target: super::LOG_TARGET,
+                            target = SYNC_SHELL_COMMAND_TARGET,
+                            action = %action_owned,
+                            error = %err_msg,
+                            "fire-and-forget sync shell_command failed"
+                        );
+                    }
+                    return;
+                }
+
+                let (ok, payload) = encode_shell_command_reply(result);
+                if reply_tx
+                    .send(DeferredShellReply { seq, ok, payload })
+                    .is_err()
+                {
+                    tracing::debug!(
+                        target: super::LOG_TARGET,
+                        seq,
+                        "dropping deferred sync shell_reply because shell event loop shut down"
+                    );
+                }
+            }));
+            return;
+        }
+
+        // Offline/headless unit tests without a `calloop` reply channel execute synchronously for
+        // deterministic, zero-flake assertions.
+        let inputs = self.hub.sync_runtime_inputs();
+        let result = self
+            .hub
+            .sync()
+            .handle_ipc_command(&cmd, &inputs)
+            .map_err(|err| err.to_string());
+        self.finish_shell_command_reply(route, result);
+    }
+}
+
+fn run_sync(hub: &ServiceHub, cmd: &SyncCommand) -> CommandResult {
+    match catch_unwind(AssertUnwindSafe(|| {
+        let inputs = hub.sync_runtime_inputs();
+        hub.sync()
+            .handle_ipc_command(cmd, &inputs)
+            .map_err(|err| err.to_string())
+    })) {
+        Ok(res) => res,
+        Err(payload) => {
+            let msg = panic_payload_message(payload.as_ref());
+            tracing::error!(
+                target: super::LOG_TARGET,
+                panic = %msg,
+                "isolated panic while executing background sync IPC command"
+            );
+            Err(format!("sync command panicked: {msg}"))
+        }
+    }
+}
