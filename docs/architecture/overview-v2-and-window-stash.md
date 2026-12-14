@@ -10,25 +10,25 @@
 
 This document specifies a comprehensive redesign of `kylver-de`'s `Mod+O` overview workflow paired with a new `Mod+S` window stashing capability:
 
-1. **Hidden Window Stash (`Mod+S`) with Hybrid Suspend:** Stash any window out of normal workspace circulation into a non-navigable hidden stash (accessible only via `Mod+O`). Stashed windows always receive Wayland `xdg_toplevel::State::Suspended` and, when safe and idle, also receive OS-level process freezing (preferring atomic `systemd --user` cgroup v2 `cgroup.freeze` when isolated in a per-app scope, or single-PID `SIGSTOP`/`SIGCONT`)—automatically exempting windows actively playing media, streaming/capturing audio or video, inhibiting idle, undergoing screen capture, sharing a PID/cgroup across multiple windows, or listed in a user allowlist.
+1. **Hidden Window Stash (`Mod+S`) with Hybrid Suspend:** Stash any window out of normal workspace circulation into a non-navigable hidden stash (accessible only via `Mod+O`). Stashed windows always receive Wayland `xdg_toplevel::State::Suspended` and, when isolated in a dedicated `systemd --user` app scope (`app-*.scope`), also receive atomic OS-level freezing via `systemd`'s `FreezeUnit`/`ThawUnit` D-Bus API (resolved via race-free `pidfd`, with **no raw `SIGSTOP` fallback**)—automatically exempting windows actively playing media, streaming/capturing audio or video (matched via kernel-verified PipeWire `pipewire.sec.pid`), owning D-Bus MPRIS2/SNI tray/portal services, inhibiting idle, undergoing screen capture, sharing a scope across multiple windows, or listed in `never_suspend` / `never_freeze`.
 2. **Global All-Workspaces Wrapping Overview Grid (`Mod+O`):** Replace the single-workspace horizontal overview strip with a unified, vertically scrollable, multi-monitor overview showing all occupied workspaces (`1..N`, plus the current workspace if empty) segmented by crisp labeled divider rules, with the **Stash** section pinned at the bottom. On open, the **current workspace is vertically centered** in the viewport, and moving/swapping up or down smoothly glides the overview camera vertically to keep the active section/row centered. Every window preview fits inside a uniform square cell (preserving aspect ratio, vertically centered) and wraps across rows as needed. `Mod+O` always opens even with `0` open windows so the user can inspect Stash or immediately type to launch an app.
 3. **Cross-Workspace Fuzzy Filtering in a Single Centered Row:** Typing in `Mod+O` runs fuzzy subsequence + prefix/token matching across **all** windows (all workspaces + Stash) and transitions cleanly into a **single vertically centered horizontal row** (hiding workspace dividers while searching), sorting matches left-to-right by score with the top match leftmost and auto-selected (and showing a compact workspace/stash tag on each card's label). Clearing the filter springs cards back into their full multi-workspace vertical layout.
-4. **Actionable Confirm (`Enter`), Pull (`Shift+Enter`) & Close (`Mod+W`) with Primary Promotion:**
-   - **`Enter` on a normal window:** Switch to that window's monitor + workspace; in `dwindle` and `master`, insert it at primary slot `0` (pushing the previous primary to slot `1`); in `floating` (or for floating windows on tiled workspaces), raise it to the top; in `scroll`, scroll the viewport to reveal it and focus it.
-   - **`Shift+Enter` on a normal window:** Pull the window into the **current (origin) workspace** on the focused monitor and apply the same primary/top/scroll promotion.
-   - **`Enter` (or `Shift+Enter`) on a stashed window:** Unstash, resume (`SIGCONT` / unfreeze + clear `Suspended`), and pull it into the current workspace as primary/top/focused (identical to `Shift+Enter`).
-   - **`Mod+W` (or `Delete` / middle-click) in overview:** Attempt to close the selected window (`xdg_toplevel::close`, resuming first if frozen in Stash) while remaining in overview so the user can prune windows effortlessly.
+4. **Actionable Confirm (`Enter`), Pull (`Shift+Enter`) & Close (`Mod+W`) with Pull Promotion:**
+   - **`Enter` on a normal window:** Switch to that window's monitor + workspace and focus it **without rearranging its slot in `dwindle` or `master`** (for `floating` or floating windows, raising to top on focus; for `scroll`, scrolling the viewport to reveal it and focusing).
+   - **`Shift+Enter` on a normal window:** Pull the window into the **current (origin) workspace** on the focused monitor and promote it to primary slot `0` in `dwindle`/`master` (shifting the previous primary to slot `1`), raise to top if floating, or insert as a new column next to focus and scroll into view in `scroll`.
+   - **`Enter` (or `Shift+Enter`) on a stashed window:** Unstash, resume (`SIGCONT` / unfreeze + clear `Suspended`), and pull it into the current workspace as primary slot `0` / top / focused (identical to `Shift+Enter`).
+   - **`Mod+W` (or `Delete` when filter empty / middle-click) in overview:** Attempt to close the selected window (`xdg_toplevel::close`, resuming first if frozen in Stash) while remaining in overview so the user can prune windows effortlessly.
 5. **Ghost Launcher Window Cards:** When typing a filter query yields no strong open-window match (zero matches or only weak scattered-character matches) while one or more Start Menu applications match strongly, render up to `4` **"ghost" window cards** at the front of the centered filter row showing each app's icon in the same square preview footprint; pressing `Enter` launches the selected app directly into the current workspace.
 
 ### Locked UX & Architecture Decisions
 
 | Topic | Decision |
 |---|---|
-| **Stash suspend mechanism** | **Hybrid:** Always set Wayland `xdg_toplevel::State::Suspended`; additionally freeze OS processes (preferring atomic `systemd --user` cgroup v2 `cgroup.freeze` for dedicated per-app scopes, else isolated single-window PID `SIGSTOP`/`SIGCONT`, skipping raw `SIGSTOP` on multi-process runtimes without cgroup isolation) only when all keep-active exemption checks pass. |
+| **Stash suspend mechanism** | **Hybrid (`WaylandSuspended` + `systemd` `FreezeUnit`/`ThawUnit` only):** Always set Wayland `xdg_toplevel::State::Suspended`; additionally freeze isolated `systemd --user` per-app scopes (`app-*.scope`) via `FreezeUnit`/`ThawUnit` D-Bus using race-free `pidfd` (`SO_PEERPIDFD` / `pidfd_open`), with **no raw `SIGSTOP` fallback** (eliminating terminal job-control `SIGTTOU` breakage, PID reuse races, and bypassing systemd). Non-scoped apps, terminals (`never_freeze`), tray/MPRIS/portal D-Bus servers, and clipboard owners stay cleanly on `WaylandSuspended`. |
 | **Filtered view arrangement** | **Single centered horizontal row:** While typing a filter, hide workspace dividers and arrange matched items in a single vertically centered horizontal row sorted left-to-right by fuzzy score (best match leftmost & selected, with a compact workspace/stash tag on each card's label). Clearing the filter springs back to the multi-workspace vertical grid. |
 | **Unfiltered workspace visibility & order** | **Occupied + Current, `1..N` + Stash:** Show workspaces with windows plus the current workspace (even if empty) in ascending `1..N` order; show `STASH` at the bottom only when non-empty. `Mod+O` always opens even when `0` windows exist across all workspaces. |
 | **Ghost launcher cards** | **Top few apps (up to 4) on weak/no window match:** Trigger when no open window meets the good-match threshold; place up to 4 ghost app cards at the front of the centered filter row (ghost `0` selected) with any weak window matches to their right. |
-| **Primary promotion & floating state** | **Insert at slot `0` / keep float:** In `dwindle`/`master`, insert at slot `0` (shifting previous primary to slot `1`); floating windows remain floating and raise to top; in `scroll`, pulled windows insert as a new column adjacent to focus and scroll into view. |
+| **Primary promotion & floating state** | **Focus in place on `Enter`; insert at slot `0` on `Shift+Enter` / Stash pull:** `Enter` on a normal window switches to its monitor + workspace and focuses it without rearranging `dwindle`/`master` slots (still raising floating windows and scrolling `scroll` to it). `Shift+Enter` or unstashing via `Enter` pulls the window into `origin_workspace` and inserts it at slot `0` in `dwindle`/`master` (shifting previous primary to slot `1`), keeps floating windows floating & raised to top, or inserts a new column next to focus in `scroll`. |
 | **`Mod+O` toggle while active** | **Cancel back to origin:** Pressing `Mod+O` while already in overview cancels back to `origin_output`/`origin_workspace`/`origin_window` without rearranging `dwindle`/`master` slot `0`. |
 | **`Mod+S` & `Mod+W` in overview** | **`Mod+S`** toggles stash on the selected window card; **`Mod+W`** (plus `Delete` / middle-click) attempts to close the selected window (resuming first if frozen) while staying in overview. Keep-active exemptions combine automatic media/PipeWire/inhibitor/capture/multi-PID detection with a user-configurable `app_id` allowlist. |
 | **Vertical camera centering** | **Vertically center active workspace:** On open (unfiltered), the current workspace's section is centered vertically in the viewport (with earlier workspaces above and later workspaces + Stash below). Moving/swapping up or down glides the vertical camera to keep the focused section/row centered. |
@@ -104,17 +104,18 @@ Add to `Action` (`crates/kylver-core/src/lib.rs`) and `workflows/keybinds/keybin
 1. If no window is focused, no-op.
 2. Clear `fullscreen = false` (if stashing a fullscreen window so the workspace returns cleanly to normal layout and bar visibility).
 3. Set `win.stashed = true`, `win.stash_origin_workspace = Some(win.workspace)`, `win.activated = false`, append `win.id` to `stash_order`, and remove `win.id` from `order`.
-4. Transfer focus to the next eligible window on the active workspace (or `None` if empty).
-5. Emit:
+4. Emit `LayoutEvent::WindowRemoved { id }` to the origin workspace's `LayoutEngine` (Luau reducer) so stateful layouts (`layouts/scroll/layout.luau`, `layouts/floating/layout.luau`) cleanly drop the stashed ID from their column lists and MRU `z_order` stacks.
+5. Transfer focus to the next eligible window on the active workspace (or `None` if empty).
+6. Emit:
    - `Effect::ConfigureWindow { id, ..., activated: false, suspended: true }` (when not exempt; see §2.3).
-   - `Effect::EvaluateWindowStashSuspend { id }` — tells `kylver-compositor` to evaluate keep-active criteria and apply Wayland `Suspended` + optional `SIGSTOP`.
-6. Re-run `apply_layout` on the active workspace so remaining tiled windows smoothly reflow via spring animation.
+   - `Effect::EvaluateWindowStashSuspend { id }` — tells `kylver-compositor` to evaluate keep-active criteria and apply Wayland `Suspended` + optional OS freeze.
+7. Re-run `apply_layout` on the active workspace so remaining tiled windows smoothly reflow via spring animation.
 
 **Unstash behavior (`UnstashWindow`):**
 
 1. Remove `id` from `stash_order`, set `win.stashed = false`, `win.stash_origin_workspace = None`, `win.workspace = target_workspace`.
-2. Insert `id` into `order` at the primary position for `target_workspace` (see §5.2 for per-layout promotion rules).
-3. Emit `Effect::ResumeStashedWindow { id }` **immediately** (sends `SIGCONT` synchronously if frozen, clears `xdg_toplevel::State::Suspended`, restores frame callbacks).
+2. Insert `id` into `order` at the primary position for `target_workspace` (see §5.2 for per-layout promotion rules) and emit `LayoutEvent::WindowAdded` to `target_workspace`'s `LayoutEngine`.
+3. Emit `Effect::ResumeStashedWindow { id }` **immediately** (thaws cgroup / sends `SIGCONT` synchronously if frozen, clears `xdg_toplevel::State::Suspended`, restores frame callbacks).
 4. Focus `id` and re-run `apply_layout` on `target_workspace`.
 
 ### 2.3 Hybrid Suspend Policy & Keep-Active Criteria
@@ -122,59 +123,78 @@ Add to `Action` (`crates/kylver-core/src/lib.rs`) and `workflows/keybinds/keybin
 ```mermaid
 flowchart TD
     Stash["Window enters Stash\n(Mod+S)"] --> CheckExempt{"Any Keep-Active\nExemption Matched?"}
-    CheckExempt -- "Yes\n(media / PipeWire / idle inhibitor /\ncapture / allowlist)" --> Exempt["State: StashedExempt\nNo Suspended state, no SIGSTOP\n(hidden from workspace, stays alive)"]
+    CheckExempt -- "Yes\n(media / PipeWire sec.pid / idle inhibitor /\ncapture / never_suspend)" --> Exempt["State: StashedExempt\nNo Suspended state, no OS freeze\n(hidden from workspace, stays alive)"]
     CheckExempt -- "No" --> WaylandSusp["Set xdg_toplevel::State::Suspended\n(if xdg-shell >= v6)\n+ throttle wl_surface frame callbacks"]
-    WaylandSusp --> CheckSigstop{"Safe for OS SIGSTOP?\n1. config stash_enable_sigstop == true\n2. Valid client PID resolved\n3. PID has ONLY 1 live managed window\n4. Not shell / compositor / XWayland server PID\n5. Not in exempt set"}
-    CheckSigstop -- "No" --> WlOnly["State: WaylandSuspended\n(cooperative client throttle)"]
-    CheckSigstop -- "Yes" --> Grace["Brief grace delay (250 ms)\nso client receives & ACKs\nxdg_toplevel::State::Suspended"]
-    Grace --> ReCheck{"Still stashed &\nstill exempt-free?"}
-    ReCheck -- "Yes" --> Freeze["Cache last GPU surface snapshot\nrustix::process::kill_process(pid, Signal::Stop)\nState: ProcessFrozen"]
+    WaylandSusp --> CheckFreeze{"Safe for systemd FreezeUnit?\n1. Native Wayland pidfd -> isolated app-*.scope unit\n2. Only 1 live managed window in that unit\n3. Not in stash.never_freeze (terminals, etc.) & no active child jobs\n4. Not D-Bus MPRIS / SNI tray / portal owner\n5. Not clipboard / primary-selection owner\n6. Explicit-sync acquire signaled (or thumbnail copied)"}
+    CheckFreeze -- "No" --> WlOnly["State: WaylandSuspended\n(cooperative client throttle)"]
+    CheckFreeze -- "Yes" --> Grace["Brief grace delay (250 ms)\nso client receives & ACKs\nxdg_toplevel::State::Suspended"]
+    Grace --> ReCheck{"Still stashed, still safe,\n& explicit sync signaled?"}
+    ReCheck -- "Yes" --> Freeze["Verify synced GPU preview / snapshot\nsystemd --user FreezeUnit(unit_name)\nState: ProcessFrozen"]
     ReCheck -- "No" --> WlOnly
 ```
 
-#### Why the 250 ms Grace Delay Before `SIGSTOP`?
+#### Why `systemd --user` `FreezeUnit`/`ThawUnit` Only (Zero Raw `SIGSTOP` Fallback)?
 
-Delivering `xdg_toplevel::State::Suspended` first and waiting ~250 ms (or until the client ACKs the configure serial) before sending `SIGSTOP` ensures:
+Dropping raw `SIGSTOP` completely in favor of `systemd --user`'s `org.freedesktop.systemd1.Manager.{FreezeUnit,ThawUnit}` D-Bus API on isolated `app-*.scope` units eliminates four classic Linux footguns at once:
+1. **No Job-Control Breakage:** Sending `SIGSTOP` to an app launched from a terminal notifies the parent shell (`Stopped`), drops the user back to a prompt, and leaves the resumed app backgrounded where terminal writes trigger `SIGTTOU`. Cgroup freezing via `FreezeUnit` is completely transparent to parent shells.
+2. **No Bypassing `systemd`:** Writing `cgroup.freeze` directly leaves `systemd --user` out of sync with the unit's `FreezerState`. `FreezeUnit`/`ThawUnit` updates systemd's state machine cleanly and thaws cleanly on unit/session teardown.
+3. **No PID-Reuse Race (`pidfd`):** Resolving the client via `SO_PEERPIDFD` (Linux 6.5+, via `rustix`) or `pidfd_open` + `GetUnitByPIDFD` guarantees a recycled PID from an exited launcher wrapper can never freeze an unrelated process.
+4. **Atomic Multi-Process Freezing:** Freezes an app's entire scope tree (Electron/Chromium/Flatpak workers) atomically; apps that don't live in an isolated per-app scope cleanly stay at `WaylandSuspended` (zero risk).
+
+#### Why the 250 ms Grace Delay Before `FreezeUnit`?
+
+Delivering `xdg_toplevel::State::Suspended` first and waiting ~250 ms (or until the client ACKs the configure serial) before calling `FreezeUnit` ensures:
 - Well-behaved toolkits (GTK4, Qt6, Chromium, Electron, SDL, Rune) cleanly pause GPU render loops and flush pending Wayland protocol messages before freezing.
-- The compositor finishes importing the client's final committed buffer and holds a clean texture reference for overview previews.
+- The compositor finishes importing the client's final committed buffer and verifies explicit-sync readiness before freezing.
 
-#### Keep-Active Exemption Criteria
+#### Keep-Active Exemption Criteria (`StashedExempt`)
 
-A stashed window is **exempt from suspension** (stays `StashedExempt`, receiving neither `Suspended` nor `SIGSTOP`) if **any** of the following hold:
+A stashed window is **exempt from suspension** (stays `StashedExempt`, receiving neither `Suspended` nor `FreezeUnit`) if **any** of the following hold:
 
 | # | Criterion | Detection Source | Matching Strategy |
 |---|---|---|---|
-| 1 | **Active PipeWire Audio/Video Playback or Capture** | `kylver-services::pipewire` (in `kylver-shell`) pushed via `kylver_shell_v1.activity_snapshot` | Match `Stream/Output/Audio`, `Stream/Input/Audio`, `Stream/Output/Video`, `Stream/Input/Video` nodes in `running` state by `application.process.id` (exact PID or ancestor/descendant process group) with fallback match on normalized `application.name` / `application.process.binary` against `app_id`. |
+| 1 | **Active PipeWire Audio/Video Playback or Capture** | `kylver-services::pipewire` (in `kylver-shell`) pushed via `kylver_shell_v1.activity_snapshot` | Resolve each `running` `Stream/{Output,Input}/{Audio,Video}` node's `client.id` to its `PipeWire:Interface:Client` object's kernel-verified **`pipewire.sec.pid`** (never trusting client-supplied `application.process.id`!), matching against the client's PID/scope with secondary fallback on normalized `application.name` against `app_id`. |
 | 2 | **Active MPRIS2 Media Playback** | `kylver-services::media` (in `kylver-shell`) pushed via `kylver_shell_v1.activity_snapshot` | Any player with `PlaybackStatus::Playing`, matched via D-Bus `GetConnectionUnixProcessID` (PID) or `DesktopEntry` against `app_id`. |
 | 3 | **Active Wayland Idle Inhibitor** | Native in `kylver-compositor/src/idle.rs` (`zwp_idle_inhibitor_v1`) | Surface (or any subsurface/window owned by the same Wayland client) holds an active idle inhibitor (e.g., video conferencing, presentations, downloads/renders opting into keep-awake). |
 | 4 | **Active Screen Capture / Recording** | Native in `kylver-compositor/src/capture.rs` & `image_copy_capture.rs` | Any active `ext-image-copy-capture-v1` toplevel session targeting this window, or an active screen recording capturing it. |
-| 5 | **User Allowlist** | Config `stash.never_suspend = [ ... ]` (`app_id` exact or glob patterns, e.g. `"obs"`, `"discord"`, `"*.zoom.*"`) | Case-insensitive match against `win.app_id`. |
+| 5 | **User `never_suspend` Allowlist** | Config `stash.never_suspend = [ ... ]` (`app_id` exact or glob patterns, e.g. `"obs"`, `"discord"`, `"*.zoom.*"`) | Case-insensitive match against `win.app_id`. |
 
-#### Additional OS-Freeze Safety Guards (Falls Back to `WaylandSuspended`)
+#### Additional `FreezeUnit` Safety Guards (Falls Back to `WaylandSuspended`)
 
-Even when a window is **not** exempt above, OS-level freezing (`cgroup.freeze` or `SIGSTOP`) is only issued if **all** of these safety invariants pass:
+Even when a window is **not** exempt above, `systemd --user` `FreezeUnit` is only called if **all** of these safety invariants pass—otherwise the window remains cleanly in `WaylandSuspended`:
 
-1. **Single-Window Isolation:** Count all live managed windows sharing the resolved PID (via `client.get_credentials()` for Wayland or `_NET_WM_PID` for XWayland) or sharing the same dedicated `systemd --user` app scope cgroup. If `count > 1` (e.g., Firefox with 2 windows, VS Code with 2 windows, multi-window terminal server like `footclient` / `kitty --single-instance`), **do not freeze**—only apply `xdg_toplevel::State::Suspended` to the stashed toplevel.
-2. **Never Freeze System/Shared Daemons:** Never freeze PID `<= 1`, the compositor's own PID, `kylver-shell`'s PID, the XWayland server PID, or any process whose PID matches `parent_pid` of `kylver`.
-3. **Prefer Atomic Cgroup v2 Freezing Over Raw `SIGSTOP` for Multi-Process Apps:**
-   - **Cgroup v2 path (preferred when available):** Inspect `/proc/<pid>/cgroup`. If the process lives in a dedicated per-app user scope (e.g., `app-*.scope` created by `systemd-run --user --scope` / `kylver-shell`'s launcher, with writable `cgroup.freeze`) and **only that single managed window** maps into that cgroup, write `1` to `cgroup.freeze` (and `0` to thaw). This freezes multi-process trees (Electron, Chromium, Flatpaks) atomically with zero child-process IPC watchdog timeouts.
-   - **Single-PID `SIGSTOP` fallback:** When no dedicated per-app cgroup scope exists, signal only the single client `Pid` (never `-pgid`) via `rustix::process::kill_process(pid, Signal::Stop)`—and skip raw `SIGSTOP` (staying on `WaylandSuspended`) if the process has live child worker processes (checked via `/proc/<pid>/task/*/children`, such as multi-process browsers/Electron) where stopping only the parent PID would risk IPC watchdogs.
-4. **Live Re-Evaluation:**
-   - When `kylver_shell_v1.activity_snapshot` updates (e.g., a stashed browser starts or stops audio playback, or a user pauses/plays MPRIS media), `kylver-compositor` re-evaluates stashed windows:
-     - Newly active -> immediately thaw/`SIGCONT` (if frozen) and clear `Suspended` -> `StashedExempt`.
-     - Became idle -> transition `StashedExempt` -> `WaylandSuspended` -> (after grace) `ProcessFrozen`.
-   - If a client whose PID/cgroup is `ProcessFrozen` has a second window mapped or receives an activation/urgent request (`xdg_activation_v1`), immediately thaw/`SIGCONT` and downgrade/resume.
-5. **Guaranteed Thaw / `SIGCONT` Cleanup:**
-   - Before sending `xdg_toplevel::close` (e.g., middle-click or `Mod+W` on a stashed card in overview), always thaw/`SIGCONT` first so the client can process the close gracefully.
-   - `StashSuspendManager` maintains sets of all currently frozen cgroup paths and `SIGSTOP`-ed PIDs and implements `Drop` to thaw/`SIGCONT` every tracked target on compositor exit, reload, or unexpected unwind.
+1. **Native Wayland `pidfd` Only — NEVER Freeze XWayland via `_NET_WM_PID`:**
+   - Resolve the client's host PID/unit using native Wayland socket credentials (`SO_PEERPIDFD` via `rustix`, or `pidfd_open` + `GetUnitByPIDFD` / `GetUnitByPID` verified against the live client fd) so stale/recycled PIDs and container-local XWayland `_NET_WM_PID` values (Flatpak, `bwrap`, Steam Pressure Vessel) can never target the wrong process.
+   - XWayland windows never receive OS-level freezing (only cooperative throttling).
+2. **Dedicated Isolated `app-*.scope` Unit with Single-Window Ownership:**
+   - Only units matching a dedicated per-app user scope (e.g., `app-*.scope` or `app-*.service` created for that app—never `session-*.scope`, `kylver.service`, `kylver-shell.service`, or shared desktop scopes) are eligible for `FreezeUnit`.
+   - Count all live managed windows belonging to that unit; if `count > 1` (e.g., two Firefox or VS Code windows in the same scope), **do not freeze**—only apply `xdg_toplevel::State::Suspended` to the stashed toplevel.
+3. **D-Bus Service Owner Protection (Preventing 25 s Shell & Portal Hangs):**
+   - **Never freeze any client registered as an MPRIS2 player (even when `Paused` or `Stopped`!), a StatusNotifierItem (`tray`) icon owner, or an active XDG Desktop Portal client.** Freezing a D-Bus server causes `kylver-shell`'s own media/tray widgets (and portal callers) to block until D-Bus's ~25-second default timeout! `kylver-shell` includes all live MPRIS player PIDs and SNI tray owner PIDs in `activity_snapshot.dbus_service_pids` so those clients automatically cap at `WaylandSuspended`.
+4. **`never_freeze` Default Allowlist (Terminals, Shared Locks, Databases, Sync Daemons):**
+   - Separate from `stash.never_suspend`, config `stash.never_freeze` defaults to common terminal emulators (`foot`, `footclient`, `alacritty`, `kitty`, `com.mitchellh.ghostty`, `org.wezfurlong.wezterm`, `org.kde.konsole`, `org.gnome.Terminal`, `xterm`, `rio`, `st`) so stashed terminals still get `WaylandSuspended` (throttling rendering) without freezing running builds, SSH sessions, or background agents.
+   - Users can also add apps that hold shared SQLite/`flock` locks or long-lived remote transactions to `stash.never_freeze` (or disable OS freezing globally with `stash.enable_freeze = false` while keeping `WaylandSuspended`).
+   - Additionally, skip `FreezeUnit` if the scope shows active non-idle child CPU usage or active foreground PTY jobs.
+5. **Clipboard / Primary Selection Owner Protection & Socket Backpressure Thaw:**
+   - **Never freeze the active clipboard or primary-selection owner:** If a client owns the current `wl_data_source` or `zwp_primary_selection_source_v1`, keep it in `WaylandSuspended` so pasting into another app never deadlocks waiting on a frozen pipe. When clipboard ownership transfers elsewhere, the window becomes freeze-eligible; if a frozen client is ever requested for data transfer, call `ThawUnit` immediately first.
+   - **Wayland send-buffer backpressure protection:** If flushing outbound Wayland events (output hotplugs, keymaps, clipboard offers) to a `ProcessFrozen` client hits sustained `EAGAIN` backpressure, proactively call `ThawUnit` (downgrading to `WaylandSuspended` so it drains its socket) instead of letting `wayland-server` disconnect and kill the app.
+6. **Explicit-Sync Verification (`linux-drm-syncobj-v1`) Before Freezing:**
+   - Before calling `FreezeUnit`, verify that the window's last committed buffer either has no pending explicit-sync acquire timeline point or its `linux-drm-syncobj-v1` acquire point is **already signaled**—or perform a one-shot GPU blit into a compositor-owned `wgpu::Texture` thumbnail so sampling the preview in `Mod+O` can never stall the Vulkan queue waiting on a frozen client thread.
+7. **Live Re-Evaluation & Guaranteed `ThawUnit` Cleanup:**
+   - When `kylver_shell_v1.activity_snapshot` updates (PipeWire `pipewire.sec.pid`, MPRIS/tray PIDs), or clipboard ownership changes, re-evaluate stashed windows dynamically (newly active -> `ThawUnit` + `StashedExempt`; newly idle -> `WaylandSuspended` -> grace -> `FreezeUnit`).
+   - **Shell restart fail-safe for `sync_activity_snapshot`:** If `kylver-shell` disconnects or restarts, mark the activity snapshot as stale/unknown and **hold all new `FreezeUnit` transitions** (capping newly stashed windows at `WaylandSuspended`) until a fresh `sync_activity_snapshot` arrives—never treat a missing/disconnected shell snapshot as "no media/tray/audio active".
+   - If a unit that is `ProcessFrozen` maps a second window or receives an activation/urgent request (`xdg_activation_v1`), immediately call `ThawUnit` and downgrade/resume.
+   - Before sending `xdg_toplevel::close` (e.g., middle-click or `Mod+W` on a stashed card in overview), always call `ThawUnit` first so the client can process the close gracefully.
+   - **Close-triggered "Save changes?" modal rescue:** If a stashed or off-workspace window responds to `xdg_toplevel::close` while overview is open by mapping a transient child (`xdg_toplevel::set_parent`) or firing `xdg_activation_v1` instead of closing, automatically unstash the parent (if stashed), exit overview directly onto that workspace/monitor, and focus the modal dialog so it is never stranded behind overview or hidden in Stash.
+   - `StashSuspendManager` maintains a `HashSet<String>` of all currently frozen systemd unit names and implements `Drop` to issue synchronous `ThawUnit` for every tracked unit on compositor exit, reload, or unexpected unwind.
    - Skip Wayland `xdg_wm_base::ping` hung-client checks for `ProcessFrozen` windows so frozen windows are never falsely flagged as unresponsive.
 
 ### 2.4 Preview Preservation for Stashed & Off-Workspace Windows
 
-In `kylver-compositor`, a window's last committed GPU texture (imported DMA-BUF or SHM `wgpu::Texture` in the surface cache) must remain retained while the window is off-workspace or stashed—do **not** evict cached surface textures simply because a window moved off the active workspace or stopped committing frames while `ProcessFrozen`. When `Mod+O` opens:
+In `kylver-compositor`, a window's last committed GPU texture (imported DMA-BUF or SHM `wgpu::Texture` in the surface cache—or a one-shot compositor-owned snapshot copy taken prior to OS freeze when explicit-sync acquire points are involved) must remain retained while the window is off-workspace or stashed—do **not** evict cached surface textures simply because a window moved off the active workspace or stopped committing frames while `ProcessFrozen`. When `Mod+O` opens:
 - Unfrozen off-workspace and `StashedExempt` windows render live.
-- `WaylandSuspended` and `ProcessFrozen` windows render their crisp last-committed GPU texture immediately with zero wake-up flicker and zero CPU cost!
-- When a window is destroyed (`WindowRemoved`), its cached texture is evicted immediately as today.
+- `WaylandSuspended` and `ProcessFrozen` windows render their crisp last-committed GPU texture (or compositor-owned snapshot) immediately with zero wake-up flicker, zero Vulkan sync stalls, and zero CPU cost!
+- When a window is destroyed (`WindowRemoved`), its cached texture/snapshot is evicted immediately as today.
 
 ---
 
@@ -410,20 +430,21 @@ Each ghost card shares the **exact same square `cell_size × cell_size` footprin
 
 | Selected Item in `Mod+O` | `Enter` / Left-Click | `Shift+Enter` / `Shift`+Left-Click | `Mod+S` | `Mod+W` / `Delete` / Middle-Click |
 |---|---|---|---|---|
-| **Normal Window** (on workspace `W`, monitor `M`) | Close overview -> focus monitor `M` & switch to workspace `W` -> **promote to primary / raise / scroll-to** -> focus window. | Close overview -> **pull window into `origin_workspace` on focused monitor** -> **promote to primary / raise / scroll-to** -> focus window. | **Stash** window (stay in overview; card moves to `STASH` section; suspend evaluated). | Close window (`xdg_toplevel::close`; stay in overview). |
-| **Stashed Window** | Close overview -> **unstash & resume** -> **pull into `origin_workspace` on focused monitor** -> **promote to primary / raise / scroll-to** -> focus window. | *(Same as `Enter`)* | **Unstash** window into `origin_workspace` (resume & move card to `origin_workspace` section; stay in overview). | `SIGCONT` (if frozen) -> close window (stay in overview). |
+| **Normal Window** (on workspace `W`, monitor `M`) | Close overview -> focus monitor `M` & switch to workspace `W` -> focus window in place (preserving `dwindle`/`master` slot; raising if floating; scrolling viewport in `scroll`). | Close overview -> **pull window into `origin_workspace` on focused monitor** -> **promote to primary slot `0` / raise / scroll-to** -> focus window. | **Stash** window (stay in overview; card moves to `STASH` section; suspend evaluated). | Close window (`xdg_toplevel::close`; stay in overview). |
+| **Stashed Window** | Close overview -> **unstash & resume** -> **pull into `origin_workspace` on focused monitor** -> **promote to primary slot `0` / raise / scroll-to** -> focus window. | *(Same as `Enter`)* | **Unstash** window into `origin_workspace` (resume & move card to `origin_workspace` section; stay in overview). | `SIGCONT` (if frozen) -> close window (stay in overview). |
 | **Ghost App Card** | Close overview -> **launch app into `origin_workspace` on focused monitor** (returning to `origin_workspace`). | *(Same as `Enter`)* | No-op. | No-op. |
 
-### 5.2 Exact Per-Layout Promotion Semantics
+### 5.2 Exact Per-Layout Confirm & Pull Promotion Semantics
 
-When overview confirms with `promote: true` on target window `win_id` in destination workspace `dest_ws` (with layout `L = workspace_layout(dest_ws)`):
+- **On `Enter` (`Confirm`) for a normal window:** Switch to `(M, W)` and focus `win_id` **without changing its `state.order` position** in `dwindle`/`master`. (`kylver.floating` and floating windows still raise to top on focus; `kylver.scroll` still activates the window's tab if stacked and scrolls the viewport to reveal its column.)
+- **On `Shift+Enter` (`PullToCurrent`) or `Enter` on a stashed window (pulling/unstashing into `dest_ws = origin_workspace`):**
 
 | Target Layout `L` | Window `floating == false` (Tiled) | Window `floating == true` (Floating) |
 |---|---|---|
 | **`kylver.master`** | **Insert at slot `0`:** Remove `win_id` from `state.order` and re-insert it *before* the first window belonging to `dest_ws` (pushing the previous master to slot `1` and preserving relative order of all remaining tiled windows). Focus `win_id`. | Keep `floating == true`; raise `win_id` to top of floating z-order on `dest_ws` and focus `win_id`. |
 | **`kylver.dwindle`** | **Insert at slot `0`:** Identical slot-`0` insertion in `state.order` so `dwindle`'s binary-space-partitioning tree places `win_id` in the primary largest left/top partition and cascades previous windows cleanly downward. Focus `win_id`. | Keep `floating == true`; raise `win_id` to top of floating z-order on `dest_ws` and focus `win_id`. |
 | **`kylver.floating`** | Raise `win_id` to top of `layouts/floating/layout.luau`'s MRU `z_order` stack (via `window_focused` event) and focus `win_id`. | Same: raise to top of MRU `z_order` stack and focus `win_id`. |
-| **`kylver.scroll`** | **Same-workspace (`Enter`):** Emit `window_focused` to `layouts/scroll/layout.luau`, which activates `win_id`'s tab (if in a stacked column) and scrolls the horizontal viewport smoothly to bring `win_id`'s column fully into view.<br>**Pulled/unstashed (`Shift+Enter` / Stash `Enter`):** Emit `window_added` on `dest_ws` so `layouts/scroll` inserts `win_id` as a new column immediately adjacent to the previously focused column (or column 1 if empty), scrolls viewport to reveal it, and focuses `win_id`. | Keep `floating == true`; raise `win_id` above tiled scroll columns and focus `win_id`. |
+| **`kylver.scroll`** | Emit `window_added` on `dest_ws` so `layouts/scroll` inserts `win_id` as a new column immediately adjacent to the previously focused column (or column 1 if empty), scrolls viewport to reveal it, and focuses `win_id`. | Keep `floating == true`; raise `win_id` above tiled scroll columns and focus `win_id`. |
 
 #### New Core Helper (`crates/kylver-core/src/lib.rs`)
 
@@ -483,7 +504,8 @@ fn promote_window_to_primary_slot(state: &mut CompositorState, id: WindowId) {
 | `Shift+Return` / `Shift+KP_Enter` | `shift`, item selected | `Action::CloseOverview { mode: PullToCurrent }` (pull into `origin_workspace` + promote; or launch ghost) |
 | `Mod+O` | any | `Action::CloseOverview { mode: Cancel }` (cleanly cancels back to origin output/workspace/focus without rearranging `dwindle`/`master` slot `0`) |
 | `Mod+S` | window item selected | `Action::ToggleStashSelectedInOverview` |
-| `Mod+W` / `Delete` | window item selected | Attempt to close selected window (`xdg_toplevel::close`, resuming first if frozen in Stash; stays in overview even if `0` windows remain so the user can immediately type to launch an app) |
+| `Mod+W` | window item selected | Attempt to close selected window (`xdg_toplevel::close`, resuming first if frozen in Stash; stays in overview even if `0` windows remain; if the window maps a transient `"Save changes?"` dialog or fires `xdg_activation_v1` instead of closing, auto-unstash and exit overview straight onto it) |
+| `Delete` | `filter_query.is_empty()` && window item selected | Same as `Mod+W` (gated on empty filter query so reflex text-editing taps while filtering never accidentally close a window) |
 | **Mouse wheel / 2-finger scroll** | pointer in overview | `Action::OverviewScrollY(delta_px)` in unfiltered vertical grid (moves view vertically), or horizontal pan `OverviewPanX(delta_px)` in filtered single centered row |
 | **3-finger vertical touchpad swipe** | unfiltered | `Action::OverviewJumpSection(-1 / +1)` (glides view up/down to adjacent workspace section) |
 | **Pointer hover** | over card/label | `Action::OverviewHoverItem(Some(item))` |
@@ -560,10 +582,9 @@ Today, `SpringReconciler::visible_windows` only reconciles windows on `active_wo
    - `reconcile` tracks **every** window present in `state.overview.visible_window_ids()` across all workspaces and Stash.
    - Windows on `origin_workspace` animate seamlessly from their live desktop `WindowPose` into their uniform-square overview `WindowPose` via `overview_omega` spring!
    - Windows from **other workspaces and Stash** spawn directly into their target overview square cell with a fast, subtle fade-in (`scale` already at target square scale, `opacity: 0.0 -> target_opacity`) so they don't fly wildly across the screen from unrelated coordinates.
-2. **Smooth Vertical Overview Scroll Spring:**
-   - Add `overview_scroll_y: SpringScalar` to `SpringReconciler` (stepped at `overview_omega` toward `state.overview.camera_y`, snapped when `!animations_enabled`).
-   - Apply the delta `-(overview_scroll_y.value - state.overview.camera_y)` (or keep layout coordinates in un-scrolled content space and subtract `overview_scroll_y.value` uniformly across window poses, square card frames, section headers, ghost cards, and label pills) so **all layers scroll in 0-frame lockstep**!
-   - Keeping `OverviewLayout` geometry in **content-space Y** and applying `-overview_scroll_y` in one central transform when composing `ReconciledWindow` / `render_scene` / hit-testing guarantees zero drift between cards, labels, dividers, and mouse clicks during scroll springs.
+2. **Smooth Overview Scroll Springs (`overview_scroll_y` & `overview_scroll_x`):**
+   - Add `overview_scroll_y: SpringScalar` and `overview_scroll_x: SpringScalar` to `SpringReconciler` (stepped at `overview_omega` toward `state.overview.camera_y` and `state.overview.camera_x`, snapped when `!animations_enabled`).
+   - Keeping `OverviewLayout` geometry in **content-space `(X, Y)`** and applying `(-overview_scroll_x.value, -overview_scroll_y.value)` in one central transform when composing `ReconciledWindow` / `render_scene` / hit-testing guarantees 0-frame lockstep and smooth spring glide for both vertical multi-workspace scrolling and horizontal panning in the single centered filter row!
 3. **Viewport Culling & Clipping:**
    - Any section header, card frame, window surface, ghost card, or label pill whose scrolled Y range falls completely outside `[avail_top, output_h]` is skipped during GPU rendering and decoration sync (`O(visible_cards)` GPU cost even with 50+ open windows across 9 workspaces!).
    - Clip the overview scroll viewport cleanly below `top_inset + top_hud_inset` so scrolled cards glide neatly underneath the status bar and filter HUD pill without overlapping them.
@@ -609,13 +630,21 @@ cell_size = 260.0
 max_ghost_cards = 4
 
 [stash]
-# Enable safe OS-level SIGSTOP/SIGCONT for isolated single-window stashed PIDs.
+# Enable atomic OS-level freezing via systemd --user FreezeUnit/ThawUnit for isolated native
+# Wayland app-*.scope units (no raw SIGSTOP fallback).
 # Wayland xdg_toplevel::State::Suspended is always sent regardless of this flag.
-enable_sigstop = true
-# Grace period (ms) between sending Wayland Suspended and issuing SIGSTOP.
-sigstop_grace_ms = 250
-# App IDs (exact or glob, case-insensitive) that should never be suspended when stashed.
+enable_freeze = true
+# Grace period (ms) between sending Wayland Suspended and calling FreezeUnit.
+freeze_grace_ms = 250
+# App IDs (exact or glob, case-insensitive) that should never be suspended OR frozen when stashed.
 never_suspend = []
+# App IDs that still receive Wayland Suspended (throttling rendering) but are NEVER OS-frozen
+# (defaults include common terminal emulators so running builds, SSH, and agents keep running;
+# add apps holding shared SQLite/flock locks or long-lived remote transactions here as needed).
+never_freeze = [
+  "foot", "footclient", "alacritty", "kitty", "com.mitchellh.ghostty",
+  "org.wezfurlong.wezterm", "org.kde.konsole", "org.gnome.Terminal", "xterm", "rio",
+]
 ```
 
 ### 8.2 IPC & CLI (`kylver-protocol`, `kylverctl`)
@@ -649,11 +678,11 @@ never_suspend = []
 | `workflows/keybinds/keybinds.luau` & `types/kylver-workflow.d.luau` | Bind `kylver.chord("window_stash_toggle", "Mod+S")` -> `kylver.action.stash_focused()`; add `stash_focused` action constructor. |
 | `layouts/scroll/layout.luau` | Verify/ensure `window_added` on a `scroll` workspace inserts pulled/unstashed windows as a new column adjacent to the focused column and scrolls viewport to reveal them when immediately focused. |
 | `protocols/kylver-shell-v1.xml` & `crates/kylver-protocol` | Bump `kylver_shell_manager_v1` to `version="6"` adding `sync_app_catalog_fd`, `sync_activity_snapshot`, `launch_desktop_app`; extend IPC `WindowSnapshot`, `OverviewSnapshot`, `WindowAction`, `OverviewAction`. |
-| `crates/kylver-services/src/{pipewire,media}.rs` | Expose `application.process.id` on `PipeWireNode` / `AudioStream` (parsed from `pw-dump` / `pactl`) and D-Bus owner PID / `desktop_entry` on `MprisPlayer` for accurate PID-level exemption matching. |
-| `crates/kylver-shell` | Push `sync_app_catalog_fd` on connect & desktop-entry watch changes; push `sync_activity_snapshot` whenever PipeWire running streams or MPRIS `Playing` players change; handle `launch_desktop_app` event with workspace activation token (launching into dedicated `systemd --user` app scopes when available for clean cgroup freezing). |
+| `crates/kylver-services/src/{pipewire,media,tray}.rs` | Resolve PipeWire stream `client.id` -> `PipeWire:Interface:Client` **`pipewire.sec.pid`** (never client-supplied `application.process.id`), and expose D-Bus owner PIDs on all MPRIS2 players (`Playing`, `Paused`, `Stopped`) and StatusNotifierItem (`tray`) owners for freeze exemption matching. |
+| `crates/kylver-shell` | Push `sync_app_catalog_fd` on connect & desktop-entry watch changes; push `sync_activity_snapshot` (PipeWire `pipewire.sec.pid`, MPRIS playing PIDs, and all D-Bus MPRIS/SNI tray/portal service PIDs) whenever streams, players, or tray items change; handle `launch_desktop_app` event with workspace activation token (launching into dedicated `systemd --user` `app-*.scope` units when available). |
 | `crates/kylver-ssd/src/` | Add `overview_section.rs` (divider header), `overview_card.rs` (uniform square slot frame + stash status badge), `overview_ghost.rs` (ghost app card); update `overview_filter.rs` and `label.rs` (including origin workspace/stash badge in filtered row mode). |
 | `crates/kylver-gpu/src/decoration_host.rs` | Host pooled/cached `OverviewSectionHeader`, `OverviewCardFrame`, and `OverviewGhostCard` decoration surfaces plus a small LRU texture cache for decoded `.desktop` PNG/SVG ghost icons. |
-| `crates/kylver-compositor/src/stash.rs` (new) | `StashSuspendManager`: PID & cgroup scope resolution (Wayland `get_credentials`, XWayland `_NET_WM_PID`, `/proc/<pid>/cgroup`), multi-window isolation guard, keep-active exemption evaluator (activity snapshot + idle inhibitors + active captures + config allowlist), 250 ms grace timer, atomic cgroup v2 `cgroup.freeze` + safe `rustix::process::kill_process` `SIGSTOP`/`SIGCONT` fallback (skipping raw `SIGSTOP` on unisolated multi-process trees), and `Drop` thaw/resume guard. |
+| `crates/kylver-compositor/src/stash.rs` (new) | `StashSuspendManager`: race-free native Wayland `pidfd` (`SO_PEERPIDFD` / `pidfd_open`) -> `systemd --user` `GetUnitByPIDFD` isolated `app-*.scope` resolution (no raw `SIGSTOP`, never XWayland `_NET_WM_PID`), multi-window scope isolation guard, `never_freeze` (default terminals) & active child check, D-Bus MPRIS/SNI tray/portal owner exemption, clipboard/primary-selection owner protection & socket-backpressure thaw, shell-restart stale-activity fail-safe, explicit-sync (`linux-drm-syncobj-v1`) readiness check / snapshot copy before freeze, keep-active exemption evaluator (activity snapshot + idle inhibitors + active captures + `never_suspend`), 250 ms grace timer, `systemd --user` `FreezeUnit`/`ThawUnit` D-Bus calls, and `Drop` `ThawUnit` guard. |
 | `crates/kylver-compositor/src/{state,shell_protocol,ipc}.rs` & `backend/{render,scene}.rs` | Wire `xdg_toplevel::State::Suspended`, `StashSuspendManager`, `kylver_shell_v1` v6 handlers, updated overview keymap (`Up`/`Down`/`Left`/`Right`, `Mod+PageUp`/`PageDown`, `Enter`, `Shift+Enter`, `Mod+O` cancel, `Mod+S`, `Mod+W`, wheel scroll), off-workspace/stashed GPU texture retention, clipped overview scroll rendering, and ghost card icon compositing. |
 | `crates/kylverctl` | Add `kylverctl window stash/unstash`, update `kylverctl windows` & `kylverctl status` output. |
 | `tests/tear/src/core_overview.rs` | Update & expand property/state-machine tests for global multi-workspace grid, single centered filter row, stash invariants, empty-desktop open, ghost card threshold, 2D spatial nav, and slot-0 promotion. |
@@ -679,8 +708,8 @@ never_suspend = []
 
 ### Phase 4 — Hybrid Stash Suspend Engine & Activity Sync (`kylver-services`, `kylver-shell`, `kylver-protocol`, `kylver-compositor`)
 - Wire `xdg_toplevel::State::Suspended` in `ConfigureWindow`.
-- Expose PIDs on PipeWire running streams and MPRIS `Playing` players in `kylver-services` and push `sync_activity_snapshot` over `kylver_shell_v1` v6.
-- Implement `StashSuspendManager` (exemption checks, multi-window isolation guard, 250 ms grace timer, atomic `cgroup.freeze` + safe `rustix` `SIGSTOP`/`SIGCONT` fallback, live re-evaluation, and guaranteed `Drop` thaw/resume).
+- Resolve PipeWire stream `client.id` -> `pipewire.sec.pid` and collect D-Bus owner PIDs for all MPRIS2 players (`Playing`/`Paused`/`Stopped`) and SNI tray icons in `kylver-services`; push `sync_activity_snapshot` over `kylver_shell_v1` v6.
+- Implement `StashSuspendManager` (race-free `pidfd` -> `GetUnitByPIDFD` isolated `app-*.scope` resolution, `FreezeUnit`/`ThawUnit` via `systemd --user` D-Bus with zero raw `SIGSTOP`, multi-window/D-Bus-service/clipboard/terminal/`never_freeze`/explicit-sync/shell-restart guards, 250 ms grace timer, live re-evaluation, close-triggered modal rescue, and guaranteed `Drop` `ThawUnit`).
 
 ### Phase 5 — Ghost Launcher Cards & CLI/IPC Polish (`kylver-protocol`, `kylver-shell`, `kylver-ssd`, `kylver-gpu`, `kylver-compositor`, `kylverctl`)
 - Implement `sync_app_catalog_fd` and `launch_desktop_app` over `kylver_shell_v1` v6.
@@ -697,12 +726,14 @@ never_suspend = []
   - Overview `Mod+W` close: pressing `Mod+W` on a normal or stashed window emits thaw/`SIGCONT` (if frozen) + `CloseWindow`, keeps overview open (advancing selection cleanly, or remaining open at `0` windows), and is a no-op on ghost app cards.
   - Filtered centered row: typing a non-empty query hides workspace dividers, arranges matched cards in a single vertically centered horizontal row sorted descending by fuzzy score with index `0` auto-selected; clearing the query restores the `1..N + STASH` multi-workspace vertical grid.
   - Ghost trigger: strong app match + 0 or weak (`< 300`) window matches prepends up to `4` ghost cards at the left of the centered filter row and selects ghost `0`, placing weak window matches to their right; strong window match (`>= 300`) suppresses ghost cards.
-  - Promotion: `Enter` / `Shift+Enter` inserts target at slot 0 in `dwindle`/`master` (shifting previous slot 0 to slot 1), preserves `floating == true` and raises to top, and scrolls/inserts properly in `scroll`.
+  - Promotion: `Enter` (`Confirm`) on a normal window switches to its workspace and focuses it **without** reordering `dwindle`/`master` slots; `Shift+Enter` (`PullToCurrent`) and unstashing via `Enter` insert the target at slot `0` in `dwindle`/`master` (shifting previous slot `0` to slot `1`), preserve `floating == true` and raise to top, and scroll/insert properly in `scroll`.
   - 2D spatial navigation: `Up`/`Down` preserves `preferred_col` across variable-width rows and workspace section boundaries.
 - **Suspend Safety Tests (`kylver-compositor`):**
-  - Single-window stashed process receives Wayland `Suspended` then freezes (via `cgroup.freeze` when isolated in an app scope, or `SIGSTOP` for single-process PID) after grace period; unstash or close thaws/`SIGCONT`s immediately; `Drop` resumes all frozen targets.
-  - Multi-window & multi-process guards: two windows sharing a PID/cgroup, or a multi-process parent without cgroup isolation -> stashing sends `Suspended` only and **never** raw `SIGSTOP`.
-  - Keep-active exemptions: matching PipeWire stream PID, MPRIS `Playing`, active `zwp_idle_inhibitor_v1`, active `ext-image-copy-capture-v1` toplevel session, or `stash.never_suspend` allowlist -> `StashedExempt` (no `Suspended`, no freeze); dynamic activity transition toggles suspend state cleanly.
+  - Isolated `app-*.scope` native Wayland window receives Wayland `Suspended` then `systemd` `FreezeUnit` after grace period; unstash or close issues `ThawUnit` immediately; `Drop` calls `ThawUnit` on all frozen units; non-scoped clients stay on `WaylandSuspended` (never raw `SIGSTOP`).
+  - XWayland `_NET_WM_PID` & `pidfd` guard: XWayland windows never receive OS-level freezing; `pidfd` prevents stale/recycled PID freezes.
+  - `never_freeze`, D-Bus service owner & multi-window guards: terminals in `never_freeze`, paused/stopped MPRIS players, SNI tray owners, portal clients, or two windows sharing a scope -> stashing sends `Suspended` only and **never** calls `FreezeUnit`.
+  - Clipboard/primary-selection owner, shell-restart & explicit-sync guards: active clipboard/primary-selection owner is exempted from `FreezeUnit` until ownership transfers (or thawed immediately on paste/socket backpressure); disconnected `kylver-shell` holds new freezes until fresh `sync_activity_snapshot`; freeze defers or copies a compositor-owned thumbnail until `linux-drm-syncobj-v1` acquire point is signaled.
+  - Keep-active exemptions: matching PipeWire `pipewire.sec.pid` (not client-supplied `application.process.id`), MPRIS `Playing`, active `zwp_idle_inhibitor_v1`, active `ext-image-copy-capture-v1` toplevel session, or `stash.never_suspend` allowlist -> `StashedExempt` (no `Suspended`, no `FreezeUnit`); dynamic activity transition toggles suspend state cleanly.
 - **Headless Wayland E2E Tests (`mise run test-compositor`):**
   - Multi-workspace + Stash overview open -> type fuzzy query -> verify single centered row ordering -> `Enter` vs `Shift+Enter` -> verify workspace switch, slot-0 layout geometry, and focus.
   - Sync mock app catalog over `kylver_shell_v1` -> open `Mod+O` on empty workspace -> type app query -> verify ghost card selection -> `Enter` emits `launch_desktop_app` targeting `origin_workspace`.
