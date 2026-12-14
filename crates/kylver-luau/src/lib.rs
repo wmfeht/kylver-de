@@ -3895,4 +3895,170 @@ return M
             );
         }
     }
+
+    #[test]
+    fn bundled_layouts_close_restores_mru_focus_and_respects_scroll_override() {
+        use kylver_core::{Action, CompositorState, LayoutEngine, Size, reduce_with_layout};
+
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut reg = LayoutPluginRegistry::discover(vec![layouts_root], None);
+        let available = reg.ordered_layout_ids();
+
+        for layout_id in [
+            DEFAULT_MASTER_LAYOUT_ID,
+            DEFAULT_DWINDLE_LAYOUT_ID,
+            DEFAULT_SCROLL_LAYOUT_ID,
+        ] {
+            let new_state = |reg: &mut LayoutPluginRegistry| {
+                reg.drop_workspace_state(1);
+                let mut state = CompositorState::new(Size::new(1280, 720));
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::SetAvailableLayouts {
+                        layouts: available.clone(),
+                        default_layout: layout_id.to_owned(),
+                    },
+                    Some(reg),
+                );
+                let w1 = state.allocate_window_id();
+                let w2 = state.allocate_window_id();
+                let w3 = state.allocate_window_id();
+                for id in [w1, w2, w3] {
+                    let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(reg));
+                }
+                (state, w1, w2, w3)
+            };
+
+            // Case A: FocusWindow(1) -> WindowAdded(4) -> WindowRemoved(4).
+            // master/dwindle fall back to MRU (w1); scroll keeps its intentional neighbor override (w2).
+            {
+                let (mut state, w1, w2, _w3) = new_state(&mut reg);
+                let w4 = state.allocate_window_id();
+                let _ =
+                    reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+                let _ =
+                    reduce_with_layout(&mut state, Action::WindowAdded { id: w4 }, Some(&mut reg));
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::WindowRemoved { id: w4 },
+                    Some(&mut reg),
+                );
+                let expected = if layout_id == DEFAULT_SCROLL_LAYOUT_ID {
+                    w2
+                } else {
+                    w1
+                };
+                assert_eq!(
+                    state.focused_window(),
+                    Some(expected),
+                    "{layout_id}: Case A focus after closing w4"
+                );
+            }
+
+            // Case B: FocusWindow(2) -> FocusWindow(1) -> WindowRemoved(1) => w2 in all 3 layouts.
+            {
+                let (mut state, w1, w2, _w3) = new_state(&mut reg);
+                let _ =
+                    reduce_with_layout(&mut state, Action::FocusWindow { id: w2 }, Some(&mut reg));
+                let _ =
+                    reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::WindowRemoved { id: w1 },
+                    Some(&mut reg),
+                );
+                assert_eq!(
+                    state.focused_window(),
+                    Some(w2),
+                    "{layout_id}: Case B focus after closing w1"
+                );
+            }
+
+            // Case C: FocusWindow(1) -> WindowAdded(4) -> ToggleFloating(4) -> WindowRemoved(4) => w1
+            // in ALL 3 layouts (including scroll, because floating w4 left the scroll strip).
+            {
+                let (mut state, w1, _w2, _w3) = new_state(&mut reg);
+                let w4 = state.allocate_window_id();
+                let _ =
+                    reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+                let _ =
+                    reduce_with_layout(&mut state, Action::WindowAdded { id: w4 }, Some(&mut reg));
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::ToggleFloating { id: w4 },
+                    Some(&mut reg),
+                );
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::WindowRemoved { id: w4 },
+                    Some(&mut reg),
+                );
+                assert_eq!(
+                    state.focused_window(),
+                    Some(w1),
+                    "{layout_id}: Case C focus after closing floated transient dialog w4"
+                );
+            }
+
+            // Peer fullscreen preservation on close across master, dwindle, AND scroll:
+            // closing focused fullscreen w3 keeps peer fullscreen w1 focused and fullscreen.
+            {
+                let (mut state, w1, _w2, w3) = new_state(&mut reg);
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::SetFullscreen {
+                        id: w1,
+                        fullscreen: true,
+                    },
+                    Some(&mut reg),
+                );
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::SetFullscreen {
+                        id: w3,
+                        fullscreen: true,
+                    },
+                    Some(&mut reg),
+                );
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::WindowRemoved { id: w3 },
+                    Some(&mut reg),
+                );
+                assert_eq!(
+                    state.focused_window(),
+                    Some(w1),
+                    "{layout_id}: closing focused fullscreen w3 must focus peer fullscreen w1"
+                );
+                assert!(
+                    state.window(w1).expect("w1").fullscreen,
+                    "{layout_id}: peer fullscreen w1 must remain fullscreen"
+                );
+            }
+
+            // SwitchFocusBetweenFloatingAndTiling still preserves last_floating_focus / last_tiled_focus.
+            {
+                let (mut state, w1, w2, _w3) = new_state(&mut reg);
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::ToggleFloating { id: w2 },
+                    Some(&mut reg),
+                );
+                let _ =
+                    reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::SwitchFocusBetweenFloatingAndTiling,
+                    Some(&mut reg),
+                );
+                assert_eq!(state.focused_window(), Some(w2), "{layout_id}");
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::SwitchFocusBetweenFloatingAndTiling,
+                    Some(&mut reg),
+                );
+                assert_eq!(state.focused_window(), Some(w1), "{layout_id}");
+            }
+        }
+    }
 }

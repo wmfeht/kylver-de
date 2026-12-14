@@ -789,6 +789,7 @@ pub struct CompositorState {
     last_tiled_focus: BTreeMap<u32, WindowId>,
     last_floating_focus: BTreeMap<u32, WindowId>,
     last_fullscreen_focus: BTreeMap<u32, WindowId>,
+    workspace_focus_history: BTreeMap<u32, Vec<WindowId>>,
     modal_parents: BTreeMap<WindowId, WindowId>,
     active_grab: Option<ActiveGrab>,
     drag_plugin_handled: bool,
@@ -832,6 +833,7 @@ impl CompositorState {
             last_tiled_focus: BTreeMap::new(),
             last_floating_focus: BTreeMap::new(),
             last_fullscreen_focus: BTreeMap::new(),
+            workspace_focus_history: BTreeMap::new(),
             modal_parents: BTreeMap::new(),
             active_grab: None,
             drag_plugin_handled: false,
@@ -2476,6 +2478,7 @@ pub fn reduce_with_layout(
                 state.last_tiled_focus.retain(|_, w| *w != id);
                 state.last_floating_focus.retain(|_, w| *w != id);
                 state.last_fullscreen_focus.retain(|_, w| *w != id);
+                prune_window_from_focus_history(state, id);
                 state.modal_parents.remove(&id);
                 state.modal_parents.retain(|_, p| *p != id);
                 state.overview_saved_decorations.remove(&id);
@@ -2510,10 +2513,9 @@ pub fn reduce_with_layout(
                     &mut effects,
                     &mut layout_dirty,
                 );
-                if was_focused && state.focused.is_none() && !state.is_locked() {
+                if was_focused && !state.is_locked() {
                     state.focused =
-                        preferred_fullscreen_on_workspace(state, state.active_workspace)
-                            .or_else(|| state.active_workspace_window_order().last().copied());
+                        resolve_focus_after_loss(state, state.active_workspace, state.focused);
                 }
                 if state.overview.active && removed_ws == state.overview.workspace {
                     state.overview.all_items.retain(|w| *w != id);
@@ -3672,6 +3674,8 @@ pub fn reduce_with_layout(
                             .get(id)
                             .is_some_and(|w| w.workspace == active_ws)
                     })
+                    .or_else(|| preferred_fullscreen_on_workspace(state, active_ws))
+                    .or_else(|| mru_focus_on_workspace(state, active_ws))
                     .or_else(|| state.active_workspace_window_order().last().copied());
                 state.focused = restored;
                 if state.focused == prev_focus {
@@ -3795,18 +3799,24 @@ pub fn reduce_with_layout(
             .windows
             .get(&fid)
             .is_some_and(|w| state.is_workspace_visible(w.workspace));
+        let mut focused_ws = None;
         if let Some(win) = state.windows.get_mut(&fid) {
+            let ws = win.workspace;
+            focused_ws = Some(ws);
             if focus_changed || visible {
                 win.urgent = false;
             }
             if win.fullscreen {
-                state.last_fullscreen_focus.insert(win.workspace, fid);
+                state.last_fullscreen_focus.insert(ws, fid);
             }
             if win.floating {
-                state.last_floating_focus.insert(win.workspace, fid);
+                state.last_floating_focus.insert(ws, fid);
             } else {
-                state.last_tiled_focus.insert(win.workspace, fid);
+                state.last_tiled_focus.insert(ws, fid);
             }
+        }
+        if let Some(ws) = focused_ws {
+            record_focus_history(state, ws, fid);
         }
     }
 
@@ -4342,6 +4352,32 @@ fn exit_obstructing_fullscreen_for_focus(
     true
 }
 
+fn record_focus_history(state: &mut CompositorState, ws: u32, id: WindowId) {
+    let stack = state.workspace_focus_history.entry(ws).or_default();
+    if stack.last() == Some(&id) {
+        return;
+    }
+    stack.retain(|&w| w != id);
+    stack.push(id);
+}
+
+fn prune_window_from_focus_history(state: &mut CompositorState, id: WindowId) {
+    state.workspace_focus_history.retain(|_, stack| {
+        stack.retain(|&w| w != id);
+        !stack.is_empty()
+    });
+}
+
+fn mru_focus_on_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
+    state
+        .workspace_focus_history
+        .get(&ws)?
+        .iter()
+        .rev()
+        .copied()
+        .find(|id| state.windows.get(id).is_some_and(|w| w.workspace == ws))
+}
+
 fn preferred_fullscreen_on_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
     state
         .last_fullscreen_focus
@@ -4354,6 +4390,20 @@ fn preferred_fullscreen_on_workspace(state: &CompositorState, ws: u32) -> Option
                 .is_some_and(|w| w.workspace == ws && w.fullscreen)
         })
         .or_else(|| {
+            state
+                .workspace_focus_history
+                .get(&ws)?
+                .iter()
+                .rev()
+                .copied()
+                .find(|id| {
+                    state
+                        .windows
+                        .get(id)
+                        .is_some_and(|w| w.workspace == ws && w.fullscreen)
+                })
+        })
+        .or_else(|| {
             state.order.iter().rev().copied().find(|id| {
                 state
                     .windows
@@ -4361,6 +4411,26 @@ fn preferred_fullscreen_on_workspace(state: &CompositorState, ws: u32) -> Option
                     .is_some_and(|w| w.workspace == ws && w.fullscreen)
             })
         })
+}
+
+fn resolve_focus_after_loss(
+    state: &CompositorState,
+    ws: u32,
+    plugin_suggested: Option<WindowId>,
+) -> Option<WindowId> {
+    let valid_suggestion =
+        plugin_suggested.filter(|fid| state.windows.get(fid).is_some_and(|w| w.workspace == ws));
+    if let Some(fs_id) = preferred_fullscreen_on_workspace(state, ws) {
+        if let Some(fid) = valid_suggestion
+            && state.windows.get(&fid).is_some_and(|w| w.fullscreen)
+        {
+            return Some(fid);
+        }
+        return Some(fs_id);
+    }
+    valid_suggestion
+        .or_else(|| mru_focus_on_workspace(state, ws))
+        .or_else(|| state.workspace_window_order(ws).last().copied())
 }
 
 fn top_fullscreen_on_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
@@ -4380,6 +4450,7 @@ fn top_fullscreen_on_workspace(state: &CompositorState, ws: u32) -> Option<Windo
 
 fn resolve_focus_for_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
     preferred_fullscreen_on_workspace(state, ws)
+        .or_else(|| mru_focus_on_workspace(state, ws))
         .or_else(|| {
             state
                 .last_tiled_focus
@@ -5096,6 +5167,7 @@ fn move_windows_to_workspace_internal(
                 );
             }
         }
+        prune_window_from_focus_history(state, id);
         if state.grabbed_window() == Some(id) {
             state.active_grab = None;
             state.drag_plugin_handled = false;
@@ -5132,15 +5204,8 @@ fn move_windows_to_workspace_internal(
                 .is_some_and(|w| w.workspace == state.active_workspace)
         });
         if !active_still_valid {
-            state.focused = suggested_focus
-                .filter(|fid| {
-                    state
-                        .windows
-                        .get(fid)
-                        .is_some_and(|w| w.workspace == state.active_workspace)
-                })
-                .or_else(|| preferred_fullscreen_on_workspace(state, state.active_workspace))
-                .or_else(|| state.active_workspace_window_order().last().copied());
+            state.focused =
+                resolve_focus_after_loss(state, state.active_workspace, suggested_focus);
         }
     }
 
@@ -5171,6 +5236,7 @@ fn move_windows_to_workspace_internal(
                         .is_some_and(|w| w.workspace == target_ws && !w.floating)
                     {
                         state.last_tiled_focus.insert(target_ws, focus_id);
+                        record_focus_history(state, target_ws, focus_id);
                     }
                 }
             }
@@ -5219,15 +5285,8 @@ fn move_windows_to_workspace_internal(
                     .is_some_and(|w| w.workspace == state.active_workspace)
             });
             if !active_still_valid {
-                state.focused = suggested_focus
-                    .filter(|fid| {
-                        state
-                            .windows
-                            .get(fid)
-                            .is_some_and(|w| w.workspace == state.active_workspace)
-                    })
-                    .or_else(|| preferred_fullscreen_on_workspace(state, state.active_workspace))
-                    .or_else(|| state.active_workspace_window_order().last().copied());
+                state.focused =
+                    resolve_focus_after_loss(state, state.active_workspace, suggested_focus);
             }
         }
         if state.overview.active {
@@ -11625,5 +11684,240 @@ mod tests {
             FULLSCREEN_Z
         );
         assert_eq!(state.windows_back_to_front().last().map(|w| w.id), Some(w1));
+    }
+
+    #[test]
+    fn closing_focused_window_restores_mru_focus_history_cases_a_b_c() {
+        // Case A: windows 1, 2, 3 tiled -> FocusWindow(1) -> WindowAdded(4) -> WindowRemoved(4) => 1.
+        {
+            let mut state = CompositorState::new(Size::new(1280, 720));
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            let w4 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce(&mut state, Action::WindowAdded { id });
+            }
+            let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+            let _ = reduce(&mut state, Action::WindowAdded { id: w4 });
+            assert_eq!(state.focused_window(), Some(w4));
+
+            let fx = reduce(&mut state, Action::WindowRemoved { id: w4 });
+            assert_eq!(state.focused_window(), Some(w1));
+            assert!(fx.contains(&Effect::SetKeyboardFocus { id: Some(w1) }));
+
+            // Continuing to close unwinds the full MRU stack: 1 -> 3 -> 2 -> None.
+            let _ = reduce(&mut state, Action::WindowRemoved { id: w1 });
+            assert_eq!(state.focused_window(), Some(w3));
+            let _ = reduce(&mut state, Action::WindowRemoved { id: w3 });
+            assert_eq!(state.focused_window(), Some(w2));
+            let _ = reduce(&mut state, Action::WindowRemoved { id: w2 });
+            assert_eq!(state.focused_window(), None);
+        }
+
+        // Case B: windows 1, 2, 3 tiled -> FocusWindow(2) -> FocusWindow(1) -> WindowRemoved(1) => 2.
+        {
+            let mut state = CompositorState::new(Size::new(1280, 720));
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce(&mut state, Action::WindowAdded { id });
+            }
+            let _ = reduce(&mut state, Action::FocusWindow { id: w2 });
+            let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+
+            let _ = reduce(&mut state, Action::WindowRemoved { id: w1 });
+            assert_eq!(state.focused_window(), Some(w2));
+
+            let _ = reduce(&mut state, Action::WindowRemoved { id: w2 });
+            assert_eq!(state.focused_window(), Some(w3));
+        }
+
+        // Case C: transient dialog added tiled then floated -> FocusWindow(1) -> WindowAdded(4) ->
+        // ToggleFloating(4) -> WindowRemoved(4) => 1, while preserving SwitchFocusBetweenFloatingAndTiling.
+        {
+            let mut state = CompositorState::new(Size::new(1280, 720));
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            let w4 = state.allocate_window_id();
+            let w5 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce(&mut state, Action::WindowAdded { id });
+            }
+            let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+            let _ = reduce(&mut state, Action::WindowAdded { id: w4 });
+            let _ = reduce(&mut state, Action::ToggleFloating { id: w4 });
+            assert_eq!(state.focused_window(), Some(w4));
+
+            let _ = reduce(&mut state, Action::WindowRemoved { id: w4 });
+            assert_eq!(state.focused_window(), Some(w1));
+
+            // Floating/tiling toggle still uses last_floating_focus / last_tiled_focus.
+            let _ = reduce(&mut state, Action::WindowAdded { id: w5 });
+            let _ = reduce(&mut state, Action::ToggleFloating { id: w5 });
+            let _ = reduce(&mut state, Action::FocusWindow { id: w2 });
+            let _ = reduce(&mut state, Action::SwitchFocusBetweenFloatingAndTiling);
+            assert_eq!(state.focused_window(), Some(w5));
+            let _ = reduce(&mut state, Action::SwitchFocusBetweenFloatingAndTiling);
+            assert_eq!(state.focused_window(), Some(w2));
+        }
+    }
+
+    #[test]
+    fn closing_window_respects_layout_focus_override_and_peer_fullscreen_preference() {
+        struct CloseOverrideLayout {
+            override_focus: Option<WindowId>,
+        }
+
+        impl LayoutEngine for CloseOverrideLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                MasterFallbackLayout.compute(input)
+            }
+
+            fn on_event(
+                &mut self,
+                _workspace: u32,
+                event: &LayoutEvent,
+                _input: &LayoutInput,
+            ) -> Result<LayoutEffects, String> {
+                if matches!(event, LayoutEvent::WindowRemoved { .. }) {
+                    return Ok(LayoutEffects {
+                        handled: true,
+                        focus: self.override_focus,
+                        ..LayoutEffects::default()
+                    });
+                }
+                Ok(LayoutEffects::default())
+            }
+        }
+
+        // 1. When no fullscreen window remains, a layout plugin's explicit `fx.focus` still wins
+        //    over the MRU focus history fallback.
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let w4 = state.allocate_window_id();
+        let mut engine = CloseOverrideLayout {
+            override_focus: Some(w2),
+        };
+        for id in [w1, w2, w3] {
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut engine));
+        }
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::FocusWindow { id: w1 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w4 },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowRemoved { id: w4 },
+            Some(&mut engine),
+        );
+        assert_eq!(
+            state.focused_window(),
+            Some(w2),
+            "layout plugin focus override must still win over MRU fallback when no fullscreen remains"
+        );
+
+        // 2. When a peer fullscreen window remains and the layout plugin blindly suggests a
+        //    non-fullscreen neighbor, the peer fullscreen window stays focused and fullscreen.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w1,
+                fullscreen: true,
+            },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetFullscreen {
+                id: w3,
+                fullscreen: true,
+            },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w3));
+        engine.override_focus = Some(w2);
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowRemoved { id: w3 },
+            Some(&mut engine),
+        );
+        assert_eq!(state.focused_window(), Some(w1));
+        assert!(
+            state.window(w1).expect("w1").fullscreen,
+            "peer fullscreen window must not be knocked out of fullscreen by a non-fullscreen layout suggestion"
+        );
+
+        // 3. With three peer fullscreen windows, closing the focused one prefers the MRU peer
+        //    fullscreen window rather than creation order.
+        let mut fs_state = CompositorState::new(Size::new(1280, 720));
+        let f1 = fs_state.allocate_window_id();
+        let f2 = fs_state.allocate_window_id();
+        let f3 = fs_state.allocate_window_id();
+        for id in [f1, f2, f3] {
+            let _ = reduce(&mut fs_state, Action::WindowAdded { id });
+        }
+        for id in [f1, f2, f3] {
+            let _ = reduce(
+                &mut fs_state,
+                Action::SetFullscreen {
+                    id,
+                    fullscreen: true,
+                },
+            );
+        }
+        let _ = reduce(&mut fs_state, Action::FocusWindow { id: f1 });
+        let _ = reduce(&mut fs_state, Action::FocusWindow { id: f3 });
+        let _ = reduce(&mut fs_state, Action::WindowRemoved { id: f3 });
+        assert_eq!(fs_state.focused_window(), Some(f1));
+        assert!(fs_state.window(f1).expect("f1").fullscreen);
+    }
+
+    #[test]
+    fn moving_focused_window_workspace_switch_and_unlock_restore_mru_focus_history() {
+        // Moving the focused window to another workspace returns source workspace focus to MRU.
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let w4 = state.allocate_window_id();
+        for id in [w1, w2, w3] {
+            let _ = reduce(&mut state, Action::WindowAdded { id });
+        }
+        let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w4 });
+        assert_eq!(state.focused_window(), Some(w4));
+
+        let _ = reduce(&mut state, Action::MoveFocusedToWorkspace(2));
+        assert_eq!(state.window(w4).expect("w4").workspace, 2);
+        assert_eq!(state.focused_window(), Some(w1));
+
+        // Background removal of the previously focused window on an inactive workspace restores
+        // the next MRU window when switching back.
+        let _ = reduce(&mut state, Action::FocusWindow { id: w2 });
+        let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w1 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(state.focused_window(), Some(w2));
+
+        // Closing the pre-lock focused window while locked restores the MRU window on unlock.
+        let w5 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w5 });
+        assert_eq!(state.focused_window(), Some(w5));
+        let _ = reduce(&mut state, Action::LockSession);
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w5 });
+        let _ = reduce(&mut state, Action::SessionUnlocked);
+        assert_eq!(state.focused_window(), Some(w2));
     }
 }
