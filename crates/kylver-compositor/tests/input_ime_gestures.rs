@@ -2564,7 +2564,9 @@ fn gesture_arbitration_and_wl_touch_surface_local_coordinates() {
     );
 
     // Close overview and place window 1 at an explicit settled rect for exact touch verification.
-    state.dispatch(Action::CloseOverview { confirm: false });
+    state.dispatch(Action::CloseOverview {
+        mode: kylver_core::CloseOverviewMode::Cancel,
+    });
     state.dispatch(Action::SetFloatingRect {
         id: first_win_id,
         rect: Rect::new(100.0, 80.0, 600.0, 400.0),

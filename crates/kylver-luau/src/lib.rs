@@ -1194,11 +1194,15 @@ return M
             }]
         );
 
-        // Fallback keybinds (empty registry) map Mod+O to ToggleOverview.
+        // Fallback keybinds (empty registry) map Mod+O to ToggleOverview and Mod+S to StashFocused.
         let empty_reg = WorkflowRegistry::discover(Vec::new());
         assert_eq!(
             empty_reg.dispatch_key(&KeyChord::parse("Mod+O").expect("parse"), &ctx),
             Some(vec![Action::ToggleOverview])
+        );
+        assert_eq!(
+            empty_reg.dispatch_key(&KeyChord::parse("Mod+S").expect("parse"), &ctx),
+            Some(vec![Action::StashFocused])
         );
     }
 

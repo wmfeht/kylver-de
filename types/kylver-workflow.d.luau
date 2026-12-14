@@ -41,6 +41,7 @@ export type KylverActions = {
 	move_to_workspace: (workspace: number) -> ActionSpec,
 	spawn: (program: string, args: { string }?) -> ActionSpec,
 	toggle_overview: () -> ActionSpec,
+	stash_focused: () -> ActionSpec,
 	focus_direction: (dir: Direction) -> ActionSpec,
 	move_direction: (dir: Direction) -> ActionSpec,
 	toggle_fullscreen: () -> ActionSpec,

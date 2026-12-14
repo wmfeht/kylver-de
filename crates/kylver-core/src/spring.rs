@@ -471,14 +471,24 @@ impl SpringReconciler {
         let mut out = Vec::with_capacity(self.windows.len());
 
         if let Some(slide) = &self.workspace_slide {
+            let overview_active = state.is_overview_active();
+            let overview_all = &state.overview().all_items;
             let cull_limit = slide.stride + SLOT_OFFSCREEN_CULL_MARGIN;
             for (&id, anim) in &self.windows {
-                if state.window(id).is_none() {
+                let Some(win) = state.window(id) else {
                     continue;
-                }
+                };
                 let Some(slot) = slide.slots.iter().find(|s| s.workspace == anim.workspace) else {
                     continue;
                 };
+                if win.stashed
+                    && !(overview_active
+                        && slot.in_overview
+                        && anim.workspace == active_ws
+                        && overview_all.contains(&id))
+                {
+                    continue;
+                }
                 let offset_y = slot.slot_index as f32 * slide.stride - slide.camera_y.value;
                 if offset_y.abs() >= cull_limit {
                     continue;
@@ -495,9 +505,16 @@ impl SpringReconciler {
             }
         } else {
             let in_overview = state.is_overview_active();
+            let overview_all = &state.overview().all_items;
             for (&id, anim) in &self.windows {
                 if anim.workspace == active_ws
-                    && state.window(id).is_some_and(|w| w.workspace == active_ws)
+                    && state.window(id).is_some_and(|w| {
+                        if in_overview {
+                            overview_all.contains(&id)
+                        } else {
+                            !w.stashed && w.workspace == active_ws
+                        }
+                    })
                 {
                     out.push(ReconciledWindow {
                         id,
@@ -687,25 +704,43 @@ impl SpringReconciler {
         }
         geometry_changed |= slide_active || self.workspace_slide.is_some();
 
-        // Prune closed windows and windows belonging to slots no longer on the strip.
+        // Prune closed windows, stashed windows outside overview, and windows belonging to slots
+        // no longer on the strip.
         let prev_window_count = self.windows.len();
+        let overview_all = &state.overview().all_items;
         if let Some(slide) = &self.workspace_slide {
             self.windows.retain(|&id, anim| {
                 state.window(id).is_some_and(|w| {
-                    w.workspace == active_ws
-                        || (w.workspace == anim.workspace
-                            && slide.slots.iter().any(|s| s.workspace == w.workspace))
+                    if w.stashed {
+                        now_overview && overview_all.contains(&id)
+                    } else {
+                        w.workspace == active_ws
+                            || (now_overview && overview_all.contains(&id))
+                            || (w.workspace == anim.workspace
+                                && slide.slots.iter().any(|s| s.workspace == w.workspace))
+                    }
                 })
             });
         } else {
-            self.windows
-                .retain(|&id, _| state.window(id).is_some_and(|w| w.workspace == active_ws));
+            self.windows.retain(|&id, _| {
+                state.window(id).is_some_and(|w| {
+                    if now_overview {
+                        overview_all.contains(&id) || (!w.stashed && w.workspace == active_ws)
+                    } else {
+                        !w.stashed && w.workspace == active_ws
+                    }
+                })
+            });
         }
         if self.windows.len() != prev_window_count {
             geometry_changed = true;
         }
 
-        let visible_order = state.active_workspace_window_order();
+        let visible_order: Vec<WindowId> = if now_overview {
+            overview_all.clone()
+        } else {
+            state.active_workspace_window_order()
+        };
         let use_overview_omega = now_overview
             || visible_order.iter().any(|id| {
                 state
@@ -836,7 +871,7 @@ fn should_snap_window(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Action, Size, reduce};
+    use crate::{Action, CloseOverviewMode, Size, reduce};
 
     #[test]
     fn critically_damped_spring_converges_monotonically_without_overshoot() {
@@ -1315,7 +1350,12 @@ mod tests {
 
         // Cancel overview on WS 2 -> returns to origin WS 1 (normal desktop):
         // Outgoing WS 2 keeps `in_overview = true`, incoming WS 1 has `in_overview = false`!
-        let _ = reduce(&mut state, Action::CloseOverview { confirm: false });
+        let _ = reduce(
+            &mut state,
+            Action::CloseOverview {
+                mode: CloseOverviewMode::Cancel,
+            },
+        );
         assert!(reconciler.reconcile(&state, 1.0 / 60.0));
         let vis_cancel = reconciler.visible_windows(&state);
         assert_eq!(vis_cancel.len(), 2);
@@ -1904,7 +1944,12 @@ mod tests {
         assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
         assert_eq!(reconciler.geometry_revision(), ov_idle_rev);
 
-        let _ = reduce(&mut state, Action::CloseOverview { confirm: true });
+        let _ = reduce(
+            &mut state,
+            Action::CloseOverview {
+                mode: CloseOverviewMode::Confirm,
+            },
+        );
         assert!(reconciler.reconcile(&state, 1.0 / 60.0));
         assert!(reconciler.geometry_revision() > ov_idle_rev);
         settle(&mut reconciler, &state);
@@ -2062,5 +2107,119 @@ mod tests {
         assert_eq!(reconciler.geometry_revision(), settled_rev + 2);
         assert!(!reconciler.reconcile(&state, 1.0 / 60.0));
         assert_eq!(reconciler.geometry_revision(), settled_rev + 2);
+    }
+
+    #[test]
+    fn stashed_window_pruned_from_desktop_and_reconciled_in_overview() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let mut reconciler = SpringReconciler::default();
+
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reconciler.reconcile_with_animations(&state, 0.0, false);
+
+        let w2_rect = state.window(w2).expect("w2").desired_pose.rect;
+        let w2_cx = w2_rect.x + w2_rect.width * 0.5;
+        let w2_cy = w2_rect.y + w2_rect.height * 0.5;
+        assert_eq!(
+            reconciler.window_at(w2_cx, w2_cy).map(|(id, _, _)| id),
+            Some(w2)
+        );
+        assert!(
+            reconciler
+                .visible_windows(&state)
+                .iter()
+                .any(|w| w.id == w2)
+        );
+
+        // Stash w2: immediately excluded from visible_windows and pruned from window_at on the
+        // very next reconcile (both non-slide and mid-workspace-slide!).
+        let _ = reduce(&mut state, Action::StashWindow(w2));
+        assert!(
+            !reconciler
+                .visible_windows(&state)
+                .iter()
+                .any(|w| w.id == w2),
+            "stashed window must never appear in desktop visible_windows"
+        );
+        let _ = reconciler.reconcile(&state, 1.0 / 60.0);
+        assert!(
+            !reconciler
+                .visible_windows(&state)
+                .iter()
+                .any(|w| w.id == w2)
+        );
+        assert_ne!(
+            reconciler.window_at(w2_cx, w2_cy).map(|(id, _, _)| id),
+            Some(w2),
+            "stashed window must never hit-test on normal desktop"
+        );
+
+        // Trigger a workspace slide (ws 1 -> ws 2) and ensure stashed w2 never leaks into slides.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reconciler.reconcile(&state, 1.0 / 60.0);
+        assert!(reconciler.is_workspace_sliding());
+        assert!(
+            !reconciler
+                .visible_windows(&state)
+                .iter()
+                .any(|w| w.id == w2),
+            "stashed window must never appear during workspace slides"
+        );
+
+        // Open overview: stashed w2 MUST reconcile into visible_windows with its overview pose
+        // and hit-test cleanly at its overview card center!
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        let _ = reconciler.reconcile_with_animations(&state, 0.0, false);
+        let _ = reduce(&mut state, Action::OpenOverview);
+        for _ in 0..120 {
+            if !reconciler.reconcile(&state, 1.0 / 60.0) {
+                break;
+            }
+        }
+        let ov_visible = reconciler.visible_windows(&state);
+        let w2_ov = ov_visible
+            .iter()
+            .find(|w| w.id == w2)
+            .expect("stashed window must appear in overview visible_windows");
+        assert!(w2_ov.in_overview);
+        assert!(w2_ov.pose.opacity > 0.5);
+        let w2_target = &state.window(w2).expect("w2").desired_pose;
+        assert!((w2_ov.pose.rect.x - w2_target.rect.x).abs() < 1.0);
+        assert!((w2_ov.pose.rect.y - w2_target.rect.y).abs() < 1.0);
+        let card = state
+            .overview()
+            .cards
+            .iter()
+            .find(|c| c.id == w2)
+            .expect("w2 overview card");
+        let card_cx = card.visual_rect.x + card.visual_rect.width * 0.5;
+        let card_cy = card.visual_rect.y + card.visual_rect.height * 0.5;
+        assert_eq!(
+            reconciler.window_at(card_cx, card_cy).map(|(id, _, _)| id),
+            Some(w2),
+            "stashed window must hit-test at its overview card center while overview is active"
+        );
+
+        // Cancel overview -> stashed w2 is immediately pruned from desktop again.
+        let _ = reduce(
+            &mut state,
+            Action::CloseOverview {
+                mode: CloseOverviewMode::Cancel,
+            },
+        );
+        let _ = reconciler.reconcile(&state, 1.0 / 60.0);
+        assert!(
+            !reconciler
+                .visible_windows(&state)
+                .iter()
+                .any(|w| w.id == w2)
+        );
+        assert_ne!(
+            reconciler.window_at(card_cx, card_cy).map(|(id, _, _)| id),
+            Some(w2)
+        );
     }
 }

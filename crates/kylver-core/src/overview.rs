@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Anchor, DecorationStyle, Rect, Size, WindowId, WindowPose};
+use crate::{Anchor, DecorationStyle, OutputId, Rect, Size, WindowId, WindowPose};
 
 /// Default base zoom factor for cards in overview mode.
 pub const DEFAULT_OVERVIEW_ZOOM: f32 = 0.52;
@@ -138,6 +138,8 @@ pub struct OverviewState {
     pub active: bool,
     /// 1-based workspace currently being previewed in overview.
     pub workspace: u32,
+    /// Output that was focused before overview opened (restored on cancel and targeted by pull).
+    pub origin_output: OutputId,
     /// 1-based workspace that was active before overview opened (restored on cancel).
     pub origin_workspace: u32,
     /// Window that had keyboard focus before overview opened (restored on cancel).
@@ -175,6 +177,7 @@ impl Default for OverviewState {
         Self {
             active: false,
             workspace: 1,
+            origin_output: OutputId::DEFAULT,
             origin_workspace: 1,
             origin_window: None,
             selected: None,

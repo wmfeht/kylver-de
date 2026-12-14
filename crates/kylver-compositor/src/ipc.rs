@@ -18,7 +18,7 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{Action, DpmsMode, LayoutValue, WindowId};
+use kylver_core::{Action, CloseOverviewMode, DpmsMode, LayoutValue, WindowId};
 use kylver_protocol::ipc::{
     CaptureAction, ControlRequest, ControlResponse, DecorationCommand, DpmsAction, InputCommand,
     LockAction, MonitorCommand, NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand,
@@ -591,7 +591,12 @@ fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchO
                     "Overview opened"
                 }
                 OverviewAction::Close { confirm } => {
-                    state.dispatch(Action::CloseOverview { confirm });
+                    let mode = if confirm {
+                        CloseOverviewMode::Confirm
+                    } else {
+                        CloseOverviewMode::Cancel
+                    };
+                    state.dispatch(Action::CloseOverview { mode });
                     if confirm {
                         "Overview confirmed"
                     } else {
@@ -1729,6 +1734,7 @@ mod tests {
         for ctx in [&scroll_ctx, &master_ctx] {
             assert_eq!(trigger("Mod+W", ctx), vec![Action::CloseFocused]);
             assert_eq!(trigger("Mod+O", ctx), vec![Action::ToggleOverview]);
+            assert_eq!(trigger("Mod+S", ctx), vec![Action::StashFocused]);
             assert_eq!(trigger("Mod+Shift+F", ctx), vec![Action::ToggleFullscreen]);
             assert_eq!(trigger("Mod+V", ctx), vec![Action::ToggleFocusedFloating]);
             assert_eq!(

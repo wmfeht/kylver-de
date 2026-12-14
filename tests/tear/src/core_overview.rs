@@ -214,7 +214,12 @@ impl Host for OverviewHost {
                 let _ = reduce(&mut app.comp, Action::OverviewSetFilter(s));
             }
             OverviewModelAction::CompCloseOverview(confirm) => {
-                let _ = reduce(&mut app.comp, Action::CloseOverview { confirm });
+                let mode = if confirm {
+                    kylver_core::CloseOverviewMode::Confirm
+                } else {
+                    kylver_core::CloseOverviewMode::Cancel
+                };
+                let _ = reduce(&mut app.comp, Action::CloseOverview { mode });
             }
         }
         Ok(())

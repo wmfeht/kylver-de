@@ -309,7 +309,13 @@ impl Host for OtherLayoutHost {
             },
             OtherLayoutAction::EndGrab => Action::EndGrab,
             OtherLayoutAction::OpenOverview => Action::OpenOverview,
-            OtherLayoutAction::CloseOverview { confirm } => Action::CloseOverview { confirm },
+            OtherLayoutAction::CloseOverview { confirm } => Action::CloseOverview {
+                mode: if confirm {
+                    kylver_core::CloseOverviewMode::Confirm
+                } else {
+                    kylver_core::CloseOverviewMode::Cancel
+                },
+            },
             OtherLayoutAction::OverviewSelectDelta(d) => Action::OverviewSelectDelta(d),
             OtherLayoutAction::OverviewFilterAppend(s) => Action::OverviewFilterAppend(s),
             OtherLayoutAction::OverviewFilterClear => Action::OverviewFilterClear,

@@ -11,10 +11,11 @@ use std::{
 };
 
 use kylver_core::{
-    Action, AudioAction, BrightnessAction, BrightnessTarget, CompositorState as CoreState,
-    DEFAULT_OVERVIEW_LABEL_GAP, DpmsMode, Effect, GesturePhase, KeyChord, KeyModifiers,
-    MediaAction, NotificationAction, OutputId, OutputInsets, Rect, ResizeEdges, Size, SpringConfig,
-    SpringReconciler, WindowDecorationContext, WindowId, WindowPose,
+    Action, AudioAction, BrightnessAction, BrightnessTarget, CloseOverviewMode,
+    CompositorState as CoreState, DEFAULT_OVERVIEW_LABEL_GAP, DpmsMode, Effect, GesturePhase,
+    KeyChord, KeyModifiers, MediaAction, NotificationAction, OutputId, OutputInsets, Rect,
+    ResizeEdges, Size, SpringConfig, SpringReconciler, StashSuspendState, WindowDecorationContext,
+    WindowId, WindowPose,
 };
 use kylver_gpu::{
     CaptureDmabufFormat, ClientBufferId, DrmFormatModifier, PanelId, ScanoutFormatModifier,
@@ -2029,9 +2030,7 @@ impl KylverState {
                 },
                 Some(&mut self.layout_registry),
             );
-            for effect in cancel_effects {
-                self.execute_effect(effect);
-            }
+            self.execute_effects(cancel_effects);
         }
         if matches!(
             action,
@@ -2044,6 +2043,11 @@ impl KylverState {
                 | Action::SetMaximized { .. }
                 | Action::ToggleMaximize
                 | Action::SetUrgent { .. }
+                | Action::StashFocused
+                | Action::StashWindow(_)
+                | Action::UnstashWindow { .. }
+                | Action::ToggleStashSelectedInOverview
+                | Action::WindowSuspendStateChanged { .. }
         ) {
             self.metadata_revision = self.metadata_revision.wrapping_add(1);
         }
@@ -2095,9 +2099,7 @@ impl KylverState {
         {
             self.persist_workspace_layouts();
         }
-        for effect in effects {
-            self.execute_effect(effect);
-        }
+        self.execute_effects(effects);
         if let Some(removed_id) = removed_window_id {
             self.image_capture.handle_window_removed(removed_id);
         }
@@ -2121,9 +2123,7 @@ impl KylverState {
                         cycle_action.clone(),
                         Some(&mut self.layout_registry),
                     );
-                    for effect in step_effects {
-                        self.execute_effect(effect);
-                    }
+                    self.execute_effects(step_effects);
                     let Some(cur) = self.core.focused_window() else {
                         resolved = None;
                         break;
@@ -2145,9 +2145,7 @@ impl KylverState {
                     Action::FocusWindow { id: target_modal },
                     Some(&mut self.layout_registry),
                 );
-                for effect in modal_effects {
-                    self.execute_effect(effect);
-                }
+                self.execute_effects(modal_effects);
             }
         }
         let now_overview = self.core.is_overview_active();
@@ -2168,9 +2166,7 @@ impl KylverState {
                 },
                 Some(&mut self.layout_registry),
             );
-            for effect in cancel_effects {
-                self.execute_effect(effect);
-            }
+            self.execute_effects(cancel_effects);
         }
         if now_overview {
             self.deactivate_pointer_constraint();
@@ -3018,9 +3014,14 @@ impl KylverState {
     }
 
     /// Focuses window `id`, switching to its workspace first if needed. Returns `true` if the
-    /// window exists.
+    /// window exists and is not stashed.
     pub fn focus_window(&mut self, id: WindowId) -> bool {
-        let Some(workspace) = self.core.window(id).map(|w| w.workspace) else {
+        let Some(workspace) = self
+            .core
+            .window(id)
+            .filter(|w| !w.stashed)
+            .map(|w| w.workspace)
+        else {
             return false;
         };
         if workspace != self.core.active_workspace() {
@@ -3132,8 +3133,30 @@ impl KylverState {
         SettingsLaunchOutcome::Spawned { program, args }
     }
 
+    /// Clears `xdg_toplevel::State::Suspended` before closing a stashed Wayland toplevel so the
+    /// client wakes promptly to process `xdg_toplevel::close` (e.g. "Save changes?" dialogs).
+    fn wake_stashed_toplevel_before_close(&self, id: WindowId) {
+        if !self.core.is_window_stashed(id) {
+            return;
+        }
+        if let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) {
+            let was_suspended = toplevel.with_pending_state(|pending| {
+                let had = pending.states.contains(xdg_toplevel::State::Suspended);
+                pending.states.unset(xdg_toplevel::State::Suspended);
+                had
+            });
+            if was_suspended {
+                toplevel.send_configure();
+            }
+        }
+    }
+
     /// Sends a graceful close request to window `id`. Returns `true` if the window exists.
     pub fn close_window(&mut self, id: WindowId) -> bool {
+        if !self.windows.contains_key(&id) {
+            return false;
+        }
+        self.wake_stashed_toplevel_before_close(id);
         let Some(window) = self.windows.get(&id) else {
             return false;
         };
@@ -4287,7 +4310,13 @@ impl KylverState {
 
         // Check command chords first before printable text fallback.
         if modifiers.mod_key && key == "o" {
-            return OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: true }]);
+            return OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
+                mode: CloseOverviewMode::Cancel,
+            }]);
+        }
+
+        if modifiers.mod_key && !modifiers.ctrl && !modifiers.shift && key == "s" {
+            return OverviewKeyOutcome::Actions(vec![Action::ToggleStashSelectedInOverview]);
         }
 
         if modifiers.mod_key && !modifiers.ctrl && key.len() == 1 {
@@ -4336,7 +4365,12 @@ impl KylverState {
             }
             "return" | "enter" | "kp_enter" => {
                 return if overview.selected.is_some() {
-                    OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: true }])
+                    let mode = if modifiers.shift {
+                        CloseOverviewMode::PullToCurrent
+                    } else {
+                        CloseOverviewMode::Confirm
+                    };
+                    OverviewKeyOutcome::Actions(vec![Action::CloseOverview { mode }])
                 } else {
                     OverviewKeyOutcome::Swallow
                 };
@@ -4345,7 +4379,9 @@ impl KylverState {
                 return if !overview.filter_query.is_empty() {
                     OverviewKeyOutcome::Actions(vec![Action::OverviewFilterClear])
                 } else {
-                    OverviewKeyOutcome::Actions(vec![Action::CloseOverview { confirm: false }])
+                    OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
+                        mode: CloseOverviewMode::Cancel,
+                    }])
                 };
             }
             "backspace" => {
@@ -4358,14 +4394,18 @@ impl KylverState {
                 };
             }
             "delete" => {
-                return if let Some(sel) = overview.selected {
+                return if overview.filter_query.is_empty()
+                    && let Some(sel) = overview.selected
+                {
                     OverviewKeyOutcome::CloseWindow(sel)
                 } else {
                     OverviewKeyOutcome::Swallow
                 };
             }
             "kp_delete" if typed_char.is_none() => {
-                return if let Some(sel) = overview.selected {
+                return if overview.filter_query.is_empty()
+                    && let Some(sel) = overview.selected
+                {
                     OverviewKeyOutcome::CloseWindow(sel)
                 } else {
                     OverviewKeyOutcome::Swallow
@@ -4537,7 +4577,24 @@ impl KylverState {
         self.modifiers.alt || self.modifiers.logo
     }
 
-    fn execute_effect(&mut self, effect: Effect) {
+    fn execute_effects(&mut self, effects: Vec<Effect>) {
+        let configured_ids: Vec<WindowId> = effects
+            .iter()
+            .filter_map(|fx| match fx {
+                Effect::ConfigureWindow { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for effect in effects {
+            let defer_resume_configure = matches!(
+                &effect,
+                Effect::ResumeStashedWindow { id } if configured_ids.contains(id)
+            );
+            self.execute_effect(effect, defer_resume_configure);
+        }
+    }
+
+    fn execute_effect(&mut self, effect: Effect, defer_resume_configure: bool) {
         match effect {
             Effect::ConfigureWindow {
                 id,
@@ -4546,6 +4603,7 @@ impl KylverState {
                 tiled,
                 fullscreen,
                 maximized,
+                suspended,
             } => {
                 let insets = crate::ssd_input::desired_window_content_insets(
                     self,
@@ -4574,6 +4632,11 @@ impl KylverState {
                                 } else {
                                     pending.states.unset(xdg_toplevel::State::Maximized);
                                 }
+                                if suspended {
+                                    pending.states.set(xdg_toplevel::State::Suspended);
+                                } else {
+                                    pending.states.unset(xdg_toplevel::State::Suspended);
+                                }
                                 for edge in [
                                     xdg_toplevel::State::TiledLeft,
                                     xdg_toplevel::State::TiledRight,
@@ -4596,6 +4659,58 @@ impl KylverState {
                         }
                     }
                 }
+            }
+            Effect::EvaluateWindowStashSuspend { id } => {
+                // Phase 1 stub: mark Wayland `xdg_toplevel::State::Suspended` (and clear
+                // `Activated`/`Fullscreen`) and mirror `WaylandSuspended` into `kylver-core`.
+                // X11 windows lack `xdg_toplevel::State::Suspended`, so mirror `StashedExempt`
+                // until Phase 4 plugs in the full `StashSuspendManager` (keep-active exemptions +
+                // `systemd --user` `FreezeUnit`/`ThawUnit` controlled by `stash.enable_freeze`).
+                let next_state = match self.windows.get(&id) {
+                    Some(ManagedWindow::Wayland(toplevel)) => {
+                        toplevel.with_pending_state(|pending| {
+                            pending.states.unset(xdg_toplevel::State::Activated);
+                            pending.states.unset(xdg_toplevel::State::Fullscreen);
+                            pending.states.set(xdg_toplevel::State::Suspended);
+                        });
+                        toplevel.send_configure();
+                        StashSuspendState::WaylandSuspended
+                    }
+                    Some(ManagedWindow::X11(x11)) => {
+                        let _ = x11.set_fullscreen(false);
+                        let _ = x11.set_activated(false);
+                        StashSuspendState::StashedExempt
+                    }
+                    None => StashSuspendState::WaylandSuspended,
+                };
+                let _ = kylver_core::reduce_with_layout(
+                    &mut self.core,
+                    Action::WindowSuspendStateChanged {
+                        id,
+                        state: next_state,
+                    },
+                    None,
+                );
+            }
+            Effect::ResumeStashedWindow { id } => {
+                if let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) {
+                    let was_suspended = toplevel.with_pending_state(|pending| {
+                        let had = pending.states.contains(xdg_toplevel::State::Suspended);
+                        pending.states.unset(xdg_toplevel::State::Suspended);
+                        had
+                    });
+                    if was_suspended && !defer_resume_configure {
+                        toplevel.send_configure();
+                    }
+                }
+                let _ = kylver_core::reduce_with_layout(
+                    &mut self.core,
+                    Action::WindowSuspendStateChanged {
+                        id,
+                        state: StashSuspendState::Active,
+                    },
+                    None,
+                );
             }
             Effect::SetKeyboardFocus { id } => {
                 if self.core.is_locked() {
@@ -4636,6 +4751,7 @@ impl KylverState {
                 keyboard.set_focus(self, target, serial);
             }
             Effect::CloseWindow { id } => {
+                self.wake_stashed_toplevel_before_close(id);
                 if let Some(window) = self.windows.get(&id) {
                     match window {
                         ManagedWindow::Wayland(toplevel) => toplevel.send_close(),
@@ -6980,10 +7096,17 @@ impl KylverState {
                 match button {
                     BTN_LEFT => {
                         if let Some(win_id) = self.overview_window_at(px, py) {
+                            let mode = if self.modifiers.shift {
+                                CloseOverviewMode::PullToCurrent
+                            } else {
+                                CloseOverviewMode::Confirm
+                            };
                             self.dispatch(Action::OverviewSelectWindow(win_id));
-                            self.dispatch(Action::CloseOverview { confirm: true });
+                            self.dispatch(Action::CloseOverview { mode });
                         } else {
-                            self.dispatch(Action::CloseOverview { confirm: false });
+                            self.dispatch(Action::CloseOverview {
+                                mode: CloseOverviewMode::Cancel,
+                            });
                         }
                         self.refresh_pointer_focus(time_msec);
                     }
@@ -7806,9 +7929,13 @@ impl KylverState {
 
             if let Some(win_id) = self.overview_window_at(pos.x as f32, pos.y as f32) {
                 self.dispatch(Action::OverviewSelectWindow(win_id));
-                self.dispatch(Action::CloseOverview { confirm: true });
+                self.dispatch(Action::CloseOverview {
+                    mode: CloseOverviewMode::Confirm,
+                });
             } else {
-                self.dispatch(Action::CloseOverview { confirm: false });
+                self.dispatch(Action::CloseOverview {
+                    mode: CloseOverviewMode::Cancel,
+                });
             }
             self.refresh_pointer_focus(time_msec);
             return;
@@ -8483,7 +8610,9 @@ impl KylverState {
                             if swipe.accum_dy < -40.0 && !overview_active {
                                 self.dispatch(Action::OpenOverview);
                             } else if swipe.accum_dy > 40.0 && overview_active {
-                                self.dispatch(Action::CloseOverview { confirm: true });
+                                self.dispatch(Action::CloseOverview {
+                                    mode: CloseOverviewMode::Confirm,
+                                });
                             }
                         }
                     }
@@ -10967,7 +11096,56 @@ mod tests {
             OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectIndex(1)]
         ));
 
-        // Non-empty filter: Space appends ' ', Escape clears filter first.
+        let shift = KeyModifiers {
+            shift: true,
+            ..KeyModifiers::default()
+        };
+
+        // Mod+O cancels overview; Mod+S toggles stash on selected card;
+        // Return confirms in place while Shift+Return pulls into current workspace.
+        assert!(matches!(
+            state.overview_key_outcome("o", mod_key, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::CloseOverview { mode: CloseOverviewMode::Cancel }]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("s", mod_key, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::ToggleStashSelectedInOverview]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Return", none, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::CloseOverview { mode: CloseOverviewMode::Confirm }]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Return", shift, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::CloseOverview { mode: CloseOverviewMode::PullToCurrent }]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("KP_Enter", shift, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::CloseOverview { mode: CloseOverviewMode::PullToCurrent }]
+        ));
+
+        // While filtering (even with matches), Delete / KP_Delete are swallowed so reflex
+        // text-editing taps never close a window, whereas Mod+W still closes anytime.
+        state.dispatch(Action::OverviewSetFilter("code".to_owned()));
+        assert_eq!(state.core.overview().selected, Some(w2));
+        assert!(matches!(
+            state.overview_key_outcome("Delete", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("KP_Delete", none, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("w", mod_key, None),
+            OverviewKeyOutcome::CloseWindow(id) if id == w2
+        ));
+
+        // Non-empty filter with 0 matches: Space appends ' ', Escape clears filter first.
         state.dispatch(Action::OverviewSetFilter("zzznomatch".to_owned()));
         assert!(state.core.overview().items.is_empty());
         assert_eq!(state.core.overview().selected, None);
@@ -11000,6 +11178,44 @@ mod tests {
             state.overview_key_outcome("Delete", none, None),
             OverviewKeyOutcome::Swallow
         ));
+
+        // Phase 1 host stash/resume stub mirrors WaylandSuspended on stash and Active on unstash.
+        state.dispatch(Action::CloseOverview {
+            mode: CloseOverviewMode::Cancel,
+        });
+        assert_eq!(state.core.focused_window(), Some(w2));
+        state.dispatch(Action::StashFocused);
+        assert!(state.core.is_window_stashed(w2));
+        assert_eq!(
+            state.core.window(w2).expect("w2").stash_suspend_state,
+            StashSuspendState::WaylandSuspended
+        );
+        assert!(state.core.window(w2).expect("w2").configured_suspended);
+
+        // `focus_window` must reject stashed windows without switching workspaces!
+        state.dispatch(Action::SwitchWorkspace(2));
+        assert_eq!(state.core.active_workspace(), 2);
+        assert!(
+            !state.focus_window(w2),
+            "focus_window must return false for a stashed window"
+        );
+        assert_eq!(
+            state.core.active_workspace(),
+            2,
+            "focus_window on a stashed window must not spuriously switch workspaces"
+        );
+        state.dispatch(Action::SwitchWorkspace(1));
+
+        state.dispatch(Action::UnstashWindow {
+            id: w2,
+            target_workspace: 1,
+        });
+        assert!(!state.core.is_window_stashed(w2));
+        assert_eq!(
+            state.core.window(w2).expect("w2").stash_suspend_state,
+            StashSuspendState::Active
+        );
+        assert!(!state.core.window(w2).expect("w2").configured_suspended);
     }
 
     #[test]
@@ -11290,7 +11506,9 @@ mod tests {
             "settled overview must skip redundant decoration syncs"
         );
 
-        state.dispatch(Action::CloseOverview { confirm: false });
+        state.dispatch(Action::CloseOverview {
+            mode: CloseOverviewMode::Cancel,
+        });
         assert!(state.decorations_dirty);
         let mut synced_on_close_settle = false;
         for _ in 0..240 {
@@ -14160,6 +14378,93 @@ mod tests {
         assert!(
             client.configure_count > cfg_redundant_unmax,
             "redundant unmaximize_request must still emit xdg_surface::configure"
+        );
+    }
+
+    #[test]
+    fn wayland_toplevel_stash_suspend_single_resume_configure_and_wake_before_close() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-wayland-stash-suspend-test".to_owned(),
+            Size::new(1600, 900),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let (srv, cli) = UnixStream::pair().expect("pair");
+        let _server_client = display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = wayland_client::Connection::from_socket(cli).expect("connect");
+        let mut queue = conn.new_event_queue::<DesktopProtoClient>();
+        let qh = queue.handle();
+        let mut client = DesktopProtoClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let compositor = client.compositor.clone().expect("wl_compositor");
+        let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+        let surf = compositor.create_surface(&qh, ());
+        let xdg_surf = wm_base.get_xdg_surface(&surf, &qh, ());
+        let _toplevel = xdg_surf.get_toplevel(&qh, ());
+        surf.commit();
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let win_id = *state.windows.keys().next().expect("toplevel registered");
+        let suspended_code = u32::from(xdg_toplevel::State::Suspended);
+        let activated_code = u32::from(xdg_toplevel::State::Activated);
+        assert!(!client.last_states.contains(&suspended_code));
+        assert!(client.last_states.contains(&activated_code));
+
+        // 1. Stash sends xdg_toplevel::State::Suspended and clears Activated.
+        state.dispatch(Action::StashFocused);
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.core.is_window_stashed(win_id));
+        assert!(
+            client.last_states.contains(&suspended_code),
+            "stashing must advertise xdg_toplevel::State::Suspended"
+        );
+        assert!(
+            !client.last_states.contains(&activated_code),
+            "stashing must clear xdg_toplevel::State::Activated"
+        );
+
+        // 2. Unstash sends a SINGLE combined configure (clearing Suspended + restoring Activated),
+        //    never a redundant intermediate configure.
+        let cfg_before_unstash = client.configure_count;
+        state.dispatch(Action::UnstashWindow {
+            id: win_id,
+            target_workspace: 1,
+        });
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            client.configure_count,
+            cfg_before_unstash + 1,
+            "unstashing must coalesce ResumeStashedWindow and ConfigureWindow into one configure"
+        );
+        assert!(!client.last_states.contains(&suspended_code));
+        assert!(client.last_states.contains(&activated_code));
+
+        // 3. Re-stash and close_window: clears State::Suspended before sending xdg_toplevel::close!
+        state.dispatch(Action::StashFocused);
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(client.last_states.contains(&suspended_code));
+
+        let cfg_before_close = client.configure_count;
+        assert!(state.close_window(win_id));
+        pump_desktop_proto(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(
+            client.configure_count > cfg_before_close,
+            "closing a stashed Wayland window must emit a wake configure clearing Suspended"
+        );
+        assert!(
+            !client.last_states.contains(&suspended_code),
+            "closing a stashed Wayland window must clear xdg_toplevel::State::Suspended first"
         );
     }
 

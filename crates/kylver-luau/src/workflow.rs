@@ -605,6 +605,7 @@ fn fallback_keybind(chord: &KeyChord, ctx: &WorkflowContext) -> Option<Vec<Actio
         (false, "space") => Some(vec![Action::ToggleLauncher]),
         (false, "comma") => Some(vec![Action::OpenSettings { page: None }]),
         (false, "o") => Some(vec![Action::ToggleOverview]),
+        (false, "s") => Some(vec![Action::StashFocused]),
         (false, "escape") => Some(vec![Action::LockSession]),
         (true, "e") => Some(vec![Action::Quit]),
         _ => None,
@@ -836,6 +837,10 @@ fn build_kylver_api(
     action_tbl.set(
         "toggle_overview",
         lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "toggle_overview"))?,
+    )?;
+    action_tbl.set(
+        "stash_focused",
+        lua.create_function(|lua_ctx, ()| make_simple_action(lua_ctx, "stash_focused"))?,
     )?;
     action_tbl.set(
         "focus_direction",
@@ -1137,6 +1142,7 @@ fn parse_single_action(plugin_id: &str, tbl: &Table) -> mlua::Result<Action> {
             Ok(Action::Spawn { program, args })
         }
         "toggle_overview" => Ok(Action::ToggleOverview),
+        "stash_focused" => Ok(Action::StashFocused),
         "focus_direction" => {
             let raw: String = tbl.get("dir")?;
             Ok(Action::FocusDirection(parse_direction(plugin_id, &raw)?))

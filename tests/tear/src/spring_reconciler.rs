@@ -88,7 +88,12 @@ impl Host for SpringHost {
                 let _ = reduce(&mut app.state, Action::OpenOverview);
             }
             SpringAction::CloseOverview { confirm } => {
-                let _ = reduce(&mut app.state, Action::CloseOverview { confirm });
+                let mode = if confirm {
+                    kylver_core::CloseOverviewMode::Confirm
+                } else {
+                    kylver_core::CloseOverviewMode::Cancel
+                };
+                let _ = reduce(&mut app.state, Action::CloseOverview { mode });
             }
             SpringAction::OverviewSwitchWorkspaceDelta(d) => {
                 let _ = reduce(&mut app.state, Action::OverviewSwitchWorkspaceDelta(d));

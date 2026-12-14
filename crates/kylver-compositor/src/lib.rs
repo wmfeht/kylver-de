@@ -1246,7 +1246,9 @@ mod tests {
                 time: 760,
             },
         });
-        state.dispatch(Action::CloseOverview { confirm: false });
+        state.dispatch(Action::CloseOverview {
+            mode: kylver_core::CloseOverviewMode::Cancel,
+        });
         assert!(!state.core.snap_tiled_springs());
 
         // 9. Higher-z floating window covering a tabbed column's tab strip blocks tab click-through.
@@ -1996,7 +1998,9 @@ mod tests {
                 .reconciler
                 .reconcile_with_animations(&state.core, 1.0 / 60.0, true);
         }
-        state.dispatch(Action::CloseOverview { confirm: false });
+        state.dispatch(Action::CloseOverview {
+            mode: kylver_core::CloseOverviewMode::Cancel,
+        });
         assert!(!state.core.is_overview_active());
         assert_eq!(state.core.active_workspace(), 2);
         assert!(state.reconciler.is_workspace_sliding());

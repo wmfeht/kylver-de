@@ -285,7 +285,13 @@ impl Host for LuauLayoutHost {
             },
             LuauLayoutAction::EndGrab => Action::EndGrab,
             LuauLayoutAction::OpenOverview => Action::OpenOverview,
-            LuauLayoutAction::CloseOverview { confirm } => Action::CloseOverview { confirm },
+            LuauLayoutAction::CloseOverview { confirm } => Action::CloseOverview {
+                mode: if confirm {
+                    kylver_core::CloseOverviewMode::Confirm
+                } else {
+                    kylver_core::CloseOverviewMode::Cancel
+                },
+            },
             LuauLayoutAction::OverviewSelectDelta(d) => Action::OverviewSelectDelta(d),
             LuauLayoutAction::OverviewSwitchWorkspaceDelta(d) => {
                 Action::OverviewSwitchWorkspaceDelta(d)

@@ -866,9 +866,14 @@ impl StageBSceneHost {
                 }
                 let win = state.core.window(entry.id)?;
                 seen_ids.insert(entry.id);
+                let owning_output = if entry.in_overview && win.stashed {
+                    state.core.focused_output()
+                } else {
+                    state.core.workspace_output(win.workspace)
+                };
                 let output_logical_w = state
                     .core
-                    .output(state.core.workspace_output(win.workspace))
+                    .output(owning_output)
                     .map(|out| out.logical_rect.width.round().max(1.0) as u32)
                     .unwrap_or(out_w);
                 let vis_w = (entry.pose.rect.width * entry.pose.scale).round().max(1.0) as u32;
@@ -5569,6 +5574,8 @@ fn collect_visible_windows_for_output_into(
     }
 
     let multi_output = state.core.outputs().len() > 1;
+    let overview_on_this_output = state.core.is_overview_active()
+        && (!multi_output || state.core.focused_output() == output_id);
     for entry in state.reconciler.visible_windows(&state.core) {
         if entry.pose.hidden || entry.pose.opacity <= 0.01 {
             continue;
@@ -5576,8 +5583,12 @@ fn collect_visible_windows_for_output_into(
         let Some(win) = state.core.window(entry.id) else {
             continue;
         };
+        if win.stashed && !(overview_on_this_output && entry.in_overview) {
+            continue;
+        }
         if multi_output {
-            let matches_workspace = win.workspace == target_workspace
+            let matches_workspace = (overview_on_this_output && entry.in_overview)
+                || win.workspace == target_workspace
                 || (entry.outgoing && state.core.workspace_output(win.workspace) == output_id);
             if !matches_workspace {
                 continue;
@@ -5600,8 +5611,7 @@ fn collect_visible_windows_for_output_into(
     let sliding_this_output = state.reconciler.is_workspace_sliding()
         && (!multi_output || state.core.focused_output() == output_id);
     if !sliding_this_output {
-        let in_overview = state.core.is_overview_active()
-            && (!multi_output || state.core.overview().workspace == target_workspace);
+        let in_overview = overview_on_this_output;
         let fallback_windows = if multi_output {
             state.core.windows_back_to_front_on_output(output_id)
         } else {
@@ -5617,6 +5627,7 @@ fn collect_visible_windows_for_output_into(
             if pose.hidden || pose.opacity <= 0.01 {
                 continue;
             }
+            seen.insert(win.id);
             out.push(OrderedVisibleWindow {
                 id: win.id,
                 pose: translate_pose_by_origin(pose, logical_origin),
@@ -5625,6 +5636,31 @@ fn collect_visible_windows_for_output_into(
                 outgoing: false,
                 in_overview,
             });
+        }
+        if overview_on_this_output {
+            for &id in &state.core.overview().all_items {
+                if seen.contains(&id) {
+                    continue;
+                }
+                let Some(win) = state.core.window(id) else {
+                    continue;
+                };
+                let pose = state
+                    .visual_pose(id)
+                    .unwrap_or_else(|| win.desired_pose.clone());
+                if pose.hidden || pose.opacity <= 0.01 {
+                    continue;
+                }
+                seen.insert(id);
+                out.push(OrderedVisibleWindow {
+                    id: win.id,
+                    pose: translate_pose_by_origin(pose, logical_origin),
+                    committed_size: win.committed_size,
+                    fullscreen: win.fullscreen,
+                    outgoing: false,
+                    in_overview: true,
+                });
+            }
         }
     }
     if !state.modal_windows.is_empty() || !sliding_this_output {
