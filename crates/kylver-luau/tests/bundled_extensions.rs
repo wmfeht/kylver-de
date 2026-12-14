@@ -3909,3 +3909,169 @@ fn all_22_bundled_extensions_idle_timer_hygiene_and_destroy_lifecycle() {
         "no timers may survive extension destroy, got: {fired_after_destroy:?}"
     );
 }
+
+#[test]
+fn kylver_tray_renders_svg_symbolic_and_pixmap_icons_in_bar_and_manage_panel() {
+    use kylver_luau::ImageFit;
+
+    let bridge = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::clone(&bridge) as Arc<dyn HostBridge>,
+        Some(bundled_extensions_dir()),
+        None,
+    );
+    let errs = mgr.discover_and_load();
+    assert!(errs.is_empty(), "load errors: {errs:?}");
+
+    let tray_items = json!([
+        {
+            "service_key": ":1.42/StatusNotifierItem",
+            "bus_name": ":1.42",
+            "object_path": "/StatusNotifierItem",
+            "id": "discord",
+            "title": "Discord",
+            "status": "active",
+            "icon_name": "discord",
+            "icon_path": "/usr/share/icons/hicolor/scalable/apps/discord.svg",
+            "is_symbolic": false,
+            "tooltip_title": "Discord"
+        },
+        {
+            "service_key": ":1.43/StatusNotifierItem",
+            "bus_name": ":1.43",
+            "object_path": "/StatusNotifierItem",
+            "id": "dropbox",
+            "title": "Dropbox",
+            "status": "active",
+            "icon_name": "dropboxstatus-idle-symbolic",
+            "icon_path": "/usr/share/icons/Papirus-Dark/symbolic/status/dropbox-symbolic.svg",
+            "is_symbolic": true,
+            "tooltip_title": "Dropbox"
+        },
+        {
+            "service_key": ":1.44/StatusNotifierItem",
+            "bus_name": ":1.44",
+            "object_path": "/StatusNotifierItem",
+            "id": "steam",
+            "title": "Steam",
+            "status": "active",
+            "icon_path": "/home/user/.cache/kylver/tray-icons/0123456789abcdef.png",
+            "is_symbolic": false,
+            "tooltip_title": "Steam"
+        }
+    ]);
+
+    mgr.deliver_event("tray.changed", json!({ "items": tray_items }));
+    // Open the tray drawer via hover so all managed third-party icons render in the bar strip.
+    mgr.dispatch_action("kylver.tray", "hover_change", json!({ "hovered": true }))
+        .expect("hover_change");
+
+    let monitor_ctx = MonitorCtx {
+        bar_thickness: 30.0,
+        ..default_test_monitor_ctx(false)
+    };
+    let bar_tree = mgr
+        .render_bar("kylver.tray", &monitor_ctx)
+        .expect("tray bar must render");
+    assert_not_error_badge("kylver.tray", &bar_tree);
+
+    let panel_ctx = PanelCtx {
+        panel_id: Some("manage".to_owned()),
+        width: 276.0,
+        max_height: 400.0,
+        ..PanelCtx::default()
+    };
+    let manage_tree = mgr
+        .render_panel("kylver.tray", &panel_ctx)
+        .expect("tray manage panel must render");
+    assert_not_error_badge("kylver.tray", &manage_tree);
+
+    type ImageSpec<'a> = (
+        &'a str,
+        bool,
+        Option<&'a str>,
+        ImageFit,
+        Option<f32>,
+        Option<f32>,
+    );
+
+    fn collect_image_specs<'a>(node: &'a ViewNode, out: &mut Vec<ImageSpec<'a>>) {
+        match node {
+            ViewNode::Image {
+                props,
+                source,
+                width,
+                height,
+                symbolic_tint,
+                fit,
+                ..
+            } => {
+                out.push((
+                    source.as_str(),
+                    *symbolic_tint,
+                    props.style.color.as_deref(),
+                    *fit,
+                    *width,
+                    *height,
+                ));
+            }
+            ViewNode::Box { children, .. }
+            | ViewNode::Row { children, .. }
+            | ViewNode::Col { children, .. }
+            | ViewNode::Stack { children, .. }
+            | ViewNode::Scroll { children, .. }
+            | ViewNode::Grid { children, .. } => {
+                for child in children {
+                    collect_image_specs(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (surface_name, tree, expected_size) in [
+        ("bar", &bar_tree, 19.0_f32),
+        ("manage", &manage_tree, 18.0_f32),
+    ] {
+        let mut imgs = Vec::new();
+        collect_image_specs(tree, &mut imgs);
+        assert_eq!(
+            imgs.len(),
+            3,
+            "expected all 3 third-party tray icon images in {surface_name}, got {imgs:?}"
+        );
+        assert!(
+            imgs.contains(&(
+                "/usr/share/icons/hicolor/scalable/apps/discord.svg",
+                false,
+                None,
+                ImageFit::Contain,
+                Some(expected_size),
+                Some(expected_size),
+            )),
+            "missing color .svg icon in {surface_name}: {imgs:?}"
+        );
+        assert!(
+            imgs.contains(&(
+                "/usr/share/icons/Papirus-Dark/symbolic/status/dropbox-symbolic.svg",
+                true,
+                Some("bar.fg"),
+                ImageFit::Contain,
+                Some(expected_size),
+                Some(expected_size),
+            )),
+            "missing symbolic .svg icon with bar.fg tint in {surface_name}: {imgs:?}"
+        );
+        assert!(
+            imgs.contains(&(
+                "/home/user/.cache/kylver/tray-icons/0123456789abcdef.png",
+                false,
+                None,
+                ImageFit::Contain,
+                Some(expected_size),
+                Some(expected_size),
+            )),
+            "missing IconPixmap cached .png icon in {surface_name}: {imgs:?}"
+        );
+    }
+}

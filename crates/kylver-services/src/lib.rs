@@ -3024,12 +3024,8 @@ impl ServiceHub {
                 .start(&rt, Arc::clone(&running), move |next| {
                     if let Some(inner) = weak.upgrade() {
                         inner.mutate_slice(ServiceSlice::Tray, |snap| {
-                            if snap.tray != next {
-                                snap.tray = next;
-                                true
-                            } else {
-                                false
-                            }
+                            snap.tray = next;
+                            true
                         });
                     }
                 });

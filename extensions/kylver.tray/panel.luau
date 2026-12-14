@@ -335,6 +335,7 @@ local function render_item_icon(item: TrayItemEntry, size: number): ViewNode
 			width = size,
 			height = size,
 			symbolic_tint = item.is_symbolic == true,
+			color = if item.is_symbolic == true then "bar.fg" else nil,
 			fit = "contain",
 		})
 	end
