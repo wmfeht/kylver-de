@@ -10296,7 +10296,26 @@ impl KylverState {
         is_repeat: bool,
     ) -> Option<(KeyChord, Keysym, Vec<Action>)> {
         let (candidate_syms, sym_count) = Self::keybind_candidate_syms(keysym_handle);
-        if sym_count == 0 {
+        self.dispatch_workflow_key_syms(
+            modifiers,
+            &candidate_syms[..sym_count],
+            has_active_fullscreen,
+            locked,
+            is_repeat,
+        )
+    }
+
+    /// Evaluates a slice of candidate [`Keysym`]s against `workflow_registry`, deduplicating
+    /// canonicalized [`KeyChord`]s so each chord is queried at most once.
+    fn dispatch_workflow_key_syms(
+        &self,
+        modifiers: &ModifiersState,
+        candidate_syms: &[Keysym],
+        has_active_fullscreen: bool,
+        locked: bool,
+        is_repeat: bool,
+    ) -> Option<(KeyChord, Keysym, Vec<Action>)> {
+        if candidate_syms.is_empty() {
             return None;
         }
 
@@ -10304,7 +10323,7 @@ impl KylverState {
         let mut tried_chords: [Option<KeyChord>; 3] = [None, None, None];
         let mut tried_len = 0_usize;
 
-        for &sym in &candidate_syms[..sym_count] {
+        for &sym in candidate_syms {
             let key_name = xkb::keysym_get_name(sym);
             if key_name.is_empty() {
                 continue;
@@ -10463,7 +10482,12 @@ impl KylverState {
         now: Instant,
     ) {
         let is_virtual = self.ime.is_virtual_keyboard_dispatching();
-        if !is_virtual && self.virtual_keyboards.has_active_virtual_keymap() {
+        if !is_virtual
+            && self.virtual_keyboards.has_active_virtual_keymap()
+            && !self
+                .virtual_keyboards
+                .is_active_keymap_held_by_ime_grab(self)
+        {
             let _ = crate::virtual_keyboard::restore_physical_keymap_if_virtual_active(self);
         }
 
@@ -10771,6 +10795,121 @@ impl KylverState {
             if had_actions && self.dnd_active {
                 self.refresh_pointer_focus(time);
             }
+        }
+    }
+
+    /// Delivers a `zwp_virtual_keyboard_v1` key event that echoes a physically held key forwarded
+    /// through an active `zwp_input_method_keyboard_grab_v2` (e.g. `fcitx5` passing through an
+    /// unconsumed keystroke) directly to compositor keybind evaluation / the focused Wayland
+    /// client without mutating `state.keyboard`'s XKB state a second time.
+    pub(crate) fn handle_ime_echoed_virtual_key(
+        &mut self,
+        keycode: Keycode,
+        key_state: KeyState,
+        time: u32,
+        grabbed_snapshot: Option<crate::ime::ImeGrabbedKey>,
+        sync_modifiers_on_delivery: bool,
+    ) {
+        if self.core.is_locked() {
+            return;
+        }
+
+        let serial = SERIAL_COUNTER.next_serial();
+        let now = Instant::now();
+
+        if key_state == KeyState::Released {
+            if self.suppressed_keys.remove(&keycode) {
+                return;
+            }
+            let keyboard = self.keyboard.clone();
+            if let Some(focus) = keyboard.current_focus()
+                && let Some(surface) = focus.wl_surface()
+                && let Some(client) = surface.client()
+            {
+                let wl_state: smithay::reexports::wayland_server::protocol::wl_keyboard::KeyState =
+                    key_state.into();
+                let evdev = keycode.raw().saturating_sub(8);
+                for kbd in keyboard.client_keyboards(&client) {
+                    kbd.key(serial.into(), time, evdev, wl_state);
+                }
+                if sync_modifiers_on_delivery {
+                    let seat = self.seat.clone();
+                    let mods = keyboard.modifier_state();
+                    KeyboardTarget::modifiers(&focus, &seat, self, mods, serial);
+                }
+            }
+            return;
+        }
+
+        // `KeyState::Pressed`: check unlocked compositor intercepts using the keysyms captured
+        // when the physical press updated XKB state, without calling `xkb_state_update_key` again.
+        if let Some(snap) = grabbed_snapshot {
+            if self.dnd_active
+                && (snap.mod_sym.raw() == xkb::keysyms::KEY_Escape
+                    || snap.raw_sym.raw() == xkb::keysyms::KEY_Escape)
+            {
+                self.suppressed_keys.insert(keycode);
+                self.cancel_dnd(serial, time);
+                return;
+            }
+            if self.core.active_grab().is_some()
+                && (snap.mod_sym.raw() == xkb::keysyms::KEY_Escape
+                    || snap.raw_sym.raw() == xkb::keysyms::KEY_Escape)
+            {
+                self.suppressed_keys.insert(keycode);
+                self.dispatch(Action::CancelGrab);
+                return;
+            }
+
+            let mut candidate_syms = [Keysym::new(xkb::keysyms::KEY_NoSymbol); 3];
+            let mut sym_count = 0_usize;
+            for sym in [Some(snap.mod_sym), Some(snap.raw_sym), snap.latin_sym]
+                .into_iter()
+                .flatten()
+            {
+                if sym.raw() != xkb::keysyms::KEY_NoSymbol
+                    && !candidate_syms[..sym_count].contains(&sym)
+                {
+                    candidate_syms[sym_count] = sym;
+                    sym_count += 1;
+                }
+            }
+            if let Some((_chord, _, actions)) = self.dispatch_workflow_key_syms(
+                &snap.modifiers,
+                &candidate_syms[..sym_count],
+                self.core.has_active_fullscreen(),
+                false,
+                false,
+            ) {
+                self.suppressed_keys.insert(keycode);
+                let had_actions = !actions.is_empty();
+                for action in actions {
+                    self.dispatch(action);
+                }
+                if had_actions && self.dnd_active {
+                    self.refresh_pointer_focus(time);
+                }
+                return;
+            }
+        }
+
+        let keyboard = self.keyboard.clone();
+        if let Some(focus) = keyboard.current_focus()
+            && let Some(surface) = focus.wl_surface()
+            && let Some(client) = surface.client()
+        {
+            let wl_state: smithay::reexports::wayland_server::protocol::wl_keyboard::KeyState =
+                key_state.into();
+            let evdev = keycode.raw().saturating_sub(8);
+            for kbd in keyboard.client_keyboards(&client) {
+                kbd.key(serial.into(), time, evdev, wl_state);
+            }
+            if sync_modifiers_on_delivery {
+                let seat = self.seat.clone();
+                let mods = keyboard.modifier_state();
+                KeyboardTarget::modifiers(&focus, &seat, self, mods, serial);
+            }
+            self.record_input_serial(serial, client.id(), now);
         }
     }
 

@@ -110,6 +110,7 @@ use wayland_protocols::{
 const EVDEV_KEY_Y: u32 = 21;
 const EVDEV_KEY_LEFTCTRL: u32 = 29;
 const EVDEV_KEY_A: u32 = 30;
+const EVDEV_KEY_LEFTSHIFT: u32 = 42;
 const EVDEV_KEY_N: u32 = 49;
 const EVDEV_KEY_LEFTALT: u32 = 56;
 const EVDEV_KEY_SPACE: u32 = 57;
@@ -4211,6 +4212,456 @@ fn custom_vk_keymap_restore_preserves_capslock_and_live_vk_modifiers_across_phys
             && !state.modifiers.ctrl
             && state.modifiers.serialized.depressed == 0,
         "disconnecting VKs must clear Ctrl while preserving physical CapsLock; got {:?}",
+        state.modifiers
+    );
+}
+
+#[test]
+fn ime_grab_forwards_physical_keys_modifiers_and_capslock_via_virtual_keyboard() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (mut display, mut state) = create_isolated_state(
+        &tmp,
+        "kylver-e2e-ime-vk-forward",
+        Size::new(1920, 1080),
+        None,
+        Some("[keyboard]\nlayout = \"us\"\n"),
+    );
+
+    // 1. Connect Mock-IME binding both `zwp_input_method_v2` (8) and `zwp_virtual_keyboard_v1` (9).
+    let (im_srv, mut im_cli) = UnixStream::pair().expect("ime pair");
+    let _im_server_client = display
+        .handle()
+        .insert_client(im_srv, Arc::new(ClientState::default()))
+        .expect("insert mock IME client");
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(1, 1, &[2]), // wl_display::get_registry(2)
+        &mut display,
+        &mut state,
+    );
+    let im_globals = parse_registry_globals(&drain_raw_events(&mut im_cli), 2);
+    let (seat_g, _) = *im_globals.get("wl_seat").expect("wl_seat");
+    let (im_mgr_g, _) = *im_globals
+        .get("zwp_input_method_manager_v2")
+        .expect("zwp_input_method_manager_v2");
+    let (vk_mgr_g, _) = *im_globals
+        .get("zwp_virtual_keyboard_manager_v1")
+        .expect("zwp_virtual_keyboard_manager_v1");
+
+    // Object IDs (must be sequential):
+    // 2: wl_registry, 3: wl_seat, 4: zwp_input_method_manager_v2,
+    // 5: zwp_virtual_keyboard_manager_v1, 6: zwp_input_method_v2,
+    // 7: zwp_virtual_keyboard_v1, 8: zwp_input_method_keyboard_grab_v2
+    let mut im_setup = Vec::new();
+    im_setup.extend_from_slice(&wl_bind_msg(2, seat_g, "wl_seat", 7, 3));
+    im_setup.extend_from_slice(&wl_bind_msg(
+        2,
+        im_mgr_g,
+        "zwp_input_method_manager_v2",
+        1,
+        4,
+    ));
+    im_setup.extend_from_slice(&wl_bind_msg(
+        2,
+        vk_mgr_g,
+        "zwp_virtual_keyboard_manager_v1",
+        1,
+        5,
+    ));
+    im_setup.extend_from_slice(&wl_msg_u32s(4, 0, &[3, 6])); // get_input_method(seat=3, id=6)
+    im_setup.extend_from_slice(&wl_msg_u32s(5, 0, &[3, 7])); // create_virtual_keyboard(seat=3, id=7)
+    raw_send_and_dispatch(&mut im_cli, &im_setup, &mut display, &mut state);
+    let _ = drain_raw_events(&mut im_cli);
+
+    // Upload `us` XKB keymap to Mock-IME's `zwp_virtual_keyboard_v1` (id=7).
+    let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let us_keymap = xkb::Keymap::new_from_names(
+        &xkb_ctx,
+        "",
+        "",
+        "us",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .expect("compile us XKB keymap");
+    let mut vk_keymap_bytes = us_keymap
+        .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+        .into_bytes();
+    vk_keymap_bytes.push(0);
+    let vk_fd = memfd_create(c"kylver-e2e-fcitx-vk-keymap", MemfdFlags::CLOEXEC).expect("memfd");
+    let mut vk_file = File::from(vk_fd);
+    vk_file
+        .write_all(&vk_keymap_bytes)
+        .expect("write vk keymap");
+    let vk_keymap_msg = wl_msg_u32s(
+        7,
+        0,
+        &[
+            1, // KeymapFormat::XkbV1
+            u32::try_from(vk_keymap_bytes.len()).expect("keymap len fits u32"),
+        ],
+    );
+    raw_send_with_fd_and_dispatch(
+        &mut im_cli,
+        &vk_keymap_msg,
+        vk_file.as_fd(),
+        &mut display,
+        &mut state,
+    );
+    let _ = drain_raw_events(&mut im_cli);
+
+    // 2. Connect Client A, focus it, enable `zwp_text_input_v3`, and have Mock-IME grab keyboard.
+    let (app_conn, mut app_q, mut app_client) =
+        connect_full_client(&mut display, &mut state, ClientState::default());
+    let app_qh = app_q.handle();
+    let app_seat = app_client.seat.clone().expect("app wl_seat");
+    let ti_mgr = app_client
+        .text_input_mgr
+        .clone()
+        .expect("app zwp_text_input_manager_v3");
+    let text_input = ti_mgr.get_text_input(&app_seat, &app_qh, ());
+    app_client.text_input = Some(text_input.clone());
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    let _app_win = map_window(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+        800,
+        500,
+    );
+    let win_id = *state.windows.keys().next().expect("Client A window");
+    let server_app_surf = state
+        .windows
+        .get(&win_id)
+        .and_then(ManagedWindow::wl_surface)
+        .expect("Client A server wl_surface");
+    let kbd = state.keyboard.clone();
+    kbd.set_focus(
+        &mut state,
+        Some(FocusTarget::Wayland(server_app_surf)),
+        SERIAL_COUNTER.next_serial(),
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    text_input.enable();
+    text_input.commit();
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    let _ = drain_raw_events(&mut im_cli);
+
+    // Mock-IME calls `zwp_input_method_v2::grab_keyboard(8)`.
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(6, 5, &[8]),
+        &mut display,
+        &mut state,
+    );
+    let _ = drain_raw_events(&mut im_cli);
+    assert!(
+        has_ime_keyboard_grab(&state),
+        "Mock-IME grab_keyboard must install InputMethodKeyboardGrab"
+    );
+
+    // 3. Normal key round trip (the exact `fcitx5` path):
+    //    Physical `EVDEV_KEY_A` Pressed -> goes to Mock-IME grab -> Mock-IME echoes
+    //    `zwp_virtual_keyboard_v1::key(EVDEV_KEY_A, 1)` WHILE physical `EVDEV_KEY_A` is still held!
+    app_client.keys.clear();
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_A), KeyState::Pressed, 100);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        app_client.keys.is_empty(),
+        "grabbed physical key press must go to IME first, not directly to Client A"
+    );
+    let ime_events = drain_raw_events(&mut im_cli);
+    assert!(
+        ime_events.iter().any(|(obj, op, payload)| {
+            *obj == 8
+                && *op == 1
+                && payload.len() >= 16
+                && decode_u32(payload, 8) == EVDEV_KEY_A
+                && decode_u32(payload, 12) == 1
+        }),
+        "Mock-IME keyboard grab must receive physical EVDEV_KEY_A press; got {ime_events:?}"
+    );
+
+    // Mock-IME forwards unconsumed `EVDEV_KEY_A` press via virtual keyboard while physical key is
+    // STILL physically held in `state.xkb_runtime.pressed_keycodes()`.
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(7, 1, &[101, EVDEV_KEY_A, 1]),
+        &mut display,
+        &mut state,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        app_client.keys.iter().any(|k| k.key == EVDEV_KEY_A
+            && k.pressed
+            && k.keysym_raw == Some(xkb::keysyms::KEY_a)),
+        "IME-forwarded EVDEV_KEY_A press while physical key is held MUST reach Client A as 'a'; got {:?}",
+        app_client.keys
+    );
+    let ime_echo_check = drain_raw_events(&mut im_cli);
+    assert!(
+        !ime_echo_check
+            .iter()
+            .any(|(obj, op, _)| *obj == 8 && *op == 1),
+        "IME-forwarded virtual key must never recurse back into IME keyboard grab; got {ime_echo_check:?}"
+    );
+
+    // Physical `EVDEV_KEY_A` Released -> Mock-IME echoes release -> Client A receives release.
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_A), KeyState::Released, 110);
+    let _ = drain_raw_events(&mut im_cli);
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(7, 1, &[111, EVDEV_KEY_A, 0]),
+        &mut display,
+        &mut state,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        app_client
+            .keys
+            .iter()
+            .any(|k| k.key == EVDEV_KEY_A && !k.pressed),
+        "IME-forwarded EVDEV_KEY_A release must reach Client A; got {:?}",
+        app_client.keys
+    );
+
+    // 4. `Shift + a` -> `'A'` and clean `Shift` release:
+    //    Client A must receive `wl_keyboard::modifiers(depressed=1)` on press and `depressed=0`
+    //    on release even though `state.keyboard` already updated on the physical Shift transition.
+    app_client.keys.clear();
+    app_client.modifiers_log.clear();
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_LEFTSHIFT), KeyState::Pressed, 200);
+    let _ = drain_raw_events(&mut im_cli);
+    let mut vk_shift_down = Vec::new();
+    vk_shift_down.extend_from_slice(&wl_msg_u32s(7, 1, &[201, EVDEV_KEY_LEFTSHIFT, 1]));
+    vk_shift_down.extend_from_slice(&wl_msg_u32s(7, 2, &[1, 0, 0, 0])); // modifiers(Shift)
+    raw_send_and_dispatch(&mut im_cli, &vk_shift_down, &mut display, &mut state);
+
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_A), KeyState::Pressed, 210);
+    let _ = drain_raw_events(&mut im_cli);
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(7, 1, &[211, EVDEV_KEY_A, 1]),
+        &mut display,
+        &mut state,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        app_client.keys.iter().any(|k| {
+            k.key == EVDEV_KEY_A
+                && k.pressed
+                && k.keysym_raw == Some(xkb::keysyms::KEY_A)
+                && (k.mods_depressed & 1) != 0
+        }),
+        "IME-forwarded Shift+A must deliver uppercase 'A' with Shift modifier active; got keys={:?}, mods={:?}",
+        app_client.keys,
+        app_client.modifiers_log
+    );
+
+    // Release `A` then `Shift` -> Client A must receive `mods_depressed == 0` (Shift not stuck).
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_A), KeyState::Released, 220);
+    let _ = drain_raw_events(&mut im_cli);
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(7, 1, &[221, EVDEV_KEY_A, 0]),
+        &mut display,
+        &mut state,
+    );
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_LEFTSHIFT), KeyState::Released, 230);
+    let _ = drain_raw_events(&mut im_cli);
+    let mut vk_shift_up = Vec::new();
+    vk_shift_up.extend_from_slice(&wl_msg_u32s(7, 1, &[231, EVDEV_KEY_LEFTSHIFT, 0]));
+    vk_shift_up.extend_from_slice(&wl_msg_u32s(7, 2, &[0, 0, 0, 0])); // modifiers(0)
+    raw_send_and_dispatch(&mut im_cli, &vk_shift_up, &mut display, &mut state);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert_eq!(
+        app_client.last_mods.depressed, 0,
+        "Client A must receive cleared Shift modifier after IME-forwarded Shift release; log={:?}",
+        app_client.modifiers_log
+    );
+
+    // 5. `CapsLock` toggle ON and OFF must NOT double-toggle XKB state!
+    app_client.keys.clear();
+    app_client.modifiers_log.clear();
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_CAPSLOCK), KeyState::Pressed, 300);
+    let _ = drain_raw_events(&mut im_cli);
+    let mut vk_caps_down = Vec::new();
+    vk_caps_down.extend_from_slice(&wl_msg_u32s(7, 1, &[301, EVDEV_KEY_CAPSLOCK, 1]));
+    vk_caps_down.extend_from_slice(&wl_msg_u32s(7, 2, &[0, 0, 2, 0])); // locked=CapsLock (bit 1)
+    raw_send_and_dispatch(&mut im_cli, &vk_caps_down, &mut display, &mut state);
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_CAPSLOCK), KeyState::Released, 310);
+    let _ = drain_raw_events(&mut im_cli);
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(7, 1, &[311, EVDEV_KEY_CAPSLOCK, 0]),
+        &mut display,
+        &mut state,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        state.modifiers.caps_lock && state.keyboard_locks.caps_lock,
+        "IME-forwarded CapsLock press must toggle CapsLock ON once (not double-toggle off); got {:?}",
+        state.modifiers
+    );
+    assert_eq!(
+        app_client.modifiers_log.last().map(|m| m.locked & 2),
+        Some(2),
+        "Client A must receive CapsLock locked modifier; log={:?}",
+        app_client.modifiers_log
+    );
+
+    // Type `a` under CapsLock -> uppercase 'A'.
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_A), KeyState::Pressed, 320);
+    let _ = drain_raw_events(&mut im_cli);
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(7, 1, &[321, EVDEV_KEY_A, 1]),
+        &mut display,
+        &mut state,
+    );
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_A), KeyState::Released, 330);
+    let _ = drain_raw_events(&mut im_cli);
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(7, 1, &[331, EVDEV_KEY_A, 0]),
+        &mut display,
+        &mut state,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        app_client.keys.iter().any(|k| k.key == EVDEV_KEY_A
+            && k.pressed
+            && k.keysym_raw == Some(xkb::keysyms::KEY_A)),
+        "IME-forwarded EVDEV_KEY_A under CapsLock must decode as uppercase 'A'; got {:?}",
+        app_client.keys
+    );
+
+    // Toggle CapsLock OFF cleanly.
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_CAPSLOCK), KeyState::Pressed, 340);
+    let _ = drain_raw_events(&mut im_cli);
+    let mut vk_caps_off = Vec::new();
+    vk_caps_off.extend_from_slice(&wl_msg_u32s(7, 1, &[341, EVDEV_KEY_CAPSLOCK, 1]));
+    vk_caps_off.extend_from_slice(&wl_msg_u32s(7, 2, &[0, 0, 0, 0]));
+    raw_send_and_dispatch(&mut im_cli, &vk_caps_off, &mut display, &mut state);
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_CAPSLOCK), KeyState::Released, 350);
+    let _ = drain_raw_events(&mut im_cli);
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(7, 1, &[351, EVDEV_KEY_CAPSLOCK, 0]),
+        &mut display,
+        &mut state,
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        !state.modifiers.caps_lock && !state.keyboard_locks.caps_lock,
+        "second IME-forwarded CapsLock press must toggle CapsLock OFF cleanly; got {:?}",
+        state.modifiers
+    );
+    assert_eq!(
+        app_client.modifiers_log.last().map(|m| m.locked),
+        Some(0),
+        "Client A must receive cleared CapsLock locked modifier; log={:?}",
+        app_client.modifiers_log
+    );
+
+    // 6. Pressing `Super` while IME grab is active, having IME mirror `Super` on its virtual
+    //    keyboard, releasing the IME grab before physical `Super` release (e.g. `Super+W` closing
+    //    the window), and then releasing physical `Super` must NOT leave `Super` stuck!
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_LEFTMETA), KeyState::Pressed, 400);
+    let _ = drain_raw_events(&mut im_cli);
+    let mut vk_super_down = Vec::new();
+    vk_super_down.extend_from_slice(&wl_msg_u32s(7, 1, &[401, EVDEV_KEY_LEFTMETA, 1]));
+    vk_super_down.extend_from_slice(&wl_msg_u32s(7, 2, &[0x40, 0, 0, 0])); // Logo
+    raw_send_and_dispatch(&mut im_cli, &vk_super_down, &mut display, &mut state);
+
+    // Mock-IME releases `zwp_input_method_keyboard_grab_v2` (id=8, opcode=0 = release).
+    raw_send_and_dispatch(
+        &mut im_cli,
+        &wl_msg_u32s(8, 0, &[]),
+        &mut display,
+        &mut state,
+    );
+    assert!(
+        !has_ime_keyboard_grab(&state),
+        "releasing zwp_input_method_keyboard_grab_v2 must unset InputMethodKeyboardGrab"
+    );
+
+    // Physical `Super` release clears Logo completely without stuck virtual modifier state.
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_LEFTMETA), KeyState::Released, 410);
+    assert!(
+        !state.modifiers.logo && state.modifiers.serialized.depressed == 0,
+        "Super modifier must not stay stuck after IME grab release + physical Super release; got {:?}",
         state.modifiers
     );
 }

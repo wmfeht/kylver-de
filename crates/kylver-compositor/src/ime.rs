@@ -161,6 +161,26 @@ struct ActivePreedit {
     cursor_end: i32,
 }
 
+/// Maximum number of simultaneously held physical keys tracked while forwarded to an active
+/// `zwp_input_method_keyboard_grab_v2`.
+const MAX_TRACKED_IME_GRABBED_KEYS: usize = 64;
+
+/// Snapshot of a physically pressed key forwarded to an active `zwp_input_method_keyboard_grab_v2`.
+///
+/// Captures the XKB keysyms and modifier state computed during the physical press so when the IME
+/// daemon echoes the unconsumed key back via `zwp_virtual_keyboard_v1`, the compositor can
+/// evaluate compositor keybinds and deliver the key to the focused client without feeding a
+/// duplicate `xkb_state_update_key` into `state.keyboard`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ImeGrabbedKey {
+    pub(crate) keycode: Keycode,
+    pub(crate) modifiers: ModifiersState,
+    pub(crate) mod_sym: Keysym,
+    pub(crate) raw_sym: Keysym,
+    pub(crate) latin_sym: Option<Keysym>,
+    pub(crate) mods_changed: bool,
+}
+
 /// Compositor-side runtime state for the Wayland IME stack (`zwp_text_input_v3`,
 /// `zwp_input_method_v2`, and `zwp_virtual_keyboard_manager_v1`).
 #[derive(Debug, Default)]
@@ -178,6 +198,11 @@ pub struct ImeState {
     virtual_keyboard_dispatch_depth: Arc<AtomicU32>,
     /// Number of currently bound live `zwp_input_method_v2` daemon instances.
     active_input_method_count: usize,
+    /// Wayland client ID of the active `zwp_input_method_v2` daemon, if connected.
+    active_input_method_client: Option<ClientId>,
+    /// Physically held keys that were forwarded to the active `zwp_input_method_keyboard_grab_v2`
+    /// rather than directly to the focused client.
+    grabbed_physical_keys: Vec<ImeGrabbedKey>,
     /// Object ID of the last `wl_surface` synced into `zwp_text_input_v3` focus so stale cursor
     /// rectangles are cleared even when Smithay's `WlSurface::enter` updated `TextInputHandle`
     /// before `SeatHandler::focus_changed` ran.
@@ -225,6 +250,47 @@ impl ImeState {
     #[must_use]
     pub const fn has_input_method(&self) -> bool {
         self.active_input_method_count > 0
+    }
+
+    /// Returns the Wayland [`ClientId`] of the currently active `zwp_input_method_v2` daemon.
+    #[must_use]
+    pub(crate) const fn input_method_client_id(&self) -> Option<&ClientId> {
+        self.active_input_method_client.as_ref()
+    }
+
+    /// Records a physically pressed key that was forwarded to the active IME keyboard grab.
+    pub(crate) fn record_grabbed_physical_key(&mut self, entry: ImeGrabbedKey) {
+        if let Some(existing) = self
+            .grabbed_physical_keys
+            .iter_mut()
+            .find(|k| k.keycode == entry.keycode)
+        {
+            *existing = entry;
+            return;
+        }
+        if self.grabbed_physical_keys.len() >= MAX_TRACKED_IME_GRABBED_KEYS {
+            self.grabbed_physical_keys.remove(0);
+        }
+        self.grabbed_physical_keys.push(entry);
+    }
+
+    /// Looks up a physically held key that was forwarded to the active IME keyboard grab.
+    #[must_use]
+    pub(crate) fn grabbed_physical_key(&self, keycode: Keycode) -> Option<ImeGrabbedKey> {
+        self.grabbed_physical_keys
+            .iter()
+            .find(|k| k.keycode == keycode)
+            .copied()
+    }
+
+    /// Removes `keycode` from the tracked IME-grabbed physical key set on physical key release.
+    pub(crate) fn remove_grabbed_physical_key(&mut self, keycode: Keycode) {
+        self.grabbed_physical_keys.retain(|k| k.keycode != keycode);
+    }
+
+    /// Clears all tracked IME-grabbed physical keys (called when the IME keyboard grab ends).
+    pub(crate) fn clear_grabbed_physical_keys(&mut self) {
+        self.grabbed_physical_keys.clear();
     }
 
     /// Returns all tracked IME popup entries (including any not yet pruned).
@@ -524,6 +590,8 @@ pub fn unset_ime_keyboard_grab(state: &mut KylverState) -> bool {
     if has_ime_keyboard_grab(state) {
         let keyboard = state.keyboard.clone();
         keyboard.unset_grab(state);
+        state.ime.clear_grabbed_physical_keys();
+        crate::virtual_keyboard::on_ime_keyboard_grab_ended(state);
         true
     } else {
         false
@@ -692,11 +760,19 @@ where
         return ImeKeyRouting::Fallthrough(intercepted);
     }
 
+    struct PhysicalKeySnapshot {
+        modifiers: ModifiersState,
+        mod_sym: Keysym,
+        raw_sym: Keysym,
+        latin_sym: Option<Keysym>,
+    }
+
     enum InterceptDecision<T> {
-        ForwardToIme,
+        ForwardToIme(PhysicalKeySnapshot),
         Bypass {
             result: FilterResult<T>,
             suppress_ime_forward: bool,
+            snapshot: PhysicalKeySnapshot,
         },
     }
 
@@ -708,6 +784,13 @@ where
             state.modifiers = *modifiers;
             let mod_sym = keysym_handle.modified_sym();
             let raw_sym = keysym_handle.raw_syms().first().copied().unwrap_or(mod_sym);
+            let latin_sym = keysym_handle.raw_latin_sym_or_raw_current_sym();
+            let snapshot = PhysicalKeySnapshot {
+                modifiers: *modifiers,
+                mod_sym,
+                raw_sym,
+                latin_sym,
+            };
             let overview_active = state.core.is_overview_active();
             let dnd_active = state.dnd_active;
             let session_locked = state.core.is_locked();
@@ -731,33 +814,72 @@ where
                 InterceptDecision::Bypass {
                     result: compositor_filter(state, modifiers, keysym_handle),
                     suppress_ime_forward: overview_active || dnd_active,
+                    snapshot,
                 }
             } else {
-                InterceptDecision::ForwardToIme
+                InterceptDecision::ForwardToIme(snapshot)
             }
         },
     );
 
     match decision {
-        InterceptDecision::ForwardToIme => {
+        InterceptDecision::ForwardToIme(snapshot) => {
+            match key_state {
+                KeyState::Pressed => {
+                    state.ime.record_grabbed_physical_key(ImeGrabbedKey {
+                        keycode,
+                        modifiers: snapshot.modifiers,
+                        mod_sym: snapshot.mod_sym,
+                        raw_sym: snapshot.raw_sym,
+                        latin_sym: snapshot.latin_sym,
+                        mods_changed,
+                    });
+                }
+                KeyState::Released => {
+                    state.ime.remove_grabbed_physical_key(keycode);
+                }
+            }
             keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
             ImeKeyRouting::HandledByIme
         }
         InterceptDecision::Bypass {
             result: FilterResult::Intercept(val),
             ..
-        } => ImeKeyRouting::Fallthrough(Some(val)),
+        } => {
+            if key_state == KeyState::Released {
+                state.ime.remove_grabbed_physical_key(keycode);
+            }
+            ImeKeyRouting::Fallthrough(Some(val))
+        }
         InterceptDecision::Bypass {
             result: FilterResult::Forward,
             suppress_ime_forward,
+            snapshot,
         } => {
             if state.core.is_locked() {
                 let _ = unset_ime_keyboard_grab(state);
                 keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
             } else if !suppress_ime_forward {
+                match key_state {
+                    KeyState::Pressed => {
+                        state.ime.record_grabbed_physical_key(ImeGrabbedKey {
+                            keycode,
+                            modifiers: snapshot.modifiers,
+                            mod_sym: snapshot.mod_sym,
+                            raw_sym: snapshot.raw_sym,
+                            latin_sym: snapshot.latin_sym,
+                            mods_changed,
+                        });
+                    }
+                    KeyState::Released => {
+                        state.ime.remove_grabbed_physical_key(keycode);
+                    }
+                }
                 keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
             } else if key_state == KeyState::Pressed {
                 state.suppress_key(keycode);
+            } else {
+                state.ime.remove_grabbed_physical_key(keycode);
             }
             ImeKeyRouting::Fallthrough(None)
         }
@@ -1347,6 +1469,7 @@ impl Dispatch<ZwpInputMethodManagerV2, ()> for KylverState {
                 }
                 state.ime.active_input_method_count =
                     state.ime.active_input_method_count.saturating_add(1);
+                state.ime.active_input_method_client = Some(client.id());
                 // Smithay sends `zwp_text_input_v3.enter` to any focused text input when an IME
                 // attaches, invalidating prior enabled state until the client re-enables.
                 state.ime.reset_active_text_input_state();
@@ -1380,9 +1503,38 @@ impl Dispatch<ZwpInputMethodManagerV2, ()> for KylverState {
     }
 }
 
-delegate_dispatch!(KylverState: [
-    ZwpInputMethodKeyboardGrabV2: InputMethodKeyboardUserData<Self>
-] => InputMethodManagerState);
+impl Dispatch<ZwpInputMethodKeyboardGrabV2, InputMethodKeyboardUserData<Self>> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwpInputMethodKeyboardGrabV2,
+        request: zwp_input_method_keyboard_grab_v2::Request,
+        data: &InputMethodKeyboardUserData<Self>,
+        dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        <InputMethodManagerState as Dispatch<
+            ZwpInputMethodKeyboardGrabV2,
+            InputMethodKeyboardUserData<Self>,
+            Self,
+        >>::request(state, client, resource, request, data, dhandle, data_init);
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: ClientId,
+        resource: &ZwpInputMethodKeyboardGrabV2,
+        data: &InputMethodKeyboardUserData<Self>,
+    ) {
+        <InputMethodManagerState as Dispatch<
+            ZwpInputMethodKeyboardGrabV2,
+            InputMethodKeyboardUserData<Self>,
+            Self,
+        >>::destroyed(state, client, resource, data);
+        state.ime.clear_grabbed_physical_keys();
+        crate::virtual_keyboard::on_ime_keyboard_grab_ended(state);
+    }
+}
 
 impl Dispatch<ZwpInputPopupSurfaceV2, InputMethodPopupSurfaceUserData> for KylverState {
     fn request(
@@ -1503,6 +1655,10 @@ impl Dispatch<ZwpInputMethodV2, InputMethodUserData<Self>> for KylverState {
         data: &InputMethodUserData<Self>,
     ) {
         state.ime.active_input_method_count = state.ime.active_input_method_count.saturating_sub(1);
+        if state.ime.active_input_method_count == 0 {
+            state.ime.active_input_method_client = None;
+            state.ime.clear_grabbed_physical_keys();
+        }
         state.ime.reset_active_text_input_state();
         <InputMethodManagerState as Dispatch<ZwpInputMethodV2, InputMethodUserData<Self>, Self>>::destroyed(
             state, client, resource, data,
