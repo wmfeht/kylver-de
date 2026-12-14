@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use kylver_compositor::{BackendKind, CompositorConfig, ShellOwnershipMode};
+use kylver_compositor::{BackendKind, CompositorConfig, FrameSchedulingMode, ShellOwnershipMode};
 use kylver_core::Size;
 use tracing_subscriber::EnvFilter;
 
@@ -26,6 +26,23 @@ impl From<CliBackend> for BackendKind {
             CliBackend::Drm => Self::Drm,
             CliBackend::Nested => Self::Nested,
             CliBackend::Headless => Self::Headless,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliFrameScheduling {
+    /// Late-latching VBlank-aligned frame scheduling (`next_vblank - render_margin`).
+    Adaptive,
+    /// Immediate frame submission without VBlank late-latch deferral.
+    Immediate,
+}
+
+impl From<CliFrameScheduling> for FrameSchedulingMode {
+    fn from(value: CliFrameScheduling) -> Self {
+        match value {
+            CliFrameScheduling::Adaptive => Self::Adaptive,
+            CliFrameScheduling::Immediate => Self::Immediate,
         }
     }
 }
@@ -101,6 +118,14 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_keyring: bool,
 
+    /// Override DRM frame scheduling mode (`adaptive` or `immediate`).
+    #[arg(long, value_enum)]
+    frame_scheduling: Option<CliFrameScheduling>,
+
+    /// Override DRM late-latch render margin in microseconds (clamped to 500..=3000 µs).
+    #[arg(long)]
+    render_margin_us: Option<u32>,
+
     /// Optional command (and arguments) to spawn inside the compositor once ready.
     #[arg(last = true)]
     spawn: Vec<String>,
@@ -138,6 +163,8 @@ impl Cli {
             allow_systemd_session: !self.no_systemd,
             enable_autostart: self.session && !self.no_autostart,
             enable_keyring: self.session && !self.no_keyring,
+            frame_scheduling: self.frame_scheduling.map(Into::into),
+            render_margin_us: self.render_margin_us,
         }
     }
 }
@@ -244,5 +271,31 @@ mod tests {
             standalone_cfg.shell_ownership,
             ShellOwnershipMode::CompositorOwned
         );
+    }
+
+    #[test]
+    fn frame_scheduling_cli_flags_populate_compositor_config_overrides() {
+        let default_cli =
+            Cli::try_parse_from(["kylver", "--backend", "drm"]).expect("parse default drm flags");
+        let default_cfg = default_cli.into_compositor_config();
+        assert_eq!(default_cfg.frame_scheduling, None);
+        assert_eq!(default_cfg.render_margin_us, None);
+
+        let explicit_cli = Cli::try_parse_from([
+            "kylver",
+            "--backend",
+            "drm",
+            "--frame-scheduling",
+            "immediate",
+            "--render-margin-us",
+            "1200",
+        ])
+        .expect("parse explicit frame scheduling flags");
+        let explicit_cfg = explicit_cli.into_compositor_config();
+        assert_eq!(
+            explicit_cfg.frame_scheduling,
+            Some(kylver_compositor::FrameSchedulingMode::Immediate)
+        );
+        assert_eq!(explicit_cfg.render_margin_us, Some(1200));
     }
 }
