@@ -295,7 +295,7 @@ struct PendingCommitBufferFlag {
 /// Smithay [`SurfaceData::data_map`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurfaceOutputState {
-    /// Non-mirrored enabled outputs this surface currently overlaps.
+    /// Non-mirrored enabled outputs this surface has currently entered.
     pub entered: Vec<OutputId>,
     /// Last preferred fractional scale (in 1/120th units) pushed to this surface, or `0` before
     /// the first scale preference is emitted.
@@ -6795,12 +6795,13 @@ impl KylverState {
         info: OutputSummary,
     ) -> Result<OutputSummary, String> {
         let was_enabled = self.outputs.get(id).is_some_and(|out| out.enabled);
-        let was_independent = self
-            .outputs
-            .get(id)
-            .is_some_and(ManagedOutput::is_independent);
-        let old_wl_output = self.outputs.get(id).map(|out| out.wl_output.clone());
         let old_name = self.outputs.get(id).map(|out| out.info.name.clone());
+        let will_retire_global = self.outputs.will_retire_global_on_update(id, &info)?;
+        if will_retire_global
+            && let Some(old_out) = self.outputs.get(id).map(|out| out.wl_output.clone())
+        {
+            self.leave_all_surfaces_on_output(id, &old_out);
+        }
 
         let (
             updated_summary,
@@ -6839,12 +6840,6 @@ impl KylverState {
         let gamma_active = is_independent && self.gamma_control.has_active_lut(id);
         if let Some(managed) = self.outputs.get_mut(id) {
             managed.info.gamma_controlled = gamma_active;
-        }
-
-        if let Some(old_out) = old_wl_output
-            && ((was_independent && !is_independent) || (was_enabled && !enabled) || name_changed)
-        {
-            self.leave_all_surfaces_on_output(id, &old_out);
         }
 
         if self.primary_output().is_some_and(|p| p.id == id) {
@@ -7402,21 +7397,35 @@ impl KylverState {
 
     /// Updates `wl_output::enter` / `wl_output::leave` membership and preferred fractional scale /
     /// buffer scale / buffer transform recursively across `surface` and its subsurface tree based
-    /// on global logical `bounds`.
+    /// on global logical `bounds` (used for surfaces rendered across every overlapping output, such
+    /// as XWayland override-redirect windows and drag-and-drop icons).
     pub fn update_surface_outputs(&mut self, surface: &WlSurface, bounds: Rect) {
-        self.sync_surface_outputs_inner(surface, bounds, None);
+        self.sync_surface_outputs_by_bounds(surface, bounds, None);
     }
 
     pub(crate) fn sync_surface_outputs_for_lock(
         &self,
         surface: &WlSurface,
-        bounds: Rect,
+        _bounds: Rect,
         output_id: OutputId,
     ) {
-        self.sync_surface_outputs_inner(surface, bounds, Some(output_id));
+        self.sync_surface_to_output(surface, output_id);
     }
 
-    fn sync_surface_outputs_inner(
+    fn sync_surface_to_output(&self, surface: &WlSurface, output_id: OutputId) {
+        let target_id = Some(output_id)
+            .filter(|&oid| {
+                self.outputs
+                    .get(oid)
+                    .is_some_and(ManagedOutput::is_independent)
+            })
+            .or_else(|| self.focused_output().map(|out| out.id))
+            .or_else(|| self.primary_output().map(|out| out.id));
+        let desired: Vec<OutputId> = target_id.into_iter().collect();
+        self.sync_surface_outputs_exact(surface, &desired);
+    }
+
+    fn sync_surface_outputs_by_bounds(
         &self,
         surface: &WlSurface,
         bounds: Rect,
@@ -7440,7 +7449,10 @@ impl KylverState {
                 desired.push(focused.id);
             }
         }
+        self.sync_surface_outputs_exact(surface, &desired);
+    }
 
+    fn sync_surface_outputs_exact(&self, surface: &WlSurface, desired: &[OutputId]) {
         with_surface_tree_downward(
             surface,
             (),
@@ -7465,10 +7477,11 @@ impl KylverState {
                             .copied()
                             .filter(|oid| !guard.entered.contains(oid))
                             .collect();
-                        guard.entered.clone_from(&desired);
+                        guard.entered.clear();
+                        guard.entered.extend_from_slice(desired);
                         (to_leave, to_enter)
                     } else {
-                        (Vec::new(), desired.clone())
+                        (Vec::new(), desired.to_vec())
                     };
 
                 for oid in to_leave {
@@ -7491,13 +7504,17 @@ impl KylverState {
     /// subsurfaces) on the currently focused (or primary) output.
     pub(crate) fn enter_surface_on_focused_output(&self, surface: &WlSurface) {
         if let Some(target) = self.focused_output() {
-            self.sync_surface_outputs_inner(surface, target.logical_rect, Some(target.id));
+            self.sync_surface_outputs_exact(surface, &[target.id]);
         }
     }
 
     /// Synchronizes `wl_output::enter` / `wl_output::leave` events and preferred fractional scale
-    /// for window `id`, its subsurfaces, and its `xdg_popup` children based on its global logical
-    /// bounds and owning output.
+    /// for window `id`, its subsurfaces, and its `xdg_popup` children based on its owning output.
+    ///
+    /// Managed windows and their popups are rendered strictly per output workspace (never drawn on
+    /// neighbouring outputs), so membership follows the owning independent output rather than raw
+    /// logical rectangle overlap — preventing off-screen scroll columns or overhanging floating
+    /// windows from entering an adjacent output and adopting its preferred scale.
     pub fn sync_window_output_membership(&self, id: WindowId) {
         let Some(window) = self.windows.get(&id) else {
             return;
@@ -7505,40 +7522,26 @@ impl KylverState {
         let Some(wl) = window.wl_surface() else {
             return;
         };
-        let owner_id = self.core.output_for_window(id);
-        let win_rect = self
+        let target_id = self
             .core
-            .window(id)
-            .map(|w| w.desired_pose.rect)
-            .or_else(|| {
-                owner_id
-                    .and_then(|oid| self.outputs.get(oid))
-                    .or_else(|| self.focused_output())
-                    .map(|out| out.logical_rect)
+            .output_for_window(id)
+            .filter(|&oid| {
+                self.outputs
+                    .get(oid)
+                    .is_some_and(ManagedOutput::is_independent)
             })
-            .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+            .or_else(|| self.focused_output().map(|out| out.id))
+            .or_else(|| self.primary_output().map(|out| out.id));
+        let desired: Vec<OutputId> = target_id.into_iter().collect();
 
-        self.sync_surface_outputs_inner(&wl, win_rect, owner_id);
+        self.sync_surface_outputs_exact(&wl, &desired);
 
         if window.as_wayland().is_some() {
-            let popups: Vec<(WlSurface, Rect)> = PopupManager::popups_for_surface(&wl)
-                .map(|(popup, popup_loc)| {
-                    let geo = popup.geometry();
-                    let popup_bounds = if geo.size.w > 0 && geo.size.h > 0 {
-                        Rect::new(
-                            win_rect.x + (popup_loc.x - geo.loc.x) as f32,
-                            win_rect.y + (popup_loc.y - geo.loc.y) as f32,
-                            geo.size.w as f32,
-                            geo.size.h as f32,
-                        )
-                    } else {
-                        win_rect
-                    };
-                    (popup.wl_surface().clone(), popup_bounds)
-                })
+            let popups: Vec<WlSurface> = PopupManager::popups_for_surface(&wl)
+                .map(|(popup, _)| popup.wl_surface().clone())
                 .collect();
-            for (popup_wl, popup_bounds) in popups {
-                self.sync_surface_outputs_inner(&popup_wl, popup_bounds, owner_id);
+            for popup_wl in popups {
+                self.sync_surface_outputs_exact(&popup_wl, &desired);
             }
         }
     }
@@ -7560,7 +7563,7 @@ impl KylverState {
                     geo.size.w.max(1) as f32,
                     geo.size.h.max(1) as f32,
                 );
-                self.sync_surface_outputs_inner(&wl, bounds, None);
+                self.sync_surface_outputs_by_bounds(&wl, bounds, None);
             }
         }
         self.sync_cursor_output_membership();
@@ -7584,7 +7587,7 @@ impl KylverState {
             .or_else(|| self.focused_output())
             .or_else(|| self.primary_output());
         if let Some(out) = target {
-            self.sync_surface_outputs_inner(cursor_surface, out.logical_rect, Some(out.id));
+            self.sync_surface_outputs_exact(cursor_surface, &[out.id]);
         } else {
             self.leave_surface_tree_all_outputs(cursor_surface);
         }
@@ -7648,7 +7651,7 @@ impl KylverState {
                 .or_else(|| self.focused_output())
                 .or_else(|| self.primary_output());
             if let Some(out) = target {
-                self.sync_surface_outputs_inner(&panel.surface, out.logical_rect, Some(out.id));
+                self.sync_surface_outputs_exact(&panel.surface, &[out.id]);
             }
         }
     }
@@ -7668,7 +7671,7 @@ impl KylverState {
             1.0,
             1.0,
         );
-        self.sync_surface_outputs_inner(&icon.surface, bounds, target_id);
+        self.sync_surface_outputs_by_bounds(&icon.surface, bounds, target_id);
     }
 
     fn leave_all_surfaces_on_output(&self, output_id: OutputId, wl_output: &Output) {
@@ -7695,6 +7698,13 @@ impl KylverState {
         }
         for panel in self.shell.panels() {
             leave_surface_tree_on_output(&panel.surface, output_id, wl_output);
+        }
+        if let Some(lock_entry) = self.session_lock.active_surface_for_output(output_id) {
+            leave_surface_tree_on_output(
+                lock_entry.lock_surface.wl_surface(),
+                output_id,
+                wl_output,
+            );
         }
     }
 
@@ -11719,7 +11729,7 @@ impl CompositorHandler for KylverState {
             self.recompute_idle_inhibition(Instant::now());
         }
 
-        if let Some(panel_target) = self
+        if let Some(panel_target_id) = self
             .shell
             .panels()
             .find(|panel| panel.surface == *surface)
@@ -11730,10 +11740,10 @@ impl CompositorHandler for KylverState {
                     .filter(|out| out.is_independent())
                     .or_else(|| self.focused_output())
                     .or_else(|| self.primary_output())
-                    .map(|out| (out.id, out.logical_rect))
+                    .map(|out| out.id)
             })
         {
-            self.sync_surface_outputs_inner(surface, panel_target.1, Some(panel_target.0));
+            self.sync_surface_outputs_exact(surface, &[panel_target_id]);
         }
 
         let Some(&win_id) = self.surface_to_window.get(&surface.id()) else {
@@ -12075,9 +12085,8 @@ impl XdgShellHandler for KylverState {
             .and_then(|root| self.surface_to_window.get(&root.id()).copied());
         if let Some(win_id) = parent_win
             && let Some(out_id) = self.core.output_for_window(win_id)
-            && let Some(bounds) = self.outputs.get(out_id).map(|out| out.logical_rect)
         {
-            self.update_surface_outputs(surface.wl_surface(), bounds);
+            self.sync_surface_to_output(surface.wl_surface(), out_id);
         } else {
             self.enter_surface_on_focused_output(surface.wl_surface());
         }
