@@ -5315,6 +5315,9 @@ impl KylverState {
         self.sync_shell_exclusive_zone();
         self.sync_all_window_output_memberships();
         self.sync_xwayland_scale();
+        if self.core.is_locked() {
+            self.on_output_added_for_session_lock(id);
+        }
         self.push_shell_state_snapshot();
         self.needs_redraw = true;
         id
@@ -5353,6 +5356,7 @@ impl KylverState {
         if !closed_panels.is_empty() {
             self.sync_shell_keyboard_focus();
         }
+        self.session_lock.handle_output_removed(id);
         if self.core.is_locked() {
             self.reconfigure_lock_surfaces_for_outputs();
         }
@@ -5394,6 +5398,7 @@ impl KylverState {
 
         if !enabled {
             let _ = self.gamma_control.handle_output_disabled(id);
+            self.session_lock.handle_output_removed(id);
             if let Some(ref prev_name) = old_name {
                 self.image_capture.handle_output_removed(prev_name);
             }
@@ -5467,6 +5472,9 @@ impl KylverState {
         self.sync_xwayland_scale();
         self.sync_shell_exclusive_zone();
         if self.core.is_locked() {
+            if !was_enabled && enabled {
+                self.on_output_added_for_session_lock(id);
+            }
             self.reconfigure_lock_surfaces_for_outputs();
         }
         let time_ms = self.elapsed_ms();

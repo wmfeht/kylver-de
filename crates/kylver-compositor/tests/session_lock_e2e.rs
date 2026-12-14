@@ -1002,10 +1002,10 @@ fn full_lock_lifecycle_llvmpipe_pixel_readback() {
         &mut locker,
     );
     assert!(
-        locker.locked,
-        "locker must receive ext_session_lock_v1::locked"
+        !locker.locked,
+        "locker must NOT receive ext_session_lock_v1::locked before locked frame presents"
     );
-    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
     assert!(
         !state.is_session_lock_secure(),
         "lock must NOT be secure before lock surface commits"
@@ -1021,6 +1021,24 @@ fn full_lock_lifecycle_llvmpipe_pixel_readback() {
         out_h,
     );
     assert_all_pixels_solid_black(&pre_commit_px, "locked before surface commit");
+
+    assert!(state.mark_all_outputs_locked_frame_presented());
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+    assert!(
+        locker.locked,
+        "locker must receive ext_session_lock_v1::locked after locked frame presents"
+    );
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+    assert!(
+        !state.is_session_lock_secure(),
+        "lock must NOT be secure before lock surface commits"
+    );
 
     // 3. Commit a bright cyan kylver_rune_surface_v1 lock surface -> lock surface visible,
     //    background red client 0% visible.
@@ -1284,6 +1302,16 @@ fn exclusive_input_isolation_while_locked() {
         &mut lock_queue,
         &mut locker,
     );
+    assert!(!locker.locked);
+    assert!(state.mark_all_outputs_locked_frame_presented());
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+    assert!(locker.locked);
     let lock_surf = locker
         .compositor
         .as_ref()
@@ -1567,8 +1595,17 @@ fn keybind_ipc_and_screencopy_lockdown_while_locked() {
         .as_ref()
         .expect("ext_session_lock_manager_v1")
         .lock(&lock_qh, ());
-    lock_queue.roundtrip(&mut locker).expect("lock ack");
-    assert!(locker.locked);
+    let lock_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < lock_deadline && !locker.locked {
+        lock_queue.roundtrip(&mut locker).expect("lock ack");
+        if !locker.locked {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(
+        locker.locked,
+        "headless backend frame tick must present locked frame and emit locked()"
+    );
 
     let lock_surf = locker
         .compositor
@@ -1887,6 +1924,9 @@ fn crash_resilience_dead_man_switch_and_reacquire() {
             .expect("ext_session_lock_manager_v1")
             .lock(&l1_qh, ());
         pump(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+        assert!(!l1.locked);
+        assert!(state.mark_all_outputs_locked_frame_presented());
+        pump(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
         assert!(l1.locked);
 
         let surf1 = l1
@@ -1990,6 +2030,9 @@ fn crash_resilience_dead_man_switch_and_reacquire() {
         .as_ref()
         .expect("ext_session_lock_manager_v1")
         .lock(&l2_qh, ());
+    pump(&mut display, &mut state, &l2_conn, &mut l2_queue, &mut l2);
+    assert!(!l2.locked);
+    assert!(state.mark_all_outputs_locked_frame_presented());
     pump(&mut display, &mut state, &l2_conn, &mut l2_queue, &mut l2);
     assert!(
         l2.locked && !l2.finished,
@@ -2095,6 +2138,9 @@ fn built_in_locker_supervisor_spawns_kylver_shell_locker_and_respawns_on_crash()
         }
         display.dispatch_clients(&mut state).expect("dispatch");
         let _ = state.poll_session_lock();
+        if state.core.is_locked() {
+            let _ = state.mark_all_outputs_locked_frame_presented();
+        }
         state.ack_headless_shell_frames();
         let _ = supervisor.poll(&mut state, &sock_name, &extra_env, Instant::now());
         display.flush_clients().expect("flush");
@@ -2182,6 +2228,9 @@ fn built_in_locker_supervisor_spawns_kylver_shell_locker_and_respawns_on_crash()
         }
         display.dispatch_clients(&mut state).expect("dispatch");
         let _ = state.poll_session_lock();
+        if state.core.is_locked() {
+            let _ = state.mark_all_outputs_locked_frame_presented();
+        }
         state.ack_headless_shell_frames();
         let _ = supervisor.poll(&mut state, &sock_name, &extra_env, Instant::now());
         display.flush_clients().expect("flush");
@@ -2373,6 +2422,9 @@ fn kylver_shell_locker_text_renders_crisply_with_recycled_renderer_and_pointer_b
         }
         display.dispatch_clients(&mut state).expect("dispatch");
         let _ = state.poll_session_lock();
+        if state.core.is_locked() {
+            let _ = state.mark_all_outputs_locked_frame_presented();
+        }
         display.flush_clients().expect("flush");
         if state.is_session_lock_secure() {
             // Allow any follow-up events (`Locked`, `wl_pointer::Enter`, `wl_keyboard::Enter`)
@@ -2655,6 +2707,10 @@ fn coalesced_rune_surface_commits_preserve_dirty_glyph_atlas_rows_on_recycled_re
     let _lock_surface = lock.get_lock_surface(&wl_surface, &out, &qh, ());
     let rune_surface = rune_mgr.attach_surface(&wl_surface, &qh, ());
     pump(&mut display, &mut state, &conn, &mut queue, &mut locker);
+    assert!(!locker.locked);
+    assert!(state.mark_all_outputs_locked_frame_presented());
+    pump(&mut display, &mut state, &conn, &mut queue, &mut locker);
+    assert!(locker.locked);
 
     let (_serial, cw, ch) = locker.last_configure.expect("lock configure");
     assert_eq!((cw, ch), (out_w, out_h));
@@ -2735,4 +2791,221 @@ fn coalesced_rune_surface_commits_preserve_dirty_glyph_atlas_rows_on_recycled_re
 
     lock.unlock_and_destroy();
     pump(&mut display, &mut state, &conn, &mut queue, &mut locker);
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: ext-session-lock-v1 locked() waits for every active output to present
+//         a locked frame (Issue #74)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ext_session_lock_defers_locked_until_every_active_output_presents_locked_frame() {
+    use kylver_protocol::ipc::OutputSummary;
+
+    // Part A: Deterministic two-output Wayland + llvmpipe verification.
+    let ctx =
+        VulkanHostContext::new_headless_fallback().expect("headless llvmpipe VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+    let out_w = 256_u32;
+    let out_h = 160_u32;
+    let target_tex = panel_host
+        .context()
+        .device()
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("issue-74-locked-present-target"),
+            size: wgpu::Extent3d {
+                width: out_w,
+                height: out_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+    let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut display: Display<KylverState> = Display::new().expect("Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-issue-74-e2e".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+    let out1 = state.primary_output().expect("primary output").id;
+    let out2 = state.add_output(OutputSummary {
+        name: "DP-2".to_owned(),
+        width: out_w,
+        height: out_h,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        x: out_w as i32,
+        y: 0,
+        transform: 0,
+        enabled: true,
+        ..OutputSummary::default()
+    });
+
+    let (srv_lock, cli_lock) = UnixStream::pair().expect("lock socket pair");
+    display
+        .handle()
+        .insert_client(srv_lock, Arc::new(ClientState::default()))
+        .expect("insert lock client");
+    let lock_conn = Connection::from_socket(cli_lock).expect("lock conn");
+    let mut lock_queue = lock_conn.new_event_queue::<LockerClient>();
+    let lock_qh = lock_queue.handle();
+    let _lock_reg = lock_conn.display().get_registry(&lock_qh, ());
+    let mut locker = LockerClient::default();
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+
+    let lock_mgr = locker
+        .lock_manager
+        .clone()
+        .expect("ext_session_lock_manager_v1");
+    let lock = lock_mgr.lock(&lock_qh, ());
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+
+    // Before either output presents a locked frame, locked() MUST stay deferred.
+    assert!(
+        !locker.locked,
+        "locked() must NOT be sent immediately on lock() before locked frames present"
+    );
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
+
+    // Render and present solid-black locked frame on output 1 ONLY -> still deferred!
+    let px_out1 = render_and_readback(
+        &mut scene,
+        &mut state,
+        &mut panel_host,
+        &target_tex,
+        &target_view,
+        out_w,
+        out_h,
+    );
+    assert_all_pixels_solid_black(&px_out1, "output 1 locked frame");
+    assert!(!state.mark_output_locked_frame_presented(out1));
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+    assert!(
+        !locker.locked,
+        "locked() must NOT be sent after only output 1 presents while output 2 is pending"
+    );
+
+    // Render and present solid-black locked frame on output 2 -> NOW locked() fires!
+    let px_out2 = render_and_readback(
+        &mut scene,
+        &mut state,
+        &mut panel_host,
+        &target_tex,
+        &target_view,
+        out_w,
+        out_h,
+    );
+    assert_all_pixels_solid_black(&px_out2, "output 2 locked frame");
+    assert!(state.mark_output_locked_frame_presented(out2));
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+    assert!(
+        locker.locked,
+        "locked() must fire once both active outputs have presented locked frames"
+    );
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+
+    lock.unlock_and_destroy();
+    pump(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_queue,
+        &mut locker,
+    );
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+
+    // Part B: Real multi-output headless backend emits locked() after its frame present tick.
+    let tmp = TempDir::new().expect("tempdir");
+    let sock_path = tmp.path().join("kylver-issue-74-headless.sock");
+    let handle = spawn_headless(CompositorConfig {
+        backend: BackendKind::Headless,
+        socket_name: Some(sock_path.to_string_lossy().into_owned()),
+        initial_size: Size::new(1280, 720),
+        shell_ownership: ShellOwnershipMode::Disabled,
+        ..CompositorConfig::default()
+    })
+    .expect("spawn headless compositor");
+
+    let _virtual_out2 = handle
+        .add_virtual_output(OutputSummary {
+            name: "HEADLESS-2".to_owned(),
+            width: 1280,
+            height: 720,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 1280,
+            y: 0,
+            transform: 0,
+            enabled: true,
+            ..OutputSummary::default()
+        })
+        .expect("add second virtual output");
+
+    let stream = UnixStream::connect(handle.socket_path()).expect("connect headless locker");
+    let conn = Connection::from_socket(stream).expect("headless lock conn");
+    let mut queue = conn.new_event_queue::<LockerClient>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut h_locker = LockerClient::default();
+    queue.roundtrip(&mut h_locker).expect("headless registry");
+
+    let h_lock = h_locker
+        .lock_manager
+        .as_ref()
+        .expect("ext_session_lock_manager_v1")
+        .lock(&qh, ());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !h_locker.locked {
+        queue
+            .roundtrip(&mut h_locker)
+            .expect("wait headless locked");
+        if !h_locker.locked {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(
+        h_locker.locked && !h_locker.finished,
+        "multi-output headless backend must deliver locked() after frame present tick"
+    );
+
+    h_lock.unlock_and_destroy();
+    queue.roundtrip(&mut h_locker).expect("headless unlock");
+    handle.stop().expect("stop headless compositor");
 }

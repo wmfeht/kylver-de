@@ -883,6 +883,12 @@ fn sleep_inhibit_coordinator_holds_inhibitor_until_locked_secure_and_frame_submi
         .expect("ext_session_lock_manager_v1")
         .lock(&qh, ());
     pump_sleep_lock(&mut display, &mut state, &conn, &mut queue, &mut locker);
+    assert!(
+        !locker.locked,
+        "locked() must stay deferred until a locked frame presents"
+    );
+    assert!(state.mark_all_outputs_locked_frame_presented());
+    pump_sleep_lock(&mut display, &mut state, &conn, &mut queue, &mut locker);
     assert!(locker.locked);
     assert!(!state.is_session_lock_secure());
     assert_eq!(

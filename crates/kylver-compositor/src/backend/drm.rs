@@ -2281,6 +2281,10 @@ struct DrmOutputSlot {
     dpms_off: bool,
     locked_frame_pending: bool,
     locked_frame_presented: bool,
+    /// Whether the currently queued KMS commit rendered a locked (blank or lock-surface) frame
+    /// while `core.is_locked()`, promoted on `DrmEvent::VBlank` to
+    /// `KylverState::mark_output_locked_frame_presented`.
+    session_lock_frame_pending: bool,
     needs_redraw: bool,
     first_frame: bool,
     last_frame_direct_scanout: bool,
@@ -3073,6 +3077,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.busy_retry_at = None;
                     slot.locked_frame_pending = false;
                     slot.locked_frame_presented = false;
+                    slot.session_lock_frame_pending = false;
                     slot.last_frame_direct_scanout = false;
                     slot.active_overlay_planes.clear();
                     slot.pending_frame = None;
@@ -3084,6 +3089,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.libinput_context.suspend();
                 rt.drm.pause();
                 rt.session_active = false;
+                let _ = rt.state.set_session_lock_presentation_paused(true);
                 rt.dpms.clear_wake_key_swallow();
                 rt.consumed_ssd_buttons.clear();
                 rt.overlay_fb_cache.clear();
@@ -3098,6 +3104,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 for slot in rt.outputs.values_mut() {
                     slot.locked_frame_pending = false;
                     slot.locked_frame_presented = false;
+                    slot.session_lock_frame_pending = false;
                 }
                 if let Err(err) = rt.libinput_context.resume() {
                     warn!(?err, "failed to resume libinput");
@@ -3114,6 +3121,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     warn!(error = %err, "failed to reactivate DRM device");
                 }
                 rt.session_active = true;
+                let _ = rt.state.set_session_lock_presentation_paused(false);
                 rt.dpms.clear_wake_key_swallow();
                 if should_lock_on_vt_return(
                     rt.lock_policy.lock_on_vt_return,
@@ -3156,6 +3164,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 rt.client_fb_cache.clear();
                 rt.overlay_fb_cache.clear();
                 let mut pending_overlay_dones = Vec::new();
+                let mut resumed_output_power: Vec<(OutputId, bool)> = Vec::new();
                 for (&output_id, slot) in &mut rt.outputs {
                     if let Err(err) = slot.drm_surface.reset_state() {
                         warn!(
@@ -3194,6 +3203,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             );
                             slot.dpms_off = true;
                             slot.needs_redraw = false;
+                            resumed_output_power.push((output_id, false));
                             rt.dpms
                                 .mark_output_state(&slot.name, OutputPowerState::Off, now);
                         } else {
@@ -3209,10 +3219,14 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                 .reapply_or_reset(&rt.drm, slot.crtc, active_lut.as_ref());
                             slot.needs_redraw = true;
                             slot.first_frame = true;
+                            resumed_output_power.push((output_id, true));
                             rt.dpms
                                 .mark_output_state(&slot.name, OutputPowerState::On, now);
                         }
                     }
+                }
+                for (output_id, powered) in resumed_output_power {
+                    let _ = rt.state.set_output_powered_for_lock(output_id, powered);
                 }
                 flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
                 let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
@@ -3225,6 +3239,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     handle
         .insert_source(drm_notifier, |event, meta, rt| match event {
             DrmEvent::VBlank(crtc) => {
+                let mut session_lock_presented_output: Option<OutputId> = None;
                 if let Some(&output_id) = rt.crtc_to_output.get(&crtc)
                     && let Some(slot) = rt.outputs.get_mut(&output_id)
                 {
@@ -3242,6 +3257,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         &mut slot.locked_frame_pending,
                         &mut slot.locked_frame_presented,
                     );
+                    if std::mem::take(&mut slot.session_lock_frame_pending) {
+                        session_lock_presented_output = Some(output_id);
+                    }
                     slot.last_client_frame_cb = Instant::now();
                     let (vblank_ts, vblank_seq, has_hw_metadata) =
                         drm_event_metadata_to_timestamp(*meta, rt.state.presentation_clock_id());
@@ -3280,6 +3298,13 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     flush_overlay_frame_dones(&rt.state, overlay_dones);
                     flush_panel_frame_dones_for_output(&mut rt.state, output_id);
                     rt.wgpu_maintenance.mark_dirty();
+                }
+                if let Some(presented_output_id) = session_lock_presented_output
+                    && rt
+                        .state
+                        .mark_output_locked_frame_presented(presented_output_id)
+                {
+                    rt.mark_all_enabled_outputs_dirty();
                 }
                 sync_drm_locked_frame_submitted(rt);
                 if rt.locked_frame_submitted
@@ -3858,6 +3883,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                 || rune_pending
                                 || has_crossfades
                                 || slot.first_frame
+                                || rt
+                                    .state
+                                    .session_lock
+                                    .is_output_pending_locked(slot.output_id)
                         })
                         .map(|slot| slot.output_id)
                         .collect();
@@ -4244,6 +4273,7 @@ fn create_drm_output_slot(
         dpms_off: false,
         locked_frame_pending: false,
         locked_frame_presented: false,
+        session_lock_frame_pending: false,
         needs_redraw: true,
         first_frame: true,
         last_frame_direct_scanout: false,
@@ -4431,6 +4461,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                         slot.pending_frame = None;
                         mode_switch_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                         slot.vblank_pending = false;
+                        slot.session_lock_frame_pending = false;
                         slot.busy_retry_at = None;
                         slot.first_frame = true;
                         slot.needs_redraw = true;
@@ -4521,6 +4552,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 .set_power(&rt.drm, slot.connector, OutputPowerState::On);
             slot.enabled = true;
             slot.dpms_off = false;
+            slot.session_lock_frame_pending = false;
             slot.hw_cursor.reinitialize();
             slot.current_frame = None;
             slot.pending_frame = None;
@@ -4537,6 +4569,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 "rescued previously disabled DRM output slot after last active display disconnected"
             );
         }
+        let _ = rt.state.set_output_powered_for_lock(slot_id, true);
         if let Some(mut summary) = rt.state.outputs.get(slot_id).map(|m| m.info.clone())
             && !summary.enabled
         {
@@ -4609,6 +4642,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 slot.mirror_of = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
                 rt.state
                     .set_output_gamma_size(output_id, slot.gamma.gamma_size());
+                let _ = rt.state.set_output_powered_for_lock(output_id, true);
                 rt.crtc_to_output.insert(crtc_handle, output_id);
                 rt.outputs.insert(output_id, slot);
                 info!(
@@ -4900,6 +4934,11 @@ fn promote_locked_frame_on_vblank(pending: &mut bool, presented: &mut bool) {
 /// Synchronizes `rt.locked_frame_submitted` against VBlank-presented per-slot flags and clears
 /// stale pending/presented bits whenever the session is unlocked or not yet lock-secure.
 fn sync_drm_locked_frame_submitted(rt: &mut DrmRuntime) {
+    if !rt.state.core.is_locked() {
+        for slot in rt.outputs.values_mut() {
+            slot.session_lock_frame_pending = false;
+        }
+    }
     let is_lock_secure = rt.state.is_session_lock_secure();
     if !is_lock_secure {
         for slot in rt.outputs.values_mut() {
@@ -5005,6 +5044,7 @@ fn power_off_drm_slots(
     now: Instant,
 ) -> bool {
     let mut pending_overlay_dones = Vec::new();
+    let mut powered_off_ids = Vec::new();
     let mut powered_off_any = false;
 
     for (&output_id, slot) in &mut rt.outputs {
@@ -5050,9 +5090,11 @@ fn power_off_drm_slots(
         slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
         slot.locked_frame_presented = false;
+        slot.session_lock_frame_pending = false;
         slot.needs_redraw = false;
         rt.dpms
             .mark_output_state(&slot.name, OutputPowerState::Off, now);
+        powered_off_ids.push(output_id);
         powered_off_any = true;
         info!(
             ?output_id,
@@ -5064,6 +5106,15 @@ fn power_off_drm_slots(
     }
 
     if powered_off_any {
+        let mut confirmed_lock = false;
+        for output_id in powered_off_ids {
+            if rt.state.set_output_powered_for_lock(output_id, false) {
+                confirmed_lock = true;
+            }
+        }
+        if confirmed_lock {
+            rt.mark_all_enabled_outputs_dirty();
+        }
         flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
         rt.overlay_fb_cache.clear();
         rt.state.shell.flush_frame_dones();
@@ -5106,6 +5157,7 @@ fn wake_drm_slots(
             rt.lock_policy.lid_close_action,
             has_external,
         );
+    let mut woken_ids = Vec::new();
     let mut woke_any = false;
 
     for (&output_id, slot) in &mut rt.outputs {
@@ -5150,6 +5202,7 @@ fn wake_drm_slots(
         slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
         slot.locked_frame_presented = false;
+        slot.session_lock_frame_pending = false;
         slot.current_frame = None;
         slot.pending_frame = None;
         slot.active_overlay_planes.clear();
@@ -5165,6 +5218,7 @@ fn wake_drm_slots(
         slot.needs_redraw = true;
         rt.dpms
             .mark_output_state(&slot.name, OutputPowerState::On, now);
+        woken_ids.push(output_id);
         woke_any = true;
         info!(
             ?output_id,
@@ -5176,6 +5230,9 @@ fn wake_drm_slots(
     }
 
     if woke_any {
+        for output_id in woken_ids {
+            let _ = rt.state.set_output_powered_for_lock(output_id, true);
+        }
         if wake_kind.is_some() {
             rt.dpms.record_wake(now, rt.state.core.is_locked());
         } else {
@@ -6970,6 +7027,7 @@ fn try_direct_scanout_frame_for_slot(
     slot.busy_retry_at = None;
     slot.first_frame = false;
     slot.locked_frame_pending = false;
+    slot.session_lock_frame_pending = false;
     slot.needs_redraw = false;
     Ok(())
 }
@@ -7342,6 +7400,7 @@ fn render_composited_dmabuf_frame_for_slot(
     slot.busy_retry_at = None;
     slot.first_frame = false;
     slot.locked_frame_pending = rt.state.is_session_lock_secure();
+    slot.session_lock_frame_pending = rt.state.core.is_locked();
     slot.needs_redraw = cursor_failed;
     Ok(())
 }
@@ -7577,6 +7636,7 @@ fn render_composited_cpu_fallback_frame_for_slot(
     slot.busy_retry_at = None;
     slot.first_frame = false;
     slot.locked_frame_pending = rt.state.is_session_lock_secure();
+    slot.session_lock_frame_pending = rt.state.core.is_locked();
     slot.needs_redraw = cursor_failed;
     rt.wgpu_maintenance.mark_dirty();
     Ok(())
@@ -10226,6 +10286,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 .set_power(&rt.drm, slot.connector, OutputPowerState::Off);
             slot.enabled = false;
             slot.dpms_off = false;
+            slot.session_lock_frame_pending = false;
             slot.mirror_of = None;
             slot.needs_redraw = false;
             slot.last_night_light_sync = None;
@@ -10244,6 +10305,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                     .set_power(&rt.drm, slot.connector, OutputPowerState::On);
                 slot.enabled = true;
                 slot.dpms_off = false;
+                slot.session_lock_frame_pending = false;
                 slot.hw_cursor.reinitialize();
                 slot.first_frame = true;
                 slot.vblank_pending = false;
@@ -10318,6 +10380,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.pending_frame = None;
                 pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                 slot.vblank_pending = false;
+                slot.session_lock_frame_pending = false;
                 slot.busy_retry_at = None;
                 slot.first_frame = true;
                 clear_overlay_cache = true;
@@ -10333,6 +10396,9 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
     }
 
     flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
+    if enable_crtc {
+        let _ = rt.state.set_output_powered_for_lock(target_id, true);
+    }
 
     if clear_overlay_cache {
         rt.overlay_fb_cache.clear();
