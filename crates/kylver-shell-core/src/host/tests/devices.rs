@@ -1,0 +1,398 @@
+use super::*;
+use kylver_services::bluetooth::{BluetoothAdapter, BluetoothDevice, BluetoothSnapshot};
+use kylver_services::network::{ConnectivityState, NetworkKind, NetworkSnapshot};
+use kylver_services::pipewire::{
+    AudioDevice, AudioStream, AudioStreamDirection, MicPeakSnapshot, PipeWireSnapshot,
+};
+use kylver_services::power::{PowerProfileSnapshot, PowerSnapshot};
+
+#[test]
+fn handle_settings_command_dispatches_network_bluetooth_audio_power_and_validates_args() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let hub = ServiceHub::offline();
+
+    // Seed realistic offline snapshots for Network, Bluetooth, Audio, and Power.
+    seed_wireless(&hub);
+    seed_audio(&hub);
+    let bat_dir = tmp.path().join("power_supply/BAT0");
+    std::fs::create_dir_all(&bat_dir).expect("mkdir BAT0");
+    std::fs::write(bat_dir.join("charge_control_end_threshold"), "80\n").expect("write threshold");
+    hub.power().set_snapshot(PowerSnapshot {
+        available: true,
+        power_profiles: PowerProfileSnapshot {
+            available: true,
+            active_profile: "balanced".to_owned(),
+            profiles: vec![
+                "power-saver".to_owned(),
+                "balanced".to_owned(),
+                "performance".to_owned(),
+            ],
+        },
+        ..PowerSnapshot::default()
+    });
+    hub.power().set_charge_limit_paths(
+        tmp.path().join("power_supply"),
+        Some(tmp.path().join("charge-limit.json")),
+    );
+    hub.sync_service_snapshots();
+
+    let (mut host, _records) = new_test_host_with_hub(
+        hub.clone(),
+        DisplayCutouts::empty(),
+        tmp.path().join("stay-awake"),
+    );
+    network_commands(&mut host);
+    bluetooth_commands(&mut host, &hub);
+    audio_commands(&mut host, &hub);
+    invalid_volume(&mut host);
+    power_commands(&mut host, &hub, &bat_dir);
+    check_network_parsers(&tmp);
+}
+
+fn args(xs: &[&str]) -> Vec<String> {
+    xs.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn seed_wireless(hub: &ServiceHub) {
+    hub.network().set_snapshot(NetworkSnapshot {
+        available: false,
+        wireless_enabled: true,
+        connectivity: ConnectivityState::Full,
+        active_kind: NetworkKind::Wifi,
+        active_iface: Some("wlan0".to_owned()),
+        active_ssid: Some("Kylver-5G".to_owned()),
+        signal_strength: 85,
+        ..NetworkSnapshot::default()
+    });
+    hub.bluetooth().set_snapshot(BluetoothSnapshot {
+        available: true,
+        adapters: vec![BluetoothAdapter {
+            path: "/org/bluez/hci0".to_owned(),
+            alias: "kylver-bt".to_owned(),
+            powered: true,
+            discovering: false,
+            discoverable: false,
+        }],
+        devices: vec![BluetoothDevice {
+            path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_owned(),
+            address: "AA:BB:CC:DD:EE:FF".to_owned(),
+            name: "Headphones".to_owned(),
+            alias: "Headphones".to_owned(),
+            paired: true,
+            trusted: false,
+            connected: false,
+            ..BluetoothDevice::default()
+        }],
+    });
+}
+
+fn seed_audio(hub: &ServiceHub) {
+    hub.pipewire().set_snapshot(PipeWireSnapshot {
+        available: true,
+        sinks: vec![
+            AudioDevice {
+                id: 42,
+                name: "sink.speakers".to_owned(),
+                description: "Speakers".to_owned(),
+                volume: 0.7,
+                volume_pct: 70,
+                muted: false,
+                is_default: true,
+                active_port: None,
+                profile: None,
+                state: "running".to_owned(),
+            },
+            AudioDevice {
+                id: 43,
+                name: "sink.headphones".to_owned(),
+                description: "Headphones".to_owned(),
+                volume: 0.5,
+                volume_pct: 50,
+                muted: false,
+                is_default: false,
+                active_port: None,
+                profile: None,
+                state: "idle".to_owned(),
+            },
+        ],
+        sources: vec![AudioDevice {
+            id: 52,
+            name: "source.mic".to_owned(),
+            description: "Mic".to_owned(),
+            volume: 0.8,
+            volume_pct: 80,
+            muted: false,
+            is_default: true,
+            active_port: None,
+            profile: None,
+            state: "running".to_owned(),
+        }],
+        streams: vec![AudioStream {
+            id: 61,
+            name: "firefox".to_owned(),
+            description: "Firefox".to_owned(),
+            app_name: Some("Firefox".to_owned()),
+            sec_pid: None,
+            direction: AudioStreamDirection::Playback,
+            volume: 1.0,
+            volume_pct: 100,
+            muted: false,
+            state: "running".to_owned(),
+        }],
+        default_sink_id: Some(42),
+        default_source_id: Some(52),
+        mic_peak: MicPeakSnapshot {
+            active: true,
+            dbfs: -25.0,
+            normalized: 0.66,
+            node_id: Some(70),
+            recorder_app: Some("OBS".to_owned()),
+        },
+        ..PipeWireSnapshot::default()
+    });
+}
+
+fn network_commands(host: &mut TestHost) {
+    // 1. Network status + offline write commands + arg validation.
+    let net_status = host
+        .handle_settings_command("network-status", &[])
+        .expect("network-status");
+    assert_eq!(net_status["snapshot"]["active_ssid"], "Kylver-5G");
+    assert!(net_status["saved_profiles"].is_array());
+    assert!(net_status["dns_servers"].is_array());
+
+    expect_rejections(
+        host,
+        &[
+            ("network-set-wifi", &["not-a-bool"]),
+            ("network-set-wifi", &["true"]),
+            ("network-scan", &[]),
+            ("network-connect", &[]),
+            ("network-connect", &["MyWifi", "secret"]),
+            ("network-disconnect", &["wlan0"]),
+            ("network-forget", &[]),
+            ("network-forget", &["-bad"]),
+            ("network-forget", &["MyWifi"]),
+            ("network-set-autoconnect", &["-bad", "true"]),
+            ("network-set-autoconnect", &["uuid-1", "maybe"]),
+            ("network-set-autoconnect", &["uuid-1", "true"]),
+            ("network-vpn-toggle", &["wg-1", "nope"]),
+            ("network-vpn-toggle", &["wg-1", "true"]),
+        ],
+    );
+}
+
+fn bluetooth_commands(host: &mut TestHost, hub: &ServiceHub) {
+    // 2. Bluetooth status + discoverable optimistic mutation + validation.
+    let bt_status = host
+        .handle_settings_command("bluetooth-status", &[])
+        .expect("bluetooth-status");
+    assert_eq!(bt_status["adapters"][0]["discoverable"], false);
+
+    let bt_disc = host
+        .handle_settings_command("bluetooth-set-discoverable", &args(&["true"]))
+        .expect("bluetooth-set-discoverable offline optimistic");
+    assert_eq!(
+        bt_disc,
+        serde_json::json!({ "ok": true, "discoverable": true })
+    );
+    assert!(
+        hub.bluetooth()
+            .snapshot()
+            .default_adapter()
+            .expect("adapter")
+            .discoverable
+    );
+
+    expect_rejections(
+        host,
+        &[
+            ("bluetooth-set-powered", &["bad"]),
+            ("bluetooth-set-powered", &["false"]),
+            ("bluetooth-set-discovery", &["true"]),
+            ("bluetooth-connect", &["invalid-mac"]),
+            ("bluetooth-connect", &["AA:BB:CC:DD:EE:FF"]),
+            ("bluetooth-disconnect", &["AA:BB:CC:DD:EE:FF"]),
+            ("bluetooth-pair", &["AA:BB:CC:DD:EE:FF"]),
+            ("bluetooth-trust", &["AA:BB:CC:DD:EE:FF", "notbool"]),
+            ("bluetooth-trust", &["AA:BB:CC:DD:EE:FF", "true"]),
+            ("bluetooth-remove", &["AA:BB:CC:DD:EE:FF"]),
+        ],
+    );
+}
+
+fn audio_commands(host: &mut TestHost, hub: &ServiceHub) {
+    // 3. Audio status + offline optimistic mutations + arg validation.
+    let audio_status = host
+        .handle_settings_command("audio-status", &[])
+        .expect("audio-status");
+    assert_eq!(audio_status["default_sink_id"], 42);
+    assert_eq!(audio_status["mic_peak"]["active"], true);
+
+    host.handle_settings_command("audio-set-default-sink", &args(&["43"]))
+        .expect("set default sink");
+    assert_eq!(hub.pipewire().snapshot().default_sink_id, Some(43));
+
+    host.handle_settings_command("audio-set-default-source", &args(&["52"]))
+        .expect("set default source");
+    assert_eq!(hub.pipewire().snapshot().default_source_id, Some(52));
+
+    host.handle_settings_command("audio-set-volume", &args(&["43", "0.85"]))
+        .expect("set volume");
+    assert_eq!(
+        hub.pipewire()
+            .snapshot()
+            .sinks
+            .iter()
+            .find(|s| s.id == 43)
+            .expect("sink 43")
+            .volume_pct,
+        85
+    );
+
+    host.handle_settings_command("audio-set-muted", &args(&["43", "true"]))
+        .expect("set muted");
+    assert!(
+        hub.pipewire()
+            .snapshot()
+            .sinks
+            .iter()
+            .find(|s| s.id == 43)
+            .expect("sink 43")
+            .muted
+    );
+
+    host.handle_settings_command("audio-set-stream-volume", &args(&["61", "0.4"]))
+        .expect("set stream volume");
+    host.handle_settings_command("audio-set-stream-muted", &args(&["61", "true"]))
+        .expect("set stream muted");
+    let stream61 = hub
+        .pipewire()
+        .snapshot()
+        .streams
+        .into_iter()
+        .find(|s| s.id == 61)
+        .expect("stream 61");
+    assert_eq!(stream61.volume_pct, 40);
+    assert!(stream61.muted);
+
+    let test_snd = host
+        .handle_settings_command("audio-test-sound", &[])
+        .expect("audio-test-sound offline");
+    assert_eq!(test_snd, serde_json::json!({ "ok": true, "played": false }));
+}
+
+fn invalid_volume(host: &mut TestHost) {
+    // Reject NaN / Inf / negative / >1.5 audio volumes and non-numeric IDs.
+    for bad in ["NaN", "inf", "-0.1", "1.6", "abc"] {
+        assert!(
+            host.handle_settings_command("audio-set-volume", &args(&["42", bad]))
+                .is_err(),
+            "volume `{bad}` must be rejected"
+        );
+    }
+    assert!(
+        host.handle_settings_command("audio-set-default-sink", &args(&["not-u32"]))
+            .is_err()
+    );
+}
+
+fn power_commands(host: &mut TestHost, hub: &ServiceHub, bat_dir: &Path) {
+    // 4. Power & Idle status, profile, charge limit, stay-awake + validation.
+    let pstat = host
+        .handle_settings_command("power-status", &[])
+        .expect("power-status");
+
+    check_charge_status(&pstat);
+    assert_eq!(pstat["stay_awake"], false);
+    assert!(pstat["idle_monitor"].is_object());
+
+    host.handle_settings_command("power-set-profile", &args(&["performance"]))
+        .expect("power-set-profile");
+    assert_eq!(
+        hub.power().snapshot().power_profiles.active_profile,
+        "performance"
+    );
+    assert!(
+        host.handle_settings_command("power-set-profile", &args(&["unknown-profile"]))
+            .is_err()
+    );
+
+    let cl_resp = host
+        .handle_settings_command("power-set-charge-limit", &args(&["true", "85"]))
+        .expect("power-set-charge-limit");
+    assert_eq!(cl_resp["charge_limit"]["percent"], 85);
+    assert_eq!(
+        std::fs::read_to_string(bat_dir.join("charge_control_end_threshold"))
+            .expect("read threshold")
+            .trim(),
+        "85"
+    );
+
+    expect_rejections(
+        host,
+        &[
+            ("power-set-charge-limit", &["true", "30"]),
+            ("power-set-charge-limit", &["true", "99"]),
+        ],
+    );
+
+    let stay = host
+        .handle_settings_command("power-set-stay-awake", &args(&["true"]))
+        .expect("power-set-stay-awake");
+    assert_eq!(stay, serde_json::json!({ "ok": true, "stay_awake": true }));
+    assert!(hub.idle().snapshot().stay_awake);
+}
+
+fn check_network_parsers(tmp: &tempfile::TempDir) {
+    // 5. Helper parsers for nmcli saved profiles, resolv.conf DNS, and sysfs MAC.
+    let parsed = parse_nmcli_saved_profiles(
+        "uuid-1:Home\\:5G:802-11-wireless:yes\nuuid-2:lo:loopback:yes\nuuid-3:Work VPN:wireguard:no\n",
+    );
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0]["name"], "Home:5G");
+
+    check_profile_flags(&parsed);
+    let resolv = tmp.path().join("resolv.conf");
+    std::fs::write(
+        &resolv,
+        "# comment\nnameserver 1.1.1.1\nnameserver 9.9.9.9\nnameserver 1.1.1.1\n",
+    )
+    .expect("write resolv.conf");
+    assert_eq!(
+        read_resolv_conf_dns(&resolv),
+        vec!["1.1.1.1".to_owned(), "9.9.9.9".to_owned()]
+    );
+
+    let net_iface = tmp.path().join("sys_net/wlan0");
+    std::fs::create_dir_all(&net_iface).expect("mkdir sys_net");
+    std::fs::write(net_iface.join("address"), "dc:a6:32:10:22:33\n").expect("write mac");
+    assert_eq!(
+        read_iface_mac_address(&tmp.path().join("sys_net"), "wlan0").as_deref(),
+        Some("DC:A6:32:10:22:33")
+    );
+    assert_eq!(
+        read_iface_mac_address(&tmp.path().join("sys_net"), "../etc"),
+        None
+    );
+}
+
+fn expect_rejections(host: &mut TestHost, cases: &[(&str, &[&str])]) {
+    for (action, values) in cases {
+        assert!(
+            host.handle_settings_command(action, &args(values)).is_err(),
+            "expected {action} to fail with {values:?}"
+        );
+    }
+}
+
+fn check_charge_status(pstat: &serde_json::Value) {
+    assert_eq!(pstat["charge_limit_supported"], true);
+    assert_eq!(pstat["charge_limit_pct"], 80);
+}
+
+fn check_profile_flags(parsed: &[serde_json::Value]) {
+    assert_eq!(parsed[0]["autoconnect"], true);
+    assert_eq!(parsed[1]["kind"], "wireguard");
+    assert_eq!(parsed[1]["autoconnect"], false);
+}

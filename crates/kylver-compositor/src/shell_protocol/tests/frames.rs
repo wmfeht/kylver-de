@@ -1,0 +1,202 @@
+use super::*;
+
+use kylver_protocol::{
+    shm_ring::{RING_SLOTS, RingLayout, ShmRingWriter},
+    wayland::client::{
+        kylver_shell_manager_v1::{
+            KylverShellManagerV1 as ClientManager, PanelLayer as ClientLayer,
+            PanelRole as ClientRole,
+        },
+        kylver_shell_panel_v1::{Event as ClientPanelEvent, KylverShellPanelV1 as ClientPanel},
+    },
+};
+use wayland_client::{
+    Connection, QueueHandle,
+    protocol::{wl_compositor, wl_registry, wl_surface},
+};
+
+#[derive(Default)]
+struct PanelCommitClient {
+    compositor: Option<wl_compositor::WlCompositor>,
+    manager: Option<ClientManager>,
+    frame_dones: Vec<(u32, u32)>,
+}
+
+delegate_dispatch!(PanelCommitClient: [wl_registry::WlRegistry: ()] => TestDispatch);
+
+impl HandleEvent<wl_registry::WlRegistry> for PanelCommitClient {
+    fn handle(
+        &mut self,
+        event: wl_registry::Event,
+        (): &(),
+        (registry, qh): (&wl_registry::WlRegistry, &QueueHandle<Self>),
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    self.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "kylver_shell_manager_v1" => {
+                    self.manager = Some(registry.bind(name, version.min(3), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+wayland_client::delegate_noop!(PanelCommitClient: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(PanelCommitClient: ignore wl_surface::WlSurface);
+wayland_client::delegate_noop!(PanelCommitClient: ignore ClientManager);
+delegate_dispatch!(PanelCommitClient: [ClientPanel: ()] => TestDispatch);
+
+impl HandleEvent<ClientPanel> for PanelCommitClient {
+    fn handle(&mut self, event: ClientPanelEvent, (): &(), _: (&ClientPanel, &QueueHandle<Self>)) {
+        if let ClientPanelEvent::FrameDone {
+            slot_idx,
+            frame_seq,
+        } = event
+        {
+            self.frame_dones.push((slot_idx, frame_seq));
+        }
+    }
+}
+
+#[test]
+fn superseded_atlas_commits_are_bounded_without_ring_and_defer_frame_done_until_consumed_or_evicted()
+ {
+    let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-superseded-bounds-test".to_owned(),
+        Size::new(1280, 720),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+
+    let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+    let _server_client = display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+        .expect("insert trusted shell");
+
+    let conn = Connection::from_socket(client_sock).expect("connect shell");
+    let mut queue = conn.new_event_queue::<PanelCommitClient>();
+    let qh = queue.handle();
+    let mut client = PanelCommitClient::default();
+    let _registry = conn.display().get_registry(&qh, ());
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let manager = client.manager.clone().expect("kylver_shell_manager_v1");
+    let surface = compositor.create_surface(&qh, ());
+    let panel = manager.create_panel(
+        &surface,
+        None,
+        ClientRole::Bar,
+        ClientLayer::Top,
+        "bar:bounds-test".to_owned(),
+        &qh,
+        (),
+    );
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+
+    let mut f = Fixture {
+        display: &mut display,
+        state: &mut state,
+        conn: &conn,
+        queue: &mut queue,
+        client: &mut client,
+    };
+
+    burst_without_ring(&mut f, &panel);
+    let layout = RingLayout::new(64, 2048, 128).expect("ring layout");
+    let writer = ShmRingWriter::create("shell-bounds-test", layout).expect("writer");
+    panel.attach_ring(writer.as_fd(), writer.byte_size_u32());
+    f.pump_panels();
+
+    retain_dirty_commit(&mut f, &panel);
+    overwrite_slot(&mut f, &panel);
+    reattach(&mut f, &panel, layout);
+}
+
+fn burst_without_ring(f: &mut Fixture<'_, PanelCommitClient>, panel: &ClientPanel) {
+    // 1. Without an attached ring (`ring_layout == None`), bursting commits with arbitrary
+    //    distinct `slot_idx` values MUST NOT grow `superseded_atlas_commits` at all and must
+    //    acknowledge each superseded commit immediately.
+    for (i, slot_idx) in [0_u32, 1, 2, 7, 42, u32::MAX].into_iter().enumerate() {
+        let seq = (i + 1) as u32;
+        panel.commit_frame(slot_idx, seq, 0, 0, 32, 2048, 128, 0, 255, 0);
+    }
+    f.pump_panels();
+    let rec = f.state.shell.panels().next().expect("panel record");
+    assert!(
+        rec.superseded_atlas_commits.is_empty(),
+        "superseded_atlas_commits must remain empty when ring_layout is None, got {:?}",
+        rec.superseded_atlas_commits
+    );
+    assert_eq!(rec.pending_commit.map(|c| c.frame_seq), Some(6));
+    assert_eq!(
+        f.client.frame_dones,
+        vec![(0, 1), (1, 2), (2, 3), (7, 4), (42, 5)]
+    );
+    f.client.frame_dones.clear();
+
+    // 2. Attach a valid ring -> flush stale pending commit first via ack_headless_shell_frames.
+    f.state.ack_headless_shell_frames();
+    f.pump_panels();
+    assert_eq!(f.client.frame_dones, vec![(u32::MAX, 6)]);
+    f.client.frame_dones.clear();
+}
+
+fn retain_dirty_commit(f: &mut Fixture<'_, PanelCommitClient>, panel: &ClientPanel) {
+    // 3. Burst Commit 10 (slot 0, dirty 0..32) + Commit 11 (slot 1, dirty 0..0):
+    //    Commit 10 must be retained (capped at RING_SLOTS - 1) and MUST NOT receive premature
+    //    `frame_done` while unread!
+    panel.commit_frame(0, 10, 0, 0, 32, 2048, 128, 0, 255, 0);
+    panel.commit_frame(1, 11, 0, 0, 0, 2048, 128, 0, 255, 0);
+    f.pump_panels();
+    let rec = f.state.shell.panels().next().expect("panel record");
+    assert_eq!(rec.superseded_atlas_commits.len(), 1);
+    assert!(rec.superseded_atlas_commits.len() <= RING_SLOTS.saturating_sub(1));
+    assert_eq!(rec.superseded_atlas_commits[0].frame_seq, 10);
+    assert_eq!(rec.pending_commit.map(|c| c.frame_seq), Some(11));
+    assert!(
+        f.client.frame_dones.is_empty(),
+        "retained superseded commit must not emit premature frame_done: {:?}",
+        f.client.frame_dones
+    );
+}
+
+fn overwrite_slot(f: &mut Fixture<'_, PanelCommitClient>, panel: &ClientPanel) {
+    // 4. Overwriting slot 0 with Commit 12 (slot 0, dirty 32..48) must evict Commit 10 and
+    //    immediately acknowledge both evicted Commit 10 and non-dirty Commit 11 in order.
+    panel.commit_frame(0, 12, 0, 32, 48, 2048, 128, 0, 255, 0);
+    f.pump_panels();
+    let rec = f.state.shell.panels().next().expect("panel record");
+    assert!(rec.superseded_atlas_commits.is_empty());
+    assert_eq!(rec.pending_commit.map(|c| c.frame_seq), Some(12));
+    assert_eq!(f.client.frame_dones, vec![(0, 10), (1, 11)]);
+    f.client.frame_dones.clear();
+}
+
+fn reattach(f: &mut Fixture<'_, PanelCommitClient>, panel: &ClientPanel, layout: RingLayout) {
+    // 5. Retain Commit 12 by superseding with Commit 13 (slot 1), then re-attach a ring:
+    //    `attach_ring` must drain `superseded_atlas_commits` and emit Commit 12's `frame_done`.
+    panel.commit_frame(1, 13, 0, 0, 0, 2048, 128, 0, 255, 0);
+    f.pump_panels();
+    assert!(f.client.frame_dones.is_empty());
+    let writer2 = ShmRingWriter::create("shell-bounds-test-2", layout).expect("writer2");
+    panel.attach_ring(writer2.as_fd(), writer2.byte_size_u32());
+    f.pump_panels();
+    let rec = f.state.shell.panels().next().expect("panel record");
+    assert!(rec.superseded_atlas_commits.is_empty());
+    assert_eq!(f.client.frame_dones, vec![(0, 12)]);
+}

@@ -1,0 +1,178 @@
+//! Mount panel drivers and isolate failures at the host boundary.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::luau_host::{LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID};
+use crate::overlay_host::LogicalRect;
+use crate::surface::{
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputInfo, PanelDriver, PanelRole,
+    SurfaceContext,
+};
+
+use super::transport::{HostTransport, PanelRequest};
+use super::{HostRuntime, MountedPanel, PanelLayout, ShellHostError};
+
+pub(super) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+pub(super) fn guard_panel_call<R>(panel_id: &str, op: &str, f: impl FnOnce() -> R) -> Option<R> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(val) => Some(val),
+        Err(payload) => {
+            let msg = panic_payload_message(payload.as_ref());
+            tracing::error!(
+                target: super::LOG_TARGET,
+                panel_id = %panel_id,
+                operation = op,
+                panic = %msg,
+                "isolated panic inside shell panel driver; keeping kylver-shell alive"
+            );
+            None
+        }
+    }
+}
+
+pub(super) fn sync_panel_input_region(panel: &mut MountedPanel) {
+    let Some(raw) = guard_panel_call(&panel.panel_id, "input_region", || {
+        panel.driver.input_region()
+    }) else {
+        return;
+    };
+    let next = raw.map(|rects| {
+        rects
+            .into_iter()
+            .filter_map(LogicalRect::to_protocol_input_rect)
+            .collect::<Vec<_>>()
+    });
+    if panel.last_input_region != next {
+        panel.wayland.set_input_region(next.as_deref());
+        panel.last_input_region = next;
+    }
+}
+
+impl<T: HostTransport> HostRuntime<T> {
+    pub(super) fn recover_from_panel_panic(&mut self, panel_id: &str) {
+        if panel_id == LUAU_PANEL_SURFACE_ID {
+            let _ = self
+                .popups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dismiss();
+            self.hide_failed_overlay(panel_id);
+            self.refresh_bar_popout_owners();
+        } else if panel_id == LUAU_MODAL_SURFACE_ID {
+            let _ = self.active_modal.clear();
+            self.hide_failed_overlay(panel_id);
+        } else if let Some(panel) = self.panels.get_mut(panel_id) {
+            panel.in_flight_seq = None;
+        }
+    }
+
+    fn insert_panel(&mut self, panel_id: String, mounted: MountedPanel) {
+        if let Some(old) = self.panels.insert(panel_id, mounted) {
+            let old_key = old.wayland.surface_key();
+            self.clear_held_repeat_for_surface(&old_key);
+            self.wayland.unregister_surface(&old_key);
+            drop(old.wayland);
+        }
+    }
+
+    fn hide_failed_overlay(&mut self, panel_id: &str) {
+        if let Some(panel) = self.panels.get_mut(panel_id) {
+            panel.in_flight_seq = None;
+            let _ = guard_panel_call(panel_id, "set_visible(false)", || {
+                panel.driver.set_visible(false);
+            });
+            panel.wayland.set_input_region(Some(&[]));
+            panel.last_input_region = Some(Vec::new());
+            panel.wayland.set_visible(false);
+            panel.last_visible = Some(false);
+            panel.wayland.set_keyboard_interactivity(KeyboardMode::None);
+            panel.last_keyboard_mode = Some(KeyboardMode::None);
+        }
+    }
+
+    pub(super) fn mount_panel(
+        &mut self,
+        mut driver: Box<dyn PanelDriver>,
+        output: Option<OutputInfo>,
+    ) -> Result<(), ShellHostError> {
+        let spec = driver.spec().clone();
+        let panel_id = spec.panel_id.clone();
+        let output_gid = output.as_ref().map(|o| o.global_name);
+
+        let wayland_panel = self.wayland.create_panel(PanelRequest {
+            panel_id: panel_id.clone(),
+            output_global_name: output_gid,
+            role: spec.role,
+            layer: spec.layer,
+        })?;
+
+        // Attach the initial double-buffered memfd ring before configuring geometry or visibility.
+        let _ = driver.take_ring_reattach();
+        wayland_panel.attach_ring(driver.ring_fd(), driver.ring_byte_size());
+
+        let output_size = output.as_ref().map_or(
+            (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
+            OutputInfo::logical_size,
+        );
+        let scale = output.as_ref().map_or(1.0, |o| o.scale);
+
+        let floating = self.latest_snapshot.config.bar.floating;
+        let rect = self.compute_panel_rect(
+            &*driver,
+            output.as_ref(),
+            PanelLayout {
+                output_size,
+                floating,
+            },
+        );
+        driver.set_viewport((rect.width, rect.height), scale);
+
+        let initial_visible = if spec.role == PanelRole::Bar && self.bar_hidden {
+            false
+        } else {
+            driver.is_visible()
+        };
+        driver.set_visible(initial_visible);
+
+        let mut ctx = SurfaceContext::new(
+            panel_id.clone(),
+            Arc::clone(&self.latest_snapshot),
+            output.clone(),
+            (rect.width, rect.height),
+            scale,
+            initial_visible,
+        );
+        ctx.active_popout_owner = self.effective_active_popout_owner();
+        let _ = guard_panel_call(&panel_id, "on_context", || driver.on_context(&ctx));
+
+        let mut mounted = MountedPanel {
+            panel_id: panel_id.clone(),
+            output_global_name: output_gid,
+            output,
+            logical_size: (rect.width, rect.height),
+            scale,
+            last_geometry: None,
+            last_exclusive_zone: None,
+            last_keyboard_mode: None,
+            last_visible: None,
+            last_input_region: None,
+            last_frame_time: Instant::now(),
+            in_flight_seq: None,
+            wayland: wayland_panel,
+            driver,
+        };
+        self.sync_panel_properties(&mut mounted, rect);
+        self.insert_panel(panel_id, mounted);
+        Ok(())
+    }
+}

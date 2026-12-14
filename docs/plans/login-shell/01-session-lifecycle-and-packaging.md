@@ -314,7 +314,7 @@ flowchart TD
 #### `WP-01-3`: `kylver-shell` Real Logout (`QuitSession`) & Graceful POSIX Signal Shutdown
 - **Owns:** `crates/kylver-shell-core/src/{surface.rs,wayland.rs,host.rs,signals.rs}`, `crates/kylver-shell-core/Cargo.toml` (add `signal-hook.workspace = true`), `crates/kylver-shell-ui/src/start_menu/{state.rs,mod.rs}`, `crates/kylver-shell/src/main.rs`
 - **Depends on:** `WP-01-0`
-- **Reference sources:** [`crates/kylver-shell-core/src/host.rs`](../../../crates/kylver-shell-core/src/host.rs), [`crates/kylver-shell-core/src/wayland.rs`](../../../crates/kylver-shell-core/src/wayland.rs), [`crates/kylver-shell-ui/src/start_menu/state.rs`](../../../crates/kylver-shell-ui/src/start_menu/state.rs), [`crates/kylver-shell/src/main.rs`](../../../crates/kylver-shell/src/main.rs)
+- **Reference sources:** [`crates/kylver-shell-core/src/host/mod.rs`](../../../crates/kylver-shell-core/src/host/mod.rs), [`crates/kylver-shell-core/src/wayland.rs`](../../../crates/kylver-shell-core/src/wayland.rs), [`crates/kylver-shell-ui/src/start_menu/state.rs`](../../../crates/kylver-shell-ui/src/start_menu/state.rs), [`crates/kylver-shell/src/main.rs`](../../../crates/kylver-shell/src/main.rs)
 - **Tasks:**
   1. **Bind `kylver_shell_manager_v1` v2 & expose `quit_session()` (`crates/kylver-shell-core/src/wayland.rs`):**
      - Update registry bind in `Dispatch<wl_registry::WlRegistry, ()>`: bind `version.min(2)` (instead of `version.min(1)`), recording negotiated manager version.
@@ -516,7 +516,7 @@ flowchart TD
 #### `WP-01-7`: Compositor Backends (`drm.rs`, `nested.rs`, `headless.rs`), `kylver --session` CLI & Control IPC
 - **Owns:** `crates/kylver/src/main.rs`, `crates/kylver-compositor/src/{lib.rs,ipc.rs}`, `crates/kylver-compositor/src/backend/{drm.rs,nested.rs,headless.rs}`
 - **Depends on:** `WP-01-1`, `WP-01-2`, `WP-01-5`
-- **Reference sources:** [`crates/kylver/src/main.rs`](../../../crates/kylver/src/main.rs), [`crates/kylver-compositor/src/lib.rs`](../../../crates/kylver-compositor/src/lib.rs), [`crates/kylver-compositor/src/backend/drm.rs`](../../../crates/kylver-compositor/src/backend/drm.rs), [`crates/kylver-compositor/src/backend/nested.rs`](../../../crates/kylver-compositor/src/backend/nested.rs), [`crates/kylver-compositor/src/backend/headless.rs`](../../../crates/kylver-compositor/src/backend/headless.rs), [`crates/kylver-compositor/src/ipc.rs`](../../../crates/kylver-compositor/src/ipc.rs)
+- **Reference sources:** [`crates/kylver/src/main.rs`](../../../crates/kylver/src/main.rs), [`crates/kylver-compositor/src/lib.rs`](../../../crates/kylver-compositor/src/lib.rs), [`crates/kylver-compositor/src/backend/drm.rs`](../../../crates/kylver-compositor/src/backend/drm.rs), [`crates/kylver-compositor/src/backend/nested.rs`](../../../crates/kylver-compositor/src/backend/nested.rs), [`crates/kylver-compositor/src/backend/headless.rs`](../../../crates/kylver-compositor/src/backend/headless.rs), [`crates/kylver-compositor/src/ipc/mod.rs`](../../../crates/kylver-compositor/src/ipc/mod.rs)
 - **Tasks:**
   1. **Extend `kylver` CLI (`crates/kylver/src/main.rs`) and `CompositorConfig` (`crates/kylver-compositor/src/lib.rs`):**
      - Add flags to `Cli`:

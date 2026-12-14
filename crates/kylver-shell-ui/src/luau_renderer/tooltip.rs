@@ -1,0 +1,315 @@
+//! Persist panel-local anchors and translate them using current surface geometry.
+
+use kylver_luau::ActionBinding;
+use kylver_shell_core::{
+    BarEdge, LogicalRect, ShellAction, translate_bar_rect_to_monitor_with_bleed,
+};
+use rune::{El, Tx};
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use super::{LuauHostTarget, RenderViewCtx, finite_or, merge_event_payload};
+
+/// Default maximum number of panel-local widget rectangles retained in a [`TooltipAnchorCache`]
+/// before evicting the least-recently-touched entry.
+pub const DEFAULT_TOOLTIP_ANCHOR_CAPACITY: usize = 512;
+
+#[derive(Debug)]
+struct TooltipAnchorCacheInner {
+    capacity: usize,
+    tick: u64,
+    entries: HashMap<String, (LogicalRect, u64)>,
+}
+
+/// Bounded LRU cache storing raw panel-local [`LogicalRect`]s for tooltip-bearing Luau widgets so
+/// hover tooltips survive Rune view rebuilds and immediately reflect dynamic bar-edge, floating,
+/// monitor-resize, or panel-origin changes without waiting for `El::on_layout` to re-fire.
+#[derive(Debug)]
+pub struct TooltipAnchorCache {
+    inner: Mutex<TooltipAnchorCacheInner>,
+}
+
+impl Default for TooltipAnchorCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_TOOLTIP_ANCHOR_CAPACITY)
+    }
+}
+
+impl TooltipAnchorCache {
+    /// Creates a new bounded [`TooltipAnchorCache`] holding at most `capacity` entries (`>= 1`).
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            inner: Mutex::new(TooltipAnchorCacheInner {
+                capacity: capacity.max(1),
+                tick: 0,
+                entries: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Looks up the cached panel-local rectangle for `key` and refreshes its recency stamp so
+    /// actively mounted widgets are never evicted under capacity pressure.
+    #[must_use]
+    pub fn get_and_touch(&self, key: &str) -> Option<LogicalRect> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.tick = inner.tick.wrapping_add(1);
+        let stamp = inner.tick;
+        let entry = inner.entries.get_mut(key)?;
+        entry.1 = stamp;
+        Some(entry.0)
+    }
+
+    /// Looks up the cached panel-local rectangle for `key` without modifying recency stamps.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<LogicalRect> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(key)
+            .map(|(rect, _)| *rect)
+    }
+
+    /// Stores or updates the raw panel-local `rect` for `key`, evicting only the single
+    /// least-recently-touched entry when inserting a new key at capacity.
+    pub fn insert(&self, key: String, rect: LogicalRect) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.tick = inner.tick.wrapping_add(1);
+        let stamp = inner.tick;
+        if let Some(existing) = inner.entries.get_mut(&key) {
+            *existing = (rect, stamp);
+            return;
+        }
+        if inner.entries.len() >= inner.capacity
+            && let Some(oldest_key) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            let _ = inner.entries.remove(&oldest_key);
+        }
+        inner.entries.insert(key, (rect, stamp));
+    }
+
+    /// Removes all cached panel-local anchor entries.
+    pub fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .clear();
+    }
+
+    /// Returns the number of cached entries currently held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    /// Returns `true` when the cache holds no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WidgetAnchorTransform {
+    bar_edge: BarEdge,
+    bar_thickness: f32,
+    floating_margins: Option<(f32, f32)>,
+    output_size: (f32, f32),
+    bleed_px: f32,
+    is_bar: bool,
+    is_panel: bool,
+    panel_origin: (f32, f32),
+    monitor_name: Option<String>,
+    monitor_global_id: Option<u32>,
+}
+
+fn sanitize_local_rect(rect: [f32; 4]) -> Option<LogicalRect> {
+    if !rect.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    if rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return None;
+    }
+    Some(LogicalRect::from_array(rect))
+}
+
+impl WidgetAnchorTransform {
+    fn translate_local_logical_rect(&self, local: LogicalRect) -> LogicalRect {
+        if self.is_bar && !self.is_panel {
+            translate_bar_rect_to_monitor_with_bleed(
+                local,
+                self.bar_edge,
+                self.bar_thickness,
+                self.floating_margins,
+                self.output_size,
+                self.bleed_px,
+            )
+        } else {
+            let ox = finite_or(self.panel_origin.0, 0.0);
+            let oy = finite_or(self.panel_origin.1, 0.0);
+            LogicalRect {
+                x: local.x + ox,
+                y: local.y + oy,
+                width: local.width,
+                height: local.height,
+            }
+        }
+    }
+
+    fn cache_key(&self, owner_key: &str) -> String {
+        let mon = self.monitor_name.as_deref().unwrap_or("primary");
+        let gid = self.monitor_global_id.unwrap_or(0);
+        format!("{mon}:{gid}:{}:{owner_key}", self.is_panel)
+    }
+}
+
+fn fallback_tooltip_anchors() -> Arc<TooltipAnchorCache> {
+    static CACHE: std::sync::OnceLock<Arc<TooltipAnchorCache>> = std::sync::OnceLock::new();
+    Arc::clone(CACHE.get_or_init(|| Arc::new(TooltipAnchorCache::default())))
+}
+
+impl RenderViewCtx<'_> {
+    fn anchor_transform(&self) -> WidgetAnchorTransform {
+        WidgetAnchorTransform {
+            bar_edge: self.bar_edge,
+            bar_thickness: self.bar_thickness,
+            floating_margins: self.floating_margins,
+            output_size: self.output_size,
+            bleed_px: self.bleed_px,
+            is_bar: self.is_bar,
+            is_panel: self.is_panel,
+            panel_origin: self.panel_origin,
+            monitor_name: self.monitor_name.clone(),
+            monitor_global_id: self.monitor_global_id,
+        }
+    }
+}
+
+struct TooltipAnchor {
+    transform: WidgetAnchorTransform,
+    cache_key: String,
+    cache: Arc<TooltipAnchorCache>,
+    cell: Arc<Mutex<Option<LogicalRect>>>,
+}
+
+impl TooltipAnchor {
+    fn attach<S: LuauHostTarget>(
+        mut node_el: El,
+        ctx: &RenderViewCtx<'_>,
+        owner_key: &str,
+    ) -> (El, Self) {
+        let transform = ctx.anchor_transform();
+        let cache_key = transform.cache_key(owner_key);
+        let cache = ctx
+            .tooltip_anchors
+            .clone()
+            .unwrap_or_else(fallback_tooltip_anchors);
+
+        let initial_local = cache.get_and_touch(&cache_key);
+        let cell = Arc::new(Mutex::new(initial_local));
+        let cell_for_layout = Arc::clone(&cell);
+        let cache_for_layout = Arc::clone(&cache);
+        let cache_key_for_layout = cache_key.clone();
+        node_el = node_el.on_layout(move |_s: &mut S, rect: [f32; 4]| {
+            if let Some(local) = sanitize_local_rect(rect) {
+                *cell_for_layout
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(local);
+                cache_for_layout.insert(cache_key_for_layout.clone(), local);
+            }
+        });
+
+        (
+            node_el,
+            Self {
+                transform,
+                cache_key,
+                cache,
+                cell,
+            },
+        )
+    }
+
+    fn action(&self, owner: &str, tip: &str, hovered: bool) -> ShellAction {
+        if !hovered {
+            return ShellAction::HideTooltip {
+                owner: Some(owner.to_owned()),
+            };
+        }
+        let local_rect = *self
+            .cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let anchor_rect = local_rect
+            .or_else(|| self.cache.get(&self.cache_key))
+            .map(|local| self.transform.translate_local_logical_rect(local));
+        ShellAction::ShowTooltip {
+            owner: owner.to_owned(),
+            text: tip.to_owned(),
+            anchor_rect,
+            monitor_name: self.transform.monitor_name.clone(),
+            monitor_global_id: self.transform.monitor_global_id,
+            is_panel: self.transform.is_panel,
+        }
+    }
+}
+
+pub(super) fn attach_hover_and_tooltip<S: LuauHostTarget>(
+    node_el: El,
+    events: &ActionBinding,
+    ctx: &RenderViewCtx<'_>,
+    node_owner_key: &str,
+) -> El {
+    let tooltip = events
+        .tooltip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let hover_action = events.on_hover_change.clone();
+
+    if tooltip.is_none() && hover_action.is_none() {
+        return node_el;
+    }
+
+    let (node_el, tooltip) = if let Some(tip) = tooltip {
+        let (node_el, anchor) = TooltipAnchor::attach::<S>(node_el, ctx, node_owner_key);
+        (node_el, Some((tip, anchor)))
+    } else {
+        (node_el, None)
+    };
+
+    let owner_key = node_owner_key.to_owned();
+
+    let sink = hover_action.as_ref().map(|_| Arc::clone(&ctx.action_sink));
+    let ext_id = ctx.ext_id.clone();
+
+    node_el.on_hover_change(move |s: &mut S, hovered: bool, _tx: &mut Tx| {
+        if let Some((tip, anchor)) = &tooltip {
+            s.emit_shell_action(anchor.action(&owner_key, tip, hovered));
+        }
+
+        if let (Some(action), Some(action_sink)) = (&hover_action, &sink) {
+            let payload =
+                merge_event_payload(action.payload.as_ref(), json!({ "hovered": hovered }));
+            action_sink.dispatch_action(&ext_id, &action.handler, payload);
+        }
+    })
+}

@@ -1,0 +1,470 @@
+use kylver_protocol::ipc::{
+    CaptureStatusSnapshot, CompositorSnapshot, OutputSummary, OverviewAction, PanelSummary,
+    WindowSummary, WorkspaceSnapshot,
+};
+
+use super::{ControlRequest, ControlResponse, assert_contains, format_response};
+
+fn sample_snapshot() -> CompositorSnapshot {
+    CompositorSnapshot {
+        wayland_display: "wayland-1".to_owned(),
+        xwayland_display: None,
+        active_workspace: 2,
+        active_layout: "master".to_owned(),
+        available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],
+        focused_window_id: Some(1001),
+        shell_connected: true,
+        theme_name: "kylver-dark".to_owned(),
+        roundness_percent: 120,
+        workspaces: vec![
+            WorkspaceSnapshot {
+                id: 1,
+                name: "1".to_owned(),
+                layout_id: "master".to_owned(),
+                window_count: 0,
+                active: false,
+                urgent: false,
+            },
+            WorkspaceSnapshot {
+                id: 2,
+                name: "2".to_owned(),
+                layout_id: "master".to_owned(),
+                window_count: 1,
+                active: true,
+                urgent: false,
+            },
+        ],
+        windows: vec![WindowSummary {
+            id: 1001,
+            app_id: "foot".to_owned(),
+            title: "Terminal".to_owned(),
+            workspace_id: 2,
+            focused: true,
+            floating: false,
+            fullscreen: false,
+            maximized: false,
+            urgent: false,
+            geometry: [12, 42, 1260, 1386],
+            ..WindowSummary::default()
+        }],
+        outputs: vec![OutputSummary {
+            name: "DP-1".to_owned(),
+            width: 2560,
+            height: 1440,
+            refresh_mhz: 240_000,
+            scale_120: 120,
+            focused: true,
+            ..OutputSummary::default()
+        }],
+        panels: vec![PanelSummary {
+            panel_id: "bar:DP-1".to_owned(),
+            role: "bar".to_owned(),
+            layer: "bar".to_owned(),
+            output_name: Some("DP-1".to_owned()),
+            visible: true,
+            width: 2560,
+            height: 30,
+        }],
+        capture: CaptureStatusSnapshot::default(),
+        overview: None,
+        compositor_fps: 240,
+        compositor_cpu_tenths: 45,
+        ..CompositorSnapshot::default()
+    }
+}
+
+#[test]
+fn formats_status_snapshot_for_humans_and_json() {
+    let snapshot = sample_snapshot();
+    let resp = ControlResponse::ok_data(
+        "status",
+        serde_json::to_value(&snapshot).expect("serialize snapshot"),
+    );
+
+    let human = format_response(&ControlRequest::Status, &resp, false).expect("human status");
+    assert_contains(
+        &human,
+        &[
+            "Display:    wayland-1",
+            "Workspace:  2 (layout: master)",
+            "Layouts:    master, dwindle",
+            "Focused:    1001 (foot - Terminal)",
+            "Shell:      connected (1 panel)",
+            "Theme:      kylver-dark (roundness: 120%)",
+            "DP-1",
+            "2560x1440 @ 240.00Hz",
+            "bar:DP-1",
+        ],
+    );
+
+    let json_out = format_response(&ControlRequest::Status, &resp, true).expect("json status");
+    let decoded: ControlResponse =
+        serde_json::from_str(&json_out).expect("round-trip JSON response");
+    assert_eq!(decoded, resp);
+}
+
+#[test]
+fn formats_overview_status_and_layout_command_confirmations() {
+    let mut snapshot = sample_snapshot();
+    check_overview_selection(&mut snapshot);
+    check_overview_filters(&mut snapshot);
+    let empty_ok = ControlResponse::Ok {
+        message: None,
+        data: None,
+    };
+    check_overview_actions(&empty_ok);
+    check_layout_and_settings(&empty_ok);
+    check_shell_actions(&empty_ok);
+}
+
+fn check_overview_selection(snapshot: &mut CompositorSnapshot) {
+    snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+        active: true,
+        workspace: 2,
+        selected_window_id: Some(1001),
+        window_ids: vec![1001, 1002],
+        filter_query: String::new(),
+        total_window_count: 2,
+        ..kylver_protocol::ipc::OverviewSnapshot::default()
+    });
+    let resp = ControlResponse::ok_data(
+        "status",
+        serde_json::to_value(&*snapshot).expect("serialize snapshot"),
+    );
+    let human = format_response(&ControlRequest::Status, &resp, false).expect("human status");
+    assert!(human.contains("Overview:   active (workspace 2, 2 windows, selected: 1001)"));
+    assert!(!human.contains("filter:"));
+
+    // Filtered overview status includes filter query and match/total counts.
+    snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+        active: true,
+        workspace: 2,
+        selected_window_id: Some(1001),
+        window_ids: vec![1001, 1002],
+        filter_query: "fire".to_owned(),
+        total_window_count: 7,
+        ..kylver_protocol::ipc::OverviewSnapshot::default()
+    });
+    let filtered_resp = ControlResponse::ok_data(
+        "status",
+        serde_json::to_value(&*snapshot).expect("serialize filtered snapshot"),
+    );
+    let filtered_human = format_response(&ControlRequest::Status, &filtered_resp, false)
+        .expect("filtered human status");
+    assert!(filtered_human.contains(
+        "Overview:   active (workspace 2, 2 windows, selected: 1001, filter: \"fire\" (2/7))"
+    ));
+
+    // Zero-match filtered overview status shows 0/N and selected: none.
+    snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+        active: true,
+        workspace: 2,
+        selected_window_id: None,
+        window_ids: Vec::new(),
+        filter_query: "zzz".to_owned(),
+        total_window_count: 7,
+        ..kylver_protocol::ipc::OverviewSnapshot::default()
+    });
+    let zero_match_resp = ControlResponse::ok_data(
+        "status",
+        serde_json::to_value(&*snapshot).expect("serialize zero-match snapshot"),
+    );
+    let zero_match_human = format_response(&ControlRequest::Status, &zero_match_resp, false)
+        .expect("zero-match human status");
+    assert!(zero_match_human.contains(
+        "Overview:   active (workspace 2, 0 windows, selected: none, filter: \"zzz\" (0/7))"
+    ));
+}
+
+fn check_overview_filters(snapshot: &mut CompositorSnapshot) {
+    // Legacy filtered snapshot with omitted/zero total_window_count clamps denominator to matched count.
+    snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+        active: true,
+        workspace: 2,
+        selected_window_id: Some(1001),
+        window_ids: vec![1001, 1002],
+        filter_query: "code oss".to_owned(),
+        total_window_count: 0,
+        ..kylver_protocol::ipc::OverviewSnapshot::default()
+    });
+    let legacy_total_resp = ControlResponse::ok_data(
+        "status",
+        serde_json::to_value(&*snapshot).expect("serialize legacy-total snapshot"),
+    );
+    let legacy_total_human = format_response(&ControlRequest::Status, &legacy_total_resp, false)
+        .expect("legacy-total human status");
+    assert!(legacy_total_human.contains(
+        "Overview:   active (workspace 2, 2 windows, selected: 1001, filter: \"code oss\" (2/2))"
+    ));
+
+    // Embedded quotes, spaces, and newlines in filter_query are safely escaped.
+    snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+        active: true,
+        workspace: 2,
+        selected_window_id: Some(1001),
+        window_ids: vec![1001],
+        filter_query: "my \"app\"\nline2".to_owned(),
+        total_window_count: 4,
+        ..kylver_protocol::ipc::OverviewSnapshot::default()
+    });
+    let escaped_resp = ControlResponse::ok_data(
+        "status",
+        serde_json::to_value(&*snapshot).expect("serialize escaped filter snapshot"),
+    );
+    let escaped_human = format_response(&ControlRequest::Status, &escaped_resp, false)
+        .expect("escaped filter human status");
+    assert!(escaped_human.contains(
+        "Overview:   active (workspace 2, 1 windows, selected: 1001, filter: \"my \\\"app\\\"\\nline2\" (1/4))"
+    ));
+}
+
+fn check_overview_actions(empty_ok: &ControlResponse) {
+    assert_eq!(
+        format_response(
+            &ControlRequest::Overview {
+                action: OverviewAction::Toggle,
+            },
+            empty_ok,
+            false
+        )
+        .expect("overview toggle"),
+        "Toggled overview"
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::Overview {
+                action: OverviewAction::Close { confirm: false },
+            },
+            empty_ok,
+            false
+        )
+        .expect("overview cancel"),
+        "Overview cancelled"
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "firefox".to_owned(),
+                },
+            },
+            empty_ok,
+            false
+        )
+        .expect("overview set filter"),
+        "Overview filter set to \"firefox\""
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: "my \"app\"\nline2".to_owned(),
+                },
+            },
+            empty_ok,
+            false
+        )
+        .expect("overview set filter escaped"),
+        "Overview filter set to \"my \\\"app\\\"\\nline2\""
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::Overview {
+                action: OverviewAction::SetFilter {
+                    query: String::new(),
+                },
+            },
+            empty_ok,
+            false
+        )
+        .expect("overview clear filter"),
+        "Cleared overview filter"
+    );
+}
+
+fn check_layout_and_settings(empty_ok: &ControlResponse) {
+    assert_eq!(
+        format_response(
+            &ControlRequest::LayoutCommand {
+                command: "center_column".to_owned(),
+                args: std::collections::BTreeMap::new(),
+            },
+            empty_ok,
+            false
+        )
+        .expect("layout command"),
+        "Dispatched layout command center_column"
+    );
+    assert_eq!(
+        format_response(&ControlRequest::Settings { page: None }, empty_ok, false)
+            .expect("settings bare"),
+        "Opened settings"
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::Settings {
+                page: Some("notifications".to_owned()),
+            },
+            empty_ok,
+            false
+        )
+        .expect("settings notifications"),
+        "Opened settings (notifications)"
+    );
+}
+
+fn check_shell_actions(empty_ok: &ControlResponse) {
+    assert_eq!(
+        format_response(&ControlRequest::WorkflowReload, empty_ok, false).expect("workflow reload"),
+        "Workflows reloaded"
+    );
+    assert_eq!(
+        format_response(&ControlRequest::ShellRestart, empty_ok, false)
+            .expect("shell restart default"),
+        "Shell restarted"
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::ShellRestart,
+            &ControlResponse::ok("kylver-shell restarted"),
+            false
+        )
+        .expect("shell restart server message"),
+        "kylver-shell restarted"
+    );
+}
+
+#[test]
+fn formats_stashed_windows_overview_ghost_status_and_stash_confirmations() {
+    check_stashed_windows();
+    check_ghost_overview();
+    check_stash_actions();
+}
+
+fn check_stashed_windows() {
+    let windows = vec![
+        WindowSummary {
+            id: 10,
+            app_id: "firefox".to_owned(),
+            title: "Docs".to_owned(),
+            workspace_id: 1,
+            focused: false,
+            floating: false,
+            fullscreen: false,
+            maximized: false,
+            urgent: false,
+            geometry: [0, 0, 800, 600],
+            stashed: true,
+            suspend_state: "process_frozen".to_owned(),
+        },
+        WindowSummary {
+            id: 11,
+            app_id: "foot".to_owned(),
+            title: "Build".to_owned(),
+            workspace_id: 1,
+            focused: false,
+            floating: false,
+            fullscreen: false,
+            maximized: false,
+            urgent: false,
+            geometry: [0, 0, 800, 600],
+            stashed: true,
+            suspend_state: "wayland_suspended".to_owned(),
+        },
+        WindowSummary {
+            id: 12,
+            app_id: "spotify".to_owned(),
+            title: "Music".to_owned(),
+            workspace_id: 2,
+            focused: false,
+            floating: false,
+            fullscreen: false,
+            maximized: false,
+            urgent: false,
+            geometry: [0, 0, 800, 600],
+            stashed: true,
+            suspend_state: "stashed_exempt".to_owned(),
+        },
+    ];
+    let win_resp = ControlResponse::ok_data(
+        "windows",
+        serde_json::to_value(&windows).expect("serialize stashed windows"),
+    );
+    let table =
+        format_response(&ControlRequest::WindowList, &win_resp, false).expect("stashed table");
+    assert!(table.contains("[stashed: frozen]"));
+    assert!(table.contains("[stashed: suspended]"));
+    assert!(table.contains("[stashed: active]"));
+}
+
+fn check_ghost_overview() {
+    // Status with active overview showing ghost apps and stashed count.
+    let mut snapshot = sample_snapshot();
+    snapshot.overview = Some(kylver_protocol::ipc::OverviewSnapshot {
+        active: true,
+        workspace: 2,
+        selected_window_id: None,
+        window_ids: Vec::new(),
+        filter_query: "gimp".to_owned(),
+        total_window_count: 3,
+        ghost_app_ids: vec![
+            "org.gimp.GIMP".to_owned(),
+            "org.inkscape.Inkscape".to_owned(),
+        ],
+        selected_ghost_app_id: Some("org.gimp.GIMP".to_owned()),
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        stashed_window_count: 2,
+    });
+    let status_resp = ControlResponse::ok_data(
+        "status",
+        serde_json::to_value(&snapshot).expect("serialize ghost overview snapshot"),
+    );
+    let status_human =
+        format_response(&ControlRequest::Status, &status_resp, false).expect("ghost status");
+    assert!(status_human.contains("2 ghosts"));
+    assert!(status_human.contains("2 stashed"));
+    assert!(status_human.contains("selected: ghost:org.gimp.GIMP"));
+}
+
+fn check_stash_actions() {
+    // Default confirmations for StashWindow, UnstashWindow, and OverviewAction::ConfirmPull.
+    let empty_ok = ControlResponse::Ok {
+        message: None,
+        data: None,
+    };
+    assert_eq!(
+        format_response(&ControlRequest::StashWindow { id: None }, &empty_ok, false)
+            .expect("stash focused"),
+        "Stashed focused window"
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::StashWindow { id: Some(42) },
+            &empty_ok,
+            false
+        )
+        .expect("stash id"),
+        "Stashed window 42"
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::UnstashWindow { id: None },
+            &empty_ok,
+            false
+        )
+        .expect("unstash recent"),
+        "Unstashed most recent window"
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::Overview {
+                action: OverviewAction::ConfirmPull,
+            },
+            &empty_ok,
+            false
+        )
+        .expect("confirm pull"),
+        "Overview confirmed and pulled"
+    );
+}

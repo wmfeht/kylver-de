@@ -1680,30 +1680,23 @@ fn inactive_workspace_toplevel_screencast_receives_active_frame_callbacks_and_co
     surf_b.commit();
     app.pump(&mut display, &mut state);
 
-    let win_a = *state
-        .windows
-        .keys()
-        .find(|&&id| {
-            state
-                .core
-                .window(id)
-                .is_some_and(|w| w.title == "inactive-cast-target")
-        })
-        .expect("win_a");
-    let win_b = *state
-        .windows
-        .keys()
-        .find(|&&id| {
-            state
-                .core
-                .window(id)
-                .is_some_and(|w| w.title == "inactive-uncaptured-sibling")
-        })
-        .expect("win_b");
-    state.dispatch(Action::SetFloatingRect {
-        id: win_a,
-        rect: Rect::new(20.0, 20.0, 100.0, 80.0),
+    let [win_a, win_b] = ["inactive-cast-target", "inactive-uncaptured-sibling"].map(|title| {
+        *state
+            .windows
+            .keys()
+            .find(|&&id| state.core.window(id).is_some_and(|w| w.title == title))
+            .expect("mapped test window")
     });
+    // SetFloatingRect takes outer dimensions. Leave room for decorations so the next
+    // 100×80 buffer commit tests content damage alone, without triggering a resize.
+    let insets = kylver_compositor::ssd_input::floating_window_ssd_insets(
+        &state,
+        win_a,
+        kylver_ssd::SsdNegotiationPolicy::default(),
+    );
+    let rect = insets.outer_rect(Rect::new(20.0, 40.0, 100.0, 80.0));
+    let (width, height) = (rect.width.round() as u32, rect.height.round() as u32);
+    state.dispatch(Action::SetFloatingRect { id: win_a, rect });
     state.dispatch(Action::SetFloatingRect {
         id: win_b,
         rect: Rect::new(130.0, 20.0, 100.0, 80.0),
@@ -1764,7 +1757,7 @@ fn inactive_workspace_toplevel_screencast_receives_active_frame_callbacks_and_co
             sess_slot,
         );
     cap.pump(&mut display, &mut state);
-    assert_eq!(cap.state.sessions[sess_slot].sizes, vec![(100, 80)]);
+    assert_eq!(cap.state.sessions[sess_slot].sizes, vec![(width, height)]);
 
     // Window A is now immediately exempted from 1 FPS throttling while sibling B stays throttled!
     assert!(state.is_window_actively_captured(win_a));
@@ -1788,8 +1781,14 @@ fn inactive_workspace_toplevel_screencast_receives_active_frame_callbacks_and_co
     let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
     let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
     let cap_shm = cap.state.shm.clone().expect("cap shm");
-    let (mut cap_file, _cap_pool, cap_buf) =
-        create_shm_buffer(&cap_shm, &cap_qh, 100, 80, wl_shm::Format::Argb8888, [0; 4]);
+    let (mut cap_file, _cap_pool, cap_buf) = create_shm_buffer(
+        &cap_shm,
+        &cap_qh,
+        width,
+        height,
+        wl_shm::Format::Argb8888,
+        [0; 4],
+    );
 
     // Frame 1: captures initial GREEN content of window A.
     let f1_slot = cap.state.alloc_frame();
@@ -1801,7 +1800,7 @@ fn inactive_workspace_toplevel_screencast_receives_active_frame_callbacks_and_co
     state.process_wgpu_captures(&mut scene_host, &mut panel_host, None, false);
     cap.pump(&mut display, &mut state);
     assert!(cap.state.frames[f1_slot].ready);
-    let p1 = read_shm_pixel(&mut cap_file, 100, 50, 40);
+    let p1 = read_shm_pixel(&mut cap_file, width, width / 2, height / 2);
     assert!(
         p1[1] > 200 && p1[0] < 40 && p1[2] < 40 && p1[3] == 255,
         "frame 1 must capture GREEN pixels from inactive-workspace window A; got BGRA={p1:?}"
@@ -1839,7 +1838,7 @@ fn inactive_workspace_toplevel_screencast_receives_active_frame_callbacks_and_co
     cap.pump(&mut display, &mut state);
     app.pump(&mut display, &mut state);
     assert!(cap.state.frames[f2_slot].ready);
-    let p2 = read_shm_pixel(&mut cap_file, 100, 50, 40);
+    let p2 = read_shm_pixel(&mut cap_file, width, width / 2, height / 2);
     assert!(
         p2[0] > 200 && p2[1] < 40 && p2[2] < 40 && p2[3] == 255,
         "frame 2 must capture updated BLUE pixels from inactive-workspace window A; got BGRA={p2:?}"

@@ -1,0 +1,320 @@
+//! Compositor status and its window, workspace, output and shell tables.
+
+use std::fmt::Write as _;
+
+use kylver_protocol::ipc::{
+    CompositorSnapshot, OutputSummary, OverviewSnapshot, PanelSummary, WindowSummary,
+    WorkspaceSnapshot,
+};
+use serde_json::Value;
+
+use super::table::{append_section, format_table};
+use super::{fallback_text, format_list, list_value, non_empty_or, object_with_any, pluralize};
+
+pub(super) fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
+    let keys = [
+        "wayland_display",
+        "active_workspace",
+        "active_layout",
+        "workspaces",
+        "windows",
+        "outputs",
+        "panels",
+    ];
+    let Some(snapshot) = object_with_any(data, &keys)
+        .and_then(|v| serde_json::from_value::<CompositorSnapshot>(v.clone()).ok())
+    else {
+        return fallback_text(message, data, "ok");
+    };
+    let mut out = String::new();
+    append_workspace(&mut out, &snapshot);
+    if let Some(ov) = snapshot.overview.as_ref().filter(|ov| ov.active) {
+        append_overview(&mut out, ov);
+    }
+    append_shell(&mut out, &snapshot);
+    append_session(&mut out, &snapshot);
+    append_section(
+        &mut out,
+        "Outputs:",
+        &snapshot.outputs,
+        render_outputs_table,
+    );
+    append_section(
+        &mut out,
+        "Workspaces:",
+        &snapshot.workspaces,
+        render_workspaces_table,
+    );
+    append_section(
+        &mut out,
+        "Windows:",
+        &snapshot.windows,
+        render_windows_table,
+    );
+    if !snapshot.panels.is_empty() {
+        append_section(&mut out, "Panels:", &snapshot.panels, render_panels_table);
+    }
+    out.trim_end().to_owned()
+}
+
+fn append_workspace(out: &mut String, snapshot: &CompositorSnapshot) {
+    let display = non_empty_or(&snapshot.wayland_display, "none");
+    let _ = writeln!(out, "Display:    {display}");
+    if let Some(xdisp) = snapshot
+        .xwayland_display
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(out, "XWayland:   {xdisp}");
+    }
+
+    if snapshot.active_layout.trim().is_empty() {
+        let _ = writeln!(out, "Workspace:  {}", snapshot.active_workspace);
+    } else {
+        let _ = writeln!(
+            out,
+            "Workspace:  {} (layout: {})",
+            snapshot.active_workspace, snapshot.active_layout
+        );
+    }
+
+    if !snapshot.available_layouts.is_empty() {
+        let _ = writeln!(out, "Layouts:    {}", snapshot.available_layouts.join(", "));
+    }
+
+    let focused_str = format_focused_window(snapshot.focused_window_id, &snapshot.windows);
+    let _ = writeln!(out, "Focused:    {focused_str}");
+}
+
+fn append_overview(out: &mut String, ov: &OverviewSnapshot) {
+    let selected = match (ov.selected_window_id, ov.selected_ghost_app_id.as_deref()) {
+        (Some(id), _) => id.to_string(),
+        (None, Some(ghost_id)) => format!("ghost:{ghost_id}"),
+        (None, None) => "none".to_owned(),
+    };
+    let mut details = vec![
+        format!("workspace {}", ov.workspace),
+        format!("{} windows", ov.window_ids.len()),
+    ];
+    if !ov.ghost_app_ids.is_empty() {
+        details.push(format!("{} ghosts", ov.ghost_app_ids.len()));
+    }
+    if ov.stashed_window_count > 0 {
+        details.push(format!("{} stashed", ov.stashed_window_count));
+    }
+    details.push(format!("selected: {selected}"));
+    if !ov.filter_query.is_empty() {
+        let total = ov.total_window_count.max(ov.window_ids.len());
+        details.push(format!(
+            "filter: {:?} ({}/{})",
+            ov.filter_query,
+            ov.window_ids.len(),
+            total
+        ));
+    }
+    let _ = writeln!(out, "Overview:   active ({})", details.join(", "));
+}
+
+fn append_shell(out: &mut String, snapshot: &CompositorSnapshot) {
+    let shell_state = if snapshot.shell_connected {
+        "connected"
+    } else {
+        "disconnected"
+    };
+    if snapshot.panels.is_empty() {
+        let _ = writeln!(out, "Shell:      {shell_state}");
+    } else {
+        let noun = pluralize(snapshot.panels.len(), "panel", "panels");
+
+        let _ = writeln!(
+            out,
+            "Shell:      {shell_state} ({} {noun})",
+            snapshot.panels.len()
+        );
+    }
+
+    let theme_name = non_empty_or(&snapshot.theme_name, "default");
+    let _ = writeln!(
+        out,
+        "Theme:      {theme_name} (roundness: {}%)",
+        snapshot.roundness_percent
+    );
+}
+
+fn append_session(out: &mut String, snapshot: &CompositorSnapshot) {
+    let lock_state = if snapshot.locked {
+        "locked"
+    } else {
+        "unlocked"
+    };
+    let dpms_state = if snapshot.dpms_on { "on" } else { "off" };
+    let _ = writeln!(out, "Session:    {lock_state} (DPMS: {dpms_state})");
+
+    if let Some(ref nl) = snapshot.night_light {
+        let nl_state = if !nl.enabled {
+            "off"
+        } else if nl.active {
+            "on"
+        } else {
+            "standby"
+        };
+        let _ = writeln!(
+            out,
+            "NightLight: {nl_state} ({}K, mode: {})",
+            nl.effective_kelvin,
+            non_empty_or(&nl.mode, "off"),
+        );
+    }
+}
+
+pub(super) fn format_window_list(message: Option<&str>, data: Option<&Value>) -> String {
+    let items = list_value(data, "windows").and_then(|v| serde_json::from_value(v.clone()).ok());
+    format_list(items, "No open windows.", render_windows_table, |empty| {
+        fallback_text(message, data, empty)
+    })
+}
+
+pub(super) fn format_shell_list(message: Option<&str>, data: Option<&Value>) -> String {
+    let items = list_value(data, "panels").and_then(|v| serde_json::from_value(v.clone()).ok());
+    format_list(
+        items,
+        "No shell panels registered.",
+        render_panels_table,
+        |empty| fallback_text(message, data, empty),
+    )
+}
+
+fn format_focused_window(focused_id: Option<u64>, windows: &[WindowSummary]) -> String {
+    let Some(id) = focused_id else {
+        return "none".to_owned();
+    };
+
+    if let Some(win) = windows.iter().find(|w| w.id == id) {
+        let app = win.app_id.trim();
+        let title = win.title.trim();
+        return match (app.is_empty(), title.is_empty()) {
+            (false, false) => format!("{id} ({app} - {title})"),
+            (false, true) => format!("{id} ({app})"),
+            (true, false) => format!("{id} ({title})"),
+            (true, true) => id.to_string(),
+        };
+    }
+
+    id.to_string()
+}
+
+fn render_outputs_table(outputs: &[OutputSummary]) -> String {
+    let rows: Vec<Vec<String>> = outputs
+        .iter()
+        .map(|o| {
+            let mode = if o.refresh_mhz > 0 {
+                format!(
+                    "{}x{} @ {:.2}Hz",
+                    o.width,
+                    o.height,
+                    f64::from(o.refresh_mhz) / 1000.0
+                )
+            } else {
+                format!("{}x{}", o.width, o.height)
+            };
+            let scale = format!("{:.2}x", f64::from(o.scale_120) / 120.0);
+            let focus = if o.focused { "*" } else { "-" };
+            vec![o.name.clone(), mode, scale, focus.to_owned()]
+        })
+        .collect();
+    format_table(&["NAME", "MODE", "SCALE", "FOCUS"], &rows)
+}
+
+fn render_workspaces_table(workspaces: &[WorkspaceSnapshot]) -> String {
+    let rows: Vec<Vec<String>> = workspaces
+        .iter()
+        .map(|ws| {
+            let mut flags = Vec::new();
+            if ws.active {
+                flags.push("active");
+            }
+            if ws.urgent {
+                flags.push("urgent");
+            }
+            let state = if flags.is_empty() {
+                "-".to_owned()
+            } else {
+                flags.join(",")
+            };
+            vec![
+                ws.id.to_string(),
+                non_empty_or(&ws.name, "-").to_owned(),
+                non_empty_or(&ws.layout_id, "-").to_owned(),
+                ws.window_count.to_string(),
+                state,
+            ]
+        })
+        .collect();
+    format_table(&["ID", "NAME", "LAYOUT", "WINDOWS", "STATE"], &rows)
+}
+
+fn format_stash_indicator(suspend_state: &str) -> &'static str {
+    match suspend_state {
+        "process_frozen" => "[stashed: frozen]",
+        "wayland_suspended" => "[stashed: suspended]",
+        _ => "[stashed: active]",
+    }
+}
+
+fn render_windows_table(windows: &[WindowSummary]) -> String {
+    let rows: Vec<Vec<String>> = windows
+        .iter()
+        .map(|w| {
+            let mut flags = Vec::new();
+            if w.focused {
+                flags.push("focused");
+            }
+            if w.floating {
+                flags.push("floating");
+            }
+            if w.fullscreen {
+                flags.push("fullscreen");
+            }
+            if w.stashed {
+                flags.push(format_stash_indicator(&w.suspend_state));
+            }
+            let state = if flags.is_empty() {
+                "-".to_owned()
+            } else {
+                flags.join(",")
+            };
+            vec![
+                w.id.to_string(),
+                w.workspace_id.to_string(),
+                non_empty_or(&w.app_id, "-").to_owned(),
+                state,
+                non_empty_or(&w.title, "-").to_owned(),
+            ]
+        })
+        .collect();
+    format_table(&["ID", "WS", "APP_ID", "STATE", "TITLE"], &rows)
+}
+
+fn render_panels_table(panels: &[PanelSummary]) -> String {
+    let rows: Vec<Vec<String>> = panels
+        .iter()
+        .map(|p| {
+            let output = p
+                .output_name
+                .as_deref()
+                .filter(|o| !o.trim().is_empty())
+                .unwrap_or("-");
+            let visible = if p.visible { "yes" } else { "no" };
+            let size = format!("{}x{}", p.width, p.height);
+            vec![
+                p.panel_id.clone(),
+                p.role.clone(),
+                p.layer.clone(),
+                output.to_owned(),
+                visible.to_owned(),
+                size,
+            ]
+        })
+        .collect();
+    format_table(&["ID", "ROLE", "LAYER", "OUTPUT", "VISIBLE", "SIZE"], &rows)
+}

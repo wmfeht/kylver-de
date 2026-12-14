@@ -729,19 +729,13 @@ fn component_08_new_panel_and_modal_scenes_render_cleanly_across_profiles_and_so
 
         let telem = harness.telemetry();
         assert_eq!(
-            telem["extension_load_errors"]
-                .as_array()
-                .map(Vec::len)
-                .unwrap_or(usize::MAX),
-            0,
+            telem["extension_load_errors"].as_array().map(Vec::len),
+            Some(0),
             "zero extension load errors required for {profile:?}: {telem:?}"
         );
         assert_eq!(
-            telem["loaded_extensions"]
-                .as_array()
-                .map(Vec::len)
-                .unwrap_or(0),
-            22,
+            telem["loaded_extensions"].as_array().map(Vec::len),
+            Some(22),
             "all 22 bundled extensions must load cleanly in {profile:?}"
         );
 
@@ -781,14 +775,15 @@ fn component_08_new_panel_and_modal_scenes_render_cleanly_across_profiles_and_so
         // All 4 new panel scenes render through LuauPanelSurface within viewport bounds.
         for (scene, ext_id) in panel_scenes {
             harness.set_scene(scene);
+            // With no MPRIS players, render_panel returns nil and the popup self-dismisses.
+            let hidden = scene == "panel-media" && profile == FixtureProfile::Minimal;
             assert_eq!(
-                harness.telemetry()["active_popout"].as_str(),
-                Some(ext_id),
-                "scene `{scene}` ({profile:?}) must activate `{ext_id}` popout"
+                harness.telemetry().get("active_popout"),
+                Some(&serde_json::json!((!hidden).then_some(ext_id))),
+                "unexpected active popout for `{scene}` ({profile:?})"
             );
             let card_key = format!("luau-panel-card:{ext_id}");
-            // `kylver.media` intentionally returns `nil` when no MPRIS2 players exist (`Minimal`).
-            if scene == "panel-media" && profile == FixtureProfile::Minimal {
+            if hidden {
                 assert!(
                     harness.element_rect(&card_key).is_none(),
                     "panel-media must auto-hide in Minimal profile when no players exist"

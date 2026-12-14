@@ -1,0 +1,78 @@
+//! Assemble the initial desktop and device state for a headless session.
+
+use kylver_luau::KeybindOverrides;
+use kylver_services::ShellConfig;
+use kylver_tokens::{SemanticTokens, ThemeSnapshot, ThemeTone};
+
+use crate::host::{NotificationsRuntimeStatus, default_bar_layout};
+
+mod audio;
+mod desktop;
+mod hardware;
+mod network;
+mod sync;
+
+use super::InMemoryInner;
+
+pub(super) fn initial_state() -> InMemoryInner {
+    let catalog = desktop::catalog();
+    let mut shell_config = ShellConfig::default();
+    shell_config.bar.layout = Some(default_bar_layout());
+    shell_config.notifications.muted_apps = vec!["Discord".to_owned(), "Slack".to_owned()];
+
+    let extensions = desktop::extensions();
+    let pinned_items = desktop::pinned_items();
+    let decorations = desktop::decorations();
+    let initial_tokens = SemanticTokens::default();
+
+    InMemoryInner {
+        theme_snapshot: ThemeSnapshot {
+            tokens: initial_tokens,
+            revision: 1,
+            active_preset: kylver_services::DEFAULT_PRESET_NAME.to_owned(),
+        },
+        catalog,
+        shell_config,
+        pinned_items,
+        keybinds: KeybindOverrides::default(),
+        extensions,
+        decorations,
+        active_layout: "kylver.master".to_owned(),
+        bar_hidden: false,
+        stay_awake: false,
+        notifications_status: NotificationsRuntimeStatus {
+            dbus_owned: true,
+            owner_name: None,
+            dnd: false,
+            active_count: 0,
+            history_count: 3,
+        },
+        input_config: hardware::input_config(),
+        displays: hardware::displays(),
+        network: network::network(),
+        bluetooth: network::bluetooth(),
+        audio: audio::audio(),
+        power_lock: hardware::power_lock(),
+        autostart: hardware::autostart(),
+        sync_enabled: true,
+        sync_auto: true,
+        sync_global_tone: ThemeTone::Default,
+        sync_targets: sync::targets(),
+        test_notifications_sent: 0,
+        wallpaper_picker_opened: 0,
+        launcher_reloads: 0,
+        workflow_reloads: 0,
+        decoration_reloads: 0,
+        reload_all_calls: 0,
+        network_scans: 0,
+        audio_test_sounds: 0,
+        command_history_clears: 0,
+        sync_reload_calls: 0,
+        extension_reloads: Vec::new(),
+        reset_defaults_calls: Vec::new(),
+        editor_opens: Vec::new(),
+        sync_run_calls: Vec::new(),
+        sync_revert_calls: Vec::new(),
+        sync_preview_calls: Vec::new(),
+    }
+}

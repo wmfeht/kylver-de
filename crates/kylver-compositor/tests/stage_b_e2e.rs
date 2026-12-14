@@ -1898,6 +1898,12 @@ fn stage_b_wgpu_capture_excludes_capture_overlay_and_hud_preserving_scene_and_ss
     );
 }
 
+// The pointer starts at the output center, where these tests sample panel colors.
+const DISPLAY_WITHOUT_CURSOR: StageBRenderOptions = StageBRenderOptions {
+    include_cursor: false,
+    ..StageBRenderOptions::display()
+};
+
 #[test]
 fn stage_b_screenshot_captures_open_start_menu_beneath_excluded_capture_overlay() {
     let out_w = 320_u32;
@@ -1986,7 +1992,7 @@ fn stage_b_screenshot_captures_open_start_menu_beneath_excluded_capture_overlay(
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            StageBRenderOptions::display(),
+            DISPLAY_WITHOUT_CURSOR,
         )
         .expect("render live display frame");
     let display_rgba = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)
@@ -2086,13 +2092,6 @@ fn stage_b_commit_then_destroy_wl_buffer_reuses_retired_id_without_leaking() {
     let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
     let (out_tex, out_view) = create_offscreen_target(panel_host.context(), out_w, out_h);
 
-    let no_cursor_opts = StageBRenderOptions {
-        include_cursor: false,
-        exclude_capture_ui: false,
-        only_window: None,
-        target_source_key: None,
-    };
-
     // 1. Legal Wayland sequence: `attach(buf1) -> commit() -> buf1.destroy()` while keeping the
     //    surface mapped.
     win.surface.attach(Some(&buf1.buffer), 0, 0);
@@ -2121,7 +2120,7 @@ fn stage_b_commit_then_destroy_wl_buffer_reuses_retired_id_without_leaking() {
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            no_cursor_opts,
+            DISPLAY_WITHOUT_CURSOR,
         )
         .expect("render frame 1 with retired buf1");
     assert_eq!(
@@ -2138,7 +2137,7 @@ fn stage_b_commit_then_destroy_wl_buffer_reuses_retired_id_without_leaking() {
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            no_cursor_opts,
+            DISPLAY_WITHOUT_CURSOR,
         )
         .expect("render frame 2 with retired buf1");
     assert_eq!(
@@ -2190,7 +2189,7 @@ fn stage_b_commit_then_destroy_wl_buffer_reuses_retired_id_without_leaking() {
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            no_cursor_opts,
+            DISPLAY_WITHOUT_CURSOR,
         )
         .expect("render frame 3 with live buf2");
     assert_eq!(
@@ -2229,7 +2228,7 @@ fn stage_b_commit_then_destroy_wl_buffer_reuses_retired_id_without_leaking() {
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            no_cursor_opts,
+            DISPLAY_WITHOUT_CURSOR,
         )
         .expect("render frame 4 with retired buf2");
     assert_eq!(scene_host.shm_cache.len(), 1);
@@ -2252,7 +2251,7 @@ fn stage_b_commit_then_destroy_wl_buffer_reuses_retired_id_without_leaking() {
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            no_cursor_opts,
+            DISPLAY_WITHOUT_CURSOR,
         )
         .expect("render frame 5 after unmap");
     assert!(
@@ -2400,7 +2399,7 @@ fn stage_b_frozen_screenshot_preserves_dismissed_popover_and_releases_on_complet
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            StageBRenderOptions::display(),
+            DISPLAY_WITHOUT_CURSOR,
         )
         .expect("render frozen display frame");
     let frozen_display = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)
@@ -2483,7 +2482,7 @@ fn stage_b_frozen_screenshot_preserves_dismissed_popover_and_releases_on_complet
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            StageBRenderOptions::display(),
+            DISPLAY_WITHOUT_CURSOR,
         )
         .expect("render unfrozen live frame");
     let live_after = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)
@@ -2607,7 +2606,7 @@ fn stage_b_frozen_screenshot_unfreezes_on_video_switch_and_session_lock() {
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            StageBRenderOptions::display(),
+            DISPLAY_WITHOUT_CURSOR,
         )
         .expect("render live video-mode frame");
     let video_rgba = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)
@@ -2645,7 +2644,7 @@ fn stage_b_frozen_screenshot_unfreezes_on_video_switch_and_session_lock() {
             Some(&out_tex),
             wgpu::TextureFormat::Rgba8Unorm,
             (out_w, out_h),
-            StageBRenderOptions::display(),
+            DISPLAY_WITHOUT_CURSOR,
         )
         .expect("render locked frame");
     let locked_rgba = readback_texture_rgba(panel_host.context(), &out_tex, out_w, out_h)

@@ -1,0 +1,484 @@
+use super::*;
+
+#[test]
+fn all_bundled_extensions_discover_load_render_and_handle_actions_cleanly() {
+    let host = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = bundled_manager(host.clone());
+    assert_all_loaded(&mut mgr);
+    let monitor_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        ..MonitorCtx::default()
+    };
+    let panel_ctx = PanelCtx {
+        monitor_name: "DP-1".to_owned(),
+        ..PanelCtx::default()
+    };
+    let overlay_ctx = OverlayCtx {
+        monitor_name: "DP-1".to_owned(),
+        ..OverlayCtx::default()
+    };
+    check_workspaces(&mut mgr, &host, &monitor_ctx);
+    check_clock(&mut mgr, &monitor_ctx);
+    check_tray(&mut mgr, &monitor_ctx, &panel_ctx);
+    check_audio(&mut mgr, &host, &monitor_ctx, &panel_ctx);
+    check_network(&mut mgr, &host, &monitor_ctx, &panel_ctx);
+    check_power(&mut mgr, &host, &monitor_ctx, &panel_ctx);
+    check_notifications(&mut mgr, &host, &monitor_ctx, &panel_ctx);
+    check_osd(&mut mgr, &host, &overlay_ctx);
+    assert_all_active(&mgr);
+}
+
+fn assert_all_loaded(mgr: &mut ExtensionManager) {
+    let load_errors = mgr.discover_and_load();
+    assert!(
+        load_errors.is_empty(),
+        "expected ZERO load errors across all bundled extensions, got: {load_errors:?}"
+    );
+
+    let summaries = mgr.list_extensions();
+    let loaded_ids: Vec<&str> = summaries.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(loaded_ids, BUNDLED_EXTENSION_IDS);
+
+    for summary in &summaries {
+        assert_eq!(summary.source, ManifestSource::Bundled);
+        assert_eq!(
+            summary.status,
+            ExtensionStatus::Active,
+            "extension '{}' failed to activate",
+            summary.id
+        );
+    }
+}
+
+fn check_workspaces(
+    mgr: &mut ExtensionManager,
+    host: &RealisticMockHostBridge,
+    monitor_ctx: &MonitorCtx,
+) {
+    assert!(
+        mgr.extension_manifest("kylver.workspaces")
+            .expect("workspaces manifest")
+            .has_kind(ExtensionKind::Bar)
+    );
+    let ws_bar = mgr
+        .render_bar("kylver.workspaces", monitor_ctx)
+        .expect("kylver.workspaces must render bar ViewNode");
+    assert_not_error_badge("kylver.workspaces", &ws_bar);
+    assert!(
+        count_nodes(&ws_bar) >= 7,
+        "expected >= 5 slots + occupied ws 6 + layout badge"
+    );
+    let ws_texts = texts_in(&ws_bar);
+    assert!(
+        ws_texts.contains(&"Master"),
+        "expected Master badge, got {ws_texts:?}"
+    );
+
+    mgr.dispatch_action("kylver.workspaces", "switch_workspace", json!({ "id": 2 }))
+        .expect("switch_workspace action");
+    mgr.dispatch_action("kylver.workspaces", "cycle_layout", Value::Null)
+        .expect("cycle_layout action");
+    let ws_bar_after = mgr
+        .render_bar("kylver.workspaces", monitor_ctx)
+        .expect("workspaces rerender");
+    assert_not_error_badge("kylver.workspaces", &ws_bar_after);
+    let ws_texts_after = texts_in(&ws_bar_after);
+    assert!(
+        ws_texts_after.contains(&"Dwindle"),
+        "expected cycled Dwindle badge, got {ws_texts_after:?}"
+    );
+    assert_eq!(host.lock_state().active_workspace, 2);
+    assert_eq!(host.lock_state().active_layout, "dwindle");
+}
+
+fn check_clock(mgr: &mut ExtensionManager, monitor_ctx: &MonitorCtx) {
+    let clock_bar = mgr
+        .render_bar("kylver.clock", monitor_ctx)
+        .expect("kylver.clock must render bar ViewNode");
+    assert_not_error_badge("kylver.clock", &clock_bar);
+    let clock_texts = texts_in(&clock_bar);
+    assert!(
+        clock_texts.iter().any(|t| t.contains("09:42")),
+        "expected formatted clock time, got {clock_texts:?}"
+    );
+
+    mgr.dispatch_action("kylver.clock", "toggle_seconds", Value::Null)
+        .expect("toggle_seconds action");
+    mgr.dispatch_action("kylver.clock", "cycle_mode", Value::Null)
+        .expect("cycle_mode action");
+    let clock_bar_after = mgr
+        .render_bar("kylver.clock", monitor_ctx)
+        .expect("clock rerender");
+    let clock_texts_after = texts_in(&clock_bar_after);
+    assert!(
+        clock_texts_after.iter().any(|t| t.contains("09:42:15")),
+        "expected seconds after toggle_seconds, got {clock_texts_after:?}"
+    );
+}
+
+fn check_tray(mgr: &mut ExtensionManager, monitor_ctx: &MonitorCtx, panel_ctx: &PanelCtx) {
+    let tray_bar = mgr
+        .render_bar("kylver.tray", monitor_ctx)
+        .expect("kylver.tray must render bar ViewNode");
+    assert_not_error_badge("kylver.tray", &tray_bar);
+    assert!(count_nodes(&tray_bar) >= 3);
+
+    let tray_manage = mgr
+        .render_panel("kylver.tray", panel_ctx)
+        .expect("kylver.tray must render manage panel ViewNode");
+    assert_not_error_badge("kylver.tray", &tray_manage);
+    let tray_texts = texts_in(&tray_manage);
+    assert!(
+        tray_texts.contains(&"Discord"),
+        "expected Discord tray item in Manage Tray panel, got {tray_texts:?}"
+    );
+    assert!(
+        !tray_texts.contains(&"NetworkManager"),
+        "shell-owned nm-applet should be filtered out by default"
+    );
+
+    mgr.dispatch_action(
+        "kylver.tray",
+        "manage_toggle_pin",
+        json!({ "id": "discord" }),
+    )
+    .expect("manage_toggle_pin");
+    mgr.dispatch_action(
+        "kylver.tray",
+        "item_context_menu",
+        json!({
+            "id": ":1.42/StatusNotifierItem",
+            "item_id": "discord",
+            "title": "Discord",
+            "has_menu": true
+        }),
+    )
+    .expect("item_context_menu");
+    let tray_menu = mgr
+        .render_panel("kylver.tray", panel_ctx)
+        .expect("kylver.tray must render DBusMenu ViewNode");
+    assert_not_error_badge("kylver.tray", &tray_menu);
+    let menu_texts = texts_in(&tray_menu);
+    assert!(
+        menu_texts.contains(&"Open Discord") && menu_texts.contains(&"Quit"),
+        "expected cleaned DBusMenu entries, got {menu_texts:?}"
+    );
+    mgr.dispatch_action("kylver.tray", "menu_click_item", json!({ "menu_id": 1 }))
+        .expect("menu_click_item");
+}
+
+fn check_audio(
+    mgr: &mut ExtensionManager,
+    host: &RealisticMockHostBridge,
+    monitor_ctx: &MonitorCtx,
+    panel_ctx: &PanelCtx,
+) {
+    let audio_bar = mgr
+        .render_bar("kylver.audio", monitor_ctx)
+        .expect("kylver.audio must render bar ViewNode");
+    assert_not_error_badge("kylver.audio", &audio_bar);
+
+    let audio_panel = mgr
+        .render_panel("kylver.audio", panel_ctx)
+        .expect("kylver.audio must render panel ViewNode");
+    assert_not_error_badge("kylver.audio", &audio_panel);
+    let audio_texts = texts_in(&audio_panel);
+    assert!(
+        audio_texts.contains(&"Built-in Speakers")
+            && audio_texts.contains(&"Studio Headphones")
+            && audio_texts.contains(&"Firefox"),
+        "expected sinks and app stream in audio panel, got {audio_texts:?}"
+    );
+
+    mgr.dispatch_action("kylver.audio", "toggle_output_mute", Value::Null)
+        .expect("toggle_output_mute");
+    assert!(host.lock_state().sink_muted);
+    mgr.dispatch_action(
+        "kylver.audio",
+        "output_volume_change",
+        json!({ "value": 85 }),
+    )
+    .expect("output_volume_change");
+    assert!((host.lock_state().sink_volume - 0.85).abs() < 1e-6);
+    mgr.dispatch_action("kylver.audio", "set_default_sink", json!({ "id": 43 }))
+        .expect("set_default_sink");
+    assert_eq!(host.lock_state().default_sink_id, 43);
+}
+
+fn check_network(
+    mgr: &mut ExtensionManager,
+    host: &RealisticMockHostBridge,
+    monitor_ctx: &MonitorCtx,
+    panel_ctx: &PanelCtx,
+) {
+    let net_bar = mgr
+        .render_bar("kylver.network", monitor_ctx)
+        .expect("kylver.network must render bar ViewNode");
+    assert_not_error_badge("kylver.network", &net_bar);
+
+    let net_panel = mgr
+        .render_panel("kylver.network", panel_ctx)
+        .expect("kylver.network must render panel ViewNode");
+    assert_not_error_badge("kylver.network", &net_panel);
+    let net_texts = texts_in(&net_panel);
+    assert!(
+        net_texts.contains(&"KylverLab-5G") && net_texts.contains(&"CoffeeShop-Guest"),
+        "expected Wi-Fi SSIDs in network panel, got {net_texts:?}"
+    );
+
+    mgr.dispatch_action(
+        "kylver.network",
+        "select_ap",
+        json!({
+            "ssid": "CoffeeShop-Guest",
+            "bssid": "AA:BB:CC:DD:EE:02",
+            "secured": true,
+            "known": false
+        }),
+    )
+    .expect("select_ap opens passphrase prompt");
+    let net_panel_prompt = mgr
+        .render_panel("kylver.network", panel_ctx)
+        .expect("network panel with prompt");
+    let prompt_texts = texts_in(&net_panel_prompt);
+    assert!(
+        prompt_texts.contains(&"Connect to CoffeeShop-Guest"),
+        "expected inline passphrase prompt, got {prompt_texts:?}"
+    );
+    mgr.dispatch_action(
+        "kylver.network",
+        "password_submit",
+        json!({ "value": "secret-pass" }),
+    )
+    .expect("password_submit");
+    mgr.dispatch_action(
+        "kylver.network",
+        "toggle_radio",
+        json!({ "checked": false }),
+    )
+    .expect("toggle_radio");
+    assert!(!host.lock_state().wireless_enabled);
+}
+
+fn check_power(
+    mgr: &mut ExtensionManager,
+    host: &RealisticMockHostBridge,
+    monitor_ctx: &MonitorCtx,
+    panel_ctx: &PanelCtx,
+) {
+    let power_bar = mgr
+        .render_bar("kylver.power", monitor_ctx)
+        .expect("kylver.power must render bar ViewNode");
+    assert_not_error_badge("kylver.power", &power_bar);
+    let power_bar_texts = texts_in(&power_bar);
+    assert!(
+        power_bar_texts.contains(&"78%"),
+        "expected battery percentage label, got {power_bar_texts:?}"
+    );
+
+    let power_panel = mgr
+        .render_panel("kylver.power", panel_ctx)
+        .expect("kylver.power must render panel ViewNode");
+    assert_not_error_badge("kylver.power", &power_panel);
+    assert!(count_nodes(&power_panel) >= 12);
+
+    mgr.dispatch_action(
+        "kylver.power",
+        "set_power_profile",
+        json!({ "value": "performance" }),
+    )
+    .expect("set_power_profile");
+    assert_eq!(host.lock_state().active_profile, "performance");
+    mgr.dispatch_action(
+        "kylver.power",
+        "toggle_charge_limit",
+        json!({ "checked": false }),
+    )
+    .expect("toggle_charge_limit");
+    assert!(!host.lock_state().charge_limit_enabled);
+}
+
+fn check_notifications(
+    mgr: &mut ExtensionManager,
+    host: &RealisticMockHostBridge,
+    monitor_ctx: &MonitorCtx,
+    panel_ctx: &PanelCtx,
+) {
+    let notif_bar = mgr
+        .render_bar("kylver.notifications", monitor_ctx)
+        .expect("kylver.notifications must render bar ViewNode");
+    assert_not_error_badge("kylver.notifications", &notif_bar);
+    let notif_bar_texts = texts_in(&notif_bar);
+    assert!(
+        notif_bar_texts.contains(&"2"),
+        "expected unread badge '2', got {notif_bar_texts:?}"
+    );
+
+    let notif_panel = mgr
+        .render_panel("kylver.notifications", panel_ctx)
+        .expect("kylver.notifications must render panel ViewNode");
+    assert_not_error_badge("kylver.notifications", &notif_panel);
+    let notif_panel_texts = texts_in(&notif_panel);
+    assert!(
+        notif_panel_texts.contains(&"Build succeeded")
+            && notif_panel_texts.contains(&"Low disk space"),
+        "expected notification entries in panel, got {notif_panel_texts:?}"
+    );
+
+    mgr.dispatch_action("kylver.notifications", "toggle_dnd", Value::Null)
+        .expect("toggle_dnd");
+    assert!(host.lock_state().dnd);
+    mgr.dispatch_action("kylver.notifications", "clear_history", Value::Null)
+        .expect("clear_history");
+    assert!(host.lock_state().history.is_empty());
+}
+
+fn check_osd(mgr: &mut ExtensionManager, host: &RealisticMockHostBridge, overlay_ctx: &OverlayCtx) {
+    assert!(
+        mgr.extension_manifest("kylver.osd")
+            .expect("osd manifest")
+            .has_kind(ExtensionKind::Hud)
+    );
+    assert!(
+        mgr.render_hud("kylver.osd", overlay_ctx).is_none(),
+        "kylver.osd must return None when inactive for zero idle HUD overhead"
+    );
+
+    let notified_brightness = mgr.deliver_event(
+        "osd.brightness",
+        json!({ "label": "Brightness", "percent": 72, "timeout_ms": 200 }),
+    );
+    assert!(
+        notified_brightness.iter().any(|id| id == "kylver.osd"),
+        "kylver.osd must subscribe to osd.brightness"
+    );
+    let osd_hud = mgr
+        .render_hud("kylver.osd", overlay_ctx)
+        .expect("kylver.osd must render HUD pill after osd.brightness event");
+    assert_not_error_badge("kylver.osd", &osd_hud);
+    let osd_texts = texts_in(&osd_hud);
+    assert!(
+        osd_texts.contains(&"Brightness") && osd_texts.contains(&"72%"),
+        "expected Brightness 72% OSD pill, got {osd_texts:?}"
+    );
+
+    // Auto-dismiss timer hides OSD pill cleanly.
+    let fired = mgr.tick_timers(Instant::now() + Duration::from_millis(500));
+    assert!(
+        fired.iter().any(|id| id == "kylver.osd"),
+        "expected OSD dismiss timer to fire"
+    );
+    assert!(
+        mgr.render_hud("kylver.osd", overlay_ctx).is_none(),
+        "OSD pill should hide after dismiss timer fires"
+    );
+
+    // Reactive PipeWire volume change also triggers the OSD pill.
+    let updated_pw = host.lock_state().pipewire_snapshot();
+    let notified_pw = mgr.deliver_event("pipewire.changed", updated_pw);
+    assert!(notified_pw.iter().any(|id| id == "kylver.osd"));
+    let vol_hud = mgr
+        .render_hud("kylver.osd", overlay_ctx)
+        .expect("kylver.osd must render volume HUD pill after pipewire.changed");
+    assert_not_error_badge("kylver.osd", &vol_hud);
+}
+
+fn assert_all_active(mgr: &ExtensionManager) {
+    for id in BUNDLED_EXTENSION_IDS {
+        assert_eq!(
+            mgr.extension_status(id),
+            Some(&ExtensionStatus::Active),
+            "extension '{id}' entered non-Active status"
+        );
+        let diag = mgr.diagnostics(id).expect("extension diagnostics");
+        assert_eq!(
+            diag.errors, 0,
+            "extension '{id}' recorded runtime errors: {diag:?}"
+        );
+    }
+}
+
+#[test]
+fn all_22_bundled_extensions_idle_timer_hygiene_and_destroy_lifecycle() {
+    let bridge = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = bundled_manager(bridge.clone());
+    let load_errors = mgr.discover_and_load();
+    assert!(
+        load_errors.is_empty(),
+        "expected zero load errors across all 22 bundled extensions: {load_errors:?}"
+    );
+    assert_eq!(BUNDLED_EXTENSION_IDS.len(), 22);
+
+    assert_idle_surfaces(&mut mgr);
+    assert_idle_timer_budget(&mut mgr);
+    disable_all_and_check_timers(&mut mgr);
+}
+
+fn assert_idle_surfaces(mgr: &mut ExtensionManager) {
+    let mon_closed = default_test_monitor_ctx(false);
+    let overlay_ctx = OverlayCtx {
+        monitor_name: "DP-1".to_owned(),
+        ..OverlayCtx::default()
+    };
+
+    // Render all bar/hud surfaces in idle state and assert zero error badges + deterministic node counts.
+    for id in BUNDLED_EXTENSION_IDS {
+        let manifest = mgr.extension_manifest(id).expect("manifest").clone();
+        if manifest.has_kind(ExtensionKind::Bar)
+            && let Some(node1) = mgr.render_bar(id, &mon_closed)
+        {
+            assert_not_error_badge(id, &node1);
+            let node2 = mgr
+                .render_bar(id, &mon_closed)
+                .expect("deterministic bar rerender");
+            assert_not_error_badge(id, &node2);
+            assert_eq!(
+                count_nodes(&node1),
+                count_nodes(&node2),
+                "bar node count for '{id}' must be deterministic"
+            );
+        }
+        if manifest.has_kind(ExtensionKind::Hud) {
+            assert!(
+                mgr.render_hud(id, &overlay_ctx).is_none(),
+                "HUD extension '{id}' must stay hidden when idle"
+            );
+        }
+    }
+}
+
+fn assert_idle_timer_budget(mgr: &mut ExtensionManager) {
+    // Idle timer hygiene budget: across ALL 22 bundled extensions with panels/modals closed,
+    // at most 1 background timer may fire (ONLY `kylver.clock`).
+    let mut fired_idle = mgr.tick_timers(Instant::now() + Duration::from_secs(120));
+    fired_idle.sort();
+    fired_idle.dedup();
+    assert!(
+        fired_idle.len() <= 1,
+        "idle background timers across all 22 extensions must be <= 1 (kylver.clock only), fired: {fired_idle:?}"
+    );
+    for ext_id in &fired_idle {
+        assert_eq!(
+            ext_id, "kylver.clock",
+            "only kylver.clock may maintain an idle background timer, got: {fired_idle:?}"
+        );
+    }
+}
+
+fn disable_all_and_check_timers(mgr: &mut ExtensionManager) {
+    // Verify zero runtime errors and clean destroy lifecycle across all 22 extensions.
+    for id in BUNDLED_EXTENSION_IDS {
+        let diag = mgr.diagnostics(id).expect("extension diagnostics");
+        assert_eq!(diag.errors, 0, "extension '{id}' recorded errors: {diag:?}");
+        mgr.set_enabled(id, false)
+            .unwrap_or_else(|e| panic!("clean destroy of '{id}' failed: {e}"));
+        assert_eq!(mgr.extension_status(id), Some(&ExtensionStatus::Disabled));
+    }
+
+    // After disabling all 22 extensions, ZERO timers may remain scheduled.
+    let fired_after_destroy = mgr.tick_timers(Instant::now() + Duration::from_secs(300));
+    assert!(
+        fired_after_destroy.is_empty(),
+        "no timers may survive extension destroy, got: {fired_after_destroy:?}"
+    );
+}

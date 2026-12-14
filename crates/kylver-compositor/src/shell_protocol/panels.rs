@@ -1,0 +1,229 @@
+//! Panel records, stacking order and focus queries.
+
+use std::os::fd::OwnedFd;
+
+use kylver_core::OutputId;
+use kylver_gpu::PanelId;
+use kylver_protocol::{
+    ipc::PanelSummary,
+    shm_ring::{FrameCommitMeta, PanelGlassSpec, RingLayout, ShmRingReader},
+    wayland::server::{
+        kylver_shell_manager_v1::{Edge, KeyboardInteractivity, PanelLayer, PanelRole},
+        kylver_shell_panel_v1::KylverShellPanelV1,
+    },
+};
+use smithay::reexports::wayland_server::{backend::ClientId, protocol::wl_surface::WlSurface};
+
+use super::ShellProtocolState;
+
+/// Logical output-local bounding rectangle of an out-of-process `kylver-shell` panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PanelGeometry {
+    /// Logical X offset relative to the output origin.
+    pub x: i32,
+    /// Logical Y offset relative to the output origin.
+    pub y: i32,
+    /// Logical panel width in pixels.
+    pub width: u32,
+    /// Logical panel height in pixels.
+    pub height: u32,
+}
+
+impl PanelGeometry {
+    /// Returns `true` if logical point `(px, py)` falls inside this panel's non-empty bounds.
+    #[must_use]
+    pub fn contains(&self, px: f64, py: f64) -> bool {
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let x0 = f64::from(self.x);
+        let y0 = f64::from(self.y);
+        let x1 = x0 + f64::from(self.width);
+        let y1 = y0 + f64::from(self.height);
+        px >= x0 && py >= y0 && px < x1 && py < y1
+    }
+}
+
+/// Server-side state tracked for a single `kylver_shell_panel_v1` surface.
+pub struct ShellPanelRecord {
+    /// Compositor-assigned numeric panel identifier (also used as `MemfdPanelHost` key).
+    pub id: PanelId,
+    /// Stable symbolic panel identifier declared by `kylver-shell` (e.g. `"bar:DP-1"`).
+    pub panel_key: String,
+    /// Wayland surface receiving native seat pointer/keyboard/touch events.
+    pub surface: WlSurface,
+    /// Protocol resource handle for emitting `configure`, `frame_done`, and `closed`.
+    pub resource: KylverShellPanelV1,
+    /// Owning trusted Wayland client ID.
+    pub client_id: ClientId,
+    /// Semantic desktop chrome role (`Bar`, `Launcher`, `Panel`, `Modal`, `Hud`, `Notification`).
+    pub role: PanelRole,
+    /// Compositor Z-order layer (`Background`..`Overlay`).
+    pub layer: PanelLayer,
+    /// Pinned compositor output identifier (`None` for unpinned panels such as launchers/modals
+    /// that track the focused output).
+    pub output_id: Option<OutputId>,
+    /// Target output connector name, if known.
+    pub output_name: Option<String>,
+    /// Logical output-local geometry set via `set_geometry`.
+    pub geometry: PanelGeometry,
+    /// Reserved output edge set via `set_exclusive_zone`.
+    pub exclusive_edge: Edge,
+    /// Reserved edge thickness in logical pixels.
+    pub exclusive_size: i32,
+    /// Keyboard focus policy (`None`, `OnDemand`, `Exclusive`).
+    pub keyboard_interactivity: KeyboardInteractivity,
+    /// Whether the panel is currently visible and eligible for compositing & input.
+    pub visible: bool,
+    /// Validated ring layout of the currently attached `memfd` ring, if any.
+    pub ring_layout: Option<RingLayout>,
+    /// Duplicated `memfd` handle + byte length retained so `MemfdPanelHost` can cleanly fall back
+    /// from DMA-BUF to `Offscreen` pixel rendering and re-attach rings at runtime.
+    pub ring_fd: Option<(OwnedFd, usize)>,
+    /// Newly attached `ShmRingReader` awaiting handoff to `MemfdPanelHost`.
+    pub pending_ring: Option<ShmRingReader>,
+    /// Latest `commit_frame` awaiting consumption by `MemfdPanelHost` in GPU-backed backends.
+    pub pending_commit: Option<FrameCommitMeta>,
+    /// Superseded unconsumed commits whose incremental dirty `R8` glyph atlas rows still reside in
+    /// untouched ring slots and must be synced into `MemfdPanelHost`'s `MirrorAtlas` ahead of
+    /// [`Self::pending_commit`].
+    pub superseded_atlas_commits: Vec<FrameCommitMeta>,
+    /// Frosted-glass backdrop blur and opacity metadata from the latest commit.
+    pub last_glass: PanelGlassSpec,
+    /// Whether the panel requested another animation frame on its latest commit.
+    pub wants_next_frame: bool,
+    /// Sequence number of the last acknowledged frame.
+    pub last_frame_seq: Option<u32>,
+}
+
+impl ShellPanelRecord {
+    /// Builds a serializable [`PanelSummary`] for `CompositorSnapshot` and `kylverctl shell list`.
+    #[must_use]
+    pub fn to_summary(&self) -> PanelSummary {
+        PanelSummary {
+            panel_id: self.panel_key.clone(),
+            role: panel_role_name(self.role).to_owned(),
+            layer: panel_layer_name(self.layer).to_owned(),
+            output_name: self.output_name.clone(),
+            visible: self.visible,
+            width: self.geometry.width,
+            height: self.geometry.height,
+        }
+    }
+
+    /// Re-opens a fresh [`ShmRingReader`] from the retained `memfd` descriptor (used when
+    /// `MemfdPanelHost` switches to `Offscreen` RGBA8 fallback after a runtime DMA-BUF import
+    /// failure).
+    #[must_use]
+    pub fn reopen_ring_reader(&self) -> Option<ShmRingReader> {
+        let (fd, byte_size) = self.ring_fd.as_ref()?;
+        let cloned = fd.try_clone().ok()?;
+        ShmRingReader::from_fd(cloned, *byte_size).ok()
+    }
+}
+
+impl ShellProtocolState {
+    /// Returns `true` if any visible panel has role [`PanelRole::Launcher`] or holds exclusive
+    /// keyboard interactivity (used to keep the software pointer cursor visible on TTY DRM).
+    #[must_use]
+    pub fn has_visible_overlay_or_launcher(&self) -> bool {
+        self.panels.values().any(|panel| {
+            panel.visible
+                && (panel.role == PanelRole::Launcher
+                    || panel.keyboard_interactivity == KeyboardInteractivity::Exclusive)
+        })
+    }
+
+    /// Returns `true` if the interactive screen/video capture overlay (`capture-overlay`) is
+    /// currently visible.
+    #[must_use]
+    pub fn is_capture_overlay_visible(&self) -> bool {
+        self.panels.values().any(|panel| {
+            panel.visible && panel.panel_key == crate::capture::CAPTURE_OVERLAY_PANEL_KEY
+        })
+    }
+
+    /// Returns the topmost visible panel requesting [`KeyboardInteractivity::Exclusive`], if any.
+    #[must_use]
+    pub fn exclusive_keyboard_surface(&self) -> Option<WlSurface> {
+        self.panels
+            .values()
+            .filter(|panel| {
+                panel.visible && panel.keyboard_interactivity == KeyboardInteractivity::Exclusive
+            })
+            .max_by_key(|panel| panel_stacking_key(panel))
+            .map(|panel| panel.surface.clone())
+    }
+
+    /// Returns visible panels ordered front-to-back (highest [`PanelLayer`] first, capture UI
+    /// above regular panels within the same layer, then newest [`PanelId`] first).
+    #[must_use]
+    pub fn visible_panels_front_to_back(&self) -> Vec<&ShellPanelRecord> {
+        let mut list: Vec<&ShellPanelRecord> =
+            self.panels.values().filter(|panel| panel.visible).collect();
+        list.sort_by_key(|panel| panel_stacking_key(panel));
+        list.reverse();
+        list
+    }
+
+    /// Finds the panel owning `surface`, if any.
+    #[must_use]
+    pub fn panel_for_surface(&self, surface: &WlSurface) -> Option<&ShellPanelRecord> {
+        self.panels.values().find(|panel| panel.surface == *surface)
+    }
+}
+
+/// Numeric Z-order rank for [`PanelLayer`] (higher renders and hit-tests in front).
+#[must_use]
+pub const fn panel_layer_rank(layer: PanelLayer) -> u8 {
+    layer_metadata(layer).0
+}
+
+const fn layer_metadata(layer: PanelLayer) -> (u8, &'static str) {
+    match layer {
+        PanelLayer::Background => (0, "background"),
+        PanelLayer::Bottom => (1, "bottom"),
+        PanelLayer::Bar => (2, "bar"),
+        PanelLayer::Overlay => (4, "overlay"),
+        _ => (3, "top"),
+    }
+}
+
+/// Deterministic Z-order and exclusive keyboard focus key for a shell panel (higher sorts in
+/// front).
+///
+/// Within the same [`PanelLayer`], capture UI (`capture-overlay`, then `capture-hud`) always
+/// stacks strictly above regular shell panels (such as `launcher`, `luau-modal`, or
+/// `notification-toast`) regardless of creation order (`PanelId`). This guarantees that opening
+/// screenshot/video capture while the Start Menu, a bar popup, or a modal is visible renders
+/// `capture-overlay` on top and routes pointer hit-testing and exclusive keyboard focus cleanly
+/// to `capture-overlay`.
+#[must_use]
+fn panel_stacking_key(panel: &ShellPanelRecord) -> (u8, u8, PanelId) {
+    let capture_tier = match panel.panel_key.as_str() {
+        crate::capture::CAPTURE_OVERLAY_PANEL_KEY => 2,
+        crate::capture::CAPTURE_HUD_PANEL_KEY => 1,
+        _ => 0,
+    };
+    (panel_layer_rank(panel.layer), capture_tier, panel.id)
+}
+
+/// Wire string name for [`PanelRole`] used in [`PanelSummary`].
+#[must_use]
+pub const fn panel_role_name(role: PanelRole) -> &'static str {
+    match role {
+        PanelRole::Bar => "bar",
+        PanelRole::Launcher => "launcher",
+        PanelRole::Panel => "panel",
+        PanelRole::Modal => "modal",
+        PanelRole::Hud => "hud",
+        PanelRole::Notification => "notification",
+        _ => "panel",
+    }
+}
+
+/// Wire string name for [`PanelLayer`] used in [`PanelSummary`].
+#[must_use]
+pub const fn panel_layer_name(layer: PanelLayer) -> &'static str {
+    layer_metadata(layer).1
+}

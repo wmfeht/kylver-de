@@ -1,0 +1,309 @@
+use super::*;
+use kylver_luau::NoopHostBridge;
+use kylver_services::{ServicePaths, ShellConfig};
+use std::os::unix::net::UnixListener;
+use tempfile::TempDir;
+
+#[test]
+fn settings_shell_commands_cover_all_ten_contract_actions_and_persist_shell_toml() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ext_mgr = load_extensions(&tmp);
+    let hub = ServiceHub::with_paths(ServicePaths::in_dir(tmp.path()));
+    let (mut host, records) = settings_host(&hub, &ext_mgr);
+    let dispatch = |host: &mut HostRuntime<MockHostTransport>,
+                    seq: u32,
+                    action: &str,
+                    args: &[&str]|
+     -> (bool, serde_json::Value) {
+        let args_json = serde_json::to_string(&args).expect("serialize args");
+        host.wayland.push_event(WaylandEvent::ShellCommand {
+            seq,
+            target: "settings".to_owned(),
+            action: action.to_owned(),
+            args_json,
+        });
+        host.process_wayland_events();
+        let replies = records.lock().expect("records lock");
+        let last = replies.shell_replies.last().expect("shell reply");
+        assert_eq!(last.0, seq);
+        (
+            last.1,
+            serde_json::from_str(&last.2).expect("valid JSON reply"),
+        )
+    };
+    check_extensions(&mut host, &dispatch, &tmp);
+    check_enable_reload(&mut host, &dispatch, &ext_mgr, &tmp);
+    check_services(&mut host, &dispatch);
+    focus_settings(&mut host, &tmp);
+}
+
+fn load_extensions(tmp: &TempDir) -> Arc<Mutex<ExtensionManager>> {
+    let ext_root = tmp.path().join("extensions");
+
+    // 1. Healthy bar widget extension with settings_schema + on_config_changed hook.
+    let good_dir = ext_root.join("good-clock");
+    std::fs::create_dir_all(&good_dir).expect("mkdir good");
+    std::fs::write(
+        good_dir.join("manifest.toml"),
+        r#"
+id = "test.clock"
+name = "Test Clock"
+version = "1.2.3"
+description = "Clock widget"
+kinds = ["bar"]
+
+[defaults]
+format = "24h"
+show_seconds = false
+
+[[settings_schema]]
+key = "format"
+label = "Time format"
+type = "enum"
+options = [
+  { value = "24h", label = "24-hour" },
+  { value = "12h", label = "12-hour" },
+]
+"#,
+    )
+    .expect("write good manifest");
+    std::fs::write(
+        good_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.init()
+    return { format = "24h", updates = 0 }
+end
+function M.on_config_changed(state, cfg)
+    state.format = cfg.format or state.format
+    state.updates = state.updates + 1
+end
+function M.render_bar(state, _ctx)
+    return ui.text(state.format)
+end
+return M
+"#,
+    )
+    .expect("write good script");
+
+    // 2. Broken extension isolated into Error status.
+    let bad_dir = ext_root.join("broken-ext");
+    std::fs::create_dir_all(&bad_dir).expect("mkdir bad");
+    std::fs::write(
+        bad_dir.join("manifest.toml"),
+        r#"
+id = "test.broken"
+name = "Broken Ext"
+version = "0.0.1"
+kinds = ["service"]
+"#,
+    )
+    .expect("write bad manifest");
+    std::fs::write(bad_dir.join("init.luau"), "syntax error !!!").expect("write bad script");
+
+    let mut mgr =
+        ExtensionManager::with_dirs(Arc::new(NoopHostBridge), Some(ext_root.clone()), None);
+    let _ = mgr.discover_and_load();
+    Arc::new(Mutex::new(mgr))
+}
+
+fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (TestHost, Records) {
+    let snap = Arc::new(hub.snapshot());
+    let slices = snap.slices;
+    let idle_daemon = IdleDaemon::new(&snap.config.idle, PathBuf::from("/tmp/stay-awake"));
+    let (transport, records) = MockHostTransport::new();
+    let host = HostRuntime {
+        hub: hub.clone(),
+        wayland: transport,
+        dispatcher: ShellDispatcher::noop(),
+        sync_reply_tx: None,
+        bar_factory: None,
+        cutouts: DisplayCutouts::empty(),
+        bar_anchors: Arc::new(BarAnchorRegistry::new()),
+        popups: Arc::new(Mutex::new(PopupCoordinator::new())),
+        active_modal: ActiveModalState::new(),
+        extensions: Some(Arc::clone(ext_mgr)),
+        tooltips: Arc::new(TooltipManager::new()),
+        idle_daemon,
+        launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
+        outputs: BTreeMap::new(),
+        panels: BTreeMap::new(),
+        latest_snapshot: snap,
+        last_slices: slices,
+        last_activity_snapshot: None,
+        last_app_catalog: None,
+        activity_pipewire_ready: true,
+        activity_media_ready: true,
+        activity_tray_ready: true,
+        bar_hidden: false,
+        held_repeat: None,
+        hovered_panel_id: None,
+        hovered_panel_surface: None,
+        tooltip_source_panel_id: None,
+        focused_keyboard_panel: None,
+        focused_ime_panel: None,
+        should_quit: false,
+        session_quit_requested: false,
+        settings_socket_override: None,
+        settings_bin_override: None,
+        launched_desktop_apps: None,
+    };
+
+    (host, records)
+}
+
+type Dispatch<'a> = dyn Fn(&mut TestHost, u32, &str, &[&str]) -> (bool, serde_json::Value) + 'a;
+fn check_extensions(host: &mut TestHost, dispatch: &Dispatch<'_>, tmp: &tempfile::TempDir) {
+    // 1. list-extensions
+    let (ok, list) = dispatch(host, 1, "list-extensions", &[]);
+    assert!(ok);
+    let arr = list.as_array().expect("extensions array");
+    assert_eq!(arr.len(), 2);
+    let clock = arr
+        .iter()
+        .find(|e| e["id"] == "test.clock")
+        .expect("test.clock entry");
+    assert_eq!(clock["name"], "Test Clock");
+    assert_eq!(clock["version"], "1.2.3");
+    assert_eq!(clock["description"], "Clock widget");
+    assert_eq!(clock["is_bar_widget"], true);
+    assert_eq!(clock["source"], "bundled");
+    assert_eq!(clock["entry_file"], "init.luau");
+    assert_eq!(clock["enabled"], true);
+    assert_eq!(clock["status"], "active");
+    assert_eq!(clock["error_message"], serde_json::Value::Null);
+    assert_eq!(clock["schema"].as_array().expect("schema").len(), 1);
+    assert_eq!(clock["values"]["format"], "24h");
+
+    let broken = arr
+        .iter()
+        .find(|e| e["id"] == "test.broken")
+        .expect("test.broken entry");
+    assert_eq!(broken["status"], "error");
+    assert!(broken["error_message"].as_str().is_some());
+
+    // 2. update-extension-setting -> persists to shell.toml + calls on_config_changed
+    let (ok, upd) = dispatch(
+        host,
+        2,
+        "update-extension-setting",
+        &["test.clock", "format", "\"12h\""],
+    );
+    assert!(ok, "update-extension-setting failed: {upd}");
+    assert_eq!(upd, serde_json::json!({ "ok": true }));
+    let saved_cfg = ShellConfig::load_from_path(&tmp.path().join("config/shell.toml"))
+        .expect("load shell.toml");
+    assert_eq!(
+        saved_cfg.extensions.extension_settings_json("test.clock")["format"],
+        "12h"
+    );
+    let (ok, list_after) = dispatch(host, 3, "list-extensions", &[]);
+    assert!(ok);
+    let updated_clock = list_after
+        .as_array()
+        .expect("arr")
+        .iter()
+        .find(|e| e["id"] == "test.clock")
+        .expect("test.clock");
+    assert_eq!(updated_clock["values"]["format"], "12h");
+}
+
+fn check_enable_reload(
+    host: &mut TestHost,
+    dispatch: &Dispatch<'_>,
+    ext_mgr: &Mutex<ExtensionManager>,
+    tmp: &tempfile::TempDir,
+) {
+    // 3. set-extension-enabled -> persists disabled in shell.toml + calls set_enabled
+    let (ok, dis) = dispatch(host, 4, "set-extension-enabled", &["test.clock", "false"]);
+    assert!(ok);
+    assert_eq!(dis, serde_json::json!({ "ok": true }));
+    let saved_cfg = ShellConfig::load_from_path(&tmp.path().join("config/shell.toml"))
+        .expect("load shell.toml");
+    assert!(saved_cfg.extensions.is_disabled("test.clock"));
+    assert!(matches!(
+        ext_mgr.lock().expect("lock").extension_status("test.clock"),
+        Some(ExtensionStatus::Disabled)
+    ));
+
+    let (ok, en) = dispatch(host, 5, "set-extension-enabled", &["test.clock", "true"]);
+    assert!(ok);
+    assert_eq!(en, serde_json::json!({ "ok": true }));
+    assert!(matches!(
+        ext_mgr.lock().expect("lock").extension_status("test.clock"),
+        Some(ExtensionStatus::Active)
+    ));
+
+    // 4. reload-extension
+    let (ok, rel) = dispatch(host, 6, "reload-extension", &["test.clock"]);
+    assert!(ok);
+    assert_eq!(rel, serde_json::json!({ "ok": true }));
+}
+
+fn check_services(host: &mut TestHost, dispatch: &Dispatch<'_>) {
+    // 5. notifications-status + 6. set-dnd + 7. send-test-notification
+    let (ok, nstat) = dispatch(host, 7, "notifications-status", &[]);
+    assert!(ok);
+    assert_eq!(nstat["dbus_owned"], false);
+    assert_eq!(nstat["dnd"], false);
+    assert!(nstat["muted_apps"].is_array());
+
+    let (ok, dnd_on) = dispatch(host, 8, "set-dnd", &["true"]);
+    assert!(ok);
+    assert_eq!(dnd_on, serde_json::json!({ "ok": true, "dnd": true }));
+
+    let (ok, nstat2) = dispatch(host, 9, "notifications-status", &[]);
+    assert!(ok);
+    assert_eq!(nstat2["dnd"], true);
+
+    let (ok, test_notif) = dispatch(host, 10, "send-test-notification", &[]);
+    assert!(ok);
+    assert!(test_notif["id"].as_u64().is_some_and(|id| id > 0));
+
+    // 8. idle-status + 9. set-stay-awake
+    let (ok, istat) = dispatch(host, 11, "idle-status", &[]);
+    assert!(ok);
+    assert_eq!(
+        istat,
+        serde_json::json!({ "stay_awake": false, "active_inhibitors": 0 })
+    );
+
+    let (ok, awake) = dispatch(host, 12, "set-stay-awake", &["true"]);
+    assert!(ok);
+    assert_eq!(awake, serde_json::json!({ "ok": true, "stay_awake": true }));
+
+    let (ok, istat2) = dispatch(host, 13, "idle-status", &[]);
+    assert!(ok);
+    assert_eq!(istat2["stay_awake"], true);
+
+    // 10. bar-state
+    let (ok, bstat) = dispatch(host, 14, "bar-state", &[]);
+    assert!(ok);
+    assert_eq!(bstat, serde_json::json!({ "hidden": false }));
+
+    host.handle_bar_command("hide");
+    let (ok, bstat2) = dispatch(host, 15, "bar-state", &[]);
+    assert!(ok);
+    assert_eq!(bstat2, serde_json::json!({ "hidden": true }));
+}
+
+fn focus_settings(host: &mut TestHost, tmp: &tempfile::TempDir) {
+    // Bonus: ShellAction::OpenSettings focuses a running settings instance over Unix socket.
+    let sock_path = tmp.path().join("kylver-settings.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind mock settings sock");
+    let receiver = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read line");
+        let _ = stream.write_all(b"{\"ok\":true}\n");
+        line
+    });
+    host.settings_socket_override = Some(sock_path);
+    host.handle_action(ShellAction::OpenSettings(Some("bar".to_owned())));
+    let line = receiver.join().expect("receiver finished");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(line.trim()).expect("json"),
+        serde_json::json!({ "op": "focus", "page": "bar" })
+    );
+}

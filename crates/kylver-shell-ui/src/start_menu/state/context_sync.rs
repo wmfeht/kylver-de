@@ -1,0 +1,228 @@
+//! Apply changed shell slices in order, then rebuild the view once.
+
+use kylver_kit::fonts::{ShellFonts, shell_fonts};
+use kylver_services::launcher::{LauncherSnapshot, OpenWindowEntry};
+use kylver_services::{BarPosition, LauncherConfig, ServiceSlice, ShellSnapshot};
+use kylver_shell_core::SurfaceContext;
+use rune::Tx;
+
+use super::{StartMenuState, augment_menu_tree};
+
+struct Changes {
+    redraw: bool,
+    dismiss_menu: bool,
+}
+
+impl StartMenuState {
+    /// Configures explicit [`ShellFonts`] used when resolving `(sans, mono)` font stacks for Rune
+    /// instead of probing host fonts (useful for deterministic headless tests).
+    #[must_use]
+    pub fn with_shell_fonts(mut self, fonts: ShellFonts) -> Self {
+        self.shell_fonts = Some(fonts);
+        self
+    }
+
+    /// Replaces the optional explicit [`ShellFonts`] used when syncing Rune font families.
+    pub fn set_shell_fonts(&mut self, fonts: Option<ShellFonts>) {
+        self.shell_fonts = fonts;
+    }
+
+    /// Returns the resolved CSS `(sans, mono)` font family lists for [`Self::look`], preserving
+    /// any registered Nerd Font fallback.
+    #[must_use]
+    pub fn resolved_font_families(&self) -> (String, String) {
+        match &self.shell_fonts {
+            Some(fonts) => fonts.families_for_look(&self.look.families),
+            None => shell_fonts().families_for_look(&self.look.families),
+        }
+    }
+
+    /// Applies the active `(sans, mono)` typography families from [`Self::look`] onto Rune via
+    /// [`Tx::set_font_families`].
+    pub fn sync_font_families(&self, tx: &mut Tx) {
+        let (sans, mono) = self.resolved_font_families();
+        tx.set_font_families(sans, mono);
+    }
+
+    /// Creates a [`StartMenuState`] initialized directly from a reactive [`ShellSnapshot`].
+    #[must_use]
+    pub fn from_snapshot(snapshot: &ShellSnapshot) -> Self {
+        let look = crate::look_from_snapshot(snapshot);
+        let mut state = Self::new(
+            look,
+            snapshot.launcher.clone(),
+            snapshot.config.launcher.clone(),
+        );
+        state.active_theme_name = active_theme_slug_from_snapshot(snapshot);
+        state.bar_top_inset = compute_bar_top_inset(snapshot);
+        state.last_slices = Some(snapshot.slices);
+        state.rebuild_tree_rows();
+        state
+    }
+
+    /// Synchronizes theme, launcher config, apps, open windows, recent files, pins, and visibility
+    /// from an updated [`SurfaceContext`]. Returns `true` when state changed and requires redraw.
+    pub fn apply_context(&mut self, ctx: &SurfaceContext) -> bool {
+        self.apply_context_with_tx(ctx, None)
+    }
+
+    /// Synchronizes theme, launcher config, apps, open windows, recent files, pins, visibility,
+    /// and Rune typography font families from an updated [`SurfaceContext`]. Returns `true` when
+    /// state changed and requires redraw.
+    pub fn apply_context_with_tx(&mut self, ctx: &SurfaceContext, tx: Option<&mut Tx>) -> bool {
+        let mut changes = Changes {
+            redraw: self.visible != ctx.visible,
+            dismiss_menu: self.visible && !ctx.visible,
+        };
+        self.visible = ctx.visible;
+        let snap = &ctx.snapshot;
+        let prev = self.last_slices;
+
+        let theme_changed =
+            prev.is_none_or(|p| snap.slices.any_changed(&p, &[ServiceSlice::Theme]));
+        let config_changed =
+            prev.is_none_or(|p| snap.slices.any_changed(&p, &[ServiceSlice::Config]));
+        let launcher_changed = prev.is_none_or(|p| {
+            snap.slices
+                .any_changed(&p, &[ServiceSlice::Launcher, ServiceSlice::Compositor])
+        });
+
+        self.last_slices = Some(snap.slices);
+
+        let prev_top_inset = self.effective_top_inset();
+
+        if theme_changed || config_changed {
+            changes.redraw |= self.sync_appearance(snap, prev.is_none(), tx);
+            changes.redraw |= theme_changed;
+        }
+        if config_changed {
+            self.sync_config(snap, &mut changes);
+        }
+        changes.dismiss_menu |= (self.effective_top_inset() - prev_top_inset).abs() > f32::EPSILON;
+        if launcher_changed {
+            self.sync_launcher(snap, &mut changes);
+        }
+        if changes.dismiss_menu {
+            self.close_context_menu();
+        }
+        if changes.redraw {
+            self.rebuild_after_sync();
+        }
+        changes.redraw
+    }
+
+    fn sync_appearance(
+        &mut self,
+        snap: &ShellSnapshot,
+        initial: bool,
+        tx: Option<&mut Tx>,
+    ) -> bool {
+        let next_look = crate::look_from_snapshot(snap);
+        let sync_fonts = initial || self.look.families != next_look.families;
+        let mut changed = next_look.scrollbar_hover_width != self.look.scrollbar_hover_width
+            || next_look.decoration != self.look.decoration;
+        self.look = next_look;
+        self.active_theme_name = active_theme_slug_from_snapshot(snap);
+        let next_top_inset = compute_bar_top_inset(snap);
+        if (self.bar_top_inset - next_top_inset).abs() > f32::EPSILON {
+            self.bar_top_inset = next_top_inset;
+            changed = true;
+        }
+        if let Some(tx) = tx.filter(|_| sync_fonts) {
+            self.sync_font_families(tx);
+            changed = true;
+        }
+        changed
+    }
+
+    fn sync_config(&mut self, snap: &ShellSnapshot, changes: &mut Changes) {
+        let next = snap.config.launcher.clone().normalized();
+        if self.config != next {
+            changes.dismiss_menu |= self.layout_changed(&next);
+            self.config = next;
+            changes.redraw = true;
+        }
+    }
+
+    fn layout_changed(&self, next: &LauncherConfig) -> bool {
+        let recent_resized = self.recent_expanded && self.config.max_recent != next.max_recent;
+        self.config.layout != next.layout
+            || self.config.pinned_layout != next.pinned_layout
+            || self.config.show_open_windows != next.show_open_windows
+            || recent_resized
+    }
+
+    fn sync_launcher(&mut self, snap: &ShellSnapshot, changes: &mut Changes) {
+        let next = launcher_from_snapshot(snap);
+        if self.launcher != next {
+            changes.dismiss_menu |= self.context_target_shifted(&next);
+            self.launcher = next;
+            changes.redraw = true;
+        }
+    }
+
+    fn rebuild_after_sync(&mut self) {
+        let prev_search_rows =
+            (self.is_searching() && self.context_menu.is_some()).then(|| self.search_rows.clone());
+        if self.menu_folder != "root" && self.launcher.menu_tree.get(&self.menu_folder).is_none() {
+            self.menu_folder = "root".to_owned();
+            self.menu_stack.clear();
+            self.context_menu = None;
+        }
+        self.rebuild_all();
+        if prev_search_rows.is_some_and(|prev| prev != self.search_rows) {
+            self.context_menu = None;
+        }
+    }
+
+    /// Returns the effective top padding inset in logical pixels applied above the launcher panel,
+    /// honoring `config.top_inset_auto` vs `config.top_inset_px`.
+    #[must_use]
+    pub const fn effective_top_inset(&self) -> f32 {
+        if self.config.top_inset_auto {
+            self.bar_top_inset
+        } else {
+            self.config.top_inset_px
+        }
+    }
+}
+
+fn launcher_from_snapshot(snap: &ShellSnapshot) -> LauncherSnapshot {
+    let mut next_launcher = snap.launcher.clone();
+    // Ensure open_windows always mirrors the live compositor snapshot even when a caller
+    // constructed a synthetic snapshot manually.
+    let visible_windows = snap.compositor.visible_windows();
+    if next_launcher.open_windows.is_empty() && !visible_windows.is_empty() {
+        next_launcher.open_windows = visible_windows
+            .into_iter()
+            .map(OpenWindowEntry::from)
+            .collect();
+    }
+    augment_menu_tree(&mut next_launcher.menu_tree);
+    next_launcher
+}
+
+/// Computes the automatic top inset for the launcher from a top-docked status bar (`0.0` when
+/// the bar is positioned on any other edge).
+fn compute_bar_top_inset(snapshot: &ShellSnapshot) -> f32 {
+    if snapshot.config.bar.position != BarPosition::Top {
+        return 0.0;
+    }
+    let thickness = (snapshot.theme.tokens.space.bar_height * snapshot.config.bar.bar_height_scale)
+        .clamp(24.0, 96.0);
+    let floating_y = if snapshot.config.bar.floating {
+        snapshot.config.bar.floating_margin_y.max(0.0)
+    } else {
+        0.0
+    };
+    thickness + floating_y
+}
+
+fn active_theme_slug_from_snapshot(snap: &ShellSnapshot) -> String {
+    let preset = snap.theme.active_preset.trim();
+    if !preset.is_empty() {
+        preset.to_owned()
+    } else {
+        snap.theme.tokens.name.clone()
+    }
+}

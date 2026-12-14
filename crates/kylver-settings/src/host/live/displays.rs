@@ -1,0 +1,242 @@
+use crate::host::{
+    DisplaysSnapshot, HostResult, KylverSettingsHost, LiveSettingsHost, NightLightSettings,
+    build_night_light_commands, order_display_layout_commands,
+};
+use kylver_protocol::ipc::{
+    ControlRequest, ControlResponse, MonitorCommand, NightLightCommand, NightLightSnapshot,
+    OutputSummary,
+};
+use kylver_services::{
+    BacklightStatus, BrightnessBackend, DisplayBrightnessInfo, read_backlight_status,
+};
+use std::collections::BTreeMap;
+use std::fs;
+
+use crate::host::display::MAX_NIGHT_LIGHT_TRANSITION_MINS;
+
+pub(in crate::host) fn load_displays(host: &LiveSettingsHost) -> DisplaysSnapshot {
+    let outputs = load_outputs(host);
+    let night_light = load_night_light(host);
+    let (backlight, ddc_brightness) = brightness(host);
+    DisplaysSnapshot {
+        outputs,
+        night_light,
+        backlight,
+        ddc_brightness,
+    }
+}
+
+pub(in crate::host) fn apply_monitor_command(
+    host: &LiveSettingsHost,
+    command: MonitorCommand,
+) -> HostResult<OutputSummary> {
+    match host.send_ipc(&ControlRequest::Monitor { command })? {
+        ControlResponse::Ok {
+            data: Some(val), ..
+        } => serde_json::from_value::<OutputSummary>(val)
+            .map_err(|err| format!("Invalid monitor summary payload: {err}")),
+        ControlResponse::Ok { data: None, .. } => {
+            Err("Compositor returned no monitor summary payload".to_owned())
+        }
+        ControlResponse::Err { message } => Err(message),
+    }
+}
+
+pub(in crate::host) fn save_display_layout(
+    host: &LiveSettingsHost,
+    outputs: &[OutputSummary],
+) -> HostResult {
+    let commands = order_display_layout_commands(outputs)?;
+    for cmd in commands {
+        let _ = host.apply_monitor_command(cmd)?;
+    }
+    Ok(())
+}
+
+pub(in crate::host) fn set_backlight_percent(
+    host: &LiveSettingsHost,
+    percent: u32,
+) -> HostResult<BacklightStatus> {
+    let clamped = percent.clamp(1, 100);
+    if host.isolated_paths {
+        return Err("Backlight control is unavailable in isolated test paths".to_owned());
+    }
+    kylver_services::set_backlight_percent(clamped)
+}
+
+pub(in crate::host) fn set_ddc_brightness(
+    host: &LiveSettingsHost,
+    connector: &str,
+    percent: u32,
+) -> HostResult<u32> {
+    let (trimmed, clamped) = crate::host::display::brightness_request(connector, percent)?;
+    let data = host.dispatch_shell_settings(
+        "monitor-set-brightness",
+        vec![trimmed.to_owned(), clamped.to_string()],
+    )?;
+    if let Some(val) = data
+        && let Ok(info) = serde_json::from_value::<DisplayBrightnessInfo>(val)
+    {
+        return Ok(info.percent);
+    }
+    Ok(clamped)
+}
+
+pub(in crate::host) fn set_night_light(
+    host: &LiveSettingsHost,
+    settings: &NightLightSettings,
+) -> HostResult<NightLightSettings> {
+    let commands = build_night_light_commands(settings);
+    let mut out = settings.clone();
+    for command in commands {
+        match host.send_ipc(&ControlRequest::NightLight { command })? {
+            ControlResponse::Ok {
+                data: Some(val), ..
+            } => {
+                if let Ok(snap) = serde_json::from_value::<NightLightSnapshot>(val) {
+                    out = NightLightSettings::from(snap);
+                }
+            }
+            ControlResponse::Ok { data: None, .. } => {}
+            ControlResponse::Err { message } => return Err(message),
+        }
+    }
+    crate::host::display::copy_schedule(settings, &mut out);
+    Ok(out)
+}
+
+fn load_outputs(host: &LiveSettingsHost) -> Vec<OutputSummary> {
+    if let Ok(ControlResponse::Ok {
+        data: Some(val), ..
+    }) = host.send_ipc(&ControlRequest::Monitor {
+        command: MonitorCommand::List,
+    }) && let Ok(list) = serde_json::from_value::<Vec<OutputSummary>>(val)
+    {
+        list
+    } else {
+        host.query_compositor_status()
+            .map(|status| status.outputs)
+            .unwrap_or_default()
+    }
+}
+
+fn load_night_light(host: &LiveSettingsHost) -> NightLightSettings {
+    let mut night_light = NightLightSettings::default();
+    read_schedule(host, &mut night_light);
+    if let Ok(ControlResponse::Ok {
+        data: Some(val), ..
+    }) = host.send_ipc(&ControlRequest::NightLight {
+        command: NightLightCommand::Get,
+    }) && let Ok(live) = serde_json::from_value::<NightLightSnapshot>(val)
+    {
+        night_light.enabled = live.enabled;
+        night_light.active = live.active;
+        if !live.mode.is_empty() {
+            night_light.mode = live.mode;
+        }
+        night_light.effective_kelvin = live.effective_kelvin;
+        night_light.target_night_kelvin = live.target_night_kelvin;
+        night_light.hardware_ctm_active = live.hardware_ctm_active;
+        night_light.yielded_outputs = live.yielded_outputs;
+    }
+
+    night_light
+}
+
+fn brightness(host: &LiveSettingsHost) -> (BacklightStatus, BTreeMap<String, u32>) {
+    let mut backlight = if host.isolated_paths {
+        BacklightStatus::default()
+    } else {
+        read_backlight_status()
+    };
+    let mut ddc_brightness = BTreeMap::new();
+
+    if let Some(map) =
+        host.shell_snapshot::<BTreeMap<String, DisplayBrightnessInfo>>("monitors-brightness")
+    {
+        for (connector, info) in map {
+            if !info.available {
+                continue;
+            }
+            match info.backend {
+                BrightnessBackend::DdcCi { .. } => {
+                    ddc_brightness.insert(connector, info.percent);
+                }
+                BrightnessBackend::Sysfs { device } if !backlight.available => {
+                    backlight = BacklightStatus {
+                        available: true,
+                        percent: info.percent,
+                        device: Some(device),
+                    };
+                }
+                BrightnessBackend::Sysfs { .. } | BrightnessBackend::Unavailable => {}
+            }
+        }
+    }
+
+    (backlight, ddc_brightness)
+}
+
+fn read_schedule(host: &LiveSettingsHost, target: &mut NightLightSettings) {
+    let path = host.config_root().join("night_light.toml");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+        return;
+    };
+    if let Some(enabled) = doc.get("enabled").and_then(toml::Value::as_bool) {
+        target.enabled = enabled;
+    }
+    if let Some(temp) = doc
+        .get("night_temp_k")
+        .and_then(toml::Value::as_integer)
+        .and_then(|v| u32::try_from(v).ok())
+    {
+        target.target_night_kelvin = temp.clamp(1700, 6500);
+    }
+    if let Some(mins) = doc
+        .get("transition_mins")
+        .and_then(toml::Value::as_integer)
+        .and_then(|v| u16::try_from(v).ok())
+    {
+        target.transition_mins = mins.min(MAX_NIGHT_LIGHT_TRANSITION_MINS);
+    }
+    if let Some(mode_tbl) = doc.get("mode").and_then(toml::Value::as_table) {
+        read_mode(mode_tbl, target);
+    }
+}
+
+fn read_mode(mode_tbl: &toml::Table, target: &mut NightLightSettings) {
+    if let Some(kind) = mode_tbl.get("kind").and_then(toml::Value::as_str) {
+        target.mode = kind.to_owned();
+    }
+    if let Some(start) = mode_tbl
+        .get("start_minute")
+        .and_then(toml::Value::as_integer)
+        .and_then(|v| u16::try_from(v).ok())
+    {
+        target.start_minute = start % 1440;
+    }
+    if let Some(end) = mode_tbl
+        .get("end_minute")
+        .and_then(toml::Value::as_integer)
+        .and_then(|v| u16::try_from(v).ok())
+    {
+        target.end_minute = end % 1440;
+    }
+
+    if let Some(lat) = mode_tbl.get("latitude_deg").and_then(coordinate) {
+        target.latitude_deg = Some(lat.clamp(-90.0, 90.0));
+    }
+    if let Some(lon) = mode_tbl.get("longitude_deg").and_then(coordinate) {
+        target.longitude_deg = Some(lon.clamp(-180.0, 180.0));
+    }
+}
+
+fn coordinate(value: &toml::Value) -> Option<f64> {
+    value
+        .as_float()
+        .or_else(|| value.as_integer().map(|n| n as f64))
+        .filter(|n| n.is_finite())
+}

@@ -1,0 +1,165 @@
+//! Change panel visibility and refresh dependent popup and bar state.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::luau_host::{LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID};
+use crate::overlay_host::LogicalRect;
+use crate::surface::{
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, OutputInfo, PanelRole, SurfaceContext,
+    TOOLTIP_SURFACE_ID,
+};
+
+use super::panels::guard_panel_call;
+use super::transport::HostTransport;
+use super::{HostRuntime, MountedPanel, PanelLayout};
+
+impl<T: HostTransport> HostRuntime<T> {
+    pub(super) fn refresh_visible_panels(&mut self) {
+        let owner = self.effective_active_popout_owner();
+        let ids: Vec<String> = self
+            .panels
+            .iter()
+            .filter(|(_, p)| p.driver.is_visible())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            let panicked = if let Some(panel) = self.panels.get_mut(&id) {
+                let mut ctx = SurfaceContext::new(
+                    id.clone(),
+                    Arc::clone(&self.latest_snapshot),
+                    panel.output.clone(),
+                    panel.logical_size,
+                    panel.scale,
+                    true,
+                );
+                ctx.active_popout_owner = owner.clone();
+                guard_panel_call(&id, "on_context", || {
+                    panel.driver.on_context(&ctx);
+                })
+                .is_none()
+            } else {
+                false
+            };
+            if panicked {
+                self.recover_from_panel_panic(&id);
+            }
+        }
+    }
+
+    pub(super) fn request_action_panel_visibility(&mut self, panel_id: &str, visible: bool) {
+        if visible && panel_id == LUAU_PANEL_SURFACE_ID {
+            let has_active_popout = self
+                .popups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active()
+                .is_some();
+            if !has_active_popout {
+                tracing::debug!(
+                    target: super::LOG_TARGET,
+                    panel_id,
+                    "ignoring ShowPanel for luau-panel because PopupCoordinator has no active popout"
+                );
+                self.set_panel_visibility(panel_id, false);
+                return;
+            }
+        }
+        self.set_panel_visibility(panel_id, visible);
+    }
+
+    pub(super) fn set_panel_visibility(&mut self, panel_id: &str, visible: bool) {
+        let Some(mut panel) = self.panels.remove(panel_id) else {
+            return;
+        };
+        let was_visible = panel.driver.is_visible();
+        if was_visible != visible {
+            // Clear any in-flight frame wait across visibility transitions so hiding while a frame
+            // is pending cannot deadlock subsequent commits when re-shown.
+            panel.in_flight_seq = None;
+        }
+
+        let should_dismiss_tooltip = !visible && self.prepare_hide(panel_id, &panel);
+        panel.driver.set_visible(visible);
+        let rect = self.visibility_rect(&panel, visible);
+        let ctx = self.build_context(&panel, visible);
+        let _ = guard_panel_call(panel_id, "on_context", || {
+            panel.driver.on_context(&ctx);
+        });
+        self.sync_panel_properties(&mut panel, rect);
+        self.panels.insert(panel_id.to_owned(), panel);
+        if should_dismiss_tooltip {
+            self.dismiss_tooltip_at(Instant::now(), false);
+        }
+        self.refresh_bar_popout_owners();
+    }
+
+    fn prepare_hide(&mut self, panel_id: &str, panel: &MountedPanel) -> bool {
+        let surface_key = panel.wayland.surface_key();
+        self.clear_held_repeat_for_surface(&surface_key);
+        let cleared_hover = self.clear_hover(panel_id);
+        let matched_tooltip_source = self.tooltip_source_panel_id.as_deref() == Some(panel_id);
+        if panel_id == LUAU_PANEL_SURFACE_ID {
+            let _ = self
+                .popups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dismiss();
+        } else if panel_id == LUAU_MODAL_SURFACE_ID {
+            let _ = self.active_modal.clear();
+        }
+        panel_id != TOOLTIP_SURFACE_ID && (cleared_hover || matched_tooltip_source)
+    }
+
+    fn visibility_rect(&self, panel: &MountedPanel, visible: bool) -> LogicalRect {
+        if let (false, TOOLTIP_SURFACE_ID, Some((x, y, w, h))) =
+            (visible, panel.panel_id.as_str(), panel.last_geometry)
+        {
+            return LogicalRect {
+                x: x as f32,
+                y: y as f32,
+                width: w as f32,
+                height: h as f32,
+            };
+        }
+        let output_size = panel.output.as_ref().map_or(
+            (DEFAULT_OUTPUT_WIDTH, DEFAULT_OUTPUT_HEIGHT),
+            OutputInfo::logical_size,
+        );
+        let floating = self.latest_snapshot.config.bar.floating;
+        self.compute_panel_rect(
+            &*panel.driver,
+            panel.output.as_ref(),
+            PanelLayout {
+                output_size,
+                floating,
+            },
+        )
+    }
+
+    pub(super) fn refresh_bar_popout_owners(&mut self) {
+        let owner = self.effective_active_popout_owner();
+        let bar_ids: Vec<String> = self
+            .panels
+            .iter()
+            .filter(|(_, p)| p.driver.spec().role == PanelRole::Bar)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in bar_ids {
+            if let Some(panel) = self.panels.get_mut(&id) {
+                let mut ctx = SurfaceContext::new(
+                    id.clone(),
+                    Arc::clone(&self.latest_snapshot),
+                    panel.output.clone(),
+                    panel.logical_size,
+                    panel.scale,
+                    panel.driver.is_visible(),
+                );
+                ctx.active_popout_owner = owner.clone();
+                let _ = guard_panel_call(&id, "on_context", || {
+                    panel.driver.on_context(&ctx);
+                });
+            }
+        }
+    }
+}

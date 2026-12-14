@@ -1,0 +1,201 @@
+//! Handle output hotplug and configure panel viewports.
+
+use std::time::Instant;
+
+use crate::surface::{
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, OutputChangeEvent, OutputInfo, TOOLTIP_SURFACE_ID,
+};
+
+use super::panels::guard_panel_call;
+use super::transport::HostTransport;
+use super::{HostRuntime, MountedPanel, PanelConfigure, PanelLayout};
+
+impl<T: HostTransport> HostRuntime<T> {
+    pub(super) fn handle_output_change(&mut self, change: OutputChangeEvent) {
+        match change {
+            OutputChangeEvent::Added(info) => {
+                self.outputs.insert(info.global_name, info);
+                self.reconcile_bar_outputs();
+            }
+
+            OutputChangeEvent::Updated(info) => self.update_output(info),
+            OutputChangeEvent::Removed {
+                global_name,
+                connector_name,
+            } => self.remove_output(global_name, &connector_name),
+        }
+    }
+
+    fn update_output(&mut self, info: OutputInfo) {
+        let gid = info.global_name;
+        self.outputs.insert(gid, info.clone());
+        let affected: Vec<String> = self
+            .panels
+            .iter()
+            .filter(|(_, p)| p.output_global_name == Some(gid))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let floating = self.latest_snapshot.config.bar.floating;
+        for id in affected {
+            if let Some(mut panel) = self.panels.remove(&id) {
+                panel.output = Some(info.clone());
+                panel.scale = info.scale;
+                self.configure_viewport(
+                    &mut panel,
+                    PanelLayout {
+                        output_size: info.logical_size(),
+                        floating,
+                    },
+                );
+                self.panels.insert(id, panel);
+            }
+        }
+        self.reconcile_bar_outputs();
+    }
+
+    fn remove_output(&mut self, global_name: u32, connector_name: &str) {
+        self.outputs.remove(&global_name);
+        self.bar_anchors.clear_monitor(connector_name);
+        self.bar_anchors.clear_monitor_global_id(global_name);
+        let dismissed_popup = {
+            let mut popups = self
+                .popups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let dismissed = popups.dismiss_for_monitor(global_name).is_some();
+            popups.clear_bar_targets_for_monitor(Some(global_name));
+            dismissed
+        };
+
+        let doomed: Vec<String> = self
+            .panels
+            .iter()
+            .filter(|(id, p)| {
+                id.as_str() != TOOLTIP_SURFACE_ID && p.output_global_name == Some(global_name)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        self.detach_output_tooltip(global_name, &doomed);
+        for id in doomed {
+            self.remove_output_panel(&id);
+        }
+        if dismissed_popup {
+            self.hide_dismissed_popup();
+        }
+        self.reconcile_bar_outputs();
+    }
+
+    fn detach_output_tooltip(&mut self, global_name: u32, doomed: &[String]) {
+        let tooltip_affected = self
+            .tooltips
+            .pending_or_visible_request()
+            .is_some_and(|req| req.monitor_global_id == Some(global_name))
+            || self
+                .tooltip_source_panel_id
+                .as_deref()
+                .is_some_and(|src| doomed.iter().any(|id| id == src));
+        let tooltip_pinned_to_removed = self
+            .panels
+            .get(TOOLTIP_SURFACE_ID)
+            .is_some_and(|p| p.output_global_name == Some(global_name));
+
+        if tooltip_affected {
+            self.dismiss_tooltip_at(Instant::now(), false);
+        }
+        if tooltip_pinned_to_removed {
+            self.rebind_mounted_tooltip_unpinned();
+        } else if let Some(tooltip_panel) = self.panels.get_mut(TOOLTIP_SURFACE_ID)
+            && tooltip_panel
+                .output
+                .as_ref()
+                .is_some_and(|o| o.global_name == global_name)
+        {
+            tooltip_panel.output = None;
+        }
+    }
+
+    fn remove_output_panel(&mut self, id: &str) {
+        self.clear_hover(id);
+        self.clear_panel_focus(id);
+        if let Some(panel) = self.panels.remove(id) {
+            let surface_key = panel.wayland.surface_key();
+            self.clear_held_repeat_for_surface(&surface_key);
+            if panel.last_exclusive_zone.is_some() {
+                panel.wayland.set_exclusive_zone(None);
+            }
+            self.wayland.unregister_surface(&surface_key);
+            drop(panel.wayland);
+        }
+    }
+
+    pub(super) fn handle_panel_configure(&mut self, panel_id: &str, configure: PanelConfigure<'_>) {
+        let PanelConfigure {
+            width,
+            height,
+            scale_120,
+            output_name,
+        } = configure;
+        let Some(mut panel) = self.panels.remove(panel_id) else {
+            return;
+        };
+        let scale = if scale_120 > 0 {
+            (scale_120 as f32) / 120.0
+        } else {
+            panel.scale
+        };
+        let out_w = if width > 0 {
+            width as f32
+        } else {
+            DEFAULT_OUTPUT_WIDTH
+        };
+        let out_h = if height > 0 {
+            height as f32
+        } else {
+            DEFAULT_OUTPUT_HEIGHT
+        };
+
+        let existing_gid = panel.output_global_name.unwrap_or(0);
+        let refresh_mhz = panel.output.as_ref().map_or(0, |o| o.refresh_mhz);
+        let updated_output = OutputInfo::new(
+            existing_gid,
+            if output_name.is_empty() {
+                panel
+                    .output
+                    .as_ref()
+                    .map_or_else(String::new, |o| o.connector_name.clone())
+            } else {
+                output_name.to_owned()
+            },
+            out_w,
+            out_h,
+            scale,
+            refresh_mhz,
+        );
+        panel.output = Some(updated_output);
+        panel.scale = scale;
+
+        let floating = self.latest_snapshot.config.bar.floating;
+        self.configure_viewport(
+            &mut panel,
+            PanelLayout {
+                output_size: (out_w, out_h),
+                floating,
+            },
+        );
+        self.panels.insert(panel_id.to_owned(), panel);
+    }
+
+    fn configure_viewport(&self, panel: &mut MountedPanel, layout: PanelLayout) {
+        let panel_id = panel.panel_id.clone();
+        let rect = self.compute_panel_rect(&*panel.driver, panel.output.as_ref(), layout);
+        panel.logical_size = (rect.width, rect.height);
+        let _ = guard_panel_call(&panel_id, "set_viewport", || {
+            panel.driver.set_viewport(panel.logical_size, panel.scale);
+        });
+
+        let ctx = self.build_context(panel, panel.driver.is_visible());
+        let _ = guard_panel_call(&panel_id, "on_context", || panel.driver.on_context(&ctx));
+        self.sync_panel_properties(panel, rect);
+    }
+}

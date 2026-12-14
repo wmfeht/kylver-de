@@ -1,0 +1,413 @@
+use super::*;
+
+fn mute_button(width: f32, height: f32) -> ViewNode {
+    ViewNode::Button {
+        props: NodeProps {
+            style: NodeStyle {
+                width: Some(width),
+                height: Some(height),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding {
+                key: Some("mute-btn".to_owned()),
+                on_press: Some(ActionRef::with_payload("toggle_mute", json!({ "sink": 1 }))),
+                ..ActionBinding::default()
+            },
+        },
+        label: "Mute".to_owned(),
+        icon: Some("volume-x".to_owned()),
+        variant: ButtonVariant::Primary,
+        disabled: false,
+        active: false,
+    }
+}
+
+fn action_row() -> ViewNode {
+    ViewNode::Row {
+        props: NodeProps {
+            style: NodeStyle {
+                gap: Some(6.0),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding::default(),
+        },
+        children: vec![
+            mute_button(120.0, 32.0),
+            ViewNode::Icon {
+                props: NodeProps::default(),
+                source: IconSource::Named("wifi".to_owned()),
+                size: Some(16.0),
+                font_family: None,
+                color: Some("accent".to_owned()),
+            },
+            ViewNode::Dot {
+                props: NodeProps::default(),
+                diameter: 8.0,
+                fill: Some("success".to_owned()),
+                border_color: None,
+                border_width: None,
+            },
+        ],
+    }
+}
+
+fn profile_selector() -> ViewNode {
+    ViewNode::Segmented {
+        props: NodeProps::default(),
+        selected: Some("balanced".to_owned()),
+        options: vec![
+            ChoiceOption {
+                value: "saver".to_owned(),
+                label: "Saver".to_owned(),
+                icon: None,
+                disabled: false,
+            },
+            ChoiceOption {
+                value: "balanced".to_owned(),
+                label: "Balanced".to_owned(),
+                icon: None,
+                disabled: false,
+            },
+        ],
+        disabled: false,
+        on_change: Some(ActionRef::new("set_profile")),
+    }
+}
+
+fn audio_menu() -> ViewNode {
+    ViewNode::Scroll {
+        props: NodeProps {
+            style: NodeStyle {
+                height: Some(60.0),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding::default(),
+        },
+        axis: ScrollAxis::Vertical,
+        children: vec![ViewNode::MenuRow {
+            props: NodeProps::default(),
+            label: "Built-in Audio".to_owned(),
+            subtitle: Some("Analog Stereo".to_owned()),
+            icon: Some("audio".to_owned()),
+            trailing_text: Some("Default".to_owned()),
+            checked: true,
+            has_submenu: false,
+            disabled: false,
+            danger: false,
+        }],
+    }
+}
+
+fn volume_canvas() -> ViewNode {
+    ViewNode::Canvas {
+        props: NodeProps::default(),
+        width: 120.0,
+        height: 36.0,
+        ops: vec![
+            CanvasOp::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 36.0,
+                fill: Some("bg.raised".to_owned()),
+                stroke: Some("border".to_owned()),
+                stroke_width: Some(1.0),
+                radius: Some(4.0),
+            },
+            CanvasOp::Polyline {
+                points: vec![
+                    CanvasPoint { x: 4.0, y: 28.0 },
+                    CanvasPoint { x: 40.0, y: 12.0 },
+                    CanvasPoint { x: 112.0, y: 20.0 },
+                ],
+                stroke: "accent".to_owned(),
+                stroke_width: Some(2.0),
+                closed: false,
+            },
+            CanvasOp::Text {
+                x: 8.0,
+                y: 8.0,
+                text: "65%".to_owned(),
+                color: Some("text.strong".to_owned()),
+                font_size: Some(11.0),
+                font_family: Some("mono".to_owned()),
+                align: TextAlign::Left,
+            },
+        ],
+    }
+}
+
+fn audio_panel() -> ViewNode {
+    ViewNode::Col {
+        props: NodeProps {
+            style: NodeStyle {
+                width: Some(360.0),
+                padding: Some(EdgeInsets::all(10.0)),
+                gap: Some(6.0),
+                bg: Some("popup.bg".to_owned()),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding::default(),
+        },
+        children: vec![
+            ViewNode::PanelHero {
+                props: NodeProps::default(),
+                icon: Some("volume-2".to_owned()),
+                icon_font_family: None,
+                icon_size: None,
+                title: "Audio Control".to_owned(),
+                subtitle: Some("PipeWire".to_owned()),
+                trailing: None,
+            },
+            ViewNode::SectionHeader {
+                props: NodeProps::default(),
+                title: "Controls".to_owned(),
+                trailing: None,
+            },
+            action_row(),
+            ViewNode::Toggle {
+                props: NodeProps::default(),
+                label: "Do Not Disturb".to_owned(),
+                description: Some("Silence alerts".to_owned()),
+                checked: false,
+                disabled: false,
+                on_change: Some(ActionRef::new("set_dnd")),
+            },
+            ViewNode::Slider {
+                props: NodeProps::default(),
+                label: Some("Volume".to_owned()),
+                min: 0.0,
+                max: 100.0,
+                step: Some(5.0),
+                value: 65.0,
+                unit: Some("%".to_owned()),
+                ticks: Vec::new(),
+                disabled: false,
+                on_change: Some(ActionRef::new("set_volume")),
+                on_commit: None,
+            },
+            ViewNode::Progress {
+                props: NodeProps::default(),
+                fraction: 0.65,
+                tick: Some(0.8),
+                pulsing: false,
+                height: Some(6.0),
+                color: Some("accent".to_owned()),
+                track_color: None,
+            },
+            profile_selector(),
+            ViewNode::Separator {
+                props: NodeProps::default(),
+                vertical: false,
+            },
+            audio_menu(),
+            volume_canvas(),
+        ],
+    }
+}
+
+#[test]
+fn renders_all_major_view_nodes_and_fires_action_callbacks_in_cpu_runtime() {
+    let sink = Arc::new(RecordingSink::default());
+
+    let tree = audio_panel();
+
+    let state = TestRuntimeState {
+        tree: Some(tree),
+        sink: Arc::clone(&sink),
+        actions: Vec::new(),
+    };
+
+    let mut rt = CpuPanelRuntime::new("test-luau-view", state, render_audio, (380.0, 520.0), 1.0)
+        .expect("create cpu panel runtime");
+    assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
+    let _ = rt
+        .step_frame(0.0, Default::default())
+        .expect("initial frame");
+    assert!(
+        !rt.instances().is_empty(),
+        "rendered ViewNode tree must emit Rune instances"
+    );
+
+    // Standalone button click test at deterministic top-left coordinates.
+    let click_sink = Arc::new(RecordingSink::default());
+    let click_state = TestRuntimeState {
+        tree: Some(mute_button(140.0, 36.0)),
+        sink: Arc::clone(&click_sink),
+        actions: Vec::new(),
+    };
+    let mut click_rt = CpuPanelRuntime::new(
+        "test-luau-click",
+        click_state,
+        render_audio,
+        (200.0, 60.0),
+        1.0,
+    )
+    .expect("create click runtime");
+    let _ = click_rt
+        .step_frame(0.0, Default::default())
+        .expect("initial click layout");
+    click_rt.pointer_move(40.0, 18.0);
+    click_rt.pointer_button(40.0, 18.0, PointerButton::Primary, true);
+    click_rt.pointer_button(40.0, 18.0, PointerButton::Primary, false);
+    let _ = click_rt
+        .step_frame(1.0 / 60.0, Default::default())
+        .expect("frame after click");
+
+    let recorded = click_sink.events.lock().expect("recorded lock");
+    assert_eq!(recorded.len(), 1);
+
+    let event = &recorded[0];
+    assert_eq!(event.0, "audio");
+    assert_eq!(event.1, "toggle_mute");
+    assert_eq!(event.2, json!({"sink":1}));
+}
+
+#[test]
+fn wheel_event_emits_single_detent_steps_and_slider_commits_on_release() {
+    check_wheel_steps();
+    check_slider_drag();
+}
+
+fn check_wheel_steps() {
+    // 1. Single Wayland mouse wheel click (`dy = +15.0` up, `dy = -15.0` down) must emit 1 step.
+    let wheel_sink = Arc::new(RecordingSink::default());
+    let wheel_state = TestRuntimeState {
+        tree: Some(ViewNode::Box {
+            props: NodeProps {
+                style: NodeStyle {
+                    width: Some(120.0),
+                    height: Some(40.0),
+                    ..NodeStyle::default()
+                },
+                events: ActionBinding {
+                    key: Some("wheel-target".to_owned()),
+                    on_wheel: Some(ActionRef::new("wheel_volume")),
+                    ..ActionBinding::default()
+                },
+            },
+            children: Vec::new(),
+        }),
+        sink: Arc::clone(&wheel_sink),
+        actions: Vec::new(),
+    };
+    let mut wheel_rt =
+        CpuPanelRuntime::new("test-wheel", wheel_state, render_audio, (160.0, 60.0), 1.0)
+            .expect("wheel runtime");
+    let _ = wheel_rt
+        .step_frame(0.0, Default::default())
+        .expect("layout");
+    wheel_rt.pointer_move(40.0, 20.0);
+    wheel_rt.pointer_scroll(40.0, 20.0, 0.0, 15.0);
+    let _ = wheel_rt
+        .step_frame(1.0 / 60.0, Default::default())
+        .expect("after up wheel");
+    wheel_rt.pointer_scroll(40.0, 20.0, 0.0, -15.0);
+    let _ = wheel_rt
+        .step_frame(1.0 / 60.0, Default::default())
+        .expect("after down wheel");
+
+    let events = wheel_sink.events.lock().expect("wheel events");
+    assert_eq!(events.len(), 2, "expected 2 wheel actions, got {events:?}");
+
+    for (event, step, direction) in [(&events[0], 1, "up"), (&events[1], -1, "down")] {
+        assert_eq!(event.2["steps_y"], json!(step));
+        assert_eq!(event.2["step_y"], json!(step));
+        assert_eq!(event.2["direction"], json!(direction));
+    }
+}
+
+fn check_slider_drag() {
+    // 2. Slider dragging left -> right increases values and emits `on_commit` on release.
+    let slider_sink = Arc::new(RecordingSink::default());
+    let slider_state = TestRuntimeState {
+        tree: Some(ViewNode::Slider {
+            props: NodeProps {
+                style: NodeStyle {
+                    width: Some(200.0),
+                    ..NodeStyle::default()
+                },
+                events: ActionBinding {
+                    key: Some("vol-slider".to_owned()),
+                    ..ActionBinding::default()
+                },
+            },
+            label: None,
+            min: 0.0,
+            max: 100.0,
+            step: Some(1.0),
+            value: 50.0,
+            unit: None,
+            ticks: Vec::new(),
+            disabled: false,
+            on_change: Some(ActionRef::new("change")),
+            on_commit: Some(ActionRef::new("commit")),
+        }),
+        sink: Arc::clone(&slider_sink),
+        actions: Vec::new(),
+    };
+    let mut slider_rt = CpuPanelRuntime::new(
+        "test-slider",
+        slider_state,
+        render_audio,
+        (220.0, 60.0),
+        1.0,
+    )
+    .expect("slider runtime");
+    let _ = slider_rt
+        .step_frame(0.0, Default::default())
+        .expect("slider layout");
+
+    // Click at left (x=40 -> ~20%), drag right to (x=160 -> ~80%), release.
+    // Track sits below the slider header row (~14px) + 4px gap, centered near y=28.
+    slider_rt.pointer_move(40.0, 28.0);
+    slider_rt.pointer_button(40.0, 28.0, PointerButton::Primary, true);
+    let _ = slider_rt
+        .step_frame(1.0 / 60.0, Default::default())
+        .expect("slider down");
+    slider_rt.pointer_move(160.0, 28.0);
+    let _ = slider_rt
+        .step_frame(1.0 / 60.0, Default::default())
+        .expect("slider move");
+    slider_rt.pointer_button(160.0, 28.0, PointerButton::Primary, false);
+    let _ = slider_rt
+        .step_frame(1.0 / 60.0, Default::default())
+        .expect("slider up");
+
+    check_slider_events(&slider_sink);
+}
+
+fn check_slider_events(slider_sink: &RecordingSink) {
+    let s_events = slider_sink.events.lock().expect("slider events");
+    let changes: Vec<f64> = s_events
+        .iter()
+        .filter(|(_, act, _)| act == "change")
+        .filter_map(|(_, _, p)| p["value"].as_f64())
+        .collect();
+
+    assert!(
+        changes.len() >= 2,
+        "expected multiple on_change events, got {s_events:?}"
+    );
+    assert!(
+        changes.first().expect("first") < changes.last().expect("last"),
+        "dragging slider left->right must increase value, got {changes:?}"
+    );
+
+    let commits: Vec<f64> = s_events
+        .iter()
+        .filter(|(_, act, _)| act == "commit")
+        .filter_map(|(_, _, p)| p["value"].as_f64())
+        .collect();
+
+    assert_eq!(
+        commits.len(),
+        1,
+        "expected exactly one on_commit on release, got {s_events:?}"
+    );
+    assert!(
+        (commits[0] - 80.0).abs() <= 2.0,
+        "expected commit value near 80, got {}",
+        commits[0]
+    );
+}
