@@ -1182,9 +1182,16 @@ impl ExplicitSyncPool {
             return Ok(AcquireSyncHandle::noop());
         }
 
+        self.import_acquire_with(|backend, semaphore| backend.import_sync_fd(semaphore, fd))
+    }
+
+    fn import_acquire_with(
+        &mut self,
+        import: impl FnOnce(&VulkanSyncBackend, vk::Semaphore) -> Result<(), GpuError>,
+    ) -> Result<AcquireSyncHandle, GpuError> {
         let (token, semaphore) = self.acquire_semaphore_slot()?;
         let import_result = match self.backend.as_ref() {
-            Some(backend) => backend.import_sync_fd(semaphore, fd),
+            Some(backend) => import(backend, semaphore),
             None => Err(GpuError::SyncObj(
                 "explicit sync Vulkan backend is not initialized".to_owned(),
             )),
@@ -2612,6 +2619,19 @@ mod tests {
         assert_eq!(pool.stats().total_allocated, 0);
     }
 
+    fn assert_reclaimed(pool: &mut ExplicitSyncPool, ctx: &VulkanHostContext, expected: usize) {
+        let mut reclaimed = 0;
+        for _ in 0..200 {
+            reclaimed += pool.reclaim_completed(ctx);
+            if reclaimed >= expected {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(reclaimed, expected);
+        assert_eq!(pool.stats().in_flight_semaphores, 0);
+    }
+
     #[test]
     fn default_context_pool_matches_driver_capabilities_and_exercises_real_vulkan_when_supported() {
         let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
@@ -2656,9 +2676,11 @@ mod tests {
         );
         assert_eq!(pool.stats().total_allocated, 0);
 
-        // 2. import_acquire_sync_fd error path: passing a non-sync_file memfd must fail with
-        //    SyncObj, close the FD cleanly, and keep the semaphore reusable in idle.
-        let invalid_fd_err = pool.import_acquire_sync_fd(dummy_fd("kylver-invalid-sync-fd"));
+        // 2. Vulkan requires a valid sync_file; some drivers accept a memfd without checking.
+        // Inject the import error instead, exercising rollback on a real semaphore slot.
+        let invalid_fd_err = pool.import_acquire_with(|_, _| {
+            Err(GpuError::SyncObj("invalid external handle".to_owned()))
+        });
         assert!(matches!(invalid_fd_err, Err(GpuError::SyncObj(_))));
         assert_eq!(pool.stats().total_allocated, 1);
         assert_eq!(pool.stats().idle_semaphores, 1);
@@ -2760,16 +2782,7 @@ mod tests {
         }
 
         // Wait non-blockingly for the submitted batch(es) to complete.
-        let mut reclaimed = 0;
-        for _ in 0..200 {
-            reclaimed += pool.reclaim_completed(&ctx);
-            if reclaimed >= expected_reclaims {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert_eq!(reclaimed, expected_reclaims);
-        assert_eq!(pool.stats().in_flight_semaphores, 0);
+        assert_reclaimed(&mut pool, &ctx, expected_reclaims);
 
         // 6. Exercise wgpu::SubmissionIndex-based retirement on a real semaphore handle.
         let wgpu_rel = pool
@@ -2779,15 +2792,7 @@ mod tests {
         pool.retire_in_flight(Vec::new(), Some(wgpu_rel), Some(submission));
         assert_eq!(pool.stats().in_flight_semaphores, 1);
 
-        let mut reclaimed_wgpu = 0;
-        for _ in 0..200 {
-            reclaimed_wgpu += pool.reclaim_completed(&ctx);
-            if reclaimed_wgpu >= 1 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert_eq!(reclaimed_wgpu, 1);
+        assert_reclaimed(&mut pool, &ctx, 1);
 
         // 7. Exercise optional fence SYNC_FD export (accepting both Some(fd) and None for -1).
         if pool.supports_fence_sync_fd_export() {
@@ -2935,16 +2940,7 @@ mod tests {
             expected_reclaims += 2;
         }
 
-        let mut reclaimed = 0;
-        for _ in 0..200 {
-            reclaimed += pool.reclaim_completed(&ctx);
-            if reclaimed >= expected_reclaims {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert_eq!(reclaimed, expected_reclaims);
-        assert_eq!(pool.stats().in_flight_semaphores, 0);
+        assert_reclaimed(&mut pool, &ctx, expected_reclaims);
 
         // GPU_LOST must cancel owned handles cleanly instead of leaving them acquired.
         let lost_rel = pool.prepare_release_sync().expect("prepare lost_rel");
