@@ -991,8 +991,6 @@ impl XWaylandShellHandler for KylverState {
     }
 
     fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
-        let bounds = x11_surface_bounds(&surface);
-        self.update_surface_outputs(&wl_surface, bounds);
         if let Some(&win_id) = self.x11_to_window.get(&surface.window_id()) {
             self.surface_to_window.insert(wl_surface.id(), win_id);
             self.sync_window_output_membership(win_id);
@@ -1013,6 +1011,9 @@ impl XWaylandShellHandler for KylverState {
                     keyboard.set_focus(self, Some(FocusTarget::X11(surface)), s2);
                 }
             }
+        } else if surface.is_override_redirect() {
+            let bounds = x11_surface_bounds(&surface);
+            self.update_surface_outputs(&wl_surface, bounds);
         }
         self.needs_redraw = true;
     }
@@ -1680,13 +1681,6 @@ impl KylverState {
             transient_parent.and_then(|pid| self.core.window(pid).map(|w| w.workspace));
 
         if let Some(wl) = window.wl_surface() {
-            let bounds = Rect::new(
-                initial_geo.loc.x as f32,
-                initial_geo.loc.y as f32,
-                initial_geo.size.w.max(1) as f32,
-                initial_geo.size.h.max(1) as f32,
-            );
-            self.update_surface_outputs(&wl, bounds);
             self.surface_to_window.insert(wl.id(), id);
         }
 

@@ -2611,3 +2611,895 @@ fn mirrored_output_hides_wl_output_global_while_preserving_management_and_restor
         "disabling mirror source HDMI-A-1 must promote DP-2 and immediately advertise its wl_output global"
     );
 }
+
+// ============================================================================
+// Test 8 (#156): Re-enabling or unmirroring an output never emits wl_output or
+// wl_surface.enter/leave events on an unreleased wl_output bound to a retired global
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DeadOutputTraceEvent {
+    GlobalRemove(u32),
+    OutputEvent {
+        global_name: u32,
+        kind: &'static str,
+    },
+    SurfaceEnter {
+        global_name: u32,
+    },
+    SurfaceLeave {
+        global_name: u32,
+    },
+}
+
+#[derive(Default)]
+struct DeadOutputTraceClient {
+    compositor: Option<WlCompositor>,
+    wm_base: Option<XdgWmBase>,
+    /// Keep every bound `WlOutput` alive (intentionally never calling `.release()` on
+    /// `global_remove`, simulating a busy sctk client or same-turn disable+enable).
+    bound_outputs: Vec<(u32, WlOutput)>,
+    global_by_proxy: HashMap<ClientObjectId, u32>,
+    name_by_global: HashMap<u32, String>,
+    trace: Vec<DeadOutputTraceEvent>,
+    pending_configure: Option<u32>,
+}
+
+impl DeadOutputTraceClient {
+    fn latest_global_for_name(&self, name: &str) -> Option<u32> {
+        self.bound_outputs.iter().rev().find_map(|(global, _)| {
+            self.name_by_global
+                .get(global)
+                .filter(|n| n.as_str() == name)
+                .map(|_| *global)
+        })
+    }
+
+    fn assert_no_events_after_global_remove(&self, removed_global: u32, context: &str) {
+        let remove_pos = self
+            .trace
+            .iter()
+            .position(|ev| *ev == DeadOutputTraceEvent::GlobalRemove(removed_global))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{context}: expected wl_registry.global_remove({removed_global}), trace={:?}",
+                    self.trace
+                )
+            });
+        let violations: Vec<&DeadOutputTraceEvent> = self.trace[remove_pos + 1..]
+            .iter()
+            .filter(|ev| match ev {
+                DeadOutputTraceEvent::OutputEvent { global_name, .. }
+                | DeadOutputTraceEvent::SurfaceEnter { global_name }
+                | DeadOutputTraceEvent::SurfaceLeave { global_name } => {
+                    *global_name == removed_global
+                }
+                DeadOutputTraceEvent::GlobalRemove(_) => false,
+            })
+            .collect();
+        assert!(
+            violations.is_empty(),
+            "{context}: received events for removed wl_output global {removed_global} after global_remove: {violations:?}\nfull trace: {:?}",
+            self.trace
+        );
+    }
+}
+
+impl Dispatch<WlRegistry, ()> for DeadOutputTraceClient {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wl_output" => {
+                    let proxy: WlOutput = registry.bind(name, version.min(4), qh, name);
+                    state.global_by_proxy.insert(proxy.id(), name);
+                    state.bound_outputs.push((name, proxy));
+                }
+                _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                // Intentionally do NOT release the old `WlOutput` proxy so any server-side
+                // reuse of the old Smithay `Output` immediately shows up in `state.trace`.
+                state.trace.push(DeadOutputTraceEvent::GlobalRemove(name));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlCompositor, ()> for DeadOutputTraceClient {
+    fn event(
+        _: &mut Self,
+        _: &WlCompositor,
+        _: wl_compositor::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlOutput, u32> for DeadOutputTraceClient {
+    fn event(
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        &global_name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let kind = match event {
+            wl_output::Event::Geometry { .. } => "geometry",
+            wl_output::Event::Mode { .. } => "mode",
+            wl_output::Event::Done => "done",
+            wl_output::Event::Scale { .. } => "scale",
+            wl_output::Event::Name { name } => {
+                state.name_by_global.insert(global_name, name);
+                "name"
+            }
+            wl_output::Event::Description { .. } => "description",
+            _ => "other",
+        };
+        state
+            .trace
+            .push(DeadOutputTraceEvent::OutputEvent { global_name, kind });
+    }
+}
+
+impl Dispatch<WlSurface, ()> for DeadOutputTraceClient {
+    fn event(
+        state: &mut Self,
+        _: &WlSurface,
+        event: wl_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_surface::Event::Enter { output } => {
+                if let Some(&global_name) = state.global_by_proxy.get(&output.id()) {
+                    state
+                        .trace
+                        .push(DeadOutputTraceEvent::SurfaceEnter { global_name });
+                }
+            }
+            wl_surface::Event::Leave { output } => {
+                if let Some(&global_name) = state.global_by_proxy.get(&output.id()) {
+                    state
+                        .trace
+                        .push(DeadOutputTraceEvent::SurfaceLeave { global_name });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgWmBase, ()> for DeadOutputTraceClient {
+    fn event(
+        _: &mut Self,
+        wm: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, ()> for DeadOutputTraceClient {
+    fn event(
+        state: &mut Self,
+        xdg: &XdgSurface,
+        event: xdg_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            state.pending_configure = Some(serial);
+            xdg.ack_configure(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, ()> for DeadOutputTraceClient {
+    fn event(
+        _: &mut Self,
+        _: &XdgToplevel,
+        _: xdg_toplevel::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+#[test]
+fn reenabling_or_unmirroring_output_emits_no_events_on_removed_wl_output_global() {
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-issue-156-test".to_owned(),
+        Size::new(1600, 900),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+    let hdmi_summary = OutputSummary {
+        name: "HDMI-A-8".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        transform: 0,
+        x: 1600,
+        y: 0,
+        enabled: true,
+        ..OutputSummary::default()
+    };
+    let hdmi_id = state.add_output(hdmi_summary.clone());
+
+    let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+    let _srv = display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::default()))
+        .expect("insert client");
+
+    let conn = Connection::from_socket(client_sock).expect("connect");
+    let mut queue = conn.new_event_queue::<DeadOutputTraceClient>();
+    let qh = queue.handle();
+    let mut client = DeadOutputTraceClient::default();
+    let _reg = conn.display().get_registry(&qh, ());
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 5);
+
+    let g1 = client
+        .latest_global_for_name("HDMI-A-8")
+        .expect("initial HDMI-A-8 wl_output global");
+
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+    let surf = comp.create_surface(&qh, ());
+    let xdg = wm.get_xdg_surface(&surf, &qh, ());
+    let _top = xdg.get_toplevel(&qh, ());
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 5);
+
+    let win_id = *state.windows.keys().next().expect("mapped toplevel");
+    state.dispatch(Action::MoveWindowToOutput {
+        window: win_id,
+        output: hdmi_id,
+    });
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 5);
+    assert!(
+        client
+            .trace
+            .contains(&DeadOutputTraceEvent::SurfaceEnter { global_name: g1 }),
+        "surface must initially enter HDMI-A-8 global {g1}: {:?}",
+        client.trace
+    );
+
+    // (a) Disable + re-enable in the SAME turn (before client reads or releases old wl_output).
+    client.trace.clear();
+    let mut hdmi_disabled = hdmi_summary.clone();
+    hdmi_disabled.enabled = false;
+    state
+        .reconfigure_output(hdmi_id, hdmi_disabled.clone())
+        .expect("disable HDMI-A-8");
+    state
+        .reconfigure_output(hdmi_id, hdmi_summary.clone())
+        .expect("re-enable HDMI-A-8 in same turn");
+    state.dispatch(Action::MoveWindowToOutput {
+        window: win_id,
+        output: hdmi_id,
+    });
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 6);
+
+    client.assert_no_events_after_global_remove(g1, "same-turn disable+re-enable");
+    let g2 = client
+        .latest_global_for_name("HDMI-A-8")
+        .expect("new HDMI-A-8 global after same-turn re-enable");
+    assert_ne!(
+        g2, g1,
+        "re-enabled output must advertise a new wl_output global"
+    );
+    assert!(
+        client
+            .trace
+            .contains(&DeadOutputTraceEvent::SurfaceEnter { global_name: g2 }),
+        "surface must enter new HDMI-A-8 global {g2}: {:?}",
+        client.trace
+    );
+
+    // (b) Disable, flush to client (without releasing g2), then re-enable in a LATER turn.
+    client.trace.clear();
+    state
+        .reconfigure_output(hdmi_id, hdmi_disabled)
+        .expect("disable HDMI-A-8");
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 5);
+    client.assert_no_events_after_global_remove(g2, "disable phase before later re-enable");
+    assert!(
+        client
+            .trace
+            .contains(&DeadOutputTraceEvent::SurfaceLeave { global_name: g2 }),
+        "disabling output must emit wl_surface.leave for {g2} before global_remove: {:?}",
+        client.trace
+    );
+
+    state
+        .reconfigure_output(hdmi_id, hdmi_summary.clone())
+        .expect("re-enable HDMI-A-8 later");
+    state.dispatch(Action::MoveWindowToOutput {
+        window: win_id,
+        output: hdmi_id,
+    });
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 6);
+
+    client.assert_no_events_after_global_remove(g2, "later-turn re-enable without release");
+    assert!(
+        !client.trace.iter().any(|ev| match ev {
+            DeadOutputTraceEvent::OutputEvent { global_name, .. }
+            | DeadOutputTraceEvent::SurfaceEnter { global_name }
+            | DeadOutputTraceEvent::SurfaceLeave { global_name } => *global_name == g1,
+            DeadOutputTraceEvent::GlobalRemove(_) => false,
+        }),
+        "removed global {g1} must stay completely silent on later re-enable: {:?}",
+        client.trace
+    );
+    let g3 = client
+        .latest_global_for_name("HDMI-A-8")
+        .expect("new HDMI-A-8 global after later re-enable");
+    assert_ne!(g3, g2);
+    assert!(
+        client
+            .trace
+            .contains(&DeadOutputTraceEvent::SurfaceEnter { global_name: g3 }),
+        "surface must enter new HDMI-A-8 global {g3}: {:?}",
+        client.trace
+    );
+
+    // (c) Enter mirror mode, flush (without releasing g3), then exit mirror mode.
+    client.trace.clear();
+    let mut hdmi_mirrored = hdmi_summary.clone();
+    hdmi_mirrored.mirror_of = Some("kylver-0".to_owned());
+    state
+        .reconfigure_output(hdmi_id, hdmi_mirrored)
+        .expect("mirror HDMI-A-8 onto kylver-0");
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 5);
+    client.assert_no_events_after_global_remove(g3, "entering mirror mode");
+
+    state
+        .reconfigure_output(hdmi_id, hdmi_summary)
+        .expect("unmirror HDMI-A-8");
+    state.dispatch(Action::MoveWindowToOutput {
+        window: win_id,
+        output: hdmi_id,
+    });
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 6);
+
+    client.assert_no_events_after_global_remove(g3, "exiting mirror mode without release");
+    let g4 = client
+        .latest_global_for_name("HDMI-A-8")
+        .expect("new HDMI-A-8 global after unmirror");
+    assert_ne!(g4, g3);
+    assert!(
+        client
+            .trace
+            .contains(&DeadOutputTraceEvent::SurfaceEnter { global_name: g4 }),
+        "surface must enter new HDMI-A-8 global {g4} after unmirror: {:?}",
+        client.trace
+    );
+
+    // (d) Enter mirror mode onto a third output DP-3, then remove DP-3 so HDMI-A-8 is
+    //     automatically unmirrored via `OutputRegistry::remove_output`: g4 must stay silent after
+    //     its global_remove and HDMI-A-8 must publish a fresh global g5.
+    let dp3_summary = OutputSummary {
+        name: "DP-3".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        transform: 0,
+        x: 3520,
+        y: 0,
+        enabled: true,
+        ..OutputSummary::default()
+    };
+    let dp3_id = state.add_output(dp3_summary);
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 5);
+
+    client.trace.clear();
+    let hdmi_mirror_dp3 = OutputSummary {
+        name: "HDMI-A-8".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        transform: 0,
+        x: 1600,
+        y: 0,
+        enabled: true,
+        mirror_of: Some("DP-3".to_owned()),
+        ..OutputSummary::default()
+    };
+    state
+        .reconfigure_output(hdmi_id, hdmi_mirror_dp3)
+        .expect("mirror HDMI-A-8 onto DP-3");
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 5);
+    client.assert_no_events_after_global_remove(g4, "mirroring HDMI-A-8 onto DP-3");
+
+    assert!(state.remove_output(dp3_id).is_some());
+    state.dispatch(Action::MoveWindowToOutput {
+        window: win_id,
+        output: hdmi_id,
+    });
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 6);
+
+    client.assert_no_events_after_global_remove(g4, "auto-unmirror via mirror-source removal");
+    let g5 = client
+        .latest_global_for_name("HDMI-A-8")
+        .expect("new HDMI-A-8 global after mirror-source removal");
+    assert_ne!(g5, g4);
+    assert!(
+        client
+            .trace
+            .contains(&DeadOutputTraceEvent::SurfaceEnter { global_name: g5 }),
+        "surface must enter new HDMI-A-8 global {g5} after mirror-source removal: {:?}",
+        client.trace
+    );
+}
+
+// ============================================================================
+// Test 9 (#167): Off-screen scroll columns and overhanging floating windows
+// never enter neighbouring outputs or adopt their preferred scale
+// ============================================================================
+
+#[derive(Default)]
+struct PerSurfaceScaleRecord {
+    entered: Vec<String>,
+    left: Vec<String>,
+    preferred_scales: Vec<u32>,
+    preferred_buffer_scales: Vec<i32>,
+}
+
+#[derive(Default)]
+struct MultiWindowScaleClient {
+    compositor: Option<WlCompositor>,
+    wm_base: Option<XdgWmBase>,
+    fractional_mgr: Option<WpFractionalScaleManagerV1>,
+    output_names: HashMap<ClientObjectId, String>,
+    surfaces: HashMap<usize, PerSurfaceScaleRecord>,
+}
+
+impl Dispatch<WlRegistry, ()> for MultiWindowScaleClient {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wl_output" => {
+                    let _out: WlOutput = registry.bind(name, version.min(4), qh, ());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<WlCompositor, ()> for MultiWindowScaleClient {
+    fn event(
+        _: &mut Self,
+        _: &WlCompositor,
+        _: wl_compositor::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlOutput, ()> for MultiWindowScaleClient {
+    fn event(
+        state: &mut Self,
+        proxy: &WlOutput,
+        event: wl_output::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event {
+            state.output_names.insert(proxy.id(), name);
+        }
+    }
+}
+
+impl Dispatch<WpFractionalScaleManagerV1, ()> for MultiWindowScaleClient {
+    fn event(
+        _: &mut Self,
+        _: &WpFractionalScaleManagerV1,
+        _: wp_fractional_scale_manager_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, usize> for MultiWindowScaleClient {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        &idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state
+                .surfaces
+                .entry(idx)
+                .or_default()
+                .preferred_scales
+                .push(scale);
+        }
+    }
+}
+
+impl Dispatch<WlSurface, usize> for MultiWindowScaleClient {
+    fn event(
+        state: &mut Self,
+        _: &WlSurface,
+        event: wl_surface::Event,
+        &idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let rec = state.surfaces.entry(idx).or_default();
+        match event {
+            wl_surface::Event::Enter { output } => {
+                if let Some(name) = state.output_names.get(&output.id()).cloned() {
+                    rec.entered.push(name);
+                }
+            }
+            wl_surface::Event::Leave { output } => {
+                if let Some(name) = state.output_names.get(&output.id()).cloned() {
+                    rec.left.push(name);
+                }
+            }
+            wl_surface::Event::PreferredBufferScale { factor } => {
+                rec.preferred_buffer_scales.push(factor);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgWmBase, ()> for MultiWindowScaleClient {
+    fn event(
+        _: &mut Self,
+        wm: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, ()> for MultiWindowScaleClient {
+    fn event(
+        _: &mut Self,
+        xdg: &XdgSurface,
+        event: xdg_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg.ack_configure(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, ()> for MultiWindowScaleClient {
+    fn event(
+        _: &mut Self,
+        _: &XdgToplevel,
+        _: xdg_toplevel::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+#[test]
+fn offscreen_scroll_columns_and_overhanging_floating_windows_do_not_enter_neighbour_output() {
+    use kylver_compositor::state::SurfaceOutputState;
+    use smithay::wayland::compositor::with_states;
+
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-issue-167-test".to_owned(),
+        Size::new(1600, 900),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+    state
+        .set_layout("kylver.scroll")
+        .expect("switch to kylver.scroll");
+    let out_a = state.primary_output().expect("primary output A").id;
+    let out_b = state.add_output(OutputSummary {
+        name: "DP-2".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        scale_120: 180,
+        transform: 0,
+        x: 1600,
+        y: 0,
+        enabled: true,
+        ..OutputSummary::default()
+    });
+
+    let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+    let _srv = display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::default()))
+        .expect("insert client");
+
+    let conn = Connection::from_socket(client_sock).expect("connect");
+    let mut queue = conn.new_event_queue::<MultiWindowScaleClient>();
+    let qh = queue.handle();
+    let mut client = MultiWindowScaleClient::default();
+    let _reg = conn.display().get_registry(&qh, ());
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 5);
+
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+    let fs_mgr = client
+        .fractional_mgr
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    // (a) Map 4 windows on output A (1600x900 @ 1.0x) in `kylver.scroll` and focus window 2 so
+    //     that window 4 extends past x=1600 into output B's logical rect (1600..2880 @ 1.5x).
+    let mut handles = Vec::new();
+    let mut win_ids = Vec::new();
+    for idx in 0..4 {
+        let surf = comp.create_surface(&qh, idx);
+        let fs = fs_mgr.get_fractional_scale(&surf, &qh, idx);
+        let xdg = wm.get_xdg_surface(&surf, &qh, ());
+        let top = xdg.get_toplevel(&qh, ());
+        surf.commit();
+        pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 4);
+        let wid = state
+            .windows
+            .keys()
+            .copied()
+            .find(|id| !win_ids.contains(id))
+            .expect("new window registered");
+        win_ids.push(wid);
+        handles.push((surf, fs, xdg, top));
+    }
+
+    state.dispatch(Action::FocusWindow { id: win_ids[1] });
+    state.sync_all_window_output_memberships();
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 5);
+
+    // Confirm the layout genuinely placed at least one column overhanging into output B's rect.
+    let overhanging_scroll_col = win_ids.iter().any(|&wid| {
+        let r = state
+            .core
+            .window(wid)
+            .expect("window state")
+            .desired_pose
+            .rect;
+        r.x + r.width > 1600.0
+    });
+    assert!(
+        overhanging_scroll_col,
+        "expected at least one kylver.scroll column to overhang past x=1600 into DP-2's logical rect"
+    );
+
+    // Every scroll column owned by output A must enter ONLY output A and keep scale 120 (1.0x).
+    for (idx, &wid) in win_ids.iter().enumerate() {
+        let wl = state
+            .windows
+            .get(&wid)
+            .and_then(|w| w.wl_surface())
+            .expect("window wl_surface");
+        let (entered, scale_120) = with_states(&wl, |states| {
+            let lock = states
+                .data_map
+                .get::<Mutex<SurfaceOutputState>>()
+                .expect("SurfaceOutputState");
+            let guard = lock.lock().expect("lock");
+            (guard.entered.clone(), guard.last_scale_120)
+        });
+        assert_eq!(
+            entered,
+            vec![out_a],
+            "scroll column {idx} (rect={:?}) must enter ONLY output A ({out_a:?}), not neighbour output B ({out_b:?})",
+            state.core.window(wid).map(|w| w.desired_pose.rect)
+        );
+        assert_eq!(
+            scale_120, 120,
+            "scroll column {idx} must keep preferred scale 120 (1.0x), not DP-2's 180 (1.5x)"
+        );
+
+        let rec = client.surfaces.get(&idx).expect("client surface record");
+        assert!(
+            !rec.entered.iter().any(|n| n == "DP-2"),
+            "scroll column {idx} must never receive wl_surface.enter(DP-2): {:?}",
+            rec.entered
+        );
+        assert_eq!(
+            rec.preferred_scales.last().copied(),
+            Some(120),
+            "scroll column {idx} client fractional scale must stay 120: {:?}",
+            rec.preferred_scales
+        );
+    }
+
+    // (b) Floating window on output A overhanging into output B's logical rect must ALSO stay on
+    //     output A at scale 120 (1.0x).
+    let float_idx = 0;
+    let float_win = win_ids[float_idx];
+    state.dispatch(Action::ToggleFloating { id: float_win });
+    state.dispatch(Action::SetFloatingRect {
+        id: float_win,
+        rect: Rect::new(1300.0, 100.0, 600.0, 400.0),
+    });
+    state.sync_all_window_output_memberships();
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 5);
+
+    let float_rect = state
+        .core
+        .window(float_win)
+        .expect("floating window")
+        .desired_pose
+        .rect;
+    assert!(
+        float_rect.x + float_rect.width > 1600.0,
+        "floating window must overhang into output B's logical rect: {float_rect:?}"
+    );
+    let float_wl = state
+        .windows
+        .get(&float_win)
+        .and_then(|w| w.wl_surface())
+        .expect("floating wl_surface");
+    let (float_entered, float_scale) = with_states(&float_wl, |states| {
+        let lock = states
+            .data_map
+            .get::<Mutex<SurfaceOutputState>>()
+            .expect("SurfaceOutputState");
+        let guard = lock.lock().expect("lock");
+        (guard.entered.clone(), guard.last_scale_120)
+    });
+    assert_eq!(
+        float_entered,
+        vec![out_a],
+        "overhanging floating window on output A must enter ONLY output A"
+    );
+    assert_eq!(
+        float_scale, 120,
+        "overhanging floating window on output A must keep preferred scale 120"
+    );
+    let float_rec = client
+        .surfaces
+        .get(&float_idx)
+        .expect("floating client record");
+    assert!(
+        !float_rec.entered.iter().any(|n| n == "DP-2"),
+        "overhanging floating window must not receive wl_surface.enter(DP-2): {:?}",
+        float_rec.entered
+    );
+    assert_eq!(
+        float_rec.preferred_scales.last().copied(),
+        Some(120),
+        "overhanging floating window must keep preferred scale 120: {:?}",
+        float_rec.preferred_scales
+    );
+
+    // (c) Moving the window to output B must leave output A, enter output B, and update preferred
+    //     scale to 180 (1.5x) / preferred_buffer_scale 2.
+    state.dispatch(Action::MoveWindowToOutput {
+        window: float_win,
+        output: out_b,
+    });
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut client, 5);
+
+    let (moved_entered, moved_scale) = with_states(&float_wl, |states| {
+        let lock = states
+            .data_map
+            .get::<Mutex<SurfaceOutputState>>()
+            .expect("SurfaceOutputState");
+        let guard = lock.lock().expect("lock");
+        (guard.entered.clone(), guard.last_scale_120)
+    });
+    assert_eq!(
+        moved_entered,
+        vec![out_b],
+        "moved window must enter ONLY output B"
+    );
+    assert_eq!(
+        moved_scale, 180,
+        "moved window must adopt output B's preferred scale 180 (1.5x)"
+    );
+    let moved_rec = client
+        .surfaces
+        .get(&float_idx)
+        .expect("moved client record");
+    assert!(
+        moved_rec.left.iter().any(|n| n == "kylver-0"),
+        "moving window to DP-2 must emit wl_surface.leave(kylver-0): {:?}",
+        moved_rec.left
+    );
+    assert!(
+        moved_rec.entered.iter().any(|n| n == "DP-2"),
+        "moving window to DP-2 must emit wl_surface.enter(DP-2): {:?}",
+        moved_rec.entered
+    );
+    assert_eq!(
+        moved_rec.preferred_scales.last().copied(),
+        Some(180),
+        "moving window to DP-2 must update fractional scale to 180: {:?}",
+        moved_rec.preferred_scales
+    );
+    assert_eq!(
+        moved_rec.preferred_buffer_scales.last().copied(),
+        Some(2),
+        "moving window to DP-2 must update preferred_buffer_scale to 2: {:?}",
+        moved_rec.preferred_buffer_scales
+    );
+
+    drop(handles);
+}

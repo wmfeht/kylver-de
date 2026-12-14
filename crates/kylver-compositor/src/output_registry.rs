@@ -171,6 +171,7 @@ impl OutputRegistry {
                 other.mirror_of = None;
                 other.info.mirror_of = None;
                 if other.is_independent() && other.global.is_none() {
+                    other.wl_output = create_smithay_output(&other.info);
                     other.global = Some(other.wl_output.create_global::<KylverState>(dh));
                 }
                 unmirrored.push(other.id);
@@ -178,6 +179,62 @@ impl OutputRegistry {
         }
 
         Some((removed, unmirrored))
+    }
+
+    fn validate_output_update(
+        &self,
+        id: OutputId,
+        info: OutputSummary,
+    ) -> Result<ValidatedOutputUpdate, String> {
+        let Some(managed) = self.outputs.get(&id) else {
+            return Err(format!("unknown output id {}", id.0));
+        };
+
+        let normalized = normalize_output_summary(info);
+        let mirror_of = if let Some(ref target_name) = normalized.mirror_of {
+            let target_id = self.validate_mirror_target(id, target_name)?;
+            Some(target_id)
+        } else {
+            None
+        };
+
+        let will_be_independent = normalized.enabled && mirror_of.is_none();
+        if !will_be_independent && !self.has_other_independent_output(id) {
+            if !normalized.enabled {
+                return Err("cannot disable the last active monitor".to_owned());
+            }
+            return Err("cannot mirror the last independent monitor".to_owned());
+        }
+
+        let name_changed = managed.info.name != normalized.name;
+        let will_retire_global = managed.global.is_some() && (name_changed || !will_be_independent);
+
+        Ok(ValidatedOutputUpdate {
+            normalized,
+            mirror_of,
+            will_be_independent,
+            name_changed,
+            will_retire_global,
+        })
+    }
+
+    /// Validates a prospective [`Self::update_output`] call and reports whether applying it will
+    /// retire an active `wl_output` global (due to disabling, entering mirror mode, or renaming
+    /// the connector).
+    ///
+    /// Callers can use this to emit `wl_surface.leave` for surfaces on the old `wl_output`
+    /// strictly before [`Self::update_output`] disables the global and sends
+    /// `wl_registry.global_remove`.
+    ///
+    /// # Errors
+    /// Returns the same validation error as [`Self::update_output`] when `info` is invalid.
+    pub fn will_retire_global_on_update(
+        &self,
+        id: OutputId,
+        info: &OutputSummary,
+    ) -> Result<bool, String> {
+        self.validate_output_update(id, info.clone())
+            .map(|validated| validated.will_retire_global)
     }
 
     /// Validates and applies updated metadata/mode/scale/position/transform/mirroring/enabled
@@ -197,52 +254,35 @@ impl OutputRegistry {
         info: OutputSummary,
     ) -> Result<(&ManagedOutput, Vec<OutputId>), String> {
         self.reap_retired_globals(dh, GLOBAL_REAP_GRACE);
-        if !self.outputs.contains_key(&id) {
-            return Err(format!("unknown output id {}", id.0));
-        }
-
-        let mut normalized = normalize_output_summary(info);
-        let mirror_of = if let Some(ref target_name) = normalized.mirror_of {
-            let target_id = self.validate_mirror_target(id, target_name)?;
-            Some(target_id)
-        } else {
-            None
-        };
-
-        let will_be_independent = normalized.enabled && mirror_of.is_none();
-        if !will_be_independent && !self.has_other_independent_output(id) {
-            if !normalized.enabled {
-                return Err("cannot disable the last active monitor".to_owned());
-            }
-            return Err("cannot mirror the last independent monitor".to_owned());
-        }
+        let ValidatedOutputUpdate {
+            mut normalized,
+            mirror_of,
+            will_be_independent,
+            name_changed,
+            ..
+        } = self.validate_output_update(id, info)?;
 
         let mut retired_global = None;
-        let name_changed;
         {
             let Some(managed) = self.outputs.get_mut(&id) else {
                 return Err(format!("unknown output id {}", id.0));
             };
 
-            // Recreate the Smithay `Output` global if the connector name changed (e.g. startup
-            // placeholder `"kylver-0"` promoted to real DRM connector `"DP-1"`). Mirrored and
-            // disabled outputs do not publish a separate `wl_output` global so clients never treat
-            // a mirror as extra desktop space.
-            name_changed = managed.info.name != normalized.name;
-            if name_changed {
+            // Keep the existing Smithay `Output` and `wl_output` global only while an already-
+            // published independent output stays independent under the same connector name.
+            // Otherwise (rename, disable, mirror, re-enable, or unmirror), retire any active
+            // global and allocate a fresh Smithay `Output` so clients still holding an unreleased
+            // `wl_output` bound to a removed global never receive further `wl_output` or
+            // `wl_surface.enter` events on that dead object.
+            let keep_existing_global =
+                !name_changed && managed.global.is_some() && will_be_independent;
+            if keep_existing_global {
+                apply_summary_to_smithay_output(&managed.wl_output, &normalized);
+            } else {
                 retired_global = managed.global.take();
                 managed.wl_output = create_smithay_output(&normalized);
                 if will_be_independent {
                     managed.global = Some(managed.wl_output.create_global::<KylverState>(dh));
-                }
-            } else {
-                apply_summary_to_smithay_output(&managed.wl_output, &normalized);
-                if will_be_independent {
-                    if managed.global.is_none() {
-                        managed.global = Some(managed.wl_output.create_global::<KylverState>(dh));
-                    }
-                } else {
-                    retired_global = managed.global.take();
                 }
             }
         }
@@ -266,8 +306,8 @@ impl OutputRegistry {
         managed.info = normalized;
 
         // If this output was disabled, clear any mirrors targeting it so they do not point to a
-        // disabled head (publishing their `wl_output` globals once they become independent);
-        // otherwise keep mirrored connector names in sync if `id` was renamed.
+        // disabled head (publishing their `wl_output` globals on fresh Smithay `Output`s once they
+        // become independent); otherwise keep mirrored connector names in sync if `id` was renamed.
         let mut unmirrored = Vec::new();
         if !new_enabled {
             for other in self.outputs.values_mut() {
@@ -275,6 +315,7 @@ impl OutputRegistry {
                     other.mirror_of = None;
                     other.info.mirror_of = None;
                     if other.is_independent() && other.global.is_none() {
+                        other.wl_output = create_smithay_output(&other.info);
                         other.global = Some(other.wl_output.create_global::<KylverState>(dh));
                     }
                     unmirrored.push(other.id);
@@ -419,13 +460,13 @@ impl OutputRegistry {
             .find(|out| out.info.name == trimmed)
     }
 
-    /// Looks up a managed output matching a Smithay [`Output`] handle.
+    /// Looks up a managed output matching a Smithay [`Output`] handle by object identity so
+    /// stale `wl_output` resources from retired globals never alias a re-enabled output.
     #[must_use]
     pub fn output_by_wl_output(&self, wl_output: &Output) -> Option<&ManagedOutput> {
         self.outputs
             .values()
             .find(|out| out.wl_output == *wl_output)
-            .or_else(|| self.output_by_name(&wl_output.name()))
     }
 
     /// Looks up a managed output from a client `wl_output` protocol resource.
@@ -592,6 +633,14 @@ impl OutputRegistry {
         self.next_id = id.0.saturating_add(1);
         id
     }
+}
+
+struct ValidatedOutputUpdate {
+    normalized: OutputSummary,
+    mirror_of: Option<OutputId>,
+    will_be_independent: bool,
+    name_changed: bool,
+    will_retire_global: bool,
 }
 
 /// Pure multi-rectangle pointer clamping with smooth edge-sliding.
@@ -1544,6 +1593,77 @@ mod tests {
             client.entered_outputs.iter().any(|n| n == "DP-2"),
             "moving window to DP-2 must enter DP-2: {:?}",
             client.entered_outputs
+        );
+    }
+
+    #[test]
+    fn disabling_or_mirroring_and_reenabling_allocates_fresh_smithay_output_and_rejects_stale_lookup()
+     {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let dh = display.handle();
+        let mut reg = OutputRegistry::new();
+
+        let _a = reg.register_output(&dh, summary("DP-1", 0, 0, 1600, 900));
+        let b = reg.register_output(&dh, summary("HDMI-A-8", 1600, 0, 1920, 1080));
+        let out_initial = reg.get(b).expect("b").wl_output.clone();
+        assert_eq!(reg.output_by_wl_output(&out_initial).map(|o| o.id), Some(b));
+
+        // Normal in-place mode/scale update preserves the same Smithay `Output`.
+        let mut b_rescaled = reg.get(b).expect("b").info.clone();
+        b_rescaled.scale_120 = 180;
+        assert!(
+            !reg.will_retire_global_on_update(b, &b_rescaled)
+                .expect("validate rescale")
+        );
+        reg.update_output(&dh, b, b_rescaled).expect("rescale b");
+        assert_eq!(reg.get(b).expect("b").wl_output, out_initial);
+
+        // Disabling B must retire its global and detach the old Smithay `Output`.
+        let mut b_disabled = reg.get(b).expect("b").info.clone();
+        b_disabled.enabled = false;
+        assert!(
+            reg.will_retire_global_on_update(b, &b_disabled)
+                .expect("validate disable")
+        );
+        reg.update_output(&dh, b, b_disabled).expect("disable b");
+        assert!(reg.get(b).expect("b").global.is_none());
+        assert_ne!(reg.get(b).expect("b").wl_output, out_initial);
+        assert!(reg.output_by_wl_output(&out_initial).is_none());
+
+        // Re-enabling B under the same name must publish a fresh Smithay `Output`, and stale
+        // lookup with `out_initial` must still return `None`.
+        let mut b_reenabled = reg.get(b).expect("b").info.clone();
+        b_reenabled.enabled = true;
+        reg.update_output(&dh, b, b_reenabled).expect("re-enable b");
+        let out_after_reenable = reg.get(b).expect("b").wl_output.clone();
+        assert!(reg.get(b).expect("b").global.is_some());
+        assert_ne!(out_after_reenable, out_initial);
+        assert!(reg.output_by_wl_output(&out_initial).is_none());
+        assert_eq!(
+            reg.output_by_wl_output(&out_after_reenable).map(|o| o.id),
+            Some(b)
+        );
+
+        // Mirroring then unmirroring B must likewise replace the Smithay `Output`.
+        let mut b_mirrored = reg.get(b).expect("b").info.clone();
+        b_mirrored.mirror_of = Some("DP-1".to_owned());
+        assert!(
+            reg.will_retire_global_on_update(b, &b_mirrored)
+                .expect("validate mirror")
+        );
+        reg.update_output(&dh, b, b_mirrored).expect("mirror b");
+        assert!(reg.output_by_wl_output(&out_after_reenable).is_none());
+
+        let mut b_unmirrored = reg.get(b).expect("b").info.clone();
+        b_unmirrored.mirror_of = None;
+        reg.update_output(&dh, b, b_unmirrored).expect("unmirror b");
+        let out_after_unmirror = reg.get(b).expect("b").wl_output.clone();
+        assert_ne!(out_after_unmirror, out_after_reenable);
+        assert_ne!(out_after_unmirror, out_initial);
+        assert!(reg.output_by_wl_output(&out_after_reenable).is_none());
+        assert_eq!(
+            reg.output_by_wl_output(&out_after_unmirror).map(|o| o.id),
+            Some(b)
         );
     }
 }
