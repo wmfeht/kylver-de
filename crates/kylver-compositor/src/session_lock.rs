@@ -4084,15 +4084,56 @@ mod tests {
             // Restore out2 powered on for next check.
             assert!(!state.set_output_powered_for_lock(out2, true));
 
-            // 3. Removing a pending output unblocks locked().
-            let l1_lock3 = l1_mgr.lock(&l1_qh, ());
+            // 3b. Regression: DPMS-off -> disable (`reconfigure_output(enabled = false)`) ->
+            //     re-enable (`reconfigure_output(enabled = true)`) must clear stale
+            //     `powered_off_outputs` so the re-enabled output is awaited before `locked()`.
+            assert!(!state.set_output_powered_for_lock(out2, false));
+            assert!(state.session_lock.is_output_powered_off(out2));
+            let mut out2_disabled = state.outputs.get(out2).expect("out2").info.clone();
+            out2_disabled.enabled = false;
+            state
+                .reconfigure_output(out2, out2_disabled)
+                .expect("disable out2");
+            assert!(
+                !state.session_lock.is_output_powered_off(out2),
+                "disabling a DPMS-off output must clear stale powered_off_outputs entry"
+            );
+            let mut out2_reenabled = state.outputs.get(out2).expect("out2").info.clone();
+            out2_reenabled.enabled = true;
+            state
+                .reconfigure_output(out2, out2_reenabled)
+                .expect("re-enable out2");
+
+            let l1_lock_reenable = l1_mgr.lock(&l1_qh, ());
             pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
             assert_eq!(l1.locked_events, 2);
+            assert!(state.session_lock.is_output_pending_locked(out1));
+            assert!(
+                state.session_lock.is_output_pending_locked(out2),
+                "re-enabled output must be awaited before emitting locked()"
+            );
+            assert!(!state.mark_output_locked_frame_presented(out1));
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(
+                l1.locked_events, 2,
+                "presenting out1 alone must not emit locked() while re-enabled out2 is pending"
+            );
+            assert!(state.mark_output_locked_frame_presented(out2));
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 3);
+            l1_lock_reenable.unlock_and_destroy();
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+
+            // 3c. Removing a pending output unblocks locked().
+            let l1_lock3 = l1_mgr.lock(&l1_qh, ());
+            pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
+            assert_eq!(l1.locked_events, 3);
             assert!(!state.mark_output_locked_frame_presented(out1));
             assert!(state.remove_output(out2).is_some());
             pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
             assert_eq!(
-                l1.locked_events, 3,
+                l1.locked_events, 4,
                 "removing remaining pending output must unblock locked()"
             );
             l1_lock3.unlock_and_destroy();
@@ -4105,7 +4146,7 @@ mod tests {
             let l1_lock4 = l1_mgr.lock(&l1_qh, ());
             pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
             assert_eq!(
-                l1.locked_events, 4,
+                l1.locked_events, 5,
                 "lock() when all outputs are DPMS-off must send locked() immediately"
             );
             l1_lock4.unlock_and_destroy();
@@ -4117,7 +4158,7 @@ mod tests {
             let l1_lock5 = l1_mgr.lock(&l1_qh, ());
             pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
             assert_eq!(
-                l1.locked_events, 5,
+                l1.locked_events, 6,
                 "lock() while VT presentation is paused must send locked() immediately"
             );
             l1_lock5.unlock_and_destroy();
@@ -4129,7 +4170,7 @@ mod tests {
             //    presentation does not panic or emit `locked()`.
             let l1_lock6 = l1_mgr.lock(&l1_qh, ());
             pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
-            assert_eq!(l1.locked_events, 5);
+            assert_eq!(l1.locked_events, 6);
             l1_lock6.destroy();
             pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
             assert!(
@@ -4142,7 +4183,7 @@ mod tests {
             );
             assert!(!state.mark_output_locked_frame_presented(out1));
             pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
-            assert_eq!(l1.locked_events, 5);
+            assert_eq!(l1.locked_events, 6);
 
             // 6. Client calling `unlock_and_destroy()` before `locked()` was sent posts
             //    `Error::InvalidUnlock` and keeps session locked (`LockedCrashed`).
@@ -4169,7 +4210,7 @@ mod tests {
             let l1_lock7 = l1_mgr.lock(&l1_qh, ());
             pump_pair(&mut display, &mut state, &l1_conn, &mut l1_queue, &mut l1);
             assert_eq!(
-                l1.locked_events, 6,
+                l1.locked_events, 7,
                 "lock() with zero outputs must send locked() immediately"
             );
             assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);

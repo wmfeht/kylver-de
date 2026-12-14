@@ -5210,6 +5210,7 @@ impl KylverState {
 
         if !enabled {
             let _ = self.gamma_control.handle_output_disabled(id);
+            self.session_lock.handle_output_removed(id);
             if let Some(ref prev_name) = old_name {
                 self.image_capture.handle_output_removed(prev_name);
             }

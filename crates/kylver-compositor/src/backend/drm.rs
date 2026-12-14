@@ -4461,6 +4461,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                         slot.pending_frame = None;
                         mode_switch_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                         slot.vblank_pending = false;
+                        slot.session_lock_frame_pending = false;
                         slot.busy_retry_at = None;
                         slot.first_frame = true;
                         slot.needs_redraw = true;
@@ -4641,6 +4642,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                 slot.mirror_of = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
                 rt.state
                     .set_output_gamma_size(output_id, slot.gamma.gamma_size());
+                let _ = rt.state.set_output_powered_for_lock(output_id, true);
                 rt.crtc_to_output.insert(crtc_handle, output_id);
                 rt.outputs.insert(output_id, slot);
                 info!(
@@ -10378,6 +10380,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.pending_frame = None;
                 pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                 slot.vblank_pending = false;
+                slot.session_lock_frame_pending = false;
                 slot.busy_retry_at = None;
                 slot.first_frame = true;
                 clear_overlay_cache = true;
