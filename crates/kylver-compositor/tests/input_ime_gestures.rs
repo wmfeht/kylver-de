@@ -4005,3 +4005,212 @@ fn virtual_keyboard_destroy_and_disconnect_release_keys_and_reset_modifiers() {
         "releasing physical Shift must return depressed modifiers to 0"
     );
 }
+
+#[test]
+fn custom_vk_keymap_restore_preserves_capslock_and_live_vk_modifiers_across_physical_key_and_layout_switch()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let (mut display, mut state) = create_isolated_state(
+        &tmp,
+        "kylver-e2e-vk-restore-locks",
+        Size::new(1280, 720),
+        None,
+        Some("[keyboard]\nlayout = \"us,de\"\n"),
+    );
+
+    // Connect Client A, map window, and focus it.
+    let (app_conn, mut app_q, mut app_client) =
+        connect_full_client(&mut display, &mut state, ClientState::default());
+    let _win = map_window(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+        640,
+        480,
+    );
+    let win_id = *state.windows.keys().next().expect("app window");
+    let server_surf = state
+        .windows
+        .get(&win_id)
+        .and_then(ManagedWindow::wl_surface)
+        .expect("server wl_surface");
+    let kbd = state.keyboard.clone();
+    kbd.set_focus(
+        &mut state,
+        Some(FocusTarget::Wayland(server_surf)),
+        SERIAL_COUNTER.next_serial(),
+    );
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+
+    // 1. Enable physical CapsLock on layout 0 ("us").
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_CAPSLOCK), KeyState::Pressed, 100);
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_CAPSLOCK), KeyState::Released, 110);
+    assert!(
+        state.modifiers.caps_lock && state.keyboard_locks.caps_lock,
+        "physical CapsLock must be active before VK activity; got {:?}",
+        state.modifiers
+    );
+
+    // 2. Connect a second VK (`vk_mod`) holding `modifiers(Ctrl=0x04)` AND a custom-keymap VK
+    //    (`vk_custom`, single-layout German keymap where EVDEV_KEY_Y produces 'Z' under CapsLock).
+    let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let us_keymap = xkb::Keymap::new_from_names(
+        &xkb_ctx,
+        "",
+        "",
+        "us",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .expect("compile us keymap");
+    let de_keymap = xkb::Keymap::new_from_names(
+        &xkb_ctx,
+        "",
+        "",
+        "de",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .expect("compile de keymap");
+    let us_keymap_text = us_keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    let de_keymap_text = de_keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+
+    let mut vk_mod = connect_raw_virtual_keyboard_client(&mut display, &mut state, &us_keymap_text);
+    raw_send_and_dispatch(
+        &mut vk_mod,
+        &wl_msg_u32s(5, 2, &[0x04, 0, 0, 0]), // modifiers(Ctrl)
+        &mut display,
+        &mut state,
+    );
+    assert!(
+        state.modifiers.caps_lock && state.modifiers.ctrl,
+        "CapsLock and vk_mod Ctrl must both be active; got {:?}",
+        state.modifiers
+    );
+
+    let mut vk_custom =
+        connect_raw_virtual_keyboard_client(&mut display, &mut state, &de_keymap_text);
+    app_client.keys.clear();
+    let mut vk_type_y = Vec::new();
+    vk_type_y.extend_from_slice(&wl_msg_u32s(5, 1, &[200, EVDEV_KEY_Y, 1]));
+    vk_type_y.extend_from_slice(&wl_msg_u32s(5, 1, &[210, EVDEV_KEY_Y, 0]));
+    raw_send_and_dispatch(&mut vk_custom, &vk_type_y, &mut display, &mut state);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        state.virtual_keyboards.has_active_virtual_keymap(),
+        "custom VK keymap must be active while vk_custom is connected"
+    );
+    assert!(
+        app_client.keys.iter().any(|k| {
+            k.key == EVDEV_KEY_Y && k.pressed && k.keysym_raw == Some(xkb::keysyms::KEY_Z)
+        }),
+        "custom DE VK with CapsLock active must deliver uppercase 'Z'; got {:?}",
+        app_client.keys
+    );
+
+    // 3. While BOTH `vk_custom` and `vk_mod` remain connected, send a PHYSICAL EVDEV_KEY_Y:
+    //    - Physical `us` keymap MUST be restored,
+    //    - Physical `CapsLock` MUST stay active (producing uppercase 'Y', NOT 'y'),
+    //    - Live `vk_mod` `Ctrl` MUST stay active!
+    app_client.keys.clear();
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_Y), KeyState::Pressed, 300);
+    state.handle_key_event(xkb_keycode(EVDEV_KEY_Y), KeyState::Released, 310);
+    pump_client(
+        &mut display,
+        &mut state,
+        &app_conn,
+        &mut app_q,
+        &mut app_client,
+    );
+    assert!(
+        !state.virtual_keyboards.has_active_virtual_keymap(),
+        "physical keystroke must restore the physical keymap"
+    );
+    assert!(
+        state.modifiers.caps_lock && state.keyboard_locks.caps_lock && state.modifiers.ctrl,
+        "restoring physical keymap on physical input must preserve CapsLock and live vk_mod Ctrl; got {:?}",
+        state.modifiers
+    );
+    assert!(
+        app_client.keys.iter().any(|k| {
+            k.key == EVDEV_KEY_Y
+                && k.pressed
+                && k.keysym_raw == Some(xkb::keysyms::KEY_Y)
+                && (k.mods_depressed & 0x04) != 0
+        }),
+        "physical EVDEV_KEY_Y after custom VK must decode as uppercase 'Y' with Ctrl depressed; got {:?}",
+        app_client.keys
+    );
+
+    // 4. Re-activate `vk_custom`'s custom keymap, then call `cycle_keyboard_layout(1)` ->
+    //    physical `"us,de"` keymap must restore, switch to layout 1 ("DE"), AND preserve BOTH
+    //    `CapsLock` and live `vk_mod` `Ctrl`!
+    raw_send_and_dispatch(&mut vk_custom, &vk_type_y, &mut display, &mut state);
+    assert!(state.virtual_keyboards.has_active_virtual_keymap());
+
+    let snap_after_cycle = state.cycle_keyboard_layout(1);
+    assert_eq!(snap_after_cycle.active_index, 1);
+    assert_eq!(snap_after_cycle.active_short_code, "DE");
+    assert!(
+        !state.virtual_keyboards.has_active_virtual_keymap(),
+        "cycle_keyboard_layout must restore physical keymap"
+    );
+    assert!(
+        state.modifiers.caps_lock
+            && state.keyboard_locks.caps_lock
+            && state.modifiers.ctrl
+            && state.modifiers.serialized.layout_effective == 1,
+        "cycle_keyboard_layout after custom VK must preserve CapsLock, live vk_mod Ctrl, and switch to group 1; got {:?}",
+        state.modifiers
+    );
+
+    // 5. Re-activate `vk_custom`'s custom keymap, then call `set_keyboard_layout_index(0)` ->
+    //    must restore physical keymap at group 0 ("US") AND preserve CapsLock + live vk_mod Ctrl!
+    raw_send_and_dispatch(&mut vk_custom, &vk_type_y, &mut display, &mut state);
+    assert!(state.virtual_keyboards.has_active_virtual_keymap());
+
+    let snap_after_set = state
+        .set_keyboard_layout_index(0)
+        .expect("set layout index 0");
+    assert_eq!(snap_after_set.active_index, 0);
+    assert_eq!(snap_after_set.active_short_code, "US");
+    assert!(
+        state.modifiers.caps_lock
+            && state.keyboard_locks.caps_lock
+            && state.modifiers.ctrl
+            && state.modifiers.serialized.layout_effective == 0,
+        "set_keyboard_layout_index after custom VK must preserve CapsLock, live vk_mod Ctrl, and switch to group 0; got {:?}",
+        state.modifiers
+    );
+
+    // 6. Disconnect `vk_mod` -> Ctrl clears while physical CapsLock remains active!
+    drop(vk_mod);
+    drop(vk_custom);
+    for _ in 0..4 {
+        let _ = display.dispatch_clients(&mut state);
+        let _ = display.flush_clients();
+    }
+    assert!(
+        state.modifiers.caps_lock
+            && !state.modifiers.ctrl
+            && state.modifiers.serialized.depressed == 0,
+        "disconnecting VKs must clear Ctrl while preserving physical CapsLock; got {:?}",
+        state.modifiers
+    );
+}

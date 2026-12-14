@@ -222,6 +222,12 @@ impl VirtualKeyboardRegistry {
         self.physical_mods = mods;
     }
 
+    /// Updates only the active physical layout group on [`Self::physical_mods`] without clobbering
+    /// physical modifier or lock flags (`CapsLock`, `NumLock`).
+    pub fn set_physical_layout_group(&mut self, group: u32) {
+        self.physical_mods.serialized.layout_effective = group;
+    }
+
     /// Clears the cached physical keymap and active virtual keymap marker after
     /// `XkbRuntimeState::apply_keyboard_config` installs a new physical keymap onto `state.keyboard`.
     pub fn on_physical_keymap_reconfigured(&mut self, physical_mods: ModifiersState) {
@@ -258,11 +264,28 @@ impl VirtualKeyboardRegistry {
             self.physical_keymap_cache = Some(PhysicalKeymapCache { text, keymap });
         }
 
+        let any_vk_caps = self
+            .instances
+            .values()
+            .any(|inst| inst.modifiers.mods.caps_lock);
+        let any_vk_num = self
+            .instances
+            .values()
+            .any(|inst| inst.modifiers.mods.num_lock);
+
         if let Some(cache) = self.physical_keymap_cache.as_ref() {
             let mut xkb_state = xkb::State::new(&cache.keymap);
             let locked_snapshot = ModifiersState {
-                caps_lock: self.physical_mods.caps_lock,
-                num_lock: self.physical_mods.num_lock,
+                caps_lock: if any_vk_caps {
+                    self.physical_mods.caps_lock
+                } else {
+                    live_keyboard_mods.caps_lock
+                },
+                num_lock: if any_vk_num {
+                    self.physical_mods.num_lock
+                } else {
+                    live_keyboard_mods.num_lock
+                },
                 ..ModifiersState::default()
             };
             let serialized = locked_snapshot.serialize_back(&xkb_state);
@@ -272,6 +295,7 @@ impl VirtualKeyboardRegistry {
             }
             let mut next = ModifiersState::default();
             next.update_with(&xkb_state);
+            next.serialized.layout_effective = self.physical_mods.serialized.layout_effective;
             self.physical_mods = next;
         }
     }
@@ -410,11 +434,22 @@ fn ensure_physical_keymap_cached(state: &mut KylverState) {
 }
 
 /// Restores the physical seat XKB keymap onto `state.keyboard` if a custom virtual keyboard keymap
-/// is currently installed.
+/// is currently installed, re-applying physical locks (`CapsLock` / `NumLock`) and any live
+/// virtual-keyboard modifiers while respecting lock-screen focus isolation.
 pub(crate) fn restore_physical_keymap_if_virtual_active(state: &mut KylverState) -> bool {
     if !state.virtual_keyboards.has_active_virtual_keymap() {
         return false;
     }
+    if state.core.is_locked() {
+        let _ = state.poll_session_lock();
+        state.sync_lock_keyboard_focus();
+    }
+    let allow_focus_delivery = !state.core.is_locked()
+        || matches!(
+            state.keyboard.current_focus(),
+            Some(FocusTarget::LockSurface(_))
+        );
+
     state.virtual_keyboards.clear_active_virtual_keymap();
     let xkb_runtime = std::mem::take(&mut state.xkb_runtime);
     let keyboard = state.keyboard.clone();
@@ -427,6 +462,7 @@ pub(crate) fn restore_physical_keymap_if_virtual_active(state: &mut KylverState)
             num_lock: state.modifiers.num_lock,
         };
         let _ = state.sync_led_state_from_keyboard();
+        apply_effective_modifiers(state, allow_focus_delivery);
     }
     restored
 }
@@ -462,7 +498,6 @@ fn ensure_virtual_keymap_active(state: &mut KylverState, vk_id: VirtualKeyboardI
     if matches_physical {
         if state.virtual_keyboards.has_active_virtual_keymap() {
             let _ = restore_physical_keymap_if_virtual_active(state);
-            apply_effective_modifiers(state, true);
         }
         return;
     }
@@ -496,6 +531,19 @@ fn ensure_virtual_keymap_active(state: &mut KylverState, vk_id: VirtualKeyboardI
 /// modifiers and all currently live virtual keyboards, broadcasting `wl_keyboard::modifiers`
 /// once to the focused surface when delivery is permitted and the serialized state changed.
 fn apply_effective_modifiers(state: &mut KylverState, allow_focus_delivery: bool) {
+    let physical_layout = state.xkb_runtime.active_layout_index();
+    reconcile_modifiers_for_physical_layout(state, physical_layout, allow_focus_delivery);
+}
+
+/// Same as [`apply_effective_modifiers`], accepting an explicit `physical_layout` index for
+/// callers (such as [`crate::xkb_state::XkbRuntimeState::cycle_layout`] and
+/// [`crate::xkb_state::XkbRuntimeState::set_layout_index`]) that temporarily move
+/// `state.xkb_runtime` out of `state` while restoring the physical keymap.
+pub(crate) fn reconcile_modifiers_for_physical_layout(
+    state: &mut KylverState,
+    physical_layout: u32,
+    allow_focus_delivery: bool,
+) {
     if state.core.is_locked() {
         state.sync_lock_keyboard_focus();
     }
@@ -503,13 +551,22 @@ fn apply_effective_modifiers(state: &mut KylverState, allow_focus_delivery: bool
     let keyboard = state.keyboard.clone();
     let before_mods = keyboard.modifier_state();
     let target_mods = state.virtual_keyboards.effective_modifiers();
-    let physical_layout = state.xkb_runtime.active_layout_index();
     let target_group = state
         .virtual_keyboards
         .effective_layout_group(physical_layout);
 
+    let layout_count = keyboard.with_xkb_state(state, |ctx| {
+        let xkb = ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
+        u32::try_from(xkb.layouts().count()).unwrap_or(0)
+    });
+    let clamped_group = if layout_count > 0 {
+        target_group.min(layout_count.saturating_sub(1))
+    } else {
+        0
+    };
+
     let needs_update = modifier_flags_differ(&before_mods, &target_mods)
-        || before_mods.serialized.layout_effective != target_group
+        || before_mods.serialized.layout_effective != clamped_group
         || before_mods.serialized.latched != 0
         || (before_mods.serialized.depressed != 0 && !has_any_modifier_flag(&target_mods));
 
@@ -517,20 +574,25 @@ fn apply_effective_modifiers(state: &mut KylverState, allow_focus_delivery: bool
         return;
     }
 
+    // Smithay 0.7's `KeyboardHandle::set_modifier_state` resets `xkb::State`'s locked layout to 0
+    // while leaving `mods_state.serialized.layout_effective` at the pre-call value. When the
+    // target group is 0 and the previous layout was non-zero, transition layout to 0 first so
+    // `mods_state.serialized.layout_effective` stays accurate (when `clamped_group > 0`, the
+    // subsequent `ctx.set_layout(Layout(clamped_group))` transitions `0 -> clamped_group` and
+    // always resyncs `mods_state` via `update_with`).
+    let mut broadcasted_by_xkb = false;
+    if clamped_group == 0 && before_mods.serialized.layout_effective != 0 {
+        keyboard.with_xkb_state(state, |mut ctx| {
+            ctx.set_layout(Layout(0));
+        });
+        broadcasted_by_xkb = true;
+    }
+
     let _ = keyboard.set_modifier_state(target_mods);
     let mid_serialized = keyboard.modifier_state().serialized;
 
     keyboard.with_xkb_state(state, |mut ctx| {
-        let count = {
-            let xkb = ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
-            u32::try_from(xkb.layouts().count()).unwrap_or(0)
-        };
-        let clamped = if count > 0 {
-            target_group.min(count.saturating_sub(1))
-        } else {
-            0
-        };
-        ctx.set_layout(Layout(clamped));
+        ctx.set_layout(Layout(clamped_group));
     });
 
     let after_mods = keyboard.modifier_state();
@@ -549,9 +611,11 @@ fn apply_effective_modifiers(state: &mut KylverState, allow_focus_delivery: bool
     let _ = state.sync_led_state_from_keyboard();
     state.disarm_key_repeat_for_modifiers();
 
-    // `with_xkb_state` already emits `KeyboardTarget::modifiers` when `set_layout` mutated state
-    // (`after_mods.serialized != mid_serialized`). When `set_layout` was a no-op, emit once here.
-    if after_mods.serialized != before_mods.serialized
+    // `with_xkb_state` already emits `KeyboardTarget::modifiers` when the final `set_layout`
+    // mutated state (`after_mods.serialized != mid_serialized`). Emit here if the final state
+    // differs from `before_mods` (or if an earlier pre-reset emitted stale modifiers before
+    // `set_modifier_state` applied `target_mods`).
+    if (after_mods.serialized != before_mods.serialized || broadcasted_by_xkb)
         && after_mods.serialized == mid_serialized
         && allow_focus_delivery
         && (!state.core.is_locked()
@@ -817,7 +881,6 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for KylverState {
                 let _dispatch_guard = state.ime.enter_virtual_keyboard_dispatch();
                 ensure_virtual_keymap_active(state, data.id);
 
-                let has_custom_keymap = state.virtual_keyboards.has_active_virtual_keymap();
                 if let Some(inst) = state.virtual_keyboards.instances.get_mut(&data.id)
                     && let Some(vk_xkb) = inst.xkb_state.as_mut()
                 {
@@ -835,11 +898,7 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for KylverState {
                         clamped_group,
                     );
                     inst.modifiers.mods.update_with(vk_xkb);
-                    inst.modifiers.group = if has_custom_keymap || clamped_group != 0 {
-                        Some(clamped_group)
-                    } else {
-                        None
-                    };
+                    inst.modifiers.group = (clamped_group != 0).then_some(clamped_group);
                 }
 
                 apply_effective_modifiers(state, true);

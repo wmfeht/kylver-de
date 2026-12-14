@@ -579,9 +579,16 @@ impl XkbRuntimeState {
         if state.core.is_locked() {
             state.sync_lock_keyboard_focus();
         }
+        let allow_focus_delivery = Self::allow_focus_delivery(state, keyboard);
         if state.virtual_keyboards.has_active_virtual_keymap() {
             state.virtual_keyboards.clear_active_virtual_keymap();
-            let _ = self.restore_physical_keymap(state, keyboard);
+            if self.restore_physical_keymap(state, keyboard) {
+                crate::virtual_keyboard::reconcile_modifiers_for_physical_layout(
+                    state,
+                    self.snapshot.active_index,
+                    allow_focus_delivery,
+                );
+            }
         }
 
         let (keymap_names, next_index) = keyboard.with_xkb_state(state, |mut ctx| {
@@ -608,8 +615,17 @@ impl XkbRuntimeState {
         });
 
         state.modifiers = keyboard.modifier_state();
+        state.keyboard_locks = KeyboardLockState {
+            caps_lock: state.modifiers.caps_lock,
+            num_lock: state.modifiers.num_lock,
+        };
+        let _ = state.sync_led_state_from_keyboard();
         if !state.virtual_keyboards.has_active_vk_modifiers() {
             state.virtual_keyboards.set_physical_mods(state.modifiers);
+        } else {
+            state
+                .virtual_keyboards
+                .set_physical_layout_group(next_index);
         }
         self.snapshot = build_snapshot(&self.config, &self.slots, &keymap_names, next_index);
         self.snapshot.clone()
@@ -629,9 +645,16 @@ impl XkbRuntimeState {
         if state.core.is_locked() {
             state.sync_lock_keyboard_focus();
         }
+        let allow_focus_delivery = Self::allow_focus_delivery(state, keyboard);
         if state.virtual_keyboards.has_active_virtual_keymap() {
             state.virtual_keyboards.clear_active_virtual_keymap();
-            let _ = self.restore_physical_keymap(state, keyboard);
+            if self.restore_physical_keymap(state, keyboard) {
+                crate::virtual_keyboard::reconcile_modifiers_for_physical_layout(
+                    state,
+                    self.snapshot.active_index,
+                    allow_focus_delivery,
+                );
+            }
         }
 
         let result = keyboard.with_xkb_state(state, |mut ctx| {
@@ -653,8 +676,15 @@ impl XkbRuntimeState {
 
         let keymap_names = result?;
         state.modifiers = keyboard.modifier_state();
+        state.keyboard_locks = KeyboardLockState {
+            caps_lock: state.modifiers.caps_lock,
+            num_lock: state.modifiers.num_lock,
+        };
+        let _ = state.sync_led_state_from_keyboard();
         if !state.virtual_keyboards.has_active_vk_modifiers() {
             state.virtual_keyboards.set_physical_mods(state.modifiers);
+        } else {
+            state.virtual_keyboards.set_physical_layout_group(index);
         }
         self.snapshot = build_snapshot(&self.config, &self.slots, &keymap_names, index);
         Ok(self.snapshot.clone())
