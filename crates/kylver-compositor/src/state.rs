@@ -215,6 +215,7 @@ use crate::{
     data_control::ClipboardPersistenceStore,
     focus::FocusTarget,
     foreign_toplevel::ForeignToplevelRegistry,
+    frame_scheduling::FrameSchedulingConfig,
     gamma_control::{ColorControlArbiter, GammaControlState, OutputColorPlan, PendingGammaUpdate},
     idle::IdleTracker,
     image_capture::ImageCopyCaptureManager,
@@ -883,6 +884,11 @@ pub struct KylverState {
     input_store_explicit: bool,
     /// Live `notify` filesystem watcher for layered `input.toml` hot-reloads.
     pub input_watcher: Option<ThemeWatcher>,
+    /// Live `notify` filesystem watcher for user `shell.toml` / `kylver.toml` hot-reloads.
+    shell_config_watcher: Option<ThemeWatcher>,
+    /// Active DRM late-latching frame scheduling configuration (`[compositor]` in `shell.toml`
+    /// / `kylver.toml`).
+    frame_scheduling: FrameSchedulingConfig,
     /// Runtime XKB layout engine, short-code snapshot cache, and held-key tracker for VT hygiene.
     pub xkb_runtime: XkbRuntimeState,
     /// Cached summaries of connected `libinput` devices synchronized from the hardware backend.
@@ -1642,6 +1648,31 @@ impl KylverState {
         let overview_cfg = OverviewConfig::load_default();
         core.set_overview_config(overview_cfg.cell_size, overview_cfg.max_ghost_cards);
 
+        #[cfg(test)]
+        let frame_scheduling = FrameSchedulingConfig::default();
+        #[cfg(not(test))]
+        let frame_scheduling = FrameSchedulingConfig::load_default();
+        #[cfg(test)]
+        let shell_config_watcher: Option<ThemeWatcher> = None;
+        #[cfg(not(test))]
+        let shell_config_watcher = {
+            let watch_files = FrameSchedulingConfig::user_watch_paths();
+            if watch_files.is_empty() {
+                None
+            } else {
+                match ThemeWatcher::new(watch_files, Vec::new()) {
+                    Ok(watcher) => Some(watcher),
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "failed to start shell.toml/kylver.toml hot-reload watcher"
+                        );
+                        None
+                    }
+                }
+            }
+        };
+
         let now = Instant::now();
         let spring_config = SpringConfig {
             workspace_slide_gap: initial_theme.tokens.motion.workspace_slide_gap,
@@ -1680,6 +1711,8 @@ impl KylverState {
             input_store,
             input_store_explicit: false,
             input_watcher,
+            shell_config_watcher,
+            frame_scheduling,
             xkb_runtime,
             device_summaries: Vec::new(),
             pending_device_reconfig: false,
@@ -3794,18 +3827,32 @@ impl KylverState {
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
     }
 
-    /// Reloads layered `[stash]` and `[overview]` sections from `shell.toml` / `kylver.toml`
-    /// default paths and applies them live.
+    /// Returns the active DRM late-latching [`FrameSchedulingConfig`].
+    #[must_use]
+    pub const fn frame_scheduling_config(&self) -> FrameSchedulingConfig {
+        self.frame_scheduling
+    }
+
+    /// Updates the compositor's DRM [`FrameSchedulingConfig`] (clamping any out-of-range
+    /// `render_margin_us` into valid bounds).
+    pub fn set_frame_scheduling_config(&mut self, config: FrameSchedulingConfig) {
+        self.frame_scheduling = config.sanitized();
+    }
+
+    /// Reloads layered `[stash]`, `[overview]`, and `[compositor]` sections from `shell.toml` /
+    /// `kylver.toml` default paths and applies them live.
     pub fn reload_shell_toml_config(&mut self) {
         self.set_stash_config(StashConfig::load_default());
         self.set_overview_config(OverviewConfig::load_default());
+        self.set_frame_scheduling_config(FrameSchedulingConfig::load_default());
     }
 
-    /// Reloads layered `[stash]` and `[overview]` sections from explicit `paths` in ascending
-    /// precedence order and applies them live.
+    /// Reloads layered `[stash]`, `[overview]`, and `[compositor]` sections from explicit `paths`
+    /// in ascending precedence order and applies them live.
     pub fn reload_shell_toml_from_paths(&mut self, paths: &[PathBuf]) {
         self.set_stash_config(StashConfig::load_layered(paths));
         self.set_overview_config(OverviewConfig::load_layered(paths));
+        self.set_frame_scheduling_config(FrameSchedulingConfig::load_layered(paths));
     }
 
     fn record_ghost_launch_affinity(
@@ -6337,6 +6384,17 @@ impl KylverState {
                     );
                 }
             }
+        }
+
+        let shell_config_changed = self
+            .shell_config_watcher
+            .as_ref()
+            .is_some_and(ThemeWatcher::poll_changed);
+        if shell_config_changed {
+            info!(
+                "detected shell.toml/kylver.toml change; reloading [stash], [overview], and [compositor] config"
+            );
+            self.reload_shell_toml_config();
         }
 
         if self.perf.poll() {

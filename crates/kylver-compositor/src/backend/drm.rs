@@ -73,8 +73,10 @@ use smithay::{
     },
     reexports::{
         calloop::{
-            EventLoop, Interest, LoopHandle, Mode as TriggerMode, PostAction, generic::Generic,
+            EventLoop, Interest, LoopHandle, Mode as TriggerMode, PostAction, RegistrationToken,
+            generic::Generic,
             ping,
+            timer::{TimeoutAction, Timer},
         },
         drm::{
             Device as BasicDrmDevice, DriverCapability,
@@ -138,6 +140,11 @@ use crate::{
         should_keep_internal_clamshell_off,
     },
     edid::{ParsedEdid, parse_edid},
+    frame_scheduling::{
+        FrameSchedulingConfig, FrameSchedulingMode, LateLatchBypassContext,
+        MultiOutputSchedulePlan, OutputFrameScheduler, RenderScheduleDecision,
+        aggregate_output_schedule, is_direct_scanout_tearing_eligible, vblank_instant_from_clock,
+    },
     gamma_control::{GammaLut, MAX_GAMMA_LUT_SIZE, PendingGammaUpdate},
     input_config::DeviceRegistry,
     ipc::{IpcServer, resolve_control_socket_path},
@@ -151,7 +158,7 @@ use crate::{
     poll_shell_supervisor,
     presentation::{
         DrmAsyncFlipCaps, DrmContentTypeController, DrmPrimaryPlaneAsyncProps, LastVBlankSample,
-        PendingPresentationFeedbacks, compute_presentation_refresh,
+        PendingPresentationFeedbacks, compute_presentation_refresh, current_clock_duration,
         drm_event_metadata_to_timestamp, mode_frame_interval, probe_drm_presentation_clock_id,
         submit_drm_async_page_flip, surface_wants_async_flip,
     },
@@ -2278,6 +2285,7 @@ struct DrmOutputSlot {
     pending_frame: Option<PresentedFrame>,
     last_vblank: Option<LastVBlankSample>,
     vblank_pending: bool,
+    scheduler: OutputFrameScheduler,
     busy_retry_at: Option<Instant>,
     dpms_off: bool,
     locked_frame_pending: bool,
@@ -2289,6 +2297,7 @@ struct DrmOutputSlot {
     needs_redraw: bool,
     first_frame: bool,
     last_frame_direct_scanout: bool,
+    last_frame_async_flip: bool,
     scanout_stats: DirectScanoutStats,
     shader_ctm: Option<ColorTransformMatrix>,
     has_ctm_color_override: bool,
@@ -2610,6 +2619,80 @@ impl<D: KeyboardLedDevice> KeyboardLedTracker<D> {
     }
 }
 
+/// Manages a single one-shot `calloop::timer::Timer` armed for the earliest deferred output
+/// late-latch render deadline (`next_vblank - render_margin`) across all active DRM outputs.
+#[derive(Debug, Default)]
+struct LateLatchTimer {
+    token: Option<RegistrationToken>,
+    armed_deadline: Option<Instant>,
+}
+
+impl LateLatchTimer {
+    const fn new() -> Self {
+        Self {
+            token: None,
+            armed_deadline: None,
+        }
+    }
+
+    const fn is_armed(&self) -> bool {
+        self.token.is_some()
+    }
+
+    #[cfg(test)]
+    const fn armed_deadline(&self) -> Option<Instant> {
+        self.armed_deadline
+    }
+
+    fn clear_fired(&mut self) {
+        self.token = None;
+        self.armed_deadline = None;
+    }
+
+    fn disarm<D: 'static>(&mut self, loop_handle: &LoopHandle<'static, D>) {
+        if let Some(token) = self.token.take() {
+            loop_handle.remove(token);
+        }
+        self.armed_deadline = None;
+    }
+
+    fn sync<D: 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, D>,
+        target_deadline: Option<Instant>,
+        on_fire: impl FnMut(&mut D) + 'static,
+    ) {
+        match target_deadline {
+            None => self.disarm(loop_handle),
+            Some(deadline) => {
+                if self.armed_deadline == Some(deadline) && self.token.is_some() {
+                    return;
+                }
+                self.disarm(loop_handle);
+                let mut on_fire = on_fire;
+                match loop_handle.insert_source(
+                    Timer::from_deadline(deadline),
+                    move |_, _, data| {
+                        on_fire(data);
+                        TimeoutAction::Drop
+                    },
+                ) {
+                    Ok(token) => {
+                        self.token = Some(token);
+                        self.armed_deadline = Some(deadline);
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "failed to arm DRM late-latch calloop timer; falling back to dispatch timeout"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct DrmRuntime {
     state: KylverState,
     display_handle: DisplayHandle,
@@ -2621,6 +2704,9 @@ struct DrmRuntime {
     primary_node: DrmNode,
     render_node: DrmNode,
     async_flip_caps: DrmAsyncFlipCaps,
+    frame_scheduling_mode_override: Option<FrameSchedulingMode>,
+    render_margin_us_override: Option<u32>,
+    late_latch_timer: LateLatchTimer,
     crtc_to_output: HashMap<crtc::Handle, OutputId>,
     overflow_connectors: BTreeMap<OutputId, DiscoveredConnector>,
 
@@ -2655,6 +2741,13 @@ struct DrmRuntime {
 }
 
 impl DrmRuntime {
+    fn effective_frame_scheduling_config(&self) -> FrameSchedulingConfig {
+        self.state.frame_scheduling_config().with_overrides(
+            self.frame_scheduling_mode_override,
+            self.render_margin_us_override,
+        )
+    }
+
     fn mark_all_enabled_outputs_dirty(&mut self) {
         for slot in self.outputs.values_mut() {
             if slot.is_active() {
@@ -2672,6 +2765,63 @@ impl DrmRuntime {
             .map(|slot| slot.primary_plane_formats.clone())
             .unwrap_or_default()
     }
+}
+
+fn slot_frame_interval(slot: &DrmOutputSlot) -> Duration {
+    let refresh_mhz =
+        u32::try_from(mode_refresh_mhz(&slot.current_mode).max(1_000)).unwrap_or(60_000);
+    mode_frame_interval(refresh_mhz)
+}
+
+fn slot_candidate_wants_async_flip(state: &KylverState, output_id: OutputId) -> bool {
+    state
+        .core
+        .windows_back_to_front_on_output(output_id)
+        .into_iter()
+        .any(|win| {
+            win.fullscreen
+                && state
+                    .windows
+                    .get(&win.id)
+                    .and_then(ManagedWindow::wl_surface)
+                    .is_some_and(|wl| surface_wants_async_flip(&wl))
+        })
+}
+
+fn slot_bypass_late_latch(
+    state: &KylverState,
+    slot: &DrmOutputSlot,
+    async_flip_caps: DrmAsyncFlipCaps,
+) -> bool {
+    let driver_supports_async_flip =
+        async_flip_caps.supports_for_surface(slot.drm_surface.is_legacy());
+    let has_direct_scanout_candidate = slot.mirror_of.is_none()
+        && slot.tearing_policy != TearingPolicy::Off
+        && driver_supports_async_flip
+        && has_potential_direct_scanout_candidate_for_output(
+            state,
+            slot.output_id,
+            slot.logical_rect(state),
+        );
+    let candidate_wants_async = has_direct_scanout_candidate
+        && slot.tearing_policy == TearingPolicy::Fullscreen
+        && slot_candidate_wants_async_flip(state, slot.output_id);
+    let direct_scanout_tearing_active = is_direct_scanout_tearing_eligible(
+        slot.mirror_of.is_some(),
+        state.core.is_locked(),
+        driver_supports_async_flip,
+        slot.tearing_policy,
+        has_direct_scanout_candidate,
+        candidate_wants_async,
+        slot.last_frame_direct_scanout && slot.last_frame_async_flip,
+    );
+    LateLatchBypassContext {
+        first_frame: slot.first_frame,
+        vrr_enabled: slot.drm_surface.vrr_enabled(),
+        direct_scanout_tearing_active,
+        session_lock_pending: state.session_lock.is_output_pending_locked(slot.output_id),
+    }
+    .should_bypass()
 }
 
 /// Runs the Stage B bare-metal TTY DRM/KMS compositor loop until exit (`Mod+Shift+E` or shutdown).
@@ -3071,16 +3221,19 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.has_ctm_color_override = false;
                     slot.last_night_light_sync = None;
                     slot.vblank_pending = false;
+                    slot.scheduler.reset_vblank_phase();
                     slot.busy_retry_at = None;
                     slot.locked_frame_pending = false;
                     slot.locked_frame_presented = false;
                     slot.session_lock_frame_pending = false;
                     slot.last_frame_direct_scanout = false;
+                    slot.last_frame_async_flip = false;
                     slot.active_overlay_planes.clear();
                     slot.pending_frame = None;
                     slot.current_frame = None;
                     pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                 }
+                rt.late_latch_timer.disarm(&rt.loop_handle);
                 flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
                 let _ = rt.state.night_light.set_hardware_ctm_active(false);
                 rt.libinput_context.suspend();
@@ -3181,6 +3334,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.pending_frame = None;
                     slot.current_frame = None;
                     slot.last_frame_direct_scanout = false;
+                    slot.last_frame_async_flip = false;
                     slot.active_overlay_planes.clear();
                     pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                     slot.scanout_swapchain.clear();
@@ -3189,6 +3343,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.backdrop_blur.invalidate();
                     slot.last_night_light_sync = None;
                     slot.vblank_pending = false;
+                    slot.scheduler.reset_vblank_phase();
                     slot.busy_retry_at = None;
                     if slot.enabled {
                         if keep_internal_clamshell_off && is_internal_connector(&slot.name) {
@@ -3257,18 +3412,39 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     if std::mem::take(&mut slot.session_lock_frame_pending) {
                         session_lock_presented_output = Some(output_id);
                     }
-                    slot.last_client_frame_cb = Instant::now();
+                    let vblank_now = Instant::now();
+                    slot.last_client_frame_cb = vblank_now;
+                    let clk_id = rt.state.presentation_clock_id();
                     let (vblank_ts, vblank_seq, has_hw_metadata) =
-                        drm_event_metadata_to_timestamp(*meta, rt.state.presentation_clock_id());
+                        drm_event_metadata_to_timestamp(*meta, clk_id);
                     slot.last_vblank = Some(LastVBlankSample {
                         timestamp: vblank_ts,
                         sequence: vblank_seq,
                     });
-                    let refresh_mhz =
-                        u32::try_from(mode_refresh_mhz(&slot.current_mode).max(1_000))
-                            .unwrap_or(60_000);
+                    let frame_interval = slot_frame_interval(slot);
+                    let vblank_instant = vblank_instant_from_clock(
+                        vblank_now,
+                        vblank_ts,
+                        current_clock_duration(clk_id),
+                        has_hw_metadata,
+                        frame_interval,
+                    );
+                    if slot.scheduler.on_vblank(vblank_instant, frame_interval) {
+                        let sched_cfg = rt.state.frame_scheduling_config().with_overrides(
+                            rt.frame_scheduling_mode_override,
+                            rt.render_margin_us_override,
+                        );
+                        debug!(
+                            ?output_id,
+                            connector = %slot.name,
+                            missed_vblanks = slot.scheduler.missed_vblanks(),
+                            margin_us = slot.scheduler.estimated_margin_us(sched_cfg),
+                            headroom_us = slot.scheduler.safety_headroom_us(),
+                            "DRM late-latch detected missed VBlank; bumped render safety headroom"
+                        );
+                    }
                     let refresh = compute_presentation_refresh(
-                        mode_frame_interval(refresh_mhz),
+                        frame_interval,
                         slot.drm_surface.vrr_enabled(),
                     );
                     let overlay_dones = std::mem::take(&mut slot.pending_overlay_frame_dones);
@@ -3534,6 +3710,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
         primary_node,
         render_node,
         async_flip_caps,
+        frame_scheduling_mode_override: config.frame_scheduling,
+        render_margin_us_override: config.render_margin_us,
+        late_latch_timer: LateLatchTimer::new(),
         crtc_to_output,
         overflow_connectors,
         outputs,
@@ -3590,14 +3769,18 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 || rt.state.has_due_image_copy_captures()
                 || rt.scene.capture_readback.in_flight_count() > 0;
             let shell_has_commits = rt.state.shell.has_pending_commits();
+            let sched_cfg = rt.effective_frame_scheduling_config();
             let mut any_active_output = false;
-            let mut any_ready_work = false;
             let mut any_render_work = false;
             let loop_now = Instant::now();
             let mut next_busy_retry: Option<Duration> = None;
             let mut any_vblank_pending = false;
+            let mut schedule_decisions: Vec<RenderScheduleDecision> =
+                Vec::with_capacity(rt.outputs.len());
 
-            for slot in rt.outputs.values() {
+            let async_flip_caps = rt.async_flip_caps;
+            let state_ref = &rt.state;
+            for slot in rt.outputs.values_mut() {
                 if !slot.is_active() {
                     continue;
                 }
@@ -3607,8 +3790,13 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 }
                 let slot_panel_work = shell_has_commits
                     && (!slot.last_frame_direct_scanout || !slot.active_overlay_planes.is_empty());
-                let slot_work =
-                    slot.needs_redraw || slot.first_frame || global_scene_work || slot_panel_work;
+                let slot_work = slot.needs_redraw
+                    || slot.first_frame
+                    || global_scene_work
+                    || slot_panel_work
+                    || state_ref
+                        .session_lock
+                        .is_output_pending_locked(slot.output_id);
                 if slot_work {
                     any_render_work = true;
                     if !slot.vblank_pending {
@@ -3619,11 +3807,40 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             next_busy_retry =
                                 Some(next_busy_retry.map_or(remaining, |prev| prev.min(remaining)));
                         } else {
-                            any_ready_work = true;
+                            let frame_interval = slot_frame_interval(slot);
+                            let bypass = slot_bypass_late_latch(state_ref, slot, async_flip_caps);
+                            schedule_decisions.push(slot.scheduler.plan_render_tracked(
+                                loop_now,
+                                frame_interval,
+                                sched_cfg,
+                                bypass,
+                            ));
                         }
                     }
+                } else {
+                    slot.scheduler.clear_deferred_target();
                 }
             }
+
+            let multi_schedule = aggregate_output_schedule(schedule_decisions);
+            let any_ready_work = matches!(multi_schedule, MultiOutputSchedulePlan::RenderNow);
+            let late_latch_deadline = if rt.session_active && any_active_output {
+                match multi_schedule {
+                    MultiOutputSchedulePlan::WaitUntil(deadline) => Some(deadline),
+                    MultiOutputSchedulePlan::Idle | MultiOutputSchedulePlan::RenderNow => None,
+                }
+            } else {
+                None
+            };
+            rt.late_latch_timer
+                .sync(&rt.loop_handle, late_latch_deadline, |rt| {
+                    rt.late_latch_timer.clear_fired();
+                });
+            let fallback_late_latch_wait = if rt.late_latch_timer.is_armed() {
+                None
+            } else {
+                late_latch_deadline.map(|deadline| deadline.saturating_duration_since(loop_now))
+            };
 
             let has_pending_wgpu_drain = !any_vblank_pending
                 && (rt.explicit_sync.in_flight_batch_count() > 0 || rt.wgpu_maintenance.is_dirty());
@@ -3686,6 +3903,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 wait_timeout,
                 &[
                     next_busy_retry,
+                    fallback_late_latch_wait,
                     shell_supervisor.next_wakeup(now),
                     xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)),
                     rt.state.night_light.next_wakeup(now),
@@ -3839,8 +4057,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     .values()
                     .any(|s| s.is_active() && !s.vblank_pending);
                 if any_slot_not_pending {
+                    let was_animating = animating;
                     animating = rt.state.tick_animations();
-                    if rt.state.take_needs_redraw() {
+                    let state_needs_redraw = rt.state.take_needs_redraw();
+                    if state_needs_redraw || (was_animating && !animating) {
                         rt.mark_all_enabled_outputs_dirty();
                     }
                     let deco_updated = rt.scene.sync_window_decorations(
@@ -3852,11 +4072,17 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         rt.wgpu_maintenance.mark_dirty();
                     }
                     let wallpaper_updated = rt.scene.sync_wallpaper(&rt.state);
+                    if deco_updated || wallpaper_updated {
+                        // Persist one-shot dirty flags onto every active output slot so deferred
+                        // late-latch renders never drop decoration or wallpaper updates.
+                        rt.mark_all_enabled_outputs_dirty();
+                    }
                     let rune_pending = rt.state.rune_surfaces.has_pending_commits();
                     let shell_pending = rt.state.shell.has_pending_commits();
                     let has_crossfades = rt.scene.has_active_crossfades();
 
                     let render_now = Instant::now();
+                    let render_sched_cfg = rt.effective_frame_scheduling_config();
                     let ready_output_ids: Vec<OutputId> = rt
                         .outputs
                         .values()
@@ -3873,7 +4099,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             let pending_panel_render = shell_pending
                                 && (!slot.last_frame_direct_scanout
                                     || !slot.active_overlay_planes.is_empty());
-                            slot.needs_redraw
+                            let has_work = slot.needs_redraw
                                 || animating
                                 || pending_panel_render
                                 || deco_updated
@@ -3884,7 +4110,22 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                 || rt
                                     .state
                                     .session_lock
-                                    .is_output_pending_locked(slot.output_id)
+                                    .is_output_pending_locked(slot.output_id);
+                            if !has_work {
+                                return false;
+                            }
+                            let frame_interval = slot_frame_interval(slot);
+                            let bypass =
+                                slot_bypass_late_latch(&rt.state, slot, rt.async_flip_caps);
+                            matches!(
+                                slot.scheduler.plan_render(
+                                    render_now,
+                                    frame_interval,
+                                    render_sched_cfg,
+                                    bypass,
+                                ),
+                                RenderScheduleDecision::Immediate
+                            )
                         })
                         .map(|slot| slot.output_id)
                         .collect();
@@ -4290,6 +4531,7 @@ fn create_drm_output_slot(
         pending_frame: None,
         last_vblank: None,
         vblank_pending: false,
+        scheduler: OutputFrameScheduler::new(),
         busy_retry_at: None,
         dpms_off: false,
         locked_frame_pending: false,
@@ -4298,6 +4540,7 @@ fn create_drm_output_slot(
         needs_redraw: true,
         first_frame: true,
         last_frame_direct_scanout: false,
+        last_frame_async_flip: false,
         scanout_stats: DirectScanoutStats::new(),
         shader_ctm: None,
         has_ctm_color_override: false,
@@ -4482,6 +4725,8 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                         slot.pending_frame = None;
                         mode_switch_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                         slot.vblank_pending = false;
+                        slot.scheduler.reset_vblank_phase();
+                        slot.last_frame_async_flip = false;
                         slot.session_lock_frame_pending = false;
                         slot.busy_retry_at = None;
                         slot.first_frame = true;
@@ -4578,6 +4823,8 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             slot.current_frame = None;
             slot.pending_frame = None;
             slot.vblank_pending = false;
+            slot.scheduler.reset_vblank_phase();
+            slot.last_frame_async_flip = false;
             slot.busy_retry_at = None;
             slot.last_night_light_sync = None;
             slot.first_frame = true;
@@ -5108,6 +5355,8 @@ fn power_off_drm_slots(
         }
         slot.dpms_off = true;
         slot.vblank_pending = false;
+        slot.scheduler.reset_vblank_phase();
+        slot.last_frame_async_flip = false;
         slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
         slot.locked_frame_presented = false;
@@ -5220,6 +5469,7 @@ fn wake_drm_slots(
         }
         slot.dpms_off = false;
         slot.vblank_pending = false;
+        slot.scheduler.reset_vblank_phase();
         slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
         slot.locked_frame_presented = false;
@@ -5228,6 +5478,7 @@ fn wake_drm_slots(
         slot.pending_frame = None;
         slot.active_overlay_planes.clear();
         slot.last_frame_direct_scanout = false;
+        slot.last_frame_async_flip = false;
         slot.hw_cursor.reinitialize();
         slot.ctm.reset(&rt.drm, slot.crtc);
         slot.content_type.reset(&rt.drm, slot.connector);
@@ -6431,6 +6682,7 @@ fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
 }
 
 fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
+    let render_started_at = Instant::now();
     let Some(mut slot) = rt.outputs.remove(&output_id) else {
         return;
     };
@@ -6521,6 +6773,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
             &overlays,
             allow_async_flip,
             pointer_on_this_output,
+            render_started_at,
         ) {
             Ok(()) => {
                 slot.last_frame_direct_scanout = true;
@@ -6537,6 +6790,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
     // Either Direct Scanout was not eligible or the fast path fell back at runtime; ensure shell
     // panel updates are never suppressed on composited frames.
     slot.last_frame_direct_scanout = false;
+    slot.last_frame_async_flip = false;
 
     // 3. Composited Path: single-pass Vulkan/wgpu render into pre-imported GBM ScanoutSlot (with
     //    transparent CPU dumb-buffer fallback on software Vulkan).
@@ -6549,6 +6803,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
             &mut slot,
             logical_rect,
             pointer_on_this_output,
+            render_started_at,
         ) {
             Ok(()) => {
                 handled = true;
@@ -6594,6 +6849,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
             &mut slot,
             logical_rect,
             pointer_on_this_output,
+            render_started_at,
         )
     {
         if matches!(err, GpuError::DeviceLost) {
@@ -6666,6 +6922,7 @@ fn try_direct_scanout_frame_for_slot(
     overlays: &[OverlayPlaneAssignment],
     allow_async_flip: bool,
     pointer_on_this_output: bool,
+    render_started_at: Instant,
 ) -> Result<(), DirectScanoutFallbackReason> {
     if !overlays.is_empty() && slot.drm_surface.is_legacy() {
         return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
@@ -7111,6 +7368,17 @@ fn try_direct_scanout_frame_for_slot(
         feedbacks,
     ));
     slot.vblank_pending = true;
+    slot.last_frame_async_flip = was_async_flip;
+    let frame_interval = slot_frame_interval(slot);
+    let sched_cfg = rt.effective_frame_scheduling_config();
+    slot.scheduler.record_frame_submitted(
+        render_started_at,
+        Instant::now(),
+        frame_interval,
+        sched_cfg,
+        was_async_flip || slot.drm_surface.vrr_enabled(),
+        true,
+    );
     slot.busy_retry_at = None;
     slot.first_frame = false;
     slot.locked_frame_pending = false;
@@ -7124,6 +7392,7 @@ fn render_composited_dmabuf_frame_for_slot(
     slot: &mut DrmOutputSlot,
     logical_rect: Rect,
     pointer_on_this_output: bool,
+    render_started_at: Instant,
 ) -> Result<(), CompositedFrameError> {
     let gbm_slot = slot
         .gbm_swapchain
@@ -7484,6 +7753,17 @@ fn render_composited_dmabuf_frame_for_slot(
         feedbacks,
     ));
     slot.vblank_pending = true;
+    slot.last_frame_async_flip = false;
+    let frame_interval = slot_frame_interval(slot);
+    let sched_cfg = rt.effective_frame_scheduling_config();
+    slot.scheduler.record_frame_submitted(
+        render_started_at,
+        Instant::now(),
+        frame_interval,
+        sched_cfg,
+        slot.drm_surface.vrr_enabled(),
+        false,
+    );
     slot.busy_retry_at = None;
     slot.first_frame = false;
     slot.locked_frame_pending = rt.state.is_session_lock_secure();
@@ -7497,6 +7777,7 @@ fn render_composited_cpu_fallback_frame_for_slot(
     slot: &mut DrmOutputSlot,
     logical_rect: Rect,
     pointer_on_this_output: bool,
+    render_started_at: Instant,
 ) -> Result<(), GpuError> {
     let (out_w, out_h) = slot.physical_size_u32();
     slot.cpu_dumb_ring
@@ -7720,6 +8001,17 @@ fn render_composited_cpu_fallback_frame_for_slot(
         feedbacks,
     ));
     slot.vblank_pending = true;
+    slot.last_frame_async_flip = false;
+    let frame_interval = slot_frame_interval(slot);
+    let sched_cfg = rt.effective_frame_scheduling_config();
+    slot.scheduler.record_frame_submitted(
+        render_started_at,
+        Instant::now(),
+        frame_interval,
+        sched_cfg,
+        slot.drm_surface.vrr_enabled(),
+        false,
+    );
     slot.busy_retry_at = None;
     slot.first_frame = false;
     slot.locked_frame_pending = rt.state.is_session_lock_secure();
@@ -7750,6 +8042,8 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
         // planes still active on the CRTC before clearing the tracked list.
         slot.gbm_swapchain.reset_buffers();
         slot.last_frame_direct_scanout = false;
+        slot.last_frame_async_flip = false;
+        slot.scheduler.reset_vblank_phase();
     }
 
     if let Err(err) = rt.scene.reset_for_gpu_lost(&mut rt.panel_host) {
@@ -10446,10 +10740,12 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             slot.current_frame = None;
             slot.pending_frame = None;
             slot.vblank_pending = false;
+            slot.scheduler.reset_vblank_phase();
             slot.busy_retry_at = None;
             slot.active_overlay_planes.clear();
             pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
             slot.last_frame_direct_scanout = false;
+            slot.last_frame_async_flip = false;
             if let Err(err) = slot.drm_surface.clear() {
                 warn!(
                     output_id = ?target_id,
@@ -10486,6 +10782,8 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.hw_cursor.reinitialize();
                 slot.first_frame = true;
                 slot.vblank_pending = false;
+                slot.scheduler.reset_vblank_phase();
+                slot.last_frame_async_flip = false;
                 slot.busy_retry_at = None;
                 slot.current_frame = None;
                 slot.pending_frame = None;
@@ -10544,6 +10842,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             slot.transform = target_transform;
             slot.mirror_of = target_mirror;
             slot.last_frame_direct_scanout = false;
+            slot.last_frame_async_flip = false;
 
             if mode_switched || size_changed || enable_crtc {
                 slot.physical_size = new_phys_size;
@@ -10557,6 +10856,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.pending_frame = None;
                 pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                 slot.vblank_pending = false;
+                slot.scheduler.reset_vblank_phase();
                 slot.session_lock_frame_pending = false;
                 slot.busy_retry_at = None;
                 slot.first_frame = true;
@@ -16277,6 +16577,143 @@ mod tests {
                 all_leds,
                 LibinputLed::empty(),
             ]
+        );
+    }
+
+    #[test]
+    fn late_latch_calloop_timer_arms_retargets_disarms_and_wakes_loop() {
+        use std::time::Instant;
+
+        use smithay::reexports::calloop::EventLoop;
+
+        use super::LateLatchTimer;
+
+        struct TimerHarness {
+            timer: LateLatchTimer,
+            fired_count: u32,
+        }
+
+        let mut event_loop: EventLoop<'static, TimerHarness> =
+            EventLoop::try_new().expect("create calloop EventLoop");
+        let handle = event_loop.handle();
+        let mut harness = TimerHarness {
+            timer: LateLatchTimer::new(),
+            fired_count: 0,
+        };
+
+        // 1. Arm for a far deadline (60 ms), then verify idempotent sync with same deadline.
+        let far = Instant::now() + Duration::from_millis(60);
+        harness.timer.sync(&handle, Some(far), |h| {
+            h.timer.clear_fired();
+            h.fired_count += 1;
+        });
+        assert!(harness.timer.is_armed());
+        assert_eq!(harness.timer.armed_deadline(), Some(far));
+        harness.timer.sync(&handle, Some(far), |h| {
+            h.timer.clear_fired();
+            h.fired_count += 1;
+        });
+        assert_eq!(harness.timer.armed_deadline(), Some(far));
+
+        // 2. Retarget to an earlier deadline (e.g. faster-refresh output becomes dirty: 2 ms).
+        let earlier = Instant::now() + Duration::from_millis(2);
+        harness.timer.sync(&handle, Some(earlier), |h| {
+            h.timer.clear_fired();
+            h.fired_count += 1;
+        });
+        assert_eq!(harness.timer.armed_deadline(), Some(earlier));
+
+        // Dispatch with a long timeout (500 ms); the 2 ms late-latch timer must wake calloop
+        // promptly well before 500 ms and clear its armed state.
+        let dispatch_start = Instant::now();
+        event_loop
+            .dispatch(Some(Duration::from_millis(500)), &mut harness)
+            .expect("dispatch calloop for late-latch timer");
+        let elapsed = dispatch_start.elapsed();
+        assert_eq!(harness.fired_count, 1);
+        assert!(!harness.timer.is_armed());
+        assert_eq!(harness.timer.armed_deadline(), None);
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "late-latch timer must wake calloop promptly, took {elapsed:?}"
+        );
+
+        // 3. Arm and then explicitly disarm (e.g. immediate bypass / PauseSession); callback must
+        //    never fire.
+        let canceled = Instant::now() + Duration::from_millis(2);
+        harness.timer.sync(&handle, Some(canceled), |h| {
+            h.timer.clear_fired();
+            h.fired_count += 1;
+        });
+        assert!(harness.timer.is_armed());
+        harness.timer.sync(&handle, None, |_| {});
+        assert!(!harness.timer.is_armed());
+        event_loop
+            .dispatch(Some(Duration::from_millis(10)), &mut harness)
+            .expect("dispatch after disarm");
+        assert_eq!(harness.fired_count, 1);
+    }
+
+    #[test]
+    fn state_reload_shell_toml_from_paths_live_reloads_frame_scheduling_config() {
+        use kylver_core::Size;
+
+        use crate::{
+            frame_scheduling::{FrameSchedulingConfig, FrameSchedulingMode},
+            state::KylverState,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let shell_toml = tmp.path().join("shell.toml");
+        let kylver_toml = tmp.path().join("kylver.toml");
+        std::fs::write(
+            &shell_toml,
+            "[compositor]\nframe_scheduling = \"immediate\"\nrender_margin_us = 1800\n",
+        )
+        .expect("write shell.toml");
+
+        let display: smithay::reexports::wayland_server::Display<KylverState> =
+            crate::backend::create_wayland_display().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-test-sched-reload".to_owned(),
+            Size::new(1920, 1080),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("create KylverState");
+
+        // Default is Adaptive + None.
+        assert_eq!(
+            state.frame_scheduling_config(),
+            FrameSchedulingConfig::default()
+        );
+
+        // Reload from shell.toml -> Immediate + 1800 us.
+        state.reload_shell_toml_from_paths(&[shell_toml.clone(), kylver_toml.clone()]);
+        assert_eq!(
+            state.frame_scheduling_config(),
+            FrameSchedulingConfig {
+                frame_scheduling: FrameSchedulingMode::Immediate,
+                render_margin_us: Some(1_800),
+            }
+        );
+
+        // User adds kylver.toml overriding mode back to Adaptive and clamping low margin to 500 us.
+        std::fs::write(
+            &kylver_toml,
+            "frame_scheduling = \"adaptive\"\nrender_margin_us = 100\n",
+        )
+        .expect("write kylver.toml");
+        state.reload_shell_toml_from_paths(&[shell_toml, kylver_toml]);
+        assert_eq!(
+            state.frame_scheduling_config(),
+            FrameSchedulingConfig {
+                frame_scheduling: FrameSchedulingMode::Adaptive,
+                render_margin_us: Some(crate::frame_scheduling::MIN_RENDER_MARGIN_US),
+            }
         );
     }
 }

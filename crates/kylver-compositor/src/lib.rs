@@ -13,6 +13,7 @@ pub mod dpms;
 pub mod edid;
 pub mod focus;
 pub mod foreign_toplevel;
+pub mod frame_scheduling;
 pub mod gamma_control;
 pub mod idle;
 pub mod image_capture;
@@ -59,6 +60,7 @@ use tracing::{info, warn};
 pub use backend::headless::{
     HeadlessHandle, HeadlessPanelInfo, HeadlessRuneSurfaceInfo, HeadlessWindowPose, spawn_headless,
 };
+pub use frame_scheduling::{FrameSchedulingConfig, FrameSchedulingMode};
 pub use locker_supervisor::{
     LockerDecision, LockerPollOutcome, LockerSupervisor, LockerSupervisorPolicy,
     LockerSupervisorStatus, LockerSupervisorTracker,
@@ -153,6 +155,14 @@ pub struct CompositorConfig {
     /// variables (`GNOME_KEYRING_CONTROL`, `GNOME_KEYRING_PID`, `SSH_AUTH_SOCK`) into
     /// [`session::SessionEnv`].
     pub enable_keyring: bool,
+    /// Optional explicit DRM frame scheduling mode override (`adaptive` or `immediate`). When
+    /// `None`, loads from layered `shell.toml` / `kylver.toml` configuration (defaulting to
+    /// [`FrameSchedulingMode::Adaptive`]).
+    pub frame_scheduling: Option<FrameSchedulingMode>,
+    /// Optional explicit DRM late-latch render margin override in microseconds (clamped to
+    /// `500..=3000` µs). When `None`, loads from layered `shell.toml` / `kylver.toml`
+    /// configuration (or uses the rolling per-output EMA when unset).
+    pub render_margin_us: Option<u32>,
 }
 
 impl Default for CompositorConfig {
@@ -176,6 +186,8 @@ impl Default for CompositorConfig {
             allow_systemd_session: false,
             enable_autostart: false,
             enable_keyring: false,
+            frame_scheduling: None,
+            render_margin_us: None,
         }
     }
 }
