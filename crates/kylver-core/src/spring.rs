@@ -169,6 +169,7 @@ struct AnimatedWindow {
     scale: SpringScalar,
     rotation: SpringScalar,
     opacity: SpringScalar,
+    geometry_animating: bool,
     pose: WindowPose,
 }
 
@@ -189,6 +190,7 @@ impl AnimatedWindow {
             scale: SpringScalar::new(initial_pose.scale),
             rotation: SpringScalar::new(target.rotation),
             opacity: SpringScalar::new(0.0),
+            geometry_animating: (target.scale - initial_pose.scale).abs() > f32::EPSILON,
             pose: initial_pose,
         }
     }
@@ -205,6 +207,7 @@ impl AnimatedWindow {
             scale: SpringScalar::new(target.scale),
             rotation: SpringScalar::new(target.rotation),
             opacity: SpringScalar::new(target.opacity),
+            geometry_animating: false,
             pose: target.clone(),
         }
     }
@@ -223,6 +226,7 @@ impl AnimatedWindow {
             scale: SpringScalar::new(target.scale),
             rotation: SpringScalar::new(target.rotation),
             opacity: SpringScalar::new(0.0),
+            geometry_animating: false,
             pose: initial_pose,
         }
     }
@@ -235,6 +239,7 @@ impl AnimatedWindow {
         self.scale.snap(target.scale);
         self.rotation.snap(target.rotation);
         self.opacity.snap(target.opacity);
+        self.geometry_animating = false;
         if self.pose != *target {
             self.pose = target.clone();
             true
@@ -261,29 +266,29 @@ impl AnimatedWindow {
             cfg.visual_omega
         };
 
-        let mut active = false;
-        active |= self.x.step(
+        let mut geom_active = false;
+        geom_active |= self.x.step(
             target.rect.x,
             pos_omega,
             dt_secs,
             cfg.position_epsilon,
             cfg.velocity_epsilon,
         );
-        active |= self.y.step(
+        geom_active |= self.y.step(
             target.rect.y,
             pos_omega,
             dt_secs,
             cfg.position_epsilon,
             cfg.velocity_epsilon,
         );
-        active |= self.width.step(
+        geom_active |= self.width.step(
             target.rect.width,
             cfg.geometry_omega,
             dt_secs,
             cfg.position_epsilon,
             cfg.velocity_epsilon,
         );
-        active |= self.height.step(
+        geom_active |= self.height.step(
             target.rect.height,
             cfg.geometry_omega,
             dt_secs,
@@ -297,21 +302,23 @@ impl AnimatedWindow {
             cfg.scalar_epsilon,
             cfg.scalar_velocity_epsilon,
         );
-        active |= scale_active;
-        active |= self.rotation.step(
+        geom_active |= scale_active;
+        geom_active |= self.rotation.step(
             target.rotation,
             cfg.visual_omega,
             dt_secs,
             cfg.scalar_epsilon,
             cfg.scalar_velocity_epsilon,
         );
-        active |= self.opacity.step(
+        self.geometry_animating = geom_active;
+        let opacity_active = self.opacity.step(
             target.opacity,
             cfg.visual_omega,
             dt_secs,
             cfg.scalar_epsilon,
             cfg.scalar_velocity_epsilon,
         );
+        let active = geom_active || opacity_active;
 
         let new_rect = Rect::new(
             self.x.value,
@@ -427,6 +434,16 @@ impl SpringReconciler {
     #[must_use]
     pub const fn is_scale_animating(&self) -> bool {
         self.scale_animating
+    }
+
+    /// Returns `true` if window `id` currently has an active unsettled geometry or transform
+    /// spring (`x`, `y`, `width`, `height`, `scale`, or `rotation`).
+    ///
+    /// Pure opacity fades return `false` so resting window content stays locked to the physical
+    /// pixel grid while actively moving/resizing/scaling windows interpolate smoothly.
+    #[must_use]
+    pub fn is_window_geometry_animating(&self, id: WindowId) -> bool {
+        self.windows.get(&id).is_some_and(|w| w.geometry_animating)
     }
 
     /// Returns the active [`SpringConfig`].
@@ -2634,6 +2651,67 @@ mod tests {
         assert!(
             (w2_anim_vy_after - expected_screen_vy).abs() < 1e-3,
             "exiting overview mid-scroll must preserve C¹ screen velocity ({w2_anim_vy_after} vs {expected_screen_vy})"
+        );
+    }
+
+    #[test]
+    fn is_window_geometry_animating_tracks_geometry_separately_from_opacity_and_rest() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+
+        let mut reconciler = SpringReconciler::new(SpringConfig::default());
+        // First step spawns w1 with scale 0.94 -> 1.0, so geometry is animating.
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        assert!(
+            reconciler.is_window_geometry_animating(w1),
+            "spawning window with scale spring must report geometry animating"
+        );
+
+        // Once settled, geometry_animating clears to false.
+        settle(&mut reconciler, &state);
+        assert!(
+            !reconciler.is_window_geometry_animating(w1),
+            "settled window must not report geometry animating"
+        );
+
+        // Adding a second window animates w1's geometry toward its new tiled slot while both settle.
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        assert!(reconciler.is_window_geometry_animating(w1));
+        assert!(reconciler.is_window_geometry_animating(w2));
+
+        // Direct pointer move snap clears geometry_animating on the dragged window immediately.
+        let _ = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (100.0, 100.0),
+            },
+        );
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        assert!(
+            !reconciler.is_window_geometry_animating(w1),
+            "snapped 1:1 grabbed window must not report spring geometry animation"
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+
+        // Pure opacity change with stationary rect/scale/rotation must NOT set geometry_animating.
+        settle(&mut reconciler, &state);
+        assert!(!reconciler.is_window_geometry_animating(w1));
+        if let Some(anim) = reconciler.windows.get_mut(&w1) {
+            anim.opacity.snap(0.2);
+            anim.pose.opacity = 0.2;
+        }
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        assert!(
+            reconciler.is_animating(),
+            "opacity fade must still keep global reconciler animating"
+        );
+        assert!(
+            !reconciler.is_window_geometry_animating(w1),
+            "pure opacity fade without motion must keep geometry_animating == false"
         );
     }
 }

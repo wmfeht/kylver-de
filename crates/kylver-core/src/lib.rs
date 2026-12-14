@@ -3817,30 +3817,33 @@ pub fn reduce_with_layout(
                                     w.size_hints.normalized()
                                 });
                             let (new_x, new_w) = if hints.is_fixed_width() {
-                                (start_rect.x, start_rect.width)
+                                (start_rect.x.round(), start_rect.width.round())
                             } else if edges.left && !edges.right {
-                                let w = hints.clamp_floating_width(start_rect.width - dx);
-                                (start_rect.x + start_rect.width - w, w)
+                                let anchor_r = (start_rect.x + start_rect.width).round();
+                                let w = hints.clamp_floating_width((start_rect.width - dx).round());
+                                (anchor_r - w, w)
                             } else if edges.right && !edges.left {
                                 (
-                                    start_rect.x,
-                                    hints.clamp_floating_width(start_rect.width + dx),
+                                    start_rect.x.round(),
+                                    hints.clamp_floating_width((start_rect.width + dx).round()),
                                 )
                             } else {
-                                (start_rect.x, start_rect.width)
+                                (start_rect.x.round(), start_rect.width.round())
                             };
                             let (new_y, new_h) = if hints.is_fixed_height() {
-                                (start_rect.y, start_rect.height)
+                                (start_rect.y.round(), start_rect.height.round())
                             } else if edges.top && !edges.bottom {
-                                let h = hints.clamp_floating_height(start_rect.height - dy);
-                                (start_rect.y + start_rect.height - h, h)
+                                let anchor_b = (start_rect.y + start_rect.height).round();
+                                let h =
+                                    hints.clamp_floating_height((start_rect.height - dy).round());
+                                (anchor_b - h, h)
                             } else if edges.bottom && !edges.top {
                                 (
-                                    start_rect.y,
-                                    hints.clamp_floating_height(start_rect.height + dy),
+                                    start_rect.y.round(),
+                                    hints.clamp_floating_height((start_rect.height + dy).round()),
                                 )
                             } else {
-                                (start_rect.y, start_rect.height)
+                                (start_rect.y.round(), start_rect.height.round())
                             };
                             let new_rect = Rect::new(new_x, new_y, new_w, new_h);
                             let keep_tiled_membership = state.is_workspace_floating_layout(ws);
@@ -4022,10 +4025,10 @@ pub fn reduce_with_layout(
                             let dx = current_pointer.0 - start_pointer.0;
                             let dy = current_pointer.1 - start_pointer.1;
                             let moved_rect = Rect::new(
-                                start_rect.x + dx,
-                                start_rect.y + dy,
-                                start_rect.width,
-                                start_rect.height,
+                                (start_rect.x + dx).round(),
+                                (start_rect.y + dy).round(),
+                                start_rect.width.round().max(1.0),
+                                start_rect.height.round().max(1.0),
                             );
                             let cross_target = hovered_output.filter(|&id| {
                                 id != origin_output
@@ -7853,20 +7856,20 @@ fn toggle_window_floating(state: &mut CompositorState, id: WindowId) -> Option<(
             } else {
                 win.desired_pose.rect
             };
-            let w = (base.width * 0.75).max(MIN_WINDOW_WIDTH);
-            let h = (base.height * 0.75).max(MIN_WINDOW_HEIGHT);
-            let x = base.x + (base.width - w) * 0.5;
-            let y = base.y + (base.height - h) * 0.5;
+            let w = (base.width * 0.75).round().max(MIN_WINDOW_WIDTH);
+            let h = (base.height * 0.75).round().max(MIN_WINDOW_HEIGHT);
+            let x = (base.x + (base.width - w) * 0.5).round();
+            let y = (base.y + (base.height - h) * 0.5).round();
             win.pre_maximize_floating_rect =
                 Some(clamp_floating_rect_to_usable(Rect::new(x, y, w, h), usable));
             win.floating_rect = Some(clamp_floating_rect_to_usable(win.desired_pose.rect, usable));
         } else {
             let cur = win.desired_pose.rect;
             let rect = win.floating_rect.unwrap_or_else(|| {
-                let w = (cur.width * 0.75).max(MIN_WINDOW_WIDTH);
-                let h = (cur.height * 0.75).max(MIN_WINDOW_HEIGHT);
-                let x = cur.x + (cur.width - w) * 0.5;
-                let y = cur.y + (cur.height - h) * 0.5;
+                let w = (cur.width * 0.75).round().max(MIN_WINDOW_WIDTH);
+                let h = (cur.height * 0.75).round().max(MIN_WINDOW_HEIGHT);
+                let x = (cur.x + (cur.width - w) * 0.5).round();
+                let y = (cur.y + (cur.height - h) * 0.5).round();
                 Rect::new(x, y, w, h)
             });
             win.floating_rect = Some(clamp_floating_rect_to_usable(rect, usable));
@@ -16927,5 +16930,107 @@ mod tests {
         let _ = reduce(&mut state, Action::ResizeFocused { dx: 64.0, dy: 0.0 });
         let _ = reduce(&mut state, Action::ResizeFocused { dx: -64.0, dy: 0.0 });
         let _ = reduce(&mut state, Action::ResizeMaster { delta: 0.15 });
+    }
+
+    #[test]
+    fn floating_move_and_resize_round_fractional_pointer_deltas_to_integer_logical_rects() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::ToggleFloating { id: w1 });
+
+        let initial = state
+            .window(w1)
+            .expect("w1")
+            .floating_rect
+            .expect("floating");
+        assert_eq!(initial.x.fract(), 0.0);
+        assert_eq!(initial.y.fract(), 0.0);
+        assert_eq!(initial.width.fract(), 0.0);
+        assert_eq!(initial.height.fract(), 0.0);
+
+        // Fractional move delta `(33.37, 10.61)` must commit rounded integer `(x, y)`.
+        let _ = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (300.0, 300.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (333.37, 310.61),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+
+        let moved = state.window(w1).expect("w1").floating_rect.expect("moved");
+        assert_eq!(moved.x, (initial.x + 33.37).round());
+        assert_eq!(moved.y, (initial.y + 10.61).round());
+        assert_eq!(moved.width, initial.width);
+        assert_eq!(moved.height, initial.height);
+
+        // Fractional bottom-right resize delta `(19.64, -12.31)` commits integer width/height.
+        let br_x = moved.x + moved.width - 10.0;
+        let br_y = moved.y + moved.height - 10.0;
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: w1,
+                pointer: (br_x, br_y),
+                edges: None,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (br_x + 19.64, br_y - 12.31),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+
+        let resized_br = state
+            .window(w1)
+            .expect("w1")
+            .floating_rect
+            .expect("resized_br");
+        assert_eq!(resized_br.x, moved.x);
+        assert_eq!(resized_br.y, moved.y);
+        assert_eq!(resized_br.width, (moved.width + 19.64).round());
+        assert_eq!(resized_br.height, (moved.height - 12.31).round());
+
+        // Fractional top-left resize preserves the anchored right/bottom edges as exact integers.
+        let anchor_r = resized_br.x + resized_br.width;
+        let anchor_b = resized_br.y + resized_br.height;
+        let tl_x = resized_br.x + 10.0;
+        let tl_y = resized_br.y + 10.0;
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: w1,
+                pointer: (tl_x, tl_y),
+                edges: None,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (tl_x - 14.72, tl_y + 7.28),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+
+        let resized_tl = state
+            .window(w1)
+            .expect("w1")
+            .floating_rect
+            .expect("resized_tl");
+        assert_eq!(resized_tl.x.fract(), 0.0);
+        assert_eq!(resized_tl.y.fract(), 0.0);
+        assert_eq!(resized_tl.width.fract(), 0.0);
+        assert_eq!(resized_tl.height.fract(), 0.0);
+        assert_eq!(resized_tl.x + resized_tl.width, anchor_r);
+        assert_eq!(resized_tl.y + resized_tl.height, anchor_b);
     }
 }

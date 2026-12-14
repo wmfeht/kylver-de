@@ -15,6 +15,7 @@ const FLAG_SOLID_COLOR: u32 = 1u;
 const FLAG_FORCE_OPAQUE: u32 = 2u;
 const FLAG_SWAP_RB: u32 = 4u;
 const FLAG_TEXTURE_IS_STRAIGHT_ALPHA: u32 = 8u;
+const FLAG_CLIP_RECT: u32 = 16u;
 
 struct QuadUniforms {
     // NDC basis vector along logical +X (`d_ndc / d_logical_x`).
@@ -47,8 +48,12 @@ struct QuadUniforms {
     output_scale: f32,
     // Bitmask of `FLAG_*` constants.
     flags: u32,
+    // Corner radius of `clip_rect` in unscaled logical pixels (used when `FLAG_CLIP_RECT` is set).
+    clip_corner_radius_px: f32,
     _pad0: u32,
-    _pad1: u32,
+    // Optional rounded clip rect `[local_x, local_y, width, height]` in quad-local unscaled
+    // logical pixels (origin relative to `rect_origin`, active when `FLAG_CLIP_RECT` is set).
+    clip_rect: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -128,6 +133,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
+    let px_scale = max(u.scale * u.output_scale, 0.0001);
+
     var coverage = 1.0;
     let max_r = 0.5 * min(u.rect_size.x, u.rect_size.y);
     let r = clamp(u.corner_radius_px, 0.0, max_r);
@@ -137,8 +144,20 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let d_local = sd_rounded_box(p, half_size, r);
         // Scale SDF distance into physical output pixels so the 1px AA transition band stays
         // razor-sharp across both window zoom (`u.scale`) and fractional HiDPI (`u.output_scale`).
-        let d_screen = d_local * max(u.scale * u.output_scale, 0.0001);
+        let d_screen = d_local * px_scale;
         coverage = 1.0 - smoothstep(-0.5, 0.5, d_screen);
+    }
+
+    if ((u.flags & FLAG_CLIP_RECT) != 0u) {
+        let clip_size = max(u.clip_rect.zw, vec2<f32>(0.0, 0.0));
+        let clip_half = 0.5 * clip_size;
+        let clip_center = u.clip_rect.xy + clip_half;
+        let clip_max_r = 0.5 * min(clip_size.x, clip_size.y);
+        let clip_r = clamp(u.clip_corner_radius_px, 0.0, clip_max_r);
+        let d_clip_local = sd_rounded_box(in.local_pos - clip_center, clip_half, clip_r);
+        let d_clip_screen = d_clip_local * px_scale;
+        let clip_coverage = 1.0 - smoothstep(-0.5, 0.5, d_clip_screen);
+        coverage = min(coverage, clip_coverage);
     }
 
     let alpha_scale = clamp(u.opacity, 0.0, 1.0) * coverage;

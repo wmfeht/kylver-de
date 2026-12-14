@@ -33,9 +33,9 @@ use kylver_gpu::{
     DirectScanoutStats, DmabufCaptureBlitter, DmabufImportCache, DmabufPlaneDesc, ExplicitSyncPool,
     ExternalTextureRef, GpuError, GradientRingDraw, ImportedClientTexture, MAX_DMABUF_PLANES,
     MemfdPanelHost, OutputScanoutCaps, OutputTransform, OverlayBlocker, OverlayBlockerKind,
-    PanelId, ReleaseSyncHandle, ScanoutCandidateSurface, ScanoutDmabufDesc, ScanoutSlot,
-    SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem, SceneLoadOp, SceneQuad,
-    SceneQuadFlags, SceneResources, SceneTextureKey, ShmPixelFormat, ShmTextureCache,
+    PanelId, ReleaseSyncHandle, RoundedClipRect, ScanoutCandidateSurface, ScanoutDmabufDesc,
+    ScanoutSlot, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem, SceneLoadOp,
+    SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, ShmPixelFormat, ShmTextureCache,
     SinglePixelTextureCache, SsdDrawItem, VulkanHostContext, encode_composited_acquire_barriers,
     encode_composited_release_barriers, encode_foreign_queue_acquire, encode_foreign_queue_release,
     evaluate_direct_scanout, fourcc_to_client_format, is_identity_color_matrix,
@@ -548,7 +548,6 @@ struct ActiveCrossfadeDraw {
 #[derive(Debug, Clone)]
 struct PendingSsdDraw {
     window_id: WindowId,
-    pose: WindowPose,
     start: usize,
     end: usize,
     content_revision: u64,
@@ -3548,7 +3547,6 @@ impl StageBSceneHost {
                         let end = self.ssd_instance_scratch.len();
                         Some(PendingSsdDraw {
                             window_id: win_id,
-                            pose: item.pose.clone(),
                             start,
                             end,
                             content_revision,
@@ -4004,11 +4002,49 @@ impl StageBSceneHost {
         } else {
             0.0
         };
+        let px_per_logical =
+            physical_pixels_per_logical(scene_phys_size, src_logical_size, scene_transform);
+        let sliding_this_output = is_workspace_sliding
+            && (!multi_output || state.core.focused_output() == scene_output_id);
         for item in &ordered_windows {
             let win_id = item.id;
-            let pose = &item.pose;
+            let raw_pose = &item.pose;
             let committed_size = item.committed_size;
             let is_fullscreen = item.fullscreen;
+
+            let deco_plan = self.window_decorations.get(&win_id).copied();
+            let (insets, ssd_radius_px, pending_ssd) =
+                if let Some((spec, pending)) = window_ssd_specs.get(&win_id) {
+                    let use_insets = pending.is_some();
+                    let insets = if use_insets {
+                        ssd_metrics.insets(spec.style, spec.state)
+                    } else {
+                        kylver_ssd::SsdInsets::ZERO
+                    };
+                    let radius = if is_fullscreen {
+                        0.0
+                    } else {
+                        ssd_metrics.content_radius(spec.style, spec.state)
+                    };
+                    (insets, radius, pending.as_ref())
+                } else {
+                    (kylver_ssd::SsdInsets::ZERO, 0.0, None)
+                };
+
+            let snap_pixel_grid = should_snap_window_to_pixel_grid(
+                raw_pose,
+                item.in_overview,
+                item.outgoing,
+                overview_active,
+                sliding_this_output,
+                state.reconciler.is_window_geometry_animating(win_id),
+            );
+            let (effective_pose, content_rect) = if snap_pixel_grid {
+                snap_window_pose_and_content_rect(raw_pose, insets, px_per_logical)
+            } else {
+                (raw_pose.clone(), insets.content_rect(raw_pose.rect))
+            };
+            let pose = &effective_pose;
 
             let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
             let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
@@ -4033,25 +4069,6 @@ impl StageBSceneHost {
                 drop_preview_emitted = true;
             }
 
-            let deco_plan = self.window_decorations.get(&win_id).copied();
-            let (insets, ssd_radius_px, pending_ssd) =
-                if let Some((spec, pending)) = window_ssd_specs.get(&win_id) {
-                    let use_insets = pending.is_some();
-                    let insets = if use_insets {
-                        ssd_metrics.insets(spec.style, spec.state)
-                    } else {
-                        kylver_ssd::SsdInsets::ZERO
-                    };
-                    let radius = if is_fullscreen {
-                        0.0
-                    } else {
-                        ssd_metrics.content_radius(spec.style, spec.state)
-                    };
-                    (insets, radius, pending.as_ref())
-                } else {
-                    (kylver_ssd::SsdInsets::ZERO, 0.0, None)
-                };
-
             let deco_radius_px = if is_fullscreen {
                 0.0
             } else {
@@ -4065,8 +4082,6 @@ impl StageBSceneHost {
                 }
             };
             let content_radius_px = ssd_radius_px.max(deco_radius_px);
-
-            let content_rect = insets.content_rect(pose.rect);
 
             // 3a-0. Underlay Luau decoration pass (analytic drop shadows + outer glow) cleanly
             //       behind this window's surface and above lower-z windows.
@@ -4153,7 +4168,10 @@ impl StageBSceneHost {
                         {
                             let mut quad =
                                 SceneQuad::new(child_pose_sharing_pivot(pose, final_rect));
-                            quad.corner_radius_px = content_radius_px;
+                            if content_radius_px > 0.0 {
+                                quad.clip_rect =
+                                    Some(RoundedClipRect::new(content_rect, content_radius_px));
+                            }
                             quad.uv_rect = final_uv;
                             pending_items.push(SceneItem::TexturedQuad {
                                 texture: SceneTextureKey::ShellPanel(rune_surf.id),
@@ -4173,41 +4191,35 @@ impl StageBSceneHost {
                         let Some(resolved) = synced.get(&surf) else {
                             continue;
                         };
-                        if surf.id() == root_id {
-                            if let Some((draw_rect, uv_rect)) = compute_native_cropped_quad(
+                        let quad = if surf.id() == root_id {
+                            build_root_surface_quad(
+                                pose,
                                 content_rect,
-                                resolved.surface_size,
-                                resolved.src_uv,
+                                clipped_content_rect,
+                                content_radius_px,
+                                resolved,
                                 geo_offset,
-                            ) && let Some((final_rect, final_uv)) =
-                                clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)
-                            {
-                                let mut quad =
-                                    SceneQuad::new(child_pose_sharing_pivot(pose, final_rect));
-                                quad.corner_radius_px = content_radius_px;
-                                quad.uv_rect = final_uv;
-                                pending_items.push(SceneItem::TexturedQuad {
-                                    texture: resolved.texture_key,
-                                    quad,
-                                });
-                            }
+                                px_per_logical,
+                                snap_pixel_grid,
+                            )
                         } else {
-                            let sub_x = content_rect.x + (sub_offset.x - geo_offset.x) as f32;
-                            let sub_y = content_rect.y + (sub_offset.y - geo_offset.y) as f32;
-                            let sub_w = resolved.surface_size.0.max(1) as f32;
-                            let sub_h = resolved.surface_size.1.max(1) as f32;
-                            let sub_rect = Rect::new(sub_x, sub_y, sub_w, sub_h);
-                            if let Some((clipped_rect, clipped_uv)) =
-                                clip_rect_with_uv(sub_rect, resolved.src_uv, clipped_content_rect)
-                            {
-                                let mut quad =
-                                    SceneQuad::new(child_pose_sharing_pivot(pose, clipped_rect));
-                                quad.uv_rect = clipped_uv;
-                                pending_items.push(SceneItem::TexturedQuad {
-                                    texture: resolved.texture_key,
-                                    quad,
-                                });
-                            }
+                            build_subsurface_quad(
+                                pose,
+                                content_rect,
+                                clipped_content_rect,
+                                content_radius_px,
+                                resolved,
+                                sub_offset,
+                                geo_offset,
+                                px_per_logical,
+                                snap_pixel_grid,
+                            )
+                        };
+                        if let Some(quad) = quad {
+                            pending_items.push(SceneItem::TexturedQuad {
+                                texture: resolved.texture_key,
+                                quad,
+                            });
                         }
                     }
                 }
@@ -4226,7 +4238,9 @@ impl StageBSceneHost {
                     clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)
             {
                 let mut quad = SceneQuad::new(child_pose_sharing_pivot(pose, final_rect));
-                quad.corner_radius_px = content_radius_px;
+                if content_radius_px > 0.0 {
+                    quad.clip_rect = Some(RoundedClipRect::new(content_rect, content_radius_px));
+                }
                 quad.uv_rect = final_uv;
                 quad.opacity_override = Some(fade.alpha * pose.opacity);
                 pending_items.push(SceneItem::TexturedQuad {
@@ -4240,7 +4254,7 @@ impl StageBSceneHost {
             if let Some(ssd) = pending_ssd {
                 pending_items.push(SceneItem::SsdOverlay(SsdDrawItem {
                     window_id: ssd.window_id,
-                    pose: ssd.pose.clone(),
+                    pose: pose.clone(),
                     instances: &self.ssd_instance_scratch[ssd.start..ssd.end],
                     content_revision: Some(ssd.content_revision),
                 }));
@@ -7910,6 +7924,138 @@ fn compute_logical_pad_strips(content_rect: Rect, committed: Size) -> [Option<Re
     [right_strip, bottom_strip]
 }
 
+/// Returns physical pixels per output-local logical unit along the logical `(X, Y)` axes
+/// matching `kylver_gpu::compute_output_ndc_basis` across all 8 [`OutputTransform`] orientations.
+fn physical_pixels_per_logical(
+    phys_size: (u32, u32),
+    logical_size: [f32; 2],
+    transform: OutputTransform,
+) -> (f32, f32) {
+    let (phys_x, phys_y) = if transform.swaps_axes() {
+        (phys_size.1.max(1) as f32, phys_size.0.max(1) as f32)
+    } else {
+        (phys_size.0.max(1) as f32, phys_size.1.max(1) as f32)
+    };
+    let lw = if logical_size[0].is_finite() && logical_size[0] > 0.0 {
+        logical_size[0]
+    } else {
+        phys_x
+    };
+    let lh = if logical_size[1].is_finite() && logical_size[1] > 0.0 {
+        logical_size[1]
+    } else {
+        phys_y
+    };
+    (phys_x / lw, phys_y / lh)
+}
+
+/// Snaps a logical coordinate or offset onto the nearest physical pixel grid line.
+fn snap_coord_to_physical_grid(coord: f32, px_per_logical: f32) -> f32 {
+    if !coord.is_finite() || !px_per_logical.is_finite() || px_per_logical <= 0.0 {
+        return coord;
+    }
+    (coord * px_per_logical).round() / px_per_logical
+}
+
+/// Snaps a positive logical extent onto the nearest non-zero physical pixel count.
+fn snap_extent_to_physical_grid(extent: f32, px_per_logical: f32) -> f32 {
+    if !extent.is_finite() || !px_per_logical.is_finite() || px_per_logical <= 0.0 {
+        return extent;
+    }
+    (extent * px_per_logical).round().max(1.0) / px_per_logical
+}
+
+/// Returns `true` when a managed window is at rest (unscaled, unrotated, not in overview, not
+/// sliding between workspaces, and without active geometry springs) and should snap onto the
+/// physical pixel grid for razor-sharp 1:1 texel presentation.
+fn should_snap_window_to_pixel_grid(
+    pose: &WindowPose,
+    in_overview: bool,
+    outgoing: bool,
+    overview_active: bool,
+    is_workspace_sliding: bool,
+    window_geometry_animating: bool,
+) -> bool {
+    !in_overview
+        && !outgoing
+        && !overview_active
+        && !is_workspace_sliding
+        && !window_geometry_animating
+        && (pose.scale - 1.0).abs() <= 1e-4
+        && pose.rotation.abs() <= 1e-4
+}
+
+/// Snaps a resting window's `content_rect` origin and size onto the output physical pixel grid
+/// and shifts/resizes `pose.rect` by the exact same subpixel delta so SSD titlebars and Luau
+/// borders stay flush with client surfaces with zero seams or gaps.
+fn snap_window_pose_and_content_rect(
+    pose: &WindowPose,
+    insets: kylver_ssd::SsdInsets,
+    px_per_logical: (f32, f32),
+) -> (WindowPose, Rect) {
+    let raw_content = insets.content_rect(pose.rect);
+    let snapped_x = snap_coord_to_physical_grid(raw_content.x, px_per_logical.0);
+    let snapped_y = snap_coord_to_physical_grid(raw_content.y, px_per_logical.1);
+    let snapped_w = snap_extent_to_physical_grid(raw_content.width, px_per_logical.0);
+    let snapped_h = snap_extent_to_physical_grid(raw_content.height, px_per_logical.1);
+    let dx = snapped_x - raw_content.x;
+    let dy = snapped_y - raw_content.y;
+    let dw = snapped_w - raw_content.width;
+    let dh = snapped_h - raw_content.height;
+
+    let mut snapped_pose = pose.clone();
+    snapped_pose.rect = Rect::new(
+        pose.rect.x + dx,
+        pose.rect.y + dy,
+        (pose.rect.width + dw).max(1.0),
+        (pose.rect.height + dh).max(1.0),
+    );
+    let snapped_content = Rect::new(snapped_x, snapped_y, snapped_w, snapped_h);
+    (snapped_pose, snapped_content)
+}
+
+/// Resolves logical drawing dimensions `(width, height)` plus per-axis `(native_x, native_y)`
+/// flags indicating whether the client buffer maps 1:1 to physical output pixels.
+///
+/// When `snap_pixel_grid` is `true` and a non-single-pixel surface's cropped buffer texel count
+/// matches `surface_size * px_per_logical` within `1.25` physical pixels (covering Wayland
+/// `wp_fractional_scale_v1` `floor`/`round`/`ceil` sizing), returns `src_texels / px_per_logical`
+/// so texel centers align 1:1 with framebuffer pixel centers without linear-filter blurring.
+fn resolve_surface_logical_draw_size(
+    resolved: &ResolvedSurfaceBuffer,
+    px_per_logical: (f32, f32),
+    snap_pixel_grid: bool,
+) -> (f32, f32, bool, bool) {
+    let logical_w = resolved.surface_size.0.max(1) as f32;
+    let logical_h = resolved.surface_size.1.max(1) as f32;
+    if !snap_pixel_grid || matches!(resolved.texture_key, SceneTextureKey::SinglePixel(_)) {
+        return (logical_w, logical_h, false, false);
+    }
+    let (buf_w, buf_h) = if resolved.buffer_transform.swaps_axes() {
+        (resolved.buffer_size.1 as f32, resolved.buffer_size.0 as f32)
+    } else {
+        (resolved.buffer_size.0 as f32, resolved.buffer_size.1 as f32)
+    };
+    let src_texels_w = buf_w * resolved.src_uv.width;
+    let src_texels_h = buf_h * resolved.src_uv.height;
+
+    let resolve_axis = |logical: f32, src_texels: f32, scale: f32| -> (f32, bool) {
+        if !scale.is_finite() || scale <= 0.0 || !src_texels.is_finite() || src_texels < 1.0 {
+            return (logical, false);
+        }
+        let expected_phys = logical * scale;
+        if (src_texels - expected_phys).abs() <= 1.25 {
+            (src_texels / scale, true)
+        } else {
+            (logical, false)
+        }
+    };
+
+    let (eff_w, native_x) = resolve_axis(logical_w, src_texels_w, px_per_logical.0);
+    let (eff_h, native_y) = resolve_axis(logical_h, src_texels_h, px_per_logical.1);
+    (eff_w, eff_h, native_x, native_y)
+}
+
 /// Computes the 1:1 native drawn destination rectangle and corresponding normalized UV crop rect
 /// for a client surface positioned inside `content_rect` with Wayland CSD `geo_offset`.
 fn compute_native_cropped_quad(
@@ -7918,14 +8064,30 @@ fn compute_native_cropped_quad(
     src_uv: Rect,
     geo_offset: Point<i32, Logical>,
 ) -> Option<(Rect, Rect)> {
-    let surf_w = surface_size.0 as f32;
-    let surf_h = surface_size.1 as f32;
+    compute_native_cropped_quad_f32(
+        content_rect,
+        (surface_size.0 as f32, surface_size.1 as f32),
+        src_uv,
+        (geo_offset.x as f32, geo_offset.y as f32),
+    )
+}
+
+/// Floating-point counterpart of [`compute_native_cropped_quad`] supporting physical-pixel-exact
+/// fractional-scale buffer dimensions and snapped CSD `geo_offset`s.
+fn compute_native_cropped_quad_f32(
+    content_rect: Rect,
+    surface_size: (f32, f32),
+    src_uv: Rect,
+    geo_offset: (f32, f32),
+) -> Option<(Rect, Rect)> {
+    let surf_w = surface_size.0;
+    let surf_h = surface_size.1;
     if surf_w <= 0.0 || surf_h <= 0.0 || content_rect.width <= 0.0 || content_rect.height <= 0.0 {
         return None;
     }
 
-    let gx = (geo_offset.x as f32).clamp(0.0, surf_w);
-    let gy = (geo_offset.y as f32).clamp(0.0, surf_h);
+    let gx = geo_offset.0.clamp(0.0, surf_w);
+    let gy = geo_offset.1.clamp(0.0, surf_h);
     let avail_w = (surf_w - gx).max(0.0);
     let avail_h = (surf_h - gy).max(0.0);
     let draw_w = avail_w.min(content_rect.width);
@@ -7943,6 +8105,94 @@ fn compute_native_cropped_quad(
         Rect::new(content_rect.x, content_rect.y, draw_w, draw_h),
         Rect::new(u0, v0, du, dv),
     ))
+}
+
+/// Builds the textured [`SceneQuad`] for a window's root surface, applying 1:1 native physical
+/// buffer sizing (when `snap_pixel_grid` is `true`) and clipping to the window's rounded
+/// `content_rect` when `content_radius_px > 0.0`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "root surface quad construction threads pose, content rect, viewport clip, radius, buffer metrics, geo offset, and pixel-grid scale"
+)]
+fn build_root_surface_quad(
+    pose: &WindowPose,
+    content_rect: Rect,
+    clipped_content_rect: Rect,
+    content_radius_px: f32,
+    resolved: &ResolvedSurfaceBuffer,
+    geo_offset: Point<i32, Logical>,
+    px_per_logical: (f32, f32),
+    snap_pixel_grid: bool,
+) -> Option<SceneQuad> {
+    let (eff_w, eff_h, native_x, native_y) =
+        resolve_surface_logical_draw_size(resolved, px_per_logical, snap_pixel_grid);
+    let eff_geo = (
+        if native_x {
+            snap_coord_to_physical_grid(geo_offset.x as f32, px_per_logical.0)
+        } else {
+            geo_offset.x as f32
+        },
+        if native_y {
+            snap_coord_to_physical_grid(geo_offset.y as f32, px_per_logical.1)
+        } else {
+            geo_offset.y as f32
+        },
+    );
+    let (draw_rect, uv_rect) =
+        compute_native_cropped_quad_f32(content_rect, (eff_w, eff_h), resolved.src_uv, eff_geo)?;
+    let (final_rect, final_uv) = clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)?;
+    let mut quad = SceneQuad::new(child_pose_sharing_pivot(pose, final_rect));
+    quad.uv_rect = final_uv;
+    if content_radius_px > 0.0 {
+        quad.clip_rect = Some(RoundedClipRect::new(content_rect, content_radius_px));
+    }
+    Some(quad)
+}
+
+/// Builds the textured [`SceneQuad`] for a child `wl_subsurface`, keeping it locked to the
+/// window's snapped physical pixel grid when at rest, sizing native-scale buffers 1:1, and
+/// clipping against the window's rounded `content_rect` (`RoundedClipRect`) so corner-reaching
+/// subsurfaces respect rounded window corners without rounding interior subsurface edges.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "subsurface quad construction threads pose, content rect, viewport clip, radius, buffer metrics, subsurface/geo offsets, and pixel-grid scale"
+)]
+fn build_subsurface_quad(
+    pose: &WindowPose,
+    content_rect: Rect,
+    clipped_content_rect: Rect,
+    content_radius_px: f32,
+    resolved: &ResolvedSurfaceBuffer,
+    sub_offset: Point<i32, Logical>,
+    geo_offset: Point<i32, Logical>,
+    px_per_logical: (f32, f32),
+    snap_pixel_grid: bool,
+) -> Option<SceneQuad> {
+    let (eff_w, eff_h, _, _) =
+        resolve_surface_logical_draw_size(resolved, px_per_logical, snap_pixel_grid);
+    let rel_x = (sub_offset.x - geo_offset.x) as f32;
+    let rel_y = (sub_offset.y - geo_offset.y) as f32;
+    let sub_x = content_rect.x
+        + if snap_pixel_grid {
+            snap_coord_to_physical_grid(rel_x, px_per_logical.0)
+        } else {
+            rel_x
+        };
+    let sub_y = content_rect.y
+        + if snap_pixel_grid {
+            snap_coord_to_physical_grid(rel_y, px_per_logical.1)
+        } else {
+            rel_y
+        };
+    let sub_rect = Rect::new(sub_x, sub_y, eff_w, eff_h);
+    let (clipped_rect, clipped_uv) =
+        clip_rect_with_uv(sub_rect, resolved.src_uv, clipped_content_rect)?;
+    let mut quad = SceneQuad::new(child_pose_sharing_pivot(pose, clipped_rect));
+    quad.uv_rect = clipped_uv;
+    if content_radius_px > 0.0 {
+        quad.clip_rect = Some(RoundedClipRect::new(content_rect, content_radius_px));
+    }
+    Some(quad)
 }
 
 fn clip_rect_with_uv(rect: Rect, uv: Rect, clip: Rect) -> Option<(Rect, Rect)> {
@@ -14897,6 +15147,1090 @@ mod tests {
         assert!(
             center[1] >= 220 && center[0] <= 40 && center[3] == 255,
             "opaque foreground inside translucent kylver_rune_surface_v1 (glass_opacity_u8=64) must stay full brightness green, got {center:?}"
+        );
+    }
+
+    #[test]
+    fn pixel_grid_snapping_aligns_resting_windows_and_skips_animated_or_scaled_poses() {
+        let assert_phys_int = |logical: f32, scale: f32, label: &str| {
+            let phys = logical * scale;
+            assert!(
+                (phys - phys.round()).abs() <= 1e-4,
+                "{label}: logical {logical} at scale {scale} landed on fractional physical {phys}"
+            );
+        };
+
+        // 1. Scale 1.0 floating window at fractional dragged position `(349.37, 170.61)`.
+        let floating_pose = WindowPose {
+            rect: Rect::new(349.37, 170.61, 800.0, 600.0),
+            ..WindowPose::default()
+        };
+        let insets = kylver_ssd::SsdInsets {
+            left: 2.0,
+            top: 32.0,
+            right: 2.0,
+            bottom: 2.0,
+        };
+        assert!(should_snap_window_to_pixel_grid(
+            &floating_pose,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        let (snapped_pose, snapped_content) =
+            snap_window_pose_and_content_rect(&floating_pose, insets, (1.0, 1.0));
+        assert_phys_int(snapped_content.x, 1.0, "scale 1.0 content.x");
+        assert_phys_int(snapped_content.y, 1.0, "scale 1.0 content.y");
+        assert_phys_int(snapped_content.width, 1.0, "scale 1.0 content.w");
+        assert_phys_int(snapped_content.height, 1.0, "scale 1.0 content.h");
+        // SSD frame must stay locked 1:1 to `content_rect` with zero seam/gap.
+        assert_eq!(insets.content_rect(snapped_pose.rect), snapped_content);
+        assert_eq!(snapped_pose.rect.x, 349.0);
+        assert_eq!(snapped_pose.rect.y, 171.0);
+
+        // 2. Fractional output scales (1.2, 1.25, 1.5, 2.0) and rotated output orientations:
+        //    tiled windows at integer logical positions that would land on fractional physical
+        //    pixels (`12 * 1.2 = 14.4`, `295 * 1.25 = 368.75`, `751 * 1.25 = 938.75`) snap cleanly
+        //    to exact integer physical pixels while preserving SSD inset flush alignment.
+        let scale_cases = [
+            (
+                (1920_u32, 1080_u32),
+                [1600.0_f32, 900.0_f32],
+                OutputTransform::Normal,
+                1.2_f32,
+            ),
+            ((1920, 1080), [1536.0, 864.0], OutputTransform::Normal, 1.25),
+            ((1920, 1080), [1280.0, 720.0], OutputTransform::Normal, 1.5),
+            ((3840, 2160), [1920.0, 1080.0], OutputTransform::Normal, 2.0),
+            (
+                (1080, 1920),
+                [1536.0, 864.0],
+                OutputTransform::Rotate90,
+                1.25,
+            ),
+        ];
+        for (phys_size, logical_size, transform, expected_scale) in scale_cases {
+            let px_per_logical = physical_pixels_per_logical(phys_size, logical_size, transform);
+            assert!((px_per_logical.0 - expected_scale).abs() <= 1e-4);
+            assert!((px_per_logical.1 - expected_scale).abs() <= 1e-4);
+
+            let tiled_pose = WindowPose {
+                rect: Rect::new(12.0, 295.0, 751.0, 341.0),
+                ..WindowPose::default()
+            };
+            let (sp, sc) = snap_window_pose_and_content_rect(&tiled_pose, insets, px_per_logical);
+            assert_phys_int(sc.x, px_per_logical.0, "fractional content.x");
+            assert_phys_int(sc.y, px_per_logical.1, "fractional content.y");
+            assert_phys_int(sc.width, px_per_logical.0, "fractional content.w");
+            assert_phys_int(sc.height, px_per_logical.1, "fractional content.h");
+            assert!((insets.content_rect(sp.rect).x - sc.x).abs() <= 1e-4);
+            assert!((insets.content_rect(sp.rect).y - sc.y).abs() <= 1e-4);
+
+            // Native-scale fractional buffer (`round(logical * scale)`) maps 1:1 to physical px.
+            let surf_w = 747_i32;
+            let surf_h = 307_i32;
+            let buf_w = (surf_w as f32 * expected_scale).round() as u32;
+            let buf_h = (surf_h as f32 * expected_scale).round() as u32;
+            let resolved_root = ResolvedSurfaceBuffer {
+                texture_key: SceneTextureKey::ShmBuffer(ClientBufferId(1)),
+                buffer_id: Some(ClientBufferId(1)),
+                buffer_size: (buf_w, buf_h),
+                surface_size: (surf_w, surf_h),
+                src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+                commit: None,
+                is_dmabuf: false,
+                dmabuf_format: None,
+                buffer_transform: OutputTransform::Normal,
+                is_opaque: true,
+                held_buffer: None,
+            };
+            let root_quad = build_root_surface_quad(
+                &sp,
+                sc,
+                sc,
+                8.0,
+                &resolved_root,
+                (0, 0).into(),
+                px_per_logical,
+                true,
+            )
+            .expect("root quad");
+            assert_phys_int(root_quad.pose.rect.x, px_per_logical.0, "root.x");
+            assert_phys_int(root_quad.pose.rect.y, px_per_logical.1, "root.y");
+            assert!(
+                (root_quad.pose.rect.width * px_per_logical.0 - buf_w as f32).abs() <= 1e-3,
+                "root width must map 1:1 to buffer physical width {buf_w} at scale {expected_scale}"
+            );
+            assert!(
+                (root_quad.pose.rect.height * px_per_logical.1 - buf_h as f32).abs() <= 1e-3,
+                "root height must map 1:1 to buffer physical height {buf_h} at scale {expected_scale}"
+            );
+            assert_eq!(root_quad.corner_radius_px, 0.0);
+            assert_eq!(root_quad.clip_rect, Some(RoundedClipRect::new(sc, 8.0)));
+
+            // Subsurface with odd offset `(13, 29)` stays on exact physical pixel grid AND
+            // carries the parent window's rounded clip rect without rounding its own corners.
+            let sub_w = 201_i32;
+            let sub_h = 151_i32;
+            let sub_buf_w = (sub_w as f32 * expected_scale).round() as u32;
+            let sub_buf_h = (sub_h as f32 * expected_scale).round() as u32;
+            let resolved_sub = ResolvedSurfaceBuffer {
+                buffer_size: (sub_buf_w, sub_buf_h),
+                surface_size: (sub_w, sub_h),
+                ..resolved_root.clone()
+            };
+            let sub_quad = build_subsurface_quad(
+                &sp,
+                sc,
+                sc,
+                8.0,
+                &resolved_sub,
+                (13, 29).into(),
+                (0, 0).into(),
+                px_per_logical,
+                true,
+            )
+            .expect("sub quad");
+            assert_phys_int(sub_quad.pose.rect.x, px_per_logical.0, "sub.x");
+            assert_phys_int(sub_quad.pose.rect.y, px_per_logical.1, "sub.y");
+            assert!(
+                (sub_quad.pose.rect.width * px_per_logical.0 - sub_buf_w as f32).abs() <= 1e-3,
+                "subsurface width must map 1:1 to buffer physical width {sub_buf_w}"
+            );
+            assert_eq!(
+                sub_quad.corner_radius_px, 0.0,
+                "subsurface must NOT round its own quad corners"
+            );
+            assert_eq!(
+                sub_quad.clip_rect,
+                Some(RoundedClipRect::new(sc, 8.0)),
+                "subsurface must clip to parent window rounded content_rect"
+            );
+
+            // Fullscreen window (`content_radius_px == 0.0`) must leave `clip_rect == None`.
+            let fs_sub_quad = build_subsurface_quad(
+                &sp,
+                sc,
+                sc,
+                0.0,
+                &resolved_sub,
+                (0, 0).into(),
+                (0, 0).into(),
+                px_per_logical,
+                true,
+            )
+            .expect("fullscreen sub quad");
+            assert_eq!(fs_sub_quad.corner_radius_px, 0.0);
+            assert_eq!(fs_sub_quad.clip_rect, None);
+        }
+
+        // 3. Non-native buffers (1x1 single-pixel buffer or 2x downscaled video) must keep their
+        //    Wayland logical `surface_size` instead of shrinking/growing to `buffer_size / scale`.
+        let spb_resolved = ResolvedSurfaceBuffer {
+            texture_key: SceneTextureKey::SinglePixel([255, 0, 0, 255]),
+            buffer_id: None,
+            buffer_size: (1, 1),
+            surface_size: (200, 100),
+            src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            commit: None,
+            is_dmabuf: false,
+            dmabuf_format: None,
+            buffer_transform: OutputTransform::Normal,
+            is_opaque: true,
+            held_buffer: None,
+        };
+        let (spb_w, spb_h, spb_nx, spb_ny) =
+            resolve_surface_logical_draw_size(&spb_resolved, (1.25, 1.25), true);
+        assert_eq!((spb_w, spb_h, spb_nx, spb_ny), (200.0, 100.0, false, false));
+
+        let scaled_video = ResolvedSurfaceBuffer {
+            texture_key: SceneTextureKey::ShmBuffer(ClientBufferId(9)),
+            buffer_id: Some(ClientBufferId(9)),
+            buffer_size: (1280, 720),
+            surface_size: (640, 360),
+            ..spb_resolved
+        };
+        let (vid_w, vid_h, vid_nx, vid_ny) =
+            resolve_surface_logical_draw_size(&scaled_video, (1.0, 1.0), true);
+        assert_eq!((vid_w, vid_h, vid_nx, vid_ny), (640.0, 360.0, false, false));
+
+        // 4. Animated, scaled, rotated, overview, and workspace-sliding poses must NOT snap.
+        assert!(!should_snap_window_to_pixel_grid(
+            &floating_pose,
+            false,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(!should_snap_window_to_pixel_grid(
+            &floating_pose,
+            true,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_snap_window_to_pixel_grid(
+            &floating_pose,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_snap_window_to_pixel_grid(
+            &floating_pose,
+            false,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_snap_window_to_pixel_grid(
+            &floating_pose,
+            false,
+            false,
+            false,
+            true,
+            false
+        ));
+        let scaled_pose = WindowPose {
+            scale: 0.85,
+            ..floating_pose.clone()
+        };
+        assert!(!should_snap_window_to_pixel_grid(
+            &scaled_pose,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        let rotated_pose = WindowPose {
+            rotation: 0.12,
+            ..floating_pose
+        };
+        assert!(!should_snap_window_to_pixel_grid(
+            &rotated_pose,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn stage_b_resting_window_snaps_fractional_origin_and_scale_for_crisp_1px_stripes() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use std::io::Write as _;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use wayland_client::protocol::{
+            wl_buffer::{self, WlBuffer},
+            wl_shm::{self, Format as ShmFormat, WlShm},
+            wl_shm_pool::{self, WlShmPool},
+        };
+        use wayland_protocols::wp::viewporter::client::{
+            wp_viewport::{self, WpViewport},
+            wp_viewporter::{self, WpViewporter},
+        };
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        };
+
+        #[derive(Default)]
+        struct CrispClient {
+            compositor: Option<WlCompositor>,
+            shm: Option<WlShm>,
+            wm_base: Option<XdgWmBase>,
+            viewporter: Option<WpViewporter>,
+        }
+        impl Dispatch<WlRegistry, ()> for CrispClient {
+            fn event(
+                state: &mut Self,
+                registry: &WlRegistry,
+                event: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wl_shm" => {
+                            state.shm =
+                                Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind::<XdgWmBase, _, _>(
+                                name,
+                                version.min(3),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wp_viewporter" => {
+                            state.viewporter = Some(registry.bind::<WpViewporter, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for CrispClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for CrispClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShm, ()> for CrispClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShm,
+                _: wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShmPool, ()> for CrispClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShmPool,
+                _: wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlBuffer, ()> for CrispClient {
+            fn event(
+                _: &mut Self,
+                _: &WlBuffer,
+                _: wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for CrispClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &XdgWmBase,
+                event: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for CrispClient {
+            fn event(
+                _: &mut Self,
+                xdg: &XdgSurface,
+                event: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for CrispClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WpViewporter, ()> for CrispClient {
+            fn event(
+                _: &mut Self,
+                _: &WpViewporter,
+                _: wp_viewporter::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WpViewport, ()> for CrispClient {
+            fn event(
+                _: &mut Self,
+                _: &WpViewport,
+                _: wp_viewport::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+        scene_host.set_ssd_negotiation(SsdNegotiationPolicy::new(
+            kylver_ssd::SsdNegotiationMode::AllowCsd,
+        ));
+
+        let mut display: Display<KylverState> = Display::new().expect("create Display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-scene-pixel-snap-test".to_owned(),
+            Size::new(160, 100),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(crate::state::ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("client connection");
+        let mut eq = conn.new_event_queue::<CrispClient>();
+        let qh = eq.handle();
+        let mut cstate = CrispClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<CrispClient>,
+                    cstate: &mut CrispClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cstate);
+            }
+        };
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let compositor = cstate.compositor.clone().expect("wl_compositor");
+        let shm = cstate.shm.clone().expect("wl_shm");
+        let wm_base = cstate.wm_base.clone().expect("xdg_wm_base");
+        let viewporter = cstate.viewporter.clone().expect("wp_viewporter");
+
+        // Build a 1px alternating black/white vertical stripe buffer (63 x 40 physical texels;
+        // 63 = round(50 * 1.25) = 63, and at 1.0x it's a 63x40 surface).
+        let buf_w = 63_i32;
+        let buf_h = 40_i32;
+        let mut stripe_bytes = Vec::with_capacity((buf_w * buf_h * 4) as usize);
+        for _y in 0..buf_h {
+            for x in 0..buf_w {
+                let v = if x % 2 == 0 { 255_u8 } else { 0_u8 };
+                // Wayland ARGB8888 little-endian: [B, G, R, A]
+                stripe_bytes.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let memfd = memfd_create(c"kylver-stripe-shm", MemfdFlags::CLOEXEC).expect("memfd");
+        let mut pool_file = std::fs::File::from(memfd);
+        pool_file.write_all(&stripe_bytes).expect("write stripes");
+        let pool = shm.create_pool(pool_file.as_fd(), stripe_bytes.len() as i32, &qh, ());
+        let buf = pool.create_buffer(0, buf_w, buf_h, buf_w * 4, ShmFormat::Argb8888, &qh, ());
+
+        let surf = compositor.create_surface(&qh, ());
+        let xdg = wm_base.get_xdg_surface(&surf, &qh, ());
+        let _toplevel = xdg.get_toplevel(&qh, ());
+        let viewport = viewporter.get_viewport(&surf, &qh, ());
+        surf.attach(Some(&buf), 0, 0);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let win_id = state.core.window_order()[0];
+        if let Some(ManagedWindow::Wayland(tl)) = state.windows.get(&win_id) {
+            with_states(tl.wl_surface(), |states| {
+                if let Some(mutex) = states
+                    .data_map
+                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                    && let Ok(mut data) = mutex.lock()
+                {
+                    data.current.decoration_mode = Some(
+                        smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ClientSide,
+                    );
+                }
+            });
+        }
+
+        // Case A: Scale 1.0, resting floating window at fractional `(12.37, 10.61)` -> must snap
+        // to exact `(12, 11)` physical so every stripe column reads back exact 0 or 255 (no grey).
+        state.dispatch(kylver_core::Action::SetFloatingRect {
+            id: win_id,
+            rect: Rect::new(12.37, 10.61, buf_w as f32, buf_h as f32),
+        });
+        for _ in 0..120 {
+            state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        assert!(!state.reconciler.is_window_geometry_animating(win_id));
+
+        let (tex_a, view_a) = create_offscreen_target(
+            panel_host.context(),
+            160,
+            100,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let spec_a = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (160, 100));
+        scene_host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &view_a,
+                Some(&tex_a),
+                wgpu::TextureFormat::Rgba8Unorm,
+                spec_a,
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render scale 1.0 fractional floating window");
+        let rgba_a =
+            readback_texture_rgba(panel_host.context(), &tex_a, 160, 100).expect("readback A");
+        for i in 12..50_u32 {
+            let px = pixel_at(&rgba_a, 160, 12 + i, 30);
+            let expected = if i % 2 == 0 { 255_u8 } else { 0_u8 };
+            assert_eq!(
+                px[0], expected,
+                "scale 1.0 snapped floating window stripe col {i} must stay razor-sharp (expected {expected}, got {px:?})"
+            );
+        }
+
+        // Case B: Fractional scale 1.25 (`160x100` physical, `128x80` logical) with integer
+        // logical origin `(10.0, 10.0)` -> physical `(12.5, 12.5)` unsnapped! With `wp_viewport`
+        // destination `(50, 32)` (where `round(50 * 1.25) = 63` and `32 * 1.25 = 40`), snapping
+        // origin to `(13, 13)` and sizing 1:1 to `63x40` physical must render razor-sharp stripes.
+        viewport.set_destination(50, 32);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+        if let Some(ManagedWindow::Wayland(tl)) = state.windows.get(&win_id) {
+            with_states(tl.wl_surface(), |states| {
+                if let Some(mutex) = states
+                    .data_map
+                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                    && let Ok(mut data) = mutex.lock()
+                {
+                    data.current.decoration_mode = Some(
+                        smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ClientSide,
+                    );
+                }
+            });
+        }
+        state.dispatch(kylver_core::Action::SetFloatingRect {
+            id: win_id,
+            rect: Rect::new(10.0, 10.0, 50.0, 32.0),
+        });
+        for _ in 0..120 {
+            state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+
+        let (tex_b, view_b) = create_offscreen_target(
+            panel_host.context(),
+            160,
+            100,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let spec_b = OutputRenderTargetSpec {
+            output_id: state.core.focused_output(),
+            logical_rect: Rect::new(0.0, 0.0, 128.0, 80.0),
+            physical_size: (160, 100),
+            scale: 1.25,
+            transform: OutputTransform::Normal,
+            mirror_source: None,
+            color_matrix: None,
+        };
+        scene_host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &view_b,
+                Some(&tex_b),
+                wgpu::TextureFormat::Rgba8Unorm,
+                spec_b,
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render scale 1.25 window");
+        let rgba_b =
+            readback_texture_rgba(panel_host.context(), &tex_b, 160, 100).expect("readback B");
+        // Snapped origin: round(10.0 * 1.25) = 13. Check interior columns well away from rounded corners.
+        for i in 12..50_u32 {
+            let px = pixel_at(&rgba_b, 160, 13 + i, 32);
+            let expected = if i % 2 == 0 { 255_u8 } else { 0_u8 };
+            assert_eq!(
+                px[0], expected,
+                "scale 1.25 snapped window stripe col {i} must map 1:1 without linear blur (expected {expected}, got {px:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn stage_b_subsurfaces_clip_to_window_rounded_corners_without_rounding_interior_edges() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use std::io::Write as _;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use wayland_client::protocol::{
+            wl_buffer::{self, WlBuffer},
+            wl_shm::{self, Format as ShmFormat, WlShm},
+            wl_shm_pool::{self, WlShmPool},
+            wl_subcompositor::{self, WlSubcompositor},
+            wl_subsurface::{self, WlSubsurface},
+        };
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        };
+
+        #[derive(Default)]
+        struct ClipSubClient {
+            compositor: Option<WlCompositor>,
+            subcompositor: Option<WlSubcompositor>,
+            shm: Option<WlShm>,
+            wm_base: Option<XdgWmBase>,
+        }
+        impl Dispatch<WlRegistry, ()> for ClipSubClient {
+            fn event(
+                state: &mut Self,
+                registry: &WlRegistry,
+                event: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind::<WlCompositor, _, _>(
+                                name,
+                                version.min(5),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wl_subcompositor" => {
+                            state.subcompositor = Some(registry.bind::<WlSubcompositor, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                        }
+                        "wl_shm" => {
+                            state.shm =
+                                Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind::<XdgWmBase, _, _>(
+                                name,
+                                version.min(3),
+                                qh,
+                                (),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<WlCompositor, ()> for ClipSubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlCompositor,
+                _: wayland_client::protocol::wl_compositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSubcompositor, ()> for ClipSubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSubcompositor,
+                _: wl_subcompositor::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSubsurface, ()> for ClipSubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSubsurface,
+                _: wl_subsurface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlSurface, ()> for ClipSubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlSurface,
+                _: wl_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShm, ()> for ClipSubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShm,
+                _: wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlShmPool, ()> for ClipSubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlShmPool,
+                _: wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<WlBuffer, ()> for ClipSubClient {
+            fn event(
+                _: &mut Self,
+                _: &WlBuffer,
+                _: wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for ClipSubClient {
+            fn event(
+                _: &mut Self,
+                wm_base: &XdgWmBase,
+                event: xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = event {
+                    wm_base.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for ClipSubClient {
+            fn event(
+                _: &mut Self,
+                xdg: &XdgSurface,
+                event: xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = event {
+                    xdg.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgToplevel, ()> for ClipSubClient {
+            fn event(
+                _: &mut Self,
+                _: &XdgToplevel,
+                _: xdg_toplevel::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+        // AllowCsd gives DecorationStyle::None with 8px rounded content corners and no border
+        // overlay masking the corners — directly matching the worst-case scenario in #150.
+        scene_host.set_ssd_negotiation(SsdNegotiationPolicy::new(
+            kylver_ssd::SsdNegotiationMode::AllowCsd,
+        ));
+
+        let out_w = 160_u32;
+        let out_h = 120_u32;
+        let mut display: Display<KylverState> = Display::new().expect("create Display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-scene-subsurface-corner-clip".to_owned(),
+            Size::new(out_w as i32, out_h as i32),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        // Use solid dark-blue backdrop (`[10, 20, 200]`) so clipped corners are unmistakably distinct
+        // from red/green/black surface pixels.
+        let mut tokens = state.theme_store.snapshot().tokens.clone();
+        tokens.surface.base = Rgba::from_rgb8(10, 20, 200);
+        let _ = state.theme_store.replace(tokens);
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(crate::state::ClientState::default()))
+            .expect("insert client");
+
+        let conn = Connection::from_socket(client_sock).expect("client connection");
+        let mut eq = conn.new_event_queue::<ClipSubClient>();
+        let qh = eq.handle();
+        let mut cstate = ClipSubClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<ClipSubClient>,
+                    cstate: &mut ClipSubClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cstate);
+            }
+        };
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let compositor = cstate.compositor.clone().expect("wl_compositor");
+        let subcompositor = cstate.subcompositor.clone().expect("wl_subcompositor");
+        let shm = cstate.shm.clone().expect("wl_shm");
+        let wm_base = cstate.wm_base.clone().expect("xdg_wm_base");
+
+        let make_solid_buf = |w: i32, h: i32, bgra: [u8; 4]| {
+            let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                bytes.extend_from_slice(&bgra);
+            }
+            let memfd = memfd_create(c"kylver-solid-sub", MemfdFlags::CLOEXEC).expect("memfd");
+            let mut file = std::fs::File::from(memfd);
+            file.write_all(&bytes).expect("write solid shm");
+            let pool = shm.create_pool(file.as_fd(), bytes.len() as i32, &qh, ());
+            let buf = pool.create_buffer(0, w, h, w * 4, ShmFormat::Argb8888, &qh, ());
+            (pool, buf)
+        };
+
+        // Root surface (black) at full window size 120x80, plus:
+        // 1. Corner-reaching red subsurface (120x80 at offset (0, 0), placed above root)
+        // 2. Interior green subsurface (40x30 at offset (40, 25), placed above corner subsurface)
+        let (_root_pool, root_buf) = make_solid_buf(120, 80, [0, 0, 0, 255]);
+        let (_red_pool, red_buf) = make_solid_buf(120, 80, [0, 0, 250, 255]);
+        let (_green_pool, green_buf) = make_solid_buf(40, 30, [0, 240, 0, 255]);
+
+        let root_wl = compositor.create_surface(&qh, ());
+        let xdg = wm_base.get_xdg_surface(&root_wl, &qh, ());
+        let _toplevel = xdg.get_toplevel(&qh, ());
+        root_wl.attach(Some(&root_buf), 0, 0);
+        root_wl.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let corner_wl = compositor.create_surface(&qh, ());
+        let corner_sub = subcompositor.get_subsurface(&corner_wl, &root_wl, &qh, ());
+        corner_sub.set_desync();
+        corner_sub.place_above(&root_wl);
+        corner_sub.set_position(0, 0);
+        corner_wl.attach(Some(&red_buf), 0, 0);
+        corner_wl.commit();
+
+        let inner_wl = compositor.create_surface(&qh, ());
+        let inner_sub = subcompositor.get_subsurface(&inner_wl, &root_wl, &qh, ());
+        inner_sub.set_desync();
+        inner_sub.place_above(&corner_wl);
+        inner_sub.set_position(40, 25);
+        inner_wl.attach(Some(&green_buf), 0, 0);
+        inner_wl.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cstate);
+
+        let win_id = state.core.window_order()[0];
+        if let Some(ManagedWindow::Wayland(tl)) = state.windows.get(&win_id) {
+            with_states(tl.wl_surface(), |states| {
+                if let Some(mutex) = states
+                    .data_map
+                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                    && let Ok(mut data) = mutex.lock()
+                {
+                    data.current.decoration_mode = Some(
+                        smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ClientSide,
+                    );
+                }
+            });
+        }
+        state.dispatch(kylver_core::Action::SetFloatingRect {
+            id: win_id,
+            rect: Rect::new(20.0, 20.0, 120.0, 80.0),
+        });
+        for _ in 0..120 {
+            state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+
+        let (tex, view) = create_offscreen_target(
+            panel_host.context(),
+            out_w,
+            out_h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (out_w, out_h));
+        scene_host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &view,
+                Some(&tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                spec,
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render rounded window with subsurfaces");
+
+        let rgba = readback_texture_rgba(panel_host.context(), &tex, out_w, out_h)
+            .expect("readback rounded subsurface frame");
+
+        // 1. All 4 outer corners of the 120x80 window at (20, 20) MUST show the blue backdrop
+        //    instead of leaking the red corner-reaching subsurface!
+        for &(cx, cy) in &[(20_u32, 20_u32), (139, 20), (20, 99), (139, 99)] {
+            let px = pixel_at(&rgba, out_w, cx, cy);
+            assert!(
+                px[2] > 170 && px[0] < 40,
+                "outer corner ({cx}, {cy}) must be clipped to blue backdrop, not red subsurface: got {px:?}"
+            );
+        }
+        // 2. Interior of the red corner-reaching subsurface (well inside the 8px corner arc) is red.
+        let red_inside = pixel_at(&rgba, out_w, 32, 32);
+        assert!(
+            red_inside[0] > 220 && red_inside[2] < 30,
+            "interior of corner-reaching subsurface must remain bright red, got {red_inside:?}"
+        );
+        // 3. All 4 exact corner pixels of the interior green subsurface at (60..100, 45..75) MUST
+        //    stay sharp bright green (NOT rounded at the subsurface's own corners!).
+        for &(gx, gy) in &[(60_u32, 45_u32), (99, 45), (60, 74), (99, 74)] {
+            let px = pixel_at(&rgba, out_w, gx, gy);
+            assert!(
+                px[1] > 210 && px[0] < 30,
+                "interior subsurface corner ({gx}, {gy}) must stay sharp green, got {px:?}"
+            );
+        }
+
+        // 4. Fullscreen window (`content_radius_px = 0.0`): corner-reaching red subsurface fills
+        //    the top-left corner `(0, 0)` completely unrounded.
+        state.dispatch(kylver_core::Action::SetFullscreen {
+            id: win_id,
+            fullscreen: true,
+        });
+        for _ in 0..120 {
+            state.reconciler.reconcile(&state.core, 1.0 / 60.0);
+        }
+        scene_host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &view,
+                Some(&tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                spec,
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render fullscreen window with subsurface");
+        let fs_rgba = readback_texture_rgba(panel_host.context(), &tex, out_w, out_h)
+            .expect("readback fullscreen frame");
+        let fs_corner = pixel_at(&fs_rgba, out_w, 0, 0);
+        assert!(
+            fs_corner[0] > 220 && fs_corner[2] < 30,
+            "fullscreen subsurface corner (0, 0) must stay sharp red with radius 0, got {fs_corner:?}"
         );
     }
 }

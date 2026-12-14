@@ -39,8 +39,8 @@ pub use client_import::{
 };
 pub use compositor::{
     COLOR_MATRIX_WGSL, ColorMatrixPass, ColorMatrixUniforms, ExternalTextureRef, OutputNdcBasis,
-    SCENE_WGSL, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem, SceneLoadOp,
-    SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, SsdDrawItem,
+    RoundedClipRect, SCENE_WGSL, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem,
+    SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, SsdDrawItem,
     compute_output_ndc_basis, hidpi_ssd_surface_size, is_identity_color_matrix,
     readback_texture_rgba,
 };
