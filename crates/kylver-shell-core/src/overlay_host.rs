@@ -1890,6 +1890,10 @@ pub enum FocusPrimePhase {
 pub struct ActivePopout {
     /// Specification of the active popout.
     pub kind: PopoutKind,
+    /// Optional sub-panel / popup identifier (e.g., `"manage"` or `"dbusmenu"` inside
+    /// `"kylver.tray"`) forwarded to `PanelCtx::panel_id` while `kind.owner_id()` remains the
+    /// owning extension ID.
+    pub content_panel_id: Option<String>,
     /// Timestamp when this popout was opened.
     pub opened_at: Instant,
     /// Focus-priming phase.
@@ -1999,6 +2003,14 @@ impl PopupCoordinator {
         self.active.as_ref().map(|a| a.kind.owner_id())
     }
 
+    /// Returns the optional sub-panel / popup content identifier for the active popout, if any.
+    #[must_use]
+    pub fn active_content_panel_id(&self) -> Option<&str> {
+        self.active
+            .as_ref()
+            .and_then(|a| a.content_panel_id.as_deref())
+    }
+
     /// Looks up a registered [`BarHitTarget`] for `owner_id` on `monitor_global_id`.
     #[must_use]
     pub fn find_bar_target(
@@ -2025,15 +2037,37 @@ impl PopupCoordinator {
         toggle_if_same: bool,
         now: Instant,
     ) -> PopoutTransition {
+        self.request_popout_with_content_id(kind, None, toggle_if_same, now)
+    }
+
+    /// Requests opening (or toggling) a popup or keyboard panel with an optional sub-panel
+    /// `content_panel_id`, enforcing the single-active-popup invariant.
+    ///
+    /// When `toggle_if_same` is `true`, an existing popout owned by the same extension toggles off
+    /// only when its normalized `content_panel_id` also matches; switching to a different sub-panel
+    /// within the same extension returns [`PopoutTransition::Replaced`].
+    pub fn request_popout_with_content_id(
+        &mut self,
+        kind: PopoutKind,
+        content_panel_id: Option<String>,
+        toggle_if_same: bool,
+        now: Instant,
+    ) -> PopoutTransition {
         let next_owner = kind.owner_id().to_owned();
+        let normalized_content = content_panel_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty() && id != &next_owner);
         if let Some(prev) = self.active.take() {
             let prev_owner = prev.kind.owner_id().to_owned();
-            if toggle_if_same && prev_owner == next_owner {
+            if toggle_if_same
+                && prev_owner == next_owner
+                && prev.content_panel_id == normalized_content
+            {
                 return PopoutTransition::ToggledOff {
                     previous_owner: prev_owner,
                 };
             }
-            let active = build_active_popout(kind, now);
+            let active = build_active_popout(kind, normalized_content, now);
             self.active = Some(active.clone());
             return PopoutTransition::Replaced {
                 previous_owner: prev_owner,
@@ -2041,7 +2075,7 @@ impl PopupCoordinator {
             };
         }
 
-        let active = build_active_popout(kind, now);
+        let active = build_active_popout(kind, normalized_content, now);
         self.active = Some(active.clone());
         PopoutTransition::Opened { active }
     }
@@ -2088,6 +2122,30 @@ impl PopupCoordinator {
     /// Dismisses the active popout only if it is owned by `owner_id`.
     pub fn dismiss_if_owner(&mut self, owner_id: &str) -> bool {
         if self.active_popout_owner() == Some(owner_id) {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dismisses the active popout for a `close_panel` / `close_popup` request issued by `ext_id`.
+    ///
+    /// - When `panel_id` is `None` or blank, dismisses any currently active popout.
+    /// - When `panel_id` is `Some(req)`, dismisses if the active popout is directly owned by `req`,
+    ///   OR if it is owned by `ext_id` and either `req == ext_id` or `active.content_panel_id`
+    ///   matches `req`.
+    pub fn dismiss_if_owner_or_content(&mut self, ext_id: &str, panel_id: Option<&str>) -> bool {
+        let Some(req) = panel_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.dismiss().is_some();
+        };
+        let matches = self.active.as_ref().is_some_and(|active| {
+            let owner = active.kind.owner_id();
+            owner == req
+                || (owner == ext_id
+                    && (req == ext_id || active.content_panel_id.as_deref() == Some(req)))
+        });
+        if matches {
             self.active = None;
             true
         } else {
@@ -2224,7 +2282,11 @@ impl PopupCoordinator {
     }
 }
 
-fn build_active_popout(kind: PopoutKind, now: Instant) -> ActivePopout {
+fn build_active_popout(
+    kind: PopoutKind,
+    content_panel_id: Option<String>,
+    now: Instant,
+) -> ActivePopout {
     let focus_phase = match &kind {
         PopoutKind::KeyboardPanel(panel) => {
             if panel.focus_prime_duration.is_zero() {
@@ -2239,6 +2301,7 @@ fn build_active_popout(kind: PopoutKind, now: Instant) -> ActivePopout {
     };
     ActivePopout {
         kind,
+        content_panel_id,
         opened_at: now,
         focus_phase,
     }

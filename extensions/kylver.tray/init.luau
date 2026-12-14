@@ -186,7 +186,12 @@ local function render_tray_icon(item: TrayItemEntry, icon_size: number): ViewNod
 	})
 end
 
-local function render_tray_item_slot(item: TrayItemEntry, bar_thickness: number, is_vertical: boolean): ViewNode
+local function render_tray_item_slot(
+	item: TrayItemEntry,
+	bar_thickness: number,
+	is_vertical: boolean,
+	monitor_name: string
+): ViewNode
 	local target_id = item_target_id(item)
 	local has_menu = item_has_menu(item)
 	local only_menu = item_only_menu(item)
@@ -209,12 +214,14 @@ local function render_tray_item_slot(item: TrayItemEntry, bar_thickness: number,
 			title = display_title,
 			only_menu = only_menu,
 			has_menu = has_menu,
+			monitor = monitor_name,
 		}),
 		on_secondary_press = ui.action("item_context_menu", {
 			id = target_id,
 			item_id = item.id,
 			title = display_title,
 			has_menu = has_menu,
+			monitor = monitor_name,
 		}),
 		on_middle_press = ui.action("item_secondary_activate", {
 			id = target_id,
@@ -252,27 +259,36 @@ local function clear_menu_state(state: TrayState)
 	state.menu_stack = {}
 end
 
+local function close_active_popup(state: TrayState)
+	local prev_mode = state.popup_mode
+	clear_menu_state(state)
+	if prev_mode ~= nil then
+		pcall(shell.ui.close_popup, prev_mode)
+	end
+end
+
 local function open_item_menu(
 	state: TrayState,
 	target_id: string,
 	item_config_id: string?,
 	title: string?,
-	has_menu: boolean
+	has_menu: boolean,
+	monitor: string?
 )
 	if not has_menu then
-		clear_menu_state(state)
+		close_active_popup(state)
 		pcall(shell.tray.context_menu_fallback, target_id, 0, 0)
 		return
 	end
 
 	if state.popup_mode == "dbusmenu" and state.menu_item_id == target_id then
-		clear_menu_state(state)
-		pcall(shell.ui.close_popup, "dbusmenu")
+		close_active_popup(state)
 		return
 	end
 
 	local ok, tree = pcall(shell.tray.open_dbusmenu, target_id)
 	if ok and type(tree) == "table" then
+		local prev_mode = state.popup_mode
 		state.popup_mode = "dbusmenu"
 		state.saw_host_panel_open = false
 		state.panel_open_by_monitor = {}
@@ -281,9 +297,15 @@ local function open_item_menu(
 		state.menu_item_title = title
 		state.menu_root = tree
 		state.menu_stack = {}
-		pcall(shell.ui.open_popup, "dbusmenu")
+		local ok_open, res = pcall(shell.ui.open_popup, "dbusmenu", monitor)
+		if not ok_open or (type(res) == "table" and (res :: any).visible == false) then
+			clear_menu_state(state)
+			if prev_mode ~= nil then
+				pcall(shell.ui.close_popup, prev_mode)
+			end
+		end
 	else
-		clear_menu_state(state)
+		close_active_popup(state)
 		pcall(shell.tray.context_menu_fallback, target_id, 0, 0)
 	end
 end
@@ -325,7 +347,10 @@ function M.on_event(state: TrayState, topic: string, payload: JsonValue): boolea
 		if state.popup_mode == "dbusmenu" and type(state.menu_item_id) == "string" then
 			local still_exists = false
 			for _, item in ipairs(state.items) do
-				if item_target_id(item) == state.menu_item_id or item.id == state.menu_item_id then
+				if
+					(item_target_id(item) == state.menu_item_id or item.id == state.menu_item_id)
+					and not is_passive(item)
+				then
 					still_exists = true
 					break
 				end
@@ -374,9 +399,9 @@ function M.render_bar(state: TrayState, monitor_ctx: MonitorCtx): ViewNode
 	for _, item in ipairs(managed) do
 		if not list_contains(state.hidden, item.id) then
 			if list_contains(state.pinned, item.id) then
-				table.insert(pinned_nodes, render_tray_item_slot(item, thickness, is_vertical))
+				table.insert(pinned_nodes, render_tray_item_slot(item, thickness, is_vertical, mon))
 			elseif drawer_open then
-				table.insert(drawer_nodes, render_tray_item_slot(item, thickness, is_vertical))
+				table.insert(drawer_nodes, render_tray_item_slot(item, thickness, is_vertical, mon))
 			end
 		end
 	end
@@ -411,8 +436,8 @@ function M.render_bar(state: TrayState, monitor_ctx: MonitorCtx): ViewNode
 		slot = "status",
 		active = state.popup_mode == "manage",
 		tooltip = "Manage tray",
-		on_press = ui.action("toggle_manage"),
-		on_secondary_press = ui.action("toggle_manage"),
+		on_press = ui.action("toggle_manage", { monitor = mon }),
+		on_secondary_press = ui.action("toggle_manage", { monitor = mon }),
 	})
 
 	local root_children: { ViewNode } = {
@@ -462,27 +487,43 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 		state.hovered = p.hovered == true
 	elseif action_id == "toggle_manage" then
 		if state.popup_mode == "manage" then
-			clear_menu_state(state)
-			pcall(shell.ui.close_popup, "manage")
+			close_active_popup(state)
 		else
+			local prev_mode = state.popup_mode
+			local monitor: string? = if type(p.monitor) == "string" and p.monitor ~= ""
+				then p.monitor
+				else nil
 			clear_menu_state(state)
 			state.popup_mode = "manage"
-			pcall(shell.ui.open_popup, "manage")
+			local ok_open, res = pcall(shell.ui.open_popup, "manage", monitor)
+			if not ok_open or (type(res) == "table" and (res :: any).visible == false) then
+				clear_menu_state(state)
+				if prev_mode ~= nil then
+					pcall(shell.ui.close_popup, prev_mode)
+				end
+			end
 		end
 	elseif action_id == "item_activate" then
 		local target_id = tostring(p.id or "")
 		if target_id == "" then
 			return
 		end
+		local monitor: string? = if type(p.monitor) == "string" and p.monitor ~= ""
+			then p.monitor
+			else nil
 		if p.only_menu == true then
 			open_item_menu(
 				state,
 				target_id,
 				resolve_config_id(state, target_id, p.item_id),
 				p.title,
-				p.has_menu == true
+				p.has_menu == true,
+				monitor
 			)
 		else
+			if state.popup_mode ~= nil then
+				close_active_popup(state)
+			end
 			pcall(shell.tray.activate, target_id, 0, 0)
 		end
 	elseif action_id == "item_context_menu" then
@@ -490,12 +531,16 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 		if target_id == "" then
 			return
 		end
+		local monitor: string? = if type(p.monitor) == "string" and p.monitor ~= ""
+			then p.monitor
+			else nil
 		open_item_menu(
 			state,
 			target_id,
 			resolve_config_id(state, target_id, p.item_id),
 			p.title,
-			p.has_menu == true
+			p.has_menu == true,
+			monitor
 		)
 	elseif action_id == "item_secondary_activate" then
 		local target_id = tostring(p.id or "")
