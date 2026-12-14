@@ -4061,4 +4061,179 @@ return M
             }
         }
     }
+
+    #[test]
+    fn bundled_layouts_overview_confirm_promotes_primary_on_master_and_dwindle_only() {
+        use kylver_core::{Action, CompositorState, LayoutEngine, Size, reduce_with_layout};
+
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut reg = LayoutPluginRegistry::discover(vec![layouts_root], None);
+        let available = reg.ordered_layout_ids();
+        for required in [
+            DEFAULT_MASTER_LAYOUT_ID,
+            DEFAULT_DWINDLE_LAYOUT_ID,
+            DEFAULT_SCROLL_LAYOUT_ID,
+            DEFAULT_FLOATING_LAYOUT_ID,
+        ] {
+            assert!(
+                available.iter().any(|id| id == required),
+                "expected bundled layout `{required}` to load, got {available:?}"
+            );
+        }
+
+        // 1. `kylver.master` and `kylver.dwindle` promote confirmed secondary tiled windows into
+        //    the primary (largest / left-most) slot computed by the real Luau layout scripts.
+        for layout_id in [DEFAULT_MASTER_LAYOUT_ID, DEFAULT_DWINDLE_LAYOUT_ID] {
+            reg.drop_workspace_state(1);
+            let mut state = CompositorState::new(Size::new(1280, 720));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: available.clone(),
+                    default_layout: layout_id.to_owned(),
+                },
+                Some(&mut reg),
+            );
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut reg));
+            }
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+
+            let primary_rect = state.window(w1).expect("w1").desired_pose.rect;
+            let secondary_rect = state.window(w3).expect("w3").desired_pose.rect;
+            assert!(
+                primary_rect.width * primary_rect.height
+                    > secondary_rect.width * secondary_rect.height,
+                "{layout_id}: primary slot must be strictly larger than 3rd tiled slot"
+            );
+
+            // Confirming w3 from overview promotes w3 to primary slot and moves w1 to w3's slot.
+            let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut reg));
+            let _ =
+                reduce_with_layout(&mut state, Action::OverviewSelectWindow(w3), Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::CloseOverview { confirm: true },
+                Some(&mut reg),
+            );
+            assert!(!state.is_overview_active(), "{layout_id}");
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w3, w2, w1],
+                "{layout_id}: w3 must be promoted to tiled[0]"
+            );
+            assert_eq!(
+                state.window(w3).expect("w3").desired_pose.rect,
+                primary_rect,
+                "{layout_id}: w3 must receive the Luau primary slot rect"
+            );
+            assert_eq!(
+                state.window(w1).expect("w1").desired_pose.rect,
+                secondary_rect,
+                "{layout_id}: former primary w1 must move to former w3 slot rect"
+            );
+
+            // Confirming already-primary w3 is a no-op on slot order and rect.
+            let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut reg));
+            let _ =
+                reduce_with_layout(&mut state, Action::OverviewSelectWindow(w3), Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::CloseOverview { confirm: true },
+                Some(&mut reg),
+            );
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w3, w2, w1],
+                "{layout_id}: already-primary confirm must keep order"
+            );
+            assert_eq!(
+                state.window(w3).expect("w3").desired_pose.rect,
+                primary_rect,
+                "{layout_id}"
+            );
+
+            // Cancelling overview after selecting w1 does not promote w1.
+            let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut reg));
+            let _ =
+                reduce_with_layout(&mut state, Action::OverviewSelectWindow(w1), Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::CloseOverview { confirm: false },
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w3, w2, w1],
+                "{layout_id}: cancel must preserve order"
+            );
+
+            // Confirming a floating window leaves tiled primary slot untouched.
+            let f1 = state.allocate_window_id();
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: f1 }, Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::ToggleFloating { id: f1 },
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w3 }, Some(&mut reg));
+            let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut reg));
+            let _ =
+                reduce_with_layout(&mut state, Action::OverviewSelectWindow(f1), Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::CloseOverview { confirm: true },
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(f1), "{layout_id}");
+            assert!(state.window(f1).expect("f1").floating, "{layout_id}");
+            assert_eq!(
+                state.window(w3).expect("w3").desired_pose.rect,
+                primary_rect,
+                "{layout_id}: confirming floating window must keep w3 in primary slot"
+            );
+        }
+
+        // 2. `kylver.scroll` and `kylver.floating` preserve window order on overview confirm.
+        for layout_id in [DEFAULT_SCROLL_LAYOUT_ID, DEFAULT_FLOATING_LAYOUT_ID] {
+            reg.drop_workspace_state(1);
+            let mut state = CompositorState::new(Size::new(1280, 720));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: available.clone(),
+                    default_layout: layout_id.to_owned(),
+                },
+                Some(&mut reg),
+            );
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut reg));
+            }
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+
+            let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut reg));
+            let _ =
+                reduce_with_layout(&mut state, Action::OverviewSelectWindow(w3), Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::CloseOverview { confirm: true },
+                Some(&mut reg),
+            );
+            assert!(!state.is_overview_active(), "{layout_id}");
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w1, w2, w3],
+                "{layout_id}: overview confirm must not reorder windows"
+            );
+        }
+    }
 }
