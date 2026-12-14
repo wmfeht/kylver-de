@@ -2085,4 +2085,41 @@ strong = "#fff2e0"
         assert_eq!(updated_custom.accent, "#ff8c69");
         assert_eq!(updated_custom.foreground, "#fff2e0");
     }
+
+    #[test]
+    fn reload_theme_does_not_notify_theme_slice_when_theme_is_unchanged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = dir.path().join("config");
+        fs::create_dir_all(&cfg_dir).expect("mkdir config");
+        fs::write(cfg_dir.join("theme.toml"), "preset = \"nord\"\n").expect("write theme.toml");
+
+        let paths = crate::ServicePaths::in_dir(dir.path());
+        let hub = crate::ServiceHub::with_paths(paths);
+
+        let theme_events = Arc::new(AtomicUsize::new(0));
+        let theme_events_cb = Arc::clone(&theme_events);
+        hub.subscribe_slices(&[crate::ServiceSlice::Theme], move |_| {
+            theme_events_cb.fetch_add(1, Ordering::AcqRel);
+        });
+
+        // Reloading with identical disk state must not broadcast Theme slice changes.
+        let _ = hub.reload_theme();
+        assert_eq!(
+            theme_events.load(Ordering::Acquire),
+            0,
+            "unchanged reload_theme must not notify Theme subscribers"
+        );
+
+        // Changing the active preset on disk must broadcast once.
+        fs::write(cfg_dir.join("theme.toml"), "preset = \"tokyo-night\"\n")
+            .expect("update theme.toml");
+        let _ = hub.reload_theme();
+        assert_eq!(
+            theme_events.load(Ordering::Acquire),
+            1,
+            "changed reload_theme must notify Theme subscribers"
+        );
+    }
 }

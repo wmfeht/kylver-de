@@ -108,8 +108,7 @@ pub fn normalize_theme_slug(raw: &str) -> String {
 
 /// Discovers named `.toml` themes across `dirs` (ascending precedence: later directories override
 /// earlier directories on slug collision).
-#[must_use]
-pub fn discover_themes_in_dirs(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
+fn discover_themes_map_in_dirs(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
     let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
     for dir in dirs {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -132,7 +131,14 @@ pub fn discover_themes_in_dirs(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
             }
         }
     }
-    discovered.into_iter().collect()
+    discovered
+}
+
+/// Discovers custom `.toml` theme files across `dirs` in ascending precedence order (later dirs win
+/// over earlier directories on slug collision).
+#[must_use]
+pub fn discover_themes_in_dirs(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    discover_themes_map_in_dirs(dirs).into_iter().collect()
 }
 
 /// Metadata and resolved tokens for a single theme entry in the Theme Library catalog.
@@ -154,13 +160,17 @@ pub struct ThemeCatalogInfo {
 /// custom `.toml` themes from `dirs`, deduplicated).
 #[must_use]
 pub fn available_theme_names_in_dirs(dirs: &[PathBuf]) -> Vec<String> {
+    available_theme_names_from_discovered(&discover_themes_map_in_dirs(dirs))
+}
+
+fn available_theme_names_from_discovered(discovered: &BTreeMap<String, PathBuf>) -> Vec<String> {
     let mut names: Vec<String> = BUNDLED_PRESET_NAMES
         .iter()
         .map(|&name| name.to_owned())
         .collect();
-    for (slug, _) in discover_themes_in_dirs(dirs) {
-        if !names.iter().any(|existing| existing == &slug) {
-            names.push(slug);
+    for slug in discovered.keys() {
+        if !names.iter().any(|existing| existing == slug) {
+            names.push(slug.clone());
         }
     }
     names
@@ -170,15 +180,27 @@ pub fn available_theme_names_in_dirs(dirs: &[PathBuf]) -> Vec<String> {
 /// canonical order followed by discovered custom `.toml` themes from `dirs`, deduplicated).
 #[must_use]
 pub fn available_theme_catalog_in_dirs(dirs: &[PathBuf]) -> Vec<ThemeCatalogInfo> {
-    let discovered: BTreeMap<String, PathBuf> = discover_themes_in_dirs(dirs).into_iter().collect();
+    let discovered = discover_themes_map_in_dirs(dirs);
+    let parsed_overrides: BTreeMap<String, ThemeOverride> = discovered
+        .iter()
+        .filter_map(|(slug, path)| {
+            ThemeOverride::from_toml_file(path)
+                .ok()
+                .map(|ov| (slug.clone(), ov))
+        })
+        .collect();
     let mut catalog = Vec::new();
+    let mut visited = HashSet::new();
 
-    for slug in available_theme_names_in_dirs(dirs) {
-        let custom_path = discovered
-            .get(&slug)
-            .filter(|path| ThemeOverride::from_toml_file(path).is_ok())
-            .cloned();
-        let Some((resolved_slug, tokens)) = resolve_theme_in_dirs(&slug, dirs) else {
+    for slug in available_theme_names_from_discovered(&discovered) {
+        let custom_path = parsed_overrides
+            .contains_key(&slug)
+            .then(|| discovered.get(&slug).cloned())
+            .flatten();
+        visited.clear();
+        let Some((resolved_slug, tokens)) =
+            resolve_theme_from_parsed(&slug, &parsed_overrides, &mut visited)
+        else {
             continue;
         };
         let is_custom = custom_path.is_some();
@@ -197,8 +219,9 @@ pub fn available_theme_catalog_in_dirs(dirs: &[PathBuf]) -> Vec<ThemeCatalogInfo
 /// before falling back to built-in presets.
 #[must_use]
 pub fn resolve_theme_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<(String, SemanticTokens)> {
+    let discovered = discover_themes_map_in_dirs(dirs);
     let mut visited = HashSet::new();
-    resolve_theme_recursive(name, dirs, &mut visited)
+    resolve_theme_recursive(name, &discovered, &mut visited)
 }
 
 /// Resolves a theme by slug against the default system and user `themes/` directories and
@@ -210,7 +233,7 @@ pub fn resolve_theme_default(name: &str) -> Option<(String, SemanticTokens)> {
 
 fn resolve_theme_recursive(
     name: &str,
-    dirs: &[PathBuf],
+    discovered: &BTreeMap<String, PathBuf>,
     visited: &mut HashSet<String>,
 ) -> Option<(String, SemanticTokens)> {
     let slug = normalize_theme_slug(name);
@@ -219,10 +242,8 @@ fn resolve_theme_recursive(
     }
 
     if !visited.contains(&slug)
-        && let Some((_, path)) = discover_themes_in_dirs(dirs)
-            .into_iter()
-            .find(|(candidate, _)| candidate == &slug)
-        && let Ok(ov) = ThemeOverride::from_toml_file(&path)
+        && let Some(path) = discovered.get(&slug)
+        && let Ok(ov) = ThemeOverride::from_toml_file(path)
     {
         visited.insert(slug.clone());
         let mut tokens = SemanticTokens::default();
@@ -232,7 +253,37 @@ fn resolve_theme_recursive(
             tokens.ansi = None;
             tokens.external.clear();
         }
-        let _ = ov.apply_to_with_visited(&mut tokens, dirs, visited);
+        let _ = ov.apply_to_with_discovered(&mut tokens, discovered, visited);
+        if ov.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
+            tokens.name = slug.clone();
+        }
+        visited.remove(&slug);
+        return Some((slug, tokens.normalized()));
+    }
+
+    preset_by_name(&slug).map(|preset| (preset.name.clone(), preset))
+}
+
+fn resolve_theme_from_parsed(
+    name: &str,
+    parsed: &BTreeMap<String, ThemeOverride>,
+    visited: &mut HashSet<String>,
+) -> Option<(String, SemanticTokens)> {
+    let slug = normalize_theme_slug(name);
+    if slug.is_empty() {
+        return None;
+    }
+
+    if !visited.contains(&slug)
+        && let Some(ov) = parsed.get(&slug)
+    {
+        visited.insert(slug.clone());
+        let mut tokens = SemanticTokens::default();
+        if ov.preset.is_none() {
+            tokens.ansi = None;
+            tokens.external.clear();
+        }
+        let _ = ov.apply_to_with_parsed(&mut tokens, parsed, visited);
         if ov.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
             tokens.name = slug.clone();
         }
@@ -619,25 +670,52 @@ impl ThemeOverride {
         tokens: &mut SemanticTokens,
         themes_dirs: &[PathBuf],
     ) -> Option<String> {
+        let discovered = if self.preset.is_some() && !themes_dirs.is_empty() {
+            discover_themes_map_in_dirs(themes_dirs)
+        } else {
+            BTreeMap::new()
+        };
         let mut visited = HashSet::new();
-        self.apply_to_with_visited(tokens, themes_dirs, &mut visited)
+        self.apply_to_with_discovered(tokens, &discovered, &mut visited)
     }
 
-    fn apply_to_with_visited(
+    fn apply_to_with_discovered(
         &self,
         tokens: &mut SemanticTokens,
-        themes_dirs: &[PathBuf],
+        discovered: &BTreeMap<String, PathBuf>,
         visited: &mut HashSet<String>,
     ) -> Option<String> {
         let mut resolved_preset = None;
         if let Some(preset_name) = self.preset.as_deref()
             && let Some((slug, preset_tokens)) =
-                resolve_theme_recursive(preset_name, themes_dirs, visited)
+                resolve_theme_recursive(preset_name, discovered, visited)
         {
             resolved_preset = Some(slug);
             *tokens = preset_tokens;
         }
+        self.apply_fields(tokens);
+        resolved_preset
+    }
 
+    fn apply_to_with_parsed(
+        &self,
+        tokens: &mut SemanticTokens,
+        parsed: &BTreeMap<String, Self>,
+        visited: &mut HashSet<String>,
+    ) -> Option<String> {
+        let mut resolved_preset = None;
+        if let Some(preset_name) = self.preset.as_deref()
+            && let Some((slug, preset_tokens)) =
+                resolve_theme_from_parsed(preset_name, parsed, visited)
+        {
+            resolved_preset = Some(slug);
+            *tokens = preset_tokens;
+        }
+        self.apply_fields(tokens);
+        resolved_preset
+    }
+
+    fn apply_fields(&self, tokens: &mut SemanticTokens) {
         if let Some(name) = self.name.as_deref() {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
@@ -911,7 +989,6 @@ impl ThemeOverride {
         }
 
         *tokens = tokens.clone().normalized();
-        resolved_preset
     }
 }
 

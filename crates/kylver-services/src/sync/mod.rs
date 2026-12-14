@@ -765,6 +765,7 @@ impl SyncService {
                 inputs.to_context_input(effective_tone, &self.inner.xdg, files, user_settings);
 
             let entry = ledger.targets.entry(id.clone()).or_default();
+            let prev_entry = entry.clone();
             let outcome = match plugin.reduce(&ctx) {
                 Ok(plan) => {
                     let plan_hash = compute_plan_hash(&plan);
@@ -772,11 +773,7 @@ impl SyncService {
                         || config.is_trusted_exec_target(id);
                     let target_outcome =
                         self.execute_target_plan(id, &plan, force, trusted_exec, entry);
-                    entry.last_run_unix = Some(now_unix);
-                    entry.last_plan_hash = Some(plan_hash);
-                    entry.last_error = target_outcome.error.clone();
-                    entry.conflict_paths = target_outcome.conflicts.clone();
-                    entry.last_status = match target_outcome.status {
+                    let next_status = match target_outcome.status {
                         SyncTargetState::Skipped
                             if entry.last_status == SyncTargetState::Ok
                                 && !entry.owned_files.is_empty() =>
@@ -785,13 +782,37 @@ impl SyncService {
                         }
                         other => other,
                     };
+                    let target_changed = prev_entry.last_run_unix.is_none()
+                        || target_outcome.status != SyncTargetState::Skipped
+                        || target_outcome.files_written > 0
+                        || target_outcome.gsettings_changed > 0
+                        || target_outcome.reloads_fired > 0
+                        || prev_entry.last_plan_hash.as_deref() != Some(plan_hash.as_str())
+                        || prev_entry.last_error != target_outcome.error
+                        || prev_entry.conflict_paths != target_outcome.conflicts
+                        || prev_entry.last_status != next_status
+                        || prev_entry.owned_files != entry.owned_files;
+                    if target_changed {
+                        entry.last_run_unix = Some(now_unix);
+                        entry.last_plan_hash = Some(plan_hash);
+                        entry.last_error = target_outcome.error.clone();
+                        entry.conflict_paths = target_outcome.conflicts.clone();
+                        entry.last_status = next_status;
+                        ledger_dirty = true;
+                    }
                     target_outcome
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    entry.last_run_unix = Some(now_unix);
-                    entry.last_status = SyncTargetState::Error;
-                    entry.last_error = Some(msg.clone());
+                    let target_changed = prev_entry.last_run_unix.is_none()
+                        || prev_entry.last_status != SyncTargetState::Error
+                        || prev_entry.last_error.as_deref() != Some(msg.as_str());
+                    if target_changed {
+                        entry.last_run_unix = Some(now_unix);
+                        entry.last_status = SyncTargetState::Error;
+                        entry.last_error = Some(msg.clone());
+                        ledger_dirty = true;
+                    }
                     SyncTargetRunOutcome {
                         target_id: id.clone(),
                         status: SyncTargetState::Error,
@@ -801,7 +822,6 @@ impl SyncService {
                 }
             };
 
-            ledger_dirty = true;
             outcomes.push(outcome);
         }
 
@@ -2929,8 +2949,26 @@ return Sync
         assert!(!theme_rec.existed_before);
         assert!(theme_rec.backup_path.is_none());
 
-        // Second identical run writes 0 files and fires 0 reloads.
+        // Second identical run writes 0 files, fires 0 reloads, and does not rewrite sync-state.json.
+        #[cfg(unix)]
+        let ledger_ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&fx.ledger_path)
+                .expect("ledger metadata before")
+                .ino()
+        };
         let second = svc.run(None, false, &inputs).expect("second sync");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ledger_ino_after = fs::metadata(&fx.ledger_path)
+                .expect("ledger metadata after")
+                .ino();
+            assert_eq!(
+                ledger_ino_before, ledger_ino_after,
+                "no-op sync run must not rewrite sync-state.json"
+            );
+        }
         assert_eq!(second.targets.len(), 1);
         assert_eq!(second.targets[0].status, SyncTargetState::Skipped);
         assert_eq!(second.targets[0].files_written, 0);

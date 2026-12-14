@@ -752,8 +752,13 @@ function M.on_event(state: ThemePickerState, topic: string, payload: any)
 		end
 		reconcile_confirm_delete(state)
 		rebuild_filtered(state, if cur then cur.slug else nil, cur == nil)
-		prefetch_window(state)
+		if state.opened then
+			prefetch_window(state)
+		end
 	elseif topic == "theme.thumbnail_ready" then
+		if not state.opened then
+			return
+		end
 		if type(payload) == "table" then
 			local safe_source = Card.sanitize_local_image_path(payload.source_path)
 			local safe_thumb = Card.sanitize_local_image_path(payload.thumbnail_path)

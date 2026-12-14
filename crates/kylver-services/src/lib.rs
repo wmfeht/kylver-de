@@ -1014,16 +1014,30 @@ impl ServiceHubInner {
     }
 
     fn reload_theme(&self) -> ThemeSnapshot {
+        self.reload_theme_with_changed().0
+    }
+
+    fn reload_theme_with_changed(&self) -> (ThemeSnapshot, bool) {
         let next = self.theme.reload();
-        self.icon_cache.invalidate();
-        self.notifications.invalidate_icon_cache();
+        let mut theme_changed = false;
         self.mutate_slice(ServiceSlice::Theme, |snap| {
-            snap.theme = next.clone();
-            true
+            if snap.theme.tokens != next.tokens || snap.theme.active_preset != next.active_preset {
+                snap.theme = next.clone();
+                theme_changed = true;
+                true
+            } else {
+                false
+            }
         });
+        if theme_changed {
+            self.icon_cache.invalidate();
+            self.notifications.invalidate_icon_cache();
+        }
         self.refresh_launcher_themes();
-        self.request_sync(false);
-        next
+        if theme_changed {
+            self.request_sync(false);
+        }
+        (next, theme_changed)
     }
 
     fn refresh_launcher_themes(&self) {
@@ -2877,8 +2891,10 @@ impl ServiceHub {
                 DEFAULT_DEBOUNCE,
                 Arc::clone(&self.inner.running),
                 move || {
-                    let _ = inner.reload_theme();
-                    inner.refresh_launcher();
+                    let (_, theme_changed) = inner.reload_theme_with_changed();
+                    if theme_changed {
+                        inner.refresh_launcher();
+                    }
                 },
             ) {
                 Ok(guard) => self.record_watcher(guard),
