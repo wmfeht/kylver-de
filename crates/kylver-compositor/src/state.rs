@@ -960,6 +960,10 @@ pub struct KylverState {
     pub override_redirect_windows: Vec<X11Surface>,
     /// Current logical pointer position.
     pub pointer_location: Point<f64, Logical>,
+    /// Surface-local pointer coordinates last delivered to `self.pointer`'s current focus, used
+    /// by [`Self::sync_pointer_focus_if_changed`] to avoid redundant `wl_pointer.motion` events
+    /// when neither the surface under the cursor nor its surface-local coordinates changed.
+    pub(crate) last_pointer_surface_local: Option<Point<f64, Logical>>,
     /// Compositor start instant for Wayland millisecond timestamps.
     pub start_time: Instant,
     /// Set to `true` when the compositor should exit its event loop.
@@ -1507,6 +1511,7 @@ impl KylverState {
             x11_to_window: HashMap::new(),
             override_redirect_windows: Vec::new(),
             pointer_location: (0.0, 0.0).into(),
+            last_pointer_surface_local: None,
             start_time: now,
             should_quit: false,
             needs_redraw: true,
@@ -2193,6 +2198,7 @@ impl KylverState {
             .reconciler
             .reconcile_with_animations(&self.core, 0.0, animations_enabled);
         self.sync_x11_geometries();
+        self.sync_pointer_focus_if_changed(self.elapsed_ms());
         if should_broadcast {
             self.sync_all_window_output_memberships();
             self.push_shell_state_snapshot();
@@ -3544,6 +3550,7 @@ impl KylverState {
         self.last_tick = now;
         let scale_was_animating = self.reconciler.is_scale_animating();
         let slide_was_active = self.reconciler.is_workspace_sliding();
+        let prev_geom_rev = self.reconciler.geometry_revision();
         let snap = self.theme_store.snapshot();
         let pose_anim = self.reconciler.reconcile_with_animations(
             &self.core,
@@ -3560,6 +3567,9 @@ impl KylverState {
         let ssd_anim = self
             .ssd_engine
             .tick(dt, snap.tokens.motion.animations_enabled);
+        if self.reconciler.geometry_revision() != prev_geom_rev {
+            self.sync_pointer_focus_if_changed(self.elapsed_ms());
+        }
         let bell_anim = self.visual_bell_alpha(now) > 0.0;
         pose_anim || ssd_anim || bell_anim
     }
@@ -6170,6 +6180,7 @@ impl KylverState {
         // 3. Cancel active drag-and-drop without re-entering desktop surfaces when locked.
         if self.dnd_active {
             if self.core.is_locked() {
+                self.last_pointer_surface_local = None;
                 let pointer = self.pointer.clone();
                 pointer.motion(
                     self,
@@ -6449,6 +6460,7 @@ impl KylverState {
         );
         if let Some(panel_hit) = bar_or_overlay {
             let serial = SERIAL_COUNTER.next_serial();
+            self.record_pointer_motion_target(Some(&panel_hit), next);
             let pointer = self.pointer.clone();
             pointer.motion(
                 self,
@@ -6468,6 +6480,7 @@ impl KylverState {
 
         if self.pointer.current_focus().is_some() {
             let serial = SERIAL_COUNTER.next_serial();
+            self.last_pointer_surface_local = None;
             let pointer = self.pointer.clone();
             pointer.motion(
                 self,
@@ -6597,6 +6610,7 @@ impl KylverState {
                         };
                         self.pointer_location = next;
                         self.sync_image_copy_cursors();
+                        self.last_pointer_surface_local = Some(next - bounds.loc);
                         let pointer = self.pointer.clone();
                         pointer.motion(
                             self,
@@ -6625,6 +6639,7 @@ impl KylverState {
         let under_hit = self.surface_under_pointer_with_window();
         let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
         let under = under_hit.map(|(target, origin, _)| (target, origin));
+        self.record_pointer_motion_target(under.as_ref(), next);
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -6684,6 +6699,7 @@ impl KylverState {
         let under_hit = self.surface_under_pointer_with_window();
         let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
         let under = under_hit.map(|(target, origin, _)| (target, origin));
+        self.record_pointer_motion_target(under.as_ref(), pos);
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -6885,6 +6901,62 @@ impl KylverState {
         self.pointer.is_grabbed()
     }
 
+    #[inline]
+    pub(crate) fn record_pointer_motion_target(
+        &mut self,
+        under: Option<&(FocusTarget, Point<f64, Logical>)>,
+        location: Point<f64, Logical>,
+    ) {
+        self.last_pointer_surface_local = under.map(|(_, origin)| location - *origin);
+    }
+
+    /// Synchronizes pointer focus at the current cursor position if (and only if) the surface
+    /// under the pointer or its surface-local coordinates changed since the last pointer update.
+    ///
+    /// No-ops while a pointer grab (`xdg_popup` / DnD), compositor interactive move/resize grab,
+    /// or active pointer lock/confinement is held, and never triggers focus-follows-mouse hover
+    /// stealing.
+    pub fn sync_pointer_focus_if_changed(&mut self, time_msec: u32) {
+        if self.pointer.is_grabbed()
+            || self.dnd_active
+            || self.core.active_grab().is_some()
+            || self.has_active_pointer_constraint()
+        {
+            return;
+        }
+        let under = self.surface_under_pointer();
+        let current_focus = self.pointer.current_focus();
+        let unchanged = match (current_focus.as_ref(), under.as_ref()) {
+            (None, None) => true,
+            (Some(cur), Some((next, next_origin))) if cur == next => {
+                let next_local = self.pointer_location - *next_origin;
+                self.last_pointer_surface_local.is_some_and(|prev| {
+                    (prev.x - next_local.x).abs() < 1e-6 && (prev.y - next_local.y).abs() < 1e-6
+                })
+            }
+            _ => false,
+        };
+        if unchanged {
+            if under.is_none() {
+                self.last_pointer_surface_local = None;
+            }
+            return;
+        }
+        self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
+        let serial = SERIAL_COUNTER.next_serial();
+        let pointer = self.pointer.clone();
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location: self.pointer_location,
+                serial,
+                time: time_msec,
+            },
+        );
+        pointer.frame(self);
+    }
+
     /// Refreshes pointer focus (or active `DnDGrab` target surface) at the current pointer
     /// coordinates without moving the cursor (used after DnD drops and cross-workspace drags).
     ///
@@ -6896,6 +6968,7 @@ impl KylverState {
         }
         let serial = SERIAL_COUNTER.next_serial();
         let under = self.surface_under_pointer();
+        self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
         let pointer = self.pointer.clone();
         pointer.motion(
             self,
@@ -6915,6 +6988,7 @@ impl KylverState {
         if !self.dnd_active {
             return;
         }
+        self.last_pointer_surface_local = None;
         let pointer = self.pointer.clone();
         // Clear the DnD hover focus first so `DnDGrab::unset` treats the release as cancelled
         // rather than a validated drop on the surface under the cursor.
@@ -7022,7 +7096,7 @@ impl KylverState {
                         } else {
                             self.dispatch(Action::CloseOverview { confirm: false });
                         }
-                        self.refresh_pointer_focus(time_msec);
+                        self.sync_pointer_focus_if_changed(time_msec);
                     }
                     BTN_MIDDLE => {
                         if let Some(win_id) = self.overview_window_at(px, py) {
@@ -7144,6 +7218,7 @@ impl KylverState {
                 if self.pointer.current_focus().as_ref() != under.as_ref().map(|(target, _)| target)
                 {
                     let enter_serial = SERIAL_COUNTER.next_serial();
+                    self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
                     let pointer = self.pointer.clone();
                     pointer.motion(
                         self,
@@ -7970,7 +8045,7 @@ impl KylverState {
             } else {
                 self.dispatch(Action::CloseOverview { confirm: false });
             }
-            self.refresh_pointer_focus(time_msec);
+            self.sync_pointer_focus_if_changed(time_msec);
             return;
         }
 
@@ -8986,6 +9061,16 @@ impl KylverState {
                 .map(|(target, origin)| (target, origin, None));
         }
 
+        if self.core.is_overview_active() {
+            return self
+                .shell_panel_under_point_in_layers(
+                    pos,
+                    panel_layer_rank(PanelLayer::Bar),
+                    panel_layer_rank(PanelLayer::Overlay),
+                )
+                .map(|(target, origin)| (target, origin, None));
+        }
+
         // 1. Topmost Overlay & Top shell panels intercept pointer/touch input above popups &
         //    windows (Top is skipped while a fullscreen window covers that output).
         if let Some((target, origin)) = self.shell_panel_under_point_in_layers(
@@ -9628,11 +9713,15 @@ impl CompositorHandler for KylverState {
         // Notify PopupManager of popup surface commits and ensure initial configure is sent.
         self.popups.commit(surface);
         let _ = crate::ime::on_ime_popup_commit(self, surface, fallback_size);
+        let is_popup_surface = self.popups.find_popup(surface).is_some();
         if let Some(PopupKind::Xdg(ref popup)) = self.popups.find_popup(surface)
             && !popup.is_initial_configure_sent()
             && let Err(err) = popup.send_configure()
         {
             warn!(error = %err, "failed to send initial xdg_popup configure on commit");
+        }
+        if is_popup_surface || commit_buffer_kind == PendingBufferCommitKind::Removed {
+            self.sync_pointer_focus_if_changed(self.elapsed_ms());
         }
 
         if get_parent(surface).is_some()
@@ -9883,6 +9972,7 @@ impl XdgShellHandler for KylverState {
 
     fn popup_destroyed(&mut self, _surface: PopupSurface) {
         self.popups.cleanup();
+        self.sync_pointer_focus_if_changed(self.elapsed_ms());
         self.recompute_idle_inhibition(Instant::now());
         self.needs_redraw = true;
     }
@@ -9951,6 +10041,7 @@ impl XdgShellHandler for KylverState {
         if let Err(err) = surface.send_configure() {
             warn!(error = %err, "failed to configure repositioned xdg_popup");
         }
+        self.sync_pointer_focus_if_changed(self.elapsed_ms());
         self.needs_redraw = true;
     }
 
@@ -10507,6 +10598,7 @@ impl PointerConstraintsHandler for KylverState {
             && target.wl_surface().is_some_and(|wl| wl.as_ref() == surface)
         {
             let serial = SERIAL_COUNTER.next_serial();
+            self.last_pointer_surface_local = Some(self.pointer_location - origin);
             let ptr = self.pointer.clone();
             ptr.motion(
                 self,
@@ -19387,6 +19479,294 @@ mod tests {
                     if window_id == win_b
             ),
             "SSD titlebar click on floating B must work normally once pointer lock is released"
+        );
+    }
+
+    #[test]
+    fn continuous_pointer_focus_sync_resets_cursor_respects_guards_and_avoids_hover_steal() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::{
+            Connection, Dispatch, Proxy, QueueHandle,
+            protocol::{wl_compositor, wl_pointer, wl_registry, wl_seat, wl_surface},
+        };
+        use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+        #[derive(Default)]
+        struct SyncTestClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            pointer: Option<wl_pointer::WlPointer>,
+            entered_surface: Option<wayland_client::backend::ObjectId>,
+            enters: usize,
+            leaves: usize,
+            motions: usize,
+            last_local: Option<(f64, f64)>,
+        }
+        impl Dispatch<wl_registry::WlRegistry, ()> for SyncTestClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat = Some(reg.bind(name, version.min(7), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for SyncTestClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<wl_pointer::WlPointer, ()> for SyncTestClient {
+            fn event(
+                state: &mut Self,
+                _: &wl_pointer::WlPointer,
+                ev: wl_pointer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    wl_pointer::Event::Enter {
+                        surface,
+                        surface_x,
+                        surface_y,
+                        ..
+                    } => {
+                        state.entered_surface = Some(surface.id());
+                        state.enters += 1;
+                        state.last_local = Some((surface_x, surface_y));
+                    }
+                    wl_pointer::Event::Leave { .. } => {
+                        state.entered_surface = None;
+                        state.leaves += 1;
+                    }
+                    wl_pointer::Event::Motion {
+                        surface_x,
+                        surface_y,
+                        ..
+                    } => {
+                        state.motions += 1;
+                        state.last_local = Some((surface_x, surface_y));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        wayland_client::delegate_noop!(SyncTestClient: ignore wl_compositor::WlCompositor);
+        wayland_client::delegate_noop!(SyncTestClient: ignore wl_surface::WlSurface);
+        wayland_client::delegate_noop!(SyncTestClient: ignore xdg_wm_base::XdgWmBase);
+        wayland_client::delegate_noop!(SyncTestClient: ignore xdg_toplevel::XdgToplevel);
+        wayland_client::delegate_noop!(SyncTestClient: ignore wl_seat::WlSeat);
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<SyncTestClient>,
+                    cli: &mut SyncTestClient| {
+            for _ in 0..8 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cli);
+            }
+        };
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let theme_path = tmp.path().join("theme.toml");
+        std::fs::write(&theme_path, "[motion]\nanimations_enabled = false\n")
+            .expect("write reduced-motion theme.toml");
+        let theme_store = ThemeStore::load_from_paths(None, Some(theme_path));
+
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-pointer-sync-unit-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+            theme_store,
+        )
+        .expect("init KylverState");
+
+        let (s_sock, c_sock) = UnixStream::pair().expect("unix pair");
+        let _ = s_sock.set_nonblocking(true);
+        let _ = c_sock.set_nonblocking(true);
+        display
+            .handle()
+            .insert_client(s_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(c_sock).expect("client connection");
+        let mut eq = conn.new_event_queue::<SyncTestClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut cli = SyncTestClient::default();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        let comp = cli.compositor.as_ref().expect("wl_compositor").clone();
+        let wm = cli.wm_base.as_ref().expect("xdg_wm_base").clone();
+        let seat = cli.seat.as_ref().expect("wl_seat").clone();
+        cli.pointer = Some(seat.get_pointer(&qh, ()));
+
+        let surf_a = comp.create_surface(&qh, ());
+        let xdg_a = wm.get_xdg_surface(&surf_a, &qh, ());
+        let _top_a = xdg_a.get_toplevel(&qh, ());
+        surf_a.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        let win_a = *state.core.window_order().first().expect("win_a registered");
+        let a_rect = state.core.window(win_a).expect("win_a").desired_pose.rect;
+        let cx = f64::from(a_rect.x + a_rect.width * 0.5);
+        let cy = f64::from(a_rect.y + a_rect.height * 0.5);
+
+        state.apply_pointer_motion((cx, cy).into(), 1);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.entered_surface, Some(surf_a.id()));
+
+        // 1. Repeated idle sync_pointer_focus_if_changed emits ZERO redundant wl_pointer.motion.
+        let motions_before_idle = cli.motions;
+        state.sync_pointer_focus_if_changed(2);
+        state.sync_pointer_focus_if_changed(3);
+        let _ = state.tick_animations();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(
+            cli.motions, motions_before_idle,
+            "unchanged surface and surface-local coords must not emit redundant wl_pointer.motion"
+        );
+
+        // 2. Switching to empty workspace 2 leaves surf_a AND resets custom CursorImageStatus.
+        state.cursor_status = CursorImageStatus::Named(smithay::input::pointer::CursorIcon::Text);
+        state.dispatch(Action::SwitchWorkspace(2));
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(state.pointer.current_focus(), None);
+        assert_eq!(cli.entered_surface, None);
+        assert_eq!(
+            state.cursor_status,
+            CursorImageStatus::default_named(),
+            "leaving a client surface on workspace switch must reset CursorImageStatus to default"
+        );
+
+        // 3. Switching back to workspace 1 re-enters surf_a without motion; opening overview leaves
+        //    surf_a and resets a Hidden cursor back to default; closing overview re-enters surf_a.
+        state.dispatch(Action::SwitchWorkspace(1));
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.entered_surface, Some(surf_a.id()));
+
+        state.cursor_status = CursorImageStatus::Hidden;
+        state.dispatch(Action::OpenOverview);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(state.pointer.current_focus(), None);
+        assert_eq!(cli.entered_surface, None);
+        assert_eq!(
+            state.cursor_status,
+            CursorImageStatus::default_named(),
+            "opening overview must clear client pointer focus and reset hidden cursor"
+        );
+
+        state.dispatch(Action::CloseOverview { confirm: false });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.entered_surface, Some(surf_a.id()));
+
+        // 4. Moving a floating window under a still cursor updates surface-local coordinates.
+        state.dispatch(Action::ToggleFloating { id: win_a });
+        state.dispatch(Action::SetFloatingRect {
+            id: win_a,
+            rect: Rect::new(cx as f32 - 200.0, cy as f32 - 150.0, 400.0, 300.0),
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        let local_before_move = cli.last_local.expect("local coords before move");
+        let motions_before_move = cli.motions;
+        state.dispatch(Action::SetFloatingRect {
+            id: win_a,
+            rect: Rect::new(cx as f32 - 100.0, cy as f32 - 150.0, 400.0, 300.0),
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            cli.motions > motions_before_move,
+            "moving a window under a still cursor must emit wl_pointer.motion"
+        );
+        let local_after_move = cli.last_local.expect("local coords after move");
+        assert!(
+            (local_after_move.0 - local_before_move.0).abs() > 50.0,
+            "surface-local x must shift when window moves under still cursor: {local_before_move:?} -> {local_after_move:?}"
+        );
+
+        // 5. Guards: dnd_active and compositor active_grab suppress sync_pointer_focus_if_changed.
+        state.dnd_active = true;
+        let motions_before_guard = cli.motions;
+        state.dispatch(Action::SwitchWorkspace(2));
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(
+            cli.entered_surface,
+            Some(surf_a.id()),
+            "sync_pointer_focus_if_changed must no-op while dnd_active is true"
+        );
+        assert_eq!(cli.motions, motions_before_guard);
+        state.dnd_active = false;
+        state.sync_pointer_focus_if_changed(10);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.entered_surface, None);
+
+        // Restore workspace 1 and verify no focus-follows-mouse stealing when a new window
+        // moves under a still cursor while another window owns keyboard focus.
+        state.dispatch(Action::SwitchWorkspace(1));
+        let surf_b = comp.create_surface(&qh, ());
+        let xdg_b = wm.get_xdg_surface(&surf_b, &qh, ());
+        let _top_b = xdg_b.get_toplevel(&qh, ());
+        surf_b.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        let win_b = *state
+            .core
+            .window_order()
+            .iter()
+            .find(|&&id| id != win_a)
+            .expect("win_b registered");
+        assert_eq!(state.core.focused_window(), Some(win_b));
+        // Move win_a directly under the still cursor while win_b remains keyboard-focused.
+        state.dispatch(Action::SetFloatingRect {
+            id: win_a,
+            rect: Rect::new(cx as f32 - 100.0, cy as f32 - 100.0, 200.0, 200.0),
+        });
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(
+            state.core.focused_window(),
+            Some(win_b),
+            "sync_pointer_focus_if_changed must NOT steal keyboard focus via focus-follows-mouse"
         );
     }
 }

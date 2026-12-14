@@ -909,6 +909,7 @@ impl XwmHandler for KylverState {
         {
             self.override_redirect_windows.push(window);
         }
+        self.sync_pointer_focus_if_changed(self.elapsed_ms());
         self.needs_redraw = true;
     }
 
@@ -953,6 +954,7 @@ impl XwmHandler for KylverState {
                     Rect::new(req_x as f32, req_y as f32, req_w as f32, req_h as f32),
                 );
             }
+            self.sync_pointer_focus_if_changed(self.elapsed_ms());
             self.needs_redraw = true;
             return;
         }
@@ -1452,6 +1454,7 @@ impl KylverState {
         self.override_redirect_windows
             .retain(|w| w.window_id() != x11_id);
         if self.override_redirect_windows.len() != prev_or_len {
+            self.sync_pointer_focus_if_changed(self.elapsed_ms());
             self.needs_redraw = true;
             return;
         }
