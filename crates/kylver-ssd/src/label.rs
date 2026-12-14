@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use kylver_core::WindowId;
+use kylver_core::{StashSuspendState, WindowId};
 use kylver_kit::KylverLook;
 use kylver_kit::fonts::register_shell_fonts_on_runtime;
 use kylver_kit::icons::{self, IconName};
@@ -18,11 +18,21 @@ use rune::render::Instance;
 use rune::text::Atlas;
 use rune::{Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, col, row, text};
 
+use crate::overview_card::{
+    CompiledOverviewCardFrame, OverviewCardFrameSpec, build_card_frame_el,
+    normalize_card_frame_size, overview_card_frame_cache_key,
+};
 use crate::overview_filter::{
     CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_FILTER_BAR_HEIGHT,
     OverviewEmptyStateSpec, OverviewFilterBarSpec, build_empty_state_el, build_filter_bar_el,
     overview_empty_state_cache_key, overview_filter_bar_cache_key, quantize_empty_state_width,
     quantize_filter_bar_width,
+};
+use crate::overview_section::{
+    CompiledOverviewSectionHeader, OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
+    OVERVIEW_SECTION_HEADER_HEIGHT, OverviewSectionHeaderSpec, build_empty_workspace_hint_el,
+    build_section_header_el, overview_empty_workspace_hint_cache_key,
+    overview_section_header_cache_key, quantize_section_header_width,
 };
 
 /// Default logical height of an overview window label pill in pixels.
@@ -43,6 +53,12 @@ const MAX_COMPILED_LABEL_CACHE: usize = 128;
 /// Maximum number of compiled overview HUD pills (filter bar + empty state) retained in the
 /// CPU-side instance cache.
 const MAX_COMPILED_HUD_CACHE: usize = 32;
+/// Maximum number of compiled overview section divider headers / empty-workspace hints retained in
+/// the CPU-side instance cache.
+const MAX_COMPILED_SECTION_CACHE: usize = 64;
+/// Maximum number of compiled overview square card frame variants retained in the CPU-side
+/// instance cache.
+const MAX_COMPILED_CARD_FRAME_CACHE: usize = 32;
 
 /// Declarative specification of an overview window label pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +71,12 @@ pub struct WindowLabelSpec {
     pub app_id: String,
     /// Optional compact right-aligned badge pill (e.g. `"Tab 2/3"` or `"Float"`).
     pub badge: Option<String>,
+    /// Optional compact muted origin tag shown in filtered row mode (e.g. `"WS 2"`,
+    /// `"WS 2 · DP-2"`, `"STASH"`), rendered cleanly in the subtitle row.
+    pub origin_badge: Option<String>,
+    /// Optional stash suspension status badge (`Frozen` / `Suspended` / `Active`) rendered
+    /// unoccluded inside the underneath label pill for stashed windows.
+    pub stash_status: Option<StashSuspendState>,
     /// Available logical width in pixels (clamped to `120..=420` and quantized to 16px buckets).
     pub max_width: u32,
     /// Desired logical pill height in pixels (`0` falls back to [`DEFAULT_LABEL_HEIGHT`]).
@@ -72,6 +94,8 @@ impl Default for WindowLabelSpec {
             title: String::new(),
             app_id: String::new(),
             badge: None,
+            origin_badge: None,
+            stash_status: None,
             max_width: 280,
             height: DEFAULT_LABEL_HEIGHT,
             selected: false,
@@ -134,6 +158,8 @@ pub fn label_cache_key(
     title: &str,
     app_id: &str,
     badge: Option<&str>,
+    origin_badge: Option<&str>,
+    stash_status: Option<StashSuspendState>,
     width: u32,
     height: u32,
     selected: bool,
@@ -162,6 +188,19 @@ pub fn label_cache_key(
     } else {
         mix_u32(&mut h, 0);
     }
+    if let Some(origin_text) = origin_badge {
+        mix_u32(&mut h, 1);
+        mix_str(&mut h, origin_text);
+    } else {
+        mix_u32(&mut h, 0);
+    }
+    let stash_tag = match stash_status {
+        None => 0_u32,
+        Some(StashSuspendState::Active | StashSuspendState::StashedExempt) => 1,
+        Some(StashSuspendState::WaylandSuspended) => 2,
+        Some(StashSuspendState::ProcessFrozen) => 3,
+    };
+    mix_u32(&mut h, stash_tag);
     mix_u32(&mut h, width);
     mix_u32(&mut h, height);
     let flags = u32::from(selected) | (u32::from(hovered) << 1);
@@ -176,6 +215,8 @@ enum LabelViewKind {
         title: String,
         app_id: String,
         badge: Option<String>,
+        origin_badge: Option<String>,
+        stash_status: Option<StashSuspendState>,
         height: u32,
         selected: bool,
         hovered: bool,
@@ -184,12 +225,26 @@ enum LabelViewKind {
         query: String,
         matched_count: usize,
         total_count: usize,
+        ghost_count: usize,
         height: u32,
     },
     OverviewEmptyState {
         query: String,
         workspace: u32,
         height: u32,
+    },
+    OverviewSectionHeader {
+        label: String,
+        badge: Option<String>,
+        accent: bool,
+        height: u32,
+    },
+    OverviewEmptyWorkspaceHint {
+        height: u32,
+    },
+    OverviewCardFrame {
+        spec: OverviewCardFrameSpec,
+        size: u32,
     },
 }
 
@@ -206,6 +261,8 @@ impl Default for LabelViewState {
                 title: String::new(),
                 app_id: String::new(),
                 badge: None,
+                origin_badge: None,
+                stash_status: None,
                 height: DEFAULT_LABEL_HEIGHT,
                 selected: false,
                 hovered: false,
@@ -216,7 +273,8 @@ impl Default for LabelViewState {
 }
 
 /// CPU-only Rune overview chrome compiler owning the shared in-compositor glyph [`Atlas`] and
-/// bounded compiled-instance caches for window label pills and overview HUD surfaces.
+/// bounded compiled-instance caches for window label pills, section headers, square card frames,
+/// and overview HUD surfaces.
 pub(crate) struct LabelCompiler {
     runtime: Runtime<LabelViewState>,
     fonts_synced_revision: Option<u64>,
@@ -224,6 +282,8 @@ pub(crate) struct LabelCompiler {
     last_theme_revision: u64,
     cache: HashMap<u64, CompiledWindowLabel>,
     hud_cache: HashMap<u64, CompiledOverviewHud>,
+    section_cache: HashMap<u64, CompiledOverviewSectionHeader>,
+    card_frame_cache: HashMap<u64, CompiledOverviewCardFrame>,
 }
 
 impl LabelCompiler {
@@ -250,6 +310,8 @@ impl LabelCompiler {
             last_theme_revision: theme_revision,
             cache: HashMap::new(),
             hud_cache: HashMap::new(),
+            section_cache: HashMap::new(),
+            card_frame_cache: HashMap::new(),
         }
     }
 
@@ -268,16 +330,31 @@ impl LabelCompiler {
         self.hud_cache.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn section_cache_len(&self) -> usize {
+        self.section_cache.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn card_frame_cache_len(&self) -> usize {
+        self.card_frame_cache.len()
+    }
+
+    fn clear_caches(&mut self) {
+        self.cache.clear();
+        self.hud_cache.clear();
+        self.section_cache.clear();
+        self.card_frame_cache.clear();
+    }
+
     fn prepare_runtime(&mut self, look: &KylverLook, theme_revision: u64) {
         if self.last_theme_revision != theme_revision {
-            self.cache.clear();
-            self.hud_cache.clear();
+            self.clear_caches();
             self.last_theme_revision = theme_revision;
         }
         let current_resets = self.runtime.text.atlas.resets();
         if current_resets != self.last_atlas_resets {
-            self.cache.clear();
-            self.hud_cache.clear();
+            self.clear_caches();
             self.last_atlas_resets = current_resets;
         }
 
@@ -304,8 +381,7 @@ impl LabelCompiler {
 
         let after_resets = self.runtime.text.atlas.resets();
         if after_resets != self.last_atlas_resets {
-            self.cache.clear();
-            self.hud_cache.clear();
+            self.clear_caches();
             self.last_atlas_resets = after_resets;
         }
 
@@ -329,11 +405,18 @@ impl LabelCompiler {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let origin_badge = spec
+            .origin_badge
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         let cache_key = label_cache_key(
             &spec.title,
             &spec.app_id,
             badge,
+            origin_badge,
+            spec.stash_status,
             width,
             height,
             spec.selected,
@@ -350,6 +433,8 @@ impl LabelCompiler {
                 title: spec.title.clone(),
                 app_id: spec.app_id.clone(),
                 badge: badge.map(str::to_owned),
+                origin_badge: origin_badge.map(str::to_owned),
+                stash_status: spec.stash_status,
                 height,
                 selected: spec.selected,
                 hovered: spec.hovered,
@@ -394,6 +479,7 @@ impl LabelCompiler {
                 query: spec.query.clone(),
                 matched_count: spec.matched_count,
                 total_count: spec.total_count,
+                ghost_count: spec.ghost_count,
                 height,
             },
             look: look.clone(),
@@ -454,6 +540,123 @@ impl LabelCompiler {
         self.hud_cache.insert(cache_key, compiled.clone());
         compiled
     }
+
+    /// Compiles an overview section divider header on the shared Rune runtime and glyph atlas.
+    pub(crate) fn compile_overview_section_header(
+        &mut self,
+        spec: &OverviewSectionHeaderSpec,
+        look: &KylverLook,
+        theme_revision: u64,
+    ) -> CompiledOverviewSectionHeader {
+        self.prepare_runtime(look, theme_revision);
+
+        let width = quantize_section_header_width(spec.width);
+        let height = OVERVIEW_SECTION_HEADER_HEIGHT;
+        let cache_key = overview_section_header_cache_key(spec, theme_revision);
+
+        if let Some(cached) = self.section_cache.get(&cache_key) {
+            return cached.clone();
+        }
+
+        let next_state = LabelViewState {
+            kind: LabelViewKind::OverviewSectionHeader {
+                label: spec.label.clone(),
+                badge: spec.badge.clone(),
+                accent: spec.accent,
+                height,
+            },
+            look: look.clone(),
+        };
+
+        let instances = self.render_view(width, height, next_state);
+        let compiled = CompiledOverviewSectionHeader {
+            width,
+            height,
+            cache_key,
+            instances,
+        };
+
+        if self.section_cache.len() >= MAX_COMPILED_SECTION_CACHE {
+            self.section_cache.clear();
+        }
+        self.section_cache.insert(cache_key, compiled.clone());
+        compiled
+    }
+
+    /// Compiles the compact inline empty-workspace hint strip on the shared Rune runtime and
+    /// glyph atlas.
+    pub(crate) fn compile_overview_empty_workspace_hint(
+        &mut self,
+        width: u32,
+        look: &KylverLook,
+        theme_revision: u64,
+    ) -> CompiledOverviewSectionHeader {
+        self.prepare_runtime(look, theme_revision);
+
+        let q_width = quantize_section_header_width(width);
+        let height = OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT;
+        let cache_key = overview_empty_workspace_hint_cache_key(width, theme_revision);
+
+        if let Some(cached) = self.section_cache.get(&cache_key) {
+            return cached.clone();
+        }
+
+        let next_state = LabelViewState {
+            kind: LabelViewKind::OverviewEmptyWorkspaceHint { height },
+            look: look.clone(),
+        };
+
+        let instances = self.render_view(q_width, height, next_state);
+        let compiled = CompiledOverviewSectionHeader {
+            width: q_width,
+            height,
+            cache_key,
+            instances,
+        };
+
+        if self.section_cache.len() >= MAX_COMPILED_SECTION_CACHE {
+            self.section_cache.clear();
+        }
+        self.section_cache.insert(cache_key, compiled.clone());
+        compiled
+    }
+
+    /// Compiles a uniform square overview card frame variant on the shared Rune runtime and
+    /// glyph atlas.
+    pub(crate) fn compile_overview_card_frame(
+        &mut self,
+        spec: &OverviewCardFrameSpec,
+        look: &KylverLook,
+        theme_revision: u64,
+    ) -> CompiledOverviewCardFrame {
+        self.prepare_runtime(look, theme_revision);
+
+        let size = normalize_card_frame_size(spec.cell_size);
+        let cache_key = overview_card_frame_cache_key(spec, theme_revision);
+
+        if let Some(cached) = self.card_frame_cache.get(&cache_key) {
+            return cached.clone();
+        }
+
+        let next_state = LabelViewState {
+            kind: LabelViewKind::OverviewCardFrame { spec: *spec, size },
+            look: look.clone(),
+        };
+
+        let instances = self.render_view(size, size, next_state);
+        let compiled = CompiledOverviewCardFrame {
+            width: size,
+            height: size,
+            cache_key,
+            instances,
+        };
+
+        if self.card_frame_cache.len() >= MAX_COMPILED_CARD_FRAME_CACHE {
+            self.card_frame_cache.clear();
+        }
+        self.card_frame_cache.insert(cache_key, compiled.clone());
+        compiled
+    }
 }
 
 fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El {
@@ -462,6 +665,8 @@ fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El
             title,
             app_id,
             badge,
+            origin_badge,
+            stash_status,
             height,
             selected,
             hovered,
@@ -470,6 +675,8 @@ fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El
             title,
             app_id,
             badge.as_deref(),
+            origin_badge.as_deref(),
+            *stash_status,
             *height,
             *selected,
             *hovered,
@@ -478,21 +685,47 @@ fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El
             query,
             matched_count,
             total_count,
+            ghost_count,
             height,
-        } => build_filter_bar_el(&state.look, query, *matched_count, *total_count, *height),
+        } => build_filter_bar_el(
+            &state.look,
+            query,
+            *matched_count,
+            *total_count,
+            *ghost_count,
+            *height,
+        ),
         LabelViewKind::OverviewEmptyState {
             query,
             workspace,
             height,
         } => build_empty_state_el(&state.look, query, *workspace, *height),
+        LabelViewKind::OverviewSectionHeader {
+            label,
+            badge,
+            accent,
+            height,
+        } => build_section_header_el(&state.look, label, badge.as_deref(), *accent, *height),
+        LabelViewKind::OverviewEmptyWorkspaceHint { height } => {
+            build_empty_workspace_hint_el(&state.look, *height)
+        }
+        LabelViewKind::OverviewCardFrame { spec, size } => {
+            build_card_frame_el(&state.look, spec, *size)
+        }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders all explicit WindowLabelSpec visual fields into a Rune element tree"
+)]
 fn render_window_label_el(
     look: &KylverLook,
     title: &str,
     app_id: &str,
     badge: Option<&str>,
+    origin_badge: Option<&str>,
+    stash_status: Option<StashSuspendState>,
     height: u32,
     selected: bool,
     hovered: bool,
@@ -530,6 +763,7 @@ fn render_window_label_el(
         "Window".to_owned()
     };
     let subtitle = app_id.trim();
+    let show_app_subtitle = !subtitle.is_empty() && !subtitle.eq_ignore_ascii_case(&primary_title);
 
     let icon_tile = build_icon_badge(look, app_id, &primary_title, selected);
 
@@ -553,13 +787,29 @@ fn render_window_label_el(
             .truncate(),
     );
 
-    if !subtitle.is_empty() && !subtitle.eq_ignore_ascii_case(&primary_title) {
-        text_col = text_col.child(
-            text(subtitle.to_owned())
-                .font(subtitle_style)
-                .color(look.text_muted)
-                .truncate(),
-        );
+    let subtitle_text = match (show_app_subtitle, origin_badge) {
+        (true, Some(origin)) => Some(format!("{subtitle} · {origin}")),
+        (true, None) => Some(subtitle.to_owned()),
+        (false, Some(origin)) => Some(origin.to_owned()),
+        (false, None) => None,
+    };
+
+    if stash_status.is_some() || subtitle_text.is_some() {
+        let mut sub_row = row().w_full().min_w(0.0).items_center().gap(6.0);
+        if let Some(st) = stash_status {
+            sub_row = sub_row.child(build_stash_status_chip(look, st));
+        }
+        if let Some(sub) = subtitle_text {
+            sub_row = sub_row.child(
+                text(sub)
+                    .font(subtitle_style)
+                    .color(look.text_muted)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        }
+        text_col = text_col.child(sub_row);
     }
 
     let mut pill = row()
@@ -569,6 +819,7 @@ fn render_window_label_el(
         .gap(9.0)
         .items_center()
         .radius(pill_radius)
+        .clip_rounded(pill_radius)
         .fill(bg_fill)
         .border(border_width, border_color)
         .child(icon_tile)
@@ -579,6 +830,53 @@ fn render_window_label_el(
     }
 
     pill
+}
+
+fn build_stash_status_chip(look: &KylverLook, suspend_state: StashSuspendState) -> El {
+    let kit = &look.kit;
+    let (icon, label, fill, border, fg) = match suspend_state {
+        StashSuspendState::ProcessFrozen => (
+            IconName::Moon,
+            "Frozen",
+            kit.alpha(look.accent, 0.16),
+            kit.alpha(look.border_accent, 0.45),
+            look.text_accent,
+        ),
+        StashSuspendState::WaylandSuspended => (
+            IconName::Pause,
+            "Suspended",
+            look.fill.muted,
+            look.border_subtle.alpha(0.75),
+            look.text_muted,
+        ),
+        StashSuspendState::StashedExempt | StashSuspendState::Active => (
+            IconName::Activity,
+            "Active",
+            kit.alpha(look.text_success, 0.16),
+            kit.alpha(look.text_success, 0.45),
+            look.text_success,
+        ),
+    };
+
+    row()
+        .h(16.0)
+        .px(5.0)
+        .gap(3.0)
+        .items_center()
+        .radius(look.round(4.0))
+        .fill(fill)
+        .border(1.0, border)
+        .a11y_hidden()
+        .child(look.icon_el(icon, 9.5, fg))
+        .child(
+            text(label)
+                .font(TextStyle {
+                    size: 9.5,
+                    weight: 600.0,
+                    ..kit.ty.small_medium
+                })
+                .color(fg),
+        )
 }
 
 fn build_icon_badge(look: &KylverLook, app_id: &str, title: &str, selected: bool) -> El {

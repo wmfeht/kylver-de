@@ -1433,7 +1433,23 @@ fn overview_mod_o_zero_reflow_keyboard_click_label_and_escape_cancel() {
         "entering overview MUST send zero xdg_toplevel::configure reflow events"
     );
 
-    // 2. Real XKB keyboard navigation (`Right` / `Left` / stray `a` / `Escape` cancel).
+    // 2. Real XKB keyboard navigation (`Left` / `Right` with clamped ends / stray `a` / `Escape`).
+    // Window 3 is the last card in the row, so `Left` steps backward and `Right` steps back to it.
+    harness.handle.send_key(KEY_LEFT, true).expect("press Left");
+    harness
+        .handle
+        .send_key(KEY_LEFT, false)
+        .expect("release Left");
+    std::thread::sleep(Duration::from_millis(30));
+    let after_left = harness
+        .handle
+        .compositor_snapshot()
+        .expect("snap after Left")
+        .overview
+        .expect("still in overview")
+        .selected_window_id;
+    assert_ne!(after_left, Some(orig_sel), "Left must step selection back");
+
     harness
         .handle
         .send_key(KEY_RIGHT, true)
@@ -1450,25 +1466,10 @@ fn overview_mod_o_zero_reflow_keyboard_click_label_and_escape_cancel() {
         .overview
         .expect("still in overview")
         .selected_window_id;
-    assert_ne!(after_right, Some(orig_sel), "Right must advance selection");
-
-    harness.handle.send_key(KEY_LEFT, true).expect("press Left");
-    harness
-        .handle
-        .send_key(KEY_LEFT, false)
-        .expect("release Left");
-    std::thread::sleep(Duration::from_millis(30));
-    let after_left = harness
-        .handle
-        .compositor_snapshot()
-        .expect("snap after Left")
-        .overview
-        .expect("still in overview")
-        .selected_window_id;
     assert_eq!(
-        after_left,
+        after_right,
         Some(orig_sel),
-        "Left must move selection back to original card"
+        "Right must move selection back to original card"
     );
 
     // Move selection away again, type letter 'a' into live overview filter (must not leak to
@@ -1476,12 +1477,12 @@ fn overview_mod_o_zero_reflow_keyboard_click_label_and_escape_cancel() {
     // second cancels overview and restores original focus.
     harness
         .handle
-        .send_key(KEY_RIGHT, true)
-        .expect("press Right 2");
+        .send_key(KEY_LEFT, true)
+        .expect("press Left 2");
     harness
         .handle
-        .send_key(KEY_RIGHT, false)
-        .expect("release Right 2");
+        .send_key(KEY_LEFT, false)
+        .expect("release Left 2");
     harness.handle.send_key(KEY_A, true).expect("type a");
     harness.handle.send_key(KEY_A, false).expect("release a");
     std::thread::sleep(Duration::from_millis(30));
@@ -1558,14 +1559,11 @@ fn overview_mod_o_zero_reflow_keyboard_click_label_and_escape_cancel() {
         if cur_sel == Some(2) {
             break;
         }
+        harness.handle.send_key(KEY_LEFT, true).expect("step Left");
         harness
             .handle
-            .send_key(KEY_RIGHT, true)
-            .expect("step Right");
-        harness
-            .handle
-            .send_key(KEY_RIGHT, false)
-            .expect("release Right");
+            .send_key(KEY_LEFT, false)
+            .expect("release Left");
         std::thread::sleep(Duration::from_millis(25));
     }
     assert_eq!(

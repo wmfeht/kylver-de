@@ -579,6 +579,7 @@ impl Host for SsdHost {
                         query: query.clone(),
                         matched_count: matched,
                         total_count: total,
+                        ghost_count: 0,
                         workspace,
                         max_width,
                     },

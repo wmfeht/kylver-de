@@ -13,9 +13,10 @@ use std::{
 use kylver_core::{
     Action, AudioAction, BrightnessAction, BrightnessTarget, CloseOverviewMode,
     CompositorState as CoreState, DEFAULT_OVERVIEW_LABEL_GAP, DpmsMode, Effect, GesturePhase,
-    KeyChord, KeyModifiers, MediaAction, NotificationAction, OutputId, OutputInsets, Rect,
-    ResizeEdges, Size, SpringConfig, SpringReconciler, StashSuspendState, WindowDecorationContext,
-    WindowId, WindowPose,
+    KeyChord, KeyModifiers, MediaAction, NotificationAction, OVERVIEW_FILTER_HUD_INSET, OutputId,
+    OutputInsets, OverviewDirection, OverviewItemId, Rect, ResizeEdges, Size, SpringConfig,
+    SpringReconciler, StashSuspendState, WindowDecorationContext, WindowId, WindowPose,
+    hit_test_card_or_label_scrolled,
 };
 use kylver_gpu::{
     CaptureDmabufFormat, ClientBufferId, DrmFormatModifier, PanelId, ScanoutFormatModifier,
@@ -4330,6 +4331,26 @@ impl KylverState {
             return OverviewKeyOutcome::Actions(vec![Action::ToggleStashSelectedInOverview]);
         }
 
+        if modifiers.mod_key && !modifiers.ctrl {
+            match key.as_str() {
+                "page_up" | "prior" | "u" => {
+                    return if !overview.is_filtered() {
+                        OverviewKeyOutcome::Actions(vec![Action::OverviewJumpSection(-1)])
+                    } else {
+                        OverviewKeyOutcome::Swallow
+                    };
+                }
+                "page_down" | "next" | "i" => {
+                    return if !overview.is_filtered() {
+                        OverviewKeyOutcome::Actions(vec![Action::OverviewJumpSection(1)])
+                    } else {
+                        OverviewKeyOutcome::Swallow
+                    };
+                }
+                _ => {}
+            }
+        }
+
         if modifiers.mod_key && !modifiers.ctrl && key.len() == 1 {
             let b = key.as_bytes()[0];
             if (b'1'..=b'9').contains(&b) {
@@ -4356,26 +4377,60 @@ impl KylverState {
                 let delta = if modifiers.shift { -1 } else { 1 };
                 return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(delta)]);
             }
-            "left" => return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]),
-            "right" => return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)]),
-            "home" => return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(0)]),
-            "end" => {
-                return if overview.items.is_empty() {
-                    OverviewKeyOutcome::Swallow
+            "left" => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Left,
+                )]);
+            }
+            "right" => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Right,
+                )]);
+            }
+            "up" => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Up,
+                )]);
+            }
+            "down" => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Down,
+                )]);
+            }
+            "prior" | "page_up" => {
+                return if !overview.is_filtered() {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewJumpSection(-1)])
                 } else {
-                    OverviewKeyOutcome::Actions(vec![Action::OverviewSelectIndex(
-                        overview.items.len() - 1,
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                        OverviewDirection::Left,
                     )])
                 };
             }
-            "up" | "prior" | "page_up" => {
-                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(-1)]);
+            "next" | "page_down" => {
+                return if !overview.is_filtered() {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewJumpSection(1)])
+                } else {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                        OverviewDirection::Right,
+                    )])
+                };
             }
-            "down" | "next" | "page_down" => {
-                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(1)]);
+            "home" => {
+                return if let Some(first) = overview.filtered_items.first().cloned() {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewSelectItem(first)])
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
+            }
+            "end" => {
+                return if let Some(last) = overview.filtered_items.last().cloned() {
+                    OverviewKeyOutcome::Actions(vec![Action::OverviewSelectItem(last)])
+                } else {
+                    OverviewKeyOutcome::Swallow
+                };
             }
             "return" | "enter" | "kp_enter" => {
-                return if overview.selected.is_some() {
+                return if overview.selected_item.is_some() {
                     let mode = if modifiers.shift {
                         CloseOverviewMode::PullToCurrent
                     } else {
@@ -4406,7 +4461,7 @@ impl KylverState {
             }
             "delete" => {
                 return if overview.filter_query.is_empty()
-                    && let Some(sel) = overview.selected
+                    && let Some(OverviewItemId::Window(sel)) = overview.selected_item
                 {
                     OverviewKeyOutcome::CloseWindow(sel)
                 } else {
@@ -4415,7 +4470,7 @@ impl KylverState {
             }
             "kp_delete" if typed_char.is_none() => {
                 return if overview.filter_query.is_empty()
-                    && let Some(sel) = overview.selected
+                    && let Some(OverviewItemId::Window(sel)) = overview.selected_item
                 {
                     OverviewKeyOutcome::CloseWindow(sel)
                 } else {
@@ -4423,7 +4478,7 @@ impl KylverState {
                 };
             }
             "w" if modifiers.mod_key && !modifiers.ctrl => {
-                return if let Some(sel) = overview.selected {
+                return if let Some(OverviewItemId::Window(sel)) = overview.selected_item {
                     OverviewKeyOutcome::CloseWindow(sel)
                 } else {
                     OverviewKeyOutcome::Swallow
@@ -4435,17 +4490,31 @@ impl KylverState {
             "u" if modifiers.ctrl && !modifiers.mod_key => {
                 return OverviewKeyOutcome::Actions(vec![Action::OverviewFilterClear]);
             }
-            "h" | "p" if modifiers.ctrl && !modifiers.mod_key => {
-                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]);
+            "h" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Left,
+                )]);
             }
-            "l" | "n" if modifiers.ctrl && !modifiers.mod_key => {
-                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)]);
+            "l" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Right,
+                )]);
             }
             "k" if modifiers.ctrl && !modifiers.mod_key => {
-                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(-1)]);
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Up,
+                )]);
             }
             "j" if modifiers.ctrl && !modifiers.mod_key => {
-                return OverviewKeyOutcome::Actions(vec![Action::OverviewSwitchWorkspaceDelta(1)]);
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewMoveSelection(
+                    OverviewDirection::Down,
+                )]);
+            }
+            "p" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(-1)]);
+            }
+            "n" if modifiers.ctrl && !modifiers.mod_key => {
+                return OverviewKeyOutcome::Actions(vec![Action::OverviewSelectDelta(1)]);
             }
             "space" | "spacebar" | "kp_space" => {
                 return if !modifiers.ctrl && !modifiers.mod_key && !overview.filter_query.is_empty()
@@ -4472,67 +4541,132 @@ impl KylverState {
         OverviewKeyOutcome::Swallow
     }
 
-    /// Hit-tests currently matched global overview window cards and their underneath label pills
-    /// front-to-back using live spring-reconciled scroll offsets and visual poses, strictly
-    /// ignoring outgoing workspace windows, filtered-out cards, and hidden/faded windows.
+    /// Hit-tests currently matched global overview items (uniform square card frames and aligned
+    /// underneath label pills, for both window and ghost cards) against global logical `(px, py)`
+    /// using the live spring-reconciled overview scroll offset `(scroll_x, scroll_y)` and
+    /// respecting the overview viewport top clip boundary.
     #[must_use]
-    pub fn overview_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
+    pub fn overview_item_at(&self, px: f32, py: f32) -> Option<OverviewItemId> {
         if !self.core.is_overview_active() {
             return None;
         }
         let overview = self.core.overview();
-        let overview_items = &overview.items;
-        if overview_items.is_empty() {
+        if overview.filtered_items.is_empty() {
             return None;
         }
 
-        // First check live spring-reconciled visual preview rects & their rendered label pills
-        // (whose poses already include `(-scroll_x, -scroll_y)`).
-        for entry in self
-            .reconciler
-            .visible_windows(&self.core)
-            .into_iter()
-            .rev()
+        let (origin_x, origin_y, out_w, out_h, top_inset) =
+            match self.core.output(self.core.focused_output()) {
+                Some(o) => (
+                    o.logical_rect.x,
+                    o.logical_rect.y,
+                    o.logical_rect.width,
+                    o.logical_rect.height,
+                    o.insets.top.max(0) as f32,
+                ),
+                None => {
+                    let sz = self.core.output_size();
+                    (
+                        0.0,
+                        0.0,
+                        sz.width.max(1) as f32,
+                        sz.height.max(1) as f32,
+                        self.core.top_inset().max(0) as f32,
+                    )
+                }
+            };
+        let top_hud_inset = if overview.filter_query.is_empty() {
+            0.0
+        } else {
+            OVERVIEW_FILTER_HUD_INSET
+        };
+        if !px.is_finite()
+            || !py.is_finite()
+            || px < origin_x
+            || px >= origin_x + out_w
+            || py < origin_y + top_inset + top_hud_inset
+            || py >= origin_y + out_h
         {
-            if entry.outgoing || entry.pose.hidden || entry.pose.opacity <= 0.01 {
-                continue;
-            }
-            if !overview_items.contains(&entry.id) {
-                continue;
-            }
-            let pose = &entry.pose;
-            let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
-            let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
-            let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
-            let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
-
-            let card_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
-            if card_rect.contains(px, py) {
-                return Some(entry.id);
-            }
-
-            let vis_w_u32 = vis_w_f.round().max(1.0) as u32;
-            let label_w = quantize_label_width(vis_w_u32) as f32;
-            let label_h = DEFAULT_LABEL_HEIGHT as f32;
-            let label_x = vis_x_f + (vis_w_f - label_w) * 0.5;
-            let label_y = vis_y_f + vis_h_f + DEFAULT_OVERVIEW_LABEL_GAP;
-            let label_rect = Rect::new(label_x, label_y, label_w, label_h);
-            if label_rect.contains(px, py) {
-                return Some(entry.id);
-            }
+            return None;
         }
 
-        // Fall back to uniform-square `cell_rect` / `label_rect` hit-testing locked to the live
-        // overview scroll spring so clicking anywhere inside the square frame hits the card.
         let (scroll_x, scroll_y) = self.reconciler.overview_scroll_offset();
-        if let Some(win_id) = overview
-            .hit_test_item_scrolled(scroll_x, scroll_y, px, py)
-            .and_then(|item| item.window_id())
-            && overview_items.contains(&win_id)
+        if let Some(hit) =
+            hit_test_card_or_label_scrolled(&overview.cards, scroll_x, scroll_y, px, py)
+            && overview.filtered_items.contains(&hit)
         {
-            return Some(win_id);
+            return Some(hit);
+        }
+
+        // Fall back to live spring-reconciled preview rects only if `overview.cards` is empty.
+        if overview.cards.is_empty() {
+            for entry in self
+                .reconciler
+                .visible_windows(&self.core)
+                .into_iter()
+                .rev()
+            {
+                if entry.outgoing || entry.pose.hidden || entry.pose.opacity <= 0.01 {
+                    continue;
+                }
+                if !overview.items.contains(&entry.id) {
+                    continue;
+                }
+                let pose = &entry.pose;
+                let vis_w_f = (pose.rect.width * pose.scale).max(1.0);
+                let vis_h_f = (pose.rect.height * pose.scale).max(1.0);
+                let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
+                let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
+
+                let card_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
+                if card_rect.contains(px, py) {
+                    return Some(OverviewItemId::Window(entry.id));
+                }
+
+                let vis_w_u32 = vis_w_f.round().max(1.0) as u32;
+                let label_w = quantize_label_width(vis_w_u32) as f32;
+                let label_h = DEFAULT_LABEL_HEIGHT as f32;
+                let label_x = vis_x_f + (vis_w_f - label_w) * 0.5;
+                let label_y = vis_y_f + vis_h_f + DEFAULT_OVERVIEW_LABEL_GAP;
+                let label_rect = Rect::new(label_x, label_y, label_w, label_h);
+                if label_rect.contains(px, py) {
+                    return Some(OverviewItemId::Window(entry.id));
+                }
+            }
         }
         None
+    }
+
+    /// Hit-tests currently matched global overview window cards and their underneath label pills
+    /// front-to-back using live spring-reconciled scroll offsets, strictly ignoring outgoing
+    /// workspace windows, filtered-out cards, ghost items, and hidden/faded windows.
+    #[must_use]
+    pub fn overview_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
+        self.overview_item_at(px, py)
+            .and_then(|item| item.window_id())
+    }
+
+    /// Dispatches a mouse wheel / 2-finger scroll axis delta while overview mode is active:
+    /// vertical scroll in the unfiltered multi-workspace grid (`OverviewScrollY`), or horizontal
+    /// camera pan in the filtered single centered row (`OverviewPanCamera`).
+    pub(crate) fn handle_overview_scroll_axis(&mut self, horizontal: f64, vertical: f64) {
+        if self.core.is_locked() || !self.core.is_overview_active() {
+            return;
+        }
+        if !self.core.overview().is_filtered() {
+            if vertical != 0.0 && vertical.is_finite() {
+                self.dispatch(Action::OverviewScrollY(vertical as f32 * 2.5));
+            }
+        } else {
+            let delta = if horizontal.abs() > vertical.abs() {
+                horizontal
+            } else {
+                vertical
+            };
+            if delta != 0.0 && delta.is_finite() {
+                self.dispatch(Action::OverviewPanCamera(delta as f32 * 2.5));
+            }
+        }
     }
 
     fn tab_indicator_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
@@ -6559,7 +6693,11 @@ impl KylverState {
         self.sync_image_copy_cursors();
         self.needs_redraw = true;
         if self.overview_pan_drag {
-            if delta.x != 0.0 {
+            if !self.core.overview().is_filtered() {
+                if delta.y != 0.0 {
+                    self.dispatch(Action::OverviewScrollY(-delta.y as f32));
+                }
+            } else if delta.x != 0.0 {
                 self.dispatch(Action::OverviewPanCamera(-delta.x as f32));
             }
             return;
@@ -6582,8 +6720,8 @@ impl KylverState {
                 },
             );
             pointer.frame(self);
-            if self.core.overview().hovered.is_some() {
-                self.dispatch(Action::OverviewHoverWindow(None));
+            if self.core.overview().hovered_item.is_some() {
+                self.dispatch(Action::OverviewHoverItem(None));
             }
             return;
         }
@@ -6603,9 +6741,9 @@ impl KylverState {
             pointer.frame(self);
         }
 
-        let hovered = self.overview_window_at(next.x as f32, next.y as f32);
-        if hovered != self.core.overview().hovered {
-            self.dispatch(Action::OverviewHoverWindow(hovered));
+        let hovered = self.overview_item_at(next.x as f32, next.y as f32);
+        if hovered != self.core.overview().hovered_item {
+            self.dispatch(Action::OverviewHoverItem(hovered));
         }
     }
 
@@ -7132,13 +7270,13 @@ impl KylverState {
             if state == ButtonState::Pressed {
                 match button {
                     BTN_LEFT => {
-                        if let Some(win_id) = self.overview_window_at(px, py) {
+                        if let Some(item) = self.overview_item_at(px, py) {
                             let mode = if self.modifiers.shift {
                                 CloseOverviewMode::PullToCurrent
                             } else {
                                 CloseOverviewMode::Confirm
                             };
-                            self.dispatch(Action::OverviewSelectWindow(win_id));
+                            self.dispatch(Action::OverviewSelectItem(item));
                             self.dispatch(Action::CloseOverview { mode });
                         } else {
                             self.dispatch(Action::CloseOverview {
@@ -7148,7 +7286,8 @@ impl KylverState {
                         self.refresh_pointer_focus(time_msec);
                     }
                     BTN_MIDDLE => {
-                        if let Some(win_id) = self.overview_window_at(px, py) {
+                        if let Some(OverviewItemId::Window(win_id)) = self.overview_item_at(px, py)
+                        {
                             let _ = self.close_window(win_id);
                         }
                     }
@@ -7964,8 +8103,8 @@ impl KylverState {
                 return;
             }
 
-            if let Some(win_id) = self.overview_window_at(pos.x as f32, pos.y as f32) {
-                self.dispatch(Action::OverviewSelectWindow(win_id));
+            if let Some(item) = self.overview_item_at(pos.x as f32, pos.y as f32) {
+                self.dispatch(Action::OverviewSelectItem(item));
                 self.dispatch(Action::CloseOverview {
                     mode: CloseOverviewMode::Confirm,
                 });
@@ -8333,14 +8472,7 @@ impl KylverState {
                     .unwrap_or(0.0);
 
                 if !self.core.is_locked() && self.core.is_overview_active() {
-                    let delta = if horizontal.abs() > vertical.abs() {
-                        horizontal
-                    } else {
-                        vertical
-                    };
-                    if delta != 0.0 {
-                        self.dispatch(Action::OverviewPanCamera(delta as f32 * 2.5));
-                    }
+                    self.handle_overview_scroll_axis(horizontal, vertical);
                     return;
                 }
 
@@ -8571,7 +8703,10 @@ impl KylverState {
                         let vy = swipe.vy;
                         if owner == ActiveGestureOwner::CompositorWorkspace {
                             if overview_active {
-                                if locked_axis == Some(SwipeAxis::Horizontal) && delta.x != 0.0 {
+                                if self.core.overview().is_filtered()
+                                    && locked_axis == Some(SwipeAxis::Horizontal)
+                                    && delta.x != 0.0
+                                {
                                     self.dispatch(Action::OverviewPanCamera(cam_dx as f32));
                                 }
                             } else {
@@ -8631,11 +8766,12 @@ impl KylverState {
                                 vy: swipe.vy as f32,
                             });
                         } else if !cancelled
+                            && !self.core.overview().is_filtered()
                             && swipe.locked_axis == Some(SwipeAxis::Vertical)
                             && swipe.accum_dy.abs() > 40.0
                         {
                             let delta = if swipe.accum_dy < 0.0 { 1 } else { -1 };
-                            self.dispatch(Action::OverviewSwitchWorkspaceDelta(delta));
+                            self.dispatch(Action::OverviewJumpSection(delta));
                         }
                     }
                     Some(ActiveGestureOwner::CompositorOverview) => {
@@ -11109,10 +11245,27 @@ mod tests {
             OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewFilterClear]
         ));
 
-        // Ctrl+H/J/K/L, Ctrl+P/N, Mod+1..9, and Ctrl+1..9.
+        // 2D arrows, Ctrl+H/J/K/L, Ctrl+P/N, Mod+PageUp/PageDown/U/I, Home/End, Tab/Shift+Tab,
+        // Mod+1..9, and Ctrl+1..9.
+        assert!(matches!(
+            state.overview_key_outcome("Left", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Left)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Right", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Right)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Up", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Up)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Down", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Down)]
+        ));
         assert!(matches!(
             state.overview_key_outcome("h", ctrl, None),
-            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(-1)]
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Left)]
         ));
         assert!(matches!(
             state.overview_key_outcome("p", ctrl, None),
@@ -11120,7 +11273,7 @@ mod tests {
         ));
         assert!(matches!(
             state.overview_key_outcome("l", ctrl, None),
-            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(1)]
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Right)]
         ));
         assert!(matches!(
             state.overview_key_outcome("n", ctrl, None),
@@ -11128,11 +11281,47 @@ mod tests {
         ));
         assert!(matches!(
             state.overview_key_outcome("k", ctrl, None),
-            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSwitchWorkspaceDelta(-1)]
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Up)]
         ));
         assert!(matches!(
             state.overview_key_outcome("j", ctrl, None),
-            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSwitchWorkspaceDelta(1)]
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewMoveSelection(OverviewDirection::Down)]
+        ));
+        for up_key in ["Page_Up", "Prior", "u"] {
+            assert!(matches!(
+                state.overview_key_outcome(up_key, mod_key, None),
+                OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewJumpSection(-1)]
+            ));
+        }
+        for down_key in ["Page_Down", "Next", "i"] {
+            assert!(matches!(
+                state.overview_key_outcome(down_key, mod_key, None),
+                OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewJumpSection(1)]
+            ));
+        }
+        assert!(matches!(
+            state.overview_key_outcome("Page_Up", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewJumpSection(-1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Page_Down", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewJumpSection(1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Home", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectItem(OverviewItemId::Window(w1))]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("End", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectItem(OverviewItemId::Window(w2))]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Tab", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(1)]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("ISO_Left_Tab", none, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(-1)]
         ));
         assert!(matches!(
             state.overview_key_outcome("3", mod_key, None),
@@ -11147,6 +11336,10 @@ mod tests {
             shift: true,
             ..KeyModifiers::default()
         };
+        assert!(matches!(
+            state.overview_key_outcome("Tab", shift, None),
+            OverviewKeyOutcome::Actions(ref a) if a == &[Action::OverviewSelectDelta(-1)]
+        ));
 
         // Mod+O cancels overview; Mod+S toggles stash on selected card;
         // Return confirms in place while Shift+Return pulls into current workspace.
@@ -11190,6 +11383,49 @@ mod tests {
         assert!(matches!(
             state.overview_key_outcome("w", mod_key, None),
             OverviewKeyOutcome::CloseWindow(id) if id == w2
+        ));
+
+        // Ghost app items: Return/Shift+Return/Home/End operate on `filtered_items` /
+        // `selected_item` even when `selected` (window-only) is None, while Mod+W/Delete swallow.
+        state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
+            desktop_id: "org.gimp.GIMP".to_owned(),
+            name: "GIMP".to_owned(),
+            exec_basename: "gimp".to_owned(),
+            ..kylver_core::AppCatalogEntry::default()
+        }]));
+        state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+        assert_eq!(
+            state.core.overview().selected_item,
+            Some(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))
+        );
+        assert_eq!(state.core.overview().selected, None);
+        assert!(matches!(
+            state.overview_key_outcome("Return", none, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::CloseOverview { mode: CloseOverviewMode::Confirm }]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Return", shift, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::CloseOverview { mode: CloseOverviewMode::PullToCurrent }]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Home", none, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::OverviewSelectItem(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("End", none, None),
+            OverviewKeyOutcome::Actions(ref a)
+                if a == &[Action::OverviewSelectItem(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))]
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("w", mod_key, None),
+            OverviewKeyOutcome::Swallow
+        ));
+        assert!(matches!(
+            state.overview_key_outcome("Delete", none, None),
+            OverviewKeyOutcome::Swallow
         ));
 
         // Non-empty filter with 0 matches: Space appends ' ', Escape clears filter first.
@@ -11263,6 +11499,267 @@ mod tests {
             StashSuspendState::Active
         );
         assert!(!state.core.window(w2).expect("w2").configured_suspended);
+    }
+
+    #[test]
+    fn overview_pointer_scroll_hit_testing_shift_click_and_backdrop_cancel() {
+        const BTN_LEFT: u32 = 0x110;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-overview-pointer-v2-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        state.dispatch(Action::SetTopInset(32));
+
+        // Create windows across WS 1 and WS 2 so overview has multiple sections & vertical scroll.
+        let mut ws1_wins = Vec::new();
+        for i in 0..4 {
+            let id = state.core.allocate_window_id();
+            state.dispatch(Action::WindowAdded { id });
+            state.dispatch(Action::WindowMetadataChanged {
+                id,
+                app_id: "foot".to_owned(),
+                title: format!("Term {i}"),
+            });
+            ws1_wins.push(id);
+        }
+        state.dispatch(Action::SwitchWorkspace(2));
+        let mut ws2_wins = Vec::new();
+        for i in 0..4 {
+            let id = state.core.allocate_window_id();
+            state.dispatch(Action::WindowAdded { id });
+            state.dispatch(Action::WindowMetadataChanged {
+                id,
+                app_id: "firefox".to_owned(),
+                title: format!("Browser {i}"),
+            });
+            ws2_wins.push(id);
+        }
+        state.dispatch(Action::SwitchWorkspace(1));
+        state.dispatch(Action::OpenOverview);
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+
+        // 1. Unfiltered mouse wheel scroll moves `camera_y` vertically (not `camera_x`).
+        let cam_y_before = state.core.overview().camera_y;
+        let cam_x_before = state.core.overview().camera_x;
+        state.handle_overview_scroll_axis(0.0, 120.0);
+        assert_eq!(state.core.overview().camera_x, cam_x_before);
+        assert!(
+            state.core.overview().camera_y > cam_y_before,
+            "unfiltered vertical wheel must scroll overview vertically"
+        );
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+
+        // 2. Scrolled hit-testing hits square `cell_rect` and aligned `label_rect`, and rejects
+        //    points above the top viewport clip (`top_inset`).
+        let (sx, sy) = state.reconciler.overview_scroll_offset();
+        let target_win = ws2_wins[0];
+        let target_card = state
+            .core
+            .overview()
+            .cards
+            .iter()
+            .find(|c| c.window_id() == Some(target_win))
+            .expect("ws2 card present")
+            .clone();
+        let cell_cx = target_card.cell_rect.x - sx + target_card.cell_rect.width * 0.5;
+        let cell_cy = target_card.cell_rect.y - sy + target_card.cell_rect.height * 0.5;
+        let label_cx = target_card.label_rect.x - sx + target_card.label_rect.width * 0.5;
+        let label_cy = target_card.label_rect.y - sy + target_card.label_rect.height * 0.5;
+        assert_eq!(
+            state.overview_item_at(cell_cx, cell_cy),
+            Some(OverviewItemId::Window(target_win))
+        );
+        assert_eq!(
+            state.overview_item_at(label_cx, label_cy),
+            Some(OverviewItemId::Window(target_win))
+        );
+        assert_eq!(
+            state.overview_item_at(cell_cx, 10.0),
+            None,
+            "pointer over top status bar clip band must not hit scrolled overview cards"
+        );
+
+        // 3. Pointer hover updates `overview.hovered_item`.
+        state.handle_overview_pointer_motion(
+            Point::from((f64::from(cell_cx), f64::from(cell_cy))),
+            Point::from((0.0, 0.0)),
+            100,
+        );
+        assert_eq!(
+            state.core.overview().hovered_item,
+            Some(OverviewItemId::Window(target_win))
+        );
+
+        // 4. Filtered mouse wheel scroll pans `camera_x` horizontally (not `camera_y`).
+        state.dispatch(Action::OverviewSetFilter("e".to_owned()));
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+        let f_cam_x_before = state.core.overview().camera_x;
+        let f_cam_y_before = state.core.overview().camera_y;
+        state.handle_overview_scroll_axis(0.0, 30.0);
+        assert_eq!(state.core.overview().camera_y, f_cam_y_before);
+        assert!(
+            state.core.overview().camera_x > f_cam_x_before,
+            "filtered wheel must pan centered single row horizontally"
+        );
+        state.dispatch(Action::OverviewFilterClear);
+        state.dispatch(Action::OverviewJumpSection(1));
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+
+        // 5. Shift+Left-Click pulls `ws2_wins[0]` from WS 2 into origin WS 1 and closes overview.
+        let (sx2, sy2) = state.reconciler.overview_scroll_offset();
+        let pull_card = state
+            .core
+            .overview()
+            .cards
+            .iter()
+            .find(|c| c.window_id() == Some(target_win))
+            .expect("ws2 card after jump")
+            .clone();
+        let pull_x = pull_card.cell_rect.x - sx2 + pull_card.cell_rect.width * 0.5;
+        let pull_y = pull_card.cell_rect.y - sy2 + pull_card.cell_rect.height * 0.5;
+        state.pointer_location = Point::from((f64::from(pull_x), f64::from(pull_y)));
+        state.modifiers.shift = true;
+        state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 200);
+        state.modifiers.shift = false;
+        assert!(!state.core.is_overview_active());
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(
+            state.core.window(target_win).expect("pulled win").workspace,
+            1
+        );
+        assert_eq!(state.core.focused_window(), Some(target_win));
+
+        // 6. Re-open overview and left-click empty backdrop -> cancels back to origin.
+        state.dispatch(Action::OpenOverview);
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+        state.pointer_location = Point::from((4.0, 40.0));
+        state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 300);
+        assert!(!state.core.is_overview_active());
+        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(state.core.focused_window(), Some(target_win));
+    }
+
+    #[test]
+    fn overview_item_at_rejects_points_outside_focused_output_on_adjacent_monitors() {
+        use kylver_core::OutputCoreState;
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-overview-bounds-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // Add an adjacent monitor to the right (x = 1280..2560) and one below (y = 720..1440).
+        state.dispatch(Action::OutputAdded(OutputCoreState {
+            id: OutputId(2),
+            name: "DP-RIGHT".to_owned(),
+            logical_rect: Rect::new(1280.0, 0.0, 1280.0, 720.0),
+            scale_120: 120,
+            transform: 0,
+            insets: OutputInsets::default(),
+            active_workspace: 2,
+            prev_workspace: 2,
+            mirror_of: None,
+            enabled: true,
+        }));
+        state.dispatch(Action::OutputAdded(OutputCoreState {
+            id: OutputId(3),
+            name: "DP-BELOW".to_owned(),
+            logical_rect: Rect::new(0.0, 720.0, 1280.0, 720.0),
+            scale_120: 120,
+            transform: 0,
+            insets: OutputInsets::default(),
+            active_workspace: 3,
+            prev_workspace: 3,
+            mirror_of: None,
+            enabled: true,
+        }));
+        state.dispatch(Action::FocusOutput {
+            id: OutputId::DEFAULT,
+        });
+
+        // Populate enough windows on WS 1 (3 rows) that cards overflow vertically below y=720
+        // and horizontally beyond x=1280 when filtered.
+        for i in 0..12 {
+            let id = state.core.allocate_window_id();
+            state.dispatch(Action::WindowAdded { id });
+            state.dispatch(Action::WindowMetadataChanged {
+                id,
+                app_id: "foot".to_owned(),
+                title: format!("Terminal {i}"),
+            });
+        }
+        state.dispatch(Action::OpenOverview);
+        state.dispatch(Action::OverviewSelectIndex(0));
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+
+        // Find a card whose scrolled rect extends beyond the focused output's bottom edge (y >= 720).
+        let (sx, sy) = state.reconciler.overview_scroll_offset();
+        let below_card = state
+            .core
+            .overview()
+            .cards
+            .iter()
+            .find(|c| c.cell_rect.y - sy + c.cell_rect.height * 0.5 >= 720.0)
+            .expect("expected card scrolled past focused output bottom edge");
+        let below_x = below_card.cell_rect.x - sx + below_card.cell_rect.width * 0.5;
+        let below_y = below_card.cell_rect.y - sy + below_card.cell_rect.height * 0.5;
+        assert!(below_y >= 720.0);
+        assert_eq!(
+            state.overview_item_at(below_x, below_y),
+            None,
+            "click on monitor below focused output must NOT hit clipped-off overview card"
+        );
+
+        // Filter to a single horizontal row overflowing beyond x >= 1280 on the right monitor.
+        state.dispatch(Action::OverviewSetFilter("terminal".to_owned()));
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 0.016, false);
+        let (fsx, fsy) = state.reconciler.overview_scroll_offset();
+        let right_card = state
+            .core
+            .overview()
+            .cards
+            .iter()
+            .find(|c| c.cell_rect.x - fsx + c.cell_rect.width * 0.5 >= 1280.0)
+            .expect("expected filtered card overflowing past focused output right edge");
+        let right_x = right_card.cell_rect.x - fsx + right_card.cell_rect.width * 0.5;
+        let right_y = right_card.cell_rect.y - fsy + right_card.cell_rect.height * 0.5;
+        assert!(right_x >= 1280.0);
+        assert_eq!(
+            state.overview_item_at(right_x, right_y),
+            None,
+            "click on monitor right of focused output must NOT hit clipped-off filtered card"
+        );
+        // Also reject coordinates left of focused output.
+        assert_eq!(state.overview_item_at(-10.0, 360.0), None);
     }
 
     #[test]

@@ -1342,8 +1342,6 @@ mod tests {
         const EV_S: u32 = 31;
         const EV_D: u32 = 32;
         const EV_H: u32 = 35;
-        const EV_J: u32 = 36;
-        const EV_K: u32 = 37;
         const EV_L: u32 = 38;
         const EV_Z: u32 = 44;
         const EV_C: u32 = 46;
@@ -1497,19 +1495,23 @@ mod tests {
         assert_eq!(state.core.overview().filter_query, "fi");
         assert_eq!(state.core.overview().items, vec![w_firefox]);
 
-        // Mod+2 switches to WS 2 while staying in overview (and clears active filter).
+        // Mod+2 switches to WS 2 while staying in overview (and clears active filter);
+        // Ctrl+J / Ctrl+K navigate 2D rows/sections cleanly inside global overview.
         press_mod(&mut state, EV_LEFTMETA, EV_2, 410);
         assert!(state.core.is_overview_active());
         assert_eq!(state.core.active_workspace(), 2);
         assert!(state.core.overview().filter_query.is_empty());
 
-        // Ctrl+K returns to WS 1, Ctrl+J goes to WS 2, Ctrl+K returns to WS 1.
-        press_mod(&mut state, EV_LEFTCTRL, EV_K, 420);
+        // Mod+1 returns to WS 1 while staying in overview.
+        press_mod(&mut state, EV_LEFTMETA, EV_1, 420);
         assert_eq!(state.core.active_workspace(), 1);
-        press_mod(&mut state, EV_LEFTCTRL, EV_J, 430);
-        assert_eq!(state.core.active_workspace(), 2);
-        press_mod(&mut state, EV_LEFTCTRL, EV_K, 440);
-        assert_eq!(state.core.active_workspace(), 1);
+
+        // Ctrl+H / Ctrl+L step selection horizontally across cards in global overview.
+        state.dispatch(Action::OverviewSelectWindow(w_firefox));
+        press_mod(&mut state, EV_LEFTCTRL, EV_L, 430);
+        assert_eq!(state.core.overview().selected, Some(w_code));
+        press_mod(&mut state, EV_LEFTCTRL, EV_H, 440);
+        assert_eq!(state.core.overview().selected, Some(w_firefox));
 
         // Type "code" and press Return -> closes overview and focuses `w_code`!
         for (idx, ev) in [EV_C, EV_O, EV_D, EV_E].into_iter().enumerate() {
@@ -1685,7 +1687,8 @@ mod tests {
         )
         .expect("init KylverState with kylver.scroll");
 
-        for i in 0..5 {
+        let mut ws1_wins = Vec::new();
+        for i in 0..3 {
             let id = state.core.allocate_window_id();
             state.dispatch(Action::WindowAdded { id });
             state.dispatch(Action::WindowMetadataChanged {
@@ -1693,14 +1696,30 @@ mod tests {
                 app_id: "foot".to_owned(),
                 title: format!("Term {i}"),
             });
+            ws1_wins.push(id);
         }
+        state.dispatch(Action::SwitchWorkspace(2));
+        let mut ws2_wins = Vec::new();
+        for i in 3..5 {
+            let id = state.core.allocate_window_id();
+            state.dispatch(Action::WindowAdded { id });
+            state.dispatch(Action::WindowMetadataChanged {
+                id,
+                app_id: "foot".to_owned(),
+                title: format!("Term {i}"),
+            });
+            ws2_wins.push(id);
+        }
+        state.dispatch(Action::SwitchWorkspace(1));
+
         state.dispatch(Action::OpenOverview);
-        state.dispatch(Action::OverviewSelectIndex(0));
-        assert_eq!(state.core.active_workspace(), 1);
+        state.dispatch(Action::OverviewSelectWindow(ws1_wins[0]));
+        assert_eq!(state.core.overview().selected, Some(ws1_wins[0]));
 
         // 1. Dominant vertical 3-finger swipe UP (`accum_dy < -40.0`) must NOT pan camera_x and
-        //    must switch to workspace 2 while staying in overview.
+        //    must jump selection to the next workspace section (WS 2) while staying in overview.
         let cam_before = state.core.overview().camera_x;
+        let cam_y_ws1 = state.core.overview().camera_y;
         state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeBegin {
             event: SwipeBegin {
                 fingers: 3,
@@ -1726,9 +1745,13 @@ mod tests {
             },
         });
         assert!(state.core.is_overview_active());
-        assert_eq!(state.core.active_workspace(), 2);
+        assert_eq!(state.core.overview().selected, Some(ws2_wins[0]));
+        assert!(
+            state.core.overview().camera_y > cam_y_ws1,
+            "jumping down to WS 2 section must advance overview camera_y"
+        );
 
-        // 2. Cancelled vertical 3-finger swipe must not change workspace.
+        // 2. Cancelled vertical 3-finger swipe must not change section selection.
         state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeBegin {
             event: SwipeBegin {
                 fingers: 3,
@@ -1748,9 +1771,9 @@ mod tests {
                 time: 140,
             },
         });
-        assert_eq!(state.core.active_workspace(), 2);
+        assert_eq!(state.core.overview().selected, Some(ws2_wins[0]));
 
-        // 3. Dominant vertical 3-finger swipe DOWN (`accum_dy > 40.0`) switches back to WS 1.
+        // 3. Dominant vertical 3-finger swipe DOWN (`accum_dy > 40.0`) jumps back to WS 1 section.
         state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeBegin {
             event: SwipeBegin {
                 fingers: 3,
@@ -1771,7 +1794,7 @@ mod tests {
             },
         });
         assert!(state.core.is_overview_active());
-        assert_eq!(state.core.active_workspace(), 1);
+        assert_eq!(state.core.overview().selected, Some(ws1_wins[0]));
 
         // 4. Dominant horizontal 3-finger swipe pans `camera_x` on an overflowing filtered row
         //    and does NOT switch workspace, even if the gesture later drifts vertically past 40px
@@ -1862,9 +1885,9 @@ mod tests {
         });
         assert!(state.core.is_overview_active());
         assert_eq!(
-            state.core.active_workspace(),
-            2,
-            "vertical swipe after sub-deadzone horizontal jitter must switch workspaces"
+            state.core.overview().selected,
+            Some(ws2_wins[0]),
+            "vertical swipe after sub-deadzone horizontal jitter must jump to the next section"
         );
     }
 

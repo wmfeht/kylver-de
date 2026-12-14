@@ -831,6 +831,7 @@ pub struct CompositorState {
     drop_preview: Option<Rect>,
     overview: OverviewState,
     overview_saved_decorations: BTreeMap<WindowId, DecorationStyle>,
+    overview_saved_poses: BTreeMap<WindowId, WindowPose>,
     app_catalog: Vec<AppCatalogEntry>,
     session_lock: SessionLockPhase,
     pre_lock_focus: Option<WindowId>,
@@ -874,6 +875,7 @@ impl CompositorState {
             drop_preview: None,
             overview: OverviewState::default(),
             overview_saved_decorations: BTreeMap::new(),
+            overview_saved_poses: BTreeMap::new(),
             app_catalog: Vec::new(),
             session_lock: SessionLockPhase::Unlocked,
             pre_lock_focus: None,
@@ -1081,10 +1083,18 @@ impl CompositorState {
         &self.app_catalog
     }
 
-    /// Returns `true` when the global `Mod+O` horizontal overview mode is active.
+    /// Returns `true` when the global `Mod+O` overview mode is active.
     #[must_use]
     pub const fn is_overview_active(&self) -> bool {
         self.overview.active
+    }
+
+    /// Returns the preserved pre-overview desktop [`WindowPose`] for `id` while overview mode is
+    /// active (used by non-focused outputs and isolated window captures so they keep rendering at
+    /// their normal desktop geometry instead of the focused output's overview grid coordinates).
+    #[must_use]
+    pub fn pre_overview_pose(&self, id: WindowId) -> Option<&WindowPose> {
+        self.overview_saved_poses.get(&id)
     }
 
     /// Returns the active layout plugin ID for workspace `ws`.
@@ -2575,6 +2585,7 @@ pub fn reduce_with_layout(
                 state.last_tiled_focus.retain(|_, w| *w != id);
                 state.last_floating_focus.retain(|_, w| *w != id);
                 state.overview_saved_decorations.remove(&id);
+                state.overview_saved_poses.remove(&id);
                 if state.pre_lock_focus == Some(id) {
                     state.pre_lock_focus = None;
                 }
@@ -5108,6 +5119,7 @@ fn open_overview_internal(
     state.snap_tiled_springs = false;
     state.drop_preview = None;
     state.overview_saved_decorations.clear();
+    state.overview_saved_poses.clear();
     state.overview.active = true;
     state.overview.workspace = ws;
     state.overview.origin_output = state.focused_output;
@@ -5139,6 +5151,11 @@ fn open_overview_internal(
 }
 
 fn restore_overview_saved_decorations(state: &mut CompositorState) {
+    for (id, saved_pose) in std::mem::take(&mut state.overview_saved_poses) {
+        if let Some(win) = state.windows.get_mut(&id) {
+            win.desired_pose = saved_pose;
+        }
+    }
     for (id, decorations) in std::mem::take(&mut state.overview_saved_decorations) {
         if let Some(win) = state.windows.get_mut(&id) {
             win.desired_pose.decorations = decorations;
@@ -5881,6 +5898,10 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
             pose.rect.y += ov_origin_y;
             if let Some(win) = state.windows.get_mut(&id) {
                 state
+                    .overview_saved_poses
+                    .entry(id)
+                    .or_insert_with(|| win.desired_pose.clone());
+                state
                     .overview_saved_decorations
                     .entry(id)
                     .or_insert(win.desired_pose.decorations);
@@ -5895,6 +5916,10 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
                 continue;
             }
             if let Some(win) = state.windows.get_mut(&id) {
+                state
+                    .overview_saved_poses
+                    .entry(id)
+                    .or_insert_with(|| win.desired_pose.clone());
                 let (orig_w, orig_h) = sizes.get(&id).copied().unwrap_or((
                     win.desired_pose.rect.width.max(1.0),
                     win.desired_pose.rect.height.max(1.0),

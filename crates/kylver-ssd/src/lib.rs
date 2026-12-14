@@ -23,7 +23,9 @@ pub mod animator;
 pub mod compiler;
 pub mod hit_test;
 pub mod label;
+pub mod overview_card;
 pub mod overview_filter;
+pub mod overview_section;
 pub mod policy;
 pub mod renderer;
 pub mod resolve;
@@ -57,12 +59,24 @@ pub use label::{
     MAX_LABEL_WIDTH, MIN_LABEL_HEIGHT, MIN_LABEL_WIDTH, WindowLabelSpec, label_cache_key,
     normalize_label_height, quantize_label_width,
 };
+pub use overview_card::{
+    CompiledOverviewCardFrame, DEFAULT_OVERVIEW_CARD_SIZE, MAX_OVERVIEW_CARD_SIZE,
+    MIN_OVERVIEW_CARD_SIZE, OverviewCardFrameSpec, normalize_card_frame_size,
+    overview_card_frame_cache_key,
+};
 pub use overview_filter::{
     CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_EMPTY_STATE_MAX_WIDTH,
     OVERVIEW_EMPTY_STATE_MIN_WIDTH, OVERVIEW_FILTER_BAR_HEIGHT, OVERVIEW_FILTER_BAR_MAX_WIDTH,
     OVERVIEW_FILTER_BAR_MIN_WIDTH, OVERVIEW_HUD_WIDTH_BUCKET_PX, OverviewEmptyStateSpec,
     OverviewFilterBarSpec, overview_empty_state_cache_key, overview_filter_bar_cache_key,
     quantize_empty_state_width, quantize_filter_bar_width,
+};
+pub use overview_section::{
+    CompiledOverviewSectionHeader, OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
+    OVERVIEW_EMPTY_WORKSPACE_HINT_TEXT, OVERVIEW_SECTION_HEADER_HEIGHT, OVERVIEW_SECTION_MAX_WIDTH,
+    OVERVIEW_SECTION_MIN_WIDTH, OVERVIEW_SECTION_WIDTH_BUCKET_PX, OverviewSectionHeaderSpec,
+    overview_empty_workspace_hint_cache_key, overview_section_header_cache_key,
+    quantize_section_header_width,
 };
 pub use resolve::{
     BleedInsets, ResolvedBorderLayer, ResolvedBorderPaint, ResolvedDecoration, ResolvedGlowLayer,
@@ -261,6 +275,48 @@ impl SsdEngine {
         self.sync_theme(tokens, theme_revision);
         self.label_compiler
             .compile_overview_empty_state(spec, &self.look, theme_revision)
+    }
+
+    /// Compiles an overview section divider header (`WORKSPACE 1`, `WORKSPACE 2 · DP-2`, `STASH`)
+    /// into Rune GPU instances backed by this engine's shared CPU-rasterized glyph [`Atlas`].
+    #[must_use]
+    pub fn compile_overview_section_header(
+        &mut self,
+        spec: &OverviewSectionHeaderSpec,
+        tokens: &SemanticTokens,
+        theme_revision: u64,
+    ) -> CompiledOverviewSectionHeader {
+        self.sync_theme(tokens, theme_revision);
+        self.label_compiler
+            .compile_overview_section_header(spec, &self.look, theme_revision)
+    }
+
+    /// Compiles the compact inline empty-workspace hint strip rendered beneath an empty active
+    /// workspace section into Rune GPU instances backed by this engine's shared glyph [`Atlas`].
+    #[must_use]
+    pub fn compile_overview_empty_workspace_hint(
+        &mut self,
+        width: u32,
+        tokens: &SemanticTokens,
+        theme_revision: u64,
+    ) -> CompiledOverviewSectionHeader {
+        self.sync_theme(tokens, theme_revision);
+        self.label_compiler
+            .compile_overview_empty_workspace_hint(width, &self.look, theme_revision)
+    }
+
+    /// Compiles a uniform square overview card frame variant into Rune GPU instances backed by
+    /// this engine's shared CPU-rasterized glyph [`Atlas`].
+    #[must_use]
+    pub fn compile_overview_card_frame(
+        &mut self,
+        spec: &OverviewCardFrameSpec,
+        tokens: &SemanticTokens,
+        theme_revision: u64,
+    ) -> CompiledOverviewCardFrame {
+        self.sync_theme(tokens, theme_revision);
+        self.label_compiler
+            .compile_overview_card_frame(spec, &self.look, theme_revision)
     }
 
     /// Returns a shared reference to the engine's CPU-rasterized Rune glyph and SVG icon [`Atlas`]
@@ -498,6 +554,8 @@ mod tests {
             title: "kylver-de — crates/kylver-ssd/src/label.rs".to_owned(),
             app_id: "com.mitchellh.ghostty".to_owned(),
             badge: Some("Tab 2/3".to_owned()),
+            origin_badge: None,
+            stash_status: None,
             max_width: 263,
             height: DEFAULT_LABEL_HEIGHT,
             selected: false,
@@ -708,6 +766,8 @@ mod tests {
                 title: String::new(),
                 app_id: String::new(),
                 badge: None,
+                origin_badge: None,
+                stash_status: None,
                 max_width: 240,
                 height: DEFAULT_LABEL_HEIGHT,
                 selected: false,
@@ -728,6 +788,8 @@ mod tests {
                 title: String::new(),
                 app_id: "foot".to_owned(),
                 badge: None,
+                origin_badge: None,
+                stash_status: None,
                 max_width: 240,
                 height: DEFAULT_LABEL_HEIGHT,
                 selected: false,
@@ -742,6 +804,8 @@ mod tests {
                 title: "bash — ~/projects/kylver".to_owned(),
                 app_id: "foot".to_owned(),
                 badge: None,
+                origin_badge: None,
+                stash_status: None,
                 max_width: 240,
                 height: DEFAULT_LABEL_HEIGHT,
                 selected: false,
@@ -756,6 +820,8 @@ mod tests {
                 title: "Foot".to_owned(),
                 app_id: "foot".to_owned(),
                 badge: None,
+                origin_badge: None,
+                stash_status: None,
                 max_width: 240,
                 height: DEFAULT_LABEL_HEIGHT,
                 selected: false,
@@ -783,6 +849,8 @@ mod tests {
                 title: "Very Long Window Title That Should Ellipsize Cleanly Inside Compact Overview Pill Without Overflowing Right Edge".to_owned(),
                 app_id: "org.mozilla.firefox.developer.edition.extra.long.identifier".to_owned(),
                 badge: Some("Tab 3/5".to_owned()),
+                origin_badge: None,
+                stash_status: None,
                 max_width: 168,
                 height: DEFAULT_LABEL_HEIGHT,
                 selected: true,
@@ -824,6 +892,8 @@ mod tests {
                     title: format!("Window #{i}"),
                     app_id: "com.example.app".to_owned(),
                     badge: None,
+                    origin_badge: None,
+                    stash_status: None,
                     max_width: 240,
                     height: DEFAULT_LABEL_HEIGHT,
                     selected: false,
@@ -848,6 +918,8 @@ mod tests {
                 title: "Window #0".to_owned(),
                 app_id: "com.example.app".to_owned(),
                 badge: None,
+                origin_badge: None,
+                stash_status: None,
                 max_width: 240,
                 height: DEFAULT_LABEL_HEIGHT,
                 selected: false,
@@ -1046,6 +1118,7 @@ mod tests {
             query: "fire".to_owned(),
             matched_count: 2,
             total_count: 7,
+            ghost_count: 0,
             workspace: 1,
             max_width: 405, // quantizes to 400
         };
@@ -1144,6 +1217,7 @@ mod tests {
                 .to_owned(),
             matched_count: 1,
             total_count: 42,
+            ghost_count: 0,
             workspace: 1,
             max_width: OVERVIEW_FILTER_BAR_MIN_WIDTH,
         };
@@ -1203,6 +1277,7 @@ mod tests {
                     query: format!("q{i}"),
                     matched_count: 1,
                     total_count: 5,
+                    ghost_count: 0,
                     workspace: 1,
                     max_width: 400,
                 },
@@ -1322,6 +1397,7 @@ mod tests {
                 query: String::new(),
                 matched_count: 0,
                 total_count: 0,
+                ghost_count: 0,
                 workspace: 3,
                 max_width: 350,
             },
@@ -1917,5 +1993,386 @@ mod tests {
         let live: HashSet<WindowId> = [win].into_iter().collect();
         engine.prune_closed(&live);
         assert!(!engine.is_animating());
+    }
+
+    #[test]
+    fn overview_section_header_and_empty_hint_compile_cache_quantize_and_invalidate() {
+        let tokens = SemanticTokens::dark_default();
+        let look = KylverLook::from_tokens(&tokens);
+        let mut engine = SsdEngine::new(&tokens, 1);
+
+        let atlas_ptr = std::ptr::from_ref(engine.glyph_atlas());
+        let base_spec = OverviewSectionHeaderSpec {
+            label: "WORKSPACE 1 · DP-1".to_owned(),
+            badge: Some("ACTIVE".to_owned()),
+            width: 811, // quantizes to 800
+            accent: true,
+            is_empty_placeholder: false,
+        };
+
+        let first = engine.compile_overview_section_header(&base_spec, &tokens, 1);
+        assert!(!first.instances.is_empty());
+        assert_eq!(first.width, 800);
+        assert_eq!(first.width, quantize_section_header_width(811));
+        assert_eq!(first.height, OVERVIEW_SECTION_HEADER_HEIGHT);
+        assert_eq!(
+            first.cache_key,
+            overview_section_header_cache_key(&base_spec, 1)
+        );
+        assert_eq!(std::ptr::from_ref(engine.glyph_atlas()), atlas_ptr);
+        assert!(engine.glyph_atlas().rasterized() > 0);
+
+        // Must emit a 1px horizontal hairline rule stretching toward the right edge.
+        assert!(
+            first.instances.iter().any(|inst| {
+                inst.params[1] == KIND_RECT
+                    && (inst.rect[3] - 1.0).abs() < 0.25
+                    && inst.rect[2] > 100.0
+            }),
+            "section header must emit a 1px trailing horizontal hairline rule"
+        );
+
+        // Width jitter within the same 16px bucket hits the compiled cache with 0 extra entries.
+        let mut jittered = base_spec.clone();
+        jittered.width = 815; // still quantizes to 800
+        let second = engine.compile_overview_section_header(&jittered, &tokens, 1);
+        assert_eq!(second.cache_key, first.cache_key);
+        assert_eq!(second.width, first.width);
+        assert_eq!(engine.label_compiler.section_cache_len(), 1);
+
+        // Non-accent variant produces distinct key and omits accent label tint.
+        let mut muted_spec = base_spec.clone();
+        muted_spec.accent = false;
+        muted_spec.badge = None;
+        let muted = engine.compile_overview_section_header(&muted_spec, &tokens, 1);
+        assert_ne!(muted.cache_key, first.cache_key);
+        let accent_rgba = look.text_accent.premul_srgb(1.0);
+        let has_accent = |instances: &[rune::render::Instance]| {
+            instances.iter().any(|inst| {
+                (inst.fill[0] - accent_rgba[0]).abs() < 1e-3
+                    && (inst.fill[1] - accent_rgba[1]).abs() < 1e-3
+                    && (inst.fill[2] - accent_rgba[2]).abs() < 1e-3
+            })
+        };
+        assert!(has_accent(&first.instances));
+        assert!(!has_accent(&muted.instances));
+
+        // Theme revision bump invalidates cache key and clears stale cache entries.
+        let rev2 = engine.compile_overview_section_header(&base_spec, &tokens, 2);
+        assert_ne!(rev2.cache_key, first.cache_key);
+
+        // Inline empty-workspace hint compiles cleanly on the shared atlas with distinct domain key.
+        let hint = engine.compile_overview_empty_workspace_hint(811, &tokens, 2);
+        assert!(!hint.instances.is_empty());
+        assert_eq!(hint.width, 800);
+        assert_eq!(hint.height, OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT);
+        assert_eq!(
+            hint.cache_key,
+            overview_empty_workspace_hint_cache_key(811, 2)
+        );
+        assert_ne!(hint.cache_key, rev2.cache_key);
+
+        // Width clamp bounds.
+        assert_eq!(
+            quantize_section_header_width(40),
+            OVERVIEW_SECTION_MIN_WIDTH
+        );
+        assert_eq!(
+            quantize_section_header_width(4000),
+            OVERVIEW_SECTION_MAX_WIDTH
+        );
+    }
+
+    #[test]
+    fn overview_card_frame_shares_cache_key_across_cards_and_renders_stash_badges() {
+        use kylver_core::StashSuspendState;
+
+        let tokens = SemanticTokens::dark_default();
+        let mut engine = SsdEngine::new(&tokens, 1);
+
+        let normal = OverviewCardFrameSpec {
+            cell_size: 260,
+            selected: false,
+            hovered: false,
+            stashed: false,
+            suspend_state: StashSuspendState::Active,
+        };
+        let c1 = engine.compile_overview_card_frame(&normal, &tokens, 1);
+        assert_eq!(c1.width, 260);
+        assert_eq!(c1.height, 260);
+        assert!(!c1.instances.is_empty());
+        assert_eq!(c1.cache_key, overview_card_frame_cache_key(&normal, 1));
+
+        // Identical visual variant (even with a different suspend_state when `!stashed`) shares
+        // ONE compiled surface and hits cache cleanly.
+        let normal_dup = OverviewCardFrameSpec {
+            suspend_state: StashSuspendState::ProcessFrozen,
+            ..normal
+        };
+        let c1_dup = engine.compile_overview_card_frame(&normal_dup, &tokens, 1);
+        assert_eq!(c1_dup.cache_key, c1.cache_key);
+        assert_eq!(engine.label_compiler.card_frame_cache_len(), 1);
+
+        // Selected and hovered variants produce distinct keys.
+        let selected = OverviewCardFrameSpec {
+            selected: true,
+            ..normal
+        };
+        let hovered = OverviewCardFrameSpec {
+            hovered: true,
+            ..normal
+        };
+        let c_sel = engine.compile_overview_card_frame(&selected, &tokens, 1);
+        let c_hov = engine.compile_overview_card_frame(&hovered, &tokens, 1);
+        assert_ne!(c_sel.cache_key, c1.cache_key);
+        assert_ne!(c_hov.cache_key, c1.cache_key);
+        assert_ne!(c_sel.cache_key, c_hov.cache_key);
+
+        // Stashed variants emit subtle bottom accent bars with distinct cache keys for Frozen vs
+        // Suspended vs Active (while unoccluded text status badges render in the label pill).
+        let frozen = OverviewCardFrameSpec {
+            stashed: true,
+            suspend_state: StashSuspendState::ProcessFrozen,
+            ..normal
+        };
+        let suspended = OverviewCardFrameSpec {
+            stashed: true,
+            suspend_state: StashSuspendState::WaylandSuspended,
+            ..normal
+        };
+        let exempt = OverviewCardFrameSpec {
+            stashed: true,
+            suspend_state: StashSuspendState::StashedExempt,
+            ..normal
+        };
+        let c_frozen = engine.compile_overview_card_frame(&frozen, &tokens, 1);
+        let c_suspended = engine.compile_overview_card_frame(&suspended, &tokens, 1);
+        let c_exempt = engine.compile_overview_card_frame(&exempt, &tokens, 1);
+
+        assert!(c_frozen.instances.len() > c1.instances.len());
+        assert!(c_suspended.instances.len() > c1.instances.len());
+        assert!(c_exempt.instances.len() > c1.instances.len());
+        assert_ne!(c_frozen.cache_key, c_suspended.cache_key);
+        assert_ne!(c_frozen.cache_key, c_exempt.cache_key);
+        assert_ne!(c_suspended.cache_key, c_exempt.cache_key);
+
+        // Theme revision invalidates cache key.
+        let rev2 = engine.compile_overview_card_frame(&normal, &tokens, 2);
+        assert_ne!(rev2.cache_key, c1.cache_key);
+
+        // Size clamp bounds.
+        assert_eq!(normalize_card_frame_size(0), DEFAULT_OVERVIEW_CARD_SIZE);
+        assert_eq!(normalize_card_frame_size(50), MIN_OVERVIEW_CARD_SIZE);
+        assert_eq!(normalize_card_frame_size(999), MAX_OVERVIEW_CARD_SIZE);
+    }
+
+    #[test]
+    fn overview_filter_bar_ghost_launch_badge_and_label_origin_badge_compile_cleanly() {
+        use kylver_core::StashSuspendState;
+
+        let tokens = SemanticTokens::dark_default();
+        let look = KylverLook::from_tokens(&tokens);
+        let mut engine = SsdEngine::new(&tokens, 1);
+
+        // Filter bar with > 0 ghost apps uses accent styling ("Launch · N") both when 0 windows
+        // matched AND when weak window matches coexist (matched_count > 0 && ghost_count > 0).
+        let ghost_only_bar = engine.compile_overview_filter_bar(
+            &OverviewFilterBarSpec {
+                query: "gimp".to_owned(),
+                matched_count: 0,
+                total_count: 5,
+                ghost_count: 2,
+                workspace: 1,
+                max_width: 400,
+            },
+            &tokens,
+            1,
+        );
+        let ghost_with_weak_matches_bar = engine.compile_overview_filter_bar(
+            &OverviewFilterBarSpec {
+                query: "gimp".to_owned(),
+                matched_count: 2,
+                total_count: 5,
+                ghost_count: 2,
+                workspace: 1,
+                max_width: 400,
+            },
+            &tokens,
+            1,
+        );
+        let normal_match_bar = engine.compile_overview_filter_bar(
+            &OverviewFilterBarSpec {
+                query: "gimp".to_owned(),
+                matched_count: 2,
+                total_count: 5,
+                ghost_count: 0,
+                workspace: 1,
+                max_width: 400,
+            },
+            &tokens,
+            1,
+        );
+        let zero_bar = engine.compile_overview_filter_bar(
+            &OverviewFilterBarSpec {
+                query: "gimp".to_owned(),
+                matched_count: 0,
+                total_count: 5,
+                ghost_count: 0,
+                workspace: 1,
+                max_width: 400,
+            },
+            &tokens,
+            1,
+        );
+        assert_ne!(ghost_only_bar.cache_key, zero_bar.cache_key);
+        assert_ne!(
+            ghost_with_weak_matches_bar.cache_key,
+            normal_match_bar.cache_key
+        );
+
+        let danger_rgba = look.text_danger.premul_srgb(1.0);
+        let accent_fill_rgba = look.kit.alpha(look.accent, 0.18).premul_srgb(1.0);
+        let has_color = |instances: &[rune::render::Instance], rgba: [f32; 4]| {
+            instances.iter().any(|inst| {
+                (inst.fill[0] - rgba[0]).abs() < 1e-3
+                    && (inst.fill[1] - rgba[1]).abs() < 1e-3
+                    && (inst.fill[2] - rgba[2]).abs() < 1e-3
+                    && (inst.fill[3] - rgba[3]).abs() < 1e-3
+            })
+        };
+        assert!(has_color(&zero_bar.instances, danger_rgba));
+        assert!(
+            !has_color(&ghost_only_bar.instances, danger_rgba)
+                && has_color(&ghost_only_bar.instances, accent_fill_rgba),
+            "ghost-only filter bar must render accent Launch badge"
+        );
+        assert!(
+            !has_color(&ghost_with_weak_matches_bar.instances, danger_rgba)
+                && has_color(&ghost_with_weak_matches_bar.instances, accent_fill_rgba),
+            "ghost + weak window matches (matched_count > 0 && ghost_count > 0) must still render accent Launch badge"
+        );
+        assert!(
+            !has_color(&normal_match_bar.instances, accent_fill_rgba),
+            "normal match bar without ghosts must not use Launch accent pill fill"
+        );
+
+        // WindowLabelSpec::origin_badge and stash_status invalidate cache keys, rasterize cleanly
+        // into the shared atlas, and clip strictly inside narrow 160px cells.
+        let plain_label = engine.compile_window_label(
+            &WindowLabelSpec {
+                window_id: WindowId(7),
+                title: "Firefox".to_owned(),
+                app_id: "firefox".to_owned(),
+                badge: None,
+                origin_badge: None,
+                stash_status: None,
+                max_width: 260,
+                height: DEFAULT_LABEL_HEIGHT,
+                selected: false,
+                hovered: false,
+            },
+            &tokens,
+            1,
+        );
+        let tagged_label = engine.compile_window_label(
+            &WindowLabelSpec {
+                window_id: WindowId(7),
+                title: "Firefox".to_owned(),
+                app_id: "firefox".to_owned(),
+                badge: None,
+                origin_badge: Some("WS 2 · DP-2".to_owned()),
+                stash_status: None,
+                max_width: 260,
+                height: DEFAULT_LABEL_HEIGHT,
+                selected: false,
+                hovered: false,
+            },
+            &tokens,
+            1,
+        );
+        let rasterized_before_stash = engine.glyph_atlas().rasterized();
+        let frozen_label = engine.compile_window_label(
+            &WindowLabelSpec {
+                window_id: WindowId(7),
+                title: "Very Long Document Window Title Inside Narrow Card".to_owned(),
+                app_id: "org.mozilla.firefox".to_owned(),
+                badge: Some("Float".to_owned()),
+                origin_badge: Some("STASH".to_owned()),
+                stash_status: Some(StashSuspendState::ProcessFrozen),
+                max_width: 160,
+                height: DEFAULT_LABEL_HEIGHT,
+                selected: false,
+                hovered: false,
+            },
+            &tokens,
+            1,
+        );
+        let suspended_label = engine.compile_window_label(
+            &WindowLabelSpec {
+                window_id: WindowId(7),
+                title: "Very Long Document Window Title Inside Narrow Card".to_owned(),
+                app_id: "org.mozilla.firefox".to_owned(),
+                badge: Some("Float".to_owned()),
+                origin_badge: Some("STASH".to_owned()),
+                stash_status: Some(StashSuspendState::WaylandSuspended),
+                max_width: 160,
+                height: DEFAULT_LABEL_HEIGHT,
+                selected: false,
+                hovered: false,
+            },
+            &tokens,
+            1,
+        );
+        let active_stash_label = engine.compile_window_label(
+            &WindowLabelSpec {
+                window_id: WindowId(7),
+                title: "Very Long Document Window Title Inside Narrow Card".to_owned(),
+                app_id: "org.mozilla.firefox".to_owned(),
+                badge: Some("Float".to_owned()),
+                origin_badge: Some("STASH".to_owned()),
+                stash_status: Some(StashSuspendState::StashedExempt),
+                max_width: 160,
+                height: DEFAULT_LABEL_HEIGHT,
+                selected: false,
+                hovered: false,
+            },
+            &tokens,
+            1,
+        );
+        assert_ne!(tagged_label.cache_key, plain_label.cache_key);
+        assert_ne!(frozen_label.cache_key, suspended_label.cache_key);
+        assert_ne!(frozen_label.cache_key, active_stash_label.cache_key);
+        assert_ne!(suspended_label.cache_key, active_stash_label.cache_key);
+        assert!(
+            tagged_label.instances.len() > plain_label.instances.len(),
+            "origin_badge must emit additional Rune instances in the subtitle row"
+        );
+        assert!(
+            engine.glyph_atlas().rasterized() > rasterized_before_stash,
+            "label stash_status chips must rasterize glyphs and icons into the shared atlas"
+        );
+        // Every instance in the narrow 160px pill must stay clipped within pill bounds.
+        let max_x = frozen_label.width as f32 + 1.0;
+        let max_y = frozen_label.height as f32 + 1.0;
+        for inst in &frozen_label.instances {
+            let eff_right = if inst.clip[2] < 1e8 {
+                (inst.rect[0] + inst.rect[2]).min(inst.clip[2])
+            } else {
+                inst.rect[0] + inst.rect[2]
+            };
+            let eff_bottom = if inst.clip[3] < 1e8 {
+                (inst.rect[1] + inst.rect[3]).min(inst.clip[3])
+            } else {
+                inst.rect[1] + inst.rect[3]
+            };
+            assert!(
+                eff_right <= max_x && eff_bottom <= max_y,
+                "narrow 160px label with origin_badge + stash_status escaped pill bounds ({}x{}): rect={:?} clip={:?}",
+                frozen_label.width,
+                frozen_label.height,
+                inst.rect,
+                inst.clip
+            );
+        }
     }
 }
