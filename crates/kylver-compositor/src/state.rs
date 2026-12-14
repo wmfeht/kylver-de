@@ -74,7 +74,7 @@ use smithay::{
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{
-            FilterResult, KeyboardHandle, KeyboardTarget, Keysym, KeysymHandle, Layout,
+            FilterResult, KeyboardHandle, KeyboardTarget, Keysym, KeysymHandle, Layout, LedState,
             ModifiersState, XkbConfig, xkb,
         },
         pointer::{
@@ -759,6 +759,11 @@ pub struct KylverState {
     /// Latest XKB locked modifier flags (`Caps Lock`, `Num Lock`) mirrored into
     /// [`CompositorSnapshot::keyboard_locks`].
     pub keyboard_locks: KeyboardLockState,
+    /// Latest XKB keyboard LED state (`Caps Lock`, `Num Lock`, `Scroll Lock`) reported by Smithay.
+    led_state: LedState,
+    /// Pending XKB keyboard LED state update awaiting application to physical `libinput`
+    /// keyboard devices on the DRM backend.
+    pending_led_state: Option<LedState>,
     /// Active compositor-side key-repeat timer for a held repeatable hardware/compositor shortcut.
     active_key_repeat: Option<ActiveKeyRepeat>,
     /// Hardware keycodes whose `KeyState::Pressed` event was intercepted by the compositor
@@ -1272,6 +1277,7 @@ impl KylverState {
         };
         let xkb_runtime = XkbRuntimeState::from_keyboard_handle(&keyboard, effective_kb_cfg);
         let last_applied_keyboard = xkb_runtime.config().clone();
+        let initial_led_state = keyboard.led_state();
         let pointer = seat.add_pointer();
         let touch = seat.add_touch();
 
@@ -1422,6 +1428,8 @@ impl KylverState {
             last_output_refresh_mhz: 60_000,
             modifiers: ModifiersState::default(),
             keyboard_locks: KeyboardLockState::default(),
+            led_state: initial_led_state,
+            pending_led_state: None,
             active_key_repeat: None,
             suppressed_keys: HashSet::new(),
             display_handle,
@@ -2412,6 +2420,38 @@ impl KylverState {
     #[must_use]
     pub fn take_pending_device_reconfig(&mut self) -> bool {
         std::mem::take(&mut self.pending_device_reconfig)
+    }
+
+    /// Returns the latest XKB keyboard LED state reported by Smithay.
+    #[must_use]
+    pub const fn current_led_state(&self) -> LedState {
+        self.led_state
+    }
+
+    /// Consumes and returns any pending XKB keyboard LED state update awaiting application to
+    /// physical `libinput` keyboard devices on the DRM backend.
+    #[must_use]
+    pub fn take_pending_led_state(&mut self) -> Option<LedState> {
+        self.pending_led_state.take()
+    }
+
+    /// Records an updated XKB [`LedState`] and marks it pending for hardware keyboard LED sync.
+    pub(crate) fn record_led_state(&mut self, led_state: LedState) {
+        self.led_state = led_state;
+        self.pending_led_state = Some(led_state);
+    }
+
+    /// Reconciles cached LED state against Smithay's [`KeyboardHandle::led_state`], queueing a
+    /// pending LED sync whenever the state changed outside [`SeatHandler::led_state_changed`]
+    /// (for example via [`KeyboardHandle::set_modifier_state`]).
+    pub fn sync_led_state_from_keyboard(&mut self) -> bool {
+        let current = self.keyboard.led_state();
+        if current != self.led_state {
+            self.record_led_state(current);
+            true
+        } else {
+            false
+        }
     }
 
     /// Replaces the cached connected input device summaries (and derives `device_mapped_outputs`
@@ -10432,6 +10472,10 @@ impl SeatHandler for KylverState {
         self.set_cursor_status(image);
         self.sync_image_copy_cursors();
         self.needs_redraw = true;
+    }
+
+    fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: LedState) {
+        self.record_led_state(led_state);
     }
 }
 
@@ -20011,5 +20055,120 @@ mod tests {
             Some(win_b),
             "sync_pointer_focus_if_changed must NOT steal keyboard focus via focus-follows-mouse"
         );
+    }
+
+    #[test]
+    fn seat_handler_led_state_changed_tracks_caps_num_scroll_lock_and_keymap_reload() {
+        // XKB keycodes = Linux evdev code + 8.
+        const KEY_CAPSLOCK: u32 = 58 + 8;
+        const KEY_NUMLOCK: u32 = 69 + 8;
+        const KEY_SCROLLLOCK: u32 = 70 + 8;
+
+        let display: smithay::reexports::wayland_server::Display<KylverState> =
+            smithay::reexports::wayland_server::Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-led-state-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+
+        // Startup state has no active lock LEDs and no pending update yet.
+        assert_eq!(state.take_pending_led_state(), None);
+        assert!(!state.current_led_state().caps.unwrap_or(false));
+        assert!(!state.current_led_state().num.unwrap_or(false));
+        assert!(!state.current_led_state().scroll.unwrap_or(false));
+
+        // 1. Toggle Caps Lock ON through handle_key_event -> SeatHandler::led_state_changed fires.
+        state.handle_key_event(Keycode::new(KEY_CAPSLOCK), KeyState::Pressed, 10);
+        state.handle_key_event(Keycode::new(KEY_CAPSLOCK), KeyState::Released, 11);
+        let pending_caps = state
+            .take_pending_led_state()
+            .expect("pressing Caps Lock must queue a pending LedState update");
+        assert_eq!(pending_caps.caps, Some(true));
+        assert!(!pending_caps.num.unwrap_or(false));
+        assert!(!pending_caps.scroll.unwrap_or(false));
+        assert_eq!(state.current_led_state(), pending_caps);
+        assert_eq!(
+            state.take_pending_led_state(),
+            None,
+            "pending LedState must drain to None once consumed"
+        );
+
+        // 2. Toggle Num Lock ON -> both Caps and Num active.
+        state.handle_key_event(Keycode::new(KEY_NUMLOCK), KeyState::Pressed, 20);
+        state.handle_key_event(Keycode::new(KEY_NUMLOCK), KeyState::Released, 21);
+        let pending_num = state
+            .take_pending_led_state()
+            .expect("pressing Num Lock must queue a pending LedState update");
+        assert_eq!(pending_num.caps, Some(true));
+        assert_eq!(pending_num.num, Some(true));
+        assert_eq!(state.current_led_state(), pending_num);
+
+        // 3. Toggle Scroll Lock ON (if mapped in the system XKB keymap) and also verify direct
+        //    SeatHandler::led_state_changed delivery for Scroll Lock.
+        state.handle_key_event(Keycode::new(KEY_SCROLLLOCK), KeyState::Pressed, 30);
+        state.handle_key_event(Keycode::new(KEY_SCROLLLOCK), KeyState::Released, 31);
+        if let Some(pending_scroll) = state.take_pending_led_state() {
+            assert_eq!(pending_scroll.scroll, Some(true));
+            assert_eq!(state.current_led_state(), pending_scroll);
+        } else {
+            let seat = state.seat.clone();
+            let scroll_on = LedState {
+                num: Some(true),
+                caps: Some(true),
+                scroll: Some(true),
+            };
+            SeatHandler::led_state_changed(&mut state, &seat, scroll_on);
+            assert_eq!(state.current_led_state(), scroll_on);
+            assert_eq!(state.take_pending_led_state(), Some(scroll_on));
+            assert_eq!(state.take_pending_led_state(), None);
+        }
+
+        // 4. Toggle Caps Lock OFF -> Caps becomes false while Num remains true.
+        state.handle_key_event(Keycode::new(KEY_CAPSLOCK), KeyState::Pressed, 40);
+        state.handle_key_event(Keycode::new(KEY_CAPSLOCK), KeyState::Released, 41);
+        let pending_caps_off = state
+            .take_pending_led_state()
+            .expect("toggling Caps Lock off must queue a pending LedState update");
+        assert_eq!(pending_caps_off.caps, Some(false));
+        assert_eq!(pending_caps_off.num, Some(true));
+
+        // 5. Keymap reload resets XKB state and queues updated LedState via Smithay's
+        //    update_xkb_state -> SeatHandler::led_state_changed.
+        let reloaded_cfg = KeyboardConfig {
+            layout: "us,de".to_owned(),
+            ..KeyboardConfig::default()
+        };
+        state
+            .apply_keyboard_config_live(&reloaded_cfg)
+            .expect("valid keymap reload must succeed");
+        let pending_reload = state
+            .take_pending_led_state()
+            .expect("keymap reload resetting active Num Lock must queue a pending LedState update");
+        assert!(!pending_reload.caps.unwrap_or(false));
+        assert!(!pending_reload.num.unwrap_or(false));
+        assert!(!pending_reload.scroll.unwrap_or(false));
+        assert!(!state.keyboard_locks.caps_lock && !state.keyboard_locks.num_lock);
+
+        // 6. Direct KeyboardHandle::set_modifier_state (which does not invoke SeatHandler) is
+        //    reconciled by sync_led_state_from_keyboard.
+        let _ = state.keyboard.set_modifier_state(ModifiersState {
+            caps_lock: true,
+            num_lock: true,
+            ..ModifiersState::default()
+        });
+        assert_eq!(state.take_pending_led_state(), None);
+        assert!(state.sync_led_state_from_keyboard());
+        let pending_synced = state
+            .take_pending_led_state()
+            .expect("sync_led_state_from_keyboard must queue changed LED state");
+        assert_eq!(pending_synced.caps, Some(true));
+        assert_eq!(pending_synced.num, Some(true));
+        assert!(!state.sync_led_state_from_keyboard());
     }
 }
