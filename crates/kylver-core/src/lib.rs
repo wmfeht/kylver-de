@@ -523,6 +523,8 @@ pub const MIN_MASTER_RATIO: f32 = 0.20;
 pub const MAX_MASTER_RATIO: f32 = 0.80;
 /// Default master layout plugin identifier.
 pub const DEFAULT_LAYOUT_ID: &str = "kylver.master";
+/// Bundled dwindle layout plugin identifier.
+pub const DWINDLE_LAYOUT_ID: &str = "kylver.dwindle";
 /// Bundled free-floating layout plugin identifier.
 pub const FLOATING_LAYOUT_ID: &str = "kylver.floating";
 /// Default master split ratio.
@@ -1878,8 +1880,9 @@ pub enum Action {
     ToggleOverview,
     /// Enter the global zoomed-out horizontal window overview.
     OpenOverview,
-    /// Exit overview mode (`confirm: true` focuses the selected window; `confirm: false` restores
-    /// the pre-overview workspace and window).
+    /// Exit overview mode (`confirm: true` focuses the selected window and promotes tiled windows
+    /// to the primary slot on `kylver.master`/`kylver.dwindle` workspaces; `confirm: false`
+    /// restores the pre-overview workspace and window).
     CloseOverview {
         /// Whether to confirm the selected window (`true`) or cancel back to origin (`false`).
         confirm: bool,
@@ -5462,6 +5465,33 @@ fn restore_overview_saved_decorations(state: &mut CompositorState) {
     }
 }
 
+fn promote_window_to_primary_if_applicable(
+    state: &mut CompositorState,
+    workspace: u32,
+    win_id: WindowId,
+) {
+    if !matches!(
+        state.workspace_layout_id(workspace),
+        DEFAULT_LAYOUT_ID | DWINDLE_LAYOUT_ID
+    ) {
+        return;
+    }
+    if state.windows.get(&win_id).is_none_or(|w| w.floating) {
+        return;
+    }
+    let primary = state.order.iter().copied().find(|id| {
+        state
+            .windows
+            .get(id)
+            .is_some_and(|w| w.workspace == workspace && !w.floating)
+    });
+    if let Some(primary_id) = primary
+        && primary_id != win_id
+    {
+        swap_window_order(&mut state.order, primary_id, win_id);
+    }
+}
+
 fn close_overview_internal(
     state: &mut CompositorState,
     confirm: bool,
@@ -5500,6 +5530,7 @@ fn close_overview_internal(
     {
         state.focused = Some(win_id);
         if confirm {
+            promote_window_to_primary_if_applicable(state, state.active_workspace, win_id);
             *force_focus_event = true;
         }
     }
@@ -7108,16 +7139,42 @@ mod tests {
                 .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
         );
 
-        // Wrap backward (-1 from w1 -> w3) then confirm via ToggleOverview.
+        // Wrap backward (-1 from w1 -> w3) then confirm via ToggleOverview: on `kylver.master`,
+        // confirming secondary stack window `w3` promotes it into the primary slot (`tiled[0]`).
         let _ = reduce(&mut state, Action::OverviewSelectDelta(-1));
         assert_eq!(state.overview().selected, Some(w3));
         let close_fx = reduce(&mut state, Action::ToggleOverview);
         assert!(!state.is_overview_active());
         assert_eq!(state.focused_window(), Some(w3));
         assert_eq!(state.window(w3).expect("w3").desired_pose.scale, 1.0);
-        // Same window confirmed -> zero ConfigureWindow events on exit too!
+        assert_eq!(state.active_workspace_window_order(), vec![w3, w2, w1]);
+        assert_eq!(
+            (
+                state.window(w3).expect("w3").desired_pose.rect.width,
+                state.window(w3).expect("w3").desired_pose.rect.height,
+            ),
+            before_sizes[&w1]
+        );
         assert!(
-            !close_fx
+            close_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { id, .. } if *id == w3))
+        );
+
+        // Re-opening and confirming an already-primary, already-focused window emits zero
+        // ConfigureWindow events on both enter and exit.
+        let reopen_fx = reduce(&mut state, Action::OpenOverview);
+        assert!(
+            !reopen_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        let confirm_primary_fx = reduce(&mut state, Action::ToggleOverview);
+        assert!(!state.is_overview_active());
+        assert_eq!(state.focused_window(), Some(w3));
+        assert_eq!(state.active_workspace_window_order(), vec![w3, w2, w1]);
+        assert!(
+            !confirm_primary_fx
                 .iter()
                 .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
         );
@@ -12207,5 +12264,280 @@ mod tests {
             1
         );
         assert_eq!(state.focused_window(), None);
+    }
+
+    #[test]
+    fn overview_confirm_promotes_selected_tiled_window_on_master_and_dwindle() {
+        for layout_id in [DEFAULT_LAYOUT_ID, DWINDLE_LAYOUT_ID] {
+            let mut state = CompositorState::new(Size::new(1280, 720));
+            let _ = reduce(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: vec![
+                        DEFAULT_LAYOUT_ID.to_owned(),
+                        DWINDLE_LAYOUT_ID.to_owned(),
+                        "kylver.scroll".to_owned(),
+                        FLOATING_LAYOUT_ID.to_owned(),
+                    ],
+                    default_layout: layout_id.to_owned(),
+                },
+            );
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce(&mut state, Action::WindowAdded { id });
+            }
+            let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+            assert_eq!(state.active_workspace_window_order(), vec![w1, w2, w3]);
+            let initial_primary_rect = state.window(w1).expect("w1").desired_pose.rect;
+            let initial_w3_rect = state.window(w3).expect("w3").desired_pose.rect;
+            assert_ne!(initial_primary_rect, initial_w3_rect);
+
+            // Open overview, select secondary window w3, confirm -> swaps w3 into tiled[0]
+            // (consistent with SwapMaster) and triggers relayout.
+            let _ = reduce(&mut state, Action::OpenOverview);
+            let _ = reduce(&mut state, Action::OverviewSelectWindow(w3));
+            let confirm_fx = reduce(&mut state, Action::CloseOverview { confirm: true });
+            assert!(!state.is_overview_active());
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w3, w2, w1],
+                "{layout_id}: confirming w3 must swap it with tiled[0] (w1)"
+            );
+            assert_eq!(
+                state.window(w3).expect("w3").desired_pose.rect,
+                initial_primary_rect,
+                "{layout_id}: promoted w3 must occupy primary rect"
+            );
+            assert_eq!(
+                state.window(w1).expect("w1").desired_pose.rect,
+                initial_w3_rect,
+                "{layout_id}: demoted w1 must occupy former w3 rect"
+            );
+            assert!(
+                confirm_fx.iter().any(|e| matches!(
+                    e,
+                    Effect::ConfigureWindow {
+                        id,
+                        activated: true,
+                        ..
+                    } if *id == w3
+                )),
+                "{layout_id}: promoted w3 must receive ConfigureWindow"
+            );
+
+            // Confirming a window that is ALREADY in tiled[0] is a no-op on order.
+            let _ = reduce(&mut state, Action::OpenOverview);
+            let _ = reduce(&mut state, Action::OverviewSelectWindow(w3));
+            let noop_fx = reduce(&mut state, Action::CloseOverview { confirm: true });
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w3, w2, w1],
+                "{layout_id}: confirming already-primary window must not swap order"
+            );
+            assert!(
+                !noop_fx
+                    .iter()
+                    .any(|e| matches!(e, Effect::ConfigureWindow { .. })),
+                "{layout_id}: confirming already-primary focused window needs no ConfigureWindow"
+            );
+
+            // Cancelling overview (confirm: false) after selecting w1 preserves order and focus.
+            let _ = reduce(&mut state, Action::OpenOverview);
+            let _ = reduce(&mut state, Action::OverviewSelectWindow(w1));
+            let cancel_fx = reduce(&mut state, Action::CloseOverview { confirm: false });
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w3, w2, w1],
+                "{layout_id}: cancelled overview must not reorder windows"
+            );
+            assert!(
+                !cancel_fx
+                    .iter()
+                    .any(|e| matches!(e, Effect::ConfigureWindow { .. })),
+                "{layout_id}: cancelled overview must emit zero ConfigureWindow events"
+            );
+
+            // Cross-workspace confirm promotes selected tiled window on the target workspace
+            // without touching the origin workspace's order.
+            let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+            let ws2_a = state.allocate_window_id();
+            let ws2_b = state.allocate_window_id();
+            let _ = reduce(&mut state, Action::WindowAdded { id: ws2_a });
+            let _ = reduce(&mut state, Action::WindowAdded { id: ws2_b });
+            let _ = reduce(&mut state, Action::FocusWindow { id: ws2_a });
+            let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+
+            let _ = reduce(&mut state, Action::OpenOverview);
+            let _ = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+            let _ = reduce(&mut state, Action::OverviewSelectWindow(ws2_b));
+            let _ = reduce(&mut state, Action::CloseOverview { confirm: true });
+            assert_eq!(state.active_workspace(), 2, "{layout_id}");
+            assert_eq!(state.focused_window(), Some(ws2_b), "{layout_id}");
+            assert_eq!(
+                state.workspace_window_order(2),
+                vec![ws2_b, ws2_a],
+                "{layout_id}: cross-workspace confirm must promote ws2_b on ws 2"
+            );
+            assert_eq!(
+                state.workspace_window_order(1),
+                vec![w3, w2, w1],
+                "{layout_id}: origin workspace 1 order must remain untouched"
+            );
+        }
+
+        // Verify spring reconciliation animates cleanly out of overview into the promoted slot.
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+        let primary_rect = state.window(w1).expect("w1").desired_pose.rect;
+        let stack_rect = state.window(w2).expect("w2").desired_pose.rect;
+
+        let mut reconciler = SpringReconciler::new(SpringConfig::default());
+        for _ in 0..240 {
+            if !reconciler.reconcile(&state, 1.0 / 60.0) {
+                break;
+            }
+        }
+        let _ = reduce(&mut state, Action::OpenOverview);
+        for _ in 0..240 {
+            if !reconciler.reconcile(&state, 1.0 / 60.0) {
+                break;
+            }
+        }
+        let _ = reduce(&mut state, Action::OverviewSelectWindow(w2));
+        let _ = reduce(&mut state, Action::CloseOverview { confirm: true });
+        assert!(reconciler.reconcile(&state, 1.0 / 60.0));
+        for _ in 0..240 {
+            if !reconciler.reconcile(&state, 1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(!reconciler.is_animating());
+        let w2_pose = reconciler.visual_pose(w2).expect("w2 pose");
+        let w1_pose = reconciler.visual_pose(w1).expect("w1 pose");
+        assert_eq!(w2_pose.rect, primary_rect);
+        assert_eq!(w2_pose.scale, 1.0);
+        assert_eq!(w1_pose.rect, stack_rect);
+        assert_eq!(w1_pose.scale, 1.0);
+    }
+
+    #[test]
+    fn overview_confirm_does_not_promote_floating_or_non_master_dwindle_layouts() {
+        // 1. Floating windows confirmed from overview on master/dwindle do not reorder tiled slots;
+        //    tiled promotion ignores leading floating windows in `state.order`.
+        for layout_id in [DEFAULT_LAYOUT_ID, DWINDLE_LAYOUT_ID] {
+            let mut state = CompositorState::new(Size::new(1280, 720));
+            let _ = reduce(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: vec![DEFAULT_LAYOUT_ID.to_owned(), DWINDLE_LAYOUT_ID.to_owned()],
+                    default_layout: layout_id.to_owned(),
+                },
+            );
+            let f1 = state.allocate_window_id();
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            for id in [f1, w1, w2] {
+                let _ = reduce(&mut state, Action::WindowAdded { id });
+            }
+            let _ = reduce(&mut state, Action::ToggleFloating { id: f1 });
+            let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+            assert_eq!(state.active_workspace_window_order(), vec![f1, w1, w2]);
+
+            // Confirming floating f1 keeps tiled order intact.
+            let _ = reduce(&mut state, Action::OpenOverview);
+            let _ = reduce(&mut state, Action::OverviewSelectWindow(f1));
+            let _ = reduce(&mut state, Action::CloseOverview { confirm: true });
+            assert_eq!(state.focused_window(), Some(f1), "{layout_id}");
+            assert!(state.window(f1).expect("f1").floating, "{layout_id}");
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![f1, w1, w2],
+                "{layout_id}: confirming floating window must not reorder windows"
+            );
+
+            // Confirming tiled w2 swaps with tiled[0] (w1), skipping leading floating f1.
+            let _ = reduce(&mut state, Action::OpenOverview);
+            let _ = reduce(&mut state, Action::OverviewSelectWindow(w2));
+            let _ = reduce(&mut state, Action::CloseOverview { confirm: true });
+            assert_eq!(state.focused_window(), Some(w2), "{layout_id}");
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![f1, w2, w1],
+                "{layout_id}: confirming tiled w2 must swap with tiled[0] (w1), not floating f1"
+            );
+        }
+
+        // 2. Non-master/dwindle layouts (`kylver.scroll`, `kylver.floating`) never promote.
+        for layout_id in ["kylver.scroll", FLOATING_LAYOUT_ID] {
+            let mut state = CompositorState::new(Size::new(1280, 720));
+            let _ = reduce(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: vec![
+                        DEFAULT_LAYOUT_ID.to_owned(),
+                        "kylver.scroll".to_owned(),
+                        FLOATING_LAYOUT_ID.to_owned(),
+                    ],
+                    default_layout: layout_id.to_owned(),
+                },
+            );
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce(&mut state, Action::WindowAdded { id });
+            }
+            let _ = reduce(&mut state, Action::FocusWindow { id: w1 });
+
+            let _ = reduce(&mut state, Action::OpenOverview);
+            let _ = reduce(&mut state, Action::OverviewSelectWindow(w3));
+            let _ = reduce(&mut state, Action::CloseOverview { confirm: true });
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w1, w2, w3],
+                "{layout_id}: non-master/dwindle layout must preserve window order on confirm"
+            );
+        }
+
+        // 3. Cross-workspace confirm from `kylver.master` (ws 1) to `kylver.scroll` (ws 2)
+        //    respects the target workspace's layout and does not reorder ws 2.
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let _ = reduce(
+            &mut state,
+            Action::SetAvailableLayouts {
+                layouts: vec![DEFAULT_LAYOUT_ID.to_owned(), "kylver.scroll".to_owned()],
+                default_layout: DEFAULT_LAYOUT_ID.to_owned(),
+            },
+        );
+        let ws1_a = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: ws1_a });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let _ = reduce(
+            &mut state,
+            Action::SetWorkspaceLayout("kylver.scroll".to_owned()),
+        );
+        let ws2_a = state.allocate_window_id();
+        let ws2_b = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: ws2_a });
+        let _ = reduce(&mut state, Action::WindowAdded { id: ws2_b });
+        let _ = reduce(&mut state, Action::FocusWindow { id: ws2_a });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let _ = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
+        let _ = reduce(&mut state, Action::OverviewSelectWindow(ws2_b));
+        let _ = reduce(&mut state, Action::CloseOverview { confirm: true });
+        assert_eq!(state.active_workspace(), 2);
+        assert_eq!(state.focused_window(), Some(ws2_b));
+        assert_eq!(state.workspace_window_order(2), vec![ws2_a, ws2_b]);
     }
 }
