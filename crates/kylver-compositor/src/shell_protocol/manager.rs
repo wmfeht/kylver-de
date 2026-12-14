@@ -1,0 +1,190 @@
+//! Shell manager binding, request routing and disconnect cleanup.
+
+use std::time::Instant;
+
+use kylver_core::{Action, WindowId};
+use kylver_protocol::wayland::{
+    server::kylver_shell_manager_v1::{self, KylverShellManagerV1, PanelLayer, PanelRole},
+    unpack_u64,
+};
+
+use smithay::reexports::wayland_server::{Client, DataInit, Resource, backend::ClientId};
+use tracing::{info, warn};
+
+use super::{
+    create::{NewPanel, create_panel},
+    payloads::{self, send_theme_changed},
+    session,
+};
+use crate::state::KylverState;
+
+pub(super) fn bound(state: &mut KylverState, client: &Client, manager: KylverShellManagerV1) {
+    let client_id = client.id();
+    info!(
+        ?client_id,
+        "trusted kylver-shell bound kylver_shell_manager_v1"
+    );
+    state.shell.register_manager(client_id, manager.clone());
+
+    let snapshot = state.compositor_snapshot();
+    if let Ok(json) = serde_json::to_string(&snapshot) {
+        state.shell.broadcast_state_snapshot(json);
+    }
+    let theme_toml = state.theme_toml_payload();
+    if !theme_toml.is_empty() {
+        send_theme_changed(&manager, &theme_toml);
+    }
+    if manager.version() >= 4 && state.core.is_locked() {
+        manager.lock_state_changed(1, u32::from(state.is_session_lock_secure()));
+    }
+}
+
+pub(super) fn request(
+    state: &mut KylverState,
+    client: &Client,
+    request: kylver_shell_manager_v1::Request,
+    data_init: &mut DataInit<'_, KylverState>,
+) {
+    use kylver_shell_manager_v1::Request::*;
+    match request {
+        CreatePanel {
+            id,
+            surface,
+            output,
+            role,
+            layer,
+            panel_id,
+        } => {
+            let role = role.into_result().unwrap_or(PanelRole::Panel);
+            let layer = layer.into_result().unwrap_or(PanelLayer::Top);
+            let numeric_id = state.shell.allocate_panel_id();
+            let panel_resource = data_init.init(id, numeric_id);
+
+            create_panel(
+                state,
+                client,
+                NewPanel {
+                    numeric_id,
+                    panel_resource,
+                    surface,
+                    output,
+                    role,
+                    layer,
+                    panel_id,
+                },
+            );
+        }
+        command => handle_command(state, client, command),
+    }
+}
+
+pub(super) fn destroyed(
+    state: &mut KylverState,
+    client_id: ClientId,
+    resource: &KylverShellManagerV1,
+) {
+    disconnect(state, resource);
+    let pruned = state.shell.remove_panels_for_client(&client_id);
+    if !pruned.is_empty() {
+        for panel in &pruned {
+            state.prune_touch_points_for_surface(&panel.surface.id());
+        }
+        info!(
+            ?client_id,
+            pruned_panels = pruned.len(),
+            "pruned shell panels after kylver_shell_manager_v1 disconnect"
+        );
+    }
+    state.sync_shell_exclusive_zone();
+    state.sync_shell_keyboard_focus();
+    state.refresh_pointer_focus(state.elapsed_ms());
+    state.recompute_idle_inhibition(Instant::now());
+    state.needs_redraw = true;
+}
+
+pub(super) fn disconnect(state: &mut KylverState, resource: &KylverShellManagerV1) {
+    state.shell.remove_manager(resource);
+    if !state.shell.is_connected() {
+        state.on_shell_activity_disconnected();
+    }
+}
+
+fn set_layout(state: &mut KylverState, layout_id: &str) {
+    if let Err(err) = state.set_layout(layout_id) {
+        warn!(layout_id = %layout_id, error = %err, "shell requested unknown layout");
+    }
+}
+
+fn toggle_float(state: &mut KylverState, id: WindowId) {
+    if state.core.window(id).is_some() {
+        state.dispatch(Action::ToggleFloating { id });
+    }
+}
+
+fn handle_command(
+    state: &mut KylverState,
+    client: &Client,
+    request: kylver_shell_manager_v1::Request,
+) {
+    use kylver_shell_manager_v1::Request::*;
+    match request {
+        SwitchWorkspace { workspace_id } => {
+            state.dispatch(Action::SwitchWorkspace(workspace_id.max(1)))
+        }
+        CycleLayout => state.dispatch(Action::CycleWorkspaceLayout),
+        SetLayout { layout_id } => set_layout(state, &layout_id),
+        FocusWindow {
+            window_id_lo,
+            window_id_hi,
+        } => {
+            let _ = state.focus_window(WindowId(unpack_u64(window_id_lo, window_id_hi)));
+        }
+        CloseWindow {
+            window_id_lo,
+            window_id_hi,
+        } => {
+            let _ = state.close_window(WindowId(unpack_u64(window_id_lo, window_id_hi)));
+        }
+        ToggleFloat {
+            window_id_lo,
+            window_id_hi,
+        } => toggle_float(state, WindowId(unpack_u64(window_id_lo, window_id_hi))),
+        ReloadTheme => {
+            let _ = state.reload_theme();
+        }
+        ShellReply {
+            seq,
+            ok,
+            json_payload,
+        } => state.shell.record_shell_reply(seq, ok != 0, json_payload),
+        ShellReplyFd {
+            seq,
+            ok,
+            memfd,
+            byte_size,
+        } => {
+            let payload = payloads::read_reply(seq, memfd, byte_size);
+            payloads::shell_reply(&mut state.shell, seq, ok, payload);
+        }
+        CaptureRequest { action, args_json } => {
+            state.execute_capture_wire_request(&action, &args_json);
+        }
+        QuitSession => session::quit(state, client),
+        SetNightLight {
+            enabled,
+            temperature_k,
+            mode,
+        } => session::night_light(state, client, (enabled, temperature_k), &mode),
+        SetDpms { mode, output_name } => session::dpms(state, client, mode, &output_name),
+        RequestLock => session::lock(state, client),
+        SwitchKeyboardLayout { delta } => session::cycle_layout(state, client, delta),
+        SetKeyboardLayoutIndex { index } => session::set_layout_index(state, client, index),
+        SyncAppCatalogFd { memfd, byte_size } => {
+            payloads::sync_catalog(state, client, memfd, byte_size)
+        }
+        SyncActivitySnapshot { json_payload } => {
+            payloads::sync_activity(state, client, &json_payload)
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,103 @@
+//! Lock policy and routing for decoded control requests.
+
+use std::time::Duration;
+
+use kylver_core::Action;
+use kylver_protocol::ipc::{ControlRequest, ControlResponse, InputCommand};
+
+use super::{
+    appearance, input_commands, layout, monitors, overview, query_commands as query, session,
+    shell, window_commands as window,
+};
+use crate::state::KylverState;
+
+pub(super) enum DispatchOutcome {
+    Immediate(ControlResponse),
+    Relayed { seq: u32, timeout: Duration },
+}
+
+fn allowed_while_locked(request: &ControlRequest) -> bool {
+    matches!(
+        request,
+        ControlRequest::Ping
+            | ControlRequest::Status
+            | ControlRequest::Lock { .. }
+            | ControlRequest::Dpms { .. }
+            | ControlRequest::Input {
+                command: InputCommand::LayoutGet
+                    | InputCommand::LayoutNext
+                    | InputCommand::LayoutPrev
+                    | InputCommand::LayoutSet { .. }
+            }
+    )
+}
+
+pub(super) fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchOutcome {
+    if state.core.is_locked() && !allowed_while_locked(&request) {
+        return DispatchOutcome::Immediate(ControlResponse::err("session is locked"));
+    }
+
+    use ControlRequest::*;
+    let response = match request {
+        Ping => ControlResponse::ok("pong"),
+        Status => query::status(state),
+        SwitchWorkspace { id } => layout::switch_workspace(state, id),
+        LayoutList => layout::list(state),
+        LayoutGet => layout::active(state),
+        LayoutSet { id } => layout::set(state, &id),
+        LayoutCycle => layout::cycle(state),
+        LayoutCommand { command, args } => layout::command(state, &command, args),
+        Overview { action } => overview::handle(state, action),
+        WindowList => query::windows(state),
+        WindowFocus { id } => window::focus(state, id),
+        WindowClose { id } => window::close(state, id),
+        WindowToggleFloat { id } => window::toggle_float(state, id),
+        StashWindow { id } => window::stash(state, id),
+        UnstashWindow { id } => window::unstash(state, id),
+        Theme { command } => appearance::theme(state, command),
+        Decoration { command } => appearance::decoration(state, command),
+        Wallpaper { command } => return appearance::wallpaper(state, command),
+        Monitor { command } => monitors::handle(state, command),
+        Launcher {
+            action,
+            route,
+            item_id,
+        } => shell::dispatch_panel(
+            state,
+            format!("Dispatched launcher {}", action.as_str()),
+            |shell| {
+                let arg = route.as_deref().or(item_id.as_deref()).unwrap_or("");
+                shell.send_launcher_command(action.as_str(), arg);
+            },
+        ),
+        Bar { action } => shell::dispatch_panel(
+            state,
+            format!("Dispatched bar {}", action.as_str()),
+            |shell| shell.send_bar_command(action.as_str()),
+        ),
+        ShellList => query::panels(state),
+        ShellShow { id } => return shell::relay(state, &id, "show", &[]),
+        ShellHide { id } => return shell::relay(state, &id, "hide", &[]),
+        ShellToggle { id } => return shell::relay(state, &id, "toggle", &[]),
+        ShellDispatch {
+            target,
+            action,
+            args,
+        } => return shell::relay(state, &target, &action, &args),
+        ShellReload => return shell::reload(state),
+        ShellRestart => shell::restart(state),
+        Settings { page } => session::settings(state, page),
+        WorkflowReload => session::reload_workflows(state),
+        Capture { action } => session::capture(state, action),
+        NightLight { command } => monitors::night_light(state, command),
+        Lock { action } => session::lock(state, action),
+        Dpms { action, output } => session::dpms(state, action, output),
+        Input { command } => input_commands::handle(state, command),
+        Sync { command } => return shell::sync(state, command),
+        Quit => {
+            state.dispatch(Action::Quit);
+            ControlResponse::ok("Compositor shutdown requested")
+        }
+    };
+    DispatchOutcome::Immediate(response)
+}
