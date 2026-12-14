@@ -148,6 +148,7 @@ fn dp1_summary() -> OutputSummary {
         enabled: true,
         active_workspace: 1,
         gamma_controlled: false,
+        ..OutputSummary::default()
     }
 }
 
@@ -185,6 +186,7 @@ fn hdmi1_summary() -> OutputSummary {
         enabled: true,
         active_workspace: 2,
         gamma_controlled: false,
+        ..OutputSummary::default()
     }
 }
 
@@ -2460,6 +2462,7 @@ fn mirrored_output_hides_wl_output_global_while_preserving_management_and_restor
             None,
             Some(String::new()),
             None,
+            None,
         )
         .expect("unmirror HDMI-A-1");
     pump_client(&mut display, &mut state, &conn, &mut queue, &mut obs, 5);
@@ -2516,6 +2519,7 @@ fn mirrored_output_hides_wl_output_global_while_preserving_management_and_restor
             None,
             None,
             Some("DP-1".to_owned()),
+            None,
             None,
         )
         .expect("mirror HDMI-A-1 onto DP-1");
@@ -2601,6 +2605,7 @@ fn mirrored_output_hides_wl_output_global_while_preserving_management_and_restor
             None,
             None,
             Some(false),
+            None,
         )
         .expect("disable mirror source HDMI-A-1 while DP-3 remains independent");
     pump_client(&mut display, &mut state, &conn, &mut queue, &mut obs, 5);

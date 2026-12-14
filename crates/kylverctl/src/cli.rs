@@ -854,6 +854,10 @@ pub enum MonitorSubcommand {
         /// Mirror target connector name (pass empty string `""` to disable mirroring).
         #[arg(long = "mirror-of")]
         mirror_of: Option<String>,
+
+        /// Variable Refresh Rate (VRR / Adaptive Sync) mode (`off`, `fullscreen_only`, or `on`).
+        #[arg(long, value_parser = parse_vrr_mode)]
+        vrr: Option<kylver_protocol::ipc::VrrMode>,
     },
 }
 
@@ -874,6 +878,7 @@ impl MonitorSubcommand {
                 x,
                 y,
                 mirror_of,
+                vrr,
             } => MonitorCommand::Set {
                 name: name.clone(),
                 width: *width,
@@ -885,10 +890,17 @@ impl MonitorSubcommand {
                 y: *y,
                 mirror_of: mirror_of.clone(),
                 enabled: None,
+                vrr: *vrr,
             },
         };
         ControlRequest::Monitor { command }
     }
+}
+
+fn parse_vrr_mode(raw: &str) -> Result<kylver_protocol::ipc::VrrMode, String> {
+    kylver_protocol::ipc::VrrMode::parse(raw).ok_or_else(|| {
+        format!("invalid VRR mode `{raw}` (expected `off`, `fullscreen_only`, or `on`)")
+    })
 }
 
 fn parse_refresh_mhz(raw: &str) -> Result<u32, String> {
@@ -2887,6 +2899,7 @@ mod tests {
                     y: Some(0),
                     mirror_of: None,
                     enabled: None,
+                    vrr: None,
                 },
             }
         );

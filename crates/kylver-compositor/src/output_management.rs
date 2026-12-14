@@ -171,6 +171,7 @@ struct OutputHeadSnapshot {
     y: i32,
     transform: u8,
     scale_120: u32,
+    adaptive_sync: AdaptiveSyncState,
 }
 
 impl OutputHeadSnapshot {
@@ -185,6 +186,11 @@ impl OutputHeadSnapshot {
             info.name.clone()
         } else {
             info.description.clone()
+        };
+        let adaptive_sync = if info.vrr_capable && info.vrr != crate::monitors::VrrMode::Off {
+            AdaptiveSyncState::Enabled
+        } else {
+            AdaptiveSyncState::Disabled
         };
         Self {
             identity: HeadIdentity {
@@ -203,6 +209,7 @@ impl OutputHeadSnapshot {
             y: info.y,
             transform: info.transform % 4,
             scale_120: info.scale_120.clamp(60, 480),
+            adaptive_sync,
         }
     }
 }
@@ -564,7 +571,7 @@ fn create_bound_head(
         head_res.transform(quarter_turns_to_wl_transform(snap.transform));
         head_res.scale(f64::from(snap.scale_120) / 120.0);
         if head_version >= 4 {
-            head_res.adaptive_sync(AdaptiveSyncState::Disabled);
+            head_res.adaptive_sync(snap.adaptive_sync);
         }
     }
 
@@ -695,8 +702,10 @@ fn update_bound_head(
         if newly_enabled || existing.last_sent.scale_120 != next.scale_120 {
             existing.resource.scale(f64::from(next.scale_120) / 120.0);
         }
-        if newly_enabled && head_version >= 4 {
-            existing.resource.adaptive_sync(AdaptiveSyncState::Disabled);
+        if (newly_enabled || existing.last_sent.adaptive_sync != next.adaptive_sync)
+            && head_version >= 4
+        {
+            existing.resource.adaptive_sync(next.adaptive_sync);
         }
     }
 
@@ -869,11 +878,28 @@ fn validate_configuration(state: &KylverState, config: &PendingConfiguration) ->
                     next.scale_120 = scale_120;
                 }
 
-                if let Some(AdaptiveSyncState::Enabled) = edits.adaptive_sync {
-                    return ValidationOutcome::Failed(format!(
-                        "adaptive sync is not supported on `{}`",
-                        managed.info.name
-                    ));
+                if let Some(adaptive_sync) = edits.adaptive_sync {
+                    match adaptive_sync {
+                        AdaptiveSyncState::Enabled => {
+                            if !managed.info.vrr_capable {
+                                return ValidationOutcome::Failed(format!(
+                                    "adaptive sync is not supported on `{}`",
+                                    managed.info.name
+                                ));
+                            }
+                            next.vrr = crate::monitors::VrrMode::On;
+                        }
+                        AdaptiveSyncState::Disabled => {
+                            next.vrr = crate::monitors::VrrMode::Off;
+                            next.vrr_active = false;
+                        }
+                        _ => {
+                            return ValidationOutcome::Failed(format!(
+                                "unsupported adaptive sync state {adaptive_sync:?} on `{}`",
+                                managed.info.name
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -889,6 +915,7 @@ fn validate_configuration(state: &KylverState, config: &PendingConfiguration) ->
             y: next.y,
             enabled: next.enabled,
             mirror_of: next.mirror_of.clone(),
+            vrr: next.vrr,
         };
 
         planned.push(PlannedHeadUpdate {
@@ -1065,6 +1092,7 @@ fn handle_config_commit(
                             || prev.y != item.next_summary.y
                             || prev.enabled != item.next_summary.enabled
                             || prev.mirror_of != item.next_summary.mirror_of
+                            || prev.vrr != item.next_summary.vrr
                     });
                 if !changed {
                     continue;
@@ -1094,6 +1122,7 @@ fn handle_config_commit(
                     serial: (!item.next_summary.serial.trim().is_empty())
                         .then(|| item.next_summary.serial.clone()),
                     tearing: existing_tearing,
+                    vrr: item.next_summary.vrr,
                 };
                 if let Err(err) = state.monitor_store.upsert_and_save(saved) {
                     warn!(error = %err, "failed to persist monitors.toml during zwlr_output_management apply");
@@ -2625,6 +2654,7 @@ mod tests {
                 y: next_summary.y,
                 enabled: next_summary.enabled,
                 mirror_of: next_summary.mirror_of.clone(),
+                vrr: next_summary.vrr,
             },
             next_summary,
         };

@@ -1726,6 +1726,94 @@ fn displays_page_surfaces_and_applies_high_refresh_modes() {
 }
 
 #[test]
+fn displays_page_vrr_control_handles_capable_and_unsupported_outputs() {
+    use kylver_protocol::ipc::VrrMode;
+
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Displays);
+    let _ = step_expect_frame(&mut rt, "displays VRR initial (eDP-1 unsupported)");
+
+    // Default selected output is eDP-1 (vrr_capable = false): row is present with Unsupported
+    // status and no interactive segment buttons.
+    assert!(rt.runtime().find("settings-row-displays-vrr").is_some());
+    assert!(rt.runtime().find("displays-vrr-eDP-1-0").is_none());
+    assert!(
+        rt.runtime().live_only_warnings().is_empty(),
+        "unexpected live_only_warnings on unsupported VRR display: {:?}",
+        rt.runtime().live_only_warnings()
+    );
+
+    // Selecting DP-1 (vrr_capable = true) exposes all 3 VRR mode segments (Off / Fullscreen only / Always on).
+    let _ = rt.update_state(|state, _| {
+        state.select_display("DP-1");
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "displays VRR DP-1 selected");
+    assert!(rt.runtime().find("settings-row-displays-vrr").is_some());
+    for idx in 0..3 {
+        assert!(
+            rt.runtime()
+                .find(&format!("displays-vrr-DP-1-{idx}"))
+                .is_some(),
+            "expected VRR segment {idx} on capable DP-1"
+        );
+    }
+
+    // Switch DP-1 to Fullscreen only, verify draft dirty state, apply, and verify host state.
+    let _ = rt.update_state(|state, _| {
+        state.update_display_draft("DP-1", |out| out.vrr = VrrMode::FullscreenOnly);
+        assert!(state.display_draft_has_changes());
+        state.apply_display_draft();
+        true
+    });
+    let dp1_fs = host
+        .load_displays()
+        .outputs
+        .into_iter()
+        .find(|o| o.name == "DP-1")
+        .expect("DP-1 in FullscreenOnly");
+    assert_eq!(dp1_fs.vrr, VrrMode::FullscreenOnly);
+    assert!(!dp1_fs.vrr_active);
+    let _ = step_expect_frame(&mut rt, "displays VRR DP-1 FullscreenOnly applied");
+    assert!(rt.runtime().find("displays-revert-safety-banner").is_some());
+
+    // Switch DP-1 to Always on, apply & keep, and verify vrr_active becomes true without spurious
+    // draft dirty state.
+    let _ = rt.update_state(|state, _| {
+        state.update_display_draft("DP-1", |out| out.vrr = VrrMode::On);
+        state.apply_display_draft();
+        state.keep_display_changes();
+        assert!(!state.display_draft_has_changes());
+        true
+    });
+    let dp1_on = host
+        .load_displays()
+        .outputs
+        .into_iter()
+        .find(|o| o.name == "DP-1")
+        .expect("DP-1 in On");
+    assert_eq!(dp1_on.vrr, VrrMode::On);
+    assert!(dp1_on.vrr_active);
+    let _ = step_expect_frame(&mut rt, "displays VRR DP-1 On kept");
+    assert!(rt.runtime().find("displays-revert-safety-banner").is_none());
+
+    // Runtime-only vrr_active telemetry changes must NOT falsely flag display_draft_has_changes().
+    let _ = rt.update_state(|state, _| {
+        if let Some(dp) = state.displays.outputs.iter_mut().find(|o| o.name == "DP-1") {
+            dp.vrr_active = false;
+        }
+        assert!(!state.display_draft_has_changes());
+        true
+    });
+
+    assert!(
+        rt.runtime().live_only_warnings().is_empty(),
+        "unexpected live_only_warnings after VRR interactions: {:?}",
+        rt.runtime().live_only_warnings()
+    );
+}
+
+#[test]
 fn network_page_wifi_toggle_secured_connect_forget_and_wireguard_vpn() {
     let host = Arc::new(InMemorySettingsHost::new());
     let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Network);

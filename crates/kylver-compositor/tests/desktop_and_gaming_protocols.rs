@@ -1750,6 +1750,7 @@ fn child_windows_open_on_parent_output_and_workspace_in_multi_monitor() {
         enabled: true,
         active_workspace: 2,
         gamma_controlled: false,
+        ..OutputSummary::default()
     });
     assert_ne!(out1, out2);
     state.dispatch(Action::SwitchWorkspaceOnOutput {

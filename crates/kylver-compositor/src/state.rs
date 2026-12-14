@@ -8074,6 +8074,7 @@ impl KylverState {
         y: Option<i32>,
         mirror_of: Option<String>,
         enabled: Option<bool>,
+        vrr: Option<crate::monitors::VrrMode>,
     ) -> Result<OutputSummary, String> {
         let trimmed = name.trim();
         let target_id = if trimmed.is_empty() {
@@ -8168,6 +8169,15 @@ impl KylverState {
         if let Some(en) = enabled {
             next.enabled = en;
         }
+        if let Some(vrr_mode) = vrr {
+            next.vrr = vrr_mode;
+            if vrr_mode == crate::monitors::VrrMode::Off || !next.vrr_capable {
+                next.vrr_active = false;
+            }
+        }
+        if !next.enabled {
+            next.vrr_active = false;
+        }
 
         let updated = self.reconfigure_output(target_id, next)?;
 
@@ -8183,6 +8193,7 @@ impl KylverState {
                 y: updated.y,
                 enabled: updated.enabled,
                 mirror_of: updated.mirror_of.clone(),
+                vrr: updated.vrr,
             });
         }
 
@@ -8206,12 +8217,40 @@ impl KylverState {
             enabled: Some(updated.enabled),
             serial: (!updated.serial.trim().is_empty()).then(|| updated.serial.clone()),
             tearing: existing_tearing,
+            vrr: updated.vrr,
         };
         if let Err(err) = self.monitor_store.upsert_and_save(saved) {
             warn!(error = %err, "failed to persist monitors.toml");
         }
 
         Ok(updated)
+    }
+
+    /// Updates the read-only hardware VRR capability (`vrr_capable`) and live CRTC `VRR_ENABLED`
+    /// status (`vrr_active`) reported for `output_id` in [`OutputSummary`] snapshots.
+    ///
+    /// Returns `true` if either field changed.
+    pub fn set_output_vrr_state(
+        &mut self,
+        output_id: OutputId,
+        vrr_capable: bool,
+        vrr_active: bool,
+    ) -> bool {
+        let Some(managed) = self.outputs.get_mut(output_id) else {
+            return false;
+        };
+        let effective_active = vrr_capable && vrr_active;
+        let capable_changed = managed.info.vrr_capable != vrr_capable;
+        let active_changed = managed.info.vrr_active != effective_active;
+        if !capable_changed && !active_changed {
+            return false;
+        }
+        managed.info.vrr_capable = vrr_capable;
+        managed.info.vrr_active = effective_active;
+        if capable_changed {
+            crate::output_management::sync_outputs(self);
+        }
+        true
     }
 
     /// Consumes a queued live output reconfiguration request for the active backend.
@@ -24883,6 +24922,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .expect_err("out-of-range monitor mode must be rejected");
             assert!(
@@ -24914,6 +24954,7 @@ mod tests {
                 Some(2560),
                 Some(1440),
                 Some(120_000),
+                None,
                 None,
                 None,
                 None,
@@ -24976,6 +25017,7 @@ mod tests {
                     None,
                     Some(self_target.clone()),
                     None,
+                    None,
                 )
                 .expect_err("self-mirroring must be rejected");
             assert!(
@@ -25018,6 +25060,7 @@ mod tests {
                 None,
                 Some("  HDMI-A-1  ".to_owned()),
                 None,
+                None,
             )
             .expect("mirroring a different connector should succeed");
         assert_eq!(mirrored.mirror_of.as_deref(), Some("HDMI-A-1"));
@@ -25045,6 +25088,7 @@ mod tests {
                 None,
                 Some("   ".to_owned()),
                 None,
+                None,
             )
             .expect("clearing mirror_of should succeed");
         assert_eq!(cleared.mirror_of, None);
@@ -25056,6 +25100,106 @@ mod tests {
                 .info
                 .mirror_of,
             None
+        );
+    }
+
+    #[test]
+    fn apply_monitor_set_persists_vrr_queues_pending_change_and_syncs_vrr_status() {
+        use smithay::reexports::wayland_server::Display;
+        use tempfile::TempDir;
+
+        use crate::monitors::VrrMode;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let monitors_path = tmp.path().join("monitors.toml");
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-monitor-vrr-test".to_owned(),
+            Size::new(2560, 1440),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.monitor_store = MonitorConfigStore::load_from_path(&monitors_path);
+
+        let primary_id = state.primary_output().expect("primary").id;
+        let name = state.primary_output().expect("primary").info.name.clone();
+
+        // Mark output hardware VRR-capable and inactive initially.
+        assert!(state.set_output_vrr_state(primary_id, true, false));
+        assert!(!state.set_output_vrr_state(primary_id, true, false));
+        let info = &state.outputs.get(primary_id).expect("primary").info;
+        assert!(info.vrr_capable);
+        assert!(!info.vrr_active);
+        assert_eq!(info.vrr, VrrMode::Off);
+
+        // Live reconfiguration to FullscreenOnly updates OutputSummary, queues PendingOutputChange,
+        // and persists to monitors.toml.
+        let updated = state
+            .apply_monitor_set(
+                &name,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(VrrMode::FullscreenOnly),
+            )
+            .expect("apply FullscreenOnly VRR");
+        assert_eq!(updated.vrr, VrrMode::FullscreenOnly);
+        assert!(updated.vrr_capable);
+
+        let pending = state
+            .take_pending_output_change()
+            .expect("pending output change queued");
+        assert_eq!(pending.name, name);
+        assert_eq!(pending.vrr, VrrMode::FullscreenOnly);
+
+        let reloaded = MonitorConfigStore::load_from_path(&monitors_path);
+        assert_eq!(
+            reloaded.get(&name).expect("persisted monitor").vrr,
+            VrrMode::FullscreenOnly
+        );
+
+        // Hardware reports VRR active -> reflected in OutputSummary; setting VrrMode::Off clears vrr_active.
+        assert!(state.set_output_vrr_state(primary_id, true, true));
+        assert!(
+            state
+                .outputs
+                .get(primary_id)
+                .expect("primary")
+                .info
+                .vrr_active
+        );
+
+        let turned_off = state
+            .apply_monitor_set(
+                &name,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(VrrMode::Off),
+            )
+            .expect("apply Off VRR");
+        assert_eq!(turned_off.vrr, VrrMode::Off);
+        assert!(!turned_off.vrr_active);
+        let reloaded_off = MonitorConfigStore::load_from_path(&monitors_path);
+        assert_eq!(
+            reloaded_off.get(&name).expect("persisted monitor off").vrr,
+            VrrMode::Off
         );
     }
 

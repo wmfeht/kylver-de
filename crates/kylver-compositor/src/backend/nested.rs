@@ -4084,6 +4084,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("apply_monitor_set");
         assert_eq!(updated.scale_120, 180);
