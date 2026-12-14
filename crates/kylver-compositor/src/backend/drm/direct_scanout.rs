@@ -1,0 +1,806 @@
+//! Zero-copy Direct Scanout fast path, multi-plane overlay panel promotion, and asynchronous
+//! tearing page-flip submission.
+
+use std::{
+    os::fd::{AsFd, OwnedFd},
+    sync::Arc,
+    time::Instant,
+};
+
+use kylver_core::WindowId;
+use kylver_gpu::{
+    ClientBufferId, DirectScanoutFallbackReason, OutputTransform, OverlayBlockerKind,
+    OverlayPlaneAssignment, PanelId, ScanoutFormatModifier,
+};
+use smithay::{
+    backend::{
+        drm::{
+            DrmError, PlaneConfig,
+            exporter::{ExportBuffer, ExportFramebuffer},
+            gbm::GbmFramebuffer,
+        },
+        renderer::utils::Buffer as RendererBuffer,
+    },
+    reexports::{
+        drm::control::{framebuffer, plane},
+        wayland_server::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+    },
+    utils::{IsAlive, Rectangle, Transform},
+    wayland::dmabuf::get_dmabuf,
+};
+use tracing::debug;
+
+use super::{
+    buffers::{PanelOverlayFbDevices, ensure_panel_overlay_framebuffer},
+    cursor_plan::{is_drm_error_busy, is_io_error_busy},
+    formats::extract_committed_wayland_buffer,
+    planes::{DirectScanoutPlanesSpec, queue_direct_scanout_planes},
+    runtime::{DrmOutputSlot, DrmRuntime, PresentedBuffer, PresentedFrame, slot_frame_interval},
+    scanout_eval::inspect_surface_scanout_info,
+    transforms::{PlaneTransformPlan, rect_to_physical_i32, resolve_plane_transform_for_buffer},
+    vrr::{PreparedVrrCommit, prepare_slot_vrr_for_commit},
+};
+use crate::{
+    presentation::{PendingPresentationFeedbacks, submit_drm_async_page_flip},
+    syncobj::{surface_sync_points, take_surface_sync_points},
+};
+
+/// Independent KMS runtime conditions governing whether a Direct Scanout frame may attempt a
+/// primary-plane-only asynchronous tearing page flip (`DRM_MODE_PAGE_FLIP_ASYNC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DrmAsyncFlipAttemptArgs {
+    pub(super) allow_async_flip: bool,
+    pub(super) first_frame: bool,
+    pub(super) commit_pending: bool,
+    pub(super) surface_is_active: bool,
+    pub(super) vrr_enabled: bool,
+    pub(super) primary_kms_transform: Transform,
+    pub(super) has_new_overlays: bool,
+    pub(super) has_active_overlays: bool,
+    pub(super) cursor_has_pending_atomic_update: bool,
+    pub(super) primary_plane_has_damage_clips: bool,
+    pub(super) driver_supports_async_flip: bool,
+    pub(super) last_frame_direct_scanout: bool,
+    pub(super) last_direct_scanout_format: Option<ScanoutFormatModifier>,
+    pub(super) current_format: ScanoutFormatModifier,
+    pub(super) format_rejected_for_async_flip: bool,
+}
+
+impl DrmAsyncFlipAttemptArgs {
+    const fn surface_is_steady_for_async(self) -> bool {
+        self.allow_async_flip
+            && !self.first_frame
+            && !self.commit_pending
+            && self.surface_is_active
+            && !self.vrr_enabled
+            && matches!(self.primary_kms_transform, Transform::Normal)
+    }
+
+    const fn planes_are_clean_for_async(self) -> bool {
+        !self.has_new_overlays
+            && !self.has_active_overlays
+            && !self.cursor_has_pending_atomic_update
+            && !self.primary_plane_has_damage_clips
+    }
+
+    fn format_is_steady_for_async(self) -> bool {
+        self.driver_supports_async_flip
+            && self.last_frame_direct_scanout
+            && self.last_direct_scanout_format == Some(self.current_format)
+            && !self.format_rejected_for_async_flip
+    }
+}
+
+/// Evaluates all runtime DRM/KMS safety guards before attempting a primary-plane-only asynchronous
+/// tearing page flip.
+///
+/// Requires steady-state Direct Scanout (`last_frame_direct_scanout` with matching `(fourcc,
+/// modifier)` and cleared `FB_DAMAGE_CLIPS`) because KMS atomic async commits reject format,
+/// modifier, plane-property, or overlay transitions.
+#[must_use]
+pub(super) fn can_attempt_drm_async_flip(args: DrmAsyncFlipAttemptArgs) -> bool {
+    args.surface_is_steady_for_async()
+        && args.planes_are_clean_for_async()
+        && args.format_is_steady_for_async()
+}
+
+/// Returns `true` when an async page-flip rejection error indicates a persistent driver/modifier
+/// incompatibility (such as `EINVAL` or `EOPNOTSUPP`) rather than a transient `EBUSY` timing race.
+#[must_use]
+pub(super) fn should_blacklist_async_flip_format(err: &std::io::Error) -> bool {
+    !is_io_error_busy(err) && err.kind() != std::io::ErrorKind::WouldBlock
+}
+
+/// Complete Direct Scanout submission request for one output slot.
+pub(super) struct DirectScanoutRequest<'a> {
+    pub(super) window_id: WindowId,
+    pub(super) buffer_id: ClientBufferId,
+    pub(super) format: ScanoutFormatModifier,
+    pub(super) overlays: &'a [OverlayPlaneAssignment],
+    pub(super) allow_async_flip: bool,
+    pub(super) desired_vrr: bool,
+    pub(super) pointer_on_this_output: bool,
+    pub(super) render_started_at: Instant,
+}
+
+struct PreparedPrimaryScanout {
+    wl_surface: WlSurface,
+    fb: Arc<GbmFramebuffer>,
+    held_buffer: Option<RendererBuffer>,
+    acquire_fence: Option<OwnedFd>,
+    primary_transform_plan: PlaneTransformPlan,
+}
+
+struct PreparedOverlayPlanes {
+    held_overlay_fbs: Vec<Arc<GbmFramebuffer>>,
+    assigned_overlay_handles: Vec<plane::Handle>,
+    overlay_plane_configs: Vec<(plane::Handle, PlaneConfig<'static>)>,
+    queued_overlay_dones: Vec<(PanelId, u32, u32)>,
+}
+
+pub(super) fn try_direct_scanout_frame_for_slot(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    req: DirectScanoutRequest<'_>,
+) -> Result<(), DirectScanoutFallbackReason> {
+    if !req.overlays.is_empty() && slot.drm_surface.is_legacy() {
+        return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
+            OverlayBlockerKind::HudOrOsd,
+        ));
+    }
+
+    let primary = prepare_primary_scanout(rt, slot, &req)?;
+    let overlays = prepare_direct_scanout_overlays(rt, slot, req.overlays)?;
+    let cursor_was_active = slot.hw_cursor.is_active();
+    let vrr_commit = prepare_slot_vrr_for_commit(slot, req.desired_vrr);
+
+    let submit_res = submit_direct_scanout_commit(
+        rt,
+        slot,
+        &req,
+        CommitInputs {
+            fb_handle: *primary.fb.as_ref().as_ref(),
+            acquire_fence: primary.acquire_fence.as_ref(),
+            primary_kms_transform: primary.primary_transform_plan.kms_transform,
+            vrr_commit,
+            overlay_plane_configs: overlays.overlay_plane_configs,
+            assigned_overlay_handles: &overlays.assigned_overlay_handles,
+        },
+    );
+
+    let was_async_flip = match submit_res {
+        Ok(was_async) => was_async,
+        Err(err) => {
+            return Err(handle_direct_scanout_queue_error(
+                rt,
+                slot,
+                &req,
+                QueueErrorContext {
+                    err,
+                    fb_handle: *primary.fb.as_ref().as_ref(),
+                    cursor_was_active,
+                    primary_kms_transform: primary.primary_transform_plan.kms_transform,
+                    queued_overlay_dones: overlays.queued_overlay_dones,
+                },
+            ));
+        }
+    };
+
+    finalize_direct_scanout_slot(
+        rt,
+        slot,
+        &req,
+        FinalizedDirectScanout {
+            wl_surface: primary.wl_surface,
+            fb: primary.fb,
+            held_buffer: primary.held_buffer,
+            held_overlay_fbs: overlays.held_overlay_fbs,
+            assigned_overlay_handles: overlays.assigned_overlay_handles,
+            queued_overlay_dones: overlays.queued_overlay_dones,
+            was_async_flip,
+        },
+    );
+    Ok(())
+}
+
+fn prepare_primary_scanout(
+    rt: &mut DrmRuntime,
+    slot: &DrmOutputSlot,
+    req: &DirectScanoutRequest<'_>,
+) -> Result<PreparedPrimaryScanout, DirectScanoutFallbackReason> {
+    let wl_surface = rt
+        .state
+        .windows
+        .get(&req.window_id)
+        .and_then(|w| w.wl_surface())
+        .ok_or(DirectScanoutFallbackReason::NoCandidate)?;
+    let surface_info =
+        inspect_surface_scanout_info(&wl_surface).ok_or(DirectScanoutFallbackReason::NoCandidate)?;
+    let primary_transform_plan = resolve_plane_transform_for_buffer(
+        surface_info.buffer_transform,
+        slot.output_transform(),
+        &slot.primary_plane_supported_transforms,
+    );
+    if primary_transform_plan.pre_rotate != OutputTransform::Normal {
+        return Err(DirectScanoutFallbackReason::TransformMismatch);
+    }
+
+    let (wl_buffer, held_buffer) =
+        extract_committed_wayland_buffer(&wl_surface).ok_or(DirectScanoutFallbackReason::NoCandidate)?;
+    if get_dmabuf(&wl_buffer).is_err() {
+        return Err(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
+    }
+
+    let fb = export_or_get_client_fb(rt, req, wl_buffer)?;
+    let acquire_fence = export_direct_scanout_acquire_fence(slot, &wl_surface, req.window_id)?;
+
+    Ok(PreparedPrimaryScanout {
+        wl_surface,
+        fb,
+        held_buffer,
+        acquire_fence,
+        primary_transform_plan,
+    })
+}
+
+fn export_or_get_client_fb(
+    rt: &mut DrmRuntime,
+    req: &DirectScanoutRequest<'_>,
+    wl_buffer: WlBuffer,
+) -> Result<Arc<GbmFramebuffer>, DirectScanoutFallbackReason> {
+    if let Some(cached) = rt.client_fb_cache.get(req.buffer_id) {
+        return Ok(Arc::clone(cached));
+    }
+    let exported = rt
+        .exporter
+        .add_framebuffer(&rt.drm_fd, ExportBuffer::Wayland(&wl_buffer), false)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            rt.exporter
+                .add_framebuffer(&rt.drm_fd, ExportBuffer::Wayland(&wl_buffer), true)
+                .ok()
+                .flatten()
+        });
+    let Some(gbm_fb) = exported else {
+        debug!(
+            window_id = ?req.window_id,
+            buffer_id = ?req.buffer_id,
+            fourcc = format_args!("{:#010x}", req.format.fourcc),
+            modifier = format_args!("{:#x}", req.format.modifier),
+            "Direct Scanout client framebuffer export failed; falling back to compositing"
+        );
+        return Err(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
+    };
+    let fb_arc = Arc::new(gbm_fb);
+    rt.client_fb_cache
+        .insert(req.buffer_id, Some(wl_buffer), Arc::clone(&fb_arc));
+    Ok(fb_arc)
+}
+
+fn export_direct_scanout_acquire_fence(
+    slot: &DrmOutputSlot,
+    wl_surface: &WlSurface,
+    window_id: WindowId,
+) -> Result<Option<OwnedFd>, DirectScanoutFallbackReason> {
+    let sync_points = surface_sync_points(wl_surface);
+    if sync_points.acquire_point.is_none() {
+        return Ok(None);
+    }
+    if !slot.supports_in_fence {
+        debug!(
+            ?window_id,
+            "Direct Scanout client attached acquire sync point without atomic IN_FENCE_FD; falling back to compositing"
+        );
+        return Err(DirectScanoutFallbackReason::ExplicitSyncUnavailable);
+    }
+    sync_points.export_acquire_sync_file().map_err(|err| {
+        debug!(
+            ?window_id,
+            error = %err,
+            "Direct Scanout acquire sync_file export failed; falling back to compositing"
+        );
+        DirectScanoutFallbackReason::ExplicitSyncUnavailable
+    })
+}
+
+fn prepare_direct_scanout_overlays(
+    rt: &mut DrmRuntime,
+    slot: &DrmOutputSlot,
+    overlays: &[OverlayPlaneAssignment],
+) -> Result<PreparedOverlayPlanes, DirectScanoutFallbackReason> {
+    let mut prepared = PreparedOverlayPlanes {
+        held_overlay_fbs: Vec::with_capacity(overlays.len()),
+        assigned_overlay_handles: Vec::with_capacity(overlays.len()),
+        overlay_plane_configs: Vec::with_capacity(overlays.len()),
+        queued_overlay_dones: Vec::new(),
+    };
+
+    for assignment in overlays {
+        if let Err(reason) = prepare_single_overlay_plane(rt, slot, assignment, &mut prepared) {
+            requeue_overlay_dones(&mut rt.state, prepared.queued_overlay_dones);
+            return Err(reason);
+        }
+    }
+    Ok(prepared)
+}
+
+fn requeue_overlay_dones(
+    state: &mut crate::state::KylverState,
+    dones: Vec<(PanelId, u32, u32)>,
+) {
+    for (pid, slot_idx, frame_seq) in dones {
+        state.shell.queue_frame_done(pid, slot_idx, frame_seq);
+    }
+}
+
+fn prepare_single_overlay_plane(
+    rt: &mut DrmRuntime,
+    slot: &DrmOutputSlot,
+    assignment: &OverlayPlaneAssignment,
+    prepared: &mut PreparedOverlayPlanes,
+) -> Result<(), DirectScanoutFallbackReason> {
+    let panel_id = PanelId(assignment.panel_id);
+    let overlay_err =
+        DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::HudOrOsd);
+    let overlay_handle = *slot
+        .overlay_plane_handles
+        .get(assignment.plane_index)
+        .ok_or(overlay_err)?;
+    let kms_transform = resolve_overlay_kms_transform(slot, assignment.plane_index)?;
+
+    sync_promoted_overlay_panel(rt, panel_id, &mut prepared.queued_overlay_dones)?;
+
+    let (overlay_fb, src_w, src_h) = ensure_panel_overlay_framebuffer(
+        PanelOverlayFbDevices {
+            drm_fd: &rt.drm_fd,
+            gbm: &rt.gbm,
+            render_node: rt.render_node,
+        },
+        &rt.panel_host,
+        &mut rt.overlay_fb_cache,
+        panel_id,
+    )
+    .ok_or_else(|| {
+        debug!(
+            ?panel_id,
+            plane_index = assignment.plane_index,
+            "overlay panel DMA-BUF framebuffer export failed; falling back to compositing"
+        );
+        overlay_err
+    })?;
+
+    let dst_rect = rect_to_physical_i32(assignment.dst_rect).ok_or(overlay_err)?;
+    let overlay_fb_handle: framebuffer::Handle = *overlay_fb.as_ref().as_ref();
+    prepared.held_overlay_fbs.push(overlay_fb);
+    prepared.assigned_overlay_handles.push(overlay_handle);
+    prepared.overlay_plane_configs.push((
+        overlay_handle,
+        PlaneConfig {
+            src: Rectangle::from_size((f64::from(src_w), f64::from(src_h)).into()),
+            dst: dst_rect,
+            transform: kms_transform,
+            alpha: 1.0,
+            damage_clips: None,
+            fb: overlay_fb_handle,
+            fence: None,
+        },
+    ));
+    Ok(())
+}
+
+fn resolve_overlay_kms_transform(
+    slot: &DrmOutputSlot,
+    plane_index: usize,
+) -> Result<Transform, DirectScanoutFallbackReason> {
+    let supported = slot
+        .overlay_plane_supported_transforms
+        .get(plane_index)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let plan = resolve_plane_transform_for_buffer(
+        OutputTransform::Normal,
+        slot.output_transform(),
+        supported,
+    );
+    if plan.pre_rotate != OutputTransform::Normal {
+        return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
+            OverlayBlockerKind::HudOrOsd,
+        ));
+    }
+    Ok(plan.kms_transform)
+}
+
+fn sync_promoted_overlay_panel(
+    rt: &mut DrmRuntime,
+    panel_id: PanelId,
+    queued_overlay_dones: &mut Vec<(PanelId, u32, u32)>,
+) -> Result<(), DirectScanoutFallbackReason> {
+    let overlay_err =
+        DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::HudOrOsd);
+    let panel_sync = rt.state.shell.panel_mut(panel_id).map(|rec| {
+        (
+            rec.panel_key.clone(),
+            rec.geometry.width.max(1),
+            rec.geometry.height.max(1),
+            rec.pending_ring.take(),
+            rec.pending_commit,
+        )
+    });
+    let Some((panel_key, width, height, pending_ring, pending_commit)) = panel_sync else {
+        return Err(overlay_err);
+    };
+
+    if let Err(err) =
+        ensure_overlay_panel_registered_and_sized(rt, panel_id, (panel_key, width, height))
+    {
+        if let Some(ring) = pending_ring
+            && let Some(rec) = rt.state.shell.panel_mut(panel_id)
+        {
+            rec.pending_ring = Some(ring);
+        }
+        return Err(err);
+    }
+    if let Some(ring) = pending_ring
+        && let Err(err) = rt.panel_host.attach_ring(panel_id, ring)
+    {
+        debug!(
+            ?panel_id,
+            error = %err,
+            "promoted overlay panel ring attach failed; falling back to compositing"
+        );
+        return Err(overlay_err);
+    }
+    if let Some(commit) = pending_commit {
+        ingest_overlay_panel_commit(rt, panel_id, commit, queued_overlay_dones)?;
+    }
+    Ok(())
+}
+
+fn ensure_overlay_panel_registered_and_sized(
+    rt: &mut DrmRuntime,
+    panel_id: PanelId,
+    meta: (String, u32, u32),
+) -> Result<(), DirectScanoutFallbackReason> {
+    let (panel_key, width, height) = meta;
+    let overlay_err =
+        DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::HudOrOsd);
+    if rt.panel_host.panel(panel_id).is_none()
+        && let Err(err) = rt
+            .panel_host
+            .register_panel(panel_id, panel_key, width, height)
+    {
+        debug!(
+            ?panel_id,
+            error = %err,
+            "promoted overlay panel registration failed; falling back to compositing"
+        );
+        return Err(overlay_err);
+    }
+    let needs_resize = rt
+        .panel_host
+        .panel(panel_id)
+        .is_some_and(|s| s.width() != width || s.height() != height);
+    if needs_resize {
+        if let Err(err) = rt.panel_host.resize(panel_id, width, height) {
+            debug!(
+                ?panel_id,
+                width,
+                height,
+                error = %err,
+                "promoted overlay panel resize failed; falling back to compositing"
+            );
+            return Err(overlay_err);
+        }
+        rt.overlay_fb_cache.remove(&panel_id);
+    }
+    Ok(())
+}
+
+fn ingest_overlay_panel_commit(
+    rt: &mut DrmRuntime,
+    panel_id: PanelId,
+    commit: kylver_gpu::PanelFrameCommit,
+    queued_overlay_dones: &mut Vec<(PanelId, u32, u32)>,
+) -> Result<(), DirectScanoutFallbackReason> {
+    let superseded_commits = rt
+        .state
+        .shell
+        .panel_mut(panel_id)
+        .map(|rec| std::mem::take(&mut rec.superseded_atlas_commits))
+        .unwrap_or_default();
+    let synced_superseded = queue_superseded_overlay_commits(rt, panel_id, superseded_commits);
+
+    if let Err(err) = rt.panel_host.ingest_commit(panel_id, &commit) {
+        debug!(
+            ?panel_id,
+            error = %err,
+            "promoted overlay panel commit ingest failed; falling back to compositing"
+        );
+        ack_overlay_panel_commits_immediately(&rt.state, panel_id, &synced_superseded);
+        return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
+            OverlayBlockerKind::HudOrOsd,
+        ));
+    }
+
+    if let Some(rec) = rt.state.shell.panel_mut(panel_id) {
+        rec.pending_commit = None;
+        rec.last_frame_seq = Some(commit.frame_seq);
+    }
+    for superseded in synced_superseded {
+        queued_overlay_dones.push((panel_id, superseded.slot_idx, superseded.frame_seq));
+    }
+    queued_overlay_dones.push((panel_id, commit.slot_idx, commit.frame_seq));
+    Ok(())
+}
+
+fn queue_superseded_overlay_commits(
+    rt: &mut DrmRuntime,
+    panel_id: PanelId,
+    superseded_commits: Vec<kylver_gpu::PanelFrameCommit>,
+) -> Vec<kylver_gpu::PanelFrameCommit> {
+    let mut synced = Vec::with_capacity(superseded_commits.len());
+    for superseded in superseded_commits {
+        if let Err(err) = rt.panel_host.queue_commit(panel_id, superseded) {
+            debug!(
+                ?panel_id,
+                frame_seq = superseded.frame_seq,
+                error = %err,
+                "skipping faulty superseded overlay panel atlas commit"
+            );
+            ack_overlay_panel_commits_immediately(&rt.state, panel_id, &[superseded]);
+        } else {
+            synced.push(superseded);
+        }
+    }
+    synced
+}
+
+fn ack_overlay_panel_commits_immediately(
+    state: &crate::state::KylverState,
+    panel_id: PanelId,
+    commits: &[kylver_gpu::PanelFrameCommit],
+) {
+    let Some(rec) = state.shell.panel(panel_id) else {
+        return;
+    };
+    if !rec.resource.is_alive() {
+        return;
+    }
+    for commit in commits {
+        rec.resource.frame_done(commit.slot_idx, commit.frame_seq);
+    }
+}
+
+struct CommitInputs<'a> {
+    fb_handle: framebuffer::Handle,
+    acquire_fence: Option<&'a OwnedFd>,
+    primary_kms_transform: Transform,
+    vrr_commit: PreparedVrrCommit,
+    overlay_plane_configs: Vec<(plane::Handle, PlaneConfig<'static>)>,
+    assigned_overlay_handles: &'a [plane::Handle],
+}
+
+fn submit_direct_scanout_commit(
+    rt: &DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    req: &DirectScanoutRequest<'_>,
+    inputs: CommitInputs<'_>,
+) -> Result<bool, DrmError> {
+    let can_attempt_async_flip = can_attempt_drm_async_flip(DrmAsyncFlipAttemptArgs {
+        allow_async_flip: req.allow_async_flip,
+        first_frame: slot.first_frame,
+        commit_pending: slot.drm_surface.commit_pending() || inputs.vrr_commit.toggled,
+        surface_is_active: slot.drm_surface.is_active(),
+        vrr_enabled: slot.vrr.is_active() || inputs.vrr_commit.target_enabled,
+        primary_kms_transform: inputs.primary_kms_transform,
+        has_new_overlays: !req.overlays.is_empty(),
+        has_active_overlays: !slot.active_overlay_planes.is_empty(),
+        cursor_has_pending_atomic_update: slot.hw_cursor.has_pending_atomic_update(),
+        primary_plane_has_damage_clips: slot.primary_plane_has_damage_clips,
+        driver_supports_async_flip: slot.async_flip_capable(rt.async_flip_caps),
+        last_frame_direct_scanout: slot.last_frame_direct_scanout,
+        last_direct_scanout_format: slot.last_direct_scanout_format,
+        current_format: req.format,
+        format_rejected_for_async_flip: slot.rejected_async_flip_formats.contains(&req.format),
+    });
+
+    if can_attempt_async_flip && try_submit_async_flip(&rt.drm, slot, req, &inputs) {
+        return Ok(true);
+    }
+
+    let output_size = slot.physical_size_u32();
+    let cursor_plane_state = slot.hw_cursor.atomic_plane_state();
+    queue_direct_scanout_planes(
+        &slot.drm_surface,
+        &mut slot.vrr,
+        DirectScanoutPlanesSpec {
+            vrr_commit: inputs.vrr_commit,
+            output_size,
+            primary_fb: inputs.fb_handle,
+            primary_transform: inputs.primary_kms_transform,
+            primary_fence: inputs.acquire_fence.map(AsFd::as_fd),
+            primary_damage_clips: None,
+            overlay_plane_configs: inputs.overlay_plane_configs,
+            previously_active_overlays: &slot.active_overlay_planes,
+            assigned_overlay_handles: inputs.assigned_overlay_handles,
+            cursor_plane_state,
+            first_frame: slot.first_frame,
+        },
+    )?;
+    Ok(false)
+}
+
+fn try_submit_async_flip(
+    drm: &smithay::backend::drm::DrmDevice,
+    slot: &mut DrmOutputSlot,
+    req: &DirectScanoutRequest<'_>,
+    inputs: &CommitInputs<'_>,
+) -> bool {
+    match submit_drm_async_page_flip(
+        drm,
+        slot.drm_surface.is_legacy(),
+        slot.crtc,
+        slot.drm_surface.plane(),
+        slot.primary_async_props,
+        inputs.fb_handle,
+        inputs.acquire_fence.map(AsFd::as_fd),
+    ) {
+        Ok(()) => true,
+        Err(err) => {
+            if should_blacklist_async_flip_format(&err) {
+                slot.rejected_async_flip_formats.insert(req.format);
+            }
+            debug!(
+                window_id = ?req.window_id,
+                connector = %slot.name,
+                fb = ?inputs.fb_handle,
+                fourcc = format_args!("{:#010x}", req.format.fourcc),
+                modifier = format_args!("{:#x}", req.format.modifier),
+                error = %err,
+                "DRM async page flip rejected; retrying synchronized page flip on same frame"
+            );
+            false
+        }
+    }
+}
+
+struct QueueErrorContext {
+    err: DrmError,
+    fb_handle: framebuffer::Handle,
+    cursor_was_active: bool,
+    primary_kms_transform: Transform,
+    queued_overlay_dones: Vec<(PanelId, u32, u32)>,
+}
+
+fn handle_direct_scanout_queue_error(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    req: &DirectScanoutRequest<'_>,
+    ctx: QueueErrorContext,
+) -> DirectScanoutFallbackReason {
+    let output_transform = slot.output_transform();
+    debug!(
+        window_id = ?req.window_id,
+        connector = %slot.name,
+        fb = ?ctx.fb_handle,
+        overlay_count = req.overlays.len(),
+        error = %ctx.err,
+        "Direct Scanout DRM queue failed; falling back to compositing on same frame"
+    );
+    requeue_overlay_dones(&mut rt.state, ctx.queued_overlay_dones);
+    let busy = is_drm_error_busy(&ctx.err);
+
+    if req.overlays.is_empty() && ctx.cursor_was_active && !busy {
+        if slot.hw_cursor.handle_atomic_commit_error() {
+            debug!(
+                connector = %slot.name,
+                ?output_transform,
+                "hardware cursor plane rejected rotated atomic commit during Direct Scanout; downgraded cursor to pre-rotated sprite"
+            );
+        }
+        return DirectScanoutFallbackReason::SoftwareCursorActive;
+    }
+    if !req.overlays.is_empty() {
+        record_rejected_overlay_transforms(slot, req.overlays, output_transform, busy);
+        return DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::HudOrOsd);
+    }
+    if !busy && ctx.primary_kms_transform != Transform::Normal {
+        slot.primary_plane_supported_transforms
+            .retain(|&t| t != output_transform);
+    }
+    DirectScanoutFallbackReason::UnsupportedFormatOrModifier
+}
+
+fn record_rejected_overlay_transforms(
+    slot: &mut DrmOutputSlot,
+    overlays: &[OverlayPlaneAssignment],
+    output_transform: OutputTransform,
+    busy: bool,
+) {
+    if busy || output_transform == OutputTransform::Normal {
+        return;
+    }
+    for assignment in overlays {
+        if let Some(supported) = slot
+            .overlay_plane_supported_transforms
+            .get_mut(assignment.plane_index)
+        {
+            supported.retain(|&t| t != output_transform);
+        }
+    }
+    debug!(
+        connector = %slot.name,
+        ?output_transform,
+        overlay_count = overlays.len(),
+        "cached rejected non-Normal transform on DRM overlay planes to prevent per-frame atomic commit failures"
+    );
+}
+
+struct FinalizedDirectScanout {
+    wl_surface: WlSurface,
+    fb: Arc<GbmFramebuffer>,
+    held_buffer: Option<RendererBuffer>,
+    held_overlay_fbs: Vec<Arc<GbmFramebuffer>>,
+    assigned_overlay_handles: Vec<plane::Handle>,
+    queued_overlay_dones: Vec<(PanelId, u32, u32)>,
+    was_async_flip: bool,
+}
+
+fn finalize_direct_scanout_slot(
+    rt: &DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    req: &DirectScanoutRequest<'_>,
+    done: FinalizedDirectScanout,
+) {
+    // Consume the snapshotted sync points now that Direct Scanout succeeded so they are never
+    // re-waited on a future composited frame.
+    let _ = take_surface_sync_points(&done.wl_surface);
+
+    let feedbacks = PendingPresentationFeedbacks::collect_for_output(
+        &rt.state,
+        slot.output_id,
+        slot.mirror_of,
+        req.pointer_on_this_output,
+        true,
+        done.was_async_flip,
+    );
+
+    slot.pending_overlay_frame_dones
+        .extend(done.queued_overlay_dones);
+    slot.active_overlay_planes = done.assigned_overlay_handles;
+    if !done.was_async_flip {
+        slot.hw_cursor.mark_atomic_commit_applied();
+        slot.primary_plane_has_damage_clips = false;
+    }
+    // Direct Scanout bypasses our composited swapchain, so reset composited damage history and
+    // swapchain buffer ages for a clean full redraw whenever returning to compositing.
+    slot.damage_tracker.invalidate_full();
+    slot.pending_frame = Some(PresentedFrame::new(
+        PresentedBuffer::DirectScanout {
+            _fb: done.fb,
+            _overlay_fbs: done.held_overlay_fbs,
+            _held_buffer: done.held_buffer,
+        },
+        feedbacks,
+    ));
+    slot.vblank_pending = true;
+    slot.last_frame_async_flip = done.was_async_flip;
+    slot.async_flip_idle_cb.reset();
+    slot.last_direct_scanout_format = Some(req.format);
+    let frame_interval = slot_frame_interval(slot);
+    let sched_cfg = rt.effective_frame_scheduling_config();
+    slot.scheduler.record_frame_submitted(
+        req.render_started_at,
+        Instant::now(),
+        frame_interval,
+        sched_cfg,
+        done.was_async_flip || slot.vrr.is_active(),
+        true,
+    );
+    slot.busy_retry_at = None;
+    slot.first_frame = false;
+    slot.locked_frame_pending = false;
+    slot.session_lock_frame_pending = false;
+    slot.needs_redraw = false;
+}
