@@ -526,6 +526,72 @@ pub struct CaptureServiceSnapshot {
     pub last_event: Option<CaptureEventPayload>,
 }
 
+/// Resolved active window decoration pack snapshot mirrored into `kylver-shell` surfaces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellDecorationSnapshot {
+    /// Active window decoration pack ID (e.g. `"kylver.default"`, `"kylver.neon"`,
+    /// `"kylver.minimal"`).
+    pub pack_id: String,
+    /// Pure-Rust focused window [`kylver_core::DecorationSpec`] evaluated from the active pack.
+    pub spec: kylver_core::DecorationSpec,
+    /// Monotonic revision bumped whenever the active pack ID or loaded `.luau` rules change.
+    pub revision: u64,
+}
+
+impl Default for ShellDecorationSnapshot {
+    fn default() -> Self {
+        let ctx = shell_decoration_context(false);
+        let spec = kylver_core::CompiledDecorationSet::builtin_default().evaluate(&ctx);
+        Self {
+            pack_id: kylver_tokens::DEFAULT_DECORATION_ID.to_owned(),
+            spec,
+            revision: 1,
+        }
+    }
+}
+
+fn shell_decoration_context(is_light: bool) -> kylver_core::WindowDecorationContext<'static> {
+    kylver_core::WindowDecorationContext {
+        focused: true,
+        is_light,
+        decoration_style: kylver_core::DecorationStyle::TilingBorder,
+        app_id: "kylver-shell",
+        title: "Kylver Shell",
+        ..kylver_core::WindowDecorationContext::default()
+    }
+}
+
+fn evaluate_shell_decoration(
+    registry: &mut kylver_luau::DecorationPluginRegistry,
+    requested_id: &str,
+    theme_revision: u64,
+    is_light: bool,
+) -> ShellDecorationSnapshot {
+    use kylver_core::DecorationProvider as _;
+
+    if requested_id != registry.active_id()
+        && registry.resolve_id(requested_id).is_none()
+        && !registry.roots().is_empty()
+    {
+        registry.rescan_and_reload();
+    }
+    let _ = registry.sync_from_theme(requested_id);
+    let ctx = shell_decoration_context(is_light);
+    let spec = registry.resolve(&ctx, theme_revision);
+    ShellDecorationSnapshot {
+        pack_id: registry.active_id().to_owned(),
+        spec,
+        revision: registry.revision(),
+    }
+}
+
+fn decoration_content_changed(
+    prev: &ShellDecorationSnapshot,
+    next: &ShellDecorationSnapshot,
+) -> bool {
+    prev.pack_id != next.pack_id || prev.spec != next.spec
+}
+
 /// Immutable reactive state snapshot shared across all mounted `kylver-shell` surfaces.
 #[derive(Clone, Debug)]
 pub struct ShellSnapshot {
@@ -535,6 +601,8 @@ pub struct ShellSnapshot {
     pub clock: ClockSnapshot,
     /// Resolved semantic theme tokens and active preset metadata.
     pub theme: ThemeSnapshot,
+    /// Resolved active window decoration pack specification for shell surfaces.
+    pub decoration: ShellDecorationSnapshot,
     /// User shell configuration (`shell.toml`).
     pub config: ShellConfig,
     /// Launcher providers snapshot (apps, open windows, recent files, pins, menu tree).
@@ -624,6 +692,8 @@ pub struct ServicePaths {
     pub sync_config: Option<PathBuf>,
     /// Ascending-precedence external sync plugin search directories (`sync/`).
     pub sync_dirs: Vec<PathBuf>,
+    /// Ascending-precedence `.luau` window decoration pack search directories (`decorations/`).
+    pub decoration_dirs: Vec<PathBuf>,
     /// Optional per-user `input.toml` configuration path (`~/.config/kylver/input.toml` in live
     /// mode).
     pub input_config: Option<PathBuf>,
@@ -635,7 +705,7 @@ pub struct ServicePaths {
 impl ServicePaths {
     /// Builds paths pointing at the live Linux desktop environment (`~/.config/kylver/*`,
     /// `~/.local/state/kylver`, `~/.cache/kylver`, `$XDG_DATA_DIRS` / `$XDG_DATA_HOME`
-    /// `kylver/{shell.toml,theme.toml,themes,wallpapers,sync}`, and standard XDG
+    /// `kylver/{shell.toml,theme.toml,themes,wallpapers,sync,decorations}`, and standard XDG
     /// application/icon/recent locations).
     #[must_use]
     pub fn live() -> Self {
@@ -645,6 +715,7 @@ impl ServicePaths {
         let themes_dirs = kylver_tokens::loader::default_themes_dirs_with_env(&env);
         let sync_config = sync::sync_config_path_with_env(&env);
         let sync_dirs = kylver_tokens::default_sync_dirs();
+        let decoration_dirs = kylver_luau::DecorationPluginRegistry::default_roots(None);
         let input_config = kylver_tokens::user_input_path_with_env(&env);
         let path_dirs = std::env::var_os("PATH")
             .map(|raw| {
@@ -673,6 +744,7 @@ impl ServicePaths {
             path_dirs,
             sync_config,
             sync_dirs,
+            decoration_dirs,
             input_config,
             xdg_env: Some(env),
         }
@@ -709,6 +781,10 @@ impl ServicePaths {
             path_dirs: vec![root.join("bin")],
             sync_config: Some(root.join("config/kylver/sync.toml")),
             sync_dirs: vec![root.join("system/sync"), root.join("config/kylver/sync")],
+            decoration_dirs: vec![
+                root.join("system/decorations"),
+                root.join("config/decorations"),
+            ],
             input_config: Some(root.join("config/kylver/input.toml")),
             xdg_env: Some(xdg),
         }
@@ -737,6 +813,7 @@ impl ServicePaths {
             path_dirs: Vec::new(),
             sync_config: None,
             sync_dirs: Vec::new(),
+            decoration_dirs: Vec::new(),
             input_config: None,
             xdg_env: None,
         }
@@ -824,6 +901,7 @@ struct ServiceHubInner {
     state: RwLock<ShellSnapshot>,
     subscribers: Mutex<Vec<SubscriberEntry>>,
     theme: ThemeService,
+    decorations: Mutex<kylver_luau::DecorationPluginRegistry>,
     icon_cache: Arc<XdgIconCache>,
     tray: TrayService,
     media: MediaService,
@@ -1017,12 +1095,58 @@ impl ServiceHubInner {
         self.reload_theme_with_changed().0
     }
 
+    fn resolve_decoration_for_theme(&self, theme: &ThemeSnapshot) -> ShellDecorationSnapshot {
+        let mut reg = self
+            .decorations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        evaluate_shell_decoration(
+            &mut reg,
+            &theme.tokens.decoration,
+            theme.revision,
+            theme.tokens.is_light,
+        )
+    }
+
+    fn reload_decorations(&self) -> ShellDecorationSnapshot {
+        let theme = self.theme.snapshot();
+        let next_dec = {
+            let mut reg = self
+                .decorations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.rescan_and_reload();
+            evaluate_shell_decoration(
+                &mut reg,
+                &theme.tokens.decoration,
+                theme.revision,
+                theme.tokens.is_light,
+            )
+        };
+        self.mutate_slice(ServiceSlice::Theme, |snap| {
+            if decoration_content_changed(&snap.decoration, &next_dec) {
+                snap.decoration = next_dec.clone();
+                true
+            } else {
+                false
+            }
+        });
+        next_dec
+    }
+
     fn reload_theme_with_changed(&self) -> (ThemeSnapshot, bool) {
         let next = self.theme.reload();
+        let next_dec = self.resolve_decoration_for_theme(&next);
         let mut theme_changed = false;
         self.mutate_slice(ServiceSlice::Theme, |snap| {
-            if snap.theme.tokens != next.tokens || snap.theme.active_preset != next.active_preset {
+            if snap.theme.tokens != next.tokens
+                || snap.theme.active_preset != next.active_preset
+                || decoration_content_changed(&snap.decoration, &next_dec)
+            {
                 snap.theme = next.clone();
+                if decoration_content_changed(&snap.decoration, &next_dec) {
+                    snap.decoration = next_dec.clone();
+                }
                 theme_changed = true;
                 true
             } else {
@@ -1061,10 +1185,12 @@ impl ServiceHubInner {
 
     fn apply_theme_toml(&self, toml_payload: &str) -> Result<ThemeSnapshot, ServiceError> {
         let next = self.theme.apply_toml(toml_payload)?;
+        let next_dec = self.resolve_decoration_for_theme(&next);
         self.icon_cache.invalidate();
         self.notifications.invalidate_icon_cache();
         self.mutate_slice(ServiceSlice::Theme, |snap| {
             snap.theme = next.clone();
+            snap.decoration = next_dec.clone();
             true
         });
         self.request_sync(false);
@@ -1073,10 +1199,12 @@ impl ServiceHubInner {
 
     fn apply_theme_preset(&self, preset_name: &str) -> Result<ThemeSnapshot, ServiceError> {
         let next = self.theme.apply_preset(preset_name)?;
+        let next_dec = self.resolve_decoration_for_theme(&next);
         self.icon_cache.invalidate();
         self.notifications.invalidate_icon_cache();
         self.mutate_slice(ServiceSlice::Theme, |snap| {
             snap.theme = next.clone();
+            snap.decoration = next_dec.clone();
             true
         });
         self.request_sync(false);
@@ -1085,9 +1213,14 @@ impl ServiceHubInner {
 
     fn preview_theme_preset(&self, slug: Option<&str>) -> Result<ThemeSnapshot, ServiceError> {
         let next = self.theme.preview_theme_preset(slug)?;
+        let next_dec = self.resolve_decoration_for_theme(&next);
         self.mutate_slice(ServiceSlice::Theme, |snap| {
-            if snap.theme != next {
+            let dec_changed = decoration_content_changed(&snap.decoration, &next_dec);
+            if snap.theme != next || dec_changed {
                 snap.theme = next.clone();
+                if dec_changed {
+                    snap.decoration = next_dec.clone();
+                }
                 true
             } else {
                 false
@@ -1099,8 +1232,10 @@ impl ServiceHubInner {
     fn remove_user_theme(&self, slug: &str) -> Result<(), ServiceError> {
         self.theme.remove_user_theme(slug)?;
         let next = self.theme.snapshot();
+        let next_dec = self.resolve_decoration_for_theme(&next);
         self.mutate_slice(ServiceSlice::Theme, |snap| {
             snap.theme = next.clone();
+            snap.decoration = next_dec.clone();
             true
         });
         self.refresh_launcher();
@@ -1421,10 +1556,23 @@ impl ServiceHub {
             kylver_tokens::InputConfigStore::in_memory(kylver_tokens::InputConfig::default())
         };
 
+        let initial_theme = theme.snapshot();
+        let mut decorations = kylver_luau::DecorationPluginRegistry::discover(
+            paths.decoration_dirs.clone(),
+            Some(initial_theme.tokens.decoration.as_str()),
+        );
+        let initial_decoration = evaluate_shell_decoration(
+            &mut decorations,
+            &initial_theme.tokens.decoration,
+            initial_theme.revision,
+            initial_theme.tokens.is_light,
+        );
+
         let initial = ShellSnapshot {
             compositor,
             clock: ClockSnapshot::now(),
-            theme: theme.snapshot(),
+            theme: initial_theme,
+            decoration: initial_decoration,
             config,
             launcher,
             tray: tray.snapshot(),
@@ -1450,6 +1598,7 @@ impl ServiceHub {
             state: RwLock::new(initial),
             subscribers: Mutex::new(Vec::new()),
             theme,
+            decorations: Mutex::new(decorations),
             icon_cache,
             tray,
             media,
@@ -2471,9 +2620,16 @@ impl ServiceHub {
     }
 
     /// Reloads the layered system and user `theme.toml` files from disk, invalidates the XDG icon
-    /// cache, and wakes [`ServiceSlice::Theme`] subscribers.
+    /// cache, synchronizes the active window decoration pack, and wakes [`ServiceSlice::Theme`]
+    /// subscribers.
     pub fn reload_theme(&self) -> ThemeSnapshot {
         self.inner.reload_theme()
+    }
+
+    /// Rescans and reloads `.luau` window decoration packs from configured search directories,
+    /// waking [`ServiceSlice::Theme`] subscribers if the resolved active spec changed.
+    pub fn reload_decorations(&self) -> ShellDecorationSnapshot {
+        self.inner.reload_decorations()
     }
 
     /// Reloads `shell.toml` from disk (keeping the previous config if the file is malformed) and
@@ -2900,6 +3056,39 @@ impl ServiceHub {
                 Ok(guard) => self.record_watcher(guard),
                 Err(err) => {
                     tracing::warn!(error = %err, "failed to start theme.toml watcher");
+                }
+            }
+        }
+
+        // 3b. Window decoration pack directory watcher (`decorations/` + pack subdirs).
+        if !self.inner.paths.decoration_dirs.is_empty() {
+            let mut dec_targets = Vec::new();
+            for dir in &self.inner.paths.decoration_dirs {
+                dec_targets.push(WatchTarget::dir(dir.clone()));
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let sub = entry.path();
+                        if sub.is_dir() {
+                            dec_targets.push(WatchTarget::dir(sub));
+                        }
+                    }
+                }
+            }
+            if !dec_targets.is_empty() {
+                let inner = Arc::clone(&self.inner);
+                match spawn_debounced_watcher(
+                    &rt,
+                    dec_targets,
+                    DEFAULT_DEBOUNCE,
+                    Arc::clone(&self.inner.running),
+                    move || {
+                        let _ = inner.reload_decorations();
+                    },
+                ) {
+                    Ok(guard) => self.record_watcher(guard),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to start decorations watcher");
+                    }
                 }
             }
         }
@@ -4375,6 +4564,121 @@ mod tests {
             .expect("second async step -5");
         assert_eq!(stepped_again.percent, 75);
         assert_eq!(transport.get_calls(), vec![7, 7]);
+
+        hub.stop();
+    }
+
+    #[test]
+    fn service_hub_loads_switches_and_reloads_window_decoration_packs_live() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let bundled_decorations = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../decorations");
+        let custom_decorations = tmp.path().join("custom-decorations");
+        std::fs::create_dir_all(&custom_decorations).expect("mkdir custom decorations");
+
+        let mut paths = ServicePaths::in_dir(tmp.path());
+        paths.decoration_dirs = vec![bundled_decorations, custom_decorations.clone()];
+        let hub = ServiceHub::with_paths(paths);
+
+        // Initial snapshot resolves bundled `kylver.default`.
+        let initial = hub.snapshot();
+        assert_eq!(initial.decoration.pack_id, "kylver.default");
+        assert!(initial.decoration.spec.enabled);
+        assert!(!initial.decoration.spec.borders.is_empty());
+        assert!(!initial.decoration.spec.shadows.is_empty());
+        assert!(!initial.decoration.spec.glows.is_empty());
+        let rev_before = initial.slices.theme;
+
+        // Switching to `kylver.neon` via `apply_theme_toml` updates decoration spec and bumps
+        // `ServiceSlice::Theme` live.
+        let mut neon_tokens = initial.theme.tokens.clone();
+        neon_tokens.decoration = "kylver.neon".to_owned();
+        let neon_toml = toml::to_string_pretty(&neon_tokens).expect("serialize neon tokens");
+        hub.apply_theme_toml(&neon_toml)
+            .expect("apply neon theme toml");
+        let neon_snap = hub.snapshot();
+        assert_eq!(neon_snap.decoration.pack_id, "kylver.neon");
+        assert!(neon_snap.slices.theme > rev_before);
+        assert!(matches!(
+            neon_snap.decoration.spec.borders[0].paint,
+            kylver_core::BorderPaint::Gradient(_)
+        ));
+
+        // Switching to `kylver.minimal` drops shadows and glows cleanly.
+        let mut min_tokens = neon_snap.theme.tokens.clone();
+        min_tokens.decoration = "kylver.minimal".to_owned();
+        let min_toml = toml::to_string_pretty(&min_tokens).expect("serialize minimal tokens");
+        hub.apply_theme_toml(&min_toml)
+            .expect("apply minimal theme toml");
+        let min_snap = hub.snapshot();
+        assert_eq!(min_snap.decoration.pack_id, "kylver.minimal");
+        assert!(min_snap.decoration.spec.shadows.is_empty());
+        assert!(min_snap.decoration.spec.glows.is_empty());
+
+        // Adding a custom pack on disk and reloading picks it up live without restart.
+        let user_pack_dir = custom_decorations.join("custom");
+        std::fs::create_dir_all(&user_pack_dir).expect("mkdir user pack");
+        std::fs::write(
+            user_pack_dir.join("manifest.toml"),
+            r#"
+id = "user.custom"
+name = "Custom"
+version = "0.1.0"
+kind = "decoration"
+entry = "decoration.luau"
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            user_pack_dir.join("decoration.luau"),
+            r#"
+return {
+    base = {
+        border = { width = 4, color = "border.danger" },
+        shadows = {},
+        glow = {},
+    },
+    rules = {},
+}
+"#,
+        )
+        .expect("write decoration.luau");
+
+        let mut custom_tokens = min_snap.theme.tokens.clone();
+        custom_tokens.decoration = "user.custom".to_owned();
+        let custom_toml = toml::to_string_pretty(&custom_tokens).expect("serialize custom tokens");
+        hub.apply_theme_toml(&custom_toml)
+            .expect("apply custom pack");
+        let custom_snap = hub.snapshot();
+        assert_eq!(custom_snap.decoration.pack_id, "user.custom");
+        assert_eq!(
+            custom_snap.decoration.spec.borders[0].widths.max_width(),
+            4.0
+        );
+
+        // Editing the pack on disk and invoking `reload_decorations` bumps the theme slice live.
+        let rev_custom = custom_snap.slices.theme;
+        std::fs::write(
+            user_pack_dir.join("decoration.luau"),
+            r#"
+return {
+    base = {
+        border = { width = 6, color = "text.success" },
+        shadows = {},
+        glow = {},
+    },
+    rules = {},
+}
+"#,
+        )
+        .expect("update decoration.luau");
+        let reloaded = hub.reload_decorations();
+        assert_eq!(reloaded.spec.borders[0].widths.max_width(), 6.0);
+        let after_reload = hub.snapshot();
+        assert!(after_reload.slices.theme > rev_custom);
+        assert_eq!(
+            after_reload.decoration.spec.borders[0].widths.max_width(),
+            6.0
+        );
 
         hub.stop();
     }

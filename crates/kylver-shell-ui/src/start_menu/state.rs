@@ -542,7 +542,9 @@ impl StartMenuState {
 
         if theme_changed || config_changed {
             let next_look = crate::look_from_snapshot(snap);
-            if next_look.scrollbar_hover_width != self.look.scrollbar_hover_width {
+            if next_look.scrollbar_hover_width != self.look.scrollbar_hover_width
+                || next_look.decoration != self.look.decoration
+            {
                 changed = true;
             }
             self.look = next_look;

@@ -29,8 +29,8 @@ use kylver_shell_core::{
     DEFAULT_LAUNCHER_PANEL_ID, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, DisplayCutouts,
     KeyboardMode, LogicalRect, NotchSpec, OutputInfo, PanelDriver, PanelRole, PanelRuntimeError,
     RunePanelComponent, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer,
-    SurfacePlacement, SurfaceSpec, compute_bar_bleed_insets,
-    translate_bar_rect_to_monitor_with_bleed,
+    SurfacePlacement, SurfaceSpec, bar_chrome_local_rect, compute_bar_bleed_insets,
+    expand_bar_rect_with_bleed, translate_bar_rect_to_monitor_with_bleed,
 };
 use rune::{Cursor, Cx, El, Family, TextStyle, Tx, col, el, row, text};
 use serde_json::json;
@@ -299,9 +299,11 @@ pub struct StatusBarState {
     pub panel_id: String,
     /// Latest reactive surface context pushed by `ShellHost`.
     pub ctx: SurfaceContext,
-    /// Cached [`KylverLook`] rebuilt whenever `theme.revision` or `[scrollbars]` config changes.
+    /// Cached [`KylverLook`] rebuilt whenever `theme.revision`, `decoration.revision`, or
+    /// `[scrollbars]` config changes.
     pub look: KylverLook,
     last_theme_revision: u64,
+    last_decoration_revision: u64,
     last_scrollbars: ScrollbarsConfig,
     edge_override: Option<BarEdge>,
     background_override: Option<BarBackgroundMode>,
@@ -340,6 +342,7 @@ impl StatusBarState {
         let panel_id = initial_ctx.panel_id.clone();
         let look = crate::look_from_snapshot(&initial_ctx.snapshot);
         let last_theme_revision = initial_ctx.snapshot.theme.revision;
+        let last_decoration_revision = initial_ctx.snapshot.decoration.revision;
         let last_scrollbars = initial_ctx.snapshot.config.scrollbars.clone();
         let visible = initial_ctx.visible;
         Self {
@@ -347,6 +350,7 @@ impl StatusBarState {
             ctx: initial_ctx,
             look,
             last_theme_revision,
+            last_decoration_revision,
             last_scrollbars,
             edge_override: None,
             background_override: None,
@@ -458,11 +462,13 @@ impl StatusBarState {
     #[must_use]
     pub fn translate_local_rect(&self, rect: [f32; 4]) -> Option<LogicalRect> {
         let edge = self.effective_edge();
+        let background = self.effective_background();
         let metrics = self.effective_metrics();
         let transform = BarAnchorTransform::from_context(
             &self.ctx,
             &self.look,
             edge,
+            background,
             metrics,
             self.notch.as_ref(),
         );
@@ -480,11 +486,13 @@ impl StatusBarState {
             return;
         }
         let edge = self.effective_edge();
+        let background = self.effective_background();
         let metrics = self.effective_metrics();
         let transform = BarAnchorTransform::from_context(
             &self.ctx,
             &self.look,
             edge,
+            background,
             metrics,
             self.notch.as_ref(),
         );
@@ -502,8 +510,9 @@ impl StatusBarState {
     }
 
     /// Updates state from a newly pushed [`SurfaceContext`], refreshing the cached [`KylverLook`]
-    /// when `theme.revision` changes and re-translating cached built-in bar widget anchors into
-    /// any attached [`BarAnchorRegistry`]. Returns `true` to trigger a Rune frame rebuild.
+    /// when `theme.revision` or `decoration.revision` changes and re-translating cached built-in
+    /// bar widget anchors into any attached [`BarAnchorRegistry`]. Returns `true` to trigger a
+    /// Rune frame rebuild.
     pub fn sync_context(&mut self, ctx: &SurfaceContext) -> bool {
         self.sync_context_with_tx(ctx, None)
     }
@@ -515,10 +524,12 @@ impl StatusBarState {
         self.visible = ctx.visible;
         let prev_families = self.look.families.clone();
         if ctx.snapshot.theme.revision != self.last_theme_revision
+            || ctx.snapshot.decoration.revision != self.last_decoration_revision
             || ctx.snapshot.config.scrollbars != self.last_scrollbars
         {
             self.look = crate::look_from_snapshot(&ctx.snapshot);
             self.last_theme_revision = ctx.snapshot.theme.revision;
+            self.last_decoration_revision = ctx.snapshot.decoration.revision;
             self.last_scrollbars = ctx.snapshot.config.scrollbars.clone();
             if let Some(tx) = tx
                 && self.look.families != prev_families
@@ -531,27 +542,103 @@ impl StatusBarState {
         true
     }
 
-    /// Computes live output-local bar geometry from the active bar edge, metrics, notch floor,
-    /// and configured `floating_margin_x` / `floating_margin_y`.
+    /// Returns the effective bar thickness (accounting for active display cutout floors).
     #[must_use]
-    pub fn desired_geometry(&self, output_size: (f32, f32), floating: bool) -> LogicalRect {
+    pub fn effective_thickness(&self) -> f32 {
         let edge = self.effective_edge();
         let metrics = self.effective_metrics();
         let base_thickness = metrics.bar_thickness(edge);
-        let thickness = if self.ctx.snapshot.config.bar.display_cutouts_enabled {
+        if self.ctx.snapshot.config.bar.display_cutouts_enabled {
             self.notch.as_ref().map_or(base_thickness, |n| {
                 n.effective_bar_size(edge, base_thickness)
             })
         } else {
             base_thickness
-        };
+        }
+    }
+
+    /// Returns the effective outward shadow/glow bleed distance in logical pixels (`0.0` when
+    /// `BarBackgroundMode::Transparent` or no bar shadow/glow effect is active).
+    #[must_use]
+    pub fn effective_shadow_bleed_px(&self, floating: bool) -> f32 {
+        let transparent = self.effective_background() == BarBackgroundMode::Transparent;
+        self.look.bar_shadow_bleed_px(floating, transparent)
+    }
+
+    /// Computes live output-local bar surface geometry from the active bar edge, metrics, notch
+    /// floor, configured `floating_margin_x` / `floating_margin_y`, and any active shadow/glow
+    /// bleed expansion so shadows and glows render unclipped.
+    #[must_use]
+    pub fn desired_geometry(&self, output_size: (f32, f32), floating: bool) -> LogicalRect {
+        let edge = self.effective_edge();
+        let thickness = self.effective_thickness();
+        let fx = self.ctx.snapshot.config.bar.floating_margin_x;
+        let fy = self.ctx.snapshot.config.bar.floating_margin_y;
         let placement = SurfacePlacement::Bar {
             edge,
             thickness: thickness.max(1.0),
-            floating_margin_x: self.ctx.snapshot.config.bar.floating_margin_x,
-            floating_margin_y: self.ctx.snapshot.config.bar.floating_margin_y,
+            floating_margin_x: fx,
+            floating_margin_y: fy,
         };
-        placement.resolve_rect(output_size, floating)
+        let base_rect = placement.resolve_rect(output_size, floating);
+        let bleed_px = self.effective_shadow_bleed_px(floating);
+        if bleed_px <= 0.0 {
+            return base_rect;
+        }
+        let insets =
+            compute_bar_bleed_insets(edge, output_size, floating.then_some((fx, fy)), bleed_px);
+        expand_bar_rect_with_bleed(edge, base_rect, output_size, insets)
+    }
+
+    /// Computes the surface-local pointer input region for the status bar so transparent
+    /// shadow/glow bleed margins never intercept clicks intended for windows underneath.
+    ///
+    /// Returns `None` when no shadow/glow bleed padding is active (bar fills 100% of its surface).
+    #[must_use]
+    pub fn desired_input_region(&self, elements: &[rune::ElementInfo]) -> Option<Vec<LogicalRect>> {
+        let floating = self.ctx.snapshot.config.bar.floating;
+        let bleed_px = self.effective_shadow_bleed_px(floating);
+        if bleed_px <= 0.0 {
+            return None;
+        }
+        if !self.visible {
+            return Some(Vec::new());
+        }
+        if let Some(bar_rect) = elements
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some("status-bar-root"))
+            .map(|el| LogicalRect::from_array(el.rect))
+            .filter(|r| {
+                r.x.is_finite()
+                    && r.y.is_finite()
+                    && r.width.is_finite()
+                    && r.height.is_finite()
+                    && r.width > 0.0
+                    && r.height > 0.0
+            })
+        {
+            return Some(vec![bar_rect]);
+        }
+        let edge = self.effective_edge();
+        let thickness = self.effective_thickness();
+        let output_size = self.ctx.output_size();
+        let fx = self.ctx.snapshot.config.bar.floating_margin_x;
+        let fy = self.ctx.snapshot.config.bar.floating_margin_y;
+        let base_rect = SurfacePlacement::Bar {
+            edge,
+            thickness: thickness.max(1.0),
+            floating_margin_x: fx,
+            floating_margin_y: fy,
+        }
+        .resolve_rect(output_size, floating);
+        let insets =
+            compute_bar_bleed_insets(edge, output_size, floating.then_some((fx, fy)), bleed_px);
+        Some(vec![bar_chrome_local_rect(
+            edge,
+            base_rect,
+            output_size,
+            insets,
+        )])
     }
 
     /// Computes the live exclusive zone reservation `(edge, thickness_px)`, returning `None` when
@@ -958,6 +1045,7 @@ impl StatusBar {
             .with_exclusive_zone_fn(|s, _spec, visible, floating| {
                 s.desired_exclusive_zone(visible, floating)
             })
+            .with_input_region_fn(|s, _spec, elements| s.desired_input_region(elements))
             .with_on_show(|s| {
                 s.visible = true;
                 s.ctx.visible = true;
@@ -1050,8 +1138,14 @@ impl ShellComponent for StatusBar {
             derived
         };
         if let Some(anchors) = &self.bar_anchors {
-            let transform =
-                BarAnchorTransform::from_context(ctx, &look, edge, metrics, self.notch.as_ref());
+            let transform = BarAnchorTransform::from_context(
+                ctx,
+                &look,
+                edge,
+                background,
+                metrics,
+                self.notch.as_ref(),
+            );
             let guard = self
                 .local_rects
                 .lock()
@@ -1087,6 +1181,83 @@ impl ShellComponent for StatusBar {
 
     fn on_hide(&mut self) {
         self.visible = false;
+    }
+
+    fn has_custom_input_region(&self) -> bool {
+        true
+    }
+
+    fn input_region(
+        &self,
+        ctx: &SurfaceContext,
+        elements: &[rune::ElementInfo],
+    ) -> Option<Vec<LogicalRect>> {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        let floating = ctx.snapshot.config.bar.floating;
+        let background = if self.background_overridden {
+            self.background
+        } else {
+            ctx.snapshot.config.bar.background
+        };
+        let bleed_px =
+            look.bar_shadow_bleed_px(floating, background == BarBackgroundMode::Transparent);
+        if bleed_px <= 0.0 {
+            return None;
+        }
+        if !ctx.visible {
+            return Some(Vec::new());
+        }
+        if let Some(bar_rect) = elements
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some("status-bar-root"))
+            .map(|el| LogicalRect::from_array(el.rect))
+            .filter(|r| {
+                r.x.is_finite()
+                    && r.y.is_finite()
+                    && r.width.is_finite()
+                    && r.height.is_finite()
+                    && r.width > 0.0
+                    && r.height > 0.0
+            })
+        {
+            return Some(vec![bar_rect]);
+        }
+        let edge = if self.edge_overridden {
+            self.edge
+        } else {
+            ctx.snapshot.config.bar.position
+        };
+        let metrics = if self.metrics_overridden {
+            self.metrics
+        } else {
+            BarMetrics::from_look(&look).with_height_scale(ctx.snapshot.config.bar.bar_height_scale)
+        };
+        let base_thickness = metrics.bar_thickness(edge);
+        let thickness = if ctx.snapshot.config.bar.display_cutouts_enabled {
+            self.notch.as_ref().map_or(base_thickness, |n| {
+                n.effective_bar_size(edge, base_thickness)
+            })
+        } else {
+            base_thickness
+        };
+        let output_size = ctx.output_size();
+        let fx = ctx.snapshot.config.bar.floating_margin_x;
+        let fy = ctx.snapshot.config.bar.floating_margin_y;
+        let base_rect = SurfacePlacement::Bar {
+            edge,
+            thickness: thickness.max(1.0),
+            floating_margin_x: fx,
+            floating_margin_y: fy,
+        }
+        .resolve_rect(output_size, floating);
+        let insets =
+            compute_bar_bleed_insets(edge, output_size, floating.then_some((fx, fy)), bleed_px);
+        Some(vec![bar_chrome_local_rect(
+            edge,
+            base_rect,
+            output_size,
+            insets,
+        )])
     }
 
     fn on_command(
@@ -1372,6 +1543,7 @@ impl BarAnchorTransform {
         ctx: &SurfaceContext,
         look: &KylverLook,
         edge: BarEdge,
+        background: BarBackgroundMode,
         metrics: BarMetrics,
         notch: Option<&NotchSpec>,
     ) -> Self {
@@ -1387,7 +1559,10 @@ impl BarAnchorTransform {
         let floating_margins = bar_cfg
             .floating
             .then_some((bar_cfg.floating_margin_x, bar_cfg.floating_margin_y));
-        let bleed_px = look.effects.for_bar().max_bleed_px();
+        let bleed_px = look.bar_shadow_bleed_px(
+            bar_cfg.floating,
+            background == BarBackgroundMode::Transparent,
+        );
         Self {
             edge,
             bar_thickness,
@@ -1572,6 +1747,7 @@ fn render_status_bar<S: StatusBarActionSink>(
             ctx,
             look,
             params.edge,
+            params.background,
             params.metrics,
             params.notch,
         ),
@@ -1709,7 +1885,10 @@ fn render_status_bar<S: StatusBarActionSink>(
     };
 
     let bar_fx = look.effects.for_bar();
-    let shadow_bleed = bar_fx.max_bleed_px();
+    let shadow_bleed = look.bar_shadow_bleed_px(
+        floating,
+        params.background == BarBackgroundMode::Transparent,
+    );
     let output_size = ctx.output_size();
     let bleed_insets = compute_bar_bleed_insets(
         params.edge,

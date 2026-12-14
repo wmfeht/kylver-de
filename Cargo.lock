@@ -2161,6 +2161,7 @@ name = "kylver-shell-ui"
 version = "0.1.0"
 dependencies = [
  "image",
+ "kylver-core",
  "kylver-kit",
  "kylver-luau",
  "kylver-protocol",

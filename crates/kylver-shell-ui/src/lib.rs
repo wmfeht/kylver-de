@@ -5,6 +5,7 @@
 pub mod bar;
 pub mod capture_hud;
 pub mod capture_overlay;
+pub mod decoration_bridge;
 pub mod lock_screen;
 pub mod luau_bar;
 pub mod luau_modal;
@@ -15,7 +16,8 @@ pub mod start_menu;
 pub mod tooltip;
 
 /// Builds a [`kylver_kit::look::KylverLook`] from a reactive [`kylver_services::ShellSnapshot`],
-/// applying both active semantic theme tokens and `[scrollbars]` hover expansion settings.
+/// applying active semantic theme tokens, `[scrollbars]` hover expansion settings, and inherited
+/// window decoration chrome when enabled.
 pub(crate) fn look_from_snapshot(
     snapshot: &kylver_services::ShellSnapshot,
 ) -> kylver_kit::look::KylverLook {
@@ -24,8 +26,20 @@ pub(crate) fn look_from_snapshot(
         .scrollbars
         .expand_on_hover
         .then_some(snapshot.config.scrollbars.hover_width as f32);
-    kylver_kit::look::KylverLook::from_tokens(&snapshot.theme.tokens)
-        .with_scrollbar_hover_width(hover_width)
+    let tokens = &snapshot.theme.tokens;
+    let look =
+        kylver_kit::look::KylverLook::from_tokens(tokens).with_scrollbar_hover_width(hover_width);
+    if tokens.effects.bar_decoration_effects || tokens.effects.shell_inherit_decorations {
+        let chrome = decoration_bridge::resolve_shell_decoration_chrome(
+            &snapshot.decoration.pack_id,
+            &snapshot.decoration.spec,
+            tokens,
+            &look,
+        );
+        look.with_decoration(chrome)
+    } else {
+        look
+    }
 }
 
 /// Computes the dynamic compositor [`kylver_protocol::shm_ring::PanelGlassSpec`] for floating
@@ -84,6 +98,7 @@ pub use capture_hud::{CAPTURE_HUD_SLICES, CaptureHudSurface};
 pub use capture_overlay::{
     CAPTURE_OVERLAY_SLICES, CaptureOverlay, CaptureOverlayState, CaptureTargetKind,
 };
+pub use decoration_bridge::{resolve_color_ref, resolve_shell_decoration_chrome};
 pub use lock_screen::{
     AUTH_CARD_WIDTH, AVATAR_SIZE_PX, LockScreenPalette, LockScreenView, MIN_LOCK_CONTRAST_RATIO,
     PASSWORD_FIELD_HEIGHT, composite_srgb_over, linear_contrast_ratio, lock_screen_font_setup,

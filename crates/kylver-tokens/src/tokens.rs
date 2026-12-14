@@ -382,6 +382,15 @@ pub struct SurfaceEffectsTokens {
     /// Whether docked status bars render a structural border.
     #[serde(default = "default_true")]
     pub bar_border: bool,
+    /// Whether the status bar inherits drop shadow and glow effects from the active window
+    /// decoration pack (`decorations/*/decoration.luau`) in both docked and floating modes.
+    #[serde(default)]
+    pub bar_decoration_effects: bool,
+    /// Whether shell surfaces (Start Menu, Luau widget popups/modals/HUDs, notification toasts,
+    /// and floating status bars) inherit borders, glow, and drop shadow styling from the active
+    /// window decoration pack.
+    #[serde(default)]
+    pub shell_inherit_decorations: bool,
 }
 
 impl Default for SurfaceEffectsTokens {
@@ -406,6 +415,8 @@ impl SurfaceEffectsTokens {
             bar_shadow: false,
             panel_border: true,
             bar_border: true,
+            bar_decoration_effects: false,
+            shell_inherit_decorations: false,
         }
     }
 
@@ -430,6 +441,8 @@ impl SurfaceEffectsTokens {
             bar_shadow: self.bar_shadow,
             panel_border: self.panel_border,
             bar_border: self.bar_border,
+            bar_decoration_effects: self.bar_decoration_effects,
+            shell_inherit_decorations: self.shell_inherit_decorations,
         }
     }
 }

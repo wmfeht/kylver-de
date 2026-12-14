@@ -264,7 +264,7 @@ pub(crate) fn zone_visible_for_search(zone: BarZone, entries: &[String], needle:
 }
 
 /// Searchable keywords for global settings search across the Bar page.
-pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border show status bar monitors monitor display displays single primary specific output target screen multi-monitor clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset";
+pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border decoration shadow glow inherit show status bar monitors monitor display displays single primary specific output target screen multi-monitor clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset";
 
 /// Returns `true` if `needle` (already lowercased) matches any bar setting, connected/target
 /// monitor connector, or placed widget ID.
@@ -548,6 +548,24 @@ fn placement_section(
             |s, on, _| {
                 s.patch_effects(SurfaceEffectsOverride {
                     bar_border: Some(on),
+                    ..SurfaceEffectsOverride::default()
+                });
+            },
+        )));
+    }
+
+    if matches("bar decoration drop shadow glow effects inherit window pack chrome") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "bar-decoration-effects",
+                "Inherit decoration shadow & glow",
+                "Apply drop shadow and glow effects from the active window decoration pack to docked and floating bars.",
+            ),
+            state.theme_snapshot.tokens.effects.bar_decoration_effects,
+            |s, on, _| {
+                s.patch_effects(SurfaceEffectsOverride {
+                    bar_decoration_effects: Some(on),
                     ..SurfaceEffectsOverride::default()
                 });
             },

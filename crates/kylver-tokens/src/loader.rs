@@ -481,6 +481,12 @@ pub struct SurfaceEffectsOverride {
     /// Override for `effects.bar_border`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bar_border: Option<bool>,
+    /// Override for `effects.bar_decoration_effects`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_decoration_effects: Option<bool>,
+    /// Override for `effects.shell_inherit_decorations`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell_inherit_decorations: Option<bool>,
 }
 
 /// Sparse 16-color ANSI terminal palette overrides (`[ansi]`).
@@ -907,6 +913,12 @@ impl ThemeOverride {
             }
             if let Some(v) = effects.bar_border {
                 tokens.effects.bar_border = v;
+            }
+            if let Some(v) = effects.bar_decoration_effects {
+                tokens.effects.bar_decoration_effects = v;
+            }
+            if let Some(v) = effects.shell_inherit_decorations {
+                tokens.effects.shell_inherit_decorations = v;
             }
         }
 
@@ -1818,6 +1830,16 @@ fn merge_override_into_toml_table(table: &mut toml::Table, patch: &ThemeOverride
             insert_opt_bool(sub, "bar_shadow", effects.bar_shadow);
             insert_opt_bool(sub, "panel_border", effects.panel_border);
             insert_opt_bool(sub, "bar_border", effects.bar_border);
+            insert_opt_bool(
+                sub,
+                "bar_decoration_effects",
+                effects.bar_decoration_effects,
+            );
+            insert_opt_bool(
+                sub,
+                "shell_inherit_decorations",
+                effects.shell_inherit_decorations,
+            );
         });
     }
 

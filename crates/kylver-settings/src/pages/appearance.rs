@@ -29,7 +29,7 @@ const UNFOCUSED_SNAPS: &[f64] = &[1.0];
 const ZERO_SNAP: &[f64] = &[0.0];
 
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd text interface font monospace mono typeface family typography base size scale layout omacast startmenu pinned tiles list shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused effects element glow bar glow spread drop shadow bar shadow offset backdrop dim darken scrim animations motion workspace slide gap reset theme overrides";
+pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale layout omacast startmenu pinned tiles list shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused effects element glow bar glow spread drop shadow bar shadow offset backdrop dim darken scrim animations motion workspace slide gap reset theme overrides";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting or theme on this page.
 #[must_use]
@@ -433,6 +433,48 @@ fn theme_card_section(
                 "In-compositor Luau SSD pack drawing window titlebars, frames, and active highlights.",
             ),
             control,
+        )));
+    }
+
+    if matches(
+        "window decoration pack inherit shell surfaces panels popups modals hud start menu notifications floating bar borders glow shadow",
+    ) {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "shell-inherit-decorations",
+                "Apply decorations to shell surfaces",
+                "Inherit borders, glow, and drop shadow from the active window decoration pack on Start Menu, plugin popups, modals, HUDs, notifications, and floating bars.",
+            )
+            .indented(),
+            tokens.effects.shell_inherit_decorations,
+            |s, on, _| {
+                s.patch_effects(SurfaceEffectsOverride {
+                    shell_inherit_decorations: Some(on),
+                    ..SurfaceEffectsOverride::default()
+                });
+            },
+        )));
+    }
+
+    if matches(
+        "window decoration pack bar drop shadow glow effects top status bar docked floating inherit",
+    ) {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "appearance-bar-decoration-effects",
+                "Apply decoration shadow & glow to bar",
+                "Inherit drop shadow and glow effects from the active window decoration pack on docked and floating status bars.",
+            )
+            .indented(),
+            tokens.effects.bar_decoration_effects,
+            |s, on, _| {
+                s.patch_effects(SurfaceEffectsOverride {
+                    bar_decoration_effects: Some(on),
+                    ..SurfaceEffectsOverride::default()
+                });
+            },
         )));
     }
 

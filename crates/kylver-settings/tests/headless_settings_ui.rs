@@ -3082,3 +3082,82 @@ fn bar_widget_drag_survives_same_page_nav_click_and_bar_reset() {
         rt.runtime().live_only_warnings()
     );
 }
+
+#[test]
+fn decoration_inheritance_toggles_persist_and_sync_across_appearance_and_bar_pages() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Appearance);
+    let _ = step_expect_frame(&mut rt, "initial appearance frame");
+
+    // Defaults are opt-in (`false`) for backwards compatibility.
+    assert!(!rt.inspect_state(|s| s.theme_snapshot.tokens.effects.shell_inherit_decorations));
+    assert!(!rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects));
+
+    // 1. Toggle "Apply decorations to shell surfaces" (#92) on Appearance page.
+    let (shell_x, shell_y) = rt
+        .runtime()
+        .find("settings-switch-shell-inherit-decorations")
+        .expect("shell-inherit-decorations switch must render on Appearance");
+    dispatch_pointer_button(&mut rt, shell_x, shell_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "shell inherit down");
+    dispatch_pointer_button(&mut rt, shell_x, shell_y, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "shell inherit up");
+    assert!(
+        rt.inspect_state(|s| s.theme_snapshot.tokens.effects.shell_inherit_decorations),
+        "toggling shell-inherit-decorations must persist and update state live"
+    );
+    assert!(
+        host.theme_snapshot()
+            .tokens
+            .effects
+            .shell_inherit_decorations
+    );
+
+    // 2. Toggle "Apply decoration shadow & glow to bar" (#63) on Appearance page.
+    let (bar_app_x, bar_app_y) = rt
+        .runtime()
+        .find("settings-switch-appearance-bar-decoration-effects")
+        .expect("appearance-bar-decoration-effects switch must render on Appearance");
+    dispatch_pointer_button(&mut rt, bar_app_x, bar_app_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "appearance bar deco down");
+    dispatch_pointer_button(&mut rt, bar_app_x, bar_app_y, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "appearance bar deco up");
+    assert!(
+        rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects),
+        "toggling appearance-bar-decoration-effects must persist and update state live"
+    );
+    assert!(host.theme_snapshot().tokens.effects.bar_decoration_effects);
+
+    // 3. Switch to Bar page and verify "Inherit decoration shadow & glow" reflects the same state
+    //    and toggles back to false cleanly.
+    let (nav_x, nav_y) = rt
+        .runtime()
+        .find("settings-nav-bar")
+        .expect("Bar nav button");
+    dispatch_pointer_button(&mut rt, nav_x, nav_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "bar nav down");
+    dispatch_pointer_button(&mut rt, nav_x, nav_y, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "switch to bar page");
+    assert!(rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects));
+
+    let (bar_x, bar_y) = rt
+        .runtime()
+        .find("settings-switch-bar-decoration-effects")
+        .expect("bar-decoration-effects switch must render on Bar page");
+    dispatch_pointer_button(&mut rt, bar_x, bar_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "bar deco down");
+    dispatch_pointer_button(&mut rt, bar_x, bar_y, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "bar deco up");
+    assert!(
+        !rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects),
+        "toggling bar-decoration-effects on Bar page must persist false"
+    );
+    assert!(!host.theme_snapshot().tokens.effects.bar_decoration_effects);
+    // Shell surface inheritance (#92) remains independently enabled!
+    assert!(
+        host.theme_snapshot()
+            .tokens
+            .effects
+            .shell_inherit_decorations
+    );
+}

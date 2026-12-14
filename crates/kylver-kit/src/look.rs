@@ -335,6 +335,199 @@ pub struct SurfaceEffects {
     pub panel_border_color: Option<Color>,
     /// Optional explicit override width for floating panel borders.
     pub panel_border_width: Option<f32>,
+    /// Whether status bars inherit drop shadow and glow effects from the active window decoration
+    /// pack (#63).
+    pub bar_decoration_effects: bool,
+    /// Whether shell panels, popups, modals, HUDs, notification toasts, Start Menu, and floating
+    /// status bars inherit borders, glow, and drop shadow styling from the active window
+    /// decoration pack (#92).
+    pub shell_inherit_decorations: bool,
+}
+
+/// Resolved border paint for a shell chrome surface inheriting window decorations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShellBorderPaint {
+    /// Single solid linear color (with border opacity already applied).
+    Solid(Color),
+    /// Two-stop vertical gradient (top edge to bottom edge) mapped onto `El::border_gradient`.
+    Gradient {
+        /// Top edge border color.
+        top: Color,
+        /// Bottom edge border color.
+        bottom: Color,
+    },
+}
+
+/// Optional dashed stroke parameters for an inherited shell chrome border.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShellBorderDash {
+    /// Dash length along the perimeter in logical pixels.
+    pub dash: f32,
+    /// Gap length along the perimeter in logical pixels.
+    pub gap: f32,
+    /// Initial phase offset along the perimeter in logical pixels.
+    pub phase: f32,
+}
+
+/// Resolved primary border ring inherited from the active window decoration pack.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShellBorderSpec {
+    /// Per-side `[top, right, bottom, left]` widths in logical pixels.
+    pub widths: [f32; 4],
+    /// Solid or vertical-gradient border paint.
+    pub paint: ShellBorderPaint,
+    /// Optional dashed stroke parameters.
+    pub dash: Option<ShellBorderDash>,
+}
+
+impl ShellBorderSpec {
+    /// Returns the widest positive finite edge stroke width.
+    #[must_use]
+    pub fn max_width(&self) -> f32 {
+        self.widths
+            .into_iter()
+            .map(finite_non_neg)
+            .fold(0.0_f32, f32::max)
+    }
+
+    /// Returns `true` when all four sides share the same border width.
+    #[must_use]
+    pub fn is_uniform(&self) -> bool {
+        let w = finite_non_neg(self.widths[0]);
+        (finite_non_neg(self.widths[1]) - w).abs() < 1e-3
+            && (finite_non_neg(self.widths[2]) - w).abs() < 1e-3
+            && (finite_non_neg(self.widths[3]) - w).abs() < 1e-3
+    }
+
+    /// Applies this resolved border ring onto `el`, preserving solid/gradient paint, per-side
+    /// widths, and optional dash pattern.
+    #[must_use]
+    pub fn apply_to(&self, mut el: El) -> El {
+        let max_w = self.max_width();
+        if max_w <= 0.0 {
+            return el;
+        }
+        el = match self.paint {
+            ShellBorderPaint::Solid(color) => {
+                if self.is_uniform() {
+                    el.border(max_w, color)
+                } else {
+                    el.border_sides(self.widths.map(finite_non_neg), color)
+                }
+            }
+            ShellBorderPaint::Gradient { top, bottom } => el.border_gradient(max_w, top, bottom),
+        };
+        if let Some(dash) = self.dash {
+            let d = finite_non_neg(dash.dash);
+            let g = finite_non_neg(dash.gap);
+            if d > 0.0 && g > 0.0 {
+                el = el
+                    .border_dash(d, g)
+                    .border_dash_phase(finite_or(dash.phase, 0.0));
+            }
+        }
+        el
+    }
+}
+
+/// Resolved drop-shadow or glow layer mapped onto [`rune::Shadow`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShellShadowSpec {
+    /// Horizontal offset in logical pixels.
+    pub x: f32,
+    /// Vertical offset in logical pixels.
+    pub y: f32,
+    /// Gaussian blur radius in logical pixels.
+    pub blur: f32,
+    /// Spread expansion/contraction in logical pixels.
+    pub spread: f32,
+    /// Linear color with effective opacity already applied to `color.a`.
+    pub color: Color,
+    /// `false` for outer drop shadows / outer halo glows; `true` for inner rim glows.
+    pub inset: bool,
+}
+
+impl ShellShadowSpec {
+    /// Converts this resolved layer into a sanitized [`rune::Shadow`].
+    #[must_use]
+    pub fn to_rune_shadow(self) -> Shadow {
+        Shadow {
+            x: finite_or(self.x, 0.0),
+            y: finite_or(self.y, 0.0),
+            blur: finite_non_neg(self.blur),
+            spread: finite_or(self.spread, 0.0),
+            color: Color {
+                a: clamp_unit(self.color.a, 0.0),
+                ..self.color
+            },
+            inset: self.inset,
+        }
+    }
+
+    /// Computes outward bleed distance in logical pixels (`0.0` for inner/inset or invisible layers).
+    #[must_use]
+    pub fn outward_bleed_px(self) -> f32 {
+        if self.inset || clamp_unit(self.color.a, 0.0) <= 1e-4 {
+            return 0.0;
+        }
+        let b = finite_non_neg(self.blur);
+        let s = finite_non_neg(self.spread);
+        let ox = finite_or(self.x, 0.0).abs();
+        let oy = finite_or(self.y, 0.0).abs();
+        (b * 1.5 + s + ox.max(oy)).max(0.0)
+    }
+}
+
+/// Resolved window-decoration chrome spec attached to [`KylverLook`] for shell surfaces
+/// inheriting active window decoration packs (`decorations/*/decoration.luau`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShellDecorationChrome {
+    /// Active window decoration pack ID (e.g. `"kylver.default"`, `"kylver.neon"`,
+    /// `"kylver.minimal"`).
+    pub pack_id: String,
+    /// Resolved corner radius in logical pixels (already scaled by theme roundness), if any.
+    pub corner_radius: Option<f32>,
+    /// Primary resolved border ring, if the active pack defines an enabled border.
+    pub border: Option<ShellBorderSpec>,
+    /// Resolved outer drop-shadow layers from the active decoration pack.
+    pub shadows: Vec<ShellShadowSpec>,
+    /// Resolved outer halo (`inset = false`) and inner rim (`inset = true`) glow layers.
+    pub glows: Vec<ShellShadowSpec>,
+    /// `true` when reduced motion (`animations_enabled == false`) settled dynamic glow pulses.
+    pub reduced_motion: bool,
+}
+
+impl ShellDecorationChrome {
+    /// Returns `true` when at least one visible shadow or glow layer is active.
+    #[must_use]
+    pub fn has_visible_effects(&self) -> bool {
+        self.shadows
+            .iter()
+            .chain(self.glows.iter())
+            .any(|layer| clamp_unit(layer.color.a, 0.0) > 1e-4)
+    }
+
+    /// Computes the maximum outward bleed distance (in logical pixels, clamped to `0.0..=64.0`)
+    /// needed so outer shadows and outer glows render unclipped inside a surface.
+    #[must_use]
+    pub fn max_bleed_px(&self) -> f32 {
+        let mut max_ext = 0.0_f32;
+        for layer in self.shadows.iter().chain(self.glows.iter()) {
+            max_ext = max_ext.max(layer.outward_bleed_px());
+        }
+        max_ext.ceil().clamp(0.0, 64.0)
+    }
+
+    /// Applies all visible drop-shadow and outer/inner glow layers onto `el`.
+    #[must_use]
+    pub fn apply_effects_to(&self, mut el: El) -> El {
+        for layer in self.shadows.iter().chain(self.glows.iter()) {
+            if clamp_unit(layer.color.a, 0.0) > 1e-4 {
+                el = el.box_shadow(layer.to_rune_shadow());
+            }
+        }
+        el
+    }
 }
 
 impl SurfaceEffects {
@@ -374,6 +567,8 @@ impl SurfaceEffects {
             panel_border: norm.panel_border,
             panel_border_color: None,
             panel_border_width: None,
+            bar_decoration_effects: norm.bar_decoration_effects,
+            shell_inherit_decorations: norm.shell_inherit_decorations,
         }
     }
 
@@ -544,6 +739,8 @@ pub struct KylverLook {
     pub transparency: Transparency,
     /// Expanded scrollbar width on pointer hover (`Some(8.0)` by default).
     pub scrollbar_hover_width: Option<f32>,
+    /// Optional resolved window decoration chrome inherited from the active decoration pack.
+    pub decoration: Option<ShellDecorationChrome>,
 }
 
 impl Default for KylverLook {
@@ -690,6 +887,7 @@ impl KylverLook {
             effects,
             transparency,
             scrollbar_hover_width: Some(8.0),
+            decoration: None,
         }
     }
 
@@ -735,6 +933,100 @@ impl KylverLook {
             .filter(|w| w.is_finite() && *w > 0.0)
             .map(|w| w.clamp(6.0, 24.0));
         self
+    }
+
+    /// Attaches resolved window-decoration chrome from the active window decoration pack.
+    #[must_use]
+    pub fn with_decoration(mut self, decoration: Option<ShellDecorationChrome>) -> Self {
+        self.decoration = decoration;
+        self
+    }
+
+    /// Returns the inherited [`ShellDecorationChrome`] for shell panels, popups, modals, HUDs,
+    /// notification toasts, and Start Menu when `effects.shell_inherit_decorations` is enabled.
+    #[must_use]
+    pub fn active_panel_decoration(&self) -> Option<&ShellDecorationChrome> {
+        if self.effects.shell_inherit_decorations {
+            self.decoration.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Returns the inherited [`ShellDecorationChrome`] driving drop shadow and glow effects on
+    /// the status bar.
+    ///
+    /// - Docked bar (`floating == false`): active only when `effects.bar_decoration_effects` is
+    ///   enabled (#63).
+    /// - Floating bar (`floating == true`): active when either `effects.bar_decoration_effects`
+    ///   (#63) or `effects.shell_inherit_decorations` (#92) is enabled.
+    #[must_use]
+    pub fn active_bar_decoration_effects(&self, floating: bool) -> Option<&ShellDecorationChrome> {
+        if self.effects.bar_decoration_effects
+            || (floating && self.effects.shell_inherit_decorations)
+        {
+            self.decoration.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Returns the inherited [`ShellDecorationChrome`] driving full 4-sided window borders and
+    /// corner radius on the status bar.
+    ///
+    /// Strictly gated to `floating == true` so docked bars remain flush against the screen edge
+    /// without 4-sided window borders (#92).
+    #[must_use]
+    pub fn active_bar_decoration_border(&self, floating: bool) -> Option<&ShellDecorationChrome> {
+        if floating && self.effects.shell_inherit_decorations {
+            self.decoration.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Computes the effective outward shadow/glow bleed (in logical pixels) required for a status
+    /// bar surface. Returns `0.0` whenever `transparent == true` (`BarBackgroundMode::Transparent`
+    /// hides bar chrome and effects).
+    #[must_use]
+    pub fn bar_shadow_bleed_px(&self, floating: bool, transparent: bool) -> f32 {
+        if transparent {
+            return 0.0;
+        }
+        if let Some(dec) = self.active_bar_decoration_effects(floating) {
+            dec.max_bleed_px()
+        } else {
+            self.effects.for_bar().max_bleed_px()
+        }
+    }
+
+    /// Applies either inherited decoration drop shadows/glows (when
+    /// `effects.shell_inherit_decorations` is enabled) or theme [`SurfaceEffects`] to a floating
+    /// shell panel element.
+    #[must_use]
+    pub fn apply_panel_effects(&self, el: El) -> El {
+        if let Some(dec) = self.active_panel_decoration() {
+            dec.apply_effects_to(el)
+        } else {
+            self.effects.apply_to(el)
+        }
+    }
+
+    /// Resolves a shell panel's effective corner radius, preferring the active window decoration
+    /// pack's resolved radius when `effects.shell_inherit_decorations` is enabled (preserving
+    /// square corners when `default_radius <= 0.0` or theme `roundness <= 0.0`).
+    #[must_use]
+    pub fn panel_corner_radius(&self, default_radius: f32) -> f32 {
+        let fallback = finite_non_neg(default_radius);
+        if fallback <= 0.0 || self.roundness <= 0.0 {
+            return 0.0;
+        }
+        if let Some(dec) = self.active_panel_decoration()
+            && let Some(r) = dec.corner_radius
+        {
+            return finite_non_neg(r);
+        }
+        fallback
     }
 
     /// Renders a semantic Lucide [`IconName`] with optical stroke-weight scaling.
@@ -1254,5 +1546,109 @@ mod tests {
         raised_only.transparency.frosted_glass = false;
         let raised_look = KylverLook::from_tokens(&raised_only);
         assert!((raised_look.transparency.overlay_opacity - 0.35).abs() < 1e-4);
+    }
+
+    #[test]
+    fn shell_decoration_chrome_gating_separates_docked_bar_floating_bar_and_panels() {
+        let chrome = ShellDecorationChrome {
+            pack_id: "kylver.neon".to_owned(),
+            corner_radius: Some(10.0),
+            border: Some(ShellBorderSpec {
+                widths: [2.5; 4],
+                paint: ShellBorderPaint::Gradient {
+                    top: Color::WHITE,
+                    bottom: Color::BLACK,
+                },
+                dash: None,
+            }),
+            shadows: vec![ShellShadowSpec {
+                x: 0.0,
+                y: 10.0,
+                blur: 24.0,
+                spread: 0.0,
+                color: Color::BLACK.alpha(0.45),
+                inset: false,
+            }],
+            glows: vec![
+                ShellShadowSpec {
+                    x: 0.0,
+                    y: 0.0,
+                    blur: 24.0,
+                    spread: 2.0,
+                    color: Color::WHITE.alpha(0.34),
+                    inset: false,
+                },
+                ShellShadowSpec {
+                    x: 0.0,
+                    y: 0.0,
+                    blur: 6.0,
+                    spread: 0.0,
+                    color: Color::WHITE.alpha(0.20),
+                    inset: true,
+                },
+            ],
+            reduced_motion: false,
+        };
+        assert_eq!(chrome.max_bleed_px(), 46.0);
+        assert!(chrome.has_visible_effects());
+
+        // Default flags (both false): neither panels nor bars inherit decoration chrome.
+        let base_tokens = SemanticTokens::dark_default();
+        let look_off = KylverLook::from_tokens(&base_tokens).with_decoration(Some(chrome.clone()));
+        assert!(look_off.active_panel_decoration().is_none());
+        assert!(look_off.active_bar_decoration_effects(false).is_none());
+        assert!(look_off.active_bar_decoration_effects(true).is_none());
+        assert!(look_off.active_bar_decoration_border(false).is_none());
+        assert!(look_off.active_bar_decoration_border(true).is_none());
+        assert_eq!(look_off.bar_shadow_bleed_px(false, false), 0.0);
+        assert_eq!(look_off.bar_shadow_bleed_px(true, false), 0.0);
+
+        // #63 only (`bar_decoration_effects = true`): docked & floating bars get shadow/glow bleed,
+        // neither gets 4-sided window borders, panels stay on default styling.
+        let mut bar_only_tokens = SemanticTokens::dark_default();
+        bar_only_tokens.effects.bar_decoration_effects = true;
+        let look_bar =
+            KylverLook::from_tokens(&bar_only_tokens).with_decoration(Some(chrome.clone()));
+        assert!(look_bar.active_panel_decoration().is_none());
+        assert!(look_bar.active_bar_decoration_effects(false).is_some());
+        assert!(look_bar.active_bar_decoration_effects(true).is_some());
+        assert!(look_bar.active_bar_decoration_border(false).is_none());
+        assert!(look_bar.active_bar_decoration_border(true).is_none());
+        assert_eq!(look_bar.bar_shadow_bleed_px(false, false), 46.0);
+        assert_eq!(look_bar.bar_shadow_bleed_px(true, false), 46.0);
+        // Transparent bar suppresses bleed even when bar_decoration_effects is true.
+        assert_eq!(look_bar.bar_shadow_bleed_px(false, true), 0.0);
+        assert_eq!(look_bar.bar_shadow_bleed_px(true, true), 0.0);
+
+        // #92 only (`shell_inherit_decorations = true`): panels & floating bar inherit full
+        // borders + effects, while docked bar gets NEITHER 4-sided borders NOR decoration bleed.
+        let mut shell_only_tokens = SemanticTokens::dark_default();
+        shell_only_tokens.effects.shell_inherit_decorations = true;
+        let look_shell =
+            KylverLook::from_tokens(&shell_only_tokens).with_decoration(Some(chrome.clone()));
+        assert!(look_shell.active_panel_decoration().is_some());
+        assert!(look_shell.active_bar_decoration_effects(false).is_none());
+        assert!(look_shell.active_bar_decoration_effects(true).is_some());
+        assert!(look_shell.active_bar_decoration_border(false).is_none());
+        assert!(look_shell.active_bar_decoration_border(true).is_some());
+        assert_eq!(look_shell.bar_shadow_bleed_px(false, false), 0.0);
+        assert_eq!(look_shell.bar_shadow_bleed_px(true, false), 46.0);
+        assert_eq!(look_shell.bar_shadow_bleed_px(true, true), 0.0);
+        assert_eq!(look_shell.panel_corner_radius(12.0), 10.0);
+        assert_eq!(look_shell.panel_corner_radius(0.0), 0.0);
+
+        // Both enabled: docked bar gets shadow/glow bleed (#63) without 4-sided borders, floating
+        // bar gets full borders + effects (#92).
+        let mut both_tokens = SemanticTokens::dark_default();
+        both_tokens.effects.bar_decoration_effects = true;
+        both_tokens.effects.shell_inherit_decorations = true;
+        let look_both = KylverLook::from_tokens(&both_tokens).with_decoration(Some(chrome));
+        assert!(look_both.active_panel_decoration().is_some());
+        assert!(look_both.active_bar_decoration_effects(false).is_some());
+        assert!(look_both.active_bar_decoration_border(false).is_none());
+        assert!(look_both.active_bar_decoration_effects(true).is_some());
+        assert!(look_both.active_bar_decoration_border(true).is_some());
+        assert_eq!(look_both.bar_shadow_bleed_px(false, false), 46.0);
+        assert_eq!(look_both.bar_shadow_bleed_px(true, false), 46.0);
     }
 }

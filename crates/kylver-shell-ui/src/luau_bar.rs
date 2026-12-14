@@ -17,8 +17,9 @@ use kylver_luau::{ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSour
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{BarLayoutConfig, BarZone, ServiceSlice};
 use kylver_shell_core::{
-    BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, ComponentHost, LogicalRect,
-    OutputInfo, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceSpec,
+    BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, ComponentHost, DEFAULT_OUTPUT_HEIGHT,
+    DEFAULT_OUTPUT_WIDTH, LogicalRect, OutputInfo, ShellComponent, ShellDispatcher, SurfaceContext,
+    SurfacePlacement, SurfaceSpec, bar_chrome_local_rect, compute_bar_bleed_insets,
     translate_bar_rect_to_monitor_with_bleed,
 };
 use rune::{Cx, El, el};
@@ -263,8 +264,10 @@ impl LuauBarExtensions {
             ctx.snapshot.config.bar.floating_margin_y,
         ));
         let bar_thickness = metrics.bar_thickness(edge);
-        let bar_fx = look.effects.for_bar();
-        let bleed_px = bar_fx.max_bleed_px();
+        let bleed_px = look.bar_shadow_bleed_px(
+            floating,
+            ctx.snapshot.config.bar.background == crate::BarBackgroundMode::Transparent,
+        );
 
         let mut elements = Vec::with_capacity(ext_ids.len());
         for (order_idx, ext_id) in ext_ids.into_iter().enumerate() {
@@ -463,6 +466,24 @@ impl ShellComponent for LuauStatusBar {
             ),
         };
 
+        let bar_fx = look.effects.for_bar();
+        let shadow_bleed = look.bar_shadow_bleed_px(
+            bar_cfg.floating,
+            bar_cfg.background == crate::BarBackgroundMode::Transparent,
+        );
+        let output_size = ctx.output_size();
+        let bleed_insets = compute_bar_bleed_insets(
+            edge,
+            (
+                output_size.0.max(DEFAULT_OUTPUT_WIDTH.min(output_size.0)),
+                output_size.1.max(DEFAULT_OUTPUT_HEIGHT.min(output_size.1)),
+            ),
+            bar_cfg
+                .floating
+                .then_some((bar_cfg.floating_margin_x, bar_cfg.floating_margin_y)),
+            shadow_bleed,
+        );
+
         compose_five_zone_bar(
             FiveZoneBarOptions {
                 key: &self.panel_id,
@@ -470,11 +491,84 @@ impl ShellComponent for LuauStatusBar {
                 metrics,
                 background: bar_cfg.background,
                 floating: bar_cfg.floating,
+                effects: Some(bar_fx),
+                shadow_bleed: bleed_insets.inward,
+                shadow_bleed_outer: bleed_insets.outer,
+                shadow_bleed_side: bleed_insets.side,
+                show_border: bar_fx.bar_border,
                 ..FiveZoneBarOptions::default()
             },
             zones,
             &look,
         )
+    }
+
+    fn has_custom_input_region(&self) -> bool {
+        true
+    }
+
+    fn input_region(
+        &self,
+        ctx: &SurfaceContext,
+        elements: &[rune::ElementInfo],
+    ) -> Option<Vec<LogicalRect>> {
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        let bar_cfg = &ctx.snapshot.config.bar;
+        let bleed_px = look.bar_shadow_bleed_px(
+            bar_cfg.floating,
+            bar_cfg.background == crate::BarBackgroundMode::Transparent,
+        );
+        if bleed_px <= 0.0 {
+            return None;
+        }
+        if !ctx.visible {
+            return Some(Vec::new());
+        }
+        let target_key = if self.composer.has_bar_extensions() {
+            self.panel_id.as_str()
+        } else {
+            "status-bar-root"
+        };
+        if let Some(bar_rect) = elements
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some(target_key))
+            .map(|el| LogicalRect::from_array(el.rect))
+            .filter(|r| {
+                r.x.is_finite()
+                    && r.y.is_finite()
+                    && r.width.is_finite()
+                    && r.height.is_finite()
+                    && r.width > 0.0
+                    && r.height > 0.0
+            })
+        {
+            return Some(vec![bar_rect]);
+        }
+        let edge = bar_cfg.position;
+        let metrics = BarMetrics::from_look(&look).with_height_scale(bar_cfg.bar_height_scale);
+        let thickness = metrics.bar_thickness(edge);
+        let output_size = ctx.output_size();
+        let base_rect = SurfacePlacement::Bar {
+            edge,
+            thickness: thickness.max(1.0),
+            floating_margin_x: bar_cfg.floating_margin_x,
+            floating_margin_y: bar_cfg.floating_margin_y,
+        }
+        .resolve_rect(output_size, bar_cfg.floating);
+        let insets = compute_bar_bleed_insets(
+            edge,
+            output_size,
+            bar_cfg
+                .floating
+                .then_some((bar_cfg.floating_margin_x, bar_cfg.floating_margin_y)),
+            bleed_px,
+        );
+        Some(vec![bar_chrome_local_rect(
+            edge,
+            base_rect,
+            output_size,
+            insets,
+        )])
     }
 }
 
