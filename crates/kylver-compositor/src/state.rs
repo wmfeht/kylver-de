@@ -5614,10 +5614,15 @@ impl KylverState {
                     );
                 }
             }
-        } else if toplevel_handle.parent().is_some()
-            && !self.maybe_rescue_overview_close_modal_for_child(id)
-        {
-            let _ = self.relocate_unmapped_child_to_parent_workspace(id);
+        } else {
+            if !self.modal_windows.is_empty() {
+                self.sync_core_modal_parents();
+            }
+            if toplevel_handle.parent().is_some()
+                && !self.maybe_rescue_overview_close_modal_for_child(id)
+            {
+                let _ = self.relocate_unmapped_child_to_parent_workspace(id);
+            }
         }
 
         if requested_maximized == Some(true) {
@@ -12482,10 +12487,12 @@ impl CompositorHandler for KylverState {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.unmapped_wayland_toplevels.remove(&surface.id());
-        if self.idle_tracker.remove_surface(surface)
-            || self.idle_tracker.inhibitor_surface_count() > 0
-        {
+        let removed_inhibitor = self.idle_tracker.remove_surface(surface);
+        if removed_inhibitor || self.idle_tracker.inhibitor_surface_count() > 0 {
             self.recompute_idle_inhibition(Instant::now());
+        }
+        if removed_inhibitor {
+            self.reevaluate_stashed_windows();
         }
         if matches!(&self.cursor_status, CursorImageStatus::Surface(cs) if cs == surface) {
             self.set_cursor_status(CursorImageStatus::default_named());
@@ -12726,6 +12733,9 @@ impl XdgShellHandler for KylverState {
         let wl_id = surface.wl_surface().id();
         if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
             unmapped.requested_maximized = Some(true);
+            surface.with_pending_state(|pending| {
+                pending.states.set(xdg_toplevel::State::Maximized);
+            });
             if surface.is_initial_configure_sent() {
                 surface.send_configure();
             }
@@ -12767,6 +12777,9 @@ impl XdgShellHandler for KylverState {
         let wl_id = surface.wl_surface().id();
         if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
             unmapped.requested_maximized = Some(false);
+            surface.with_pending_state(|pending| {
+                pending.states.unset(xdg_toplevel::State::Maximized);
+            });
             if surface.is_initial_configure_sent() {
                 surface.send_configure();
             }
@@ -12812,6 +12825,12 @@ impl XdgShellHandler for KylverState {
         let wl_id = surface.wl_surface().id();
         if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
             unmapped.requested_fullscreen = Some(true);
+            surface.with_pending_state(|pending| {
+                pending.states.set(xdg_toplevel::State::Fullscreen);
+            });
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
             return;
         }
         if let Some(&id) = self.surface_to_window.get(&wl_id) {
@@ -12826,6 +12845,12 @@ impl XdgShellHandler for KylverState {
         let wl_id = surface.wl_surface().id();
         if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
             unmapped.requested_fullscreen = Some(false);
+            surface.with_pending_state(|pending| {
+                pending.states.unset(xdg_toplevel::State::Fullscreen);
+            });
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
             return;
         }
         if let Some(&id) = self.surface_to_window.get(&wl_id) {

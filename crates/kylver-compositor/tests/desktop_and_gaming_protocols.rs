@@ -3337,3 +3337,156 @@ fn xdg_toplevel_initial_empty_commit_and_renderer_buffer_unmap_remap_preserve_mo
 
     let _ = (p_tl, m_tl, m_dlg);
 }
+
+#[test]
+fn xdg_toplevel_unmapped_maximize_and_fullscreen_advertise_state_and_send_configure() {
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_inproc_client(Size::new(1600, 900));
+    let qh = queue.handle();
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+    let shm = client.shm.clone().expect("wl_shm");
+
+    // Map then unmap a toplevel via null-buffer commit.
+    let surf = comp.create_surface(&qh, ());
+    let xdg = wm.get_xdg_surface(&surf, &qh, ());
+    let tl = xdg.get_toplevel(&qh, ());
+    tl.set_title("remap-state-win".to_owned());
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _buf1 = attach_solid_shm(&shm, &qh, &surf, 640, 480);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(state.windows.len(), 1);
+
+    surf.attach(None, 0, 0);
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert!(state.windows.is_empty());
+
+    let maximized_state = xdg_toplevel::State::Maximized as u32;
+    let fullscreen_state = xdg_toplevel::State::Fullscreen as u32;
+
+    // 1. Requesting set_maximized BEFORE the remap initial commit must NOT send a premature
+    //    configure, and the initial remap commit MUST advertise Maximized immediately.
+    let cfgs_before = client.configure_count;
+    tl.set_maximized();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        client.configure_count, cfgs_before,
+        "set_maximized while unmapped before initial commit must not emit a premature configure"
+    );
+
+    surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        client.configure_count,
+        cfgs_before + 1,
+        "initial remap commit must emit exactly one configure"
+    );
+    assert!(
+        client.last_states.contains(&maximized_state),
+        "initial remap configure must immediately advertise Maximized, got {:?}",
+        client.last_states
+    );
+
+    // 2. Requesting fullscreen / unfullscreen / unset_maximized BETWEEN initial remap commit
+    //    and buffer attach must each emit a configure reply reflecting the updated state.
+    let cfgs_after_initial = client.configure_count;
+    tl.set_fullscreen(None);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        client.configure_count,
+        cfgs_after_initial + 1,
+        "set_fullscreen after initial remap commit must emit a configure reply"
+    );
+    assert!(
+        client.last_states.contains(&fullscreen_state),
+        "configure reply must advertise Fullscreen, got {:?}",
+        client.last_states
+    );
+
+    let cfgs_after_fs = client.configure_count;
+    tl.unset_fullscreen();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(
+        client.configure_count,
+        cfgs_after_fs + 1,
+        "unset_fullscreen after initial remap commit must emit a configure reply"
+    );
+    assert!(
+        !client.last_states.contains(&fullscreen_state)
+            && client.last_states.contains(&maximized_state),
+        "configure reply after unset_fullscreen must clear Fullscreen while keeping Maximized, got {:?}",
+        client.last_states
+    );
+
+    let cfgs_after_unfs = client.configure_count;
+    tl.unset_maximized();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(client.configure_count, cfgs_after_unfs + 1);
+    assert!(
+        !client.last_states.contains(&maximized_state),
+        "configure reply after unset_maximized must clear Maximized, got {:?}",
+        client.last_states
+    );
+
+    // Request fullscreen again before buffer attach and verify the remapped window is fullscreen.
+    let cfgs_before_final_fs = client.configure_count;
+    tl.set_fullscreen(None);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert_eq!(client.configure_count, cfgs_before_final_fs + 1);
+    assert!(client.last_states.contains(&fullscreen_state));
+
+    let _buf2 = attach_solid_shm(&shm, &qh, &surf, 1600, 900);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let remapped_id = find_window_by_title(&state, "remap-state-win");
+    let win = state.core.window(remapped_id).expect("remapped window");
+    assert!(
+        win.fullscreen,
+        "remapped window must honor pre-remap set_fullscreen request"
+    );
+    assert!(
+        !win.maximized,
+        "remapped window must honor pre-remap unset_maximized request"
+    );
+}
