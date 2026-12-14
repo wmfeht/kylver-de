@@ -68,10 +68,11 @@ fn append_table_row<'a>(out: &mut String, cells: impl Iterator<Item = &'a str>, 
         if idx > 0 {
             out.push_str("  ");
         }
-        if idx + 1 == widths.len() {
-            out.push_str(cell);
-        } else {
-            let _ = write!(out, "{cell:<width$}");
+        out.push_str(cell);
+        if idx + 1 < widths.len() {
+            // Dynamic format widths are limited to u16, but IPC cells can be wider.
+            let padding = width.saturating_sub(cell.chars().count());
+            out.extend(std::iter::repeat_n(' ', padding));
         }
     }
 }
