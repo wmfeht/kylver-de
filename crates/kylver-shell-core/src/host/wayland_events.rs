@@ -1,0 +1,325 @@
+//! Drain compositor events in order and route them to the appropriate host handlers.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use kylver_services::IdleNotificationKind;
+
+use crate::surface::TOOLTIP_SURFACE_ID;
+use crate::wayland::WaylandEvent;
+
+use super::panels::guard_panel_call;
+use super::transport::{HostTransport, SurfaceKey};
+use super::{CommandRoute, HostRuntime, KeyInput, PointerClick};
+
+impl<T: HostTransport> HostRuntime<T> {
+    pub(super) fn process_wayland_events(&mut self) {
+        let events = self.wayland.drain_events();
+        for event in events {
+            self.process_event(event);
+        }
+    }
+
+    fn process_event(&mut self, event: WaylandEvent) {
+        use WaylandEvent::*;
+        match event {
+            OutputChanged(change) => self.handle_output_change(change),
+            StateSnapshot(snapshot) => self.compositor_snapshot(*snapshot),
+            ThemeChanged(payload) => self.theme_changed(&payload),
+            LauncherCommand { action, route } => {
+                self.handle_launcher_command(&action, route.as_deref())
+            }
+            BarCommand { action } => self.handle_bar_command(&action),
+            ShellCommand {
+                seq,
+                target,
+                action,
+                args_json,
+            } => self.handle_shell_command(
+                CommandRoute {
+                    seq,
+                    target: &target,
+                    action: &action,
+                },
+                &args_json,
+            ),
+            GpuReset => self.gpu_reset(),
+            CaptureCommand { action, args_json } => {
+                self.handle_capture_command(&action, &args_json)
+            }
+            CaptureEvent(ev) => {
+                self.hub.record_capture_event(ev);
+            }
+            DpmsChanged {
+                output_name,
+                powered,
+            } => self.dpms_changed(&output_name, powered),
+            LockStateChanged { locked, secure } => self.lock_changed(locked, secure),
+            LaunchDesktopApp {
+                desktop_id,
+                target_workspace,
+            } => self.handle_launch_desktop_app(&desktop_id, target_workspace),
+            IdleChanged { kind, idled } => self.idle_changed(kind, idled),
+            panel @ (PanelConfigure { .. } | PanelFrameDone { .. } | PanelClosed { .. }) => {
+                self.panel_event(panel)
+            }
+            input @ (PointerMove { .. }
+            | PointerLeave { .. }
+            | PointerButton { .. }
+            | PointerScroll { .. }) => self.pointer_event(input),
+            keyboard @ (KeyboardEnter { .. }
+            | KeyboardLeave { .. }
+            | KeyboardKey { .. }
+            | KeyboardModifiers { .. }
+            | KeyboardRepeatInfo(_)) => self.keyboard_event(keyboard),
+            text_or_touch @ (ImeFocus { .. }
+            | ImePreedit { .. }
+            | ImeCommit { .. }
+            | ImeDeleteSurrounding { .. }
+            | Touch { .. }) => self.text_or_touch_event(text_or_touch),
+        }
+    }
+
+    fn panel_event(&mut self, event: WaylandEvent) {
+        use WaylandEvent::*;
+        match event {
+            PanelConfigure {
+                panel_id,
+                width,
+                height,
+                scale_120,
+                output_name,
+            } => self.handle_panel_configure(
+                &panel_id,
+                super::PanelConfigure {
+                    width,
+                    height,
+                    scale_120,
+                    output_name: &output_name,
+                },
+            ),
+            PanelFrameDone {
+                panel_id,
+                slot_idx,
+                frame_seq,
+            } => self.frame_done(&panel_id, slot_idx, frame_seq),
+            PanelClosed { panel_id } => self.panel_closed(panel_id),
+            _ => unreachable!("only panel events are routed here"),
+        }
+    }
+
+    fn pointer_event(&mut self, event: WaylandEvent) {
+        use SurfaceKey::Wayland;
+        use WaylandEvent::*;
+        match event {
+            PointerMove { surface_id, x, y } => {
+                self.handle_pointer_move_at(Wayland(surface_id), (x, y), Instant::now())
+            }
+            PointerLeave { surface_id } => {
+                self.handle_pointer_leave_at(Wayland(surface_id), Instant::now())
+            }
+            PointerButton {
+                surface_id,
+                x,
+                y,
+                button,
+                pressed,
+            } => self.handle_pointer_button_at(
+                Wayland(surface_id),
+                PointerClick {
+                    x,
+                    y,
+                    button,
+                    pressed,
+                },
+                Instant::now(),
+            ),
+            PointerScroll {
+                surface_id,
+                x,
+                y,
+                dx,
+                dy,
+            } => self.dispatch_input(Wayland(surface_id), "on_pointer_scroll", |d, _| {
+                d.on_pointer_scroll(x, y, dx, dy)
+            }),
+            _ => unreachable!("only pointer events are routed here"),
+        }
+    }
+
+    fn keyboard_event(&mut self, event: WaylandEvent) {
+        use SurfaceKey::Wayland;
+        use WaylandEvent::*;
+        match event {
+            KeyboardEnter { surface_id } => self.keyboard_focus(Wayland(surface_id), true),
+            KeyboardLeave { surface_id } => self.keyboard_focus(Wayland(surface_id), false),
+            KeyboardKey {
+                surface_id,
+                raw_keycode,
+                event,
+                pressed,
+                repeats,
+            } => self.handle_keyboard_key(
+                Wayland(surface_id),
+                KeyInput {
+                    raw_keycode,
+                    event,
+                    pressed,
+                    repeats,
+                },
+            ),
+            KeyboardModifiers {
+                surface_id,
+                mods,
+                mod_state,
+            } => {
+                if let Some(id) = surface_id {
+                    self.dispatch_input(Wayland(id), "on_modifiers", |d, _| {
+                        d.on_modifiers(mods, mod_state)
+                    });
+                }
+            }
+            KeyboardRepeatInfo(info) => {
+                if info.rate_hz <= 0 {
+                    self.held_repeat = None;
+                }
+            }
+            _ => unreachable!("only keyboard events are routed here"),
+        }
+    }
+
+    fn text_or_touch_event(&mut self, event: WaylandEvent) {
+        use SurfaceKey::Wayland;
+        use WaylandEvent::*;
+        match event {
+            ImeFocus {
+                surface_id,
+                entered,
+            } => self.ime_focus(surface_id, entered),
+            ImePreedit {
+                surface_id,
+                text,
+                cursor_begin,
+                cursor_end,
+            } => self.dispatch_input(Wayland(surface_id), "on_ime_preedit", |d, _| {
+                d.on_ime_preedit(text, cursor_begin, cursor_end)
+            }),
+            ImeCommit { surface_id, text } => {
+                self.dispatch_input(Wayland(surface_id), "on_ime_commit", |d, _| {
+                    d.on_ime_commit(text)
+                })
+            }
+            ImeDeleteSurrounding {
+                surface_id,
+                before_length,
+                after_length,
+            } => self.dispatch_input(Wayland(surface_id), "on_ime_delete_surrounding", |d, _| {
+                d.on_ime_delete_surrounding(before_length, after_length)
+            }),
+            Touch {
+                surface_id,
+                id,
+                phase,
+                x,
+                y,
+                time_ms,
+            } => self.dispatch_input(Wayland(surface_id), "on_touch", |d, _| {
+                d.on_touch(id, phase, x, y, time_ms)
+            }),
+            _ => unreachable!("only IME and touch events are routed here"),
+        }
+    }
+
+    fn compositor_snapshot(&mut self, snapshot: kylver_protocol::ipc::CompositorSnapshot) {
+        let was_dpms_on = self.idle_daemon.lock_status().dpms_on;
+        let next_dpms_on = snapshot.dpms_on;
+        let _ = self
+            .idle_daemon
+            .sync_from_compositor_snapshot(snapshot.locked, next_dpms_on);
+        self.idle_daemon.sync_to_service(self.hub.idle());
+        self.hub.update_compositor_snapshot(snapshot);
+        self.apply_service_snapshot(Arc::new(self.hub.snapshot()));
+        if was_dpms_on && !next_dpms_on {
+            self.hub.monitors().invalidate_cache(None);
+        } else if !was_dpms_on && next_dpms_on {
+            let _ = self.hub.monitors().request_refresh_if_stale();
+        }
+    }
+
+    fn theme_changed(&self, toml_payload: &str) {
+        if let Err(err) = self.hub.apply_theme_toml(toml_payload) {
+            tracing::warn!(target: super::LOG_TARGET, error = %err, "failed to apply theme_changed payload");
+        }
+    }
+
+    fn gpu_reset(&mut self) {
+        tracing::info!(target: super::LOG_TARGET, "received compositor gpu_reset; resyncing all panel atlases");
+        for panel in self.panels.values_mut() {
+            panel.in_flight_seq = None;
+            let id = panel.panel_id.clone();
+            let _ = guard_panel_call(&id, "on_gpu_reset", || {
+                panel.driver.on_gpu_reset();
+            });
+        }
+    }
+
+    fn dpms_changed(&mut self, output_name: &str, powered: bool) {
+        let _ = self.idle_daemon.on_dpms_changed(output_name, powered);
+        self.idle_daemon.sync_to_service(self.hub.idle());
+        let trimmed = output_name.trim();
+        let target = (!trimmed.is_empty()).then_some(trimmed);
+        if !powered {
+            self.hub.monitors().invalidate_cache(target);
+        } else if let Some(connector) = target {
+            let _ = self
+                .hub
+                .monitors()
+                .request_connector_refresh_if_stale(connector);
+        } else {
+            let _ = self.hub.monitors().request_refresh_if_stale();
+        }
+    }
+
+    fn lock_changed(&mut self, locked: bool, secure: bool) {
+        let _ = self.idle_daemon.on_lock_state_changed(locked, secure);
+        self.idle_daemon.sync_to_service(self.hub.idle());
+    }
+
+    fn idle_changed(&mut self, kind: IdleNotificationKind, idled: bool) {
+        let actions = self.idle_daemon.on_idle_notification(kind, idled);
+        self.execute_idle_actions(&actions);
+        self.idle_daemon.sync_to_service(self.hub.idle());
+    }
+
+    fn frame_done(&mut self, panel_id: &str, slot_idx: u32, frame_seq: u32) {
+        if let Some(panel) = self.panels.get_mut(panel_id) {
+            if panel.in_flight_seq == Some(frame_seq) {
+                panel.in_flight_seq = None;
+            }
+            let _ = guard_panel_call(panel_id, "on_frame_done", || {
+                panel.driver.on_frame_done(slot_idx, frame_seq);
+            });
+        }
+    }
+
+    fn panel_closed(&mut self, panel_id: String) {
+        if panel_id == TOOLTIP_SURFACE_ID {
+            self.dismiss_tooltip_at(Instant::now(), false);
+            self.rebind_mounted_tooltip_unpinned();
+            return;
+        }
+        self.clear_panel_focus(&panel_id);
+        let cleared_hover = self.clear_hover(&panel_id);
+        let matched_tooltip_source =
+            self.tooltip_source_panel_id.as_deref() == Some(panel_id.as_str());
+        if let Some(panel) = self.panels.remove(&panel_id) {
+            let surface_key = panel.wayland.surface_key();
+            self.clear_held_repeat_for_surface(&surface_key);
+            self.wayland.unregister_surface(&surface_key);
+            drop(panel.wayland);
+        }
+        if cleared_hover || matched_tooltip_source {
+            self.dismiss_tooltip_at(Instant::now(), false);
+        }
+    }
+}

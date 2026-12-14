@@ -1,0 +1,137 @@
+//! Dispatch shell actions and apply compositor, hardware and launcher preferences.
+
+use crate::surface::{KeyboardMode, ShellAction};
+
+use super::HostRuntime;
+use super::transport::HostTransport;
+
+impl<T: HostTransport> HostRuntime<T> {
+    pub(super) fn handle_action(&mut self, action: ShellAction) {
+        use ShellAction::*;
+        match action {
+            SwitchWorkspace(id) => self.wayland.switch_workspace(id),
+            CycleLayout => self.wayland.cycle_layout(),
+            SetLayout(layout_id) => self.wayland.set_layout(&layout_id),
+            FocusWindow(id) => self.wayland.focus_window(id),
+            CloseWindow(id) => self.wayland.close_window(id),
+            ToggleFloat(id) => self.wayland.toggle_float(id),
+            ReloadTheme => {
+                let _ = self.hub.reload_theme();
+                self.wayland.reload_theme();
+            }
+            ShowPanel(id) => self.request_action_panel_visibility(&id, true),
+            HidePanel(id) => self.set_panel_visibility(&id, false),
+
+            TogglePanel(id) => self.toggle_panel(&id),
+            ToggleLauncher(route) => self.handle_launcher_command("toggle", route.as_deref()),
+            ShowLauncher(route) => self.handle_launcher_command("show", route.as_deref()),
+            HideLauncher => self.handle_launcher_command("close", None),
+            SetPanelVisibility { id, visible } => {
+                self.request_action_panel_visibility(&id, visible)
+            }
+            SetKeyboardMode { id, mode } => self.set_keyboard_mode(&id, mode),
+            LaunchApp {
+                program,
+                args,
+                terminal,
+            } => self.launch_app(program, args, terminal),
+            OpenFile(path) => self.open_file(path),
+            PinItem(id) => self.pin(&id),
+            UnpinItem(id) => self.unpin(&id),
+            ApplyThemePreset(preset) => self.apply_preset(&preset),
+            OpenModal { modal_id, args } => self.open_modal(modal_id, args),
+            OpenSettings(page) => self.open_settings(page),
+            DismissPopout => self.dismiss_popout(),
+            overlay @ (ShowTooltip { .. }
+            | HideTooltip { .. }
+            | OpenCaptureOverlay(_)
+            | CloseCaptureOverlay
+            | CaptureRequest { .. }) => self.overlay_action(overlay),
+            hardware @ (SetNightLight { .. }
+            | SetDpms { .. }
+            | RequestLock
+            | SwitchKeyboardLayout(_)
+            | SetKeyboardLayoutIndex(_)) => self.hardware_action(hardware),
+            RequestSessionAction {
+                action,
+                skip_confirm,
+            } => self.request_session_action(action, skip_confirm),
+            ExecuteSessionAction(action) => self.execute_session_action(action),
+            SimulateUserActivity => self.simulate_activity(),
+            RequestRedraw => self.refresh_visible_panels(),
+            CopyToClipboard { text, feedback } => self.copy_text(text, feedback),
+            RunCommand { command, terminal } => self.run_command(&command, terminal),
+            Quit => self.should_quit = true,
+            QuitSession => self.quit_session(),
+        }
+    }
+
+    fn hardware_action(&mut self, action: ShellAction) {
+        match action {
+            ShellAction::SetNightLight {
+                enabled,
+                temperature_k,
+                mode,
+            } => {
+                let _ = self.wayland.set_night_light(enabled, temperature_k, &mode);
+            }
+            ShellAction::SetDpms { mode, output_name } => {
+                let _ = self.wayland.set_dpms(mode, output_name.as_deref());
+            }
+            ShellAction::RequestLock => {
+                let _ = self.wayland.request_lock();
+            }
+            ShellAction::SwitchKeyboardLayout(delta) => {
+                let _ = self.wayland.switch_keyboard_layout(delta);
+            }
+            ShellAction::SetKeyboardLayoutIndex(index) => {
+                let _ = self.wayland.set_keyboard_layout_index(index);
+            }
+            _ => unreachable!("only hardware actions are routed here"),
+        }
+    }
+
+    fn simulate_activity(&mut self) {
+        let actions = self.idle_daemon.on_simulate_user_activity();
+        self.execute_idle_actions(&actions);
+        self.arm_idle_timers();
+    }
+
+    fn apply_preset(&self, preset: &str) {
+        match self.hub.apply_theme_preset(preset) {
+            Ok(_) => {
+                self.wayland.reload_theme();
+            }
+            Err(err) => {
+                tracing::warn!(target: super::LOG_TARGET, preset = %preset, error = %err, "failed to apply theme preset");
+            }
+        }
+    }
+
+    fn pin(&self, id: &str) {
+        if let Err(err) = self.hub.pin_item(id) {
+            tracing::warn!(target: super::LOG_TARGET, item_id = %id, error = %err, "failed to pin launcher item");
+        }
+    }
+
+    fn unpin(&self, id: &str) {
+        if let Err(err) = self.hub.unpin_item(id) {
+            tracing::warn!(target: super::LOG_TARGET, item_id = %id, error = %err, "failed to unpin launcher item");
+        }
+    }
+
+    fn toggle_panel(&mut self, id: &str) {
+        let currently_visible = self
+            .panels
+            .get(id)
+            .is_some_and(|panel| panel.driver.is_visible());
+        self.request_action_panel_visibility(id, !currently_visible);
+    }
+
+    fn set_keyboard_mode(&mut self, id: &str, mode: KeyboardMode) {
+        if let Some(panel) = self.panels.get_mut(id) {
+            panel.wayland.set_keyboard_interactivity(mode);
+            panel.last_keyboard_mode = Some(mode);
+        }
+    }
+}
