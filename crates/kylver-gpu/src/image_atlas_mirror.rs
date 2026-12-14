@@ -5,7 +5,10 @@
 //! Rune's `KIND_IMAGE` shader samples via integer `textureLoad(images, t, 0)`), and exposes a
 //! host-side [`ImageAtlas`] ready for [`rune::render::Renderer::upload_images`].
 
-use kylver_protocol::shm_ring::{FrameCommitMeta, ImageAtlasDelta, ShmRingError, ShmRingReader};
+use kylver_protocol::shm_ring::{
+    FrameCommitMeta, ImageAtlasDelta, MAX_IMAGE_ATLAS_PAGES, MAX_IMAGE_MIRROR_CPU_BYTES,
+    MAX_IMAGE_PAGE_DIMENSION, ShmRingError, ShmRingReader,
+};
 use rune::Pixels;
 use rune::image::pixels::{IMAGE_ATLAS_SIZE, ImageAtlas};
 
@@ -108,7 +111,8 @@ impl MirrorImageAtlas {
     /// Returns `Ok(true)` if the mirror's image state changed and requires GPU upload.
     ///
     /// # Errors
-    /// Returns [`GpuError::ShmRing`] if reading or validating the image delta fails.
+    /// Returns [`GpuError::ShmRing`] if reading or validating the image delta fails or if the
+    /// resulting pages would exceed [`MAX_IMAGE_MIRROR_CPU_BYTES`].
     pub fn sync_from_ring(
         &mut self,
         reader: &ShmRingReader,
@@ -118,14 +122,132 @@ impl MirrorImageAtlas {
         let Some(delta) = reader.read_slot_image_delta(slot_idx)? else {
             return Ok(false);
         };
-        Ok(self.apply_delta(delta))
+        self.apply_delta(delta)
     }
 
-    /// Applies a decoded [`ImageAtlasDelta`] to the mirror's CPU shadow pages.
-    pub fn apply_delta(&mut self, delta: ImageAtlasDelta) -> bool {
-        let target_len = delta.page_count as usize;
-        let mut changed = false;
+    /// Validates and applies a decoded [`ImageAtlasDelta`] to the mirror's CPU shadow pages.
+    ///
+    /// Validates all page bounds and the projected cumulative CPU byte footprint before mutating
+    /// or allocating so malformed or oversized deltas leave existing state intact.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::ShmRing`] if `page_count`, `updates.len()`, any page dimension, dirty
+    /// row range, or the cumulative CPU byte budget exceeds protocol bounds.
+    pub fn apply_delta(&mut self, delta: ImageAtlasDelta) -> Result<bool, GpuError> {
+        if delta.page_count > MAX_IMAGE_ATLAS_PAGES {
+            return Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload {
+                reason: format!(
+                    "image page_count {} exceeds maximum {MAX_IMAGE_ATLAS_PAGES}",
+                    delta.page_count
+                ),
+            }));
+        }
+        if delta.updates.len() > MAX_IMAGE_ATLAS_PAGES as usize {
+            return Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload {
+                reason: format!(
+                    "image record_count {} exceeds maximum {MAX_IMAGE_ATLAS_PAGES}",
+                    delta.updates.len()
+                ),
+            }));
+        }
 
+        let target_len = delta.page_count as usize;
+        let mut projected_sizes: Vec<usize> = if delta.full_resync {
+            vec![0_usize; target_len]
+        } else {
+            let mut sizes: Vec<usize> = self
+                .pages
+                .iter()
+                .take(target_len)
+                .map(|p| if p.active { p.rgba.len() } else { 0 })
+                .collect();
+            sizes.resize(target_len, 0);
+            sizes
+        };
+
+        for rec in &delta.updates {
+            let idx = rec.page_idx as usize;
+            if idx >= target_len {
+                return Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload {
+                    reason: format!(
+                        "image page index {} out of bounds for page_count {}",
+                        rec.page_idx, delta.page_count
+                    ),
+                }));
+            }
+            if !rec.active {
+                if rec.width != 0
+                    || rec.height != 0
+                    || rec.dirty_y_start != 0
+                    || rec.dirty_y_end != 0
+                    || !rec.rgba.is_empty()
+                {
+                    return Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload {
+                        reason: format!(
+                            "inactive image page {} must have zero dimensions and empty rgba",
+                            rec.page_idx
+                        ),
+                    }));
+                }
+                projected_sizes[idx] = 0;
+                continue;
+            }
+            if rec.width == 0
+                || rec.height == 0
+                || rec.width > MAX_IMAGE_PAGE_DIMENSION
+                || rec.height > MAX_IMAGE_PAGE_DIMENSION
+            {
+                return Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload {
+                    reason: format!(
+                        "active image page {} dimensions {}x{} outside 1..={MAX_IMAGE_PAGE_DIMENSION}",
+                        rec.page_idx, rec.width, rec.height
+                    ),
+                }));
+            }
+            let page_bytes = checked_rgba_bytes(rec.width, rec.height)?;
+            if page_bytes > MAX_IMAGE_MIRROR_CPU_BYTES {
+                return Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload {
+                    reason: format!(
+                        "active image page {} footprint {page_bytes} bytes exceeds maximum {MAX_IMAGE_MIRROR_CPU_BYTES}",
+                        rec.page_idx
+                    ),
+                }));
+            }
+            if rec.dirty_y_start > rec.dirty_y_end || rec.dirty_y_end > rec.height {
+                return Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload {
+                    reason: format!(
+                        "image page {} dirty rows {}..{} out of bounds for height {}",
+                        rec.page_idx, rec.dirty_y_start, rec.dirty_y_end, rec.height
+                    ),
+                }));
+            }
+            let expected_dirty =
+                checked_rgba_bytes(rec.width, rec.dirty_y_end - rec.dirty_y_start)?;
+            if rec.rgba.len() != expected_dirty {
+                return Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload {
+                    reason: format!(
+                        "image page {} rgba byte length {} does not match expected {expected_dirty}",
+                        rec.page_idx,
+                        rec.rgba.len()
+                    ),
+                }));
+            }
+            projected_sizes[idx] = page_bytes;
+        }
+
+        let projected_total = projected_sizes
+            .iter()
+            .try_fold(0_usize, |acc, &sz| acc.checked_add(sz))
+            .ok_or(GpuError::ShmRing(ShmRingError::Overflow))?;
+        if projected_total > MAX_IMAGE_MIRROR_CPU_BYTES {
+            return Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload {
+                reason: format!(
+                    "cumulative image mirror CPU bytes {projected_total} exceeds maximum {MAX_IMAGE_MIRROR_CPU_BYTES}"
+                ),
+            }));
+        }
+
+        let mut changed = false;
         if delta.full_resync {
             self.pages.clear();
             self.pages
@@ -154,9 +276,7 @@ impl MirrorImageAtlas {
 
             let dims_changed = !page.active || page.width != rec.width || page.height != rec.height;
             if dims_changed {
-                let total_bytes = (rec.width as usize)
-                    .saturating_mul(rec.height as usize)
-                    .saturating_mul(4);
+                let total_bytes = checked_rgba_bytes(rec.width, rec.height)?;
                 page.active = true;
                 page.width = rec.width;
                 page.height = rec.height;
@@ -168,9 +288,13 @@ impl MirrorImageAtlas {
             }
 
             if rec.dirty_y_end > rec.dirty_y_start {
-                let row_bytes = (rec.width as usize).saturating_mul(4);
-                let start = (rec.dirty_y_start as usize).saturating_mul(row_bytes);
-                let end = (rec.dirty_y_end as usize).saturating_mul(row_bytes);
+                let row_bytes = checked_rgba_bytes(rec.width, 1)?;
+                let start = (rec.dirty_y_start as usize)
+                    .checked_mul(row_bytes)
+                    .ok_or(GpuError::ShmRing(ShmRingError::Overflow))?;
+                let end = (rec.dirty_y_end as usize)
+                    .checked_mul(row_bytes)
+                    .ok_or(GpuError::ShmRing(ShmRingError::Overflow))?;
                 if end <= page.rgba.len() && rec.rgba.len() == end - start {
                     page.rgba[start..end].copy_from_slice(&rec.rgba);
                     page.dirty = Some(match page.dirty {
@@ -184,7 +308,7 @@ impl MirrorImageAtlas {
             }
         }
 
-        changed
+        Ok(changed)
     }
 
     /// Synchronizes all dirty or invalidated mirror pages into the underlying Rune [`ImageAtlas`]
@@ -285,16 +409,36 @@ impl MirrorImageAtlas {
     }
 }
 
+fn checked_rgba_bytes(width: u32, height: u32) -> Result<usize, GpuError> {
+    let w = usize::try_from(width).map_err(|_| GpuError::ShmRing(ShmRingError::Overflow))?;
+    let h = usize::try_from(height).map_err(|_| GpuError::ShmRing(ShmRingError::Overflow))?;
+    w.checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(GpuError::ShmRing(ShmRingError::Overflow))
+}
+
 fn pad_page_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let mut out = vec![0_u8; (dst_w as usize) * (dst_h as usize) * 4];
-    let src_stride = (src_w as usize) * 4;
-    let dst_stride = (dst_w as usize) * 4;
+    let Some(total_bytes) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let Some(src_stride) = (src_w as usize).checked_mul(4) else {
+        return vec![0_u8; total_bytes];
+    };
+    let Some(dst_stride) = (dst_w as usize).checked_mul(4) else {
+        return vec![0_u8; total_bytes];
+    };
+    let mut out = vec![0_u8; total_bytes];
     let copy_bytes = src_stride.min(dst_stride);
     let rows = (src_h as usize).min(dst_h as usize);
     for y in 0..rows {
-        let s0 = y * src_stride;
-        let d0 = y * dst_stride;
-        if s0 + copy_bytes <= src.len() && d0 + copy_bytes <= out.len() {
+        let (Some(s0), Some(d0)) = (y.checked_mul(src_stride), y.checked_mul(dst_stride)) else {
+            break;
+        };
+        if s0.saturating_add(copy_bytes) <= src.len() && d0.saturating_add(copy_bytes) <= out.len()
+        {
             out[d0..d0 + copy_bytes].copy_from_slice(&src[s0..s0 + copy_bytes]);
         }
     }
@@ -303,8 +447,12 @@ fn pad_page_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> 
 
 #[cfg(test)]
 mod tests {
-    use kylver_protocol::shm_ring::{ImageAtlasDelta, OwnedImagePageUpdate};
+    use kylver_protocol::shm_ring::{
+        ImageAtlasDelta, MAX_IMAGE_PAGE_DIMENSION, OwnedImagePageUpdate, ShmRingError,
+    };
     use rune::image::pixels::IMAGE_ATLAS_SIZE;
+
+    use crate::error::GpuError;
 
     use super::MirrorImageAtlas;
 
@@ -348,7 +496,7 @@ mod tests {
             ],
         };
 
-        assert!(mirror.apply_delta(delta));
+        assert!(mirror.apply_delta(delta).expect("valid multi-page delta"));
         assert_eq!(mirror.page_count(), 3);
         assert_eq!(mirror.active_page_count(), 2);
 
@@ -362,13 +510,106 @@ mod tests {
         assert_eq!(atlas.pages[2].height, 64);
 
         // Clearing all pages empties the atlas cleanly.
-        assert!(mirror.apply_delta(ImageAtlasDelta {
-            full_resync: false,
-            page_count: 0,
-            updates: Vec::new(),
-        }));
+        assert!(
+            mirror
+                .apply_delta(ImageAtlasDelta {
+                    full_resync: false,
+                    page_count: 0,
+                    updates: Vec::new(),
+                })
+                .expect("clear pages")
+        );
         let empty = mirror.prepare_for_upload();
         assert!(empty.pages.is_empty());
         assert_eq!(mirror.cpu_bytes(), 0);
+    }
+
+    #[test]
+    fn mirror_rejects_oversized_dimensions_and_cumulative_cpu_byte_bombs_without_mutating() {
+        let mut mirror = MirrorImageAtlas::new();
+        let seed_rgba = vec![0x42_u8; 64 * 64 * 4];
+        assert!(
+            mirror
+                .apply_delta(ImageAtlasDelta {
+                    full_resync: true,
+                    page_count: 1,
+                    updates: vec![OwnedImagePageUpdate {
+                        page_idx: 0,
+                        active: true,
+                        width: 64,
+                        height: 64,
+                        dirty_y_start: 0,
+                        dirty_y_end: 64,
+                        rgba: seed_rgba,
+                    }],
+                })
+                .expect("seed valid page")
+        );
+        let seed_bytes = mirror.cpu_bytes();
+
+        // Crafted empty-dirty-range dimension bomb (65536x65536, dirty 0..0, rgba=[]).
+        let dim_bomb = ImageAtlasDelta {
+            full_resync: true,
+            page_count: 1,
+            updates: vec![OwnedImagePageUpdate {
+                page_idx: 0,
+                active: true,
+                width: 65_536,
+                height: 65_536,
+                dirty_y_start: 0,
+                dirty_y_end: 0,
+                rgba: Vec::new(),
+            }],
+        };
+        assert!(matches!(
+            mirror.apply_delta(dim_bomb),
+            Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload { .. }))
+        ));
+        assert_eq!(mirror.page_count(), 1);
+        assert_eq!(mirror.cpu_bytes(), seed_bytes);
+
+        // Cumulative CPU budget bomb: 17 pages of 1024x1024 (68 MiB > 64 MiB cap) with empty dirty
+        // ranges must fail without allocating or mutating existing pages.
+        let cumulative_bomb = ImageAtlasDelta {
+            full_resync: true,
+            page_count: 17,
+            updates: (0..17_u32)
+                .map(|page_idx| OwnedImagePageUpdate {
+                    page_idx,
+                    active: true,
+                    width: IMAGE_ATLAS_SIZE,
+                    height: IMAGE_ATLAS_SIZE,
+                    dirty_y_start: 0,
+                    dirty_y_end: 0,
+                    rgba: Vec::new(),
+                })
+                .collect(),
+        };
+        assert!(matches!(
+            mirror.apply_delta(cumulative_bomb),
+            Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload { .. }))
+        ));
+        assert_eq!(mirror.page_count(), 1);
+        assert_eq!(mirror.cpu_bytes(), seed_bytes);
+
+        // Single page exceeding MAX_IMAGE_PAGE_DIMENSION (8193x1) must be rejected.
+        let wide_bomb = ImageAtlasDelta {
+            full_resync: false,
+            page_count: 1,
+            updates: vec![OwnedImagePageUpdate {
+                page_idx: 0,
+                active: true,
+                width: MAX_IMAGE_PAGE_DIMENSION + 1,
+                height: 1,
+                dirty_y_start: 0,
+                dirty_y_end: 0,
+                rgba: Vec::new(),
+            }],
+        };
+        assert!(matches!(
+            mirror.apply_delta(wide_bomb),
+            Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload { .. }))
+        ));
+        assert_eq!(mirror.cpu_bytes(), seed_bytes);
     }
 }

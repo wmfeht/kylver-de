@@ -1102,16 +1102,36 @@ fn generate_video_thumbnail(source_path: &Path, tmp_path: &Path, max_px: u32) ->
     }
 }
 
+/// Builds an absolute, metacharacter-safe `vipsthumbnail -o` output specification (`<abs>[Q=82,strip]`).
+///
+/// `vipsthumbnail -o` resolves relative paths against the *input* file's directory rather than
+/// CWD and interprets `%s` and `[...]` options, so relative paths are absolutized against
+/// `current_dir` and paths containing `%`, `[`, or `]` (or non-UTF-8 bytes) return `None` so
+/// the caller falls back cleanly to the pure-Rust decoder.
+fn build_vips_output_spec(tmp_path: &Path) -> Option<String> {
+    let abs = if tmp_path.is_relative() {
+        std::env::current_dir().ok()?.join(tmp_path)
+    } else {
+        tmp_path.to_path_buf()
+    };
+    let abs_str = abs.to_str()?;
+    if abs_str.contains('%') || abs_str.contains('[') || abs_str.contains(']') {
+        return None;
+    }
+    Some(format!("{abs_str}[Q=82,strip]"))
+}
+
 fn generate_vips_image_thumbnail(
     source_path: &Path,
     tmp_path: &Path,
     max_px: u32,
 ) -> GenerationOutcome {
+    let Some(out_spec) = build_vips_output_spec(tmp_path) else {
+        return GenerationOutcome::Skipped;
+    };
     let (width, height) = image_thumbnail_dimensions(max_px);
     let size_spec = format!("{width}x{height}");
     let safe_source = safe_cli_input_path(source_path);
-    let safe_tmp = safe_cli_output_path(tmp_path);
-    let out_spec = format!("{}[Q=82,strip]", safe_tmp.to_string_lossy());
 
     let status = Command::new("vipsthumbnail")
         .env("VIPS_CONCURRENCY", "1")
@@ -1129,7 +1149,7 @@ fn generate_vips_image_thumbnail(
         .status();
 
     match status {
-        Ok(st) if st.success() => GenerationOutcome::Generated,
+        Ok(st) if st.success() && tmp_path.is_file() => GenerationOutcome::Generated,
         _ => GenerationOutcome::Skipped,
     }
 }
@@ -1316,5 +1336,39 @@ mod tests {
         late.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]);
         fs::write(&valid_late, &late).expect("write late_sof jpg");
         assert_eq!(read_image_dimensions(&valid_late), Some((1280, 720)));
+    }
+
+    #[test]
+    fn vips_output_spec_absolutizes_relative_paths_and_rejects_metacharacters() {
+        let abs = Path::new("/tmp/kylver-cache/thumb.tmp.jpg");
+        assert_eq!(
+            build_vips_output_spec(abs).as_deref(),
+            Some("/tmp/kylver-cache/thumb.tmp.jpg[Q=82,strip]")
+        );
+
+        let rel = Path::new("relative-cache/thumb.tmp.jpg");
+        let spec = build_vips_output_spec(rel).expect("relative path absolutized");
+        let expected_abs = std::env::current_dir().expect("cwd").join(rel);
+        assert_eq!(spec, format!("{}[Q=82,strip]", expected_abs.display()));
+
+        for unsafe_path in [
+            "/tmp/cache/%s-thumb.jpg",
+            "/tmp/cache/thumb[Q=1].jpg",
+            "/tmp/cache/thumb].jpg",
+        ] {
+            assert_eq!(
+                build_vips_output_spec(Path::new(unsafe_path)),
+                None,
+                "vips metacharacters in {unsafe_path} must be rejected to fall back safely"
+            );
+            assert_eq!(
+                generate_vips_image_thumbnail(
+                    Path::new("/tmp/source.png"),
+                    Path::new(unsafe_path),
+                    512
+                ),
+                GenerationOutcome::Skipped
+            );
+        }
     }
 }

@@ -24,18 +24,6 @@ local function cancel_fallback_timer(state: WallpaperPickerState)
 	end
 end
 
-local function schedule_fallback_timer(state: WallpaperPickerState)
-	if state.fallback_timer_id ~= nil then
-		return
-	end
-	local ok, tid = pcall(shell.timer.after_ms, THUMB_FALLBACK_DELAY_MS, THUMB_FALLBACK_TOPIC)
-	if ok and type(tid) == "string" and tid ~= "" then
-		state.fallback_timer_id = tid
-	else
-		mark_visible_direct_fallback(state)
-	end
-end
-
 local function mark_visible_direct_fallback(state: WallpaperPickerState)
 	local total = #state.wallpapers
 	if total == 0 or state.selected < 1 or state.selected > total then
@@ -53,6 +41,18 @@ local function mark_visible_direct_fallback(state: WallpaperPickerState)
 		then
 			state.allow_direct_fallback[entry.path] = true
 		end
+	end
+end
+
+local function schedule_fallback_timer(state: WallpaperPickerState)
+	if state.fallback_timer_id ~= nil then
+		return
+	end
+	local ok, tid = pcall(shell.timer.after_ms, THUMB_FALLBACK_DELAY_MS, THUMB_FALLBACK_TOPIC)
+	if ok and type(tid) == "string" and tid ~= "" then
+		state.fallback_timer_id = tid
+	else
+		mark_visible_direct_fallback(state)
 	end
 end
 
