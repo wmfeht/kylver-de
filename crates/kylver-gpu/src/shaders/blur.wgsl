@@ -111,7 +111,8 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     let inv_size = vec2<f32>(1.0, 1.0) / max(u.output_and_style.xy, vec2<f32>(1.0, 1.0));
-    let uv = clamp(pos.xy * inv_size, u.uv_bounds.xy, u.uv_bounds.zw);
+    let phys_pos = pos.xy + u.blur_params.xy;
+    let uv = clamp(phys_pos * inv_size, u.uv_bounds.xy, u.uv_bounds.zw);
     let blurred = textureSampleLevel(src_tex, src_sampler, uv, 0.0);
     let opacity = clamp(u.output_and_style.w, 0.0, 1.0);
     let tint_a = clamp(u.tint_rgba.a, 0.0, 1.0) * opacity;

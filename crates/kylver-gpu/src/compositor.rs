@@ -26,6 +26,7 @@ use rune::render::{Instance, OFFSCREEN_FORMAT, Renderer};
 use rune::text::{ATLAS_SIZE, Atlas};
 use tracing::trace;
 
+use crate::backdrop_blur::{BackdropBlurPipeline, BackdropCacheKey};
 use crate::client_import::{
     ClientBufferId, DmabufImportCache, ImportedClientTexture, ShmTextureCache,
     SinglePixelTextureCache,
@@ -440,6 +441,9 @@ pub enum SceneTextureKey {
     /// Caller-supplied external `wgpu::TextureView` registered in
     /// [`SceneResources::external_views`].
     ExternalView(u64),
+    /// Per-panel cached frosted-glass backdrop (and optional drop shadow) texture owned by
+    /// [`BackdropBlurPipeline`] and looked up via [`SceneResources::backdrop_blur`].
+    CachedBackdrop(BackdropCacheKey),
 }
 
 /// In-compositor Server-Side Decoration (SSD) draw request backed by CPU-compiled Rune instances.
@@ -495,6 +499,20 @@ pub enum SceneItem<'a> {
     /// In-compositor Rune SSD chrome rendered into a pooled per-window offscreen texture and
     /// composited with full [`WindowPose`] transforms in the same `CommandEncoder`.
     SsdOverlay(SsdDrawItem<'a>),
+    /// Physical-pixel-aligned textured quad rendered directly in framebuffer coordinates
+    /// (`[x, y, width, height]` inside `[0..output_width, 0..output_height]`), bypassing
+    /// `frame.output_transform` and `frame.output_scale`.
+    ///
+    /// Used to composite cached per-panel frosted-glass backdrop textures from
+    /// [`BackdropBlurPipeline`] 1:1 with framebuffer texel centers inside the single
+    /// [`SceneCompositor`] render pass across all 8 [`OutputTransform`] orientations and
+    /// fractional scales.
+    PhysicalTexturedQuad {
+        /// Backing GPU texture lookup key (typically [`SceneTextureKey::CachedBackdrop`]).
+        texture: SceneTextureKey,
+        /// Destination rectangle `[x, y, width, height]` in physical framebuffer pixels.
+        phys_rect: [u32; 4],
+    },
 }
 
 /// Complete back-to-front scene description for one compositor render pass.
@@ -606,6 +624,9 @@ pub struct SceneResources<'a> {
     pub panels: Option<&'a MemfdPanelHost>,
     /// Optional caller-provided external views keyed by [`SceneTextureKey::ExternalView`].
     pub external_views: &'a [(u64, ExternalTextureRef<'a>)],
+    /// Optional [`BackdropBlurPipeline`] supplying cached per-panel backdrop textures keyed by
+    /// [`SceneTextureKey::CachedBackdrop`].
+    pub backdrop_blur: Option<&'a BackdropBlurPipeline>,
     /// Shared CPU-rasterized `R8` Rune glyph/icon atlas for [`SceneItem::SsdOverlay`] items.
     pub ssd_atlas: Option<&'a mut Atlas>,
 }
@@ -618,6 +639,7 @@ impl fmt::Debug for SceneResources<'_> {
             .field("has_single_pixel", &self.single_pixel.is_some())
             .field("has_panels", &self.panels.is_some())
             .field("external_view_count", &self.external_views.len())
+            .field("has_backdrop_blur", &self.backdrop_blur.is_some())
             .field("has_ssd_atlas", &self.ssd_atlas.is_some())
             .finish()
     }
@@ -628,6 +650,9 @@ impl fmt::Debug for SceneResources<'_> {
 pub struct SceneCompositorStats {
     /// Number of quads drawn in the current/last frame.
     pub draws_last_frame: usize,
+    /// Number of [`SceneCompositor`] main scene render passes encoded in the current/last frame
+    /// (`1` on the single-pass fast path).
+    pub render_passes_last_frame: usize,
     /// Number of new texture `wgpu::BindGroup`s allocated in the current/last frame (`0` in steady
     /// state).
     pub bind_groups_created_last_frame: usize,
@@ -2119,6 +2144,60 @@ impl SceneCompositor {
                         bind_group_index: Some(bg_idx),
                     });
                 }
+                SceneItem::PhysicalTexturedQuad { texture, phys_rect } => {
+                    let [px, py, pw, ph] = *phys_rect;
+                    if pw == 0 || ph == 0 {
+                        continue;
+                    }
+                    let Some((view, generation, fmt_flags)) =
+                        resolve_scene_texture(*texture, resources)
+                    else {
+                        trace!(
+                            ?texture,
+                            "skipping PhysicalTexturedQuad: texture not found in caches"
+                        );
+                        continue;
+                    };
+                    let key = BindGroupKey::SceneTexture(*texture);
+                    let (bg_idx, created) = self.gpu.ensure_texture_bind_group(
+                        device,
+                        key,
+                        generation,
+                        view,
+                        self.frame_index,
+                    );
+                    if created {
+                        self.stats.bind_groups_created_last_frame += 1;
+                    }
+                    let phys_dx = 2.0 / (frame.output_width.max(1) as f32);
+                    let phys_dy = 2.0 / (frame.output_height.max(1) as f32);
+                    let uniforms = QuadUniforms {
+                        ndc_x_axis: [phys_dx, 0.0],
+                        ndc_y_axis: [0.0, -phys_dy],
+                        ndc_origin: [-1.0, 1.0],
+                        rect_origin: [px as f32, py as f32],
+                        rect_size: [pw as f32, ph as f32],
+                        anchor_px: [0.0, 0.0],
+                        scale: 1.0,
+                        rotation: 0.0,
+                        corner_radius_px: 0.0,
+                        opacity: 1.0,
+                        uv_origin: [0.0, 0.0],
+                        uv_size: [1.0, 1.0],
+                        solid_color: [0.0; 4],
+                        output_scale: 1.0,
+                        flags: fmt_flags.to_bitmask(),
+                        clip_corner_radius_px: 0.0,
+                        _pad0: 0,
+                        clip_rect: [0.0; 4],
+                    };
+                    let slot_index = self.prepared_draws.len();
+                    push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
+                    self.prepared_draws.push(PreparedDraw {
+                        slot_index,
+                        bind_group_index: Some(bg_idx),
+                    });
+                }
             }
         }
 
@@ -2202,6 +2281,7 @@ impl SceneCompositor {
         drop(pass);
 
         self.stats.draws_last_frame = self.stats.draws_last_frame.saturating_add(draw_count);
+        self.stats.render_passes_last_frame = self.stats.render_passes_last_frame.saturating_add(1);
         self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
         self.stats.uniform_slab_capacity = self.gpu.uniform_capacity;
         Ok(())
@@ -2216,6 +2296,21 @@ impl SceneCompositor {
             .remove(&BindGroupKey::SceneTexture(key));
         self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
         removed
+    }
+
+    /// Evicts all cached [`SceneTextureKey::CachedBackdrop`] bind groups belonging to `output_id`
+    /// (for example when a DRM output disconnects or invalidates its [`BackdropBlurPipeline`]).
+    pub fn evict_cached_backdrops_for_output(&mut self, output_id: u32) -> usize {
+        let before = self.gpu.cached_bind_groups.len();
+        self.gpu.cached_bind_groups.retain(|key, _| {
+            !matches!(
+                key,
+                BindGroupKey::SceneTexture(SceneTextureKey::CachedBackdrop(bk))
+                    if bk.output_id == output_id
+            )
+        });
+        self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
+        before.saturating_sub(self.stats.cached_bind_groups)
     }
 
     /// Evicts cached SSD offscreen texture and bind group for a closed window `window_id`.
@@ -2507,6 +2602,11 @@ fn resolve_scene_texture<'a>(
             .iter()
             .find(|(id, _)| *id == ext_id)
             .map(|(_, ext)| (ext.view, ext.generation, SceneQuadFlags::default())),
+        SceneTextureKey::CachedBackdrop(cache_key) => {
+            let blur = resources.backdrop_blur?;
+            let (view, generation) = blur.cached_backdrop_view(cache_key)?;
+            Some((view, generation, SceneQuadFlags::default()))
+        }
     }
 }
 

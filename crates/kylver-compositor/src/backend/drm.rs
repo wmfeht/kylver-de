@@ -3606,6 +3606,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.gbm_swapchain.reset_buffers();
                     slot.cpu_dumb_ring.clear();
                     slot.backdrop_blur.invalidate();
+                    let _ = rt
+                        .scene
+                        .compositor
+                        .evict_cached_backdrops_for_output(slot.output_id.0);
                     slot.last_night_light_sync = None;
                     slot.vblank_pending = false;
                     slot.scheduler.reset_vblank_phase();
@@ -4953,6 +4957,10 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             slot.content_type.reset(&rt.drm, slot.connector);
             rt.dpms.unregister_output(&slot.name);
             rt.crtc_to_output.remove(&slot.crtc);
+            let _ = rt
+                .scene
+                .compositor
+                .evict_cached_backdrops_for_output(output_id.0);
             drop(slot);
             flush_overlay_frame_dones(&rt.state, overlay_dones);
             rt.state.clear_output_vblank(output_id);
@@ -5046,6 +5054,10 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                         slot.scanout_swapchain.clear();
                         slot.cpu_dumb_ring.clear();
                         slot.backdrop_blur.invalidate();
+                        let _ = rt
+                            .scene
+                            .compositor
+                            .evict_cached_backdrops_for_output(slot.output_id.0);
                         slot.hw_cursor.reinitialize();
                         slot.current_frame = None;
                         slot.pending_frame = None;
@@ -11417,6 +11429,11 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
             slot.last_frame_direct_scanout = false;
             slot.last_frame_async_flip = false;
+            slot.backdrop_blur.invalidate();
+            let _ = rt
+                .scene
+                .compositor
+                .evict_cached_backdrops_for_output(slot.output_id.0);
             if let Err(err) = slot.drm_surface.clear() {
                 warn!(
                     output_id = ?target_id,
@@ -11524,6 +11541,10 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.scanout_swapchain.clear();
                 slot.cpu_dumb_ring.clear();
                 slot.backdrop_blur.invalidate();
+                let _ = rt
+                    .scene
+                    .compositor
+                    .evict_cached_backdrops_for_output(slot.output_id.0);
                 slot.hw_cursor.reinitialize();
                 slot.current_frame = None;
                 slot.pending_frame = None;
@@ -11537,6 +11558,10 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 clear_overlay_cache = true;
             } else if scale_or_transform_changed {
                 slot.backdrop_blur.invalidate();
+                let _ = rt
+                    .scene
+                    .compositor
+                    .evict_cached_backdrops_for_output(slot.output_id.0);
             }
 
             slot.last_night_light_sync = None;

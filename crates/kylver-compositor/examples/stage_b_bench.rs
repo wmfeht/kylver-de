@@ -888,6 +888,7 @@ fn bench_suite_3_scene_compositor(rows: &mut Vec<BenchRow>) {
             single_pixel: None,
             panels: Some(&panel_host),
             external_views: &[],
+            backdrop_blur: None,
             ssd_atlas: Some(ssd_builder.atlas_mut()),
         };
         compositor
