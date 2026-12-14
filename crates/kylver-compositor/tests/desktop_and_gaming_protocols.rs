@@ -2073,3 +2073,412 @@ fn child_window_on_inactive_parent_workspace_preserves_active_fullscreen_and_loc
 
     let _ = (w2_tl, m_dlg, m_tl, t_tl, lock_tl);
 }
+
+fn settle_reconciler(state: &mut KylverState) {
+    for _ in 0..180 {
+        if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+            break;
+        }
+    }
+}
+
+#[test]
+fn maximized_window_child_dialogs_new_windows_and_focus_cycling_stay_visible() {
+    let layouts_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+
+    for layout_id in ["kylver.dwindle", "kylver.master", "kylver.scroll"] {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            format!("wayland-max-vis-{layout_id}"),
+            Size::new(1600, 900),
+            false,
+            Some(&layouts_root),
+            None,
+            Some(layout_id),
+        )
+        .expect("KylverState");
+        state.headless_mode = true;
+        assert_eq!(state.core.active_layout_id(), layout_id);
+
+        let (srv, cli) = UnixStream::pair().expect("pair");
+        display
+            .handle()
+            .insert_client(srv, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(cli).expect("conn");
+        let mut queue = conn.new_event_queue::<DesktopClient>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut client = DesktopClient::default();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+
+        let comp = client.compositor.clone().expect("wl_compositor");
+        let shm = client.shm.clone().expect("wl_shm");
+        let wm = client.wm_base.clone().expect("xdg_wm_base");
+        let wm_dialog = client.wm_dialog.clone().expect("xdg_wm_dialog_v1");
+
+        // 1. Map window A and `set_maximized` it.
+        let a_surf = comp.create_surface(&qh, ());
+        let a_xdg = wm.get_xdg_surface(&a_surf, &qh, ());
+        let a_tl = a_xdg.get_toplevel(&qh, ());
+        a_tl.set_title("win-a".to_owned());
+        a_surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let _a_buf = attach_solid_shm(&shm, &qh, &a_surf, 800, 600);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let a_id = find_window_by_title(&state, "win-a");
+
+        a_tl.set_maximized();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        settle_reconciler(&mut state);
+        assert!(state.core.window(a_id).expect("a").maximized, "{layout_id}");
+        assert_eq!(
+            state.visual_pose(a_id).expect("a pose").rect,
+            Rect::new(0.0, 0.0, 1600.0, 900.0),
+            "{layout_id}"
+        );
+
+        // 2. Map non-modal child B with `set_parent(A)` (400x200).
+        //    B must take focus, A must unmaximize, and clicking B's center must hit B (not A!).
+        let b_surf = comp.create_surface(&qh, ());
+        let b_xdg = wm.get_xdg_surface(&b_surf, &qh, ());
+        let b_tl = b_xdg.get_toplevel(&qh, ());
+        b_tl.set_title("child-b".to_owned());
+        b_tl.set_parent(Some(&a_tl));
+        b_surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let _b_buf = attach_solid_shm(&shm, &qh, &b_surf, 400, 200);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        settle_reconciler(&mut state);
+        let b_id = find_window_by_title(&state, "child-b");
+        assert_eq!(state.core.focused_window(), Some(b_id), "{layout_id}");
+        assert!(
+            !state.core.window(a_id).expect("a").maximized,
+            "{layout_id}: mapping non-modal child B must unmaximize parent A"
+        );
+        let b_rect = state.visual_pose(b_id).expect("b pose").rect;
+        let b_cx = f64::from(b_rect.x + b_rect.width * 0.5);
+        let b_cy = f64::from(b_rect.y + b_rect.height * 0.5);
+        state.apply_pointer_motion((b_cx, b_cy).into(), 100);
+        state.apply_pointer_button(0x110, ButtonState::Pressed, 101);
+        state.apply_pointer_button(0x110, ButtonState::Released, 102);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(b_id),
+            "{layout_id}: clicking non-modal child B center ({b_cx}, {b_cy}) must keep focus on B, not buried under A"
+        );
+
+        // 3. Re-maximize A, then map plain new window C -> C must be visible and clickable.
+        a_tl.set_maximized();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        settle_reconciler(&mut state);
+        assert!(state.core.window(a_id).expect("a").maximized, "{layout_id}");
+
+        let c_surf = comp.create_surface(&qh, ());
+        let c_xdg = wm.get_xdg_surface(&c_surf, &qh, ());
+        let c_tl = c_xdg.get_toplevel(&qh, ());
+        c_tl.set_title("plain-c".to_owned());
+        c_surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let _c_buf = attach_solid_shm(&shm, &qh, &c_surf, 500, 300);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        settle_reconciler(&mut state);
+        let c_id = find_window_by_title(&state, "plain-c");
+        assert_eq!(state.core.focused_window(), Some(c_id), "{layout_id}");
+        assert!(
+            !state.core.window(a_id).expect("a").maximized,
+            "{layout_id}: mapping plain window C must unmaximize A"
+        );
+        let c_rect = state.visual_pose(c_id).expect("c pose").rect;
+        let c_cx = f64::from(c_rect.x + c_rect.width * 0.5);
+        let c_cy = f64::from(c_rect.y + c_rect.height * 0.5);
+        state.apply_pointer_motion((c_cx, c_cy).into(), 200);
+        state.apply_pointer_button(0x110, ButtonState::Pressed, 201);
+        state.apply_pointer_button(0x110, ButtonState::Released, 202);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(c_id),
+            "{layout_id}: clicking plain new window C center must hit C"
+        );
+
+        // 4. Re-maximize A, then FocusNext -> A unmaximizes and newly focused window is clickable.
+        a_tl.set_maximized();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        settle_reconciler(&mut state);
+        assert!(state.core.window(a_id).expect("a").maximized, "{layout_id}");
+
+        state.dispatch(Action::FocusNext);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        settle_reconciler(&mut state);
+        let cycled_id = state.core.focused_window().expect("cycled focus");
+        assert_ne!(cycled_id, a_id, "{layout_id}");
+        assert!(
+            !state.core.window(a_id).expect("a").maximized,
+            "{layout_id}: FocusNext from maximized A must unmaximize A"
+        );
+        let cyc_rect = state.visual_pose(cycled_id).expect("cycled pose").rect;
+        let cyc_cx = f64::from(cyc_rect.x + cyc_rect.width * 0.5);
+        let cyc_cy = f64::from(cyc_rect.y + cyc_rect.height * 0.5);
+        state.apply_pointer_motion((cyc_cx, cyc_cy).into(), 300);
+        state.apply_pointer_button(0x110, ButtonState::Pressed, 301);
+        state.apply_pointer_button(0x110, ButtonState::Released, 302);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(cycled_id),
+            "{layout_id}: clicking FocusNext target center must hit it"
+        );
+
+        // 5. Re-maximize A, then open a modal child M (`set_parent(A)` + `set_modal()`).
+        //    A MUST stay maximized underneath while M floats visibly centered above A!
+        a_tl.set_maximized();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        settle_reconciler(&mut state);
+        assert!(state.core.window(a_id).expect("a").maximized, "{layout_id}");
+
+        let m_surf = comp.create_surface(&qh, ());
+        let m_xdg = wm.get_xdg_surface(&m_surf, &qh, ());
+        let m_tl = m_xdg.get_toplevel(&qh, ());
+        m_tl.set_title("modal-m".to_owned());
+        m_tl.set_parent(Some(&a_tl));
+        let m_dlg = wm_dialog.get_xdg_dialog(&m_tl, &qh, ());
+        m_dlg.set_modal();
+        m_surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let _m_buf = attach_solid_shm(&shm, &qh, &m_surf, 400, 240);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        settle_reconciler(&mut state);
+
+        let m_id = find_window_by_title(&state, "modal-m");
+        assert_eq!(state.core.focused_window(), Some(m_id), "{layout_id}");
+        assert!(
+            state.core.window(m_id).expect("m").floating,
+            "{layout_id}: modal child M must auto-float"
+        );
+        assert!(
+            state.core.window(a_id).expect("a").maximized,
+            "{layout_id}: modal child M must NOT needlessly unmaximize parent A"
+        );
+        let a_pose = state.visual_pose(a_id).expect("a pose");
+        let m_pose = state.visual_pose(m_id).expect("m pose");
+        assert!(
+            m_pose.z_index > a_pose.z_index,
+            "{layout_id}: modal z ({}) must be strictly above maximized parent z ({})",
+            m_pose.z_index,
+            a_pose.z_index
+        );
+        let m_cx = f64::from(m_pose.rect.x + m_pose.rect.width * 0.5);
+        let m_cy = f64::from(m_pose.rect.y + m_pose.rect.height * 0.5);
+        state.apply_pointer_motion((m_cx, m_cy).into(), 400);
+        state.apply_pointer_button(0x110, ButtonState::Pressed, 401);
+        state.apply_pointer_button(0x110, ButtonState::Released, 402);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(
+            state.core.focused_window(),
+            Some(m_id),
+            "{layout_id}: clicking modal M over maximized A must focus M"
+        );
+
+        // Destroying modal M restores focus to parent A while A stays maximized!
+        m_dlg.destroy();
+        m_tl.destroy();
+        m_xdg.destroy();
+        m_surf.destroy();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(state.core.focused_window(), Some(a_id), "{layout_id}");
+        assert!(
+            state.core.window(a_id).expect("a").maximized,
+            "{layout_id}: parent A must stay maximized after modal M closes"
+        );
+
+        let _ = (a_tl, b_tl, c_tl);
+    }
+}
+
+#[test]
+fn background_child_preserves_active_workspace_maximized_window() {
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_inproc_client(Size::new(1600, 900));
+    let qh = queue.handle();
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+    let wm_dialog = client.wm_dialog.clone().expect("xdg_wm_dialog_v1");
+
+    // 1. Map parent P on workspace 1.
+    let p_surf = comp.create_surface(&qh, ());
+    let p_xdg = wm.get_xdg_surface(&p_surf, &qh, ());
+    let p_tl = p_xdg.get_toplevel(&qh, ());
+    p_tl.set_title("ws1-parent".to_owned());
+    p_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _p_buf = attach_solid_shm(&shm, &qh, &p_surf, 800, 500);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let parent_id = find_window_by_title(&state, "ws1-parent");
+
+    // 2. Switch to workspace 2, map W2, and maximize W2.
+    state.dispatch(Action::SwitchWorkspace(2));
+    let w2_surf = comp.create_surface(&qh, ());
+    let w2_xdg = wm.get_xdg_surface(&w2_surf, &qh, ());
+    let w2_tl = w2_xdg.get_toplevel(&qh, ());
+    w2_tl.set_title("ws2-maximized".to_owned());
+    w2_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _w2_buf = attach_solid_shm(&shm, &qh, &w2_surf, 1600, 900);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let w2_id = find_window_by_title(&state, "ws2-maximized");
+    w2_tl.set_maximized();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    assert!(state.core.window(w2_id).expect("w2").maximized);
+    assert_eq!(state.core.focused_window(), Some(w2_id));
+    assert_eq!(state.core.last_maximized_focus(2), Some(w2_id));
+
+    // 3. Create non-modal child T and modal child M of ws1 parent P in a burst while ws2 is active.
+    let t_surf = comp.create_surface(&qh, ());
+    let t_xdg = wm.get_xdg_surface(&t_surf, &qh, ());
+    let t_tl = t_xdg.get_toplevel(&qh, ());
+    t_tl.set_title("ws1-nonmodal".to_owned());
+
+    let m_surf = comp.create_surface(&qh, ());
+    let m_xdg = wm.get_xdg_surface(&m_surf, &qh, ());
+    let m_tl = m_xdg.get_toplevel(&qh, ());
+    m_tl.set_title("ws1-modal".to_owned());
+
+    t_tl.set_parent(Some(&p_tl));
+    t_surf.commit();
+
+    // Reverse order for M: `set_modal()` BEFORE `set_parent(P)`.
+    let m_dlg = wm_dialog.get_xdg_dialog(&m_tl, &qh, ());
+    m_dlg.set_modal();
+    m_tl.set_parent(Some(&p_tl));
+    m_surf.commit();
+
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let _t_buf = attach_solid_shm(&shm, &qh, &t_surf, 400, 250);
+    let _m_buf = attach_solid_shm(&shm, &qh, &m_surf, 360, 220);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+
+    let t_id = find_window_by_title(&state, "ws1-nonmodal");
+    let m_id = find_window_by_title(&state, "ws1-modal");
+    assert_eq!(state.core.window(t_id).expect("t").workspace, 1);
+    assert_eq!(state.core.window(m_id).expect("m").workspace, 1);
+    assert_eq!(state.core.window(parent_id).expect("p").workspace, 1);
+
+    // W2 on active workspace 2 MUST remain maximized and focused!
+    let w2 = state.core.window(w2_id).expect("w2");
+    assert!(
+        w2.maximized,
+        "maximized window on active workspace 2 must stay maximized when a workspace 1 child opens"
+    );
+    assert_eq!(state.core.focused_window(), Some(w2_id));
+    assert_eq!(state.core.last_maximized_focus(2), Some(w2_id));
+
+    let _ = (p_tl, w2_tl, t_tl, m_dlg, m_tl);
+}
