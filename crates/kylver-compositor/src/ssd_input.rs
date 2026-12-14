@@ -335,7 +335,7 @@ pub fn build_ssd_window_spec_with_policy(
     };
 
     let tabs = if style == DecorationStyle::TabStrip {
-        collect_tab_strip_items(state, window_id, win.workspace)
+        collect_tab_strip_items(state, window_id, win.workspace, &pose)
     } else {
         Vec::new()
     };
@@ -495,7 +495,7 @@ pub fn hit_test_windows_ssd_with_policy(
     let tab_count = if geom.style == DecorationStyle::TabStrip
         && hit.local_y < metrics.insets(geom.style, geom.state).top
     {
-        count_tab_strip_items(state, hit.win.id, hit.win.workspace)
+        count_tab_strip_items(state, hit.win.id, hit.win.workspace, hit.pose)
     } else {
         0
     };
@@ -910,7 +910,21 @@ fn topmost_window_at_point(
     best.map(|(_, hit)| hit)
 }
 
-fn count_tab_strip_items(state: &KylverState, active_window_id: WindowId, workspace: u32) -> usize {
+fn count_tab_strip_items(
+    state: &KylverState,
+    active_window_id: WindowId,
+    workspace: u32,
+    pose: &WindowPose,
+) -> usize {
+    if let Some(tab_strip) = pose.tab_strip.as_ref().filter(|ts| !ts.tabs.is_empty()) {
+        let count = tab_strip
+            .tabs
+            .iter()
+            .filter(|entry| state.core.window(entry.id).is_some())
+            .count();
+        return count.max(1);
+    }
+
     let mut count = 0usize;
     for &id in state.core.window_order() {
         let Some(win) = state.core.window(id) else {
@@ -919,8 +933,8 @@ fn count_tab_strip_items(state: &KylverState, active_window_id: WindowId, worksp
         if win.workspace != workspace || win.floating || win.fullscreen {
             continue;
         }
-        let (pose, _) = visual_pose_ref(state, win);
-        if pose.decorations != DecorationStyle::TabStrip && id != active_window_id {
+        let (other_pose, _) = visual_pose_ref(state, win);
+        if other_pose.decorations != DecorationStyle::TabStrip && id != active_window_id {
             continue;
         }
         count += 1;
@@ -939,12 +953,58 @@ fn resolve_tab_window_id(
         .unwrap_or(container_window_id)
 }
 
+fn window_tab_metadata(
+    state: &KylverState,
+    id: WindowId,
+    win: Option<&WindowState>,
+) -> (String, String) {
+    state
+        .windows
+        .get(&id)
+        .map(crate::state::managed_window_metadata)
+        .unwrap_or_else(|| {
+            win.map(|w| (w.app_id.clone(), w.title.clone()))
+                .unwrap_or_default()
+        })
+}
+
 fn collect_tab_strip_items(
     state: &KylverState,
     active_window_id: WindowId,
     workspace: u32,
+    pose: &WindowPose,
 ) -> Vec<SsdTabItem> {
     let focused_id = state.core.focused_window();
+
+    if let Some(tab_strip) = pose.tab_strip.as_ref().filter(|ts| !ts.tabs.is_empty()) {
+        let mut tabs = Vec::with_capacity(tab_strip.tabs.len());
+        for entry in &tab_strip.tabs {
+            let Some(win) = state.core.window(entry.id) else {
+                continue;
+            };
+            let (app_id, title) = window_tab_metadata(state, entry.id, Some(win));
+            tabs.push(SsdTabItem {
+                window_id: entry.id,
+                title,
+                app_id,
+                active: entry.active,
+                focused: focused_id == Some(entry.id),
+            });
+        }
+        if !tabs.is_empty() {
+            return tabs;
+        }
+        let (app_id, title) =
+            window_tab_metadata(state, active_window_id, state.core.window(active_window_id));
+        return vec![SsdTabItem {
+            window_id: active_window_id,
+            title,
+            app_id,
+            active: true,
+            focused: focused_id == Some(active_window_id),
+        }];
+    }
+
     let mut tabs = Vec::new();
     for &id in state.core.window_order() {
         let Some(win) = state.core.window(id) else {
@@ -953,17 +1013,11 @@ fn collect_tab_strip_items(
         if win.workspace != workspace || win.floating || win.fullscreen {
             continue;
         }
-        let pose = state
-            .visual_pose(id)
-            .unwrap_or_else(|| win.desired_pose.clone());
-        if pose.decorations != DecorationStyle::TabStrip && id != active_window_id {
+        let (other_pose, _) = visual_pose_ref(state, win);
+        if other_pose.decorations != DecorationStyle::TabStrip && id != active_window_id {
             continue;
         }
-        let (app_id, title, _, _) = state
-            .windows
-            .get(&id)
-            .map(extract_managed_window_ssd_info)
-            .unwrap_or_default();
+        let (app_id, title) = window_tab_metadata(state, id, Some(win));
         tabs.push(SsdTabItem {
             window_id: id,
             title,
@@ -974,11 +1028,8 @@ fn collect_tab_strip_items(
     }
 
     if tabs.is_empty() {
-        let (app_id, title, _, _) = state
-            .windows
-            .get(&active_window_id)
-            .map(extract_managed_window_ssd_info)
-            .unwrap_or_default();
+        let (app_id, title) =
+            window_tab_metadata(state, active_window_id, state.core.window(active_window_id));
         tabs.push(SsdTabItem {
             window_id: active_window_id,
             title,
@@ -2423,5 +2474,481 @@ mod tests {
         empty.destroy();
         pump(&mut display, &mut state, &conn, &mut queue, &mut client);
         assert!(!has_obstructing_panel_at(&state, 920.0, 100.0));
+    }
+
+    fn create_scroll_test_state(
+        output_size: Size,
+    ) -> (
+        Display<KylverState>,
+        KylverState,
+        kylver_luau::LuauLayoutPlugin,
+    ) {
+        let (display, mut state) = create_test_state(output_size);
+        let scroll_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts/scroll");
+        let scroll = kylver_luau::LuauLayoutPlugin::load_dir_with_budget(
+            &scroll_dir,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("load kylver.scroll layout plugin");
+        let _ = kylver_core::reduce(
+            &mut state.core,
+            Action::SetAvailableLayouts {
+                layouts: vec!["kylver.scroll".to_owned()],
+                default_layout: "kylver.scroll".to_owned(),
+            },
+        );
+        (display, state, scroll)
+    }
+
+    fn dispatch_with_scroll(
+        state: &mut KylverState,
+        scroll: &mut kylver_luau::LuauLayoutPlugin,
+        action: Action,
+    ) {
+        let _ = kylver_core::reduce_with_layout(&mut state.core, action, Some(scroll));
+    }
+
+    fn add_titled_window_scroll(
+        state: &mut KylverState,
+        scroll: &mut kylver_luau::LuauLayoutPlugin,
+        app_id: &str,
+        title: &str,
+    ) -> WindowId {
+        let id = state.core.allocate_window_id();
+        dispatch_with_scroll(state, scroll, Action::WindowAdded { id });
+        dispatch_with_scroll(
+            state,
+            scroll,
+            Action::WindowMetadataChanged {
+                id,
+                app_id: app_id.to_owned(),
+                title: title.to_owned(),
+            },
+        );
+        id
+    }
+
+    fn run_scroll_cmd(
+        state: &mut KylverState,
+        scroll: &mut kylver_luau::LuauLayoutPlugin,
+        command: &str,
+    ) {
+        dispatch_with_scroll(
+            state,
+            scroll,
+            Action::LayoutCommand {
+                command: command.to_owned(),
+                args: std::collections::BTreeMap::new(),
+            },
+        );
+    }
+
+    #[test]
+    fn scroll_single_tabbed_column_lists_all_column_tabs_including_hidden_background_tab() {
+        let (_display, mut state, mut scroll) = create_scroll_test_state(Size::new(1280, 720));
+        let w1 = add_titled_window_scroll(&mut state, &mut scroll, "org.test.alpha", "Alpha");
+        let w2 = add_titled_window_scroll(&mut state, &mut scroll, "org.test.beta", "Beta");
+
+        dispatch_with_scroll(&mut state, &mut scroll, Action::FocusWindow { id: w1 });
+        run_scroll_cmd(&mut state, &mut scroll, "consume_window_into_column");
+        run_scroll_cmd(&mut state, &mut scroll, "toggle_column_tabbed_display");
+        settle_reconciler(&mut state);
+
+        let w1_pose = state.visual_pose(w1).expect("w1 pose");
+        let w2_pose = state.visual_pose(w2).expect("w2 pose");
+        assert!(!w1_pose.hidden);
+        assert!(w2_pose.hidden);
+        assert_eq!(w1_pose.decorations, DecorationStyle::TabStrip);
+        assert_eq!(
+            w1_pose
+                .tab_strip
+                .as_ref()
+                .expect("w1 pose tab_strip")
+                .tabs
+                .iter()
+                .map(|t| (t.id, t.active))
+                .collect::<Vec<_>>(),
+            vec![(w1, true), (w2, false)]
+        );
+
+        // Titlebar spec for W1 MUST list both W1 and hidden background tab W2 (not [W1] alone).
+        let spec = build_ssd_window_spec(&state, w1, None).expect("w1 spec");
+        assert_eq!(spec.style, DecorationStyle::TabStrip);
+        assert_eq!(spec.tabs.len(), 2);
+        assert_eq!(
+            count_tab_strip_items(&state, w1, 1, &w1_pose),
+            spec.tabs.len()
+        );
+        assert_eq!(spec.tabs[0].window_id, w1);
+        assert_eq!(spec.tabs[0].title, "Alpha");
+        assert_eq!(spec.tabs[0].app_id, "org.test.alpha");
+        assert!(spec.tabs[0].active);
+        assert!(spec.tabs[0].focused);
+        assert_eq!(spec.tabs[1].window_id, w2);
+        assert_eq!(spec.tabs[1].title, "Beta");
+        assert_eq!(spec.tabs[1].app_id, "org.test.beta");
+        assert!(!spec.tabs[1].active);
+        assert!(!spec.tabs[1].focused);
+
+        // Hit-testing tab slot 1 in W1's titlebar must return TabSelect(1) with zero spec builds.
+        let tokens = state.theme_store.snapshot().tokens.clone();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let slots = compute_tab_strip_layout(w1_pose.rect.width, spec.state, 2, &metrics);
+        assert_eq!(slots.len(), 2);
+
+        let tab1_x = w1_pose.rect.x + slots[1].rect.x + 12.0;
+        let tab1_y = w1_pose.rect.y + slots[1].rect.y + slots[1].rect.height * 0.5;
+        reset_spec_build_count();
+        assert_eq!(
+            hit_test_windows_ssd(&state, tab1_x, tab1_y),
+            Some((w1, SsdHitZone::TabSelect(1)))
+        );
+        assert_eq!(
+            spec_build_count(),
+            0,
+            "TabStrip hit-testing must remain allocation-free without building SsdWindowSpec"
+        );
+
+        // Clicking tab slot 1 routes to FocusWindow(w2), unhiding and activating w2.
+        let outcome = route_ssd_button_press(&state, tab1_x, tab1_y, true);
+        assert_eq!(
+            outcome,
+            SsdPointerOutcome::HandledAction {
+                window_id: w2,
+                zone: SsdHitZone::TabSelect(1),
+                action: Some(Action::FocusWindow { id: w2 }),
+                start_move: false,
+                start_resize: None,
+                close_window: false,
+            }
+        );
+
+        let SsdPointerOutcome::HandledAction {
+            action: Some(focus_w2),
+            ..
+        } = outcome
+        else {
+            panic!("expected FocusWindow action");
+        };
+        dispatch_with_scroll(&mut state, &mut scroll, focus_w2);
+        settle_reconciler(&mut state);
+
+        assert_eq!(state.core.focused_window(), Some(w2));
+        let w1_after = state.visual_pose(w1).expect("w1 pose after switch");
+        let w2_after = state.visual_pose(w2).expect("w2 pose after switch");
+        assert!(w1_after.hidden);
+        assert!(!w2_after.hidden);
+
+        let w2_spec = build_ssd_window_spec(&state, w2, None).expect("w2 spec");
+        assert_eq!(
+            w2_spec
+                .tabs
+                .iter()
+                .map(|t| (t.window_id, t.active, t.focused))
+                .collect::<Vec<_>>(),
+            vec![(w1, false, false), (w2, true, true)]
+        );
+
+        // Close buttons on tab 0 and tab 1 target w1 and w2 respectively.
+        let slots_after = compute_tab_strip_layout(w2_after.rect.width, w2_spec.state, 2, &metrics);
+        let close0 = slots_after[0].close_button.expect("tab 0 close button");
+        assert_eq!(
+            route_ssd_button_press(
+                &state,
+                w2_after.rect.x + close0.x + close0.width * 0.5,
+                w2_after.rect.y + close0.y + close0.height * 0.5,
+                true,
+            ),
+            SsdPointerOutcome::HandledAction {
+                window_id: w1,
+                zone: SsdHitZone::TabClose(0),
+                action: None,
+                start_move: false,
+                start_resize: None,
+                close_window: true,
+            }
+        );
+        let close1 = slots_after[1].close_button.expect("tab 1 close button");
+        assert_eq!(
+            route_ssd_button_press(
+                &state,
+                w2_after.rect.x + close1.x + close1.width * 0.5,
+                w2_after.rect.y + close1.y + close1.height * 0.5,
+                true,
+            ),
+            SsdPointerOutcome::HandledAction {
+                window_id: w2,
+                zone: SsdHitZone::TabClose(1),
+                action: None,
+                start_move: false,
+                start_resize: None,
+                close_window: true,
+            }
+        );
+    }
+
+    #[test]
+    fn scroll_two_tabbed_columns_isolate_column_tabs_and_click_routing() {
+        let (_display, mut state, mut scroll) = create_scroll_test_state(Size::new(1920, 1080));
+        let w1 = add_titled_window_scroll(&mut state, &mut scroll, "org.test.a1", "ColA-1");
+        let w2 = add_titled_window_scroll(&mut state, &mut scroll, "org.test.a2", "ColA-2");
+        let w3 = add_titled_window_scroll(&mut state, &mut scroll, "org.test.b1", "ColB-1");
+        let w4 = add_titled_window_scroll(&mut state, &mut scroll, "org.test.b2", "ColB-2");
+        let w5 = add_titled_window_scroll(&mut state, &mut scroll, "org.test.b3", "ColB-3");
+
+        // Column A = [W1, W2] tabbed with W1 active.
+        dispatch_with_scroll(&mut state, &mut scroll, Action::FocusWindow { id: w1 });
+        run_scroll_cmd(&mut state, &mut scroll, "consume_window_into_column");
+        run_scroll_cmd(&mut state, &mut scroll, "toggle_column_tabbed_display");
+
+        // Column B = [W3, W4, W5] tabbed with W3 active (asymmetric count 2 vs 3!).
+        dispatch_with_scroll(&mut state, &mut scroll, Action::FocusWindow { id: w3 });
+        run_scroll_cmd(&mut state, &mut scroll, "consume_window_into_column");
+        run_scroll_cmd(&mut state, &mut scroll, "consume_window_into_column");
+        run_scroll_cmd(&mut state, &mut scroll, "toggle_column_tabbed_display");
+        settle_reconciler(&mut state);
+
+        let w1_pose = state.visual_pose(w1).expect("w1 pose");
+        let w3_pose = state.visual_pose(w3).expect("w3 pose");
+        assert!(!w1_pose.hidden);
+        assert!(state.visual_pose(w2).expect("w2 pose").hidden);
+        assert!(!w3_pose.hidden);
+        assert!(state.visual_pose(w4).expect("w4 pose").hidden);
+        assert!(state.visual_pose(w5).expect("w5 pose").hidden);
+        assert_eq!(state.core.focused_window(), Some(w3));
+
+        // Column A's SSD spec lists ONLY [W1, W2]; Column B's lists ONLY [W3, W4, W5].
+        let col_a_spec = build_ssd_window_spec(&state, w1, None).expect("col A spec");
+        assert_eq!(col_a_spec.style, DecorationStyle::TabStrip);
+        assert_eq!(count_tab_strip_items(&state, w1, 1, &w1_pose), 2);
+        assert_eq!(
+            col_a_spec
+                .tabs
+                .iter()
+                .map(|t| (t.window_id, t.title.as_str(), t.active, t.focused))
+                .collect::<Vec<_>>(),
+            vec![(w1, "ColA-1", true, false), (w2, "ColA-2", false, false)]
+        );
+
+        let col_b_spec = build_ssd_window_spec(&state, w3, None).expect("col B spec");
+        assert_eq!(col_b_spec.style, DecorationStyle::TabStrip);
+        assert_eq!(count_tab_strip_items(&state, w3, 1, &w3_pose), 3);
+        assert_eq!(
+            col_b_spec
+                .tabs
+                .iter()
+                .map(|t| (t.window_id, t.title.as_str(), t.active, t.focused))
+                .collect::<Vec<_>>(),
+            vec![
+                (w3, "ColB-1", true, true),
+                (w4, "ColB-2", false, false),
+                (w5, "ColB-3", false, false),
+            ]
+        );
+
+        let tokens = state.theme_store.snapshot().tokens.clone();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+
+        // Verify hover fast-path in client area and zero-spec-build hit-testing on tab strip.
+        let policy = SsdNegotiationPolicy::default();
+        let mut hover = SsdHoverState::new();
+        reset_spec_build_count();
+        let (_, path) = hover.update_from_pointer_traced(
+            &state,
+            w3_pose.rect.x + w3_pose.rect.width * 0.5,
+            w3_pose.rect.y + w3_pose.rect.height * 0.6,
+            policy,
+        );
+        assert_eq!(path, HoverUpdatePath::FastClientArea);
+        assert_eq!(spec_build_count(), 0);
+
+        // Click tab 1 on Column A (W1's titlebar) -> MUST focus W2 (NOT W3 in Column B!).
+        let col_a_slots =
+            compute_tab_strip_layout(w1_pose.rect.width, col_a_spec.state, 2, &metrics);
+        let col_a_tab1_x = w1_pose.rect.x + col_a_slots[1].rect.x + 12.0;
+        let col_a_tab1_y =
+            w1_pose.rect.y + col_a_slots[1].rect.y + col_a_slots[1].rect.height * 0.5;
+        let click_col_a_tab1 = route_ssd_button_press(&state, col_a_tab1_x, col_a_tab1_y, true);
+        assert_eq!(
+            click_col_a_tab1,
+            SsdPointerOutcome::HandledAction {
+                window_id: w2,
+                zone: SsdHitZone::TabSelect(1),
+                action: Some(Action::FocusWindow { id: w2 }),
+                start_move: false,
+                start_resize: None,
+                close_window: false,
+            }
+        );
+
+        // Click tab 0 on Column A -> focuses W1; tab 1 close button -> closes W2.
+        let col_a_tab0_x = w1_pose.rect.x + col_a_slots[0].rect.x + 12.0;
+        let col_a_tab0_y =
+            w1_pose.rect.y + col_a_slots[0].rect.y + col_a_slots[0].rect.height * 0.5;
+        assert_eq!(
+            route_ssd_button_press(&state, col_a_tab0_x, col_a_tab0_y, true),
+            SsdPointerOutcome::HandledAction {
+                window_id: w1,
+                zone: SsdHitZone::TabSelect(0),
+                action: Some(Action::FocusWindow { id: w1 }),
+                start_move: false,
+                start_resize: None,
+                close_window: false,
+            }
+        );
+        let col_a_close1 = col_a_slots[1]
+            .close_button
+            .expect("col A tab 1 close button");
+        assert_eq!(
+            route_ssd_button_press(
+                &state,
+                w1_pose.rect.x + col_a_close1.x + col_a_close1.width * 0.5,
+                w1_pose.rect.y + col_a_close1.y + col_a_close1.height * 0.5,
+                true,
+            ),
+            SsdPointerOutcome::HandledAction {
+                window_id: w2,
+                zone: SsdHitZone::TabClose(1),
+                action: None,
+                start_move: false,
+                start_resize: None,
+                close_window: true,
+            }
+        );
+
+        // Click tab 1 and tab 2 on Column B (W3's titlebar) -> MUST target W4 and W5!
+        let col_b_slots =
+            compute_tab_strip_layout(w3_pose.rect.width, col_b_spec.state, 3, &metrics);
+        let col_b_tab1_x = w3_pose.rect.x + col_b_slots[1].rect.x + 12.0;
+        let col_b_tab1_y =
+            w3_pose.rect.y + col_b_slots[1].rect.y + col_b_slots[1].rect.height * 0.5;
+        assert_eq!(
+            route_ssd_button_press(&state, col_b_tab1_x, col_b_tab1_y, true),
+            SsdPointerOutcome::HandledAction {
+                window_id: w4,
+                zone: SsdHitZone::TabSelect(1),
+                action: Some(Action::FocusWindow { id: w4 }),
+                start_move: false,
+                start_resize: None,
+                close_window: false,
+            }
+        );
+        let col_b_tab2_x = w3_pose.rect.x + col_b_slots[2].rect.x + 12.0;
+        let col_b_tab2_y =
+            w3_pose.rect.y + col_b_slots[2].rect.y + col_b_slots[2].rect.height * 0.5;
+        assert_eq!(
+            route_ssd_button_press(&state, col_b_tab2_x, col_b_tab2_y, true),
+            SsdPointerOutcome::HandledAction {
+                window_id: w5,
+                zone: SsdHitZone::TabSelect(2),
+                action: Some(Action::FocusWindow { id: w5 }),
+                start_move: false,
+                start_resize: None,
+                close_window: false,
+            }
+        );
+
+        // Dispatching Column A's TabSelect(1) unhides W2 in Column A without disturbing Column B!
+        dispatch_with_scroll(&mut state, &mut scroll, Action::FocusWindow { id: w2 });
+        settle_reconciler(&mut state);
+        assert_eq!(state.core.focused_window(), Some(w2));
+        assert!(!state.visual_pose(w2).expect("w2 visible").hidden);
+        assert!(state.visual_pose(w1).expect("w1 hidden").hidden);
+        assert!(
+            !state
+                .visual_pose(w3)
+                .expect("w3 still active in col B")
+                .hidden
+        );
+        assert!(state.visual_pose(w4).expect("w4 still hidden").hidden);
+
+        // Click TabSelect(1) on Column B (W3) and dispatch -> unhides W4 without disturbing Column A!
+        let w3_after = state.visual_pose(w3).expect("w3 pose");
+        let col_b_spec_after = build_ssd_window_spec(&state, w3, None).expect("col B spec after");
+        let col_b_slots_after =
+            compute_tab_strip_layout(w3_after.rect.width, col_b_spec_after.state, 3, &metrics);
+        let b_tab1_x = w3_after.rect.x + col_b_slots_after[1].rect.x + 12.0;
+        let b_tab1_y =
+            w3_after.rect.y + col_b_slots_after[1].rect.y + col_b_slots_after[1].rect.height * 0.5;
+        assert_eq!(
+            route_ssd_button_press(&state, b_tab1_x, b_tab1_y, true),
+            SsdPointerOutcome::HandledAction {
+                window_id: w4,
+                zone: SsdHitZone::TabSelect(1),
+                action: Some(Action::FocusWindow { id: w4 }),
+                start_move: false,
+                start_resize: None,
+                close_window: false,
+            }
+        );
+        dispatch_with_scroll(&mut state, &mut scroll, Action::FocusWindow { id: w4 });
+        settle_reconciler(&mut state);
+        assert_eq!(state.core.focused_window(), Some(w4));
+        assert!(!state.visual_pose(w4).expect("w4 visible").hidden);
+        assert!(state.visual_pose(w3).expect("w3 hidden").hidden);
+        assert!(
+            !state
+                .visual_pose(w2)
+                .expect("w2 still active in col A")
+                .hidden
+        );
+        assert!(state.visual_pose(w1).expect("w1 still hidden").hidden);
+    }
+
+    #[test]
+    fn explicit_pose_tab_strip_skips_stale_window_ids_consistently_in_count_and_collect() {
+        use kylver_core::{TabEntrySpec, TabPosition, TabStripSpec};
+
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        let stale_id = WindowId(9999);
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowAdded { id: w2 });
+        settle_reconciler(&mut state);
+
+        // Partially stale pose.tab_strip keeps only live windows in both count and collect.
+        let mut pose_partial = WindowPose {
+            rect: Rect::new(0.0, 0.0, 600.0, 400.0),
+            decorations: DecorationStyle::TabStrip,
+            tab_strip: Some(TabStripSpec {
+                position: TabPosition::Left,
+                place_within_column: false,
+                tabs: vec![
+                    TabEntrySpec {
+                        id: w1,
+                        active: true,
+                        urgent: false,
+                    },
+                    TabEntrySpec {
+                        id: stale_id,
+                        active: false,
+                        urgent: false,
+                    },
+                ],
+            }),
+            ..WindowPose::default()
+        };
+        let collected = collect_tab_strip_items(&state, w1, 1, &pose_partial);
+        assert_eq!(count_tab_strip_items(&state, w1, 1, &pose_partial), 1);
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].window_id, w1);
+
+        // Fully stale pose.tab_strip falls back to active_window_id alone (never leaks w2!).
+        pose_partial.tab_strip = Some(TabStripSpec {
+            position: TabPosition::Left,
+            place_within_column: false,
+            tabs: vec![TabEntrySpec {
+                id: stale_id,
+                active: false,
+                urgent: false,
+            }],
+        });
+        let fallback_items = collect_tab_strip_items(&state, w1, 1, &pose_partial);
+        assert_eq!(count_tab_strip_items(&state, w1, 1, &pose_partial), 1);
+        assert_eq!(fallback_items.len(), 1);
+        assert_eq!(fallback_items[0].window_id, w1);
+        assert!(fallback_items[0].active);
     }
 }
