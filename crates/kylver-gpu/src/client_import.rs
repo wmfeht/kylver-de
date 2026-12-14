@@ -84,6 +84,7 @@ pub struct ImportedClientTexture {
     is_dmabuf: bool,
     raw_image: Option<vk::Image>,
     generation: u64,
+    upload_revision: u64,
 }
 
 impl fmt::Debug for ImportedClientTexture {
@@ -95,6 +96,7 @@ impl fmt::Debug for ImportedClientTexture {
             .field("is_dmabuf", &self.is_dmabuf)
             .field("has_raw_image", &self.raw_image.is_some())
             .field("generation", &self.generation)
+            .field("upload_revision", &self.upload_revision)
             .finish_non_exhaustive()
     }
 }
@@ -151,6 +153,16 @@ impl ImportedClientTexture {
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Returns a monotonic content upload revision number.
+    ///
+    /// Advances on every `wl_shm` full or partial damage upload (including in-place uploads that
+    /// keep [`Self::generation`] constant) so downstream dirty-region caches can detect pixel
+    /// mutations reliably.
+    #[must_use]
+    pub const fn upload_revision(&self) -> u64 {
+        self.upload_revision
     }
 }
 
@@ -316,6 +328,7 @@ impl ShmTextureCache {
             width,
             height,
         );
+        entry.upload_revision = entry.upload_revision.wrapping_add(1).max(1);
 
         Ok(entry)
     }
@@ -362,9 +375,11 @@ impl ShmTextureCache {
                 width,
                 height,
             );
+            entry.upload_revision = entry.upload_revision.wrapping_add(1).max(1);
             return Ok(entry);
         }
 
+        let mut uploaded_any = false;
         for &(rx, ry, rw, rh) in damage {
             let x0 = rx.min(width);
             let y0 = ry.min(height);
@@ -384,6 +399,10 @@ impl ShmTextureCache {
                 x1 - x0,
                 y1 - y0,
             );
+            uploaded_any = true;
+        }
+        if uploaded_any {
+            entry.upload_revision = entry.upload_revision.wrapping_add(1).max(1);
         }
 
         Ok(entry)
@@ -438,7 +457,7 @@ impl ShmTextureCache {
         width: u32,
         height: u32,
         format: ClientFormatInfo,
-    ) -> (&ImportedClientTexture, bool) {
+    ) -> (&mut ImportedClientTexture, bool) {
         match self.entries.entry(id) {
             Entry::Occupied(mut occupied) => {
                 let existing = occupied.get();
@@ -1075,6 +1094,7 @@ fn create_shm_texture(
         is_dmabuf: false,
         raw_image: None,
         generation,
+        upload_revision: 1,
     }
 }
 
@@ -1184,6 +1204,7 @@ fn create_single_pixel_texture(
         is_dmabuf: false,
         raw_image: None,
         generation,
+        upload_revision: 1,
     }
 }
 
@@ -1601,6 +1622,7 @@ fn import_dmabuf_texture(
         is_dmabuf: true,
         raw_image: Some(owned_image),
         generation,
+        upload_revision: 1,
     })
 }
 
@@ -2789,6 +2811,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             is_dmabuf: true,
             raw_image,
             generation,
+            upload_revision: 1,
         }
     }
 

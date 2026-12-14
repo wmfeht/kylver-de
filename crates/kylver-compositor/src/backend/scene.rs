@@ -27,19 +27,21 @@ use kylver_core::{
 };
 use kylver_gpu::{
     AcquireSyncHandle, AsyncCaptureReadback, BackdropBlurPipeline, BackdropBlurRegion,
-    BlurPassStats, CaptureBlitReport, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult,
+    BackdropCacheKey, BackdropContentFingerprint, BlurPassStats, CachedBackdropQuad,
+    CaptureBlitReport, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult,
     CaptureSlotTicket, ClientBufferId, ClientDmabufDesc, DecorationDrawOutput,
     DecorationRenderHost, DecorationSurfaceId, DirectScanoutDecision, DirectScanoutFallbackReason,
     DirectScanoutStats, DmabufCaptureBlitter, DmabufImportCache, DmabufPlaneDesc, ExplicitSyncPool,
     ExternalTextureRef, GpuError, GradientRingDraw, ImportedClientTexture, MAX_DMABUF_PLANES,
-    MemfdPanelHost, OutputScanoutCaps, OutputTransform, OverlayBlocker, OverlayBlockerKind,
-    PanelId, ReleaseSyncHandle, RoundedClipRect, ScanoutCandidateSurface, ScanoutDmabufDesc,
-    ScanoutSlot, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem, SceneLoadOp,
-    SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, ShmPixelFormat, ShmTextureCache,
-    SinglePixelTextureCache, SsdDrawItem, VulkanHostContext, encode_composited_acquire_barriers,
-    encode_composited_release_barriers, encode_foreign_queue_acquire, encode_foreign_queue_release,
-    evaluate_direct_scanout, fourcc_to_client_format, is_identity_color_matrix,
-    logical_rect_to_physical_transformed, select_capture_blit_plan,
+    MAX_SHADOW_RADIUS_PX, MemfdPanelHost, OutputScanoutCaps, OutputTransform, OverlayBlocker,
+    OverlayBlockerKind, PanelId, ReleaseSyncHandle, RoundedClipRect, ScanoutCandidateSurface,
+    ScanoutDmabufDesc, ScanoutSlot, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem,
+    SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, ShmPixelFormat,
+    ShmTextureCache, SinglePixelTextureCache, SsdDrawItem, VulkanHostContext,
+    backdrop_blur_halo_px, encode_composited_acquire_barriers, encode_composited_release_barriers,
+    encode_foreign_queue_acquire, encode_foreign_queue_release, evaluate_direct_scanout,
+    fourcc_to_client_format, is_identity_color_matrix, logical_rect_to_physical_transformed,
+    select_capture_blit_plan,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_ssd::{
@@ -87,7 +89,7 @@ use crate::{
     ssd_input::{SsdCursorIcon, SsdHoverState, build_ssd_window_spec_with_policy},
     state::{
         ContentResizeAnchor, KylverState, compute_resize_anchor_offset, managed_window_metadata,
-        resolve_committed_surface_size, window_geometry_offset,
+        resolve_committed_surface_size, surface_content_commit_seq, window_geometry_offset,
     },
     wallpaper::WallpaperRenderer,
     xwayland::ManagedWindow,
@@ -677,6 +679,17 @@ impl GhostIconCache {
         })
     }
 
+    fn external_view_generations(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.entries.values().filter_map(|entry| match entry {
+            GhostIconCacheEntry::Loaded {
+                view_id,
+                generation,
+                ..
+            } => Some((*view_id, *generation)),
+            GhostIconCacheEntry::Unavailable { .. } => None,
+        })
+    }
+
     fn get_or_load(
         &mut self,
         ctx: &VulkanHostContext,
@@ -946,6 +959,10 @@ pub struct StageBSceneHost {
     ssd_negotiation: SsdNegotiationPolicy,
     retired_surface_buffers: HashMap<ObjectId, (ObjectId, ClientBufferId)>,
     shm_commits: HashMap<(ObjectId, ClientBufferId), CommitCounter>,
+    surface_commit_revs:
+        HashMap<ObjectId, (Option<CommitCounter>, Option<ClientBufferId>, u64, u64)>,
+    buffer_commit_revs: HashMap<ClientBufferId, u64>,
+    next_surface_content_rev: u64,
     fallback_surfaces: HashMap<ObjectId, ResolvedSurfaceBuffer>,
     window_snapshots: HashMap<WindowId, StageBWindowSnapshot>,
     crossfades: HashMap<WindowId, StageBResizeCrossfade>,
@@ -959,6 +976,8 @@ pub struct StageBSceneHost {
     overview_filter_bar: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     overview_empty_state: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     deco_view_ids: HashMap<DecorationSurfaceId, (u64, u64)>,
+    deco_content_revs: HashMap<u64, u64>,
+    next_deco_content_rev: u64,
     ghost_icon_cache: GhostIconCache,
     next_deco_view_id: u64,
     deco_ctx_generation: u64,
@@ -1014,6 +1033,9 @@ impl StageBSceneHost {
             ssd_negotiation: SsdNegotiationPolicy::default(),
             retired_surface_buffers: HashMap::new(),
             shm_commits: HashMap::new(),
+            surface_commit_revs: HashMap::new(),
+            buffer_commit_revs: HashMap::new(),
+            next_surface_content_rev: 1,
             fallback_surfaces: HashMap::new(),
             window_snapshots: HashMap::new(),
             crossfades: HashMap::new(),
@@ -1030,6 +1052,8 @@ impl StageBSceneHost {
             overview_filter_bar: None,
             overview_empty_state: None,
             deco_view_ids: HashMap::new(),
+            deco_content_revs: HashMap::new(),
+            next_deco_content_rev: 1,
             ghost_icon_cache: GhostIconCache::new(),
             next_deco_view_id: FROZEN_CAPTURE_VIEW_ID + 1,
             deco_ctx_generation: 0,
@@ -1132,6 +1156,7 @@ impl StageBSceneHost {
                 .evict_texture(SceneTextureKey::ExternalView(view_id));
         }
         self.deco_view_ids.clear();
+        self.deco_content_revs.clear();
         for view_id in self.ghost_icon_cache.clear() {
             let _ = self
                 .compositor
@@ -2119,19 +2144,29 @@ impl StageBSceneHost {
             *updated = true;
         }
         let next_id = &mut self.next_deco_view_id;
+        let mut inserted_new = false;
         let entry = self
             .deco_view_ids
             .entry(meta.surface_id)
             .or_insert_with(|| {
+                inserted_new = true;
                 let id = *next_id;
                 *next_id = next_id.wrapping_add(1).max(FROZEN_CAPTURE_VIEW_ID + 1);
                 (id, meta.target_generation)
             });
+        let view_id = entry.0;
+        let gen_changed = entry.1 != meta.target_generation;
         entry.1 = meta.target_generation;
+        if inserted_new || meta.rendered || gen_changed {
+            let rev = self.next_deco_content_rev;
+            self.next_deco_content_rev = self.next_deco_content_rev.wrapping_add(1).max(1);
+            self.deco_content_revs.insert(view_id, rev);
+        }
     }
 
     fn evict_decoration_view_id(&mut self, id: DecorationSurfaceId) {
         if let Some((view_id, _)) = self.deco_view_ids.remove(&id) {
+            self.deco_content_revs.remove(&view_id);
             let _ = self
                 .compositor
                 .evict_texture(SceneTextureKey::ExternalView(view_id));
@@ -2523,6 +2558,8 @@ impl StageBSceneHost {
         self.retired_surface_buffers
             .retain(|_, (_, cid)| !id_set.contains(cid));
         self.shm_commits.retain(|(_, cid), _| !id_set.contains(cid));
+        self.buffer_commit_revs
+            .retain(|cid, _| !id_set.contains(cid));
         self.fallback_surfaces
             .retain(|_, res| res.buffer_id.is_none_or(|cid| !id_set.contains(&cid)));
         self.crossfades
@@ -2679,6 +2716,8 @@ impl StageBSceneHost {
         }
         self.shm_commits
             .retain(|(surf_id, _), _| visited_surfaces.contains(surf_id));
+        self.surface_commit_revs
+            .retain(|surf_id, _| visited_surfaces.contains(surf_id));
         self.fallback_surfaces
             .retain(|surf_id, _| visited_surfaces.contains(surf_id));
 
@@ -3599,45 +3638,30 @@ impl StageBSceneHost {
             )
         };
 
-        let any_panel_wants_blur = panel_specs.iter().any(|p| p.blur_region.blur_px > 0);
-        let target_supports_sampling = target_texture
-            .is_some_and(|tex| tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
-        let use_intermediate = mirror_letterbox.is_some()
-            || active_color_matrix.is_some()
-            || (any_panel_wants_blur && !target_supports_sampling);
-
-        // Move the pooled intermediate target out of `self` temporarily so `&mut self` calls
-        // (`active_crossfade`, `compositor.encode_pass`) never conflict with `&active_view`.
-        let taken_intermediate = if use_intermediate {
-            Some(self.take_or_create_intermediate_target(
-                ctx,
-                scene_phys_size.0,
-                scene_phys_size.1,
-                target_format,
-            ))
-        } else {
-            None
-        };
-
-        let active_view = taken_intermediate.as_ref().map_or(target_view, |t| &t.view);
-        let blur_source_key = taken_intermediate.as_ref().map_or_else(
-            || {
-                options
-                    .target_source_key
-                    .filter(|&(source_id, _)| source_id != BLUR_INTERMEDIATE_SOURCE_ID)
-            },
-            |inter| Some((BLUR_INTERMEDIATE_SOURCE_ID, inter.generation)),
-        );
-
-        let mut scene_passes_encoded = 0_usize;
-        let mut total_blur_stats = BlurPassStats {
-            output_pixels: u64::from(scene_phys_size.0) * u64::from(scene_phys_size.1),
-            ..BlurPassStats::default()
-        };
-        let mut has_cleared_target = false;
+        // Prune cached backdrop textures for panels that are no longer visible (or no longer use
+        // backdrop blur/shadow) on `spec.output_id` on live display frames so GPU VRAM never leaks
+        // when popups or launchers close. Skip pruning during capture-filtered or isolated-window
+        // passes so screenshots never evict live desktop panel caches.
+        if !isolating_window && !options.exclude_capture_ui {
+            let active_backdrop_keys: HashSet<BackdropCacheKey> = panel_specs
+                .iter()
+                .filter(|p| panel_needs_backdrop(&p.blur_region))
+                .map(|p| BackdropCacheKey::new(spec.output_id.0, p.panel_id.0))
+                .collect();
+            let evicted_keys = self.backdrop_blur.retain_cached_panels(|key| {
+                key.output_id != spec.output_id.0 || active_backdrop_keys.contains(&key)
+            });
+            for key in evicted_keys {
+                let _ = self
+                    .compositor
+                    .evict_texture(SceneTextureKey::CachedBackdrop(key));
+            }
+        }
 
         let mut pending_items: Vec<SceneItem<'_>> =
             Vec::with_capacity(ordered_windows.len() * 8 + 24);
+        let mut planned_backdrops: Vec<PlannedPanelBackdrop> =
+            Vec::with_capacity(panel_specs.len());
 
         // Pre-resolve active crossfades so we don't need `&mut self` while `pending_items`
         // borrows `&self.ssd_instance_scratch` and `&self.decoration_host`.
@@ -3651,128 +3675,75 @@ impl StageBSceneHost {
             }
         }
 
-        // Snapshot all live `DecorationRenderHost` texture views and decoded ghost PNG icon views
-        // once for `SceneResources`.
-        let deco_external_views: Vec<(u64, ExternalTextureRef<'_>)> = self
+        // Snapshot `(view_id, generation)` pairs (without borrowing `self.decoration_host`) for
+        // Stage 1 dirty-region fingerprinting so `self.take_or_create_intermediate_target` can
+        // borrow `&mut self` cleanly in Stage 2.
+        let deco_external_gens: Vec<(u64, u64)> = self
             .deco_view_ids
-            .iter()
-            .filter_map(|(&surf_id, &(view_id, generation))| {
-                let view = self.decoration_host.sampleable_view(surf_id)?;
-                Some((view_id, ExternalTextureRef { view, generation }))
-            })
-            .chain(self.ghost_icon_cache.external_views())
+            .values()
+            .copied()
+            .chain(self.ghost_icon_cache.external_view_generations())
             .collect();
 
-        // Track only DMA-BUF IDs actually referenced by draw items in this frame pass so hidden
-        // off-workspace/stashed windows retain their cached GPU textures without incurring
-        // unnecessary foreign-queue barriers on normal frames.
-        let mut drawn_dmabuf_set = std::mem::take(&mut self.active_dmabuf_set_scratch);
-        drawn_dmabuf_set.clear();
-        let mut drawn_dmabuf_ids: Vec<ClientBufferId> = Vec::new();
-
-        // Helper to flush `pending_items` to `active_view` via `SceneCompositor::encode_pass`.
-        macro_rules! flush_scene_items {
-            ($force_clear_if_uninitialized:expr) => {{
-                let must_run = !pending_items.is_empty()
-                    || ($force_clear_if_uninitialized && !has_cleared_target);
-                if must_run {
-                    for item in &pending_items {
-                        if let SceneItem::TexturedQuad {
-                            texture: SceneTextureKey::ClientBuffer(buf_id),
-                            ..
-                        } = item
-                            && drawn_dmabuf_set.insert(*buf_id)
-                        {
-                            drawn_dmabuf_ids.push(*buf_id);
-                        }
-                    }
-                    let load_op = if has_cleared_target {
-                        SceneLoadOp::Load
-                    } else {
-                        has_cleared_target = true;
-                        SceneLoadOp::Clear
-                    };
-                    let frame = SceneFrame {
-                        output_width: scene_phys_size.0,
-                        output_height: scene_phys_size.1,
-                        logical_size: src_logical_size,
-                        output_scale: scene_scale,
-                        output_transform: scene_transform,
-                        // Color matrix runs ONCE as a post-composite pass at the end of the frame
-                        // so both windows and blurred backdrops are corrected without double-apply.
-                        color_matrix: None,
-                        clear_color,
-                        items: &pending_items,
-                    };
-                    let mut resources = SceneResources {
-                        dmabufs: Some(&self.dmabuf_cache),
-                        shm: Some(&self.shm_cache),
-                        single_pixel: Some(&self.single_pixel_cache),
-                        panels: Some(panel_host_ref),
-                        external_views: &deco_external_views,
-                        ssd_atlas: Some(self.ssd_builder.atlas_mut()),
-                    };
-                    let res = self.compositor.encode_pass(
-                        ctx,
-                        &mut encoder,
-                        active_view,
-                        target_format,
-                        &frame,
-                        &mut resources,
-                        load_op,
-                    );
-                    if let Err(err) = res {
-                        if let Some(inter) = taken_intermediate {
-                            self.intermediate_target = Some(inter);
-                        }
-                        drawn_dmabuf_set.clear();
-                        self.active_dmabuf_set_scratch = drawn_dmabuf_set;
-                        self.ordered_windows_scratch = ordered_windows;
-                        self.window_ssd_specs_scratch = window_ssd_specs;
-                        self.active_fades_scratch = active_fades;
-                        return Err(err);
-                    }
-                    scene_passes_encoded += 1;
-                    pending_items.clear();
-                }
-            }};
-        }
-
-        // Helper to emit all visible panels belonging to `layer` (with flush-before-blur/shadow).
+        // Helper to plan all visible panels belonging to `layer` in back-to-front draw order,
+        // computing each frosted/shadowed panel's airtight halo fingerprint and cache hit status
+        // BEFORE deciding whether an intermediate blur target or split SceneCompositor pass is
+        // needed.
         macro_rules! emit_panel_layer {
             ($layer:expr) => {{
                 for panel in panel_specs.iter().filter(|p| p.layer == $layer) {
-                    let needs_backdrop = panel.blur_region.blur_px > 0
-                        || (panel.blur_region.shadow_radius_px > 0.0
-                            && panel.blur_region.shadow_color[3] > 0.0);
-                    if needs_backdrop {
-                        flush_scene_items!(true);
-                        match self.backdrop_blur.encode_region_backdrop_transformed(
-                            ctx,
-                            &mut encoder,
-                            active_view,
-                            blur_source_key,
-                            active_view,
-                            target_format,
+                    if panel_needs_backdrop(&panel.blur_region) {
+                        let cache_key = BackdropCacheKey::new(spec.output_id.0, panel.panel_id.0);
+                        let phys_region = panel.blur_region.to_physical_transformed(
+                            src_logical_size,
+                            scene_phys_size,
+                            scene_scale,
+                            scene_transform,
+                        );
+                        let logical_halo_rect = compute_panel_logical_halo_rect(
+                            &panel.blur_region,
+                            phys_region.blur_px,
+                            scene_phys_size,
+                            src_logical_size,
+                            scene_transform,
+                        );
+                        let fingerprint = compute_panel_backdrop_fingerprint(
                             scene_phys_size,
                             src_logical_size,
                             scene_scale,
                             scene_transform,
-                            &panel.blur_region,
-                        ) {
-                            Ok(stats) => total_blur_stats.accumulate(stats),
-                            Err(err) => {
-                                if let Some(inter) = taken_intermediate {
-                                    self.intermediate_target = Some(inter);
-                                }
-                                drawn_dmabuf_set.clear();
-                                self.active_dmabuf_set_scratch = drawn_dmabuf_set;
-                                self.ordered_windows_scratch = ordered_windows;
-                                self.window_ssd_specs_scratch = window_ssd_specs;
-                                self.active_fades_scratch = active_fades;
-                                return Err(err);
-                            }
-                        }
+                            target_format,
+                            clear_color,
+                            &phys_region,
+                            logical_halo_rect,
+                            &pending_items,
+                            &planned_backdrops,
+                            &self.dmabuf_cache,
+                            &self.shm_cache,
+                            &self.buffer_commit_revs,
+                            &self.wallpaper_slots,
+                            self.cursor_generation,
+                            panel_host_ref,
+                            &deco_external_gens,
+                            &self.deco_content_revs,
+                        );
+                        let cached_hit = self.backdrop_blur.lookup_cached_backdrop(
+                            cache_key,
+                            target_format,
+                            scene_phys_size,
+                            &phys_region,
+                            fingerprint,
+                        );
+                        planned_backdrops.push(PlannedPanelBackdrop {
+                            insert_before_item: pending_items.len(),
+                            cache_key,
+                            phys_region,
+                            logical_output_bounds: panel_backdrop_logical_bounds(
+                                &panel.blur_region,
+                            ),
+                            fingerprint,
+                            cached_hit,
+                        });
                     }
                     // Rune shell panels author per-element premultiplied alpha inside their
                     // offscreen texture (background fills track user transparency while foreground
@@ -4633,8 +4604,208 @@ impl StageBSceneHost {
             }
         }
 
+        // Stage 2: Now that every Layer 0..10 item and every frosted panel's cache hit/miss state
+        // is known, decide whether an intermediate blur target is needed (skipping it completely
+        // when all frosted panels hit cache!) and encode into the minimum number of render passes
+        // (1 single `SceneCompositor` pass with 0 blur passes when all panels are clean!).
+        let any_dirty_blur_panel = planned_backdrops
+            .iter()
+            .any(|b| b.phys_region.blur_px > 0 && b.cached_hit.is_none());
+        let target_supports_sampling = target_texture
+            .is_some_and(|tex| tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
+        let use_intermediate = mirror_letterbox.is_some()
+            || active_color_matrix.is_some()
+            || (any_dirty_blur_panel && !target_supports_sampling);
+
+        // Move the pooled intermediate target out of `self` temporarily so `&mut self` calls
+        // (`compositor.encode_pass`, `backdrop_blur.update_cached_backdrop`) never conflict with
+        // `&active_view`.
+        let taken_intermediate = if use_intermediate {
+            Some(take_or_create_intermediate_target_fields(
+                &mut self.intermediate_target,
+                &mut self.next_target_generation,
+                ctx,
+                scene_phys_size.0,
+                scene_phys_size.1,
+                target_format,
+            ))
+        } else {
+            None
+        };
+
+        // Snapshot all live `DecorationRenderHost` texture views and decoded ghost PNG icon views
+        // once for `SceneResources` now that `taken_intermediate` is out of `self`.
+        let deco_external_views: Vec<(u64, ExternalTextureRef<'_>)> = self
+            .deco_view_ids
+            .iter()
+            .filter_map(|(&surf_id, &(view_id, generation))| {
+                let view = self.decoration_host.sampleable_view(surf_id)?;
+                Some((view_id, ExternalTextureRef { view, generation }))
+            })
+            .chain(self.ghost_icon_cache.external_views())
+            .collect();
+
+        let active_view = taken_intermediate.as_ref().map_or(target_view, |t| &t.view);
+        let blur_source_key = taken_intermediate.as_ref().map_or_else(
+            || {
+                options
+                    .target_source_key
+                    .filter(|&(source_id, _)| source_id != BLUR_INTERMEDIATE_SOURCE_ID)
+            },
+            |inter| Some((BLUR_INTERMEDIATE_SOURCE_ID, inter.generation)),
+        );
+
+        let mut scene_passes_encoded = 0_usize;
+        let mut total_blur_stats = BlurPassStats {
+            output_pixels: u64::from(scene_phys_size.0) * u64::from(scene_phys_size.1),
+            ..BlurPassStats::default()
+        };
+        let mut has_cleared_target = false;
+
+        // Track only DMA-BUF IDs actually referenced by draw items in this frame pass so hidden
+        // off-workspace/stashed windows retain their cached GPU textures without incurring
+        // unnecessary foreign-queue barriers on normal frames.
+        let mut drawn_dmabuf_set = std::mem::take(&mut self.active_dmabuf_set_scratch);
+        drawn_dmabuf_set.clear();
+        let mut drawn_dmabuf_ids: Vec<ClientBufferId> = Vec::new();
+
+        let mut pass_items: Vec<SceneItem<'_>> =
+            Vec::with_capacity(pending_items.len() + planned_backdrops.len());
+
+        // Helper to flush `pass_items` to `active_view` via `SceneCompositor::encode_pass`.
+        macro_rules! flush_pass_items {
+            ($force_clear_if_uninitialized:expr) => {{
+                let must_run = !pass_items.is_empty()
+                    || ($force_clear_if_uninitialized && !has_cleared_target);
+                if must_run {
+                    for item in &pass_items {
+                        if let SceneItem::TexturedQuad {
+                            texture: SceneTextureKey::ClientBuffer(buf_id),
+                            ..
+                        } = item
+                            && drawn_dmabuf_set.insert(*buf_id)
+                        {
+                            drawn_dmabuf_ids.push(*buf_id);
+                        }
+                    }
+                    let load_op = if has_cleared_target {
+                        SceneLoadOp::Load
+                    } else {
+                        has_cleared_target = true;
+                        SceneLoadOp::Clear
+                    };
+                    let frame = SceneFrame {
+                        output_width: scene_phys_size.0,
+                        output_height: scene_phys_size.1,
+                        logical_size: src_logical_size,
+                        output_scale: scene_scale,
+                        output_transform: scene_transform,
+                        // Color matrix runs ONCE as a post-composite pass at the end of the frame
+                        // so both windows and blurred backdrops are corrected without double-apply.
+                        color_matrix: None,
+                        clear_color,
+                        items: &pass_items,
+                    };
+                    let mut resources = SceneResources {
+                        dmabufs: Some(&self.dmabuf_cache),
+                        shm: Some(&self.shm_cache),
+                        single_pixel: Some(&self.single_pixel_cache),
+                        panels: Some(panel_host_ref),
+                        external_views: &deco_external_views,
+                        backdrop_blur: Some(&self.backdrop_blur),
+                        ssd_atlas: Some(self.ssd_builder.atlas_mut()),
+                    };
+                    let res = self.compositor.encode_pass(
+                        ctx,
+                        &mut encoder,
+                        active_view,
+                        target_format,
+                        &frame,
+                        &mut resources,
+                        load_op,
+                    );
+                    if let Err(err) = res {
+                        if let Some(inter) = taken_intermediate {
+                            self.intermediate_target = Some(inter);
+                        }
+                        drawn_dmabuf_set.clear();
+                        self.active_dmabuf_set_scratch = drawn_dmabuf_set;
+                        self.ordered_windows_scratch = ordered_windows;
+                        self.window_ssd_specs_scratch = window_ssd_specs;
+                        self.active_fades_scratch = active_fades;
+                        return Err(err);
+                    }
+                    scene_passes_encoded += 1;
+                    pass_items.clear();
+                }
+            }};
+        }
+
+        let mut planned_iter = pending_items.into_iter();
+        let mut cursor = 0_usize;
+        for backdrop in planned_backdrops {
+            while cursor < backdrop.insert_before_item {
+                if let Some(item) = planned_iter.next() {
+                    pass_items.push(item);
+                }
+                cursor += 1;
+            }
+            if let Some(hit_quad) = backdrop.cached_hit {
+                total_blur_stats.backdrop_cache_hits =
+                    total_blur_stats.backdrop_cache_hits.saturating_add(1);
+                pass_items.push(SceneItem::PhysicalTexturedQuad {
+                    texture: SceneTextureKey::CachedBackdrop(hit_quad.key),
+                    phys_rect: hit_quad.phys_rect,
+                });
+            } else {
+                // Only split the SceneCompositor pass when this dirty panel actually samples the
+                // framebuffer below it (`blur_px > 0`); shadow-only panels render purely into
+                // their own cached texture without reading `active_view`.
+                if backdrop.phys_region.blur_px > 0 {
+                    flush_pass_items!(true);
+                }
+                match self.backdrop_blur.update_cached_backdrop(
+                    ctx,
+                    &mut encoder,
+                    backdrop.cache_key,
+                    active_view,
+                    blur_source_key,
+                    target_format,
+                    scene_phys_size,
+                    &backdrop.phys_region,
+                    backdrop.fingerprint,
+                ) {
+                    Ok((maybe_quad, stats)) => {
+                        total_blur_stats.accumulate(stats);
+                        if let Some(quad) = maybe_quad {
+                            pass_items.push(SceneItem::PhysicalTexturedQuad {
+                                texture: SceneTextureKey::CachedBackdrop(quad.key),
+                                phys_rect: quad.phys_rect,
+                            });
+                        } else {
+                            let _ = self
+                                .compositor
+                                .evict_texture(SceneTextureKey::CachedBackdrop(backdrop.cache_key));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(inter) = taken_intermediate {
+                            self.intermediate_target = Some(inter);
+                        }
+                        drawn_dmabuf_set.clear();
+                        self.active_dmabuf_set_scratch = drawn_dmabuf_set;
+                        self.ordered_windows_scratch = ordered_windows;
+                        self.window_ssd_specs_scratch = window_ssd_specs;
+                        self.active_fades_scratch = active_fades;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        pass_items.extend(planned_iter);
+
         // Flush remaining items (and guarantee at least one Clear pass even for an empty scene).
-        flush_scene_items!(true);
+        flush_pass_items!(true);
         let _ = has_cleared_target;
 
         // Return reusable scratch buffers to `self` before the optional intermediate blit / CTM
@@ -5014,6 +5185,7 @@ impl StageBSceneHost {
             single_pixel: Some(&self.single_pixel_cache),
             panels: Some(panel_host_ref),
             external_views: &[],
+            backdrop_blur: None,
             ssd_atlas: None,
         };
         let pass_res = self.compositor.encode_pass(
@@ -5348,6 +5520,7 @@ impl StageBSceneHost {
             single_pixel: None,
             panels: Some(panel_host_ref),
             external_views: &frozen_external,
+            backdrop_blur: None,
             ssd_atlas: None,
         };
         let pass_res = self.compositor.encode_pass(
@@ -5922,6 +6095,8 @@ impl StageBSceneHost {
         self.scanout_stats.reset();
         self.retired_surface_buffers.clear();
         self.shm_commits.clear();
+        self.surface_commit_revs.clear();
+        self.buffer_commit_revs.clear();
         self.fallback_surfaces.clear();
         self.window_snapshots.clear();
         self.crossfades.clear();
@@ -6256,19 +6431,13 @@ impl StageBSceneHost {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> PooledRenderTarget {
-        if let Some(existing) = self.intermediate_target.take()
-            && existing.matches(width, height, format)
-        {
-            return existing;
-        }
-        let generation = self.allocate_target_generation();
-        PooledRenderTarget::new(
-            ctx.device(),
-            "kylver-stage-b-intermediate-blur-target",
+        take_or_create_intermediate_target_fields(
+            &mut self.intermediate_target,
+            &mut self.next_target_generation,
+            ctx,
             width,
             height,
             format,
-            generation,
         )
     }
 
@@ -6389,6 +6558,14 @@ impl StageBSceneHost {
             let _ = self
                 .compositor
                 .evict_texture(SceneTextureKey::ShellPanel(removed_id));
+            let evicted_backdrops = self
+                .backdrop_blur
+                .retain_cached_panels(|key| key.panel_id != removed_id.0);
+            for key in evicted_backdrops {
+                let _ = self
+                    .compositor
+                    .evict_texture(SceneTextureKey::CachedBackdrop(key));
+            }
         }
 
         let mut dirty_encoded = 0_usize;
@@ -6742,6 +6919,7 @@ impl StageBSceneHost {
             SurfaceBufferExtract::FallbackNew(buf) => buf,
             SurfaceBufferExtract::FallbackRemoved => {
                 self.fallback_surfaces.remove(&surface_id);
+                self.surface_commit_revs.remove(&surface_id);
                 if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id) {
                     self.evict_client_buffers(&[prev_retired]);
                 }
@@ -6770,6 +6948,7 @@ impl StageBSceneHost {
                     });
             }
             SurfaceBufferExtract::None => {
+                self.surface_commit_revs.remove(&surface_id);
                 if let Some((_, prev_retired)) = self.retired_surface_buffers.remove(&surface_id) {
                     self.evict_client_buffers(&[prev_retired]);
                 }
@@ -6866,6 +7045,29 @@ impl StageBSceneHost {
             }
         };
 
+        // Advance the monotonic surface/buffer commit revision whenever this surface attached a
+        // new buffer, advanced its `CommitCounter`, or incremented its per-surface visual commit
+        // sequence (capturing DMA-BUF swapchain reuse and in-place `wl_shm` commits even when a
+        // client omits explicit damage rects).
+        let surface_seq = surface_content_commit_seq(surface);
+        let commit_changed = is_fallback
+            || self.surface_commit_revs.get(&surface_id).is_none_or(
+                |&(prev_commit, prev_buf, prev_seq, _)| {
+                    prev_commit != extracted.commit
+                        || prev_buf != Some(buffer_id)
+                        || prev_seq != surface_seq
+                },
+            );
+        if commit_changed {
+            let rev = self.next_surface_content_rev;
+            self.next_surface_content_rev = self.next_surface_content_rev.wrapping_add(1).max(1);
+            self.surface_commit_revs.insert(
+                surface_id.clone(),
+                (extracted.commit, Some(buffer_id), surface_seq, rev),
+            );
+            self.buffer_commit_revs.insert(buffer_id, rev);
+        }
+
         // 2. DMA-BUF fast path (zero-copy external memory import).
         if let Ok(dmabuf) = get_dmabuf(&extracted.wl_buffer) {
             let width = u32::try_from(dmabuf.size().w).ok()?;
@@ -6937,7 +7139,8 @@ impl StageBSceneHost {
         //    alternating between buffers with partial damage never lose prior damage!
         let shm_key = (surface_id.clone(), buffer_id);
         let prev_shm_commit = self.shm_commits.get(&shm_key).copied();
-        let already_current = extracted.commit.is_some()
+        let already_current = !commit_changed
+            && extracted.commit.is_some()
             && prev_shm_commit == extracted.commit
             && self.shm_cache.contains(buffer_id);
         if already_current && let Some(cached) = self.shm_cache.get(buffer_id) {
@@ -7197,6 +7400,519 @@ fn submit_stage_b_commands(
             Ok(submitted_count)
         }
     }
+}
+
+fn take_or_create_intermediate_target_fields(
+    slot: &mut Option<PooledRenderTarget>,
+    next_target_generation: &mut u64,
+    ctx: &VulkanHostContext,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> PooledRenderTarget {
+    if let Some(existing) = slot.take()
+        && existing.matches(width, height, format)
+    {
+        return existing;
+    }
+    let generation = *next_target_generation;
+    *next_target_generation = next_target_generation.wrapping_add(1).max(1);
+    PooledRenderTarget::new(
+        ctx.device(),
+        "kylver-stage-b-intermediate-blur-target",
+        width,
+        height,
+        format,
+        generation,
+    )
+}
+
+struct PlannedPanelBackdrop {
+    insert_before_item: usize,
+    cache_key: BackdropCacheKey,
+    phys_region: BackdropBlurRegion,
+    logical_output_bounds: Rect,
+    fingerprint: BackdropContentFingerprint,
+    cached_hit: Option<CachedBackdropQuad>,
+}
+
+fn panel_needs_backdrop(region: &BackdropBlurRegion) -> bool {
+    region.blur_px > 0 || (region.shadow_radius_px > 0.0 && region.shadow_color[3] > 0.0)
+}
+
+fn compute_panel_logical_halo_rect(
+    logical_region: &BackdropBlurRegion,
+    phys_blur_px: u32,
+    scene_phys_size: (u32, u32),
+    src_logical_size: [f32; 2],
+    scene_transform: OutputTransform,
+) -> Option<Rect> {
+    if phys_blur_px == 0 {
+        return None;
+    }
+    let phys_halo = backdrop_blur_halo_px(phys_blur_px);
+    let (px_per_lx, px_per_ly) = if scene_transform.swaps_axes() {
+        (
+            (scene_phys_size.1 as f32) / src_logical_size[0].max(1.0),
+            (scene_phys_size.0 as f32) / src_logical_size[1].max(1.0),
+        )
+    } else {
+        (
+            (scene_phys_size.0 as f32) / src_logical_size[0].max(1.0),
+            (scene_phys_size.1 as f32) / src_logical_size[1].max(1.0),
+        )
+    };
+    let halo_lx = (phys_halo as f32) / px_per_lx.max(0.01) + 1.0;
+    let halo_ly = (phys_halo as f32) / px_per_ly.max(0.01) + 1.0;
+    Some(Rect::new(
+        logical_region.rect.x - halo_lx,
+        logical_region.rect.y - halo_ly,
+        logical_region.rect.width + 2.0 * halo_lx,
+        logical_region.rect.height + 2.0 * halo_ly,
+    ))
+}
+
+fn panel_backdrop_logical_bounds(region: &BackdropBlurRegion) -> Rect {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    if region.blur_px > 0 && region.rect.width > 0.0 && region.rect.height > 0.0 {
+        min_x = min_x.min(region.rect.x - 1.0);
+        min_y = min_y.min(region.rect.y - 1.0);
+        max_x = max_x.max(region.rect.x + region.rect.width + 1.0);
+        max_y = max_y.max(region.rect.y + region.rect.height + 1.0);
+    }
+    if region.shadow_radius_px.is_finite()
+        && region.shadow_radius_px > 0.0
+        && region.shadow_color[3].is_finite()
+        && region.shadow_color[3] > 0.0
+    {
+        let halo = (3.0 * region.shadow_radius_px.min(MAX_SHADOW_RADIUS_PX)).ceil() + 1.0;
+        let ox = if region.shadow_offset[0].is_finite() {
+            region.shadow_offset[0]
+        } else {
+            0.0
+        };
+        let oy = if region.shadow_offset[1].is_finite() {
+            region.shadow_offset[1]
+        } else {
+            0.0
+        };
+        min_x = min_x.min(region.rect.x + ox - halo);
+        min_y = min_y.min(region.rect.y + oy - halo);
+        max_x = max_x.max(region.rect.x + ox + region.rect.width + halo);
+        max_y = max_y.max(region.rect.y + oy + region.rect.height + halo);
+    }
+    if min_x < max_x && min_y < max_y {
+        Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+    } else {
+        Rect::default()
+    }
+}
+
+fn pose_logical_aabb(pose: &WindowPose, opacity_override: Option<f32>) -> Option<Rect> {
+    let opacity = opacity_override.unwrap_or(pose.opacity);
+    if !opacity.is_finite() || opacity <= 0.0 {
+        return None;
+    }
+    if !pose.rect.x.is_finite()
+        || !pose.rect.y.is_finite()
+        || !pose.rect.width.is_finite()
+        || !pose.rect.height.is_finite()
+        || !pose.scale.is_finite()
+        || !pose.anchor.x.is_finite()
+        || !pose.anchor.y.is_finite()
+        || !pose.rotation.is_finite()
+        || pose.rect.width <= 0.0
+        || pose.rect.height <= 0.0
+        || pose.scale <= 0.0
+    {
+        return None;
+    }
+
+    if pose.rotation == 0.0 {
+        let w = pose.rect.width * pose.scale;
+        let h = pose.rect.height * pose.scale;
+        let x = pose.rect.x + (pose.rect.width - w) * pose.anchor.x;
+        let y = pose.rect.y + (pose.rect.height - h) * pose.anchor.y;
+        return Some(Rect::new(x - 1.0, y - 1.0, w + 2.0, h + 2.0));
+    }
+
+    let ax = pose.rect.width * pose.anchor.x;
+    let ay = pose.rect.height * pose.anchor.y;
+    let (sin_r, cos_r) = pose.rotation.sin_cos();
+    let corners = [
+        (0.0_f32, 0.0_f32),
+        (pose.rect.width, 0.0_f32),
+        (0.0_f32, pose.rect.height),
+        (pose.rect.width, pose.rect.height),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (cx, cy) in corners {
+        let rel_x = (cx - ax) * pose.scale;
+        let rel_y = (cy - ay) * pose.scale;
+        let px = pose.rect.x + ax + rel_x * cos_r - rel_y * sin_r;
+        let py = pose.rect.y + ay + rel_x * sin_r + rel_y * cos_r;
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    Some(Rect::new(
+        min_x - 1.0,
+        min_y - 1.0,
+        (max_x - min_x).max(0.0) + 2.0,
+        (max_y - min_y).max(0.0) + 2.0,
+    ))
+}
+
+fn scene_item_logical_aabb(item: &SceneItem<'_>) -> Option<Rect> {
+    match item {
+        SceneItem::SolidRect { pose, .. } => pose_logical_aabb(pose, None),
+        SceneItem::TexturedQuad { quad, .. } => {
+            pose_logical_aabb(&quad.pose, quad.opacity_override)
+        }
+        SceneItem::SsdOverlay(ssd) => {
+            if ssd.instances.is_empty() {
+                None
+            } else {
+                pose_logical_aabb(&ssd.pose, None)
+            }
+        }
+        SceneItem::PhysicalTexturedQuad { .. } => None,
+    }
+}
+
+fn rects_intersect_logical(a: Rect, b: Rect) -> bool {
+    if !a.x.is_finite()
+        || !a.y.is_finite()
+        || !a.width.is_finite()
+        || !a.height.is_finite()
+        || !b.x.is_finite()
+        || !b.y.is_finite()
+        || !b.width.is_finite()
+        || !b.height.is_finite()
+    {
+        return true;
+    }
+    if a.width <= 0.0 || a.height <= 0.0 || b.width <= 0.0 || b.height <= 0.0 {
+        return false;
+    }
+    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+}
+
+struct BackdropFingerprintHasher {
+    lo: u64,
+    hi: u64,
+}
+
+impl BackdropFingerprintHasher {
+    const fn new() -> Self {
+        Self {
+            lo: 0xcbf2_9ce4_8422_2325,
+            hi: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    fn mix_u64(&mut self, value: u64) {
+        self.lo ^= value;
+        self.lo = self.lo.wrapping_mul(0x0000_0100_0000_01b3);
+        let mixed = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.hi = (self.hi ^ mixed)
+            .rotate_left(27)
+            .wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.hi ^= self.lo.rotate_right(19);
+    }
+
+    fn mix_u32(&mut self, value: u32) {
+        self.mix_u64(u64::from(value));
+    }
+
+    fn mix_f32(&mut self, value: f32) {
+        let bits = if !value.is_finite() || value == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            value.to_bits()
+        };
+        self.mix_u32(bits);
+    }
+
+    fn mix_rect(&mut self, rect: Rect) {
+        self.mix_f32(rect.x);
+        self.mix_f32(rect.y);
+        self.mix_f32(rect.width);
+        self.mix_f32(rect.height);
+    }
+
+    fn mix_pose(&mut self, pose: &WindowPose) {
+        self.mix_rect(pose.rect);
+        self.mix_f32(pose.scale);
+        self.mix_f32(pose.anchor.x);
+        self.mix_f32(pose.anchor.y);
+        self.mix_f32(pose.rotation);
+        self.mix_f32(pose.opacity);
+    }
+
+    fn finish(mut self) -> BackdropContentFingerprint {
+        self.lo ^= self.lo >> 33;
+        self.lo = self.lo.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        self.lo ^= self.lo >> 33;
+        self.hi ^= self.hi >> 30;
+        self.hi = self.hi.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        self.hi ^= self.hi >> 27;
+        BackdropContentFingerprint((u128::from(self.hi) << 64) | u128::from(self.lo))
+    }
+}
+
+fn transform_discriminant(t: OutputTransform) -> u64 {
+    match t {
+        OutputTransform::Normal => 0,
+        OutputTransform::Rotate90 => 1,
+        OutputTransform::Rotate180 => 2,
+        OutputTransform::Rotate270 => 3,
+        OutputTransform::Flipped => 4,
+        OutputTransform::Flipped90 => 5,
+        OutputTransform::Flipped180 => 6,
+        OutputTransform::Flipped270 => 7,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "backdrop fingerprinting inspects all output geometry, prior scene items, prior backdrops, and texture revision caches without mutating state"
+)]
+fn compute_panel_backdrop_fingerprint(
+    scene_phys_size: (u32, u32),
+    src_logical_size: [f32; 2],
+    scene_scale: f32,
+    scene_transform: OutputTransform,
+    target_format: wgpu::TextureFormat,
+    clear_color: [f32; 4],
+    phys_region: &BackdropBlurRegion,
+    logical_halo_rect: Option<Rect>,
+    prior_items: &[SceneItem<'_>],
+    prior_backdrops: &[PlannedPanelBackdrop],
+    dmabuf_cache: &DmabufImportCache,
+    shm_cache: &ShmTextureCache,
+    buffer_commit_revs: &HashMap<ClientBufferId, u64>,
+    wallpaper_slots: &[(ClientBufferId, Option<u64>); 2],
+    cursor_generation: u64,
+    panel_host: &MemfdPanelHost,
+    deco_external_gens: &[(u64, u64)],
+    deco_content_revs: &HashMap<u64, u64>,
+) -> BackdropContentFingerprint {
+    let mut h = BackdropFingerprintHasher::new();
+    h.mix_u32(scene_phys_size.0);
+    h.mix_u32(scene_phys_size.1);
+    h.mix_f32(src_logical_size[0]);
+    h.mix_f32(src_logical_size[1]);
+    h.mix_f32(scene_scale);
+    h.mix_u64(transform_discriminant(scene_transform));
+    h.mix_u64(u64::from(target_format.is_srgb()));
+    for c in clear_color {
+        h.mix_f32(c);
+    }
+    h.mix_rect(phys_region.rect);
+    h.mix_f32(phys_region.corner_radius_px);
+    h.mix_u32(phys_region.blur_px);
+    h.mix_u32(u32::from(phys_region.opacity_u8));
+    for c in phys_region.tint_rgba {
+        h.mix_f32(c);
+    }
+    h.mix_f32(phys_region.shadow_radius_px);
+    h.mix_f32(phys_region.shadow_offset[0]);
+    h.mix_f32(phys_region.shadow_offset[1]);
+    for c in phys_region.shadow_color {
+        h.mix_f32(c);
+    }
+
+    let Some(halo_rect) = logical_halo_rect else {
+        // Shadow-only panel (`blur_px == 0`): does not sample scene pixels underneath.
+        return h.finish();
+    };
+
+    // Walk all earlier scene items and earlier panel backdrops in exact back-to-front draw order,
+    // hashing every intersecting item's geometry, style, and backing texture content revision.
+    let mut backdrop_idx = 0_usize;
+    for (item_idx, item) in prior_items.iter().enumerate() {
+        while backdrop_idx < prior_backdrops.len()
+            && prior_backdrops[backdrop_idx].insert_before_item == item_idx
+        {
+            let earlier = &prior_backdrops[backdrop_idx];
+            if rects_intersect_logical(earlier.logical_output_bounds, halo_rect) {
+                h.mix_u64(0xBADC_0FFE_0000_0001);
+                h.mix_u32(earlier.cache_key.output_id);
+                h.mix_u64(earlier.cache_key.panel_id);
+                h.mix_u64(earlier.fingerprint.0 as u64);
+                h.mix_u64((earlier.fingerprint.0 >> 64) as u64);
+                h.mix_rect(earlier.logical_output_bounds);
+            }
+            backdrop_idx += 1;
+        }
+
+        let Some(bounds) = scene_item_logical_aabb(item) else {
+            continue;
+        };
+        if !rects_intersect_logical(bounds, halo_rect) {
+            continue;
+        }
+
+        match item {
+            SceneItem::SolidRect {
+                pose,
+                corner_radius_px,
+                color,
+            } => {
+                h.mix_u64(1);
+                h.mix_pose(pose);
+                h.mix_f32(*corner_radius_px);
+                for c in *color {
+                    h.mix_f32(c);
+                }
+            }
+            SceneItem::TexturedQuad { texture, quad } => {
+                h.mix_u64(2);
+                h.mix_pose(&quad.pose);
+                h.mix_f32(quad.corner_radius_px);
+                h.mix_rect(quad.uv_rect);
+                h.mix_f32(quad.effective_opacity());
+                h.mix_u32(
+                    u32::from(quad.flags.force_opaque)
+                        | (u32::from(quad.flags.swap_rb) << 1)
+                        | (u32::from(quad.flags.straight_alpha) << 2),
+                );
+                if let Some(clip) = quad.clip_rect {
+                    h.mix_u64(1);
+                    h.mix_rect(clip.rect);
+                    h.mix_f32(clip.corner_radius_px);
+                } else {
+                    h.mix_u64(0);
+                }
+                match *texture {
+                    SceneTextureKey::ClientBuffer(buf_id) => {
+                        h.mix_u64(10);
+                        h.mix_u64(buf_id.0);
+                        h.mix_u64(buffer_commit_revs.get(&buf_id).copied().unwrap_or(0));
+                        if let Some(tex) = dmabuf_cache.get(buf_id) {
+                            h.mix_u64(tex.generation());
+                            h.mix_u64(tex.upload_revision());
+                            h.mix_u32(tex.width());
+                            h.mix_u32(tex.height());
+                        }
+                    }
+                    SceneTextureKey::ShmBuffer(buf_id) => {
+                        h.mix_u64(11);
+                        h.mix_u64(buf_id.0);
+                        if buf_id == WALLPAPER_BUFFER_IDS[0] {
+                            h.mix_u64(wallpaper_slots[0].1.unwrap_or(0));
+                        } else if buf_id == WALLPAPER_BUFFER_IDS[1] {
+                            h.mix_u64(wallpaper_slots[1].1.unwrap_or(0));
+                        } else if buf_id == SOFTWARE_CURSOR_BUFFER_ID {
+                            h.mix_u64(cursor_generation);
+                        } else {
+                            h.mix_u64(buffer_commit_revs.get(&buf_id).copied().unwrap_or(0));
+                        }
+                        if let Some(tex) = shm_cache.get(buf_id) {
+                            h.mix_u64(tex.generation());
+                            h.mix_u64(tex.upload_revision());
+                            h.mix_u32(tex.width());
+                            h.mix_u32(tex.height());
+                        }
+                    }
+                    SceneTextureKey::SinglePixel(rgba) => {
+                        h.mix_u64(12);
+                        h.mix_u32(u32::from_le_bytes(rgba));
+                    }
+                    SceneTextureKey::ShellPanel(panel_id) => {
+                        h.mix_u64(13);
+                        h.mix_u64(panel_id.0);
+                        if let Some(panel) = panel_host.panel(panel_id) {
+                            h.mix_u64(panel.target_generation());
+                            h.mix_u64(panel.render_count());
+                            h.mix_u32(panel.last_frame_seq().unwrap_or(u32::MAX));
+                            h.mix_u32(panel.width());
+                            h.mix_u32(panel.height());
+                        }
+                    }
+                    SceneTextureKey::ExternalView(ext_id) => {
+                        h.mix_u64(14);
+                        h.mix_u64(ext_id);
+                        h.mix_u64(deco_content_revs.get(&ext_id).copied().unwrap_or(0));
+                        if let Some(&(_, generation)) =
+                            deco_external_gens.iter().find(|(id, _)| *id == ext_id)
+                        {
+                            h.mix_u64(generation);
+                        }
+                    }
+                    SceneTextureKey::CachedBackdrop(cache_key) => {
+                        h.mix_u64(15);
+                        h.mix_u32(cache_key.output_id);
+                        h.mix_u64(cache_key.panel_id);
+                    }
+                }
+            }
+            SceneItem::SsdOverlay(ssd) => {
+                h.mix_u64(3);
+                h.mix_u64(ssd.window_id.0);
+                h.mix_pose(&ssd.pose);
+                h.mix_u64(ssd.instances.len() as u64);
+                if let Some(rev) = ssd.content_revision {
+                    h.mix_u64(1);
+                    h.mix_u64(rev);
+                } else {
+                    h.mix_u64(0);
+                    for inst in ssd.instances {
+                        for v in inst.rect {
+                            h.mix_f32(v);
+                        }
+                        for v in inst.radii {
+                            h.mix_f32(v);
+                        }
+                        for v in inst.fill {
+                            h.mix_f32(v);
+                        }
+                        for v in inst.border {
+                            h.mix_f32(v);
+                        }
+                        for v in inst.params {
+                            h.mix_f32(v);
+                        }
+                        for v in inst.uv {
+                            h.mix_f32(v);
+                        }
+                        for v in inst.clip {
+                            h.mix_f32(v);
+                        }
+                        for v in inst.fade {
+                            h.mix_u32(v);
+                        }
+                    }
+                }
+            }
+            SceneItem::PhysicalTexturedQuad { .. } => {}
+        }
+    }
+
+    // Flush any remaining earlier panel backdrops positioned right at `prior_items.len()`.
+    while backdrop_idx < prior_backdrops.len() {
+        let earlier = &prior_backdrops[backdrop_idx];
+        if rects_intersect_logical(earlier.logical_output_bounds, halo_rect) {
+            h.mix_u64(0xBADC_0FFE_0000_0001);
+            h.mix_u32(earlier.cache_key.output_id);
+            h.mix_u64(earlier.cache_key.panel_id);
+            h.mix_u64(earlier.fingerprint.0 as u64);
+            h.mix_u64((earlier.fingerprint.0 >> 64) as u64);
+            h.mix_rect(earlier.logical_output_bounds);
+        }
+        backdrop_idx += 1;
+    }
+
+    h.finish()
 }
 
 struct PanelDrawSpec {
@@ -16867,5 +17583,719 @@ mod tests {
         assert!(native_x_a && native_y_a);
         assert!((eff_w_a - 1600.0).abs() < 1e-3);
         assert!((eff_h_a - 900.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stage_b_frosted_panel_backdrop_blur_dirty_region_cache_hits_misses_partial_eviction_and_transforms()
+     {
+        use std::io::{Seek as _, Write as _};
+        use std::os::fd::AsFd as _;
+        use std::path::Path;
+
+        use kylver_core::OutputId;
+        use kylver_tokens::ThemeStore;
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use wayland_client::protocol::wl_shm::{Format as ShmFormat, WlShm};
+        use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
+        use wayland_protocols::xdg::shell::client::{
+            xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel, xdg_wm_base::XdgWmBase,
+        };
+
+        #[derive(Default)]
+        struct ShmWindowClient {
+            compositor: Option<WlCompositor>,
+            shm: Option<WlShm>,
+            wm_base: Option<XdgWmBase>,
+            configured: bool,
+        }
+        impl Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()> for ShmWindowClient {
+            fn event(
+                state: &mut Self,
+                reg: &wayland_client::protocol::wl_registry::WlRegistry,
+                event: wayland_client::protocol::wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wayland_client::protocol::wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<XdgWmBase, ()> for ShmWindowClient {
+            fn event(
+                _: &mut Self,
+                wm: &XdgWmBase,
+                event: wayland_protocols::xdg::shell::client::xdg_wm_base::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wayland_protocols::xdg::shell::client::xdg_wm_base::Event::Ping { serial } =
+                    event
+                {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<XdgSurface, ()> for ShmWindowClient {
+            fn event(
+                state: &mut Self,
+                xdg: &XdgSurface,
+                event: wayland_protocols::xdg::shell::client::xdg_surface::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wayland_protocols::xdg::shell::client::xdg_surface::Event::Configure {
+                    serial,
+                } = event
+                {
+                    xdg.ack_configure(serial);
+                    state.configured = true;
+                }
+            }
+        }
+        delegate_noop!(ShmWindowClient: ignore WlCompositor);
+        delegate_noop!(ShmWindowClient: ignore WlShm);
+        delegate_noop!(ShmWindowClient: ignore wayland_client::protocol::wl_shm_pool::WlShmPool);
+        delegate_noop!(ShmWindowClient: ignore wayland_client::protocol::wl_buffer::WlBuffer);
+        delegate_noop!(ShmWindowClient: ignore wayland_client::protocol::wl_surface::WlSurface);
+        delegate_noop!(ShmWindowClient: ignore XdgToplevel);
+
+        let pump_client = |display: &mut Display<KylverState>,
+                           state: &mut KylverState,
+                           conn: &Connection,
+                           eq: &mut wayland_client::EventQueue<ShmWindowClient>,
+                           cstate: &mut ShmWindowClient| {
+            for _ in 0..4 {
+                conn.flush().expect("flush shm client connection");
+                display.dispatch_clients(state).expect("dispatch");
+                display.flush_clients().expect("flush");
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                eq.dispatch_pending(cstate)
+                    .expect("dispatch client pending");
+            }
+        };
+
+        let assert_pixels_close = |actual: &[u8], expected: &[u8], w: u32, h: u32, label: &str| {
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "{label}: buffer length mismatch"
+            );
+            let mut max_diff = 0_u8;
+            let mut worst = (0_u32, 0_u32, [0_u8; 4], [0_u8; 4]);
+            for y in 0..h {
+                for x in 0..w {
+                    let a = pixel_at(actual, w, x, y);
+                    let b = pixel_at(expected, w, x, y);
+                    for c in 0..4 {
+                        let d = a[c].abs_diff(b[c]);
+                        if d > max_diff {
+                            max_diff = d;
+                            worst = (x, y, a, b);
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_diff <= 1,
+                "{label}: pixel diverged by {max_diff} LSB at ({}, {}): actual={:?} vs fresh_uncached={:?}",
+                worst.0,
+                worst.1,
+                worst.2,
+                worst.3,
+            );
+        };
+
+        let out_w = 320_u32;
+        let out_h = 240_u32;
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut tokens = SemanticTokens::dark_default();
+        tokens.transparency.frosted_glass = true;
+        tokens.transparency.surface_opacity = 0.72;
+        let theme_store = ThemeStore::new(tokens);
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-backdrop-cache-e2e".to_owned(),
+            Size::new(out_w as i32, out_h as i32),
+            true,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.master"),
+            theme_store,
+        )
+        .expect("init KylverState");
+
+        // Mount frosted top bar (`y = 0..24`, `blur_px = 12` -> logical halo reaches `y ≈ 43`).
+        let (shell_conn, shell_queue, shell_client) = connect_mock_shell(&mut display, &mut state);
+        let shell_qh = shell_queue.handle();
+        let _bar_panel = mount_mock_shell_panel(
+            &mut display,
+            &mut state,
+            &shell_conn,
+            &shell_qh,
+            &shell_client,
+            MockPanelSpec {
+                panel_key: "bar:DP-1",
+                layer: PanelLayer::Bar,
+                role: PanelRole::Bar,
+                geom: (0, 0, out_w, 24),
+                bg: Color {
+                    r: 0.08,
+                    g: 0.12,
+                    b: 0.18,
+                    a: 0.35,
+                },
+                label: "BAR",
+                glass: PanelGlassSpec {
+                    blur_px: 12,
+                    opacity_u8: 200,
+                },
+            },
+        );
+
+        // Connect a real Wayland `wl_shm` client window positioned initially DISJOINT from the
+        // bar's blur halo (`y = 120..200`, well past `y = 43`).
+        let (s_sock, c_sock) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        display
+            .handle()
+            .insert_client(s_sock, std::sync::Arc::new(ClientState::default()))
+            .expect("insert wl_shm client");
+        let w_conn = Connection::from_socket(c_sock).expect("client conn");
+        let mut w_eq: wayland_client::EventQueue<ShmWindowClient> = w_conn.new_event_queue();
+        let w_qh = w_eq.handle();
+        let mut w_client = ShmWindowClient::default();
+        let _reg = w_conn.display().get_registry(&w_qh, ());
+        pump_client(&mut display, &mut state, &w_conn, &mut w_eq, &mut w_client);
+
+        let w_comp = w_client.compositor.clone().expect("wl_compositor");
+        let w_shm = w_client.shm.clone().expect("wl_shm");
+        let w_wm = w_client.wm_base.clone().expect("xdg_wm_base");
+
+        let win_w = 140_i32;
+        let win_h = 70_i32;
+        let pixel_bytes_len = (win_w * win_h * 4) as usize;
+        let make_argb_fill = |b: u8, g: u8, r: u8| -> Vec<u8> {
+            let mut v = Vec::with_capacity(pixel_bytes_len);
+            for _ in 0..(win_w * win_h) {
+                v.extend_from_slice(&[b, g, r, 255]);
+            }
+            v
+        };
+        let memfd = memfd_create(c"kylver-cache-win-shm", MemfdFlags::CLOEXEC).expect("memfd");
+        let mut pool_file = std::fs::File::from(memfd);
+        pool_file
+            .write_all(&make_argb_fill(20, 40, 230))
+            .expect("write initial red");
+        let pool = w_shm.create_pool(pool_file.as_fd(), pixel_bytes_len as i32, &w_qh, ());
+        let buf_1 = pool.create_buffer(0, win_w, win_h, win_w * 4, ShmFormat::Argb8888, &w_qh, ());
+
+        let win_surf = w_comp.create_surface(&w_qh, ());
+        let win_xdg = w_wm.get_xdg_surface(&win_surf, &w_qh, ());
+        let _win_toplevel = win_xdg.get_toplevel(&w_qh, ());
+        // Initial empty commit per XDG-shell protocol so we receive and ack configure before
+        // attaching buffers.
+        win_surf.commit();
+        pump_client(&mut display, &mut state, &w_conn, &mut w_eq, &mut w_client);
+        assert!(
+            w_client.configured,
+            "xdg_toplevel must receive initial configure"
+        );
+
+        win_surf.attach(Some(&buf_1), 0, 0);
+        win_surf.damage_buffer(0, 0, win_w, win_h);
+        win_surf.commit();
+        pump_client(&mut display, &mut state, &w_conn, &mut w_eq, &mut w_client);
+
+        let win_id = state.core.window_order()[0];
+        if let Some(ManagedWindow::Wayland(tl)) = state.windows.get(&win_id) {
+            with_states(tl.wl_surface(), |states| {
+                if let Some(mutex) = states
+                    .data_map
+                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                    && let Ok(mut data) = mutex.lock()
+                {
+                    data.current.decoration_mode = Some(
+                        smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ClientSide,
+                    );
+                }
+            });
+        }
+        let place_window = |state: &mut KylverState, rect: Rect| {
+            state.dispatch(Action::SetFloatingRect { id: win_id, rect });
+            for _ in 0..180 {
+                if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                    break;
+                }
+            }
+        };
+        place_window(
+            &mut state,
+            Rect::new(40.0, 130.0, win_w as f32, win_h as f32),
+        );
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene_host =
+            StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+        // Honor the test client's ClientSide decoration mode so its `wl_shm` content quad starts
+        // at exact `pose.rect.y` (zero SSD titlebar inset) when testing halo-margin commits.
+        scene_host.set_ssd_negotiation(SsdNegotiationPolicy::new(
+            kylver_ssd::SsdNegotiationMode::AllowCsd,
+        ));
+
+        let (target_tex, target_view) = create_offscreen_target(
+            panel_host.context(),
+            out_w,
+            out_h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+        let (non_sample_tex, non_sample_view) = create_offscreen_target(
+            panel_host.context(),
+            out_w,
+            out_h,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+
+        let render_and_read = |host: &mut StageBSceneHost,
+                               state: &mut KylverState,
+                               ph: &mut MemfdPanelHost,
+                               tex: &wgpu::Texture,
+                               view: &wgpu::TextureView| {
+            // Keep the test window in ClientSide decoration mode across `xdg_surface::ack_configure`
+            // commits so its `wl_shm` content quad starts at exact `pose.rect.y` (zero 30px SSD
+            // titlebar inset) when testing blur-halo margin commits at `y = 32`.
+            if let Some(ManagedWindow::Wayland(tl)) = state.windows.get(&win_id) {
+                with_states(tl.wl_surface(), |states| {
+                    if let Some(mutex) = states
+                        .data_map
+                        .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>(
+                    ) && let Ok(mut data) = mutex.lock()
+                    {
+                        data.current.decoration_mode = Some(
+                            smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ClientSide,
+                        );
+                    }
+                });
+            }
+            let report = host
+                .render_frame_into_view(
+                    state,
+                    ph,
+                    view,
+                    Some(tex),
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    (out_w, out_h),
+                    StageBRenderOptions {
+                        include_cursor: false,
+                        ..StageBRenderOptions::display()
+                    },
+                )
+                .expect("render Stage B frame");
+            let rgba = readback_texture_rgba(ph.context(), tex, out_w, out_h).expect("readback");
+            (report, rgba)
+        };
+
+        // --- 1. Cold frame (cache MISS): executes blur passes and populates cache ---
+        let (r_cold, _) = render_and_read(
+            &mut scene_host,
+            &mut state,
+            &mut panel_host,
+            &target_tex,
+            &target_view,
+        );
+        assert_eq!(r_cold.blur_stats.blur_passes_executed, 2);
+        assert_eq!(r_cold.blur_stats.backdrop_cache_misses, 1);
+        assert_eq!(r_cold.blur_stats.backdrop_cache_hits, 0);
+        assert_eq!(r_cold.scene_passes_encoded, 2);
+        assert_eq!(scene_host.backdrop_blur.cached_backdrop_count(), 1);
+
+        // --- 2. Disjoint window commits NEW pixels AND moves outside bar halo (`y = 110..180`) ---
+        // Must be a CACHE HIT with 0 blur passes, 1 single SceneCompositor pass, AND zero
+        // intermediate blur target even on a non-sampleable target texture!
+        pool_file.rewind().expect("rewind shm");
+        pool_file
+            .write_all(&make_argb_fill(230, 220, 20))
+            .expect("write bright cyan");
+        win_surf.attach(Some(&buf_1), 0, 0);
+        win_surf.damage_buffer(0, 0, win_w, win_h);
+        win_surf.commit();
+        pump_client(&mut display, &mut state, &w_conn, &mut w_eq, &mut w_client);
+        place_window(
+            &mut state,
+            Rect::new(90.0, 110.0, win_w as f32, win_h as f32),
+        );
+
+        let (r_hit, rgba_hit) = render_and_read(
+            &mut scene_host,
+            &mut state,
+            &mut panel_host,
+            &non_sample_tex,
+            &non_sample_view,
+        );
+        assert_eq!(
+            r_hit.blur_stats.blur_passes_executed, 0,
+            "disjoint window commit+move must execute ZERO blur passes"
+        );
+        assert_eq!(r_hit.blur_stats.backdrop_cache_hits, 1);
+        assert_eq!(r_hit.blur_stats.backdrop_cache_misses, 0);
+        assert_eq!(
+            r_hit.scene_passes_encoded, 1,
+            "all-clean cached backdrop must keep SceneCompositor in ONE single pass"
+        );
+        assert!(
+            !r_hit.used_intermediate_blur_target,
+            "all-clean cached backdrop must skip intermediate blur target even without TEXTURE_BINDING"
+        );
+
+        // Compare against fresh invalidated uncached render of exact same state!
+        scene_host.backdrop_blur.invalidate();
+        let (r_ref_disjoint, rgba_ref_disjoint) = render_and_read(
+            &mut scene_host,
+            &mut state,
+            &mut panel_host,
+            &target_tex,
+            &target_view,
+        );
+        assert_eq!(r_ref_disjoint.blur_stats.backdrop_cache_misses, 1);
+        assert_pixels_close(
+            &rgba_hit,
+            &rgba_ref_disjoint,
+            out_w,
+            out_h,
+            "disjoint_window_cache_hit_vs_uncached",
+        );
+
+        // --- 3. Window moves into bar's BLUR HALO margin (`y = 32`, strictly OUTSIDE bar rect
+        //        `0..24`, strictly INSIDE bar halo `0..43`!) -> MUST MISS and update blur! ---
+        place_window(
+            &mut state,
+            Rect::new(40.0, 32.0, win_w as f32, win_h as f32),
+        );
+        let (r_halo_move, rgba_halo_move) = render_and_read(
+            &mut scene_host,
+            &mut state,
+            &mut panel_host,
+            &target_tex,
+            &target_view,
+        );
+        assert_eq!(
+            r_halo_move.blur_stats.backdrop_cache_misses, 1,
+            "window entering blur halo margin outside panel rect must invalidate cache"
+        );
+        assert_eq!(r_halo_move.blur_stats.blur_passes_executed, 2);
+
+        // Now keep window at `y = 32` inside the halo and commit bright green pixels -> MUST MISS!
+        pool_file.rewind().expect("rewind shm");
+        pool_file
+            .write_all(&make_argb_fill(20, 245, 30))
+            .expect("write bright green");
+        win_surf.attach(Some(&buf_1), 0, 0);
+        win_surf.damage_buffer(0, 0, win_w, win_h);
+        win_surf.commit();
+        pump_client(&mut display, &mut state, &w_conn, &mut w_eq, &mut w_client);
+
+        let (r_halo_commit, rgba_halo_commit) = render_and_read(
+            &mut scene_host,
+            &mut state,
+            &mut panel_host,
+            &target_tex,
+            &target_view,
+        );
+        assert_eq!(
+            r_halo_commit.blur_stats.backdrop_cache_misses, 1,
+            "commit inside blur halo margin must invalidate cache"
+        );
+        assert_eq!(r_halo_commit.blur_stats.blur_passes_executed, 2);
+        assert_ne!(
+            rgba_halo_move, rgba_halo_commit,
+            "halo commit must visually update blurred bar edge"
+        );
+
+        // Theme base color change must ALSO invalidate cache cleanly!
+        let mut updated_tokens = state.theme_store.snapshot().tokens.clone();
+        updated_tokens.surface.base = kylver_tokens::Rgba {
+            r: 0.75,
+            g: 0.15,
+            b: 0.55,
+            a: 1.0,
+        };
+        let _ = state.theme_store.replace(updated_tokens);
+        let (r_theme, rgba_theme) = render_and_read(
+            &mut scene_host,
+            &mut state,
+            &mut panel_host,
+            &target_tex,
+            &target_view,
+        );
+        assert_eq!(
+            r_theme.blur_stats.backdrop_cache_misses, 1,
+            "theme clear-color change must invalidate frosted bar cache"
+        );
+        scene_host.backdrop_blur.invalidate();
+        let (_, rgba_theme_ref) = render_and_read(
+            &mut scene_host,
+            &mut state,
+            &mut panel_host,
+            &target_tex,
+            &target_view,
+        );
+        assert_pixels_close(
+            &rgba_theme,
+            &rgba_theme_ref,
+            out_w,
+            out_h,
+            "theme_change_cache_miss_vs_fresh",
+        );
+
+        // --- 4. Partial hit: TWO frosted panels (top bar CLEAN, floating Top panel DIRTY) ---
+        // Move window back to `y = 120..190` (disjoint from top bar, intersecting floating panel).
+        place_window(
+            &mut state,
+            Rect::new(40.0, 120.0, win_w as f32, win_h as f32),
+        );
+        let floating_panel = mount_mock_shell_panel(
+            &mut display,
+            &mut state,
+            &shell_conn,
+            &shell_qh,
+            &shell_client,
+            MockPanelSpec {
+                panel_key: "quick-settings",
+                layer: PanelLayer::Top,
+                role: PanelRole::Panel,
+                geom: (80, 110, 140, 80),
+                bg: Color {
+                    r: 0.12,
+                    g: 0.16,
+                    b: 0.24,
+                    a: 0.40,
+                },
+                label: "QS",
+                glass: PanelGlassSpec {
+                    blur_px: 12,
+                    opacity_u8: 210,
+                },
+            },
+        );
+        // Warm both panels' caches.
+        let (r_warm_both, _) = render_and_read(
+            &mut scene_host,
+            &mut state,
+            &mut panel_host,
+            &target_tex,
+            &target_view,
+        );
+        assert_eq!(r_warm_both.blur_stats.backdrop_cache_misses, 2);
+        assert_eq!(scene_host.backdrop_blur.cached_backdrop_count(), 2);
+
+        // Now commit bright magenta pixels into the window at `y = 120..190`:
+        // - Top bar (`y = 0..24`, halo `0..43`) is CLEAN -> CACHE HIT!
+        // - Floating panel (`y = 110..190`) intersects window -> CACHE MISS (re-blurs)!
+        pool_file.rewind().expect("rewind shm");
+        pool_file
+            .write_all(&make_argb_fill(230, 30, 240))
+            .expect("write bright magenta");
+        win_surf.attach(Some(&buf_1), 0, 0);
+        win_surf.damage_buffer(0, 0, win_w, win_h);
+        win_surf.commit();
+        pump_client(&mut display, &mut state, &w_conn, &mut w_eq, &mut w_client);
+
+        let (r_partial, rgba_partial) = render_and_read(
+            &mut scene_host,
+            &mut state,
+            &mut panel_host,
+            &target_tex,
+            &target_view,
+        );
+        assert_eq!(
+            r_partial.blur_stats.backdrop_cache_hits, 1,
+            "clean top bar must hit cache while dirty floating panel re-blurs"
+        );
+        assert_eq!(
+            r_partial.blur_stats.backdrop_cache_misses, 1,
+            "dirty floating panel must miss cache"
+        );
+        assert_eq!(
+            r_partial.blur_stats.blur_passes_executed, 2,
+            "only the dirty panel should run 2 blur passes"
+        );
+        assert_eq!(
+            r_partial.scene_passes_encoded, 2,
+            "only one split pass needed for the single dirty panel"
+        );
+
+        scene_host.backdrop_blur.invalidate();
+        let (_, rgba_partial_ref) = render_and_read(
+            &mut scene_host,
+            &mut state,
+            &mut panel_host,
+            &target_tex,
+            &target_view,
+        );
+        assert_pixels_close(
+            &rgba_partial,
+            &rgba_partial_ref,
+            out_w,
+            out_h,
+            "partial_hit_two_panels_vs_fresh",
+        );
+
+        // --- 5a. Hiding the floating panel evicts its cached backdrop texture cleanly (no leak) ---
+        floating_panel._panel.set_visible(0);
+        let _ = shell_conn.flush();
+        display.dispatch_clients(&mut state).expect("dispatch hide");
+        display.flush_clients().expect("flush hide");
+
+        let (r_after_hide, _) = render_and_read(
+            &mut scene_host,
+            &mut state,
+            &mut panel_host,
+            &target_tex,
+            &target_view,
+        );
+        assert_eq!(
+            scene_host.backdrop_blur.cached_backdrop_count(),
+            1,
+            "hidden floating panel must be evicted from BackdropBlurPipeline cache"
+        );
+        assert_eq!(r_after_hide.blur_stats.backdrop_cache_hits, 1);
+        assert_eq!(r_after_hide.blur_stats.blur_passes_executed, 0);
+        assert_eq!(r_after_hide.scene_passes_encoded, 1);
+
+        // --- 5b. Rotated (`Rotate90`) + fractional-scale (`1.5x`) output hits cache on disjoint
+        //         commit in 1 single pass AND matches fresh uncached pixels! ---
+        let rot_phys = (360_u32, 480_u32); // swapped 320x240 @ 1.5x
+        let rot_spec = OutputRenderTargetSpec {
+            output_id: OutputId(7),
+            logical_rect: Rect::new(0.0, 0.0, out_w as f32, out_h as f32),
+            physical_size: rot_phys,
+            scale: 1.5,
+            transform: OutputTransform::Rotate90,
+            mirror_source: None,
+            color_matrix: None,
+        };
+        let (rot_tex, rot_view) = create_offscreen_target(
+            panel_host.context(),
+            rot_phys.0,
+            rot_phys.1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+        let r_rot_cold = scene_host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &rot_view,
+                Some(&rot_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                rot_spec,
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render rotated cold");
+        assert_eq!(r_rot_cold.blur_stats.backdrop_cache_misses, 1);
+
+        // Disjoint window commit under Rotate90 @ 1.5x -> cache HIT, 1 single pass!
+        pool_file.rewind().expect("rewind shm");
+        pool_file
+            .write_all(&make_argb_fill(25, 190, 250))
+            .expect("write bright orange");
+        win_surf.attach(Some(&buf_1), 0, 0);
+        win_surf.damage_buffer(0, 0, win_w, win_h);
+        win_surf.commit();
+        pump_client(&mut display, &mut state, &w_conn, &mut w_eq, &mut w_client);
+
+        let r_rot_hit = scene_host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &rot_view,
+                Some(&rot_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                rot_spec,
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render rotated hit");
+        assert_eq!(r_rot_hit.blur_stats.backdrop_cache_hits, 1);
+        assert_eq!(r_rot_hit.blur_stats.blur_passes_executed, 0);
+        assert_eq!(r_rot_hit.scene_passes_encoded, 1);
+        let rgba_rot_hit =
+            readback_texture_rgba(panel_host.context(), &rot_tex, rot_phys.0, rot_phys.1)
+                .expect("readback rotated hit");
+
+        scene_host.backdrop_blur.invalidate();
+        let r_rot_ref = scene_host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &rot_view,
+                Some(&rot_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                rot_spec,
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .expect("render rotated fresh ref");
+        assert_eq!(r_rot_ref.blur_stats.backdrop_cache_misses, 1);
+        let rgba_rot_ref =
+            readback_texture_rgba(panel_host.context(), &rot_tex, rot_phys.0, rot_phys.1)
+                .expect("readback rotated ref");
+        assert_pixels_close(
+            &rgba_rot_hit,
+            &rgba_rot_ref,
+            rot_phys.0,
+            rot_phys.1,
+            "rotate90_1_5x_cached_hit_vs_fresh",
+        );
+
+        drop((
+            floating_panel,
+            _bar_panel,
+            shell_conn,
+            shell_queue,
+            shell_client,
+            _win_toplevel,
+            win_xdg,
+            win_surf,
+            buf_1,
+            pool,
+            pool_file,
+            w_conn,
+            w_eq,
+            w_client,
+            display,
+        ));
     }
 }

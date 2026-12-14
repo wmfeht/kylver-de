@@ -12800,6 +12800,14 @@ impl CompositorHandler for KylverState {
                     }
                     Some(BufferAssignment::Removed) | None => (None, None),
                 };
+                if commit_info.visual_dirty || commit_info.kind != PendingBufferCommitKind::None {
+                    states
+                        .data_map
+                        .insert_if_missing_threadsafe(SurfaceContentCommitSeq::default);
+                    if let Some(seq) = states.data_map.get::<SurfaceContentCommitSeq>() {
+                        seq.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 states
                     .data_map
                     .insert_if_missing_threadsafe(CachedSurfaceBufferSize::default);
@@ -14750,6 +14758,26 @@ pub fn effective_window_geometry(
         (Some(geo), None) => Some(geo),
         (None, None) => None,
     }
+}
+
+/// Per-`wl_surface` monotonic content commit sequence stored in Smithay's `SurfaceData::data_map`.
+///
+/// Advances on every `wl_surface.commit()` that attaches/removes a buffer or carries visual damage,
+/// enabling dirty-region caches (such as frosted-glass panel backdrop blur) to detect every client
+/// frame commit even when DMA-BUF swapchains reuse buffer IDs or omit explicit damage rects.
+#[derive(Debug, Default)]
+pub(crate) struct SurfaceContentCommitSeq(std::sync::atomic::AtomicU64);
+
+/// Returns the current monotonic visual/buffer commit sequence for `surface` (`0` if never
+/// committed with a buffer or visual damage).
+#[must_use]
+pub(crate) fn surface_content_commit_seq(surface: &WlSurface) -> u64 {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<SurfaceContentCommitSeq>()
+            .map_or(0, |seq| seq.0.load(std::sync::atomic::Ordering::Relaxed))
+    })
 }
 
 /// Resolves a committed surface's logical size, preferring `xdg_surface::set_window_geometry`
