@@ -854,7 +854,7 @@ fn ime_area_to_i32_rect([x, y, w, h]: [f32; 4]) -> [i32; 4] {
     [rx, ry, rw, rh]
 }
 
-type SnapshotHook<S> = Box<dyn FnMut(&mut S, &SurfaceContext) -> bool>;
+type SnapshotHook<S> = Box<dyn FnMut(&mut S, &SurfaceContext, &mut Tx) -> bool>;
 type CommandHook<S> =
     Box<dyn FnMut(&mut S, &str, &[String], &ShellDispatcher) -> Result<serde_json::Value, String>>;
 type ActionDrainHook<S> = Box<dyn FnMut(&mut S, &ShellDispatcher)>;
@@ -944,7 +944,19 @@ impl<S: 'static> RunePanelComponent<S> {
     #[must_use]
     pub fn with_on_snapshot(
         mut self,
-        hook: impl FnMut(&mut S, &SurfaceContext) -> bool + 'static,
+        mut hook: impl FnMut(&mut S, &SurfaceContext) -> bool + 'static,
+    ) -> Self {
+        self.on_snapshot = Some(Box::new(move |state, ctx, _tx| hook(state, ctx)));
+        self
+    }
+
+    /// Installs a snapshot/context update hook that also receives [`rune::Tx`] so the panel can
+    /// live-update Rune runtime settings (such as typography font families) on theme changes.
+    /// Return `true` when state mutated and requires a Rune view rebuild.
+    #[must_use]
+    pub fn with_on_snapshot_tx(
+        mut self,
+        hook: impl FnMut(&mut S, &SurfaceContext, &mut Tx) -> bool + 'static,
     ) -> Self {
         self.on_snapshot = Some(Box::new(hook));
         self
@@ -1123,7 +1135,7 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
 
     fn on_context(&mut self, ctx: &SurfaceContext) {
         if let Some(hook) = &mut self.on_snapshot {
-            let _ = self.runtime.update_state(|state, _tx| hook(state, ctx));
+            let _ = self.runtime.update_state(|state, tx| hook(state, ctx, tx));
         }
     }
 

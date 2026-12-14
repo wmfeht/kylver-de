@@ -8882,12 +8882,21 @@ fn evaluate_drm_multi_plane_scanout(
         }
         let kind = classify_shell_panel_blocker(panel);
         let phys_rect = logical_to_physical_scanout_rect(panel_geometry_rect(panel), caps);
+        // Visible Rune shell panels composite at full quad alpha (1.0) so foreground
+        // text/icons/scrim stay rendered even when glass metadata reports `opacity_u8 == 0`
+        // and `blur_px == 0`. Clamp blocker opacity to at least 1 so direct scanout never
+        // bypasses a visible panel.
+        let blocker_opacity = if panel.visible {
+            panel.last_glass.opacity_u8.max(1)
+        } else {
+            panel.last_glass.opacity_u8
+        };
         blockers.push(OverlayBlocker {
             kind,
             rect: phys_rect,
             visible: panel.visible,
             blur_px: panel.last_glass.blur_px,
-            opacity_u8: panel.last_glass.opacity_u8,
+            opacity_u8: blocker_opacity,
         });
 
         if panel.visible
@@ -8911,7 +8920,7 @@ fn evaluate_drm_multi_plane_scanout(
                 kind,
                 rect: phys_rect,
                 blur_px: panel.last_glass.blur_px,
-                opacity_u8: panel.last_glass.opacity_u8,
+                opacity_u8: blocker_opacity,
                 format,
                 has_dmabuf,
             });

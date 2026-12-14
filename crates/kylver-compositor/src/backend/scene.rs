@@ -36,10 +36,7 @@ use kylver_gpu::{
     evaluate_direct_scanout, fourcc_to_client_format, is_identity_color_matrix,
     select_capture_blit_plan,
 };
-use kylver_protocol::{
-    shm_ring::PanelGlassSpec,
-    wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole},
-};
+use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_ssd::{
     CompiledOverviewHud, CompiledPass, CompiledTabIndicator, CompiledWindowLabel,
     DEFAULT_LABEL_HEIGHT, DecorationPass, OverviewEmptyStateSpec, OverviewFilterBarSpec,
@@ -1997,12 +1994,21 @@ impl StageBSceneHost {
                     _ => OverlayBlockerKind::ShellPanel,
                 },
             };
+            // Visible Rune shell panels composite at full quad alpha (1.0) so foreground
+            // text/icons/scrim stay rendered even when glass metadata reports `opacity_u8 == 0`
+            // and `blur_px == 0`. Clamp blocker opacity to at least 1 so direct scanout never
+            // bypasses a visible panel (e.g. an exclusive-keyboard Start Menu at 0% panel fill).
+            let blocker_opacity = if panel.visible {
+                panel.last_glass.opacity_u8.max(1)
+            } else {
+                panel.last_glass.opacity_u8
+            };
             self.scanout_blockers_scratch.push(OverlayBlocker {
                 kind,
                 rect: logical_to_physical_scanout_rect(panel_geometry_rect(panel), caps),
                 visible: panel.visible,
                 blur_px: panel.last_glass.blur_px,
-                opacity_u8: panel.last_glass.opacity_u8,
+                opacity_u8: blocker_opacity,
             });
         }
 
@@ -2880,10 +2886,13 @@ impl StageBSceneHost {
                             }
                         }
                     }
-                    let mut quad = SceneQuad::new(screen_pose(
-                        panel.rect,
-                        f32::from(panel.glass.opacity_u8) / 255.0,
-                    ));
+                    // Rune shell panels author per-element premultiplied alpha inside their
+                    // offscreen texture (background fills track user transparency while foreground
+                    // text and icons remain fully opaque). Keep the textured quad at `1.0` so
+                    // lowering panel transparency never double-attenuates background alpha or
+                    // fades foreground text; `panel.blur_region` carries `effective_glass` for
+                    // compositor backdrop blur, glass tint, and drop shadows.
+                    let mut quad = SceneQuad::new(screen_pose(panel.rect, 1.0));
                     quad.corner_radius_px = panel.blur_region.corner_radius_px;
                     pending_items.push(SceneItem::TexturedQuad {
                         texture: SceneTextureKey::ShellPanel(panel.panel_id),
@@ -5542,7 +5551,6 @@ struct PanelDrawSpec {
     panel_id: PanelId,
     layer: PanelLayer,
     rect: Rect,
-    glass: PanelGlassSpec,
     blur_region: BackdropBlurRegion,
 }
 
@@ -5687,7 +5695,6 @@ fn collect_visible_panel_draws_for_output(
             panel_id: panel.id,
             layer: panel.layer,
             rect,
-            glass: effective_glass,
             blur_region,
         });
     }
@@ -11734,5 +11741,84 @@ mod tests {
         assert_eq!(host.wallpaper_sync_runs, 3);
         assert!(!host.sync_wallpaper(&state));
         assert_eq!(host.wallpaper_sync_runs, 3);
+    }
+
+    #[test]
+    fn stage_b_visible_zero_opacity_shell_panel_blocks_direct_scanout() {
+        use std::path::Path;
+
+        use kylver_gpu::{
+            DirectScanoutDecision, DirectScanoutFallbackReason, OutputScanoutCaps,
+            OverlayBlockerKind, TearingPolicy,
+        };
+        use kylver_tokens::ThemeStore;
+
+        let out_w = 640_u32;
+        let out_h = 360_u32;
+        let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+        let mut host = StageBSceneHost::new(&ctx).expect("init StageBSceneHost");
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-stage-b-zero-opacity-panel-scanout".to_owned(),
+            Size::new(out_w as i32, out_h as i32),
+            false,
+            Some(&layouts_dir),
+            None,
+            Some("kylver.master"),
+            ThemeStore::load_from_paths(None, None),
+        )
+        .expect("init KylverState");
+
+        // Mount a visible fullscreen `PanelRole::Launcher` panel with `blur_px = 0, opacity_u8 = 0`
+        // (matching Start Menu at `surface_opacity = 0.0` with `frosted_glass = false`).
+        let (shell_conn, shell_queue, shell_client) = connect_mock_shell(&mut display, &mut state);
+        let shell_qh = shell_queue.handle();
+        let _launcher = mount_mock_shell_panel(
+            &mut display,
+            &mut state,
+            &shell_conn,
+            &shell_qh,
+            &shell_client,
+            MockPanelSpec {
+                panel_key: "launcher",
+                layer: PanelLayer::Overlay,
+                role: PanelRole::Launcher,
+                geom: (0, 0, out_w, out_h),
+                bg: Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                },
+                label: "START",
+                glass: PanelGlassSpec {
+                    blur_px: 0,
+                    opacity_u8: 0,
+                },
+            },
+        );
+
+        let scanout_caps = OutputScanoutCaps {
+            output_size: Size::new(out_w as i32, out_h as i32),
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            primary_plane_formats: Vec::new(),
+            supports_explicit_sync: false,
+            has_hardware_cursor: true,
+            has_ctm_color_override: false,
+            supports_async_flip: false,
+            tearing_policy: TearingPolicy::Off,
+        };
+        assert_eq!(
+            host.evaluate_output_scanout(&state, &scanout_caps),
+            DirectScanoutDecision::Composite {
+                reason: DirectScanoutFallbackReason::ObstructedByOverlay(
+                    OverlayBlockerKind::ShellPanel
+                )
+            },
+            "visible ShellPanel with blur_px=0, opacity_u8=0 must still block Direct Scanout"
+        );
     }
 }
