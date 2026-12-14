@@ -2954,3 +2954,131 @@ fn bar_widget_drag_and_drop_headless_pointer_end_to_end() {
         rt.runtime().live_only_warnings()
     );
 }
+
+#[test]
+fn bar_widget_drag_survives_same_page_nav_click_and_bar_reset() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let state = SettingsState::new(
+        Arc::clone(&host) as Arc<dyn KylverSettingsHost>,
+        SettingsPage::Bar,
+    );
+
+    let mut rt = CpuPanelRuntime::new(
+        kylver_settings::APP_ID,
+        state,
+        view,
+        (SETTINGS_WIDTH, 2400.0),
+        1.0,
+    )
+    .expect("create tall Bar CpuPanelRuntime");
+
+    // Initial layout + drain on_layout_tx.
+    let _ = step_expect_frame(&mut rt, "bar reset/nav initial frame");
+    if rt.needs_frame() {
+        let _ = step_expect_frame(&mut rt, "bar reset/nav drain layout frame");
+    }
+
+    // 1. Click "Bar" in the left navigation rail while ALREADY on SettingsPage::Bar.
+    let (nav_x, nav_y) = rt
+        .runtime()
+        .find("settings-nav-bar")
+        .expect("Bar nav button");
+    dispatch_pointer_button(&mut rt, nav_x, nav_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "same-page bar nav down");
+    dispatch_pointer_button(&mut rt, nav_x, nav_y, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "same-page bar nav up");
+
+    // All 5 zone rects must remain populated without needing scroll/resize/page-switch.
+    for zone in BarZone::ALL {
+        assert!(
+            rt.inspect_state(|s| {
+                s.bar_widget_drag.zone_rects[kylver_settings::BarWidgetDragState::zone_index(zone)]
+                    .is_some()
+            }),
+            "zone rect for {zone:?} must survive same-page navigate_to(Bar)"
+        );
+    }
+
+    // Drag `kylver.media` (CenterBegin[0]) into `Left` immediately after same-page nav click.
+    let (m_x, m_y) = rt
+        .runtime()
+        .find("bar-widget-drag-kylver.media")
+        .expect("media drag handle after same-page nav");
+    let (l_x, l_y) = rt
+        .runtime()
+        .find("bar-zone-card-left")
+        .expect("left zone card after same-page nav");
+    dispatch_pointer_button(&mut rt, m_x, m_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "post-nav drag down");
+    rt.pointer_move(l_x, l_y);
+    let _ = step_expect_frame(&mut rt, "post-nav drag move");
+    assert!(rt.inspect_state(|s| s.bar_widget_drag.is_dragging()));
+    dispatch_pointer_button(&mut rt, l_x, l_y, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "post-nav drag drop");
+    if rt.needs_frame() {
+        let _ = step_expect_frame(&mut rt, "post-nav drain layout frame");
+    }
+    assert_eq!(
+        host.shell_config()
+            .bar
+            .layout
+            .expect("layout after post-nav drop")
+            .contains("kylver.media"),
+        Some(BarZone::Left)
+    );
+
+    // 2. Click "Reset bar layout to defaults" (`bar-layout-reset`).
+    let (reset_x, reset_y) = rt
+        .runtime()
+        .find("bar-layout-reset")
+        .expect("bar-layout-reset button");
+    dispatch_pointer_button(&mut rt, reset_x, reset_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "bar reset down");
+    dispatch_pointer_button(&mut rt, reset_x, reset_y, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "bar reset up");
+    if rt.needs_frame() {
+        let _ = step_expect_frame(&mut rt, "bar reset drain layout frame");
+    }
+
+    // All 5 zone rects must still be valid right after reset, even for zones that didn't move.
+    for zone in BarZone::ALL {
+        assert!(
+            rt.inspect_state(|s| {
+                s.bar_widget_drag.zone_rects[kylver_settings::BarWidgetDragState::zone_index(zone)]
+                    .is_some()
+            }),
+            "zone rect for {zone:?} must remain valid after bar-layout-reset"
+        );
+    }
+
+    // Immediately drag `kylver.clock` (Center[0]) into `Left` after clicking reset.
+    let (c_x, c_y) = rt
+        .runtime()
+        .find("bar-widget-drag-kylver.clock")
+        .expect("clock drag handle after reset");
+    let (l_x, l_y) = rt
+        .runtime()
+        .find("bar-zone-card-left")
+        .expect("left zone card after reset");
+    dispatch_pointer_button(&mut rt, c_x, c_y, PointerButton::Primary, true);
+    let _ = step_expect_frame(&mut rt, "post-reset drag down");
+    rt.pointer_move(l_x, l_y);
+    let _ = step_expect_frame(&mut rt, "post-reset drag move");
+    assert!(rt.inspect_state(|s| s.bar_widget_drag.is_dragging()));
+    dispatch_pointer_button(&mut rt, l_x, l_y, PointerButton::Primary, false);
+    let _ = step_expect_frame(&mut rt, "post-reset drag drop");
+
+    assert_eq!(
+        host.shell_config()
+            .bar
+            .layout
+            .expect("layout after post-reset drop")
+            .contains("kylver.clock"),
+        Some(BarZone::Left)
+    );
+    assert!(
+        rt.runtime().live_only_warnings().is_empty(),
+        "live_only must produce zero stale-view warnings: {:?}",
+        rt.runtime().live_only_warnings()
+    );
+}

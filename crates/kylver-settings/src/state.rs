@@ -825,6 +825,7 @@ impl SettingsState {
 
     /// Switches active page and dismisses open popovers, inline forms, and keybind recording.
     pub fn navigate_to(&mut self, page: SettingsPage) {
+        let page_changed = self.page != page;
         self.page = page;
         self.open_choice = None;
         self.recording_keybind = None;
@@ -836,7 +837,9 @@ impl SettingsState {
         self.display_canvas_state.dragging_name = None;
         self.display_canvas_state.drag_preview_logical = None;
         self.bar_widget_drag.cancel();
-        self.bar_widget_drag.clear_geometry();
+        if page_changed {
+            self.bar_widget_drag.clear_geometry();
+        }
         self.close_font_pickers();
         self.page_bar.release();
         self.theme_bar.release();
@@ -1625,9 +1628,11 @@ impl SettingsState {
             || (should_drag
                 && ((active_mut.pointer_window[0] - pointer_window[0]).abs() > 0.25
                     || (active_mut.pointer_window[1] - pointer_window[1]).abs() > 0.25));
-        active_mut.dragging = should_drag;
-        active_mut.pointer_window = pointer_window;
-        active_mut.drop_target = next_target;
+        if changed {
+            active_mut.dragging = should_drag;
+            active_mut.pointer_window = pointer_window;
+            active_mut.drop_target = next_target;
+        }
         changed
     }
 
@@ -2111,7 +2116,6 @@ impl SettingsState {
     /// "keybinds")` or `None` for all).
     pub fn reset_defaults(&mut self, scope: Option<&str>) {
         self.bar_widget_drag.cancel();
-        self.bar_widget_drag.clear_geometry();
         let label = scope.unwrap_or("all");
         self.record_host_result(
             self.host.reset_defaults(scope),

@@ -1025,7 +1025,7 @@ fn zone_builder_sections(
                     } else {
                         c.hover
                     })
-                    .on_drag(move |s: &mut SettingsState, d: &mut Drag, _tx: &mut Tx| {
+                    .on_drag(move |s: &mut SettingsState, d: &mut Drag, tx: &mut Tx| {
                         match d.phase {
                             Phase::Down => {
                                 let grab_offset =
@@ -1046,12 +1046,16 @@ fn zone_builder_sections(
                             }
                             Phase::Move => {
                                 if s.bar_widget_drag.active_widget_id() != Some(id_drag.as_str()) {
+                                    tx.live_only();
                                     return;
                                 }
-                                let _ = s.update_bar_widget_drag(d.window_point());
+                                if !s.update_bar_widget_drag(d.window_point()) {
+                                    tx.live_only();
+                                }
                             }
                             Phase::Up => {
                                 if s.bar_widget_drag.active_widget_id() != Some(id_drag.as_str()) {
+                                    tx.live_only();
                                     return;
                                 }
                                 let _ = s.finish_bar_widget_drag(d.window_point(), d.cancelled());
@@ -1133,19 +1137,30 @@ fn zone_builder_sections(
         }
 
         let card = bar_zone_card(look, zone, is_drop_zone, zone_rows);
-        cards.push(col().w_full().pb(12.0).child(card));
+        cards.push(
+            col()
+                .key(format!("bar-zone-slot-{zone_key}"))
+                .w_full()
+                .pb(12.0)
+                .child(card),
+        );
     }
 
     if !cards.is_empty() {
-        let reset_row = row().w_full().pt(4.0).justify_end().child(action_button(
-            look,
-            "bar-layout-reset".to_owned(),
-            "Reset bar layout to defaults",
-            Some(IconName::Refresh),
-            false,
-            false,
-            |s, _| s.reset_defaults(Some("bar")),
-        ));
+        let reset_row = row()
+            .key("bar-layout-reset-row")
+            .w_full()
+            .pt(4.0)
+            .justify_end()
+            .child(action_button(
+                look,
+                "bar-layout-reset".to_owned(),
+                "Reset bar layout to defaults",
+                Some(IconName::Refresh),
+                false,
+                false,
+                |s, _| s.reset_defaults(Some("bar")),
+            ));
         cards.push(reset_row);
     }
 
