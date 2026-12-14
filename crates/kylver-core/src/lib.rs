@@ -684,6 +684,12 @@ impl LayoutEngine for MasterFallbackLayout {
     }
 }
 
+/// Default inner spacing in logical pixels between adjacent tiled windows.
+pub const DEFAULT_INNER_GAP: i32 = 10;
+/// Default outer spacing in logical pixels between tiled windows and screen edges.
+pub const DEFAULT_OUTER_GAP: i32 = 12;
+/// Maximum allowed inner or outer window spacing in logical pixels (`0..=64`).
+pub const MAX_WINDOW_GAP: i32 = 64;
 /// Minimum allowed master split ratio.
 pub const MIN_MASTER_RATIO: f32 = 0.20;
 /// Maximum allowed master split ratio.
@@ -1052,8 +1058,8 @@ impl CompositorState {
             workspace_output,
             output_size,
             top_inset: 0,
-            outer_gap: 12,
-            inner_gap: 10,
+            outer_gap: DEFAULT_OUTER_GAP,
+            inner_gap: DEFAULT_INNER_GAP,
             workspace_master_ratios: BTreeMap::new(),
             active_workspace: 1,
             prev_workspace: 1,
@@ -1102,6 +1108,36 @@ impl CompositorState {
     #[must_use]
     pub const fn is_dpms_on(&self) -> bool {
         self.dpms_on
+    }
+
+    /// Returns the configured inner spacing in logical pixels between adjacent tiled windows
+    /// (`0..=MAX_WINDOW_GAP`).
+    #[must_use]
+    pub const fn inner_gap(&self) -> i32 {
+        self.inner_gap
+    }
+
+    /// Returns the configured outer spacing in logical pixels between tiled windows and screen
+    /// edges (`0..=MAX_WINDOW_GAP`).
+    #[must_use]
+    pub const fn outer_gap(&self) -> i32 {
+        self.outer_gap
+    }
+
+    /// Updates tiled window inner and outer spacing (clamped to `0..=MAX_WINDOW_GAP`).
+    ///
+    /// Returns `true` if either gap changed. Callers driving layouts live should dispatch
+    /// [`Action::SetWindowGaps`] so active workspaces are immediately re-laid out and clients
+    /// receive updated `ConfigureWindow` effects.
+    pub fn set_window_gaps(&mut self, inner_gap: i32, outer_gap: i32) -> bool {
+        let clamped_inner = inner_gap.clamp(0, MAX_WINDOW_GAP);
+        let clamped_outer = outer_gap.clamp(0, MAX_WINDOW_GAP);
+        if self.inner_gap == clamped_inner && self.outer_gap == clamped_outer {
+            return false;
+        }
+        self.inner_gap = clamped_inner;
+        self.outer_gap = clamped_outer;
+        true
     }
 
     /// Synchronizes cached focused-output accessors (`output_size`, `top_inset`,
@@ -2123,6 +2159,13 @@ pub enum Action {
     OutputResized(Size),
     /// Reserved top bar height changed (logical pixels).
     SetTopInset(i32),
+    /// Tiled window inner and outer spacing changed (clamped to `0..=MAX_WINDOW_GAP` px).
+    SetWindowGaps {
+        /// Spacing between adjacent tiled windows in logical pixels (`0..=64`).
+        inner_gap: i32,
+        /// Spacing between tiled windows and screen edges in logical pixels (`0..=64`).
+        outer_gap: i32,
+    },
     /// Switch to the given 1-based workspace ID.
     SwitchWorkspace(u32),
     /// Move the currently focused window to the given 1-based workspace ID.
@@ -2746,6 +2789,7 @@ const fn is_blocked_while_locked(action: &Action) -> bool {
         | Action::OpenShellModal { .. } => true,
         Action::OutputResized(_)
         | Action::SetTopInset(_)
+        | Action::SetWindowGaps { .. }
         | Action::OutputAdded(_)
         | Action::OutputUpdated(_)
         | Action::OutputRemoved { .. }
@@ -2826,6 +2870,14 @@ pub fn reduce_with_layout(
                     out.insets.top = clamped;
                 }
                 reconcile_focused_output_floating_rects(state);
+                layout_dirty = true;
+            }
+        }
+        Action::SetWindowGaps {
+            inner_gap,
+            outer_gap,
+        } => {
+            if state.set_window_gaps(inner_gap, outer_gap) {
                 layout_dirty = true;
             }
         }
@@ -17912,5 +17964,122 @@ mod tests {
         );
         assert!(state.window(w1).expect("w1").floating);
         let _ = reduce(&mut state, Action::CancelGrab);
+    }
+
+    #[test]
+    fn set_window_gaps_clamps_bounds_supports_gapless_and_emits_configure() {
+        let mut state = CompositorState::new(Size::new(1000, 800));
+        assert_eq!(state.inner_gap(), DEFAULT_INNER_GAP);
+        assert_eq!(state.outer_gap(), DEFAULT_OUTER_GAP);
+
+        let w1 = WindowId(1);
+        let w2 = WindowId(2);
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+
+        // Default gaps: outer=12, inner=10 -> usable_w = 976, avail_w = 966.
+        let r1_default = state.window(w1).expect("w1").desired_pose.rect;
+        let r2_default = state.window(w2).expect("w2").desired_pose.rect;
+        assert_eq!(r1_default.x, 12.0);
+        assert_eq!(r1_default.y, 12.0);
+        assert_eq!(r1_default.height, 776.0);
+        assert_eq!(r2_default.x, r1_default.x + r1_default.width + 10.0);
+        assert_eq!(r2_default.x + r2_default.width, 988.0);
+
+        // Out-of-bounds clamping: -5 -> 0, 100 -> 64.
+        let fx_clamped = reduce(
+            &mut state,
+            Action::SetWindowGaps {
+                inner_gap: -5,
+                outer_gap: 100,
+            },
+        );
+        assert_eq!(state.inner_gap(), 0);
+        assert_eq!(state.outer_gap(), MAX_WINDOW_GAP);
+        let configured_ids: Vec<WindowId> = fx_clamped
+            .iter()
+            .filter_map(|fx| match fx {
+                Effect::ConfigureWindow { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert!(configured_ids.contains(&w1));
+        assert!(configured_ids.contains(&w2));
+        let r1_clamped = state.window(w1).expect("w1").desired_pose.rect;
+        let r2_clamped = state.window(w2).expect("w2").desired_pose.rect;
+        assert_eq!(r1_clamped.x, 64.0);
+        assert_eq!(r1_clamped.y, 64.0);
+        assert_eq!(r1_clamped.height, 800.0 - 128.0);
+        assert_eq!(r2_clamped.x, r1_clamped.x + r1_clamped.width);
+        assert_eq!(r2_clamped.x + r2_clamped.width, 1000.0 - 64.0);
+
+        // Gapless 0 px tiling fills viewport edge-to-edge with zero spacing.
+        let fx_zero = reduce(
+            &mut state,
+            Action::SetWindowGaps {
+                inner_gap: 0,
+                outer_gap: 0,
+            },
+        );
+        assert_eq!(state.inner_gap(), 0);
+        assert_eq!(state.outer_gap(), 0);
+        assert!(
+            fx_zero
+                .iter()
+                .any(|fx| matches!(fx, Effect::ConfigureWindow { id, .. } if *id == w1))
+        );
+        assert!(
+            fx_zero
+                .iter()
+                .any(|fx| matches!(fx, Effect::ConfigureWindow { id, .. } if *id == w2))
+        );
+        let r1_zero = state.window(w1).expect("w1").desired_pose.rect;
+        let r2_zero = state.window(w2).expect("w2").desired_pose.rect;
+        assert_eq!(r1_zero.x, 0.0);
+        assert_eq!(r1_zero.y, 0.0);
+        assert_eq!(r1_zero.height, 800.0);
+        assert_eq!(r2_zero.x, r1_zero.width);
+        assert_eq!(r2_zero.y, 0.0);
+        assert_eq!(r1_zero.width + r2_zero.width, 1000.0);
+        assert_eq!(r2_zero.height, 800.0);
+
+        // Idempotent update emits no spurious ConfigureWindow.
+        let fx_noop = reduce(
+            &mut state,
+            Action::SetWindowGaps {
+                inner_gap: 0,
+                outer_gap: 0,
+            },
+        );
+        assert!(
+            !fx_noop
+                .iter()
+                .any(|fx| matches!(fx, Effect::ConfigureWindow { .. }))
+        );
+
+        // 3 tiled windows at 0 px gaps stack vertically with zero inter-window gap.
+        let w3 = WindowId(3);
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        let r2_stack = state.window(w2).expect("w2").desired_pose.rect;
+        let r3_stack = state.window(w3).expect("w3").desired_pose.rect;
+        assert_eq!(r2_stack.y, 0.0);
+        assert_eq!(r3_stack.y, r2_stack.height);
+        assert_eq!(r2_stack.height + r3_stack.height, 800.0);
+
+        // Tiny output with maximum 64 px gaps never underflows or produces zero dimensions.
+        let mut tiny = CompositorState::new(Size::new(60, 60));
+        let _ = reduce(&mut tiny, Action::WindowAdded { id: WindowId(10) });
+        let _ = reduce(&mut tiny, Action::WindowAdded { id: WindowId(11) });
+        let _ = reduce(
+            &mut tiny,
+            Action::SetWindowGaps {
+                inner_gap: 64,
+                outer_gap: 64,
+            },
+        );
+        for id in [WindowId(10), WindowId(11)] {
+            let rect = tiny.window(id).expect("tiny win").desired_pose.rect;
+            assert!(rect.width >= 1.0 && rect.height >= 1.0);
+        }
     }
 }

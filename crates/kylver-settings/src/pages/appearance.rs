@@ -9,8 +9,8 @@ use std::rc::Rc;
 use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar, to_rune_color};
 use kylver_services::{EditorTarget, LauncherLayout, PinnedLayout};
 use kylver_tokens::{
-    MotionOverride, SemanticTokens, SurfaceEffectsOverride, ThemeOverride, TransparencyOverride,
-    WallpaperFit, format_wallpaper_label,
+    MAX_WINDOW_GAP, MotionOverride, SemanticTokens, SpaceOverride, SurfaceEffectsOverride,
+    ThemeOverride, TransparencyOverride, WallpaperFit, format_wallpaper_label,
 };
 use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
 
@@ -29,7 +29,7 @@ const UNFOCUSED_SNAPS: &[f64] = &[1.0];
 const ZERO_SNAP: &[f64] = &[0.0];
 
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale layout omacast startmenu pinned tiles list shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused effects element glow bar glow spread drop shadow bar shadow offset backdrop dim darken scrim animations motion workspace slide gap reset theme overrides";
+pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale layout omacast startmenu pinned tiles list window spacing gaps inner gap outer gap gapless tiling margin padding shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused effects element glow bar glow spread drop shadow bar shadow offset backdrop dim darken scrim animations motion workspace slide gap reset theme overrides";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting or theme on this page.
 #[must_use]
@@ -41,6 +41,24 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
         entry.slug.to_ascii_lowercase().contains(needle)
             || entry.name.to_ascii_lowercase().contains(needle)
     })
+}
+
+/// Applies inner spacing between adjacent tiled windows (`0..=64 px`) to `theme.toml`.
+pub fn apply_window_inner_gap(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
+    let clamped = px.clamp(0.0, f64::from(MAX_WINDOW_GAP)).round() as f32;
+    state.patch_space(SpaceOverride {
+        inner_gap: Some(clamped),
+        ..SpaceOverride::default()
+    });
+}
+
+/// Applies outer spacing between tiled windows and screen edges (`0..=64 px`) to `theme.toml`.
+pub fn apply_window_outer_gap(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
+    let clamped = px.clamp(0.0, f64::from(MAX_WINDOW_GAP)).round() as f32;
+    state.patch_space(SpaceOverride {
+        outer_gap: Some(clamped),
+        ..SpaceOverride::default()
+    });
 }
 
 /// Applies corner roundness (`0..=200%`) to `theme.toml`.
@@ -196,6 +214,13 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     // ── LAYOUT ────────────────────────────────────────────────────────────────
     if let Some(card) = layout_section(state, look, &matches) {
         out.push(section_heading(look, "LAYOUT", first));
+        first = false;
+        out.push(card);
+    }
+
+    // ── WINDOW SPACING ────────────────────────────────────────────────────────
+    if let Some(card) = window_spacing_section(state, look, &matches) {
+        out.push(section_heading(look, "WINDOW SPACING", first));
         first = false;
         out.push(card);
     }
@@ -831,6 +856,62 @@ fn layout_section(
                 "Display launcher pinned shortcuts as a compact tile grid or single-column list.",
             ),
             strip,
+        )));
+    }
+
+    group_card(look, rows)
+}
+
+fn window_spacing_section(
+    state: &SettingsState,
+    look: &KylverLook,
+    matches: &impl Fn(&str) -> bool,
+) -> Option<El> {
+    let mut rows = Vec::new();
+
+    if matches("window spacing gaps inner gap gapless tiling padding pixels layout") {
+        let slider = slider_field_el(
+            state,
+            look,
+            "appearance-window-inner-gap",
+            "Inner gap",
+            |s| &s.window_inner_gap,
+            |s| &mut s.window_inner_gap,
+            &[],
+            false,
+            apply_window_inner_gap,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "window-inner-gap",
+                "Inner gap",
+                "Spacing between adjacent tiled windows in pixels (0–64 px; 0 px for gapless tiling).",
+            ),
+            slider,
+        )));
+    }
+
+    if matches("window spacing gaps outer gap gapless tiling margin edges pixels layout") {
+        let slider = slider_field_el(
+            state,
+            look,
+            "appearance-window-outer-gap",
+            "Outer gap",
+            |s| &s.window_outer_gap,
+            |s| &mut s.window_outer_gap,
+            &[],
+            false,
+            apply_window_outer_gap,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "window-outer-gap",
+                "Outer gap",
+                "Spacing between tiled windows and screen edges in pixels (0–64 px; 0 px for edge-to-edge tiling).",
+            ),
+            slider,
         )));
     }
 

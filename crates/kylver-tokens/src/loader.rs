@@ -14,7 +14,9 @@ use crate::color::Rgba;
 use crate::error::TokenError;
 use crate::paths::{XdgEnv, kylver_data_dirs, kylver_data_file_candidates};
 use crate::presets::{BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, preset_by_name};
-use crate::tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
+use crate::tokens::{
+    MAX_ROUNDNESS, MAX_WINDOW_GAP, MIN_ROUNDNESS, SemanticTokens, clamp_roundness,
+};
 use crate::wallpaper::{
     WallpaperFit, WallpaperState, default_wallpaper_dirs, default_wallpaper_dirs_with_env,
     user_wallpaper_state_path,
@@ -388,6 +390,12 @@ pub struct SpaceOverride {
     /// Override for `space.bar_height`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bar_height: Option<f32>,
+    /// Override for `space.inner_gap` (`0..=64` px).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inner_gap: Option<f32>,
+    /// Override for `space.outer_gap` (`0..=64` px).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outer_gap: Option<f32>,
 }
 
 /// Sparse typography overrides (`[typography]`).
@@ -832,6 +840,12 @@ impl ThemeOverride {
             }
             if let Some(v) = space.bar_height {
                 tokens.space.bar_height = v;
+            }
+            if let Some(v) = space.inner_gap {
+                tokens.space.inner_gap = v;
+            }
+            if let Some(v) = space.outer_gap {
+                tokens.space.outer_gap = v;
             }
         }
 
@@ -1783,6 +1797,22 @@ fn merge_override_into_toml_table(table: &mut toml::Table, patch: &ThemeOverride
             insert_opt_f32(sub, "lg", space.lg);
             insert_opt_f32(sub, "xl", space.xl);
             insert_opt_f32(sub, "bar_height", space.bar_height);
+            insert_opt_f32(
+                sub,
+                "inner_gap",
+                space
+                    .inner_gap
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, MAX_WINDOW_GAP).round()),
+            );
+            insert_opt_f32(
+                sub,
+                "outer_gap",
+                space
+                    .outer_gap
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, MAX_WINDOW_GAP).round()),
+            );
         });
     }
 

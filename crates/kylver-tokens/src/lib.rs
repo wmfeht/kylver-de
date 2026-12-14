@@ -48,10 +48,10 @@ pub use presets::{
     tokyo_night,
 };
 pub use tokens::{
-    BorderTokens, DEFAULT_DECORATION_ID, DEFAULT_WORKSPACE_SLIDE_GAP, MAX_ROUNDNESS,
-    MAX_WORKSPACE_SLIDE_GAP, MIN_ROUNDNESS, MotionTokens, SemanticTokens, SpaceTokens,
-    SurfaceEffectsTokens, SurfaceTokens, TextTokens, TransparencyTokens, TypeTokens,
-    clamp_roundness,
+    BorderTokens, DEFAULT_DECORATION_ID, DEFAULT_WINDOW_INNER_GAP, DEFAULT_WINDOW_OUTER_GAP,
+    DEFAULT_WORKSPACE_SLIDE_GAP, MAX_ROUNDNESS, MAX_WINDOW_GAP, MAX_WORKSPACE_SLIDE_GAP,
+    MIN_ROUNDNESS, MotionTokens, SemanticTokens, SpaceTokens, SurfaceEffectsTokens, SurfaceTokens,
+    TextTokens, TransparencyTokens, TypeTokens, clamp_roundness,
 };
 pub use tone::{Oklab, ThemeTone, oklab_to_srgb, srgb_to_oklab};
 pub use wallpaper::{
@@ -524,6 +524,89 @@ animations_enabled = false
             .expect("negative gap override");
         neg_ov.apply_to(&mut custom_tokens);
         assert_eq!(custom_tokens.motion.workspace_slide_gap, 0.0);
+    }
+
+    #[test]
+    fn space_window_gaps_defaults_backwards_compat_clamping_and_persistence() {
+        let defaults = SpaceTokens::dark_default();
+        assert_eq!(defaults.inner_gap, DEFAULT_WINDOW_INNER_GAP);
+        assert_eq!(defaults.outer_gap, DEFAULT_WINDOW_OUTER_GAP);
+        assert_eq!(defaults.inner_gap_px(), 10);
+        assert_eq!(defaults.outer_gap_px(), 12);
+        assert_eq!(MAX_WINDOW_GAP, 64.0);
+
+        // Legacy SpaceTokens TOML omitting inner_gap/outer_gap deserializes cleanly with defaults.
+        let legacy_space: SpaceTokens = toml::from_str("xs = 4.0\nbar_height = 32.0\n")
+            .expect("legacy SpaceTokens TOML without gaps must parse");
+        assert_eq!(legacy_space.inner_gap, DEFAULT_WINDOW_INNER_GAP);
+        assert_eq!(legacy_space.outer_gap, DEFAULT_WINDOW_OUTER_GAP);
+        assert_eq!(legacy_space.bar_height, 32.0);
+
+        // Legacy sparse ThemeOverride omitting inner_gap/outer_gap preserves defaults.
+        let legacy_ov = ThemeOverride::from_toml_str("[space]\nbar_height = 34.0\n")
+            .expect("legacy ThemeOverride TOML must parse");
+        let mut tokens = SemanticTokens::dark_default();
+        legacy_ov.apply_to(&mut tokens);
+        assert_eq!(tokens.space.bar_height, 34.0);
+        assert_eq!(tokens.space.inner_gap_px(), 10);
+        assert_eq!(tokens.space.outer_gap_px(), 12);
+
+        // Both integer and floating-point TOML values parse cleanly.
+        let int_ov = ThemeOverride::from_toml_str("[space]\ninner_gap = 0\nouter_gap = 20\n")
+            .expect("integer TOML gaps must parse");
+        int_ov.apply_to(&mut tokens);
+        assert_eq!(tokens.space.inner_gap_px(), 0);
+        assert_eq!(tokens.space.outer_gap_px(), 20);
+
+        let float_ov = ThemeOverride::from_toml_str("[space]\ninner_gap = 6.0\nouter_gap = 16.0\n")
+            .expect("float TOML gaps must parse");
+        float_ov.apply_to(&mut tokens);
+        assert_eq!(tokens.space.inner_gap_px(), 6);
+        assert_eq!(tokens.space.outer_gap_px(), 16);
+
+        // Clamping, rounding, and non-finite fallback.
+        let cases = [
+            (-5.0_f32, 0.0_f32, 0_i32),
+            (0.0, 0.0, 0),
+            (14.6, 15.0, 15),
+            (MAX_WINDOW_GAP, MAX_WINDOW_GAP, 64),
+            (120.0, MAX_WINDOW_GAP, 64),
+            (f32::NAN, DEFAULT_WINDOW_INNER_GAP, 10),
+            (f32::INFINITY, DEFAULT_WINDOW_INNER_GAP, 10),
+            (f32::NEG_INFINITY, DEFAULT_WINDOW_INNER_GAP, 10),
+        ];
+        for (input, expected_f32, expected_px) in cases {
+            let mut space = SpaceTokens::dark_default();
+            space.inner_gap = input;
+            let norm = space.normalized();
+            assert_eq!(norm.inner_gap, expected_f32);
+            assert_eq!(space.inner_gap_px(), expected_px);
+        }
+
+        // Atomic persistence round-trip and reset back to defaults.
+        let dir = TempDir::new().expect("tempdir");
+        let user_path = dir.path().join("theme.toml");
+        let store = ThemeStore::load_from_paths(None, Some(user_path.clone()));
+        store
+            .persist_user_override(&ThemeOverride {
+                space: Some(SpaceOverride {
+                    inner_gap: Some(0.0),
+                    outer_gap: Some(18.0),
+                    ..SpaceOverride::default()
+                }),
+                ..ThemeOverride::default()
+            })
+            .expect("persist space gaps");
+
+        let reloaded = ThemeStore::load_from_paths(None, Some(user_path));
+        let snap = reloaded.snapshot();
+        assert_eq!(snap.tokens.space.inner_gap_px(), 0);
+        assert_eq!(snap.tokens.space.outer_gap_px(), 18);
+
+        reloaded.reset_user_overrides().expect("reset overrides");
+        let reset_snap = reloaded.reload();
+        assert_eq!(reset_snap.tokens.space.inner_gap_px(), 10);
+        assert_eq!(reset_snap.tokens.space.outer_gap_px(), 12);
     }
 
     #[test]

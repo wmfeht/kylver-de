@@ -3161,3 +3161,136 @@ fn decoration_inheritance_toggles_persist_and_sync_across_appearance_and_bar_pag
             .shell_inherit_decorations
     );
 }
+
+#[test]
+fn appearance_window_spacing_controls_update_persist_search_and_render_cleanly() {
+    use kylver_tokens::{SpaceOverride, ThemeStore};
+
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut rt = make_runtime(Arc::clone(&host), SettingsPage::Appearance);
+    let _ = step_expect_frame(&mut rt, "appearance initial window spacing");
+
+    // 1. Default values match core defaults (inner=10 px, outer=12 px).
+    assert_eq!(
+        rt.inspect_state(|s| s.window_inner_gap.slider.value()),
+        10.0
+    );
+    assert_eq!(rt.inspect_state(|s| s.window_inner_gap.field.value()), 10.0);
+    assert_eq!(
+        rt.inspect_state(|s| s.window_outer_gap.slider.value()),
+        12.0
+    );
+    assert_eq!(rt.inspect_state(|s| s.window_outer_gap.field.value()), 12.0);
+
+    // 2. Search filtering finds Window Spacing controls cleanly for "gap" and "spacing".
+    for query in ["gap", "spacing", "gapless"] {
+        let _ = rt.update_state(|state, _| {
+            state.search_query.text = query.to_owned();
+            true
+        });
+        assert!(
+            rt.inspect_state(|s| s.page_matches_search(SettingsPage::Appearance)),
+            "Appearance page must match search query `{query}`"
+        );
+        let _ = step_expect_frame(&mut rt, &format!("search `{query}`"));
+        assert!(
+            rt.runtime().find("appearance-window-inner-gap").is_some(),
+            "search `{query}` must render appearance-window-inner-gap"
+        );
+        assert!(
+            rt.runtime().find("appearance-window-outer-gap").is_some(),
+            "search `{query}` must render appearance-window-outer-gap"
+        );
+    }
+
+    // Clear search and test live updates (gapless 0 px, custom values, and clamping).
+    let _ = rt.update_state(|state, tx| {
+        state.search_query.text.clear();
+        pages::appearance::apply_window_inner_gap(state, 0.0, tx);
+        pages::appearance::apply_window_outer_gap(state, 0.0, tx);
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "gapless 0 px applied");
+    assert_eq!(rt.inspect_state(|s| s.window_inner_gap.slider.value()), 0.0);
+    assert_eq!(rt.inspect_state(|s| s.window_outer_gap.slider.value()), 0.0);
+    assert_eq!(
+        host.theme_snapshot().tokens.space.inner_gap_px(),
+        0,
+        "gapless inner gap must propagate to host theme snapshot"
+    );
+    assert_eq!(
+        host.theme_snapshot().tokens.space.outer_gap_px(),
+        0,
+        "gapless outer gap must propagate to host theme snapshot"
+    );
+
+    // Custom values and out-of-bounds clamping (-10 -> 0, 128 -> 64).
+    let _ = rt.update_state(|state, tx| {
+        pages::appearance::apply_window_inner_gap(state, 16.0, tx);
+        pages::appearance::apply_window_outer_gap(state, 24.0, tx);
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "custom gaps 16/24");
+    assert_eq!(
+        rt.inspect_state(|s| s.window_inner_gap.slider.value()),
+        16.0
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.window_outer_gap.slider.value()),
+        24.0
+    );
+    assert_eq!(host.theme_snapshot().tokens.space.inner_gap_px(), 16);
+    assert_eq!(host.theme_snapshot().tokens.space.outer_gap_px(), 24);
+
+    let _ = rt.update_state(|state, tx| {
+        pages::appearance::apply_window_inner_gap(state, -10.0, tx);
+        pages::appearance::apply_window_outer_gap(state, 128.0, tx);
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "clamped gaps 0/64");
+    assert_eq!(rt.inspect_state(|s| s.window_inner_gap.slider.value()), 0.0);
+    assert_eq!(
+        rt.inspect_state(|s| s.window_outer_gap.slider.value()),
+        64.0
+    );
+    assert_eq!(host.theme_snapshot().tokens.space.inner_gap_px(), 0);
+    assert_eq!(host.theme_snapshot().tokens.space.outer_gap_px(), 64);
+
+    // Reset theme overrides restores default gaps (10 / 12) on both controls.
+    let _ = rt.update_state(|state, tx| {
+        state.reset_theme_overrides(tx);
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "reset window gaps");
+    assert_eq!(
+        rt.inspect_state(|s| s.window_inner_gap.slider.value()),
+        10.0
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.window_outer_gap.slider.value()),
+        12.0
+    );
+    assert!(
+        rt.runtime().live_only_warnings().is_empty(),
+        "window spacing UI must produce zero live_only_warnings: {:?}",
+        rt.runtime().live_only_warnings()
+    );
+
+    // 3. Disk persistence round-trip via ThemeStore (same path used by LiveSettingsHost::patch_theme).
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let theme_path = tmp.path().join("theme.toml");
+    let store = ThemeStore::load_from_paths(None, Some(theme_path.clone()));
+    store
+        .persist_user_override(&ThemeOverride {
+            space: Some(SpaceOverride {
+                inner_gap: Some(0.0),
+                outer_gap: Some(22.0),
+                ..SpaceOverride::default()
+            }),
+            ..ThemeOverride::default()
+        })
+        .expect("persist gaps to theme.toml");
+    let reloaded = ThemeStore::load_from_paths(None, Some(theme_path));
+    assert_eq!(reloaded.snapshot().tokens.space.inner_gap_px(), 0);
+    assert_eq!(reloaded.snapshot().tokens.space.outer_gap_px(), 22);
+}

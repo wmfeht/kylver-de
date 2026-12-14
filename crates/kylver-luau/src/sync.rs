@@ -525,6 +525,8 @@ fn build_sync_context_table(
     space_tbl.set("lg", f64::from(ctx.theme.space.lg))?;
     space_tbl.set("xl", f64::from(ctx.theme.space.xl))?;
     space_tbl.set("bar_height", f64::from(ctx.theme.space.bar_height))?;
+    space_tbl.set("inner_gap", f64::from(ctx.theme.space.inner_gap))?;
+    space_tbl.set("outer_gap", f64::from(ctx.theme.space.outer_gap))?;
     theme_tbl.set("space", space_tbl)?;
 
     let motion_tbl = lua.create_table()?;

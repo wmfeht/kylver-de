@@ -1639,6 +1639,13 @@ impl KylverState {
             std::env::var("KYLVER_DEV_TERMINAL").unwrap_or_else(|_| "foot".to_owned());
 
         let mut core = CoreState::new(initial_size);
+        let _ = kylver_core::reduce(
+            &mut core,
+            Action::SetWindowGaps {
+                inner_gap: initial_theme.tokens.space.inner_gap_px(),
+                outer_gap: initial_theme.tokens.space.outer_gap_px(),
+            },
+        );
         if let Some(primary) = outputs.get(primary_id) {
             let core_spec = primary.to_core_state(1, 1, OutputInsets::default());
             let _ = kylver_core::reduce(&mut core, Action::OutputUpdated(core_spec));
@@ -3466,11 +3473,26 @@ impl KylverState {
         }
     }
 
+    /// Synchronizes tiled window spacing (`space.inner_gap`, `space.outer_gap`) from the active
+    /// theme snapshot into [`Self::core`], re-laying out active workspaces live when changed.
+    pub fn sync_window_gaps_from_theme(&mut self) {
+        let space = self.theme_store.snapshot().tokens.space;
+        let inner_gap = space.inner_gap_px();
+        let outer_gap = space.outer_gap_px();
+        if self.core.inner_gap() != inner_gap || self.core.outer_gap() != outer_gap {
+            self.dispatch(Action::SetWindowGaps {
+                inner_gap,
+                outer_gap,
+            });
+        }
+    }
+
     /// Reloads layered system/user theme TOML files and broadcasts `theme_changed` +
     /// `state_snapshot` to any connected `kylver-shell`.
     pub fn reload_theme(&mut self) -> Arc<ThemeSnapshot> {
         let snap = self.theme_store.reload();
         self.sync_motion_config();
+        self.sync_window_gaps_from_theme();
         self.decoration_registry
             .sync_from_theme(&snap.tokens.decoration);
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
@@ -3519,6 +3541,7 @@ impl KylverState {
                 .map_err(|err| err.to_string())?
         };
         self.sync_motion_config();
+        self.sync_window_gaps_from_theme();
         self.decoration_registry
             .sync_from_theme(&snap.tokens.decoration);
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
@@ -3635,6 +3658,7 @@ impl KylverState {
             })
         };
         self.sync_motion_config();
+        self.sync_window_gaps_from_theme();
         let payload = toml::to_string_pretty(&snap.tokens).unwrap_or_default();
         self.shell.broadcast_theme_changed(&payload);
         self.push_shell_state_snapshot();
@@ -6430,6 +6454,7 @@ impl KylverState {
                     "detected theme.toml change; reloaded compositor theme"
                 );
                 self.sync_motion_config();
+                self.sync_window_gaps_from_theme();
                 self.decoration_registry
                     .sync_from_theme(&next.tokens.decoration);
                 let payload = toml::to_string_pretty(&next.tokens).unwrap_or_default();

@@ -22,8 +22,8 @@ use kylver_services::{
     SyncPluginDescriptor, primary_output_summary,
 };
 use kylver_tokens::{
-    InputConfig, MotionOverride, SurfaceEffectsOverride, ThemeOverride, ThemeSnapshot, ThemeTone,
-    TransparencyOverride, TypeOverride, WallpaperFit,
+    InputConfig, MAX_WINDOW_GAP, MotionOverride, SpaceOverride, SurfaceEffectsOverride,
+    ThemeOverride, ThemeSnapshot, ThemeTone, TransparencyOverride, TypeOverride, WallpaperFit,
 };
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use serde_json::Value;
@@ -557,6 +557,10 @@ pub struct SettingsState {
     /// Searchable Monospace (`mono`) font picker state.
     pub font_picker_mono: FontPickerState,
 
+    /// Inner spacing between adjacent tiled windows (`0–64 px`) slider + field.
+    pub window_inner_gap: SliderFieldState,
+    /// Outer spacing between tiled windows and screen edges (`0–64 px`) slider + field.
+    pub window_outer_gap: SliderFieldState,
     /// Corner roundness (`0–200%`) numeric stepper.
     pub roundness_field: NumberFieldState,
     /// Base corner radius (`0–16 px`) numeric stepper.
@@ -654,6 +658,16 @@ impl SettingsState {
         Self {
             host,
             look,
+            window_inner_gap: SliderFieldState::new(
+                f64::from(t.space.inner_gap),
+                Range::new(0.0, f64::from(MAX_WINDOW_GAP), 1.0).page(8.0),
+                "px",
+            ),
+            window_outer_gap: SliderFieldState::new(
+                f64::from(t.space.outer_gap),
+                Range::new(0.0, f64::from(MAX_WINDOW_GAP), 1.0).page(8.0),
+                "px",
+            ),
             roundness_field: NumberFieldState::new(
                 roundness_pct,
                 Range::new(0.0, 200.0, 10.0).page(20.0),
@@ -949,6 +963,8 @@ impl SettingsState {
     /// [`Self::shell_config`] without clobbering focused inputs or actively dragged sliders.
     pub fn sync_controls(&mut self) {
         let t = &self.theme_snapshot.tokens;
+        self.window_inner_gap.sync(f64::from(t.space.inner_gap));
+        self.window_outer_gap.sync(f64::from(t.space.outer_gap));
         self.roundness_field
             .sync(f64::from((t.roundness * 100.0).round()));
         self.base_radius_field.sync(f64::from(t.base_radius));
@@ -1000,6 +1016,8 @@ impl SettingsState {
             || self.theme_query.focused
             || self.font_picker_sans.query_focused()
             || self.font_picker_mono.query_focused()
+            || self.window_inner_gap.focused()
+            || self.window_outer_gap.focused()
             || self.roundness_field.edit.focused
             || self.base_radius_field.edit.focused
             || self.scrollbar_hover_width.focused()
@@ -1095,6 +1113,20 @@ impl SettingsState {
             changed = true;
         }
 
+        if let Some(moved) = self.window_inner_gap.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.window_inner_gap.set_from_field(v);
+                pages::appearance::apply_window_inner_gap(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.window_outer_gap.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.window_outer_gap.set_from_field(v);
+                pages::appearance::apply_window_outer_gap(self, v, tx);
+            }
+        }
         if let Some(moved) = self.roundness_field.poll_blur() {
             changed = true;
             if let Some(v) = moved {
@@ -1404,6 +1436,14 @@ impl SettingsState {
     pub fn patch_motion(&mut self, motion: MotionOverride) {
         self.patch_theme(ThemeOverride {
             motion: Some(motion),
+            ..ThemeOverride::default()
+        });
+    }
+
+    /// Updates `[space]` overrides atomically.
+    pub fn patch_space(&mut self, space: SpaceOverride) {
+        self.patch_theme(ThemeOverride {
+            space: Some(space),
             ..ThemeOverride::default()
         });
     }
