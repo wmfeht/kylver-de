@@ -209,6 +209,24 @@ impl AnimatedWindow {
         }
     }
 
+    /// Initializes an off-workspace or stashed window directly at its target overview square
+    /// `(rect, scale)` with `opacity = 0.0` so it fades in smoothly without flying across screen.
+    fn spawn_fade_in(workspace: u32, target: &WindowPose) -> Self {
+        let mut initial_pose = target.clone();
+        initial_pose.opacity = 0.0;
+        Self {
+            workspace,
+            x: SpringScalar::new(target.rect.x),
+            y: SpringScalar::new(target.rect.y),
+            width: SpringScalar::new(target.rect.width),
+            height: SpringScalar::new(target.rect.height),
+            scale: SpringScalar::new(target.scale),
+            rotation: SpringScalar::new(target.rotation),
+            opacity: SpringScalar::new(0.0),
+            pose: initial_pose,
+        }
+    }
+
     fn snap(&mut self, target: &WindowPose) -> bool {
         self.x.snap(target.rect.x);
         self.y.snap(target.rect.y);
@@ -351,6 +369,8 @@ pub struct SpringReconciler {
     last_overview_active: bool,
     last_output_height: i32,
     workspace_slide: Option<WorkspaceSlide>,
+    overview_scroll_x: SpringScalar,
+    overview_scroll_y: SpringScalar,
     scale_animating: bool,
     geometry_revision: u64,
 }
@@ -367,9 +387,18 @@ impl SpringReconciler {
             last_overview_active: false,
             last_output_height: 0,
             workspace_slide: None,
+            overview_scroll_x: SpringScalar::new(0.0),
+            overview_scroll_y: SpringScalar::new(0.0),
             scale_animating: false,
             geometry_revision: 0,
         }
+    }
+
+    /// Returns the live spring-reconciled overview scroll offset `(scroll_x, scroll_y)` in
+    /// logical pixels (`(0.0, 0.0)` when overview is inactive).
+    #[must_use]
+    pub const fn overview_scroll_offset(&self) -> (f32, f32) {
+        (self.overview_scroll_x.value, self.overview_scroll_y.value)
     }
 
     /// Returns a monotonically increasing revision counter that bumps whenever any reconciled
@@ -425,14 +454,24 @@ impl SpringReconciler {
     }
 
     /// Returns a borrowed reference to the current reconciled visual [`WindowPose`] for `id` along
-    /// with its workspace slot's vertical slide `offset_y`, without cloning the pose.
+    /// with its live `(offset_x, offset_y)` translation in logical pixels, without cloning the
+    /// pose.
     ///
-    /// To obtain the composed visual Y coordinate, add the returned `offset_y` to `pose.rect.y`
-    /// (or subtract `offset_y` from a query Y coordinate when hit-testing).
+    /// When overview is active, `(offset_x, offset_y)` is `(-overview_scroll_x, -overview_scroll_y)`;
+    /// otherwise it is `(0.0, workspace_slide_offset_y)`. To obtain screen-space coordinates, add
+    /// `(offset_x, offset_y)` to `(pose.rect.x, pose.rect.y)`.
     #[must_use]
-    pub fn visual_pose_ref(&self, id: WindowId) -> Option<(&WindowPose, f32)> {
+    pub fn visual_pose_ref(&self, id: WindowId) -> Option<(&WindowPose, f32, f32)> {
         let anim = self.windows.get(&id)?;
-        Some((&anim.pose, self.slot_offset_y(anim.workspace)))
+        if self.last_overview_active && self.workspace_slide.is_none() {
+            Some((
+                &anim.pose,
+                -self.overview_scroll_x.value,
+                -self.overview_scroll_y.value,
+            ))
+        } else {
+            Some((&anim.pose, 0.0, self.slot_offset_y(anim.workspace)))
+        }
     }
 
     /// Returns the vertical workspace slide offset in logical pixels for the currently active
@@ -444,11 +483,12 @@ impl SpringReconciler {
     }
 
     /// Returns the current reconciled visual [`WindowPose`] for `id`, including any active
-    /// workspace slide vertical offset, if tracked.
+    /// overview scroll offset or workspace slide vertical offset, if tracked.
     #[must_use]
     pub fn visual_pose(&self, id: WindowId) -> Option<WindowPose> {
-        let (pose_ref, offset_y) = self.visual_pose_ref(id)?;
+        let (pose_ref, offset_x, offset_y) = self.visual_pose_ref(id)?;
         let mut pose = pose_ref.clone();
+        pose.rect.x += offset_x;
         pose.rect.y += offset_y;
         Some(pose)
     }
@@ -470,25 +510,40 @@ impl SpringReconciler {
         let active_ws = state.active_workspace();
         let mut out = Vec::with_capacity(self.windows.len());
 
-        if let Some(slide) = &self.workspace_slide {
-            let overview_active = state.is_overview_active();
+        if state.is_overview_active() {
             let overview_all = &state.overview().all_items;
+            let scroll_x = self.overview_scroll_x.value;
+            let scroll_y = self.overview_scroll_y.value;
+            for (&id, anim) in &self.windows {
+                if !overview_all.contains(&id) {
+                    continue;
+                }
+                let Some(win) = state.window(id) else {
+                    continue;
+                };
+                let mut pose = anim.pose.clone();
+                pose.rect.x -= scroll_x;
+                pose.rect.y -= scroll_y;
+                out.push(ReconciledWindow {
+                    id,
+                    workspace: win.workspace,
+                    pose,
+                    outgoing: false,
+                    in_overview: true,
+                });
+            }
+        } else if let Some(slide) = &self.workspace_slide {
             let cull_limit = slide.stride + SLOT_OFFSCREEN_CULL_MARGIN;
             for (&id, anim) in &self.windows {
                 let Some(win) = state.window(id) else {
                     continue;
                 };
+                if win.stashed {
+                    continue;
+                }
                 let Some(slot) = slide.slots.iter().find(|s| s.workspace == anim.workspace) else {
                     continue;
                 };
-                if win.stashed
-                    && !(overview_active
-                        && slot.in_overview
-                        && anim.workspace == active_ws
-                        && overview_all.contains(&id))
-                {
-                    continue;
-                }
                 let offset_y = slot.slot_index as f32 * slide.stride - slide.camera_y.value;
                 if offset_y.abs() >= cull_limit {
                     continue;
@@ -504,24 +559,18 @@ impl SpringReconciler {
                 });
             }
         } else {
-            let in_overview = state.is_overview_active();
-            let overview_all = &state.overview().all_items;
             for (&id, anim) in &self.windows {
                 if anim.workspace == active_ws
-                    && state.window(id).is_some_and(|w| {
-                        if in_overview {
-                            overview_all.contains(&id)
-                        } else {
-                            !w.stashed && w.workspace == active_ws
-                        }
-                    })
+                    && state
+                        .window(id)
+                        .is_some_and(|w| !w.stashed && w.workspace == active_ws)
                 {
                     out.push(ReconciledWindow {
                         id,
                         workspace: active_ws,
                         pose: anim.pose.clone(),
                         outgoing: false,
-                        in_overview,
+                        in_overview: false,
                     });
                 }
             }
@@ -570,6 +619,8 @@ impl SpringReconciler {
         let active_ws = state.active_workspace();
         let now_overview = state.is_overview_active();
         let prev_overview = self.last_overview_active;
+        let entering_overview = now_overview && !prev_overview;
+        let exiting_overview = prev_overview && !now_overview;
         let slide_was_active = self.workspace_slide.is_some();
         let out_h = state.output_size().height.max(1);
         let stride = out_h as f32 + self.config.workspace_slide_gap.max(0.0);
@@ -589,6 +640,152 @@ impl SpringReconciler {
             .is_some_and(|old_ws| old_ws != active_ws);
         let mut geometry_changed = ws_changed || now_overview != prev_overview || slide_was_active;
 
+        if now_overview {
+            let origin_ws = state.overview().origin_workspace;
+            // Capture any active vertical workspace slide offset BEFORE clearing `workspace_slide`
+            // so opening overview mid-slide stays visually continuous on frame 0 with zero jump.
+            let prev_slide_y = if entering_overview {
+                self.slot_offset_y(origin_ws)
+            } else {
+                0.0
+            };
+            // Global overview renders all workspaces + Stash in one scrollable canvas driven by
+            // `overview_scroll_x` & `overview_scroll_y` instead of vertical workspace slide slots.
+            self.workspace_slide = None;
+
+            let target_sx = state.overview().camera_x;
+            let target_sy = state.overview().camera_y;
+            let mut scroll_active = false;
+
+            if entering_overview {
+                self.overview_scroll_x.snap(target_sx);
+                self.overview_scroll_y.snap(target_sy);
+                // Keep only `origin_workspace` non-stashed windows so they zoom smoothly from
+                // their live desktop pose; shift them into content space at `(target_sx, target_sy)`
+                // (folding in any mid-slide `prev_slide_y`) so frame-0 screen position is exact.
+                self.windows.retain(|&id, anim| {
+                    state
+                        .window(id)
+                        .is_some_and(|w| !w.stashed && w.workspace == origin_ws)
+                        && anim.workspace == origin_ws
+                });
+                let shift_y = target_sy + prev_slide_y;
+                if target_sx != 0.0 || shift_y != 0.0 {
+                    for anim in self.windows.values_mut() {
+                        anim.x.value += target_sx;
+                        anim.y.value += shift_y;
+                        anim.pose.rect.x += target_sx;
+                        anim.pose.rect.y += shift_y;
+                    }
+                }
+                geometry_changed = true;
+            } else if !animations_enabled {
+                let sx_changed = (self.overview_scroll_x.value - target_sx).abs() > 1e-5
+                    || self.overview_scroll_x.velocity != 0.0;
+                let sy_changed = (self.overview_scroll_y.value - target_sy).abs() > 1e-5
+                    || self.overview_scroll_y.velocity != 0.0;
+                self.overview_scroll_x.snap(target_sx);
+                self.overview_scroll_y.snap(target_sy);
+                geometry_changed |= sx_changed || sy_changed;
+            } else {
+                let prev_sx = self.overview_scroll_x.value;
+                let prev_sy = self.overview_scroll_y.value;
+                scroll_active |= self.overview_scroll_x.step(
+                    target_sx,
+                    self.config.overview_omega,
+                    clamped_dt,
+                    self.config.position_epsilon,
+                    self.config.velocity_epsilon,
+                );
+                scroll_active |= self.overview_scroll_y.step(
+                    target_sy,
+                    self.config.overview_omega,
+                    clamped_dt,
+                    self.config.position_epsilon,
+                    self.config.velocity_epsilon,
+                );
+                geometry_changed |= scroll_active
+                    || self.overview_scroll_x.value != prev_sx
+                    || self.overview_scroll_y.value != prev_sy;
+            }
+
+            let prev_window_count = self.windows.len();
+            let overview_all = &state.overview().all_items;
+            self.windows
+                .retain(|&id, _| overview_all.contains(&id) && state.window(id).is_some());
+            if self.windows.len() != prev_window_count {
+                geometry_changed = true;
+            }
+
+            let mut any_active = scroll_active;
+            let mut any_scale_active = false;
+            for &id in overview_all {
+                let Some(win) = state.window(id) else {
+                    continue;
+                };
+                let target = &win.desired_pose;
+                let mut inserted = false;
+                let entry = self.windows.entry(id).or_insert_with(|| {
+                    inserted = true;
+                    if !animations_enabled {
+                        AnimatedWindow::snapped(win.workspace, target)
+                    } else if entering_overview || win.stashed || win.workspace != origin_ws {
+                        AnimatedWindow::spawn_fade_in(win.workspace, target)
+                    } else {
+                        AnimatedWindow::spawn(win.workspace, target)
+                    }
+                });
+                if inserted {
+                    geometry_changed = true;
+                }
+                if entry.workspace != win.workspace {
+                    entry.workspace = win.workspace;
+                    geometry_changed = true;
+                }
+
+                if !animations_enabled {
+                    geometry_changed |= entry.snap(target);
+                } else {
+                    let status = entry.step(target, self.config, clamped_dt, true);
+                    any_active |= status.any_active;
+                    any_scale_active |= status.scale_active;
+                    geometry_changed |= status.any_active || status.changed;
+                }
+            }
+
+            if geometry_changed {
+                self.geometry_revision = self.geometry_revision.wrapping_add(1);
+            }
+
+            self.last_active_workspace = Some(active_ws);
+            self.last_overview_active = true;
+            self.animating = any_active;
+            self.scale_animating = any_scale_active;
+            return any_active;
+        }
+
+        // Convert tracked windows from overview content space back into screen space (preserving
+        // both position and C¹ screen-space velocity) before resetting overview scroll springs so
+        // closing overview mid-scroll never teleports or kinks trajectories.
+        if exiting_overview {
+            let prev_sx = self.overview_scroll_x.value;
+            let prev_sy = self.overview_scroll_y.value;
+            let prev_vx = self.overview_scroll_x.velocity;
+            let prev_vy = self.overview_scroll_y.velocity;
+            if prev_sx != 0.0 || prev_sy != 0.0 || prev_vx != 0.0 || prev_vy != 0.0 {
+                for anim in self.windows.values_mut() {
+                    anim.x.value -= prev_sx;
+                    anim.y.value -= prev_sy;
+                    anim.x.velocity -= prev_vx;
+                    anim.y.velocity -= prev_vy;
+                    anim.pose.rect.x -= prev_sx;
+                    anim.pose.rect.y -= prev_sy;
+                }
+            }
+            self.overview_scroll_x.snap(0.0);
+            self.overview_scroll_y.snap(0.0);
+        }
+
         if let Some(old_ws) = self.last_active_workspace
             && old_ws != active_ws
             && animations_enabled
@@ -606,7 +803,7 @@ impl SpringReconciler {
                             TransitionSlot {
                                 workspace: active_ws,
                                 slot_index: step,
-                                in_overview: now_overview,
+                                in_overview: false,
                             },
                         ],
                         active_slot_index: step,
@@ -626,7 +823,7 @@ impl SpringReconciler {
                         let offset_y = existing_idx as f32 * slide.stride - slide.camera_y.value;
                         if offset_y.abs() < slide.stride {
                             // Mid-flight reversal or still on-screen: retarget existing slot.
-                            slide.slots[existing_pos].in_overview = now_overview;
+                            slide.slots[existing_pos].in_overview = false;
                             slide.active_slot_index = existing_idx;
                         } else {
                             // Previously slid completely off-screen: relocate strictly off-screen
@@ -640,7 +837,7 @@ impl SpringReconciler {
                                 slide.slots.iter_mut().find(|s| s.workspace == active_ws)
                             {
                                 slot.slot_index = new_idx;
-                                slot.in_overview = now_overview;
+                                slot.in_overview = false;
                             }
                             slide.active_slot_index = new_idx;
                         }
@@ -651,7 +848,7 @@ impl SpringReconciler {
                         slide.slots.push(TransitionSlot {
                             workspace: active_ws,
                             slot_index: new_idx,
-                            in_overview: now_overview,
+                            in_overview: false,
                         });
                         slide.active_slot_index = new_idx;
                     }
@@ -684,7 +881,7 @@ impl SpringReconciler {
         } else if let Some(slide) = &mut self.workspace_slide
             && let Some(slot) = slide.slots.iter_mut().find(|s| s.workspace == active_ws)
         {
-            slot.in_overview = now_overview;
+            slot.in_overview = false;
         }
 
         // Advance virtual strip camera spring.
@@ -704,53 +901,38 @@ impl SpringReconciler {
         }
         geometry_changed |= slide_active || self.workspace_slide.is_some();
 
-        // Prune closed windows, stashed windows outside overview, and windows belonging to slots
-        // no longer on the strip.
+        // Prune closed windows, stashed windows, and windows belonging to slots no longer on the
+        // strip.
         let prev_window_count = self.windows.len();
-        let overview_all = &state.overview().all_items;
         if let Some(slide) = &self.workspace_slide {
             self.windows.retain(|&id, anim| {
                 state.window(id).is_some_and(|w| {
-                    if w.stashed {
-                        now_overview && overview_all.contains(&id)
-                    } else {
-                        w.workspace == active_ws
-                            || (now_overview && overview_all.contains(&id))
+                    !w.stashed
+                        && (w.workspace == active_ws
                             || (w.workspace == anim.workspace
-                                && slide.slots.iter().any(|s| s.workspace == w.workspace))
-                    }
+                                && slide.slots.iter().any(|s| s.workspace == w.workspace)))
                 })
             });
         } else {
             self.windows.retain(|&id, _| {
-                state.window(id).is_some_and(|w| {
-                    if now_overview {
-                        overview_all.contains(&id) || (!w.stashed && w.workspace == active_ws)
-                    } else {
-                        !w.stashed && w.workspace == active_ws
-                    }
-                })
+                state
+                    .window(id)
+                    .is_some_and(|w| !w.stashed && w.workspace == active_ws)
             });
         }
         if self.windows.len() != prev_window_count {
             geometry_changed = true;
         }
 
-        let visible_order: Vec<WindowId> = if now_overview {
-            overview_all.clone()
-        } else {
-            state.active_workspace_window_order()
-        };
-        let use_overview_omega = now_overview
-            || visible_order.iter().any(|id| {
-                state
-                    .window(*id)
-                    .is_some_and(|w| (w.desired_pose.scale - 1.0).abs() > 0.005)
-            })
-            || self
-                .windows
-                .values()
-                .any(|w| w.workspace == active_ws && (w.pose.scale - 1.0).abs() > 0.005);
+        let visible_order = state.active_workspace_window_order();
+        let use_overview_omega = visible_order.iter().any(|id| {
+            state
+                .window(*id)
+                .is_some_and(|w| (w.desired_pose.scale - 1.0).abs() > 0.005)
+        }) || self
+            .windows
+            .values()
+            .any(|w| w.workspace == active_ws && (w.pose.scale - 1.0).abs() > 0.005);
 
         let snap_tiled = state.snap_tiled_springs();
         let mut any_active = slide_active;
@@ -761,6 +943,7 @@ impl SpringReconciler {
             };
             let target = &win.desired_pose;
             let snap_now = !animations_enabled
+                || (exiting_overview && ws_changed)
                 || should_snap_window(state.active_grab(), id, win.floating, snap_tiled);
 
             let mut inserted = false;
@@ -800,24 +983,34 @@ impl SpringReconciler {
         }
 
         self.last_active_workspace = Some(active_ws);
-        self.last_overview_active = now_overview;
+        self.last_overview_active = false;
         self.animating = any_active;
         self.scale_animating = any_scale_active;
         any_active
     }
 
-    /// Hit-tests active-workspace reconciled visual poses front-to-back against a logical pointer
-    /// coordinate, strictly ignoring outgoing workspace windows, hidden windows (e.g. inactive
-    /// tabs), and faded-out windows (`opacity <= 0.01`).
+    /// Hit-tests reconciled visual poses front-to-back against a logical pointer coordinate,
+    /// strictly ignoring outgoing workspace windows, hidden windows (e.g. inactive tabs), and
+    /// faded-out windows (`opacity <= 0.01`).
+    ///
+    /// When overview is active, tests all overview-visible windows across all workspaces and Stash
+    /// after applying the live [`Self::overview_scroll_offset`].
     #[must_use]
     pub fn window_at(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
+        let in_overview = self.last_overview_active && self.workspace_slide.is_none();
         let active_ws = self.last_active_workspace;
-        let offset_y = self.active_workspace_offset_y();
-        let local_query_y = py - offset_y;
+        let (local_query_x, local_query_y) = if in_overview {
+            (
+                px + self.overview_scroll_x.value,
+                py + self.overview_scroll_y.value,
+            )
+        } else {
+            (px, py - self.active_workspace_offset_y())
+        };
 
         let mut best: Option<((i32, WindowId), f32, f32)> = None;
         for (&id, anim) in &self.windows {
-            if !active_ws.is_none_or(|ws| anim.workspace == ws)
+            if (!in_overview && !active_ws.is_none_or(|ws| anim.workspace == ws))
                 || anim.pose.hidden
                 || anim.pose.opacity <= 0.01
             {
@@ -827,7 +1020,7 @@ impl SpringReconciler {
             if best.is_some_and(|(best_key, _, _)| best_key >= key) {
                 continue;
             }
-            if let Some((lx, ly)) = anim.pose.hit_test_local(px, local_query_y) {
+            if let Some((lx, ly)) = anim.pose.hit_test_local(local_query_x, local_query_y) {
                 best = Some((key, lx, ly));
             }
         }
@@ -1321,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_slide_overview_parity_and_cancel_across_workspaces() {
+    fn global_overview_scroll_and_cross_workspace_exit_slide() {
         let mut state = CompositorState::new(Size::new(1600, 900));
         let w1 = state.allocate_window_id();
         let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
@@ -1333,37 +1526,47 @@ mod tests {
         let mut reconciler = SpringReconciler::new(SpringConfig::default());
         settle(&mut reconciler, &state);
 
-        // Open overview on WS 1 and settle zoom.
+        // Open overview on WS 1: BOTH w1 (WS 1) and w2 (WS 2) are visible simultaneously in global
+        // overview, with scroll snapped to center WS 1!
         let _ = reduce(&mut state, Action::OpenOverview);
-        settle(&mut reconciler, &state);
-
-        // Switch WS 1 -> WS 2 while staying in overview: BOTH slots must have `in_overview == true`.
-        let _ = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
         assert!(reconciler.reconcile(&state, 1.0 / 60.0));
-        let vis_ov = reconciler.visible_windows(&state);
-        assert_eq!(vis_ov.len(), 2);
-        assert!(vis_ov[0].outgoing && vis_ov[0].in_overview);
-        assert!(!vis_ov[1].outgoing && vis_ov[1].in_overview);
-        assert!(vis_ov[1].pose.scale < 0.7);
-        assert_eq!(vis_ov[1].pose.opacity, 1.0);
+        let (_, scroll_y_ws1) = reconciler.overview_scroll_offset();
+        assert!((scroll_y_ws1 - state.overview().camera_y).abs() < 1e-3);
+        let vis_open = reconciler.visible_windows(&state);
+        assert_eq!(vis_open.len(), 2);
+        assert!(vis_open.iter().all(|w| !w.outgoing && w.in_overview));
         settle(&mut reconciler, &state);
 
-        // Cancel overview on WS 2 -> returns to origin WS 1 (normal desktop):
-        // Outgoing WS 2 keeps `in_overview = true`, incoming WS 1 has `in_overview = false`!
+        // Jump selection to WS 2 section: `overview_scroll_y` glides smoothly downward toward
+        // WS 2's centered camera target (without starting a workspace slide inside overview).
+        let _ = reduce(&mut state, Action::OverviewJumpSection(1));
+        assert_eq!(state.overview().selected, Some(w2));
+        let target_y_ws2 = state.overview().camera_y;
+        assert!(target_y_ws2 > scroll_y_ws1 + 50.0);
+        assert!(reconciler.reconcile(&state, 1.0 / 60.0));
+        assert!(!reconciler.is_workspace_sliding());
+        let (_, mid_scroll_y) = reconciler.overview_scroll_offset();
+        assert!(mid_scroll_y > scroll_y_ws1 && mid_scroll_y < target_y_ws2);
+        settle(&mut reconciler, &state);
+        assert!((reconciler.overview_scroll_offset().1 - target_y_ws2).abs() < 1e-3);
+
+        // Confirm w2 (on WS 2 while origin was WS 1) -> exits overview with a workspace slide from
+        // WS 1 (`in_overview = true`) to WS 2 (`in_overview = false`, full scale `1.0`)!
         let _ = reduce(
             &mut state,
             Action::CloseOverview {
-                mode: CloseOverviewMode::Cancel,
+                mode: CloseOverviewMode::Confirm,
             },
         );
         assert!(reconciler.reconcile(&state, 1.0 / 60.0));
-        let vis_cancel = reconciler.visible_windows(&state);
-        assert_eq!(vis_cancel.len(), 2);
-        assert_eq!(vis_cancel[0].id, w2);
-        assert!(vis_cancel[0].outgoing && vis_cancel[0].in_overview);
-        assert_eq!(vis_cancel[1].id, w1);
-        assert!(!vis_cancel[1].outgoing && !vis_cancel[1].in_overview);
-        assert_eq!(vis_cancel[1].pose.scale, 1.0);
+        assert!(reconciler.is_workspace_sliding());
+        let vis_confirm = reconciler.visible_windows(&state);
+        assert_eq!(vis_confirm.len(), 2);
+        assert_eq!(vis_confirm[0].id, w1);
+        assert!(vis_confirm[0].outgoing && vis_confirm[0].in_overview);
+        assert_eq!(vis_confirm[1].id, w2);
+        assert!(!vis_confirm[1].outgoing && !vis_confirm[1].in_overview);
+        assert_eq!(vis_confirm[1].pose.scale, 1.0);
     }
 
     #[test]
@@ -1821,11 +2024,12 @@ mod tests {
         assert_eq!(reconciler.visual_pose_ref(w1), None);
         assert_eq!(reconciler.active_workspace_offset_y(), 0.0);
 
-        // Idle on WS 1: offset is 0 and borrowed pose matches owned pose exactly.
+        // Idle on WS 1: offset is (0, 0) and borrowed pose matches owned pose exactly.
         settle(&mut reconciler, &state);
         assert_eq!(reconciler.active_workspace_offset_y(), 0.0);
-        let (pose_ref_idle, off_idle) = reconciler.visual_pose_ref(w1).expect("w1 ref");
-        assert_eq!(off_idle, 0.0);
+        let (pose_ref_idle, off_x_idle, off_y_idle) =
+            reconciler.visual_pose_ref(w1).expect("w1 ref");
+        assert_eq!((off_x_idle, off_y_idle), (0.0, 0.0));
         assert_eq!(
             *pose_ref_idle,
             reconciler.visual_pose(w1).expect("w1 owned")
@@ -1840,26 +2044,30 @@ mod tests {
         let active_off = reconciler.active_workspace_offset_y();
         assert!(active_off > 0.0);
 
-        let (p2_ref, p2_off) = reconciler.visual_pose_ref(w2).expect("w2 ref");
+        let (p2_ref, p2_off_x, p2_off_y) = reconciler.visual_pose_ref(w2).expect("w2 ref");
         let p2_owned = reconciler.visual_pose(w2).expect("w2 owned");
-        assert_eq!(p2_off, active_off);
+        assert_eq!((p2_off_x, p2_off_y), (0.0, active_off));
         let mut p2_composed = p2_ref.clone();
-        p2_composed.rect.y += p2_off;
+        p2_composed.rect.x += p2_off_x;
+        p2_composed.rect.y += p2_off_y;
         assert_eq!(p2_composed, p2_owned);
 
-        let (p1_ref, p1_off) = reconciler.visual_pose_ref(w1).expect("w1 ref");
+        let (p1_ref, p1_off_x, p1_off_y) = reconciler.visual_pose_ref(w1).expect("w1 ref");
         let p1_owned = reconciler.visual_pose(w1).expect("w1 owned");
-        assert!(p1_off < 0.0);
+        assert_eq!(p1_off_x, 0.0);
+        assert!(p1_off_y < 0.0);
         let mut p1_composed = p1_ref.clone();
-        p1_composed.rect.y += p1_off;
+        p1_composed.rect.x += p1_off_x;
+        p1_composed.rect.y += p1_off_y;
         assert_eq!(p1_composed, p1_owned);
 
         // After settling: outgoing pruned, active offset back to 0.
         settle(&mut reconciler, &state);
         assert_eq!(reconciler.active_workspace_offset_y(), 0.0);
         assert_eq!(reconciler.visual_pose_ref(w1), None);
-        let (p2_final_ref, p2_final_off) = reconciler.visual_pose_ref(w2).expect("w2 final ref");
-        assert_eq!(p2_final_off, 0.0);
+        let (p2_final_ref, p2_final_off_x, p2_final_off_y) =
+            reconciler.visual_pose_ref(w2).expect("w2 final ref");
+        assert_eq!((p2_final_off_x, p2_final_off_y), (0.0, 0.0));
         assert_eq!(
             *p2_final_ref,
             reconciler.visual_pose(w2).expect("w2 final owned")
@@ -2007,7 +2215,9 @@ mod tests {
         assert!(!reconciler.reconcile_with_animations(&state, 1.0 / 60.0, false));
         assert_eq!(reconciler.geometry_revision(), after_rm_switch);
 
-        // 7. Empty-workspace overview toggle still bumps geometry_revision once.
+        // 7. Empty-desktop overview toggle still bumps geometry_revision once without animating.
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w1 });
+        let _ = reduce(&mut state, Action::WindowRemoved { id: w3 });
         let _ = reduce(&mut state, Action::SwitchWorkspace(3));
         settle(&mut reconciler, &state);
         let empty_ws_rev = reconciler.geometry_revision();
@@ -2186,21 +2396,22 @@ mod tests {
             .expect("stashed window must appear in overview visible_windows");
         assert!(w2_ov.in_overview);
         assert!(w2_ov.pose.opacity > 0.5);
+        let (scroll_x, scroll_y) = reconciler.overview_scroll_offset();
         let w2_target = &state.window(w2).expect("w2").desired_pose;
-        assert!((w2_ov.pose.rect.x - w2_target.rect.x).abs() < 1.0);
-        assert!((w2_ov.pose.rect.y - w2_target.rect.y).abs() < 1.0);
+        assert!((w2_ov.pose.rect.x - (w2_target.rect.x - scroll_x)).abs() < 1.0);
+        assert!((w2_ov.pose.rect.y - (w2_target.rect.y - scroll_y)).abs() < 1.0);
         let card = state
             .overview()
             .cards
             .iter()
-            .find(|c| c.id == w2)
+            .find(|c| c.window_id() == Some(w2))
             .expect("w2 overview card");
-        let card_cx = card.visual_rect.x + card.visual_rect.width * 0.5;
-        let card_cy = card.visual_rect.y + card.visual_rect.height * 0.5;
+        let card_cx = card.visual_rect.x + card.visual_rect.width * 0.5 - scroll_x;
+        let card_cy = card.visual_rect.y + card.visual_rect.height * 0.5 - scroll_y;
         assert_eq!(
             reconciler.window_at(card_cx, card_cy).map(|(id, _, _)| id),
             Some(w2),
-            "stashed window must hit-test at its overview card center while overview is active"
+            "stashed window must hit-test at its scrolled overview card center while overview is active"
         );
 
         // Cancel overview -> stashed w2 is immediately pruned from desktop again.
@@ -2220,6 +2431,209 @@ mod tests {
         assert_ne!(
             reconciler.window_at(card_cx, card_cy).map(|(id, _, _)| id),
             Some(w2)
+        );
+    }
+
+    #[test]
+    fn global_overview_reconciler_fades_in_off_workspace_and_stash_and_tracks_dual_scroll_springs()
+    {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w1,
+                app_id: "foot".to_owned(),
+                title: "Term 1".to_owned(),
+            },
+        );
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w2,
+                app_id: "foot".to_owned(),
+                title: "Term 2".to_owned(),
+            },
+        );
+        let w_stash = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w_stash });
+        let _ = reduce(
+            &mut state,
+            Action::WindowMetadataChanged {
+                id: w_stash,
+                app_id: "foot".to_owned(),
+                title: "Term Stash".to_owned(),
+            },
+        );
+        let _ = reduce(&mut state, Action::StashWindow(w_stash));
+
+        // Settle desktop on origin WS 2 (w2 live at desktop pose, w1/w_stash not tracked).
+        let mut reconciler = SpringReconciler::new(SpringConfig::default());
+        settle(&mut reconciler, &state);
+        let w2_desktop_before = reconciler.visual_pose(w2).expect("w2 desktop");
+        assert!(reconciler.visual_pose(w1).is_none());
+        assert!(reconciler.visual_pose(w_stash).is_none());
+
+        // Open overview on WS 2: scroll_y snaps immediately to WS 2's camera_y (non-zero!),
+        // w2 starts continuously at its desktop screen position (zero frame-0 jump!), while
+        // off-workspace w1 and stashed w_stash spawn ALREADY at target (rect, scale) fading in!
+        let _ = reduce(&mut state, Action::OpenOverview);
+        let initial_cam_y = state.overview().camera_y;
+        assert!(initial_cam_y.abs() > 10.0);
+        assert!(reconciler.reconcile(&state, 0.0));
+        assert_eq!(reconciler.overview_scroll_offset(), (0.0, initial_cam_y));
+
+        let w2_t0 = reconciler.visual_pose(w2).expect("w2 t0");
+        assert!(
+            (w2_t0.rect.x - w2_desktop_before.rect.x).abs() < 1e-3
+                && (w2_t0.rect.y - w2_desktop_before.rect.y).abs() < 1e-3
+                && (w2_t0.scale - 1.0).abs() < 1e-3,
+            "origin_workspace window must start continuously from desktop pose without jump"
+        );
+
+        let w1_target = &state.window(w1).expect("w1").desired_pose;
+        let w1_t0 = reconciler.visual_pose(w1).expect("w1 t0");
+        assert!(
+            (w1_t0.rect.x - w1_target.rect.x).abs() < 1e-3
+                && (w1_t0.rect.y - (w1_target.rect.y - initial_cam_y)).abs() < 1e-3
+                && (w1_t0.scale - w1_target.scale).abs() < 1e-4,
+            "off-workspace window must spawn directly at its target square (rect, scale)"
+        );
+        assert_eq!(w1_t0.opacity, 0.0);
+
+        let ws_target = &state.window(w_stash).expect("w_stash").desired_pose;
+        let ws_t0 = reconciler.visual_pose(w_stash).expect("w_stash t0");
+        assert!((ws_t0.scale - ws_target.scale).abs() < 1e-4);
+        assert_eq!(ws_t0.opacity, 0.0);
+
+        // Settle overview: all 3 windows visible across WS 1, WS 2, and STASH.
+        settle(&mut reconciler, &state);
+        assert_eq!(reconciler.visible_windows(&state).len(), 3);
+        assert!(reconciler.visual_pose(w1).expect("w1").opacity > 0.9);
+        assert!(reconciler.visual_pose(w_stash).expect("ws").opacity > 0.9);
+
+        // Filter to "foot": camera_x changes (centered row) and camera_y -> 0.0; both scroll
+        // springs glide smoothly when animations_enabled == true!
+        let _ = reduce(&mut state, Action::OverviewSetFilter("foot".to_owned()));
+        let target_fx = state.overview().camera_x;
+        let prev_sx = reconciler.overview_scroll_offset().0;
+        let prev_sy = reconciler.overview_scroll_offset().1;
+        assert!(reconciler.reconcile(&state, 1.0 / 60.0));
+        let (mid_sx, mid_sy) = reconciler.overview_scroll_offset();
+        assert!(
+            (mid_sx - prev_sx).abs() > 1.0 && (mid_sx - target_fx).abs() > 1.0,
+            "overview_scroll_x must spring smoothly toward filtered camera_x"
+        );
+        assert!(
+            (mid_sy - prev_sy).abs() > 1.0 && mid_sy.abs() > 1.0,
+            "overview_scroll_y must spring smoothly back toward 0.0"
+        );
+
+        // Reduced motion snaps both scroll springs immediately.
+        assert!(!reconciler.reconcile_with_animations(&state, 1.0 / 60.0, false));
+        assert_eq!(reconciler.overview_scroll_offset(), (target_fx, 0.0));
+
+        // PullToCurrent on w1 (from WS 1 into origin WS 2) keeps w1 springing smoothly from its
+        // overview screen position into WS 2 slot 0 (no teleport!).
+        let _ = reduce(&mut state, Action::OverviewSelectWindow(w1));
+        let w1_ov_screen = reconciler.visual_pose(w1).expect("w1 ov screen");
+        let _ = reduce(
+            &mut state,
+            Action::CloseOverview {
+                mode: CloseOverviewMode::PullToCurrent,
+            },
+        );
+        assert!(reconciler.reconcile(&state, 0.0));
+        assert_eq!(reconciler.overview_scroll_offset(), (0.0, 0.0));
+        let w1_exit_t0 = reconciler.visual_pose(w1).expect("w1 exit t0");
+        assert!(
+            (w1_exit_t0.rect.x - w1_ov_screen.rect.x).abs() < 1e-3
+                && (w1_exit_t0.rect.y - w1_ov_screen.rect.y).abs() < 1e-3,
+            "closing overview via PullToCurrent must keep pulled window continuous on frame 0"
+        );
+        settle(&mut reconciler, &state);
+        assert_eq!(reconciler.visible_windows(&state).len(), 2);
+    }
+
+    #[test]
+    fn overview_visual_pose_ref_mid_slide_entry_and_mid_scroll_exit_velocity_continuity() {
+        let mut state = CompositorState::new(Size::new(1280, 720));
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+
+        let mut reconciler = SpringReconciler::new(SpringConfig::default());
+        settle(&mut reconciler, &state);
+
+        // 1. Mid-WorkspaceSlide entry into overview must fold `slot_offset_y(origin_ws)` so w2 has
+        //    zero 1-frame position jump on overview open!
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        assert!(reconciler.is_workspace_sliding());
+        let pre_slide_offset = reconciler.active_workspace_offset_y();
+        assert!(pre_slide_offset > 50.0);
+        let w2_pre_open = reconciler.visual_pose(w2).expect("w2 mid-slide");
+
+        let _ = reduce(&mut state, Action::OpenOverview);
+        reconciler.reconcile(&state, 0.0);
+        assert!(!reconciler.is_workspace_sliding());
+        let w2_post_open = reconciler.visual_pose(w2).expect("w2 open frame 0");
+        assert!(
+            (w2_post_open.rect.x - w2_pre_open.rect.x).abs() < 1e-3
+                && (w2_post_open.rect.y - w2_pre_open.rect.y).abs() < 1e-3,
+            "opening overview mid-WorkspaceSlide must preserve exact frame-0 screen position ({:?} vs {:?})",
+            w2_pre_open.rect,
+            w2_post_open.rect
+        );
+
+        // 2. `visual_pose_ref` returns `(-overview_scroll_x, -overview_scroll_y)` matching
+        //    `visual_pose` identically!
+        settle(&mut reconciler, &state);
+        let (sx, sy) = reconciler.overview_scroll_offset();
+        assert!(sy.abs() > 10.0);
+        let (w2_ref, off_x, off_y) = reconciler.visual_pose_ref(w2).expect("w2 ref in ov");
+        let w2_owned = reconciler.visual_pose(w2).expect("w2 owned in ov");
+        assert_eq!((off_x, off_y), (-sx, -sy));
+        assert!((w2_ref.rect.x + off_x - w2_owned.rect.x).abs() < 1e-4);
+        assert!((w2_ref.rect.y + off_y - w2_owned.rect.y).abs() < 1e-4);
+
+        // 3. C¹ velocity continuity when exiting overview mid-scroll: subtracting
+        //    `overview_scroll_{x,y}.velocity` preserves screen-space velocity on frame 0 of exit!
+        let _ = reduce(&mut state, Action::OverviewJumpSection(-1));
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        reconciler.reconcile(&state, 1.0 / 60.0);
+        let scroll_vy = reconciler.overview_scroll_y.velocity;
+        assert!(
+            scroll_vy.abs() > 100.0,
+            "expected substantial scroll velocity mid-glide, got {scroll_vy}"
+        );
+        let w2_anim_vy_before = reconciler.windows.get(&w2).expect("w2 anim").y.velocity;
+        let expected_screen_vy = w2_anim_vy_before - scroll_vy;
+
+        let _ = reduce(
+            &mut state,
+            Action::CloseOverview {
+                mode: CloseOverviewMode::Cancel,
+            },
+        );
+        reconciler.reconcile(&state, 0.0);
+        let w2_anim_vy_after = reconciler
+            .windows
+            .get(&w2)
+            .expect("w2 anim after")
+            .y
+            .velocity;
+        assert!(
+            (w2_anim_vy_after - expected_screen_vy).abs() < 1e-3,
+            "exiting overview mid-scroll must preserve C¹ screen velocity ({w2_anim_vy_after} vs {expected_screen_vy})"
         );
     }
 }

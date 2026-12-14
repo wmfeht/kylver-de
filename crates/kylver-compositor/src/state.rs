@@ -2056,8 +2056,10 @@ impl KylverState {
             Action::FocusWindow { .. }
                 | Action::UpdateGrab { .. }
                 | Action::WindowCommittedSize { .. }
+                | Action::OverviewHoverItem(_)
                 | Action::OverviewHoverWindow(_)
                 | Action::OverviewPanCamera(_)
+                | Action::OverviewScrollY(_)
                 | Action::OverviewFilterAppend(_)
                 | Action::OverviewFilterPop
                 | Action::OverviewFilterPopWord
@@ -2072,8 +2074,10 @@ impl KylverState {
             action,
             Action::UpdateGrab { .. }
                 | Action::WindowCommittedSize { .. }
+                | Action::OverviewHoverItem(_)
                 | Action::OverviewHoverWindow(_)
                 | Action::OverviewPanCamera(_)
+                | Action::OverviewScrollY(_)
                 | Action::LayoutGesture {
                     phase: GesturePhase::Update,
                     ..
@@ -3654,12 +3658,19 @@ impl KylverState {
         self.decorations_dirty = false;
     }
 
-    /// Returns the reconciled visual [`WindowPose`] for `id`, falling back to its desired pose.
+    /// Returns the reconciled visual [`WindowPose`] for `id`, falling back to its desired pose
+    /// (with live overview scroll offset applied when overview mode is active).
     #[must_use]
     pub fn visual_pose(&self, id: WindowId) -> Option<WindowPose> {
-        self.reconciler
-            .visual_pose(id)
-            .or_else(|| self.core.window(id).map(|w| w.desired_pose.clone()))
+        self.reconciler.visual_pose(id).or_else(|| {
+            let mut pose = self.core.window(id)?.desired_pose.clone();
+            if self.core.is_overview_active() {
+                let (sx, sy) = self.reconciler.overview_scroll_offset();
+                pose.rect.x -= sx;
+                pose.rect.y -= sy;
+            }
+            Some(pose)
+        })
     }
 
     fn window_at_visual(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
@@ -4461,19 +4472,22 @@ impl KylverState {
         OverviewKeyOutcome::Swallow
     }
 
-    /// Hit-tests currently matched active-workspace overview window cards and their underneath
-    /// label pills front-to-back using live spring-reconciled visual poses, strictly ignoring
-    /// outgoing workspace windows, filtered-out cards, and hidden/faded windows.
+    /// Hit-tests currently matched global overview window cards and their underneath label pills
+    /// front-to-back using live spring-reconciled scroll offsets and visual poses, strictly
+    /// ignoring outgoing workspace windows, filtered-out cards, and hidden/faded windows.
     #[must_use]
     pub fn overview_window_at(&self, px: f32, py: f32) -> Option<WindowId> {
         if !self.core.is_overview_active() {
             return None;
         }
-        let overview_items = &self.core.overview().items;
+        let overview = self.core.overview();
+        let overview_items = &overview.items;
         if overview_items.is_empty() {
             return None;
         }
 
+        // First check live spring-reconciled visual preview rects & their rendered label pills
+        // (whose poses already include `(-scroll_x, -scroll_y)`).
         for entry in self
             .reconciler
             .visible_windows(&self.core)
@@ -4506,6 +4520,17 @@ impl KylverState {
             if label_rect.contains(px, py) {
                 return Some(entry.id);
             }
+        }
+
+        // Fall back to uniform-square `cell_rect` / `label_rect` hit-testing locked to the live
+        // overview scroll spring so clicking anywhere inside the square frame hits the card.
+        let (scroll_x, scroll_y) = self.reconciler.overview_scroll_offset();
+        if let Some(win_id) = overview
+            .hit_test_item_scrolled(scroll_x, scroll_y, px, py)
+            .and_then(|item| item.window_id())
+            && overview_items.contains(&win_id)
+        {
+            return Some(win_id);
         }
         None
     }
@@ -4710,6 +4735,18 @@ impl KylverState {
                         state: StashSuspendState::Active,
                     },
                     None,
+                );
+            }
+            Effect::LaunchDesktopApp {
+                desktop_id,
+                target_workspace,
+                target_output,
+            } => {
+                tracing::info!(
+                    %desktop_id,
+                    target_workspace,
+                    target_output = ?target_output,
+                    "overview ghost app launch requested (shell bridge wired in Phase 5)"
                 );
             }
             Effect::SetKeyboardFocus { id } => {
@@ -8894,11 +8931,14 @@ impl KylverState {
         &'a self,
         w: &'a kylver_core::WindowState,
         sliding: bool,
-    ) -> Option<(&'a WindowPose, f32)> {
+    ) -> Option<(&'a WindowPose, f32, f32)> {
         if let Some(visual) = self.reconciler.visual_pose_ref(w.id) {
             Some(visual)
+        } else if self.core.is_overview_active() {
+            let (sx, sy) = self.reconciler.overview_scroll_offset();
+            Some((&w.desired_pose, -sx, -sy))
         } else if !sliding || w.workspace != self.core.active_workspace() {
-            Some((&w.desired_pose, 0.0))
+            Some((&w.desired_pose, 0.0, 0.0))
         } else {
             None
         }
@@ -8994,7 +9034,8 @@ impl KylverState {
             if !self.core.is_workspace_visible(w.workspace) {
                 continue;
             }
-            let Some((pose, offset_y)) = self.active_window_visual_pose_ref(w, sliding) else {
+            let Some((pose, offset_x, offset_y)) = self.active_window_visual_pose_ref(w, sliding)
+            else {
                 continue;
             };
             if pose.hidden || (pose.opacity <= 0.01 && w.desired_pose.opacity <= 0.01) {
@@ -9008,7 +9049,7 @@ impl KylverState {
             }
             let vis_w = (pose.rect.width * pose.scale).max(1.0);
             let vis_h = (pose.rect.height * pose.scale).max(1.0);
-            let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
+            let vis_x = (pose.rect.x + offset_x) + (pose.rect.width - vis_w) * pose.anchor.x;
             let vis_y = (pose.rect.y + offset_y) + (pose.rect.height - vis_h) * pose.anchor.y;
             if px < f64::from(vis_x)
                 || py < f64::from(vis_y)
@@ -9140,13 +9181,19 @@ impl KylverState {
             {
                 continue;
             }
-            let Some((pose, offset_y)) = self.active_window_visual_pose_ref(w, sliding) else {
+            let Some((pose, offset_x, offset_y)) = self.active_window_visual_pose_ref(w, sliding)
+            else {
                 continue;
             };
             if pose.hidden || (pose.opacity <= 0.01 && w.desired_pose.opacity <= 0.01) {
                 continue;
             }
-            popup_parents.push((pose.z_index, win_id, pose.rect.x, pose.rect.y + offset_y));
+            popup_parents.push((
+                pose.z_index,
+                win_id,
+                pose.rect.x + offset_x,
+                pose.rect.y + offset_y,
+            ));
         }
 
         if popup_parents.len() > 1 {
@@ -15974,6 +16021,52 @@ mod tests {
             !state.touch.is_grabbed(),
             "destroying touched toplevel must unset Smithay touch grab"
         );
+    }
+
+    #[test]
+    fn overview_visual_pose_fallback_and_pose_ref_apply_scroll_offsets() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-ov-visual-pose-fallback".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        let w1 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::SwitchWorkspace(2));
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w2 });
+
+        // Open overview on WS 2 (non-zero `camera_y` / `overview_scroll_offset().1`), then add
+        // `w3` directly into `state.core` without reconciling so `reconciler.visual_pose(w3)` is
+        // `None` and exercises the `KylverState::visual_pose` and `active_window_visual_pose_ref`
+        // fallback paths!
+        state.dispatch(Action::OpenOverview);
+        let (sx, sy) = state.reconciler.overview_scroll_offset();
+        assert!(sy.abs() > 10.0);
+
+        let w3 = state.core.allocate_window_id();
+        let _ = kylver_core::reduce(&mut state.core, Action::WindowAdded { id: w3 });
+        assert!(state.reconciler.visual_pose(w3).is_none());
+
+        let w3_desired = state.core.window(w3).expect("w3").desired_pose.clone();
+        let w3_vis = state.visual_pose(w3).expect("fallback visual_pose");
+        assert!((w3_vis.rect.x - (w3_desired.rect.x - sx)).abs() < 1e-4);
+        assert!((w3_vis.rect.y - (w3_desired.rect.y - sy)).abs() < 1e-4);
+
+        let w3_state = state.core.window(w3).expect("w3 state");
+        let (pose_ref, ox, oy) = state
+            .active_window_visual_pose_ref(w3_state, false)
+            .expect("fallback pose ref");
+        assert_eq!((ox, oy), (-sx, -sy));
+        assert!((pose_ref.rect.x + ox - w3_vis.rect.x).abs() < 1e-4);
+        assert!((pose_ref.rect.y + oy - w3_vis.rect.y).abs() < 1e-4);
     }
 
     #[test]

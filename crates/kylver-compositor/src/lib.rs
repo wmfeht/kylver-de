@@ -998,6 +998,11 @@ mod tests {
         let w5 = state.core.allocate_window_id();
         for id in [w1, w2, w3, w4, w5] {
             state.dispatch(Action::WindowAdded { id });
+            state.dispatch(Action::WindowMetadataChanged {
+                id,
+                app_id: "foot".to_owned(),
+                title: format!("Term {}", id.0),
+            });
         }
         assert_eq!(state.core.focused_window(), Some(w5));
 
@@ -1061,8 +1066,10 @@ mod tests {
         state.handle_key_event(Keycode::new(29 + 8), KeyState::Released, 275);
         assert_eq!(state.core.overview().selected, Some(w3));
 
-        // 4. Right-drag pan in overview shifts `camera_x` on an overflowing 5-card strip and
-        //    stops panning cleanly after `BTN_RIGHT` release.
+        // 4. Right-drag pan in filtered overview shifts `camera_x` on an overflowing 5-card
+        //    single centered row and stops panning cleanly after `BTN_RIGHT` release.
+        state.dispatch(Action::OverviewSetFilter("foot".to_owned()));
+        state.dispatch(Action::OverviewSelectWindow(w3));
         let cam_before = state.core.overview().camera_x;
         state.apply_pointer_motion((500.0, 360.0).into(), 280);
         state.apply_pointer_button(0x111, ButtonState::Pressed, 285);
@@ -1093,6 +1100,8 @@ mod tests {
             state.core.overview().camera_x < cam_after_drag,
             "dominant vertical negative wheel must pan overview camera left"
         );
+        state.dispatch(Action::OverviewFilterClear);
+        state.dispatch(Action::OverviewSelectWindow(w3));
 
         // 5. 4-finger swipe down (`accum_dy > 40.0`) confirms and closes overview!
         state.handle_input_event::<TestBackend>(InputEvent::GestureSwipeBegin {
@@ -1676,9 +1685,14 @@ mod tests {
         )
         .expect("init KylverState with kylver.scroll");
 
-        for _ in 0..5 {
+        for i in 0..5 {
             let id = state.core.allocate_window_id();
             state.dispatch(Action::WindowAdded { id });
+            state.dispatch(Action::WindowMetadataChanged {
+                id,
+                app_id: "foot".to_owned(),
+                title: format!("Term {i}"),
+            });
         }
         state.dispatch(Action::OpenOverview);
         state.dispatch(Action::OverviewSelectIndex(0));
@@ -1759,8 +1773,10 @@ mod tests {
         assert!(state.core.is_overview_active());
         assert_eq!(state.core.active_workspace(), 1);
 
-        // 4. Dominant horizontal 3-finger swipe pans `camera_x` and does NOT switch workspace,
-        //    even if the gesture later drifts vertically past 40px after latching horizontal!
+        // 4. Dominant horizontal 3-finger swipe pans `camera_x` on an overflowing filtered row
+        //    and does NOT switch workspace, even if the gesture later drifts vertically past 40px
+        //    after latching horizontal!
+        state.dispatch(Action::OverviewSetFilter("foot".to_owned()));
         state.dispatch(Action::OverviewSelectIndex(0));
         let cam_h_before = state.core.overview().camera_x;
         state.handle_input_event::<SwipeBackend>(InputEvent::GestureSwipeBegin {
@@ -1800,6 +1816,7 @@ mod tests {
             1,
             "horizontally-locked pan that later drifts vertically must not switch workspaces"
         );
+        state.dispatch(Action::OverviewFilterClear);
 
         // 5. Initial small horizontal jitter (< 8px deadzone) followed by a vertical swipe must
         //    latch Vertical without panning `camera_x` or setting `manual_pan`, then switch WS!
@@ -1957,69 +1974,62 @@ mod tests {
         assert_eq!(settled.len(), 1);
         assert_eq!(settled[0].id, w2);
 
-        // 2. Overview mode slide: WS 2 -> WS 1 via OverviewSwitchWorkspaceDelta(-1) keeps both
-        //    slots with `in_overview == true`, and `overview_window_at` ignores outgoing `w2`!
+        // 2. Global overview shows BOTH WS 1 and WS 2 simultaneously with smooth vertical scroll,
+        //    and confirming a window on WS 1 from origin WS 2 exits via a workspace slide!
         state.dispatch(Action::OpenOverview);
         for _ in 0..80 {
             let _ = state
                 .reconciler
                 .reconcile_with_animations(&state.core, 1.0 / 60.0, true);
         }
-        state.dispatch(Action::OverviewSwitchWorkspaceDelta(-1));
+        let scroll_y_ws2 = state.reconciler.overview_scroll_offset().1;
+        state.dispatch(Action::OverviewJumpSection(-1));
         assert!(state.core.is_overview_active());
-        assert!(state.reconciler.is_workspace_sliding());
+        assert_eq!(state.core.overview().selected, Some(w1));
+        assert!(!state.reconciler.is_workspace_sliding());
         let _ = state
             .reconciler
             .reconcile_with_animations(&state.core, 0.04, true);
         let ov_vis = state.reconciler.visible_windows(&state.core);
-        let ov_w2 = ov_vis.iter().find(|e| e.id == w2).expect("outgoing ov w2");
-        let ov_w1 = ov_vis.iter().find(|e| e.id == w1).expect("incoming ov w1");
-        assert!(ov_w2.outgoing && ov_w2.in_overview);
+        let ov_w2 = ov_vis.iter().find(|e| e.id == w2).expect("global ov w2");
+        let ov_w1 = ov_vis.iter().find(|e| e.id == w1).expect("global ov w1");
+        assert!(!ov_w2.outgoing && ov_w2.in_overview);
         assert!(!ov_w1.outgoing && ov_w1.in_overview);
-
-        // Pointer over outgoing `w2`'s live visual card center must NOT hit `w2`!
-        let ov_w2_vis_w = ov_w2.pose.rect.width * ov_w2.pose.scale;
-        let ov_w2_vis_h = ov_w2.pose.rect.height * ov_w2.pose.scale;
-        let ov_w2_cx = ov_w2.pose.rect.x
-            + (ov_w2.pose.rect.width - ov_w2_vis_w) * ov_w2.pose.anchor.x
-            + ov_w2_vis_w * 0.5;
-        let ov_w2_cy = ov_w2.pose.rect.y
-            + (ov_w2.pose.rect.height - ov_w2_vis_h) * ov_w2.pose.anchor.y
-            + ov_w2_vis_h * 0.5;
-        assert_ne!(
-            state.overview_window_at(ov_w2_cx, ov_w2_cy),
-            Some(w2),
-            "outgoing workspace card must never be hit-testable in overview_window_at"
+        assert!(
+            state.reconciler.overview_scroll_offset().1 < scroll_y_ws2,
+            "jumping up to WS 1 must glide overview_scroll_y upward"
         );
 
-        // Settle overview on WS 1, then cancel overview back to origin WS 2 -> mixed `in_overview`!
+        // Settle overview scroll on WS 1, then confirm w1 (WS 1) from origin WS 2 -> workspace slide!
         for _ in 0..120 {
             let _ = state
                 .reconciler
                 .reconcile_with_animations(&state.core, 1.0 / 60.0, true);
         }
         state.dispatch(Action::CloseOverview {
-            mode: kylver_core::CloseOverviewMode::Cancel,
+            mode: kylver_core::CloseOverviewMode::Confirm,
         });
         assert!(!state.core.is_overview_active());
-        assert_eq!(state.core.active_workspace(), 2);
+        assert_eq!(state.core.active_workspace(), 1);
         assert!(state.reconciler.is_workspace_sliding());
-        let cancel_vis = state.reconciler.visible_windows(&state.core);
-        let cancel_w1 = cancel_vis
-            .iter()
-            .find(|e| e.id == w1)
-            .expect("outgoing overview w1");
-        let cancel_w2 = cancel_vis
+        let confirm_vis = state.reconciler.visible_windows(&state.core);
+        let confirm_w2 = confirm_vis
             .iter()
             .find(|e| e.id == w2)
-            .expect("incoming desktop w2");
-        assert!(cancel_w1.outgoing && cancel_w1.in_overview);
-        assert!(!cancel_w2.outgoing && !cancel_w2.in_overview);
+            .expect("outgoing overview w2");
+        let confirm_w1 = confirm_vis
+            .iter()
+            .find(|e| e.id == w1)
+            .expect("incoming desktop w1");
+        assert!(confirm_w2.outgoing && confirm_w2.in_overview);
+        assert!(!confirm_w1.outgoing && !confirm_w1.in_overview);
         for _ in 0..120 {
             let _ = state
                 .reconciler
                 .reconcile_with_animations(&state.core, 1.0 / 60.0, true);
         }
+        // Return to WS 2 for subsequent reduced-motion check.
+        state.dispatch(Action::SwitchWorkspace(2));
 
         // 3. Theme hot-reload updates `workspace_slide_gap` and reduced-motion snaps immediately.
         std::fs::write(

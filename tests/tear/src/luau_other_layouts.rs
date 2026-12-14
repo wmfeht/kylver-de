@@ -763,24 +763,14 @@ impl Test for LuauOtherLayoutsTest {
             }
         }
 
-        // 5. Overview invariants
+        // 5. Overview invariants (global multi-workspace + Stash)
         if state.overview().active {
             let ov = state.overview();
-            let ws_ids: BTreeSet<WindowId> = state
-                .window_order()
-                .iter()
-                .copied()
-                .filter(|&id| {
-                    state
-                        .window(id)
-                        .is_some_and(|w| w.workspace == ov.workspace)
-                })
-                .collect();
             for &id in &ov.items {
-                if !ws_ids.contains(&id) {
+                if state.window(id).is_none() {
                     return Err(Failure::assert(
-                        "overview-items-on-workspace",
-                        format!("overview item {id:?} not on workspace {}", ov.workspace),
+                        "overview-items-exist",
+                        format!("overview item {id:?} missing from state"),
                     ));
                 }
             }

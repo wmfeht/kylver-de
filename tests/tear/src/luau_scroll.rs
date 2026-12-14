@@ -771,20 +771,14 @@ impl Test for LuauScrollTest {
             }
         }
 
-        // 4. Overview consistency.
+        // 4. Overview consistency (global multi-workspace overview).
         let ov = s.overview();
         if ov.active {
             for &oid in &ov.items {
-                if s.window(oid)
-                    .is_none_or(|w| w.workspace != s.active_workspace())
-                {
+                if s.window(oid).is_none() {
                     return Err(Failure::assert(
                         "overview-item-valid",
-                        format!(
-                            "overview item {:?} not on active ws {}",
-                            oid,
-                            s.active_workspace()
-                        ),
+                        format!("overview item {:?} does not exist in state", oid),
                     ));
                 }
             }
