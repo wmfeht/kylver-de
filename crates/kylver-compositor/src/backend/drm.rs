@@ -3888,7 +3888,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         .map(|slot| slot.output_id)
                         .collect();
 
-                    if !ready_output_ids.is_empty() {
+                    let rendered_any_output = !ready_output_ids.is_empty();
+                    if rendered_any_output {
                         prepare_drm_render_tick(&mut rt);
                         for output_id in ready_output_ids {
                             render_drm_output_frame(&mut rt, output_id);
@@ -3915,6 +3916,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     // Drain any remaining capture work bypassed by Direct Scanout, `RetryLater`,
                     // or multi-output VBlank skew (O(1) no-op when composited slots already
                     // fulfilled all due captures).
+                    let mut ran_post_render_captures = false;
                     if rt.state.capture.has_work_due()
                         || rt.state.has_due_image_copy_captures()
                         || rt.scene.capture_readback.in_flight_count() > 0
@@ -3930,14 +3932,26 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             !any_hw_cursor_active,
                         );
                         rt.wgpu_maintenance.mark_dirty();
+                        ran_post_render_captures = true;
                     }
-                }
 
-                // Signal explicit-sync release points for inactive-workspace commits AFTER any
-                // offscreen toplevel captures have sampled the committed buffer so captured Vulkan
-                // clients neither race with capture nor stall on `vkAcquireNextImageKHR`.
-                if rt.state.take_inactive_sync_commit() {
-                    signal_inactive_workspace_explicit_sync_points(&rt.state);
+                    // Signal explicit-sync release points for inactive-workspace commits strictly
+                    // AFTER composited renders and offscreen toplevel captures have sampled any
+                    // committed buffers so captured Vulkan clients neither race with capture nor
+                    // stall on `vkAcquireNextImageKHR`.
+                    let had_inactive_sync_commit = rt.state.take_inactive_sync_commit();
+                    if rendered_any_output || ran_post_render_captures || had_inactive_sync_commit {
+                        signal_inactive_workspace_explicit_sync_points(&rt.state, true);
+                    }
+                } else if rt.state.has_inactive_sync_commit() {
+                    // While all outputs are awaiting VBlank, offscreen capture has not run yet:
+                    // signal only uncaptured inactive windows now and preserve
+                    // `inactive_sync_commit` when a toplevel capture is active so captured
+                    // off-workspace windows are signaled strictly after `process_wgpu_captures`.
+                    if !rt.state.has_active_toplevel_captures() {
+                        let _ = rt.state.take_inactive_sync_commit();
+                    }
+                    signal_inactive_workspace_explicit_sync_points(&rt.state, false);
                 }
 
                 // Pace empty-damage visible (and actively captured off-workspace) Wayland client
@@ -3984,7 +3998,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     && rt.last_inactive_frame_cb.elapsed()
                         >= INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL
                 {
-                    signal_inactive_workspace_explicit_sync_points(&rt.state);
+                    signal_inactive_workspace_explicit_sync_points(&rt.state, false);
                     rt.state.send_inactive_frame_callbacks();
                     rt.last_inactive_frame_cb = Instant::now();
                 }
@@ -6412,7 +6426,6 @@ fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
     // reclaimed immediately on the same tick.
     let _ = drain_drm_evictions(rt);
     let _ = maintain_drm_wgpu_and_sync(rt);
-    signal_inactive_workspace_explicit_sync_points(&rt.state);
     sync_all_hw_cursors(rt);
 }
 
@@ -7888,14 +7901,23 @@ fn collect_sync_points_from_roots(
     sync_points
 }
 
-/// Immediately drains and signals explicit-sync release points committed by windows on inactive
-/// workspaces across all outputs (which are not composited this frame but still receive
-/// `wl_surface.frame` callbacks and present Vulkan swapchain images), preventing off-screen
-/// Vulkan/GPUI clients from stalling or timing out on `vkAcquireNextImageKHR`.
-fn signal_inactive_workspace_explicit_sync_points(state: &KylverState) {
+/// Collects root surfaces (and popups) for inactive-workspace windows whose explicit-sync
+/// release points should be signaled.
+///
+/// When `include_actively_captured` is `false`, actively captured off-workspace windows are
+/// skipped so their release timeline points remain unsignaled until offscreen capture has sampled
+/// their committed buffers.
+fn collect_inactive_workspace_explicit_sync_roots(
+    state: &KylverState,
+    include_actively_captured: bool,
+) -> Vec<WlSurface> {
     let mut inactive_roots: Vec<WlSurface> = Vec::new();
     for (&win_id, managed) in &state.windows {
-        if state.is_window_visible(win_id) {
+        if include_actively_captured {
+            if state.is_window_visible(win_id) {
+                continue;
+            }
+        } else if state.should_pace_window_actively(win_id) {
             continue;
         }
         if let Some(surface) = managed.wl_surface() {
@@ -7907,6 +7929,19 @@ fn signal_inactive_workspace_explicit_sync_points(state: &KylverState) {
             }
         }
     }
+    inactive_roots
+}
+
+/// Immediately drains and signals explicit-sync release points committed by windows on inactive
+/// workspaces across all outputs (which are not composited this frame but still receive
+/// `wl_surface.frame` callbacks and present Vulkan swapchain images), preventing off-screen
+/// Vulkan/GPUI clients from stalling or timing out on `vkAcquireNextImageKHR`.
+fn signal_inactive_workspace_explicit_sync_points(
+    state: &KylverState,
+    include_actively_captured: bool,
+) {
+    let inactive_roots =
+        collect_inactive_workspace_explicit_sync_roots(state, include_actively_captured);
     signal_surface_tree_explicit_sync_points(&inactive_roots);
 }
 
@@ -14379,6 +14414,486 @@ mod tests {
             &state, out1
         ));
         assert!(state.has_inactive_pending_frame_callbacks());
+    }
+
+    #[test]
+    fn drm_inactive_explicit_sync_roots_filter_captured_vs_uncaptured_windows() {
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use kylver_core::{Action, Size};
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use smithay::reexports::wayland_protocols::{
+            ext::{
+                foreign_toplevel_list::v1::client::{
+                    ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
+                    ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
+                },
+                image_capture_source::v1::client::{
+                    ext_foreign_toplevel_image_capture_source_manager_v1::{
+                        self, ExtForeignToplevelImageCaptureSourceManagerV1,
+                    },
+                    ext_image_capture_source_v1,
+                },
+                image_copy_capture::v1::client::{
+                    ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
+                    ext_image_copy_capture_session_v1,
+                },
+            },
+            xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+        };
+        use smithay::reexports::wayland_server::{Display, Resource as _};
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{
+                wl_buffer, wl_compositor, wl_registry,
+                wl_shm::{self, Format as ShmFormat},
+                wl_shm_pool, wl_surface,
+            },
+        };
+
+        use super::collect_inactive_workspace_explicit_sync_roots;
+        use crate::state::{ClientState, KylverState};
+
+        #[derive(Default)]
+        struct SyncFilterClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            shm: Option<wl_shm::WlShm>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            foreign_list: Option<ExtForeignToplevelListV1>,
+            toplevel_source_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
+            copy_mgr: Option<ExtImageCopyCaptureManagerV1>,
+            handles: Vec<(Option<ExtForeignToplevelHandleV1>, String)>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for SyncFilterClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "wl_shm" => {
+                            state.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "ext_foreign_toplevel_list_v1" => {
+                            state.foreign_list = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                            state.toplevel_source_mgr =
+                                Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        "ext_image_copy_capture_manager_v1" => {
+                            state.copy_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<wl_compositor::WlCompositor, ()> for SyncFilterClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_compositor::WlCompositor,
+                _: wl_compositor::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_surface::WlSurface, ()> for SyncFilterClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_surface::WlSurface,
+                _: wl_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm::WlShm, ()> for SyncFilterClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm::WlShm,
+                _: wl_shm::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_shm_pool::WlShmPool, ()> for SyncFilterClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_shm_pool::WlShmPool,
+                _: wl_shm_pool::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<wl_buffer::WlBuffer, ()> for SyncFilterClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_buffer::WlBuffer,
+                _: wl_buffer::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<xdg_wm_base::XdgWmBase, ()> for SyncFilterClient {
+            fn event(
+                _: &mut Self,
+                wm: &xdg_wm_base::XdgWmBase,
+                ev: xdg_wm_base::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_wm_base::Event::Ping { serial } = ev {
+                    wm.pong(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for SyncFilterClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<xdg_toplevel::XdgToplevel, ()> for SyncFilterClient {
+            fn event(
+                _: &mut Self,
+                _: &xdg_toplevel::XdgToplevel,
+                _: xdg_toplevel::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtForeignToplevelListV1, ()> for SyncFilterClient {
+            fn event(
+                state: &mut Self,
+                _: &ExtForeignToplevelListV1,
+                ev: ext_foreign_toplevel_list_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = ev {
+                    state.handles.push((Some(toplevel), String::new()));
+                }
+            }
+
+            wayland_client::event_created_child!(SyncFilterClient, ExtForeignToplevelListV1, [
+                ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+            ]);
+        }
+        impl Dispatch<ExtForeignToplevelHandleV1, ()> for SyncFilterClient {
+            fn event(
+                state: &mut Self,
+                proxy: &ExtForeignToplevelHandleV1,
+                ev: ext_foreign_toplevel_handle_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ext_foreign_toplevel_handle_v1::Event::Title { title } = ev
+                    && let Some(entry) = state
+                        .handles
+                        .iter_mut()
+                        .find(|(h, _)| h.as_ref() == Some(proxy))
+                {
+                    entry.1 = title;
+                }
+            }
+        }
+        impl Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for SyncFilterClient {
+            fn event(
+                _: &mut Self,
+                _: &ExtForeignToplevelImageCaptureSourceManagerV1,
+                _: ext_foreign_toplevel_image_capture_source_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ext_image_capture_source_v1::ExtImageCaptureSourceV1, ()> for SyncFilterClient {
+            fn event(
+                _: &mut Self,
+                _: &ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+                _: ext_image_capture_source_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for SyncFilterClient {
+            fn event(
+                _: &mut Self,
+                _: &ExtImageCopyCaptureManagerV1,
+                _: ext_image_copy_capture_manager_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, ()>
+            for SyncFilterClient
+        {
+            fn event(
+                _: &mut Self,
+                _: &ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+                _: ext_image_copy_capture_session_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-drm-sync-filter-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<SyncFilterClient>,
+                    cstate: &mut SyncFilterClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cstate);
+            }
+        };
+
+        let (app_srv, app_cli) = UnixStream::pair().expect("socketpair");
+        let _app_client = display
+            .handle()
+            .insert_client(app_srv, Arc::new(ClientState::default()))
+            .expect("insert app");
+        let app_conn = Connection::from_socket(app_cli).expect("app conn");
+        let mut app_eq = app_conn.new_event_queue::<SyncFilterClient>();
+        let app_qh = app_eq.handle();
+        let _app_reg = app_conn.display().get_registry(&app_qh, ());
+        let mut app_state = SyncFilterClient::default();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+
+        let comp = app_state.compositor.clone().expect("comp");
+        let shm = app_state.shm.clone().expect("shm");
+        let wm = app_state.wm_base.clone().expect("wm");
+        let memfd = memfd_create(c"kylver-drm-sync-filter", MemfdFlags::CLOEXEC).expect("memfd");
+        let file = std::fs::File::from(memfd);
+        file.set_len(64 * 64 * 4).expect("set_len");
+        let pool = shm.create_pool(file.as_fd(), 64 * 64 * 4, &app_qh, ());
+        let buf = pool.create_buffer(0, 64, 64, 64 * 4, ShmFormat::Argb8888, &app_qh, ());
+
+        let surf_a = comp.create_surface(&app_qh, ());
+        let xdg_a = wm.get_xdg_surface(&surf_a, &app_qh, ());
+        let tl_a = xdg_a.get_toplevel(&app_qh, ());
+        tl_a.set_title("sync-captured".to_owned());
+        surf_a.attach(Some(&buf), 0, 0);
+        surf_a.damage_buffer(0, 0, 64, 64);
+        surf_a.commit();
+
+        let surf_b = comp.create_surface(&app_qh, ());
+        let xdg_b = wm.get_xdg_surface(&surf_b, &app_qh, ());
+        let tl_b = xdg_b.get_toplevel(&app_qh, ());
+        tl_b.set_title("sync-uncaptured".to_owned());
+        surf_b.attach(Some(&buf), 0, 0);
+        surf_b.damage_buffer(0, 0, 64, 64);
+        surf_b.commit();
+        pump(
+            &mut display,
+            &mut state,
+            &app_conn,
+            &mut app_eq,
+            &mut app_state,
+        );
+
+        let win_a = *state
+            .windows
+            .keys()
+            .find(|&&id| {
+                state
+                    .core
+                    .window(id)
+                    .is_some_and(|w| w.title == "sync-captured")
+            })
+            .expect("win_a");
+        let win_b = *state
+            .windows
+            .keys()
+            .find(|&&id| {
+                state
+                    .core
+                    .window(id)
+                    .is_some_and(|w| w.title == "sync-uncaptured")
+            })
+            .expect("win_b");
+        let wl_a_id = state.windows[&win_a].wl_surface().expect("wl_a").id();
+        let wl_b_id = state.windows[&win_b].wl_surface().expect("wl_b").id();
+
+        state.dispatch(Action::SwitchWorkspace(2));
+        let _ = state
+            .reconciler
+            .reconcile_with_animations(&state.core, 1.0, false);
+
+        // Before capture: both filters include both inactive-workspace windows.
+        let uncaptured_before: Vec<_> =
+            collect_inactive_workspace_explicit_sync_roots(&state, false)
+                .into_iter()
+                .map(|s| s.id())
+                .collect();
+        assert!(uncaptured_before.contains(&wl_a_id));
+        assert!(uncaptured_before.contains(&wl_b_id));
+
+        // Start toplevel capture on win_a.
+        let (cap_srv, cap_cli) = UnixStream::pair().expect("socketpair");
+        let _cap_client = display
+            .handle()
+            .insert_client(cap_srv, Arc::new(ClientState::default()))
+            .expect("insert cap");
+        let cap_conn = Connection::from_socket(cap_cli).expect("cap conn");
+        let mut cap_eq = cap_conn.new_event_queue::<SyncFilterClient>();
+        let cap_qh = cap_eq.handle();
+        let _cap_reg = cap_conn.display().get_registry(&cap_qh, ());
+        let mut cap_state = SyncFilterClient::default();
+        pump(
+            &mut display,
+            &mut state,
+            &cap_conn,
+            &mut cap_eq,
+            &mut cap_state,
+        );
+
+        let handle_a = cap_state
+            .handles
+            .iter()
+            .find(|(_, title)| title == "sync-captured")
+            .and_then(|(h, _)| h.clone())
+            .expect("handle_a");
+        let src_a = cap_state
+            .toplevel_source_mgr
+            .clone()
+            .expect("src_mgr")
+            .create_source(&handle_a, &cap_qh, ());
+        let sess_a = cap_state
+            .copy_mgr
+            .clone()
+            .expect("copy_mgr")
+            .create_session(
+                &src_a,
+                ext_image_copy_capture_manager_v1::Options::empty(),
+                &cap_qh,
+                (),
+            );
+        pump(
+            &mut display,
+            &mut state,
+            &cap_conn,
+            &mut cap_eq,
+            &mut cap_state,
+        );
+
+        // Pre-capture / throttled filter (`include_actively_captured = false`) must skip win_a
+        // and only include uncaptured win_b; post-capture filter (`true`) includes both.
+        let uncaptured_only: Vec<_> = collect_inactive_workspace_explicit_sync_roots(&state, false)
+            .into_iter()
+            .map(|s| s.id())
+            .collect();
+        assert!(
+            !uncaptured_only.contains(&wl_a_id),
+            "uncaptured-only explicit-sync filter must not drain actively captured off-workspace window"
+        );
+        assert!(uncaptured_only.contains(&wl_b_id));
+
+        let all_inactive: Vec<_> = collect_inactive_workspace_explicit_sync_roots(&state, true)
+            .into_iter()
+            .map(|s| s.id())
+            .collect();
+        assert!(all_inactive.contains(&wl_a_id));
+        assert!(all_inactive.contains(&wl_b_id));
+
+        // Locking suppresses active capture, so both windows return to the uncaptured filter.
+        state.dispatch(Action::LockSession);
+        let uncaptured_locked: Vec<_> =
+            collect_inactive_workspace_explicit_sync_roots(&state, false)
+                .into_iter()
+                .map(|s| s.id())
+                .collect();
+        assert!(uncaptured_locked.contains(&wl_a_id));
+        assert!(uncaptured_locked.contains(&wl_b_id));
+        state.dispatch(Action::SessionUnlocked);
+
+        // Destroying the capture session immediately restores win_a into the uncaptured filter.
+        sess_a.destroy();
+        pump(
+            &mut display,
+            &mut state,
+            &cap_conn,
+            &mut cap_eq,
+            &mut cap_state,
+        );
+        let uncaptured_after: Vec<_> =
+            collect_inactive_workspace_explicit_sync_roots(&state, false)
+                .into_iter()
+                .map(|s| s.id())
+                .collect();
+        assert!(uncaptured_after.contains(&wl_a_id));
+        assert!(uncaptured_after.contains(&wl_b_id));
     }
 
     fn mode_cand(

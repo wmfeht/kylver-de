@@ -3470,6 +3470,13 @@ impl KylverState {
         std::mem::replace(&mut self.needs_redraw, false)
     }
 
+    /// Returns `true` if an inactive-workspace surface has a pending explicit-sync commit waiting
+    /// to be signaled.
+    #[must_use]
+    pub const fn has_inactive_sync_commit(&self) -> bool {
+        self.inactive_sync_commit
+    }
+
     /// Consumes the pending inactive-workspace explicit-sync commit flag.
     #[must_use]
     pub fn take_inactive_sync_commit(&mut self) -> bool {
