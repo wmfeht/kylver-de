@@ -251,13 +251,17 @@ impl LockerSupervisorTracker {
     /// continuously for at least [`LockerSupervisorPolicy::healthy_reset_window`].
     ///
     /// Also tracks how long a running supervised locker child has remained locked without
-    /// committing valid lock surfaces (`!is_lock_secure`) so wedged lockers can be recovered.
+    /// committing valid lock surfaces (`!is_lock_secure`) when `watchdog_eligible` is `true`
+    /// (at least one active independent output exists and the supervised child owns or has yet to
+    /// acquire the lock), clearing the timer immediately otherwise so output hot-unplug or
+    /// third-party lock handoff never triggers a zero-duration busy loop or premature kill.
     pub fn sync_healthy_lock_state(
         &mut self,
         phase: SessionLockPhase,
         has_live_lock_client: bool,
         is_lock_secure: bool,
         has_running_child: bool,
+        watchdog_eligible: bool,
         now: Instant,
     ) {
         if self.shutting_down {
@@ -272,7 +276,7 @@ impl LockerSupervisorTracker {
             }
             return;
         }
-        if has_running_child && !is_lock_secure {
+        if has_running_child && !is_lock_secure && watchdog_eligible {
             let _ = self.unsecure_since.get_or_insert(now);
         } else {
             self.unsecure_since = None;
@@ -565,19 +569,21 @@ impl LockerSupervisor {
             return self.tracker.note_clean_exit();
         }
 
+        let has_active_outputs = state.outputs.iter().any(|out| out.is_independent());
+        let child_owns_or_no_lock = active_lock_client_pid.is_none()
+            || active_lock_client_pid == self.child.as_ref().map(Child::id);
+        let watchdog_eligible = has_active_outputs && child_owns_or_no_lock;
+
         self.tracker.sync_healthy_lock_state(
             phase,
             has_live_lock_client,
             is_lock_secure,
             self.child.is_some(),
+            watchdog_eligible,
             now,
         );
 
-        let has_active_outputs = state.outputs.iter().any(|out| out.is_independent());
-        let child_owns_or_no_lock = active_lock_client_pid.is_none()
-            || active_lock_client_pid == self.child.as_ref().map(Child::id);
-        if has_active_outputs
-            && child_owns_or_no_lock
+        if watchdog_eligible
             && self
                 .tracker
                 .is_running_child_unhealthy(self.child.is_some(), is_lock_secure, now)
@@ -615,11 +621,14 @@ impl LockerSupervisor {
                         let pid = child.id();
                         self.child = Some(child);
                         let outcome = self.tracker.note_spawned(pid);
+                        let spawned_child_owns_or_no_lock =
+                            active_lock_client_pid.is_none() || active_lock_client_pid == Some(pid);
                         self.tracker.sync_healthy_lock_state(
                             phase,
                             has_live_lock_client,
                             is_lock_secure,
                             true,
+                            has_active_outputs && spawned_child_owns_or_no_lock,
                             now,
                         );
                         state.needs_redraw = true;
@@ -864,13 +873,14 @@ mod tests {
         }
 
         // Confirmed lock before surface commit (`is_lock_secure == false`) must NOT reset backoff.
-        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, now);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, true, now);
         assert_eq!(tracker.consecutive_failures(), 6);
 
         // Lock-secure for less than `healthy_reset_window` (5 s) must NOT reset backoff yet.
-        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, now);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, true, now);
         tracker.sync_healthy_lock_state(
             SessionLockPhase::Locked,
+            true,
             true,
             true,
             true,
@@ -880,7 +890,7 @@ mod tests {
 
         // Sustained lock-secure for >= `healthy_reset_window` resets consecutive failures to 0.
         now += tracker.policy().healthy_reset_window;
-        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, now);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, true, now);
         assert_eq!(tracker.consecutive_failures(), 0);
         // Subsequent crash restarts backoff from attempt 1 (200 ms).
         assert_eq!(
@@ -892,7 +902,7 @@ mod tests {
         );
 
         // Unlock immediately resets backoff and clears BackoffPending.
-        tracker.sync_healthy_lock_state(SessionLockPhase::Unlocked, false, false, false, now);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Unlocked, false, false, false, true, now);
         assert_eq!(tracker.consecutive_failures(), 0);
         assert_eq!(tracker.status(), LockerSupervisorStatus::Idle);
         assert_eq!(tracker.next_deadline(now), None);
@@ -931,6 +941,7 @@ mod tests {
                 true,
                 false,
                 true,
+                true,
                 now + Duration::from_secs(10),
             );
             assert_eq!(
@@ -957,9 +968,9 @@ mod tests {
 
         let _ = tracker.note_spawned(7777);
         // Locker had been lock-secure for a full minute before being SIGKILLed.
-        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, t0);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, true, t0);
         let t_kill = t0 + Duration::from_secs(60);
-        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, t_kill);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, true, t_kill);
 
         // Child exits via SIGKILL before Wayland EOF is dispatched -> record_failure clears
         // `secure_since` and enters 200 ms BackoffPending.
@@ -974,7 +985,7 @@ mod tests {
         // Intermediate poll 10 ms later while Wayland EOF is still in flight (phase still Locked,
         // live client still appears present, no running child) must preserve BackoffPending!
         let t_mid = t_kill + Duration::from_millis(10);
-        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, false, t_mid);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, false, true, t_mid);
         assert_eq!(tracker.consecutive_failures(), 1);
         assert_eq!(
             tracker.status(),
@@ -1185,24 +1196,102 @@ mod tests {
         let t0 = Instant::now();
 
         let _ = tracker.note_spawned(8888);
-        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, t0);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, true, t0);
         assert!(!tracker.is_running_child_unhealthy(true, false, t0));
         assert_eq!(tracker.next_deadline(t0), Some(Duration::from_secs(10)));
 
         let t_mid = t0 + Duration::from_secs(9);
-        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, t_mid);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, true, t_mid);
         assert!(!tracker.is_running_child_unhealthy(true, false, t_mid));
         assert_eq!(tracker.next_deadline(t_mid), Some(Duration::from_secs(1)));
 
         let t_expired = t0 + Duration::from_secs(10);
-        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, t_expired);
+        tracker.sync_healthy_lock_state(
+            SessionLockPhase::Locked,
+            true,
+            false,
+            true,
+            true,
+            t_expired,
+        );
         assert!(tracker.is_running_child_unhealthy(true, false, t_expired));
         assert_eq!(tracker.next_deadline(t_expired), Some(Duration::ZERO));
 
         // Once lock becomes secure, unhealthy watchdog resets cleanly and produces no wakeups.
-        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, t_expired);
+        tracker.sync_healthy_lock_state(
+            SessionLockPhase::Locked,
+            true,
+            true,
+            true,
+            true,
+            t_expired,
+        );
         assert!(!tracker.is_running_child_unhealthy(true, true, t_expired));
         assert_eq!(tracker.next_deadline(t_expired), None);
+    }
+
+    #[test]
+    fn watchdog_disarms_on_zero_outputs_hot_unplug_and_external_lock_owner() {
+        let policy = LockerSupervisorPolicy {
+            unhealthy_commit_timeout: Duration::from_secs(10),
+            ..LockerSupervisorPolicy::default()
+        };
+        let mut tracker = LockerSupervisorTracker::new(policy);
+        let t0 = Instant::now();
+
+        let _ = tracker.note_spawned(9999);
+        // Simulate hot-unplug (0 active independent outputs => `watchdog_eligible = false`).
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, false, t0);
+        assert_eq!(
+            tracker.next_deadline(t0),
+            None,
+            "zero-output locked state must never schedule a busy-loop watchdog deadline"
+        );
+        assert!(!tracker.is_running_child_unhealthy(true, false, t0));
+
+        // Even well past the 10 s timeout with 0 active outputs, deadline stays None (no 100% CPU
+        // Duration::ZERO spin!) and child is not flagged unhealthy.
+        let t_unplugged = t0 + Duration::from_secs(30);
+        tracker.sync_healthy_lock_state(
+            SessionLockPhase::Locked,
+            true,
+            false,
+            true,
+            false,
+            t_unplugged,
+        );
+        assert_eq!(tracker.next_deadline(t_unplugged), None);
+        assert!(!tracker.is_running_child_unhealthy(true, false, t_unplugged));
+
+        // When a monitor is hot-plugged back in (`watchdog_eligible = true`), the locker gets a
+        // fresh full 10 s commit window instead of being killed immediately.
+        tracker.sync_healthy_lock_state(
+            SessionLockPhase::Locked,
+            true,
+            false,
+            true,
+            true,
+            t_unplugged,
+        );
+        assert!(!tracker.is_running_child_unhealthy(true, false, t_unplugged));
+        assert_eq!(
+            tracker.next_deadline(t_unplugged),
+            Some(Duration::from_secs(10))
+        );
+
+        // If an external lock client owns the lock (`watchdog_eligible = false`), any previously
+        // armed timer clears immediately and produces no wakeups.
+        let t_handoff = t_unplugged + Duration::from_secs(5);
+        tracker.sync_healthy_lock_state(
+            SessionLockPhase::Locked,
+            true,
+            false,
+            true,
+            false,
+            t_handoff,
+        );
+        assert_eq!(tracker.next_deadline(t_handoff), None);
+        assert!(!tracker.is_running_child_unhealthy(true, false, t_handoff));
     }
 
     #[test]

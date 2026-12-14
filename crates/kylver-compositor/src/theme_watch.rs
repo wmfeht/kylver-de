@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex, RwLock,
         mpsc::{self, Receiver},
     },
     time::SystemTime,
@@ -40,6 +40,12 @@ struct FileFingerprint {
     ino: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+struct MatchTargets {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
 struct WatcherInner {
     watcher: RecommendedWatcher,
     active_watches: BTreeMap<PathBuf, (u64, u64)>,
@@ -50,6 +56,7 @@ struct WatcherInner {
 /// hot-reloads, dynamically promoting ancestor fallback watches as missing directories appear.
 pub struct ThemeWatcher {
     inner: Mutex<WatcherInner>,
+    match_targets: Arc<RwLock<MatchTargets>>,
     rx: Receiver<WatchEvent>,
     norm_files: Vec<PathBuf>,
     norm_dirs: Vec<PathBuf>,
@@ -72,8 +79,8 @@ impl ThemeWatcher {
             .map(|p| normalize_target_path(p))
             .collect();
 
-        let cb_files = norm_files.clone();
-        let cb_dirs = norm_dirs.clone();
+        let match_targets = Arc::new(RwLock::new(build_match_targets(&norm_files, &norm_dirs)));
+        let cb_targets = Arc::clone(&match_targets);
         let (tx, rx) = mpsc::channel();
         let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
@@ -82,15 +89,21 @@ impl ThemeWatcher {
             if !is_actionable_event_kind(&event.kind) {
                 return;
             }
+            let targets = cb_targets
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut sent_topology = false;
             let mut sent_content = false;
             for path in event.paths {
                 let normalized = normalize_target_path(&path);
-                if !sent_topology && is_target_ancestor(&normalized, &cb_files, &cb_dirs) {
+                if !sent_topology && is_target_ancestor(&normalized, &targets.files, &targets.dirs)
+                {
                     let _ = tx.send(WatchEvent::TopologyChanged);
                     sent_topology = true;
                 }
-                if !sent_content && matches_theme_content(&normalized, &cb_files, &cb_dirs) {
+                if !sent_content
+                    && matches_theme_content(&normalized, &targets.files, &targets.dirs)
+                {
                     let _ = tx.send(WatchEvent::ContentChanged);
                     sent_content = true;
                 }
@@ -104,10 +117,11 @@ impl ThemeWatcher {
             active_watches: BTreeMap::new(),
             last_snapshot,
         };
-        sync_non_recursive_watches(&mut inner, &norm_files, &norm_dirs);
+        sync_non_recursive_watches(&mut inner, &match_targets, &norm_files, &norm_dirs);
 
         Ok(Self {
             inner: Mutex::new(inner),
+            match_targets,
             rx,
             norm_files,
             norm_dirs,
@@ -148,7 +162,12 @@ impl ThemeWatcher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if saw_topology {
-            sync_non_recursive_watches(&mut guard, &self.norm_files, &self.norm_dirs);
+            sync_non_recursive_watches(
+                &mut guard,
+                &self.match_targets,
+                &self.norm_files,
+                &self.norm_dirs,
+            );
             let next_snapshot = capture_target_snapshot(&self.norm_files, &self.norm_dirs);
             if next_snapshot != guard.last_snapshot {
                 saw_content = true;
@@ -175,17 +194,54 @@ impl ThemeWatcher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if saw_topology {
-            sync_non_recursive_watches(&mut guard, &self.norm_files, &self.norm_dirs);
+            sync_non_recursive_watches(
+                &mut guard,
+                &self.match_targets,
+                &self.norm_files,
+                &self.norm_dirs,
+            );
         }
         guard.last_snapshot = capture_target_snapshot(&self.norm_files, &self.norm_dirs);
     }
 }
 
+fn build_match_targets(norm_files: &[PathBuf], norm_dirs: &[PathBuf]) -> MatchTargets {
+    let mut files = norm_files.to_vec();
+    for file in norm_files {
+        if let (Some(parent), Some(name)) = (file.parent(), file.file_name())
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            let resolved = canon_parent.join(name);
+            if !files.contains(&resolved) {
+                files.push(resolved);
+            }
+        }
+    }
+
+    let mut dirs = norm_dirs.to_vec();
+    for dir in norm_dirs {
+        if let Ok(canon_dir) = std::fs::canonicalize(dir)
+            && canon_dir.is_dir()
+            && !dirs.contains(&canon_dir)
+        {
+            dirs.push(canon_dir);
+        }
+    }
+
+    MatchTargets { files, dirs }
+}
+
 fn sync_non_recursive_watches(
     inner: &mut WatcherInner,
+    match_targets: &RwLock<MatchTargets>,
     norm_files: &[PathBuf],
     norm_dirs: &[PathBuf],
 ) {
+    let next_targets = build_match_targets(norm_files, norm_dirs);
+    *match_targets
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = next_targets;
+
     let desired = desired_watch_dirs(norm_files, norm_dirs);
 
     let stale: Vec<PathBuf> = inner
@@ -234,26 +290,40 @@ fn sync_non_recursive_watches(
     }
 }
 
+fn insert_watch_dir(desired: &mut BTreeMap<PathBuf, (u64, u64)>, target: &Path) {
+    if let Some(dir) = nearest_existing_dir(target)
+        && let Some(id) = dir_identity(&dir)
+    {
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        desired.insert(canonical, id);
+    }
+}
+
+fn is_symlink_entry(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
 fn desired_watch_dirs(
     norm_files: &[PathBuf],
     norm_dirs: &[PathBuf],
 ) -> BTreeMap<PathBuf, (u64, u64)> {
     let mut desired = BTreeMap::new();
     for file in norm_files {
-        if let Some(parent) = file.parent()
-            && let Some(dir) = nearest_existing_dir(parent)
-            && let Some(id) = dir_identity(&dir)
-        {
-            let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
-            desired.insert(canonical, id);
+        if let Some(parent) = file.parent() {
+            insert_watch_dir(&mut desired, parent);
+            if is_symlink_entry(parent)
+                && let Some(grandparent) = parent.parent()
+            {
+                insert_watch_dir(&mut desired, grandparent);
+            }
         }
     }
     for dir_target in norm_dirs {
-        if let Some(dir) = nearest_existing_dir(dir_target)
-            && let Some(id) = dir_identity(&dir)
+        insert_watch_dir(&mut desired, dir_target);
+        if is_symlink_entry(dir_target)
+            && let Some(parent) = dir_target.parent()
         {
-            let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
-            desired.insert(canonical, id);
+            insert_watch_dir(&mut desired, parent);
         }
     }
     desired
@@ -600,5 +670,93 @@ mod tests {
         wait_for_change(&watcher, "layouts.toml");
         std::fs::write(&shell, "[compositor]\n").expect("edit shell");
         wait_for_change(&watcher, "shell.toml");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_themes_dir_triggers_hot_reload_and_stays_non_recursive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dotfiles = tmp.path().join("dotfiles");
+        let real_themes = dotfiles.join("themes");
+        let sibling_dotfiles = dotfiles.join("other-app").join("nested");
+        let cfg_kylver = tmp.path().join(".config").join("kylver");
+        std::fs::create_dir_all(&real_themes).expect("mkdir real themes");
+        std::fs::create_dir_all(&sibling_dotfiles).expect("mkdir sibling dotfiles");
+        std::fs::create_dir_all(&cfg_kylver).expect("mkdir cfg kylver");
+
+        let themes_symlink = cfg_kylver.join("themes");
+        std::os::unix::fs::symlink(&real_themes, &themes_symlink).expect("symlink themes/");
+
+        let watcher = ThemeWatcher::new(Vec::new(), vec![themes_symlink.clone()])
+            .expect("create watcher for symlinked themes/");
+
+        let canon_real = std::fs::canonicalize(&real_themes).expect("canon real themes");
+        let canon_cfg = std::fs::canonicalize(&cfg_kylver).expect("canon cfg kylver");
+        let roots = watcher.watched_roots();
+        assert!(
+            roots.contains(&canon_real),
+            "expected canonical symlink target in watched_roots, got {roots:?}"
+        );
+        assert!(
+            roots.contains(&canon_cfg),
+            "expected symlink parent dir in watched_roots, got {roots:?}"
+        );
+        assert_eq!(roots.len(), 2);
+
+        // Unrelated sibling under dotfiles must never trigger a reload.
+        std::fs::write(sibling_dotfiles.join("noise.toml"), "x = 1\n").expect("write noise");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !watcher.poll_changed(),
+            "unrelated sibling under dotfiles must not trigger reload"
+        );
+
+        // Writing a theme inside the canonical symlink target triggers hot-reload promptly!
+        let custom_theme = real_themes.join("kanagawa.toml");
+        std::fs::write(&custom_theme, "name = \"kanagawa\"\n").expect("write kanagawa.toml");
+        wait_for_change(&watcher, "symlinked themes/kanagawa.toml create");
+
+        // Editing through the symlink logical path also triggers hot-reload promptly!
+        std::fs::write(
+            themes_symlink.join("kanagawa.toml"),
+            "name = \"kanagawa-wave\"\n",
+        )
+        .expect("edit via symlink");
+        wait_for_change(&watcher, "symlinked themes/kanagawa.toml modify");
+    }
+
+    #[test]
+    fn deleted_watched_directory_demotes_to_ancestor_and_repromotes_on_recreation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let share_dir = tmp.path().join(".local").join("share");
+        let kylver_share = share_dir.join("kylver");
+        let themes_dir = kylver_share.join("themes");
+        std::fs::create_dir_all(&themes_dir).expect("mkdir themes");
+
+        let watcher = ThemeWatcher::new(Vec::new(), vec![themes_dir.clone()])
+            .expect("create watcher on existing themes dir");
+        let canon_share = std::fs::canonicalize(&share_dir).expect("canon share");
+        let canon_themes = std::fs::canonicalize(&themes_dir).expect("canon themes");
+        assert_eq!(watcher.watched_roots(), vec![canon_themes.clone()]);
+
+        // Remove the watched directory tree -> watcher must demote cleanly back to `~/.local/share`.
+        std::fs::remove_dir_all(&kylver_share).expect("rm -rf kylver");
+        let demote_deadline = Instant::now() + Duration::from_secs(2);
+        while watcher.watched_roots() != vec![canon_share.clone()] {
+            let _ = watcher.poll_changed();
+            assert!(
+                Instant::now() < demote_deadline,
+                "timed out demoting watch to ancestor after directory deletion; roots={:?}",
+                watcher.watched_roots()
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Recreate `kylver/themes/` + write `reborn.toml` -> watcher must re-promote and reload!
+        std::fs::create_dir_all(&themes_dir).expect("recreate themes");
+        std::fs::write(themes_dir.join("reborn.toml"), "name = \"reborn\"\n")
+            .expect("write reborn.toml");
+        wait_for_change(&watcher, "recreated themes/reborn.toml");
+        assert_eq!(watcher.watched_roots(), vec![canon_themes]);
     }
 }

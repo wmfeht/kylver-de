@@ -3155,3 +3155,97 @@ fn kylver_shell_locker_locks_4k_output_with_blurred_still_wallpaper_without_ring
     supervisor.shutdown(Duration::from_secs(2));
     assert!(supervisor.child_pid().is_none());
 }
+
+// ---------------------------------------------------------------------------
+// Test 10: Stalled Rune frame_done triggers automatic wl_shm fallback recovery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kylver_shell_locker_recovers_to_wl_shm_when_rune_frame_done_never_arrives() {
+    let shell_bin = resolve_or_build_shell_binary();
+    let tmp = TempDir::new().expect("tempdir");
+    let sock_name = format!("kylver-locker-ack-timeout-e2e-{}", std::process::id());
+    let sock_path = tmp.path().join(&sock_name);
+
+    let listener =
+        ListeningSocket::bind_absolute(sock_path).expect("bind Wayland listening socket");
+    let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+    // `track_renderer_buffers = true` suppresses automatic headless `frame_done` acknowledgements
+    // so we can deterministically simulate a stalled/rejected Rune commit whose `frame_done`
+    // never arrives.
+    let mut state = KylverState::new(
+        display.handle(),
+        sock_name.clone(),
+        Size::new(1280, 720),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+
+    let extra_env = vec![(
+        "XDG_RUNTIME_DIR".to_owned(),
+        tmp.path().to_string_lossy().into_owned(),
+    )];
+    let mut supervisor =
+        LockerSupervisor::with_defaults(Some(shell_bin)).with_extra_args(["--no-watchers"]);
+
+    state.dispatch(Action::LockSession);
+    let spawned = supervisor.poll(&mut state, &sock_name, &extra_env, Instant::now());
+    assert!(
+        matches!(spawned, LockerPollOutcome::Spawned { spawn_count: 1, .. }),
+        "expected initial Spawned outcome, got {spawned:?}"
+    );
+
+    let mut clients = Vec::new();
+    let mut saw_initial_rune_commit = false;
+    let mut recovered_to_shm = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        while let Some(stream) = listener.accept().expect("accept locker client") {
+            let client = display
+                .handle()
+                .insert_client(stream, Arc::new(ClientState::default()))
+                .expect("insert locker client");
+            clients.push(client);
+        }
+        display.dispatch_clients(&mut state).expect("dispatch");
+        let _ = state.poll_session_lock();
+        if state.core.is_locked() {
+            let _ = state.mark_all_outputs_locked_frame_presented();
+        }
+        // Intentionally DO NOT call `ack_headless_shell_frames()` or `flush_frame_dones()`!
+        let _ = supervisor.poll(&mut state, &sock_name, &extra_env, Instant::now());
+        display.flush_clients().expect("flush");
+
+        let has_rune_surface = state.rune_surfaces.surfaces().next().is_some();
+        if has_rune_surface
+            && state
+                .rune_surfaces
+                .surfaces()
+                .any(|rec| rec.pending_commit.is_some())
+        {
+            saw_initial_rune_commit = true;
+        }
+        if saw_initial_rune_commit && !has_rune_surface && state.is_session_lock_secure() {
+            recovered_to_shm = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        saw_initial_rune_commit,
+        "locker should initially attempt a kylver_rune_surface_v1 commit"
+    );
+    assert!(
+        recovered_to_shm,
+        "locker must recover from unacknowledged Rune frame_done by destroying kylver_rune_surface_v1 and committing a wl_shm lock buffer"
+    );
+    assert!(state.is_session_lock_secure());
+    assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locked);
+
+    supervisor.shutdown(Duration::from_secs(2));
+    assert!(supervisor.child_pid().is_none());
+}

@@ -2259,6 +2259,58 @@ struct OutputSlot {
     scale: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuneRecoveryTrigger {
+    /// `kylver_rune_surface_v1.frame_done` did not arrive within `frame_ack_timeout`.
+    FrameAckTimeout,
+    /// `CpuPanelRuntime::step_frame` failed synchronously inside `render_and_commit_surface`.
+    StepError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuneRecoveryAction {
+    /// Disable wallpaper and rebuild a compact v1 gradient-only Rune ring.
+    RetryGradientOnlyRune,
+    /// Destroy `kylver_rune_surface_v1` and switch the lock surface to `wl_shm` CPU fallback.
+    FallbackToWlShm,
+    /// No `wl_shm` is available after an async `FrameAckTimeout`; clear in-flight gate and retry once.
+    ResyncRuneOnce,
+    /// Already in gradient-only Rune mode with no `wl_shm` during a synchronous `StepError`;
+    /// clear in-flight state and stop without recursing into `render_and_commit_surface`.
+    AbortWithoutRecursing,
+}
+
+const fn plan_rune_recovery_action(
+    can_drop_wallpaper: bool,
+    has_shm: bool,
+    trigger: RuneRecoveryTrigger,
+) -> RuneRecoveryAction {
+    if can_drop_wallpaper {
+        RuneRecoveryAction::RetryGradientOnlyRune
+    } else if has_shm {
+        RuneRecoveryAction::FallbackToWlShm
+    } else {
+        match trigger {
+            RuneRecoveryTrigger::FrameAckTimeout => RuneRecoveryAction::ResyncRuneOnce,
+            RuneRecoveryTrigger::StepError => RuneRecoveryAction::AbortWithoutRecursing,
+        }
+    }
+}
+
+fn next_rune_ack_remaining(
+    in_flight_timestamps: impl IntoIterator<Item = Option<Instant>>,
+    now: Instant,
+    timeout: Duration,
+) -> Option<Duration> {
+    let mut min_remaining: Option<Duration> = None;
+    for since in in_flight_timestamps.into_iter().flatten() {
+        let elapsed = now.saturating_duration_since(since);
+        let rem = timeout.saturating_sub(elapsed);
+        min_remaining = Some(min_remaining.map_or(rem, |cur| cur.min(rem)));
+    }
+    min_remaining
+}
+
 enum LockSurfaceBackend {
     Rune {
         rune_surface: KylverRuneSurfaceV1,
@@ -2533,22 +2585,23 @@ impl WaylandLockState {
                         .collect();
 
                     for out_id in stalled {
-                        st.recover_stalled_rune_surface(out_id, &qh_ack);
+                        st.recover_stalled_rune_surface(
+                            out_id,
+                            &qh_ack,
+                            RuneRecoveryTrigger::FrameAckTimeout,
+                        );
                     }
 
-                    let mut min_remaining: Option<Duration> = None;
-                    let after = Instant::now();
-                    for slot in st.surfaces.values() {
-                        if let LockSurfaceBackend::Rune {
-                            in_flight_since: Some(since),
-                            ..
-                        } = &slot.backend
-                        {
-                            let elapsed = after.saturating_duration_since(*since);
-                            let rem = st.frame_ack_timeout.saturating_sub(elapsed);
-                            min_remaining = Some(min_remaining.map_or(rem, |cur| cur.min(rem)));
-                        }
-                    }
+                    let min_remaining = next_rune_ack_remaining(
+                        st.surfaces.values().map(|slot| match &slot.backend {
+                            LockSurfaceBackend::Rune {
+                                in_flight_since, ..
+                            } => *in_flight_since,
+                            LockSurfaceBackend::Shm { .. } => None,
+                        }),
+                        Instant::now(),
+                        st.frame_ack_timeout,
+                    );
 
                     if let Some(rem) = min_remaining {
                         TimeoutAction::ToDuration(rem.max(Duration::from_millis(10)))
@@ -2594,12 +2647,22 @@ impl WaylandLockState {
     }
 
     /// Recovers a lock surface whose `kylver_rune_surface_v1` ring/commit failed or timed out
-    /// waiting for `frame_done`, preventing a permanent black-screen deadlock:
+    /// waiting for `frame_done`, preventing a permanent black-screen deadlock while strictly
+    /// bounding synchronous re-entry:
     /// 1. First, if a wallpaper was active on the Rune surface, disable wallpaper and rebuild a
     ///    minimal v1 `CpuPanelRuntime` (no image region) so a compact gradient-only ring attaches.
-    /// 2. Otherwise, seamlessly switch the surface to `wl_shm` fallback (destroying
-    ///    `rune_surface`) and commit a CPU-rasterized lock frame immediately.
-    fn recover_stalled_rune_surface(&mut self, output_id: u32, qh: &QueueHandle<Self>) {
+    /// 2. Otherwise, if `wl_shm` is available, seamlessly switch the surface to `wl_shm` fallback
+    ///    (destroying `rune_surface`) and commit a CPU-rasterized lock frame immediately.
+    /// 3. If `wl_shm` is unavailable: on asynchronous [`RuneRecoveryTrigger::FrameAckTimeout`],
+    ///    unblock the in-flight gate and retry once; on synchronous
+    ///    [`RuneRecoveryTrigger::StepError`], log and return without recursing into
+    ///    `render_and_commit_surface` so persistent step errors cannot overflow the stack.
+    fn recover_stalled_rune_surface(
+        &mut self,
+        output_id: u32,
+        qh: &QueueHandle<Self>,
+        trigger: RuneRecoveryTrigger,
+    ) {
         let Some((width, height)) = self
             .surfaces
             .get(&output_id)
@@ -2618,6 +2681,7 @@ impl WaylandLockState {
             .primary_output_id()
             == Some(output_id);
 
+        let has_wallpaper = self.backdrop.is_loaded();
         let can_drop_wallpaper = self.surfaces.get(&output_id).is_some_and(|slot| {
             matches!(
                 &slot.backend,
@@ -2625,11 +2689,13 @@ impl WaylandLockState {
                     wallpaper_disabled: false,
                     runtime,
                     ..
-                } if runtime.ring_layout().image_region_bytes() > 0
+                } if runtime.ring_layout().image_region_bytes() > 0 || has_wallpaper
             )
         });
 
-        if can_drop_wallpaper {
+        let mut action = plan_rune_recovery_action(can_drop_wallpaper, self.shm.is_some(), trigger);
+
+        if action == RuneRecoveryAction::RetryGradientOnlyRune {
             match self.build_rune_runtime(output_id, out_name, width, height, scale, is_primary) {
                 Ok(fresh_runtime) => {
                     tracing::warn!(
@@ -2657,53 +2723,73 @@ impl WaylandLockState {
                     tracing::warn!(
                         output_id,
                         error = %err,
-                        "failed to allocate gradient-only Rune runtime during recovery; falling back to wl_shm"
+                        "failed to allocate gradient-only Rune runtime during recovery; advancing fallback stage"
                     );
+                    action = plan_rune_recovery_action(false, self.shm.is_some(), trigger);
                 }
             }
         }
 
-        if self.shm.is_some() {
-            tracing::warn!(
-                output_id,
-                width,
-                height,
-                "kylver_rune_surface_v1 lock surface did not acknowledge frame; falling back to wl_shm"
-            );
-            if let Some(slot) = self.surfaces.get_mut(&output_id) {
-                let prev = std::mem::replace(
-                    &mut slot.backend,
-                    LockSurfaceBackend::Shm {
-                        buffers: Vec::new(),
-                        retired_buffers: Vec::new(),
-                    },
+        match action {
+            RuneRecoveryAction::FallbackToWlShm => {
+                tracing::warn!(
+                    output_id,
+                    width,
+                    height,
+                    "kylver_rune_surface_v1 lock surface did not acknowledge frame; falling back to wl_shm"
                 );
-                if let LockSurfaceBackend::Rune { rune_surface, .. } = prev {
-                    rune_surface.destroy();
+                if let Some(slot) = self.surfaces.get_mut(&output_id) {
+                    let prev = std::mem::replace(
+                        &mut slot.backend,
+                        LockSurfaceBackend::Shm {
+                            buffers: Vec::new(),
+                            retired_buffers: Vec::new(),
+                        },
+                    );
+                    if let LockSurfaceBackend::Rune { rune_surface, .. } = prev {
+                        rune_surface.destroy();
+                    }
                 }
+                self.cancel_frame_ack_timer_if_idle();
+                self.render_and_commit_surface(output_id, qh);
             }
-            self.cancel_frame_ack_timer_if_idle();
-            self.render_and_commit_surface(output_id, qh);
-            return;
+            RuneRecoveryAction::ResyncRuneOnce => {
+                tracing::warn!(
+                    output_id,
+                    "kylver_rune_surface_v1 lock surface frame_done timed out and wl_shm is unavailable; retrying full resync"
+                );
+                if let Some(slot) = self.surfaces.get_mut(&output_id)
+                    && let LockSurfaceBackend::Rune {
+                        runtime,
+                        in_flight_since,
+                        ..
+                    } = &mut slot.backend
+                {
+                    runtime.on_frame_done(0, runtime.frame_seq());
+                    runtime.force_full_atlas_resync();
+                    *in_flight_since = None;
+                }
+                self.render_and_commit_surface(output_id, qh);
+            }
+            RuneRecoveryAction::AbortWithoutRecursing
+            | RuneRecoveryAction::RetryGradientOnlyRune => {
+                tracing::error!(
+                    output_id,
+                    "kylver_rune_surface_v1 step_frame failed in gradient-only mode and wl_shm is unavailable; halting synchronous retry"
+                );
+                if let Some(slot) = self.surfaces.get_mut(&output_id)
+                    && let LockSurfaceBackend::Rune {
+                        runtime,
+                        in_flight_since,
+                        ..
+                    } = &mut slot.backend
+                {
+                    runtime.on_frame_done(0, runtime.frame_seq());
+                    *in_flight_since = None;
+                }
+                self.cancel_frame_ack_timer_if_idle();
+            }
         }
-
-        // No `wl_shm` global is advertised; unblock the in-flight gate and force a resync retry.
-        tracing::warn!(
-            output_id,
-            "kylver_rune_surface_v1 lock surface frame_done timed out and wl_shm is unavailable; retrying full resync"
-        );
-        if let Some(slot) = self.surfaces.get_mut(&output_id)
-            && let LockSurfaceBackend::Rune {
-                runtime,
-                in_flight_since,
-                ..
-            } = &mut slot.backend
-        {
-            runtime.on_frame_done(0, runtime.frame_seq());
-            runtime.force_full_atlas_resync();
-            *in_flight_since = None;
-        }
-        self.render_and_commit_surface(output_id, qh);
     }
 
     fn arm_key_repeat(&mut self, key: u32, qh: &QueueHandle<Self>) {
@@ -3160,7 +3246,7 @@ impl WaylandLockState {
         }
 
         if step_failed {
-            self.recover_stalled_rune_surface(output_id, qh);
+            self.recover_stalled_rune_surface(output_id, qh, RuneRecoveryTrigger::StepError);
             return;
         }
 
@@ -4593,5 +4679,79 @@ mod tests {
         assert_eq!(loaded.width, 56);
         assert_eq!(loaded.height, 56);
         assert_eq!(loaded.rgba.len(), 56 * 56 * 4);
+    }
+
+    #[test]
+    fn rune_recovery_planner_progresses_cleanly_and_never_recurses_on_step_error_without_shm() {
+        // Builder configures custom frame ack timeout deterministically.
+        let custom_timeout = Duration::from_millis(150);
+        let locker = NativeSessionLocker::default().with_frame_ack_timeout(custom_timeout);
+        assert_eq!(locker.frame_ack_timeout, custom_timeout);
+
+        // Stage 1: wallpaper active -> drop wallpaper and retry compact gradient-only v1 Rune ring.
+        assert_eq!(
+            plan_rune_recovery_action(true, true, RuneRecoveryTrigger::FrameAckTimeout),
+            RuneRecoveryAction::RetryGradientOnlyRune
+        );
+        assert_eq!(
+            plan_rune_recovery_action(true, false, RuneRecoveryTrigger::StepError),
+            RuneRecoveryAction::RetryGradientOnlyRune
+        );
+
+        // Stage 2: already gradient-only (or no wallpaper) with wl_shm -> switch to wl_shm fallback.
+        assert_eq!(
+            plan_rune_recovery_action(false, true, RuneRecoveryTrigger::FrameAckTimeout),
+            RuneRecoveryAction::FallbackToWlShm
+        );
+        assert_eq!(
+            plan_rune_recovery_action(false, true, RuneRecoveryTrigger::StepError),
+            RuneRecoveryAction::FallbackToWlShm
+        );
+
+        // Stage 3 without wl_shm:
+        // - Async FrameAckTimeout retries once via resync.
+        // - Synchronous StepError MUST abort without recursing into render_and_commit_surface.
+        assert_eq!(
+            plan_rune_recovery_action(false, false, RuneRecoveryTrigger::FrameAckTimeout),
+            RuneRecoveryAction::ResyncRuneOnce
+        );
+        assert_eq!(
+            plan_rune_recovery_action(false, false, RuneRecoveryTrigger::StepError),
+            RuneRecoveryAction::AbortWithoutRecursing
+        );
+    }
+
+    #[test]
+    fn rune_ack_watchdog_ignores_idle_surfaces_and_tracks_earliest_in_flight_deadline() {
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(200);
+
+        // Idle surfaces (`in_flight_since == None`) must never arm or fire the ack timeout.
+        assert_eq!(next_rune_ack_remaining([None, None], t0, timeout), None);
+        assert_eq!(
+            next_rune_ack_remaining([None], t0 + Duration::from_secs(60), timeout),
+            None
+        );
+
+        // Single in-flight surface tracks remaining time accurately down to Duration::ZERO.
+        assert_eq!(
+            next_rune_ack_remaining([Some(t0), None], t0 + Duration::from_millis(50), timeout),
+            Some(Duration::from_millis(150))
+        );
+        assert_eq!(
+            next_rune_ack_remaining([Some(t0)], t0 + Duration::from_millis(250), timeout),
+            Some(Duration::ZERO)
+        );
+
+        // Multiple outputs return the shortest remaining deadline.
+        let t1 = t0 + Duration::from_millis(80);
+        assert_eq!(
+            next_rune_ack_remaining(
+                [Some(t1), Some(t0)],
+                t0 + Duration::from_millis(100),
+                timeout
+            ),
+            Some(Duration::from_millis(100))
+        );
     }
 }
