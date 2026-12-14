@@ -44,6 +44,9 @@ pub use instance::{
     FocusRequest, SOCKET_NAME, SingleInstanceServer, default_socket_path, try_focus_existing,
     try_focus_existing_at,
 };
+pub use pages::bar::{
+    ActiveBarWidgetDrag, BAR_DRAG_ACTIVATE_THRESHOLD_PX, BarDropTarget, BarWidgetDragState,
+};
 pub use schema_form::SchemaFormTarget;
 pub use state::{
     DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup,

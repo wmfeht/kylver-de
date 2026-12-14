@@ -39,6 +39,7 @@ use crate::host::{
     default_bar_layout,
 };
 use crate::pages;
+use crate::pages::bar::{ActiveBarWidgetDrag, BAR_DRAG_ACTIVATE_THRESHOLD_PX, BarWidgetDragState};
 use crate::watcher::ConfigChange;
 
 /// Duration in seconds before unconfirmed display configuration changes automatically revert.
@@ -530,6 +531,8 @@ pub struct SettingsState {
     pub display_revert_pending: Option<DisplayRevertPending>,
     /// Transient layout and drag state for the Displays arrangement canvas.
     pub display_canvas_state: MonitorCanvasState,
+    /// Transient layout geometry and active drag session for the Bar 5-zone widget builder.
+    pub bar_widget_drag: BarWidgetDragState,
     /// Selected XKB layout code staged in the Input page's layout-picker menu.
     pub selected_xkb_layout_add: Option<String>,
     /// Secured Wi-Fi SSID whose inline passphrase prompt is currently expanded.
@@ -768,6 +771,7 @@ impl SettingsState {
             display_draft_outputs,
             display_revert_pending: None,
             display_canvas_state: MonitorCanvasState::default(),
+            bar_widget_drag: BarWidgetDragState::default(),
             selected_xkb_layout_add: None,
             wifi_passphrase_target_ssid: None,
             wifi_passphrase_draft: String::new(),
@@ -821,6 +825,7 @@ impl SettingsState {
 
     /// Switches active page and dismisses open popovers, inline forms, and keybind recording.
     pub fn navigate_to(&mut self, page: SettingsPage) {
+        let page_changed = self.page != page;
         self.page = page;
         self.open_choice = None;
         self.recording_keybind = None;
@@ -831,6 +836,10 @@ impl SettingsState {
         self.bluetooth_remove_confirm_addr = None;
         self.display_canvas_state.dragging_name = None;
         self.display_canvas_state.drag_preview_logical = None;
+        self.bar_widget_drag.cancel();
+        if page_changed {
+            self.bar_widget_drag.clear_geometry();
+        }
         self.close_font_pickers();
         self.page_bar.release();
         self.theme_bar.release();
@@ -850,6 +859,11 @@ impl SettingsState {
             return;
         }
         self.window_active = active;
+        if !active {
+            self.bar_widget_drag.cancel();
+            self.display_canvas_state.dragging_name = None;
+            self.display_canvas_state.drag_preview_logical = None;
+        }
         self.rebuild_look();
     }
 
@@ -1055,6 +1069,7 @@ impl SettingsState {
     pub fn close(&mut self, tx: &mut Tx) {
         self.open_choice = None;
         self.recording_keybind = None;
+        self.bar_widget_drag.cancel();
         self.close_font_pickers();
         self.should_close = true;
         tx.quit();
@@ -1221,6 +1236,9 @@ impl SettingsState {
         }
 
         if ev.key == Key::Escape && !tx.key_repeat() {
+            if self.bar_widget_drag.cancel() {
+                return true;
+            }
             if self.font_picker_sans.close_open_popover(true, tx) {
                 return true;
             }
@@ -1504,6 +1522,7 @@ impl SettingsState {
 
     /// Removes `widget_id` from `zone` in `[bar.layout]`.
     pub fn remove_widget_from_zone(&mut self, zone: BarZone, widget_id: &str) -> bool {
+        self.bar_widget_drag.cancel();
         let mut layout = self.effective_bar_layout();
         if !layout.remove_from_zone(zone, widget_id) {
             return false;
@@ -1530,6 +1549,164 @@ impl SettingsState {
         }
         self.update_shell_config(|cfg| cfg.bar.layout = Some(layout));
         true
+    }
+
+    /// Moves `widget_id` to `target_zone` at insertion slot `target_slot` (clamped to bounds),
+    /// persisting the updated `[bar.layout]` to `shell.toml` and triggering a live bar reload.
+    ///
+    /// Returns `true` when the widget's zone or order changed, or `false` on a no-op / missing ID.
+    pub fn move_widget_to_zone_at(
+        &mut self,
+        widget_id: &str,
+        target_zone: BarZone,
+        target_slot: usize,
+    ) -> bool {
+        let mut layout = self.effective_bar_layout();
+        if !layout.move_to_zone_at(widget_id, target_zone, target_slot) {
+            return false;
+        }
+        self.update_shell_config(|cfg| cfg.bar.layout = Some(layout));
+        true
+    }
+
+    /// Starts a bar widget pointer drag session for `widget_id` originating at `(zone, index)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "drag press captures source identity, window coordinates, and preview width"
+    )]
+    pub fn begin_bar_widget_drag(
+        &mut self,
+        zone: BarZone,
+        index: usize,
+        widget_id: String,
+        widget_label: String,
+        start_window: [f32; 2],
+        grab_offset: [f32; 2],
+        ghost_width: f32,
+    ) {
+        self.open_choice = None;
+        self.close_font_pickers();
+        self.bar_widget_drag.active = Some(ActiveBarWidgetDrag {
+            widget_id,
+            widget_label,
+            source_zone: zone,
+            source_index: index,
+            start_window,
+            pointer_window: start_window,
+            grab_offset,
+            ghost_width,
+            dragging: false,
+            drop_target: None,
+        });
+    }
+
+    /// Updates an active bar widget drag session with the latest window-point `pointer_window`.
+    ///
+    /// Returns `true` when visual drag state changed (crossing the activation threshold, moving
+    /// the ghost overlay, or changing the resolved drop target).
+    pub fn update_bar_widget_drag(&mut self, pointer_window: [f32; 2]) -> bool {
+        let Some(active) = self.bar_widget_drag.active.as_ref() else {
+            return false;
+        };
+        let dx = pointer_window[0] - active.start_window[0];
+        let dy = pointer_window[1] - active.start_window[1];
+        let should_drag = active.dragging || dx.hypot(dy) >= BAR_DRAG_ACTIVATE_THRESHOLD_PX;
+        let next_target = if should_drag {
+            let layout = self.effective_bar_layout();
+            let needle = self.search_query.text.trim().to_ascii_lowercase();
+            self.bar_widget_drag
+                .resolve_drop_target(pointer_window, &layout, &needle)
+        } else {
+            None
+        };
+
+        let Some(active_mut) = self.bar_widget_drag.active.as_mut() else {
+            return false;
+        };
+        let changed = active_mut.dragging != should_drag
+            || active_mut.drop_target != next_target
+            || (should_drag
+                && ((active_mut.pointer_window[0] - pointer_window[0]).abs() > 0.25
+                    || (active_mut.pointer_window[1] - pointer_window[1]).abs() > 0.25));
+        if changed {
+            active_mut.dragging = should_drag;
+            active_mut.pointer_window = pointer_window;
+            active_mut.drop_target = next_target;
+        }
+        changed
+    }
+
+    /// Completes or cancels the active bar widget drag session on pointer release.
+    ///
+    /// Persists the reordered layout to `shell.toml` when `!cancelled`, dragging was active, and
+    /// `pointer_window` resolves to an effective drop slot. Always clears active drag state.
+    pub fn finish_bar_widget_drag(&mut self, pointer_window: [f32; 2], cancelled: bool) -> bool {
+        let Some(active) = self.bar_widget_drag.active.take() else {
+            return false;
+        };
+        if cancelled || !active.dragging {
+            return false;
+        }
+        let layout = self.effective_bar_layout();
+        let needle = self.search_query.text.trim().to_ascii_lowercase();
+        let resolved = if pointer_window[0].is_finite() && pointer_window[1].is_finite() {
+            self.bar_widget_drag
+                .resolve_drop_target(pointer_window, &layout, &needle)
+        } else {
+            active.drop_target
+        };
+        let Some(target) = resolved else {
+            return false;
+        };
+        self.move_widget_to_zone_at(&active.widget_id, target.zone, target.slot)
+    }
+
+    /// Cancels any active bar widget drag session without mutating `[bar.layout]`.
+    pub fn cancel_bar_widget_drag(&mut self) -> bool {
+        self.bar_widget_drag.cancel()
+    }
+
+    /// Records a bar zone card's measured layout rect and refreshes the active drag drop target
+    /// (returning `true` only if the active visual drop target changed).
+    pub fn record_bar_zone_rect(&mut self, zone: BarZone, rect: [f32; 4]) -> bool {
+        self.bar_widget_drag.record_zone_rect(zone, rect);
+        self.refresh_active_bar_drag_target()
+    }
+
+    /// Records a bar widget row's measured layout rect and refreshes the active drag drop target
+    /// (returning `true` only if the active visual drop target changed).
+    pub fn record_bar_widget_row_rect(
+        &mut self,
+        zone: BarZone,
+        widget_id: &str,
+        rect: [f32; 4],
+    ) -> bool {
+        self.bar_widget_drag.record_row_rect(zone, widget_id, rect);
+        self.refresh_active_bar_drag_target()
+    }
+
+    fn refresh_active_bar_drag_target(&mut self) -> bool {
+        let Some(pointer) = self
+            .bar_widget_drag
+            .active
+            .as_ref()
+            .filter(|a| a.dragging)
+            .map(|a| a.pointer_window)
+        else {
+            return false;
+        };
+        let layout = self.effective_bar_layout();
+        let needle = self.search_query.text.trim().to_ascii_lowercase();
+        let next_target = self
+            .bar_widget_drag
+            .resolve_drop_target(pointer, &layout, &needle);
+        if let Some(active) = self.bar_widget_drag.active.as_mut()
+            && active.drop_target != next_target
+        {
+            active.drop_target = next_target;
+            return true;
+        }
+        false
     }
 
     /// Updates `[launcher] layout`.
@@ -1938,6 +2115,7 @@ impl SettingsState {
     /// Resets defaults for `scope` (`Some("appearance" | "bar" | "launcher" | "notifications" |
     /// "keybinds")` or `None` for all).
     pub fn reset_defaults(&mut self, scope: Option<&str>) {
+        self.bar_widget_drag.cancel();
         let label = scope.unwrap_or("all");
         self.record_host_result(
             self.host.reset_defaults(scope),

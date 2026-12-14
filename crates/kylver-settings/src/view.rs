@@ -2,7 +2,7 @@
 //! top-level `menu_layer` for dropdown & font picker popovers).
 
 use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar};
-use rune::{Color, Cursor, Cx, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{Color, Cursor, Cx, DragAutoScroll, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 
 use crate::controls::{
     BadgeTone, SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET, badge_pill, body_font, page_title_font,
@@ -26,7 +26,7 @@ pub fn view(state: &SettingsState, _cx: &mut Cx<SettingsState>) -> El {
 
     // Compositor owns frosted backdrop blur behind this surface via `PanelGlassSpec` on
     // `commit_frame`; avoid in-surface `El::backdrop_blur` on the root canvas.
-    let root = row()
+    let mut root = row()
         .key("kylver-settings-root")
         .role("dialog")
         .label("Kylver Settings")
@@ -39,11 +39,19 @@ pub fn view(state: &SettingsState, _cx: &mut Cx<SettingsState>) -> El {
         .child(rail)
         .child(main_col);
 
-    if menu_layer.is_empty() {
-        root
-    } else {
-        el().w_full().h_full().child(root).children(menu_layer)
+    if state.bar_widget_drag.is_active() {
+        root = root.on_secondary_press(|s: &mut SettingsState, _, _| {
+            let _ = s.cancel_bar_widget_drag();
+        });
     }
+
+    // Always keep `root` wrapped inside a keyed shell so pushing/popping popovers or drag
+    // ghost overlays into `menu_layer` never changes tree depth or drops held pointer capture.
+    el().key("kylver-settings-shell")
+        .w_full()
+        .h_full()
+        .child(root)
+        .children(menu_layer)
 }
 
 fn rail_section_font(look: &KylverLook) -> TextStyle {
@@ -352,7 +360,7 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
             .children(content)
     };
 
-    let viewport = col()
+    let mut viewport = col()
         .key("settings-page-scroll")
         .w_full()
         .grow(1.0)
@@ -364,6 +372,11 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
         .on_scroll_offset(state.page_bar.watch())
         .child(body_inner);
 
+    if state.page == SettingsPage::Bar && state.bar_widget_drag.is_dragging() {
+        viewport =
+            viewport.scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true));
+    }
+
     let scroller = bounded_scroll_with_bar::<SettingsState>(
         viewport,
         &state.page_bar,
@@ -371,7 +384,11 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
         "settings-page-scroll",
         settings_bar_look(look, SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET),
     )
-    .grow(1.0);
+    .grow(1.0)
+    .chain_on_layout_tx(|s: &mut SettingsState, rect: [f32; 4], tx: &mut Tx| {
+        s.bar_widget_drag.set_viewport_rect(rect);
+        tx.live_only();
+    });
 
     col()
         .key("settings-main")
