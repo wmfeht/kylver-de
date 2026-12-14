@@ -212,6 +212,14 @@ impl KylverCompositorSnapshot {
             .or_else(|| self.raw.outputs.first())
     }
 
+    /// Returns the primary display output (independent of transient pointer/window focus): the
+    /// enabled, non-mirrored output anchored at `(0, 0)`, falling back to the first enabled
+    /// non-mirrored output, first enabled output, or first output in compositor order.
+    #[must_use]
+    pub fn primary_output(&self) -> Option<&OutputSummary> {
+        primary_output_summary(&self.raw.outputs)
+    }
+
     /// Returns all registered `kylver_shell_panel_v1` surfaces.
     #[must_use]
     pub fn panels(&self) -> &[PanelSummary] {
@@ -247,6 +255,25 @@ impl From<CompositorSnapshot> for KylverCompositorSnapshot {
     fn from(snapshot: CompositorSnapshot) -> Self {
         Self::from_protocol(snapshot)
     }
+}
+
+/// Resolves the primary [`OutputSummary`] from an ordered slice of compositor outputs,
+/// independent of transient pointer/window focus.
+///
+/// Prefers the first enabled, non-mirrored output positioned at `(0, 0)`, then the first enabled
+/// non-mirrored output, then the first enabled output, and finally the first output in slice order.
+#[must_use]
+pub fn primary_output_summary(outputs: &[OutputSummary]) -> Option<&OutputSummary> {
+    outputs
+        .iter()
+        .find(|out| out.enabled && out.mirror_of.is_none() && out.x == 0 && out.y == 0)
+        .or_else(|| {
+            outputs
+                .iter()
+                .find(|out| out.enabled && out.mirror_of.is_none())
+        })
+        .or_else(|| outputs.iter().find(|out| out.enabled))
+        .or_else(|| outputs.first())
 }
 
 /// Maps a Kylver layout plugin ID (e.g. `"master"`, `"dwindle"`, `"scroll"`, `"floating"`) to a
@@ -380,5 +407,48 @@ mod tests {
         let snap = KylverCompositorSnapshot::from(proto);
         assert_eq!(snap.active_layout(), "scroll");
         assert_eq!(snap.active_layout_icon(), "columns-3");
+    }
+
+    #[test]
+    fn primary_output_prefers_origin_independent_enabled_output_over_focus() {
+        let left_focused = OutputSummary {
+            name: "DP-2".to_owned(),
+            x: -1920,
+            y: 0,
+            focused: true,
+            enabled: true,
+            ..OutputSummary::default()
+        };
+        let origin_primary = OutputSummary {
+            name: "DP-1".to_owned(),
+            x: 0,
+            y: 0,
+            focused: false,
+            enabled: true,
+            ..OutputSummary::default()
+        };
+        let snap = KylverCompositorSnapshot::from(CompositorSnapshot {
+            outputs: vec![left_focused.clone(), origin_primary.clone()],
+            ..CompositorSnapshot::default()
+        });
+        assert_eq!(snap.focused_output().map(|o| o.name.as_str()), Some("DP-2"));
+        assert_eq!(snap.primary_output().map(|o| o.name.as_str()), Some("DP-1"));
+
+        // Disabled or mirrored origin outputs are skipped in favor of an enabled independent output.
+        let mut disabled_origin = origin_primary.clone();
+        disabled_origin.enabled = false;
+        assert_eq!(
+            primary_output_summary(&[disabled_origin, left_focused.clone()])
+                .map(|o| o.name.as_str()),
+            Some("DP-2")
+        );
+
+        let mut mirrored_origin = origin_primary;
+        mirrored_origin.mirror_of = Some("DP-2".to_owned());
+        assert_eq!(
+            primary_output_summary(&[mirrored_origin, left_focused]).map(|o| o.name.as_str()),
+            Some("DP-2")
+        );
+        assert_eq!(primary_output_summary(&[]), None);
     }
 }

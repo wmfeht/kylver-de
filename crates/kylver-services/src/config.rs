@@ -135,6 +135,34 @@ pub enum BarBackgroundMode {
     Transparent,
 }
 
+/// Monitor targeting mode for the shell status bar (`bar.display_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BarDisplayMode {
+    /// Display the status bar on every connected monitor (default).
+    #[default]
+    All,
+    /// Display the status bar only on the primary monitor.
+    Primary,
+    /// Display the status bar only on the specific output connector configured in
+    /// [`BarConfig::display_output`], falling back to the primary monitor when unset or
+    /// disconnected.
+    Output,
+}
+
+impl BarDisplayMode {
+    /// Returns the canonical kebab-case config/wire representation (`"all"`, `"primary"`, or
+    /// `"output"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Primary => "primary",
+            Self::Output => "output",
+        }
+    }
+}
+
 /// Named 5-zone bar layout slot (`[bar.layout]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -408,6 +436,12 @@ pub struct BarConfig {
     pub fullscreen_passthrough: bool,
     /// Whether bar layout adapts automatically around display cutouts/notches.
     pub display_cutouts_enabled: bool,
+    /// Which monitor(s) display the status bar (`"all"`, `"primary"`, or `"output"`).
+    pub display_mode: BarDisplayMode,
+    /// Specific output connector name used when [`Self::display_mode`] is
+    /// [`BarDisplayMode::Output`] (e.g. `"DP-1"`). Blank strings normalize to `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_output: Option<String>,
     /// Optional explicit 5-zone bar widget layout; when `None`, bar extensions use manifest
     /// default sections and priorities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,14 +461,16 @@ impl Default for BarConfig {
             bar_height_scale: 1.0,
             fullscreen_passthrough: true,
             display_cutouts_enabled: true,
+            display_mode: BarDisplayMode::All,
+            display_output: None,
             layout: None,
         }
     }
 }
 
 impl BarConfig {
-    /// Returns a normalized copy with numeric values clamped into safe finite bounds and optional
-    /// layout widget IDs deduplicated.
+    /// Returns a normalized copy with numeric values clamped into safe finite bounds, optional
+    /// target output trimmed, and optional layout widget IDs deduplicated.
     #[must_use]
     pub fn normalized(mut self) -> Self {
         self.bar_height_scale = clamp_finite(
@@ -455,6 +491,10 @@ impl BarConfig {
             0.0,
             MAX_FLOATING_MARGIN,
         );
+        self.display_output = self
+            .display_output
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
         self.layout = self.layout.map(BarLayoutConfig::normalized);
         self
     }
@@ -1401,6 +1441,8 @@ mod tests {
         assert_eq!(defaults.bar.bar_height_scale, 1.0);
         assert!(defaults.bar.fullscreen_passthrough);
         assert!(defaults.bar.display_cutouts_enabled);
+        assert_eq!(defaults.bar.display_mode, BarDisplayMode::All);
+        assert_eq!(defaults.bar.display_output, None);
         assert!(defaults.bar.layout.is_none());
         assert_eq!(defaults.launcher.layout, LauncherLayout::StartMenu);
         assert_eq!(defaults.launcher.pinned_layout, PinnedLayout::Tiles);
@@ -1625,6 +1667,68 @@ lock_secs = 999999
             reloaded.extensions.extension_settings_json("kylver.clock"),
             serde_json::json!({ "format": "%H:%M", "nested": { "keep": 1 } })
         );
+    }
+
+    #[test]
+    fn bar_display_mode_round_trips_defaults_and_normalizes_connector() {
+        // Legacy shell.toml without display_mode / display_output defaults cleanly to All + None.
+        let legacy = ShellConfig::from_toml_str(
+            r#"
+[bar]
+position = "top"
+floating = false
+"#,
+        )
+        .expect("legacy bar section parses");
+        assert_eq!(legacy.bar.display_mode, BarDisplayMode::All);
+        assert_eq!(legacy.bar.display_output, None);
+        assert_eq!(BarDisplayMode::All.as_str(), "all");
+        assert_eq!(BarDisplayMode::Primary.as_str(), "primary");
+        assert_eq!(BarDisplayMode::Output.as_str(), "output");
+
+        // Primary mode round-trips cleanly and omits None display_output.
+        let mut primary = ShellConfig::default();
+        primary.bar.display_mode = BarDisplayMode::Primary;
+        let primary_toml = primary.to_toml_string_pretty().expect("serialize primary");
+        assert!(primary_toml.contains("display_mode = \"primary\""));
+        assert!(!primary_toml.contains("display_output"));
+        let parsed_primary = ShellConfig::from_toml_str(&primary_toml).expect("parse primary");
+        assert_eq!(parsed_primary.bar.display_mode, BarDisplayMode::Primary);
+        assert_eq!(parsed_primary.bar.display_output, None);
+
+        // Output mode trims surrounding whitespace and round-trips through atomic persistence.
+        let parsed_output = ShellConfig::from_toml_str(
+            r#"
+[bar]
+display_mode = "output"
+display_output = "  HDMI-A-1  "
+"#,
+        )
+        .expect("parse output mode");
+        assert_eq!(parsed_output.bar.display_mode, BarDisplayMode::Output);
+        assert_eq!(
+            parsed_output.bar.display_output.as_deref(),
+            Some("HDMI-A-1")
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shell.toml");
+        parsed_output.save_atomic(&path).expect("save atomic");
+        let reloaded = ShellConfig::load_from_path(&path).expect("reload");
+        assert_eq!(reloaded.bar.display_mode, BarDisplayMode::Output);
+        assert_eq!(reloaded.bar.display_output.as_deref(), Some("HDMI-A-1"));
+
+        // Blank display_output collapses to None during normalization.
+        let blank_output = ShellConfig::from_toml_str(
+            r#"
+[bar]
+display_mode = "output"
+display_output = "   "
+"#,
+        )
+        .expect("parse blank display_output");
+        assert_eq!(blank_output.bar.display_mode, BarDisplayMode::Output);
+        assert_eq!(blank_output.bar.display_output, None);
     }
 
     #[test]

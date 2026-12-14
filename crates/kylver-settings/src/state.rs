@@ -16,9 +16,10 @@ use kylver_protocol::ipc::{
 };
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
-    AutostartEntry, BarBackgroundMode, BarLayoutConfig, BarPosition, BarZone, BluetoothSnapshot,
-    EditorTarget, LauncherLayout, LidCloseAction, NewAutostartSpec, NotificationsConfig,
-    PinnedLayout, PipeWireSnapshot, PowerButtonAction, ShellConfig, SyncPluginDescriptor,
+    AutostartEntry, BarBackgroundMode, BarDisplayMode, BarLayoutConfig, BarPosition, BarZone,
+    BluetoothSnapshot, EditorTarget, LauncherLayout, LidCloseAction, NewAutostartSpec,
+    NotificationsConfig, PinnedLayout, PipeWireSnapshot, PowerButtonAction, ShellConfig,
+    SyncPluginDescriptor, primary_output_summary,
 };
 use kylver_tokens::{
     InputConfig, MotionOverride, SurfaceEffectsOverride, ThemeOverride, ThemeSnapshot, ThemeTone,
@@ -1457,6 +1458,37 @@ impl SettingsState {
     pub fn set_bar_visible(&mut self, visible: bool) {
         self.record_host_result(self.host.set_bar_visible(visible), None);
         self.refresh_from_host();
+    }
+
+    /// Updates `[bar] display_mode` (`"all"`, `"primary"`, or `"output"`).
+    ///
+    /// When switching to [`BarDisplayMode::Output`] without a configured target connector, seeds
+    /// `display_output` with the current primary connected display (if any).
+    pub fn set_bar_display_mode(&mut self, mode: BarDisplayMode) {
+        let fallback_connector = primary_output_summary(&self.displays.outputs)
+            .or_else(|| self.displays.outputs.first())
+            .map(|out| out.name.clone());
+        self.update_shell_config(|cfg| {
+            cfg.bar.display_mode = mode;
+            if mode == BarDisplayMode::Output
+                && cfg
+                    .bar
+                    .display_output
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                cfg.bar.display_output = fallback_connector;
+            }
+        });
+    }
+
+    /// Updates `[bar] display_output` and activates [`BarDisplayMode::Output`].
+    pub fn set_bar_display_output(&mut self, connector: impl Into<String>) {
+        let cleaned = connector.into().trim().to_owned();
+        self.update_shell_config(|cfg| {
+            cfg.bar.display_mode = BarDisplayMode::Output;
+            cfg.bar.display_output = (!cleaned.is_empty()).then_some(cleaned);
+        });
     }
 
     /// Appends `widget_id` to `zone` in `[bar.layout]`, rejecting blanks or duplicates across all

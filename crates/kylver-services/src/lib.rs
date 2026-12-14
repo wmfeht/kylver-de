@@ -65,10 +65,10 @@ pub use clock::{
     ClockSnapshot, duration_until_next_minute, duration_until_next_minute_from,
     duration_until_next_second, duration_until_next_second_from,
 };
-pub use compositor::{KylverCompositorSnapshot, layout_icon_for};
+pub use compositor::{KylverCompositorSnapshot, layout_icon_for, primary_output_summary};
 pub use config::{
-    AudioPreferencesConfig, BarBackgroundMode, BarConfig, BarEdge, BarLayoutConfig, BarPosition,
-    BarZone, DEFAULT_DPMS_SECS, DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y,
+    AudioPreferencesConfig, BarBackgroundMode, BarConfig, BarDisplayMode, BarEdge, BarLayoutConfig,
+    BarPosition, BarZone, DEFAULT_DPMS_SECS, DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y,
     DEFAULT_IDLE_DIM_PERCENT, DEFAULT_LAUNCHER_BACKDROP_DIM, DEFAULT_LAUNCHER_TOP_INSET_PX,
     DEFAULT_MAX_RECENT, DEFAULT_POWER_CHARGE_LIMIT_PCT, DEFAULT_SCROLLBAR_HOVER_WIDTH,
     DEFAULT_SUSPEND_SECS, ExtensionsConfig, GeneralConfig, IdleConfig, LauncherConfig,
