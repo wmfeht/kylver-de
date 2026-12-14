@@ -1393,6 +1393,236 @@ return M
             );
         }
     }
+
+    #[test]
+    fn bundled_master_and_dwindle_drag_resize_respects_grabbed_edge() {
+        use kylver_core::{Action, CompositorState, ResizeEdges, reduce_with_layout};
+
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut reg = LayoutPluginRegistry::discover(vec![layouts_root], None);
+        let available = reg.ordered_layout_ids();
+
+        let run_drag = |reg: &mut LayoutPluginRegistry,
+                        layout_id: &str,
+                        window_count: usize,
+                        target_idx: usize,
+                        edges: Option<ResizeEdges>,
+                        pointer_rel: (f32, f32),
+                        delta: (f32, f32)|
+         -> Vec<kylver_core::Rect> {
+            let mut state = CompositorState::new(Size::new(1920, 1080));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: available.clone(),
+                    default_layout: layout_id.to_owned(),
+                },
+                Some(reg),
+            );
+            let mut ids = Vec::with_capacity(window_count);
+            for _ in 0..window_count {
+                let id = state.allocate_window_id();
+                let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(reg));
+                ids.push(id);
+            }
+            let target = ids[target_idx];
+            let rect0 = state.window(target).expect("target").desired_pose.rect;
+            let px = rect0.x + rect0.width * pointer_rel.0;
+            let py = rect0.y + rect0.height * pointer_rel.1;
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::BeginResize {
+                    window: target,
+                    pointer: (px, py),
+                    edges,
+                },
+                Some(reg),
+            );
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::UpdateGrab {
+                    pointer: (px + delta.0, py + delta.1),
+                },
+                Some(reg),
+            );
+            let _ = reduce_with_layout(&mut state, Action::EndGrab, Some(reg));
+            ids.into_iter()
+                .map(|id| state.window(id).expect("window").desired_pose.rect)
+                .collect()
+        };
+
+        // 2-window horizontal edge tests in BOTH bundled master and bundled dwindle.
+        for layout_id in [DEFAULT_MASTER_LAYOUT_ID, DEFAULT_DWINDLE_LAYOUT_ID] {
+            // Window 1 (left) + left (outer) edge dragged +100 -> window 1 shrinks 1037 -> 937.
+            for edges in [Some(ResizeEdges::LEFT), None] {
+                let rects = run_drag(&mut reg, layout_id, 2, 0, edges, (0.05, 0.5), (100.0, 0.0));
+                assert!(
+                    (rects[0].width - 937.0).abs() <= 1.0,
+                    "{layout_id} 2-win w1 left +100 ({edges:?}) expected 937, got {}",
+                    rects[0].width
+                );
+                assert!(
+                    (rects[1].width - 949.0).abs() <= 1.0,
+                    "{layout_id} 2-win w2 after w1 left +100 ({edges:?}) expected 949, got {}",
+                    rects[1].width
+                );
+            }
+
+            // Window 1 (left) + right (inner) edge dragged +100 -> window 1 grows 1037 -> 1137.
+            let rects = run_drag(
+                &mut reg,
+                layout_id,
+                2,
+                0,
+                Some(ResizeEdges::RIGHT),
+                (0.95, 0.5),
+                (100.0, 0.0),
+            );
+            assert!((rects[0].width - 1137.0).abs() <= 1.0);
+            assert!((rects[1].width - 749.0).abs() <= 1.0);
+
+            // Window 2 (right) + left (inner) edge dragged +100 -> window 2 shrinks 849 -> 749.
+            let rects = run_drag(
+                &mut reg,
+                layout_id,
+                2,
+                1,
+                Some(ResizeEdges::LEFT),
+                (0.05, 0.5),
+                (100.0, 0.0),
+            );
+            assert!((rects[0].width - 1137.0).abs() <= 1.0);
+            assert!((rects[1].width - 749.0).abs() <= 1.0);
+
+            // Window 2 (right) + right (outer) edge dragged +100 -> window 2 grows 849 -> 949.
+            for edges in [Some(ResizeEdges::RIGHT), None] {
+                let rects = run_drag(&mut reg, layout_id, 2, 1, edges, (0.95, 0.5), (100.0, 0.0));
+                assert!(
+                    (rects[1].width - 949.0).abs() <= 1.0,
+                    "{layout_id} 2-win w2 right +100 ({edges:?}) expected 949, got {}",
+                    rects[1].width
+                );
+                assert!(
+                    (rects[0].width - 937.0).abs() <= 1.0,
+                    "{layout_id} 2-win w1 after w2 right +100 ({edges:?}) expected 937, got {}",
+                    rects[0].width
+                );
+            }
+
+            // 3-window horizontal edge tests (w1 left, w2 top-right, w3 bottom-right).
+            let rects = run_drag(
+                &mut reg,
+                layout_id,
+                3,
+                0,
+                Some(ResizeEdges::LEFT),
+                (0.05, 0.5),
+                (100.0, 0.0),
+            );
+            assert!((rects[0].width - 937.0).abs() <= 1.0);
+            assert!((rects[1].width - 949.0).abs() <= 1.0);
+            assert!((rects[2].width - 949.0).abs() <= 1.0);
+
+            let rects = run_drag(
+                &mut reg,
+                layout_id,
+                3,
+                2,
+                Some(ResizeEdges::LEFT),
+                (0.05, 0.5),
+                (100.0, 0.0),
+            );
+            assert!((rects[0].width - 1137.0).abs() <= 1.0);
+            assert!((rects[1].width - 749.0).abs() <= 1.0);
+            assert!((rects[2].width - 749.0).abs() <= 1.0);
+
+            let rects = run_drag(
+                &mut reg,
+                layout_id,
+                3,
+                2,
+                Some(ResizeEdges::RIGHT),
+                (0.95, 0.5),
+                (100.0, 0.0),
+            );
+            assert!((rects[0].width - 937.0).abs() <= 1.0);
+            assert!((rects[1].width - 949.0).abs() <= 1.0);
+            assert!((rects[2].width - 949.0).abs() <= 1.0);
+        }
+
+        // 3-window vertical stack edge tests in bundled `kylver.master`:
+        // Top stack window's outer top screen edge dragged down (+100) must shrink it (523 -> 423).
+        for edges in [Some(ResizeEdges::TOP), None] {
+            let rects = run_drag(
+                &mut reg,
+                DEFAULT_MASTER_LAYOUT_ID,
+                3,
+                1,
+                edges,
+                (0.5, 0.05),
+                (0.0, 100.0),
+            );
+            assert!(
+                (rects[1].height - 423.0).abs() <= 1.0,
+                "master w2 top outer +100 ({edges:?}) expected 423, got {}",
+                rects[1].height
+            );
+            assert!(
+                (rects[2].height - 623.0).abs() <= 1.0,
+                "master w3 after w2 top outer +100 ({edges:?}) expected 623, got {}",
+                rects[2].height
+            );
+        }
+
+        // Top stack window's inner bottom edge dragged down (+100) grows it (523 -> 623).
+        let rects = run_drag(
+            &mut reg,
+            DEFAULT_MASTER_LAYOUT_ID,
+            3,
+            1,
+            Some(ResizeEdges::BOTTOM),
+            (0.5, 0.95),
+            (0.0, 100.0),
+        );
+        assert!((rects[1].height - 623.0).abs() <= 1.0);
+        assert!((rects[2].height - 423.0).abs() <= 1.0);
+
+        // Bottom stack window's inner top edge dragged up (-100) grows it (523 -> 623).
+        let rects = run_drag(
+            &mut reg,
+            DEFAULT_MASTER_LAYOUT_ID,
+            3,
+            2,
+            Some(ResizeEdges::TOP),
+            (0.5, 0.05),
+            (0.0, -100.0),
+        );
+        assert!((rects[1].height - 423.0).abs() <= 1.0);
+        assert!((rects[2].height - 623.0).abs() <= 1.0);
+
+        // Bottom stack window's outer bottom screen edge dragged down (+100) grows it (523 -> 623).
+        for edges in [Some(ResizeEdges::BOTTOM), None] {
+            let rects = run_drag(
+                &mut reg,
+                DEFAULT_MASTER_LAYOUT_ID,
+                3,
+                2,
+                edges,
+                (0.5, 0.95),
+                (0.0, 100.0),
+            );
+            assert!(
+                (rects[2].height - 623.0).abs() <= 1.0,
+                "master w3 bottom outer +100 ({edges:?}) expected 623, got {}",
+                rects[2].height
+            );
+            assert!(
+                (rects[1].height - 423.0).abs() <= 1.0,
+                "master w2 after w3 bottom outer +100 ({edges:?}) expected 423, got {}",
+                rects[1].height
+            );
+        }
+    }
 }
 
 #[cfg(test)]
