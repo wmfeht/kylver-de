@@ -760,7 +760,7 @@ impl CaptureManager {
             }
             if let Some(registry) = outputs
                 && registry.get(spec.target_output_id).is_none_or(|out| {
-                    !out.enabled
+                    !out.is_independent()
                         || (out.info.width.max(1), out.info.height.max(1)) != spec.output_size
                         || OutputTransform::from_quarter_turns(out.info.transform)
                             != spec.output_transform
@@ -1088,7 +1088,7 @@ impl CaptureManager {
             let Some(target_spec) = state
                 .outputs
                 .get(spec.target_output_id)
-                .filter(|out| out.enabled)
+                .filter(|out| out.is_independent())
                 .map(output_render_target_spec)
             else {
                 debug!(
@@ -3945,5 +3945,326 @@ mod tests {
 
         let inverted = make_dmabuf(DmabufFlags::Y_INVERT);
         assert!(!screencopy_dmabuf_flags_supported(&inverted));
+    }
+
+    #[test]
+    fn zwlr_screencopy_fails_in_flight_frame_when_target_output_enters_mirror_mode() {
+        use std::{
+            io::Write,
+            os::{fd::AsFd, unix::net::UnixStream},
+            sync::{Arc, Mutex},
+        };
+
+        use kylver_core::Size;
+        use kylver_protocol::ipc::OutputSummary;
+        use smithay::reexports::{
+            wayland_protocols_wlr::screencopy::v1::server::{
+                zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+                zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+            },
+            wayland_server::{Display, Resource},
+        };
+        use wayland_client::{
+            Connection, Dispatch as ClientDispatch, Proxy, QueueHandle,
+            backend::{
+                Backend, ObjectData, ObjectId as ClientObjectId,
+                protocol::{Argument, Message},
+            },
+            protocol::{
+                wl_buffer as c_wl_buffer, wl_output as c_wl_output, wl_registry,
+                wl_shm as c_wl_shm, wl_shm_pool as c_wl_shm_pool,
+            },
+        };
+
+        use crate::state::ClientState;
+
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-screencopy-mirror-test".to_owned(),
+            Size::new(128, 96),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        let primary_name = state
+            .primary_output()
+            .expect("primary output")
+            .info
+            .name
+            .clone();
+        let hdmi_id = state.add_output(OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            x: 128,
+            y: 0,
+            width: 128,
+            height: 96,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            enabled: true,
+            ..OutputSummary::default()
+        });
+
+        #[derive(Default)]
+        struct FrameLog {
+            ready: bool,
+            failed: bool,
+        }
+        struct FrameObjData(Arc<Mutex<FrameLog>>);
+        impl ObjectData for FrameObjData {
+            fn event(
+                self: Arc<Self>,
+                _backend: &Backend,
+                msg: Message<ClientObjectId, std::os::fd::OwnedFd>,
+            ) -> Option<Arc<dyn ObjectData>> {
+                let mut log = self.0.lock().expect("lock frame log");
+                match msg.opcode {
+                    2 => log.ready = true,
+                    3 => log.failed = true,
+                    _ => {}
+                }
+                None
+            }
+            fn destroyed(&self, _object_id: ClientObjectId) {}
+        }
+        struct NoopObjData;
+        impl ObjectData for NoopObjData {
+            fn event(
+                self: Arc<Self>,
+                _backend: &Backend,
+                _msg: Message<ClientObjectId, std::os::fd::OwnedFd>,
+            ) -> Option<Arc<dyn ObjectData>> {
+                None
+            }
+            fn destroyed(&self, _object_id: ClientObjectId) {}
+        }
+
+        #[derive(Default)]
+        struct MirrorScClient {
+            shm: Option<c_wl_shm::WlShm>,
+            sc_global: Option<(u32, u32)>,
+            outputs: Vec<(c_wl_output::WlOutput, Option<String>)>,
+        }
+        impl ClientDispatch<wl_registry::WlRegistry, ()> for MirrorScClient {
+            fn event(
+                s: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_shm" => s.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                        "zwlr_screencopy_manager_v1" => s.sc_global = Some((name, version.min(3))),
+                        "wl_output" => {
+                            let idx = s.outputs.len();
+                            let out = reg.bind(name, version.min(4), qh, idx);
+                            s.outputs.push((out, None));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl ClientDispatch<c_wl_shm::WlShm, ()> for MirrorScClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm::WlShm,
+                _: c_wl_shm::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<c_wl_shm_pool::WlShmPool, ()> for MirrorScClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_shm_pool::WlShmPool,
+                _: c_wl_shm_pool::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<c_wl_buffer::WlBuffer, ()> for MirrorScClient {
+            fn event(
+                _: &mut Self,
+                _: &c_wl_buffer::WlBuffer,
+                _: c_wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl ClientDispatch<c_wl_output::WlOutput, usize> for MirrorScClient {
+            fn event(
+                s: &mut Self,
+                _: &c_wl_output::WlOutput,
+                ev: c_wl_output::Event,
+                idx: &usize,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_wl_output::Event::Name { name } = ev
+                    && let Some(slot) = s.outputs.get_mut(*idx)
+                {
+                    slot.1 = Some(name);
+                }
+            }
+        }
+
+        let (srv_sock, cli_sock) = UnixStream::pair().expect("pair");
+        let _handle = display
+            .handle()
+            .insert_client(srv_sock, Arc::new(ClientState::default()))
+            .expect("insert client");
+        let conn = Connection::from_socket(cli_sock).expect("conn");
+        let mut queue = conn.new_event_queue::<MirrorScClient>();
+        let qh = queue.handle();
+        let reg = conn.display().get_registry(&qh, ());
+        let mut probe = MirrorScClient::default();
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<MirrorScClient>,
+                    probe: &mut MirrorScClient| {
+            for _ in 0..6 {
+                conn.flush().expect("flush");
+                display.dispatch_clients(state).expect("srv dispatch");
+                display.flush_clients().expect("srv flush");
+                if let Some(g) = conn.prepare_read() {
+                    let _ = g.read();
+                }
+                queue.dispatch_pending(probe).expect("cli dispatch");
+            }
+        };
+        pump(&mut display, &mut state, &conn, &mut queue, &mut probe);
+
+        let (sc_name, sc_ver) = probe.sc_global.expect("screencopy global");
+        let shm = probe.shm.clone().expect("wl_shm");
+        let hdmi_out = probe
+            .outputs
+            .iter()
+            .find_map(|(o, name)| (name.as_deref() == Some("HDMI-A-1")).then(|| o.clone()))
+            .expect("HDMI-A-1 wl_output");
+
+        let backend = conn.backend();
+        let mgr_id = backend
+            .send_request(
+                Message {
+                    sender_id: reg.id(),
+                    opcode: 0,
+                    args: [
+                        Argument::Uint(sc_name),
+                        Argument::Str(Some(Box::new(
+                            std::ffi::CString::new("zwlr_screencopy_manager_v1").expect("cstr"),
+                        ))),
+                        Argument::Uint(sc_ver),
+                        Argument::NewId(ClientObjectId::null()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(Arc::new(NoopObjData)),
+                Some((ZwlrScreencopyManagerV1::interface(), sc_ver)),
+            )
+            .expect("bind manager");
+
+        // Queue an in-flight `copy` on independent HDMI-A-1 before it enters mirror mode.
+        let in_flight_log = Arc::new(Mutex::new(FrameLog::default()));
+        let frame_id = backend
+            .send_request(
+                Message {
+                    sender_id: mgr_id.clone(),
+                    opcode: 0, // capture_output
+                    args: [
+                        Argument::NewId(ClientObjectId::null()),
+                        Argument::Int(0),
+                        Argument::Object(hdmi_out.id()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(Arc::new(FrameObjData(Arc::clone(&in_flight_log)))),
+                Some((ZwlrScreencopyFrameV1::interface(), sc_ver)),
+            )
+            .expect("capture_output");
+
+        let buf_len = (128 * 96 * 4) as usize;
+        let mut shm_file = tempfile::tempfile().expect("shm file");
+        shm_file.write_all(&vec![0_u8; buf_len]).expect("zero shm");
+        let pool = shm.create_pool(shm_file.as_fd(), buf_len as i32, &qh, ());
+        let buf = pool.create_buffer(0, 128, 96, 128 * 4, c_wl_shm::Format::Argb8888, &qh, ());
+
+        let _ = backend
+            .send_request(
+                Message {
+                    sender_id: frame_id,
+                    opcode: 0, // copy
+                    args: [Argument::Object(buf.id())].into_iter().collect(),
+                },
+                None,
+                None,
+            )
+            .expect("send copy");
+        pump(&mut display, &mut state, &conn, &mut queue, &mut probe);
+
+        // Transition HDMI-A-1 into mirror mode before capture fulfillment runs.
+        let mut mirrored_hdmi = state.outputs.get(hdmi_id).expect("HDMI-A-1").info.clone();
+        mirrored_hdmi.mirror_of = Some(primary_name);
+        state
+            .reconfigure_output(hdmi_id, mirrored_hdmi)
+            .expect("mirror HDMI-A-1");
+
+        state.process_headless_captures();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut probe);
+
+        {
+            let log = in_flight_log.lock().expect("lock in_flight_log");
+            assert!(
+                log.failed && !log.ready,
+                "in-flight zwlr_screencopy frame must fail once target output enters mirror mode"
+            );
+        }
+
+        // Subsequent capture_output using the stale HDMI-A-1 wl_output proxy must also fail.
+        let stale_log = Arc::new(Mutex::new(FrameLog::default()));
+        let _stale_frame = backend
+            .send_request(
+                Message {
+                    sender_id: mgr_id,
+                    opcode: 0, // capture_output
+                    args: [
+                        Argument::NewId(ClientObjectId::null()),
+                        Argument::Int(0),
+                        Argument::Object(hdmi_out.id()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                Some(Arc::new(FrameObjData(Arc::clone(&stale_log)))),
+                Some((ZwlrScreencopyFrameV1::interface(), sc_ver)),
+            )
+            .expect("stale capture_output");
+        pump(&mut display, &mut state, &conn, &mut queue, &mut probe);
+
+        let log2 = stale_log.lock().expect("lock stale_log");
+        assert!(
+            log2.failed && !log2.ready,
+            "new zwlr_screencopy request against stale mirrored wl_output must fail immediately"
+        );
     }
 }
