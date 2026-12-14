@@ -274,6 +274,8 @@ const FLAG_FORCE_OPAQUE: u32 = 2;
 const FLAG_SWAP_RB: u32 = 4;
 /// Shader flag: sampled texture holds straight (un-premultiplied) alpha and must be premultiplied.
 const FLAG_TEXTURE_IS_STRAIGHT_ALPHA: u32 = 8;
+/// Shader flag: clip fragments against `clip_rect` with corner radius `clip_corner_radius_px`.
+const FLAG_CLIP_RECT: u32 = 16;
 
 /// Initial number of draw slots pre-allocated in the dynamic uniform slab buffer.
 const INITIAL_UNIFORM_SLAB_CAPACITY: usize = 64;
@@ -297,12 +299,13 @@ struct QuadUniforms {
     solid_color: [f32; 4],
     output_scale: f32,
     flags: u32,
+    clip_corner_radius_px: f32,
     _pad0: u32,
-    _pad1: u32,
+    clip_rect: [f32; 4],
 }
 
 const _: () = {
-    assert!(size_of::<QuadUniforms>() == 112);
+    assert!(size_of::<QuadUniforms>() == 128);
     assert!(size_of::<QuadUniforms>().is_multiple_of(16));
 };
 
@@ -346,14 +349,42 @@ impl SceneQuadFlags {
     }
 }
 
-/// Geometry, UV crop, rounded-corner SDF radius, opacity, and sampling flags for a textured
-/// compositor quad.
+/// Axis-aligned rounded-rectangle clip mask in a [`SceneQuad`]'s unscaled, unrotated logical
+/// coordinate space (before `pose.scale` and `pose.rotation` around `pose.anchor`).
+///
+/// Allows child surfaces (such as Wayland subsurfaces or partially cropped root surfaces) to be
+/// clipped cleanly against their parent window's rounded content rectangle without rounding the
+/// child quad's own interior corners.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundedClipRect {
+    /// Unscaled logical bounding rectangle to clip against.
+    pub rect: Rect,
+    /// Corner radius in unscaled logical pixels (`0.0` = sharp rectangular clip).
+    pub corner_radius_px: f32,
+}
+
+impl RoundedClipRect {
+    /// Creates a [`RoundedClipRect`] from an unscaled logical rectangle and corner radius.
+    #[must_use]
+    pub const fn new(rect: Rect, corner_radius_px: f32) -> Self {
+        Self {
+            rect,
+            corner_radius_px,
+        }
+    }
+}
+
+/// Geometry, UV crop, rounded-corner SDF radius, optional rounded clip mask, opacity, and
+/// sampling flags for a textured compositor quad.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneQuad {
     /// Full 2D visual pose (`rect`, `scale`, `anchor`, `rotation`, `z_index`, `opacity`).
     pub pose: WindowPose,
     /// Rounded-rectangle SDF corner radius in window-local pixels (`0.0` = sharp corners).
     pub corner_radius_px: f32,
+    /// Optional rounded-rectangle clip mask in the quad's unscaled logical space (separate from
+    /// `pose.rect`), evaluated with analytical SDF anti-aliasing in the fragment shader.
+    pub clip_rect: Option<RoundedClipRect>,
     /// Normalized `[0.0, 1.0]` UV source crop rectangle (defaults to full texture `0, 0, 1, 1`).
     pub uv_rect: Rect,
     /// Optional explicit opacity override in `[0.0, 1.0]` replacing `pose.opacity` when `Some`
@@ -365,12 +396,13 @@ pub struct SceneQuad {
 
 impl SceneQuad {
     /// Creates a [`SceneQuad`] covering the full texture (`uv_rect = [0, 0, 1, 1]`) with sharp
-    /// corners and default premultiplied sampling flags.
+    /// corners, no separate clip rect, and default premultiplied sampling flags.
     #[must_use]
     pub const fn new(pose: WindowPose) -> Self {
         Self {
             pose,
             corner_radius_px: 0.0,
+            clip_rect: None,
             uv_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
             opacity_override: None,
             flags: SceneQuadFlags {
@@ -1946,8 +1978,9 @@ impl SceneCompositor {
                         solid_color: *color,
                         output_scale: basis.effective_output_scale,
                         flags: FLAG_SOLID_COLOR,
+                        clip_corner_radius_px: 0.0,
                         _pad0: 0,
-                        _pad1: 0,
+                        clip_rect: [0.0; 4],
                     };
                     let slot_index = self.prepared_draws.len();
                     push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
@@ -1960,6 +1993,30 @@ impl SceneCompositor {
                     if !pose_is_drawable(&quad.pose, quad.opacity_override) {
                         continue;
                     }
+                    let (clip_flag, clip_rect_local, clip_radius) = match quad.clip_rect {
+                        Some(clip) => {
+                            if !clip.rect.x.is_finite()
+                                || !clip.rect.y.is_finite()
+                                || !clip.rect.width.is_finite()
+                                || !clip.rect.height.is_finite()
+                                || clip.rect.width <= 0.0
+                                || clip.rect.height <= 0.0
+                            {
+                                continue;
+                            }
+                            (
+                                FLAG_CLIP_RECT,
+                                [
+                                    clip.rect.x - quad.pose.rect.x,
+                                    clip.rect.y - quad.pose.rect.y,
+                                    clip.rect.width,
+                                    clip.rect.height,
+                                ],
+                                sanitize_radius(clip.corner_radius_px),
+                            )
+                        }
+                        None => (0_u32, [0.0; 4], 0.0),
+                    };
                     let Some((view, generation, fmt_flags)) =
                         resolve_scene_texture(*texture, resources)
                     else {
@@ -1982,7 +2039,8 @@ impl SceneCompositor {
                         self.stats.bind_groups_created_last_frame += 1;
                     }
 
-                    let combined_flags = quad.flags.to_bitmask() | fmt_flags.to_bitmask();
+                    let combined_flags =
+                        quad.flags.to_bitmask() | fmt_flags.to_bitmask() | clip_flag;
                     let uniforms = QuadUniforms {
                         ndc_x_axis: basis.ndc_x_axis,
                         ndc_y_axis: basis.ndc_y_axis,
@@ -2002,8 +2060,9 @@ impl SceneCompositor {
                         solid_color: [0.0; 4],
                         output_scale: basis.effective_output_scale,
                         flags: combined_flags,
+                        clip_corner_radius_px: clip_radius,
                         _pad0: 0,
-                        _pad1: 0,
+                        clip_rect: clip_rect_local,
                     };
                     let slot_index = self.prepared_draws.len();
                     push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
@@ -2049,8 +2108,9 @@ impl SceneCompositor {
                         solid_color: [0.0; 4],
                         output_scale: basis.effective_output_scale,
                         flags: 0,
+                        clip_corner_radius_px: 0.0,
                         _pad0: 0,
-                        _pad1: 0,
+                        clip_rect: [0.0; 4],
                     };
                     let slot_index = self.prepared_draws.len();
                     push_aligned_uniform(&mut self.uniform_staging, &uniforms, stride);
@@ -4807,5 +4867,239 @@ mod tests {
             "expected warm background blue ~{exp_bg_b}, got {}",
             bg_warm[2]
         );
+    }
+
+    #[test]
+    fn rounded_clip_rect_clips_corner_subsurface_without_rounding_interior_edges_and_respects_transforms()
+     {
+        use super::RoundedClipRect;
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        let solid_red = [240_u8, 20, 20, 255].repeat(16 * 16);
+        let solid_green = [20_u8, 235, 20, 255].repeat(16 * 16);
+        let (red_view, _red_tex) = create_rgba_texture(&ctx, 16, 16, &solid_red);
+        let (green_view, _green_tex) = create_rgba_texture(&ctx, 16, 16, &solid_green);
+
+        let window_rect = Rect::new(10.0, 10.0, 100.0, 100.0);
+        let window_clip = RoundedClipRect::new(window_rect, 20.0);
+
+        // 1. Top-half subsurface `[10..110, 10..60]` clipped to the rounded window `[10..110, 10..110]`:
+        //    - Top-left `(10, 10)` and top-right `(109, 10)` touch the window's rounded corners -> clipped!
+        //    - Bottom-left `(10, 59)` and bottom-right `(109, 59)` are in the window interior -> SHARP!
+        // 2. Interior green subsurface `[30..90, 30..80]` clipped to the same rounded window:
+        //    - All 4 of its corners `(30, 30)`, `(89, 30)`, `(30, 79)`, `(89, 79)` -> SHARP!
+        // 3. Degenerate zero-width clip rect must discard cleanly (not draw anything).
+        let mut top_half_quad = SceneQuad::new(WindowPose {
+            rect: Rect::new(10.0, 10.0, 100.0, 50.0),
+            ..WindowPose::default()
+        });
+        top_half_quad.clip_rect = Some(window_clip);
+
+        let mut interior_quad = SceneQuad::new(WindowPose {
+            rect: Rect::new(30.0, 30.0, 60.0, 50.0),
+            ..WindowPose::default()
+        });
+        interior_quad.clip_rect = Some(window_clip);
+
+        let mut degenerate_quad = SceneQuad::new(WindowPose {
+            rect: Rect::new(0.0, 0.0, 120.0, 120.0),
+            ..WindowPose::default()
+        });
+        degenerate_quad.clip_rect = Some(RoundedClipRect::new(Rect::new(0.0, 0.0, 0.0, 50.0), 8.0));
+
+        let items = [
+            SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ExternalView(1),
+                quad: top_half_quad,
+            },
+            SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ExternalView(2),
+                quad: interior_quad,
+            },
+            SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ExternalView(1),
+                quad: degenerate_quad,
+            },
+        ];
+        let ext = [
+            (
+                1_u64,
+                ExternalTextureRef {
+                    view: &red_view,
+                    generation: 1,
+                },
+            ),
+            (
+                2_u64,
+                ExternalTextureRef {
+                    view: &green_view,
+                    generation: 1,
+                },
+            ),
+        ];
+        let frame = SceneFrame {
+            output_width: 120,
+            output_height: 120,
+            clear_color: [0.0, 0.0, 0.0, 0.0],
+            items: &items,
+            ..SceneFrame::default()
+        };
+        let mut resources = SceneResources {
+            external_views: &ext,
+            ..SceneResources::default()
+        };
+        let rgba = compositor
+            .render_offscreen_rgba(&ctx, &frame, &mut resources)
+            .expect("render clipped subsurfaces");
+
+        // Top corners of top-half subsurface are outside the window's 20px rounded curve.
+        assert_eq!(pixel_at(&rgba, 120, 10, 10), [0, 0, 0, 0]);
+        assert_eq!(pixel_at(&rgba, 120, 109, 10), [0, 0, 0, 0]);
+        // Bottom corners of top-half subsurface are on the straight side edges of the window -> SHARP red!
+        assert_eq!(pixel_at(&rgba, 120, 10, 59), [240, 20, 20, 255]);
+        assert_eq!(pixel_at(&rgba, 120, 109, 59), [240, 20, 20, 255]);
+        // All 4 corners of interior green subsurface remain completely SHARP green!
+        for &(x, y) in &[(30, 30), (89, 30), (30, 79), (89, 79)] {
+            assert_eq!(
+                pixel_at(&rgba, 120, x, y),
+                [20, 235, 20, 255],
+                "interior subsurface corner ({x}, {y}) must stay sharp"
+            );
+        }
+        // Outside the window remains transparent (degenerate clip drew nothing).
+        assert_eq!(pixel_at(&rgba, 120, 2, 2), [0, 0, 0, 0]);
+
+        // 4. Verify RoundedClipRect follows a scaled + 90°-rotated child pose sharing parent pivot:
+        //    Parent `[40..120, 40..120]` (80x80) centered at `(80, 80)`, scale = 0.5 -> screen `[60..100, 60..100]`,
+        //    rotated 90° CW with radius 20 logical px (= 10 screen px).
+        let mut transformed_quad = SceneQuad::new(WindowPose {
+            rect: Rect::new(40.0, 40.0, 80.0, 80.0),
+            scale: 0.5,
+            anchor: Anchor { x: 0.5, y: 0.5 },
+            rotation: FRAC_PI_2,
+            ..WindowPose::default()
+        });
+        transformed_quad.clip_rect = Some(RoundedClipRect::new(
+            Rect::new(40.0, 40.0, 80.0, 80.0),
+            20.0,
+        ));
+        let tf_items = [SceneItem::TexturedQuad {
+            texture: SceneTextureKey::ExternalView(1),
+            quad: transformed_quad,
+        }];
+        let tf_frame = SceneFrame {
+            output_width: 160,
+            output_height: 160,
+            clear_color: [0.0, 0.0, 0.0, 0.0],
+            items: &tf_items,
+            ..SceneFrame::default()
+        };
+        let tf_rgba = compositor
+            .render_offscreen_rgba(&ctx, &tf_frame, &mut resources)
+            .expect("render transformed clipped subsurface");
+        assert_eq!(
+            pixel_at(&tf_rgba, 160, 60, 60),
+            [0, 0, 0, 0],
+            "outer corner of scaled/rotated clipped quad must be discarded"
+        );
+        assert_eq!(
+            pixel_at(&tf_rgba, 160, 80, 80),
+            [240, 20, 20, 255],
+            "center of scaled/rotated clipped quad must be lit"
+        );
+    }
+
+    #[test]
+    fn pixel_snapped_fractional_scale_quad_renders_crisp_1px_stripes_without_linear_blur() {
+        use crate::direct_scanout::OutputTransform;
+
+        let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+        let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+
+        // 1px alternating black/white vertical stripes (40x20 texels).
+        let tex_w = 40_u32;
+        let tex_h = 20_u32;
+        let mut stripes = Vec::with_capacity((tex_w * tex_h * 4) as usize);
+        for _y in 0..tex_h {
+            for x in 0..tex_w {
+                let v = if x % 2 == 0 { 255_u8 } else { 0_u8 };
+                stripes.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let (view, _tex) = create_rgba_texture(&ctx, tex_w, tex_h, &stripes);
+        let ext = [(
+            1_u64,
+            ExternalTextureRef {
+                view: &view,
+                generation: 1,
+            },
+        )];
+        let mut resources = SceneResources {
+            external_views: &ext,
+            ..SceneResources::default()
+        };
+
+        // Output: 160x100 physical at 1.25x fractional scale -> 128x80 logical.
+        // 1. Unsnapped logical origin x = 10.0 lands at physical x = 12.5 -> linear sampler
+        //    averages adjacent 0 and 255 columns into ~127 grey!
+        let unsnapped_items = [SceneItem::TexturedQuad {
+            texture: SceneTextureKey::ExternalView(1),
+            quad: SceneQuad::new(WindowPose {
+                rect: Rect::new(10.0, 10.0, tex_w as f32 / 1.25, tex_h as f32 / 1.25),
+                ..WindowPose::default()
+            }),
+        }];
+        let unsnapped_frame = SceneFrame {
+            output_width: 160,
+            output_height: 100,
+            logical_size: [128.0, 80.0],
+            output_scale: 1.25,
+            output_transform: OutputTransform::Normal,
+            color_matrix: None,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            items: &unsnapped_items,
+        };
+        let unsnapped_rgba = compositor
+            .render_offscreen_rgba(&ctx, &unsnapped_frame, &mut resources)
+            .expect("render unsnapped");
+        let blurry_px = pixel_at(&unsnapped_rgba, 160, 20, 20);
+        assert!(
+            blurry_px[0] > 60 && blurry_px[0] < 195,
+            "control: unsnapped fractional physical origin 12.5 must blur 1px stripes into grey, got {blurry_px:?}"
+        );
+
+        // 2. Snapped logical origin `(10.0 * 1.25).round() / 1.25 = 10.4` (`13.0` physical) with
+        //    1:1 buffer logical extent `(tex_w / 1.25, tex_h / 1.25)` renders exact 0/255 stripes!
+        let snapped_x = (10.0_f32 * 1.25).round() / 1.25;
+        let snapped_y = (10.0_f32 * 1.25).round() / 1.25;
+        let snapped_items = [SceneItem::TexturedQuad {
+            texture: SceneTextureKey::ExternalView(1),
+            quad: SceneQuad::new(WindowPose {
+                rect: Rect::new(
+                    snapped_x,
+                    snapped_y,
+                    tex_w as f32 / 1.25,
+                    tex_h as f32 / 1.25,
+                ),
+                ..WindowPose::default()
+            }),
+        }];
+        let snapped_frame = SceneFrame {
+            items: &snapped_items,
+            ..unsnapped_frame
+        };
+        let snapped_rgba = compositor
+            .render_offscreen_rgba(&ctx, &snapped_frame, &mut resources)
+            .expect("render snapped");
+        for i in 0..tex_w {
+            let px = pixel_at(&snapped_rgba, 160, 13 + i, 20);
+            let expected = if i % 2 == 0 { 255_u8 } else { 0_u8 };
+            assert_eq!(
+                px[0], expected,
+                "snapped physical column {i} at 1.25x scale must be exact {expected} without blur, got {px:?}"
+            );
+        }
     }
 }
