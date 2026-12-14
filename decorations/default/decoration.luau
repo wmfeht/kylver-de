@@ -83,19 +83,27 @@ return {
 			border = {
 				width = 3,
 				placement = "outside",
-				style = "dashed",
-				dash = 10,
-				gap = 6,
-				speed = 28,
 				color = "text.success",
 			},
 			glow = {
 				{
 					placement = "outer",
-					blur = 16,
-					spread = 1,
+					blur = 18,
+					spread = 1.5,
 					color = "text.success",
 					opacity = 0.30,
+					pulse = {
+						period = 1.8,
+						min_opacity = 0.22,
+						max_opacity = 0.38,
+					},
+				},
+				{
+					placement = "inner",
+					blur = 6,
+					spread = 0,
+					color = "text.success",
+					opacity = 0.16,
 				},
 			},
 		},

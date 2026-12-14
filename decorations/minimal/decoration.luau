@@ -39,6 +39,7 @@ return {
 				placement = "outside",
 				color = "text.success",
 			},
+			glow = {},
 		},
 		{
 			when = { fullscreen = true },

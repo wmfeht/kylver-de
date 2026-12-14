@@ -868,6 +868,9 @@ pub enum ActiveGrab {
         origin_output: OutputId,
         /// Output currently hovered by the pointer during the drag, if any.
         hovered_output: Option<OutputId>,
+        /// Pre-drag tiled slot rectangles (`WindowId -> Rect`) snapshotted at [`Action::BeginMove`]
+        /// so drop-target hit-testing stays frozen and never oscillates during live layout preview.
+        snapshot_tiled_rects: BTreeMap<WindowId, Rect>,
     },
     /// Interactive window resize (`Mod+RightClick-drag`).
     Resize {
@@ -1880,6 +1883,34 @@ impl CompositorState {
         None
     }
 
+    fn tiled_slot_at_snapshot(
+        &self,
+        snapshot: &BTreeMap<WindowId, Rect>,
+        workspace: u32,
+        px: f32,
+        py: f32,
+        exclude: WindowId,
+    ) -> Option<WindowId> {
+        for &id in &self.order {
+            if id == exclude {
+                continue;
+            }
+            if let Some(win) = self.windows.get(&id)
+                && !win.stashed
+                && win.workspace == workspace
+                && !win.floating
+                && snapshot
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(win.tiled_rect)
+                    .contains(px, py)
+            {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     fn allocate_unused_workspace(&self, excluding_output: Option<OutputId>) -> u32 {
         let mut candidate = 1_u32;
         loop {
@@ -2188,6 +2219,8 @@ pub enum Action {
     },
     /// Complete and release the active move or resize grab.
     EndGrab,
+    /// Cancel the active move or resize grab, reverting any live preview or in-progress resize.
+    CancelGrab,
     /// Force layout recomputation (e.g. after switching or hot-reloading a `.luau` layout plugin).
     Relayout,
     /// Toggle the Rune Start Menu application launcher overlay (`Mod+Space`).
@@ -2666,6 +2699,7 @@ const fn is_blocked_while_locked(action: &Action) -> bool {
         | Action::BeginResize { .. }
         | Action::UpdateGrab { .. }
         | Action::EndGrab
+        | Action::CancelGrab
         | Action::ToggleOverview
         | Action::OpenOverview
         | Action::CloseOverview { .. }
@@ -3531,6 +3565,19 @@ pub fn reduce_with_layout(
                 } else {
                     false
                 };
+                let snapshot_tiled_rects: BTreeMap<WindowId, Rect> = if !was_floating && !handled {
+                    state
+                        .order
+                        .iter()
+                        .filter_map(|&id| {
+                            let w = state.windows.get(&id)?;
+                            (!w.stashed && w.workspace == ws && !w.floating)
+                                .then_some((id, w.tiled_rect))
+                        })
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                };
                 state.drag_plugin_handled = handled;
                 state.active_grab = Some(ActiveGrab::Move {
                     window,
@@ -3541,6 +3588,7 @@ pub fn reduce_with_layout(
                     was_floating,
                     origin_output,
                     hovered_output,
+                    snapshot_tiled_rects,
                 });
                 if handled {
                     layout_dirty = true;
@@ -3752,17 +3800,35 @@ pub fn reduce_with_layout(
                         start_rect,
                         was_floating,
                         origin_output,
+                        hovered_target: prev_hovered_target,
+                        hovered_output: prev_hovered_output,
+                        snapshot_tiled_rects,
                         ..
                     }) => {
                         let hovered_output = state.output_at(pointer.0, pointer.1);
                         let target_out = hovered_output.unwrap_or(origin_output);
+                        let origin_ws = state
+                            .windows
+                            .get(&window)
+                            .map_or(state.active_workspace, |w| w.workspace);
                         let target_ws = state
                             .outputs
                             .get(&target_out)
                             .filter(|o| o.is_independent())
                             .map_or(state.active_workspace, |o| o.active_workspace);
+                        let same_output = target_out == origin_output && target_ws == origin_ws;
+                        let prev_same_output =
+                            prev_hovered_output.unwrap_or(origin_output) == origin_output;
                         let hovered_target = if was_floating {
                             None
+                        } else if same_output && !snapshot_tiled_rects.is_empty() {
+                            state.tiled_slot_at_snapshot(
+                                &snapshot_tiled_rects,
+                                target_ws,
+                                pointer.0,
+                                pointer.1,
+                                window,
+                            )
                         } else {
                             state.tiled_slot_at_on(target_ws, pointer.0, pointer.1, window)
                         };
@@ -3787,8 +3853,16 @@ pub fn reduce_with_layout(
                             was_floating,
                             origin_output,
                             hovered_output,
+                            snapshot_tiled_rects,
                         });
-                        apply_active_move_pose(state);
+                        if !was_floating
+                            && (hovered_target != prev_hovered_target
+                                || same_output != prev_same_output)
+                        {
+                            layout_dirty = true;
+                        } else {
+                            apply_active_move_pose(state);
+                        }
                     }
                     Some(ActiveGrab::Resize {
                         window,
@@ -4025,6 +4099,7 @@ pub fn reduce_with_layout(
                             was_floating,
                             origin_output,
                             hovered_output,
+                            snapshot_tiled_rects: _,
                         } => {
                             let dx = current_pointer.0 - start_pointer.0;
                             let dy = current_pointer.1 - start_pointer.1;
@@ -4104,6 +4179,77 @@ pub fn reduce_with_layout(
                         }
                     }
                 }
+            }
+        }
+        Action::CancelGrab => {
+            if let Some(grab) = state.active_grab.take() {
+                state.drop_preview = None;
+                state.snap_tiled_springs = false;
+                if state.drag_plugin_handled {
+                    state.drag_plugin_handled = false;
+                    let (kind, window, pointer) = match grab {
+                        ActiveGrab::Move {
+                            window,
+                            current_pointer,
+                            ..
+                        } => (DragKind::Move, window, current_pointer),
+                        ActiveGrab::Resize {
+                            window,
+                            current_pointer,
+                            ..
+                        } => (DragKind::Resize, window, current_pointer),
+                    };
+                    let ws = state
+                        .windows
+                        .get(&window)
+                        .map_or(state.active_workspace, |w| w.workspace);
+                    let (ox, oy) = state.output_layout_origin(ws);
+                    let local_pointer = (pointer.0 - ox, pointer.1 - oy);
+                    let _ = dispatch_layout_event(
+                        state,
+                        &mut layout,
+                        ws,
+                        &LayoutEvent::DragEnd {
+                            kind,
+                            window,
+                            pointer: local_pointer,
+                            cancelled: true,
+                        },
+                        &mut effects,
+                        &mut layout_dirty,
+                    );
+                    state.drop_preview = None;
+                    state.snap_tiled_springs = false;
+                } else if let ActiveGrab::Resize {
+                    window,
+                    start_rect,
+                    start_master_ratio,
+                    stack_divider,
+                    floating_mode,
+                    ..
+                } = grab
+                {
+                    let ws = state
+                        .windows
+                        .get(&window)
+                        .map_or(state.active_workspace, |w| w.workspace);
+                    if floating_mode {
+                        if let Some(win) = state.windows.get_mut(&window) {
+                            win.floating_rect = Some(start_rect);
+                        }
+                    } else {
+                        state.set_workspace_master_ratio(ws, start_master_ratio);
+                        if let Some(div) = stack_divider {
+                            if let Some(upper) = state.windows.get_mut(&div.upper) {
+                                upper.weight = div.start_upper_weight;
+                            }
+                            if let Some(lower) = state.windows.get_mut(&div.lower) {
+                                lower.weight = div.start_lower_weight;
+                            }
+                        }
+                    }
+                }
+                layout_dirty = true;
             }
         }
         Action::Relayout => {
@@ -4463,10 +4609,45 @@ pub fn reduce_with_layout(
                         &mut force_focus_event,
                     );
                 }
-                if state.active_grab.take().is_some() {
+                if let Some(grab) = state.active_grab.take() {
+                    let was_plugin = state.drag_plugin_handled;
                     state.drag_plugin_handled = false;
                     state.snap_tiled_springs = false;
                     state.drop_preview = None;
+                    if was_plugin {
+                        let (kind, window, pointer) = match grab {
+                            ActiveGrab::Move {
+                                window,
+                                current_pointer,
+                                ..
+                            } => (DragKind::Move, window, current_pointer),
+                            ActiveGrab::Resize {
+                                window,
+                                current_pointer,
+                                ..
+                            } => (DragKind::Resize, window, current_pointer),
+                        };
+                        let ws = state
+                            .windows
+                            .get(&window)
+                            .map_or(state.active_workspace, |w| w.workspace);
+                        let (ox, oy) = state.output_layout_origin(ws);
+                        let _ = dispatch_layout_event(
+                            state,
+                            &mut layout,
+                            ws,
+                            &LayoutEvent::DragEnd {
+                                kind,
+                                window,
+                                pointer: (pointer.0 - ox, pointer.1 - oy),
+                                cancelled: true,
+                            },
+                            &mut effects,
+                            &mut layout_dirty,
+                        );
+                        state.drop_preview = None;
+                        state.snap_tiled_springs = false;
+                    }
                     layout_dirty = true;
                 }
                 state.pre_lock_focus = state.focused;
@@ -4659,10 +4840,9 @@ pub fn reduce_with_layout(
 
     if layout_dirty {
         apply_layout(state, &mut layout);
-        // If a non-plugin move grab is still active while a relayout occurred, keep it 1:1.
-        if !state.drag_plugin_handled {
-            apply_active_move_pose(state);
-        }
+        // Keep any active move grab (both stateless layouts and stateful plugins like `scroll`)
+        // pinned 1:1 to the cursor while surrounding tiled windows preview their post-drop slots.
+        apply_active_move_pose(state);
         configure_dirty = true;
     }
 
@@ -4675,9 +4855,12 @@ pub fn reduce_with_layout(
         configure_dirty = true;
     }
 
-    // CRITICAL INVARIANT: While overview is active, never emit `ConfigureWindow` size changes
-    // so windows scale smoothly via GPU transforms with zero client reflows.
-    if configure_dirty && !state.overview.active {
+    // CRITICAL INVARIANT: While overview or an interactive move grab is active, never emit
+    // `ConfigureWindow` size changes so windows animate smoothly via GPU transforms/springs
+    // with zero client reflows. Interactive resize grabs (`ActiveGrab::Resize`) MUST continue
+    // emitting `ConfigureWindow` live.
+    let move_grab_active = matches!(state.active_grab, Some(ActiveGrab::Move { .. }));
+    if configure_dirty && !state.overview.active && !move_grab_active {
         let visible_workspaces: Vec<u32> = if state.outputs.is_empty() {
             vec![state.active_workspace]
         } else {
@@ -5983,8 +6166,8 @@ fn handle_output_removed(
 
     migrate_output_workspaces(state, id, &removed, effects);
 
-    if let Some(ActiveGrab::Move { origin_output, .. }) = state.active_grab
-        && origin_output == id
+    if let Some(ActiveGrab::Move { origin_output, .. }) = &state.active_grab
+        && *origin_output == id
     {
         state.active_grab = None;
         state.drag_plugin_handled = false;
@@ -6580,10 +6763,16 @@ fn clear_grab_references_for_window(state: &mut CompositorState, id: WindowId) {
         state.drag_plugin_handled = false;
         state.snap_tiled_springs = false;
         state.drop_preview = None;
-    } else if let Some(ActiveGrab::Move { hovered_target, .. }) = &mut state.active_grab
-        && *hovered_target == Some(id)
+    } else if let Some(ActiveGrab::Move {
+        hovered_target,
+        snapshot_tiled_rects,
+        ..
+    }) = &mut state.active_grab
     {
-        *hovered_target = None;
+        snapshot_tiled_rects.remove(&id);
+        if *hovered_target == Some(id) {
+            *hovered_target = None;
+        }
     } else if let Some(ActiveGrab::Resize { stack_divider, .. }) = &mut state.active_grab
         && stack_divider
             .as_ref()
@@ -6821,10 +7010,45 @@ fn open_overview_internal(
     layout_dirty: &mut bool,
 ) {
     let ws = state.active_workspace;
-    state.active_grab = None;
-    state.drag_plugin_handled = false;
-    state.snap_tiled_springs = false;
-    state.drop_preview = None;
+    if let Some(grab) = state.active_grab.take() {
+        let was_plugin = state.drag_plugin_handled;
+        state.drag_plugin_handled = false;
+        state.snap_tiled_springs = false;
+        state.drop_preview = None;
+        if was_plugin {
+            let (kind, window, pointer) = match grab {
+                ActiveGrab::Move {
+                    window,
+                    current_pointer,
+                    ..
+                } => (DragKind::Move, window, current_pointer),
+                ActiveGrab::Resize {
+                    window,
+                    current_pointer,
+                    ..
+                } => (DragKind::Resize, window, current_pointer),
+            };
+            let grab_ws = state.windows.get(&window).map_or(ws, |w| w.workspace);
+            let (ox, oy) = state.output_layout_origin(grab_ws);
+            if let Some(engine) = layout.as_deref_mut() {
+                let input = state.layout_input_for_workspace(grab_ws);
+                let _ = engine.on_event(
+                    grab_ws,
+                    &LayoutEvent::DragEnd {
+                        kind,
+                        window,
+                        pointer: (pointer.0 - ox, pointer.1 - oy),
+                        cancelled: true,
+                    },
+                    &input,
+                );
+            }
+        }
+    } else {
+        state.drag_plugin_handled = false;
+        state.snap_tiled_springs = false;
+        state.drop_preview = None;
+    }
     state.overview_saved_decorations.clear();
     state.overview_saved_poses.clear();
     state.overview.active = true;
@@ -7671,11 +7895,46 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
             .collect()
     };
 
+    let preview_swap: Option<(u32, WindowId, WindowId)> = if !state.drag_plugin_handled
+        && let Some(ActiveGrab::Move {
+            window,
+            hovered_target: Some(target),
+            was_floating: false,
+            origin_output,
+            hovered_output,
+            ..
+        }) = &state.active_grab
+        && hovered_output.unwrap_or(*origin_output) == *origin_output
+        && *window != *target
+    {
+        match (state.windows.get(window), state.windows.get(target)) {
+            (Some(w), Some(t))
+                if !w.stashed
+                    && !t.stashed
+                    && !w.floating
+                    && !t.floating
+                    && w.workspace == t.workspace =>
+            {
+                Some((w.workspace, *window, *target))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     for (ws, out_rect, insets) in targets {
         if state.overview.active && ws == state.overview.workspace {
             continue;
         }
-        let input = state.layout_input_for_workspace(ws);
+        let mut input = state.layout_input_for_workspace(ws);
+        let is_preview_ws = if let Some((pws, a, b)) = preview_swap
+            && pws == ws
+        {
+            swap_layout_input_windows(&mut input.windows, a, b)
+        } else {
+            false
+        };
         let computed_poses = if let Some(engine) = layout.as_deref_mut() {
             match engine.compute(&input) {
                 Ok(poses) => poses,
@@ -7737,7 +7996,9 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
                     }
                     win.desired_pose = pose;
                 } else {
-                    win.tiled_rect = pose.rect;
+                    if !is_preview_ws {
+                        win.tiled_rect = pose.rect;
+                    }
                     if win.maximized && !win.fullscreen {
                         let z = if top_maximized_tiled == Some(id) {
                             FLOATING_BASE_Z - 1
@@ -7821,14 +8082,30 @@ fn apply_layout(state: &mut CompositorState, layout: &mut Option<&mut dyn Layout
     }
 }
 
+fn swap_layout_input_windows(windows: &mut [LayoutWindow], a: WindowId, b: WindowId) -> bool {
+    let Some(ia) = windows.iter().position(|w| w.id == a) else {
+        return false;
+    };
+    let Some(ib) = windows.iter().position(|w| w.id == b) else {
+        return false;
+    };
+    if ia == ib {
+        return false;
+    }
+    windows.swap(ia, ib);
+    windows[ia].order = ia;
+    windows[ib].order = ib;
+    true
+}
+
 fn apply_active_move_pose(state: &mut CompositorState) {
-    let Some(ActiveGrab::Move {
+    let Some(&ActiveGrab::Move {
         window,
         start_pointer,
         start_rect,
         current_pointer,
         ..
-    }) = state.active_grab
+    }) = state.active_grab.as_ref()
     else {
         return;
     };
@@ -17228,5 +17505,261 @@ mod tests {
         assert!(win_fs.fullscreen);
         assert_eq!(win_fs.desired_pose.rect, full_rect);
         assert!((win_fs.desired_pose.opacity - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn live_move_preview_shifts_tiles_freezes_hit_test_suppresses_configure_and_reverts_cleanly() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        // Widen master to 0.65 so master vs stack slots have starkly different widths
+        // (classic boundary-oscillation test case if hit-testing weren't frozen!).
+        let _ = reduce(&mut state, Action::ResizeMaster { delta: 0.10 });
+
+        let r1_orig = state.window(w1).expect("w1").desired_pose.rect;
+        let r2_orig = state.window(w2).expect("w2").desired_pose.rect;
+        let r3_orig = state.window(w3).expect("w3").desired_pose.rect;
+        assert!(
+            r1_orig.width > r2_orig.width + 200.0,
+            "master slot must be significantly wider than stack slot"
+        );
+
+        // 1. Begin dragging stack window `w2` (currently unfocused -> focuses w2, zero ConfigureWindow).
+        let start_pt = (r2_orig.x + 80.0, r2_orig.y + 80.0);
+        let begin_fx = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w2,
+                pointer: start_pt,
+            },
+        );
+        assert!(
+            !begin_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. })),
+            "BeginMove must emit zero ConfigureWindow effects: {begin_fx:?}"
+        );
+        assert_eq!(state.drop_preview(), None);
+
+        // 2. Drag `w2` into the right edge of `w1`'s original master slot (inside w1's pre-drag
+        //    master slot, strictly outside w1's post-swap stack slot!).
+        let boundary_pt = (r1_orig.x + r1_orig.width - 30.0, r1_orig.y + 200.0);
+        let update_fx = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: boundary_pt,
+            },
+        );
+        assert!(
+            !update_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. })),
+            "UpdateGrab during ActiveGrab::Move must emit zero ConfigureWindow effects"
+        );
+        assert_eq!(
+            state.drop_preview(),
+            None,
+            "same-output live layout-shift preview must suppress drop_preview overlay"
+        );
+        assert_eq!(state.active_drop_target(), Some(w1));
+        assert_eq!(
+            state.window_order(),
+            &[w1, w2, w3],
+            "real persistent order must stay untouched until EndGrab"
+        );
+        // Surrounding window `w1` immediately previews `w2`'s stack slot while `w2` tracks pointer 1:1.
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.rect,
+            r2_orig,
+            "w1 must shift into w2's stack slot during live preview"
+        );
+        assert_eq!(state.window(w3).expect("w3").desired_pose.rect, r3_orig);
+        let w2_drag_pose = &state.window(w2).expect("w2").desired_pose;
+        assert_eq!(
+            w2_drag_pose.rect,
+            Rect::new(
+                r2_orig.x + (boundary_pt.0 - start_pt.0),
+                r2_orig.y + (boundary_pt.1 - start_pt.1),
+                r2_orig.width,
+                r2_orig.height,
+            )
+        );
+        assert_eq!(w2_drag_pose.z_index, DRAG_ACTIVE_Z);
+
+        // 3. Nudge pointer by 1px at the exact master/stack overlap zone: frozen pre-drag snapshot
+        //    guarantees zero oscillation!
+        let nudge_fx = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (boundary_pt.0 - 1.0, boundary_pt.1),
+            },
+        );
+        assert!(
+            !nudge_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. })),
+            "nudging pointer during ActiveGrab::Move must emit zero ConfigureWindow effects"
+        );
+        assert_eq!(
+            state.active_drop_target(),
+            Some(w1),
+            "hit-test against frozen pre-drag snapshot must not oscillate"
+        );
+        assert_eq!(state.window(w1).expect("w1").desired_pose.rect, r2_orig);
+
+        // 4. Dragging back onto w2's own original slot clears hovered_target and shifts w1 back.
+        let revert_fx = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (r2_orig.x + 120.0, r2_orig.y + 120.0),
+            },
+        );
+        assert!(
+            !revert_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
+        );
+        assert_eq!(state.active_drop_target(), None);
+        assert_eq!(state.window(w1).expect("w1").desired_pose.rect, r1_orig);
+
+        // 5. Drag onto w1 again and commit with EndGrab -> order swaps and ConfigureWindow emits once.
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: boundary_pt,
+            },
+        );
+        let end_fx = reduce(&mut state, Action::EndGrab);
+        assert_eq!(state.window_order(), &[w2, w1, w3]);
+        assert_eq!(state.window(w2).expect("w2").desired_pose.rect, r1_orig);
+        assert_eq!(state.window(w1).expect("w1").desired_pose.rect, r2_orig);
+        assert!(
+            end_fx.iter().any(|e| matches!(
+                e,
+                Effect::ConfigureWindow { id, size, .. }
+                    if *id == w2 && *size == Size::new(r1_orig.width as i32, r1_orig.height as i32)
+            )),
+            "EndGrab must emit ConfigureWindow for swapped w2: {end_fx:?}"
+        );
+        assert!(
+            end_fx.iter().any(|e| matches!(
+                e,
+                Effect::ConfigureWindow { id, size, .. }
+                    if *id == w1 && *size == Size::new(r2_orig.width as i32, r2_orig.height as i32)
+            )),
+            "EndGrab must emit ConfigureWindow for swapped w1: {end_fx:?}"
+        );
+
+        // 6. CancelGrab mid-drag cleanly reverts live preview without mutating order or sizes.
+        let _ = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w3,
+                pointer: (r3_orig.x + 50.0, r3_orig.y + 50.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (r1_orig.x + 100.0, r1_orig.y + 100.0),
+            },
+        );
+        assert_eq!(state.window(w2).expect("w2").desired_pose.rect, r3_orig);
+        let cancel_fx = reduce(&mut state, Action::CancelGrab);
+        assert!(state.active_grab().is_none());
+        assert_eq!(state.drop_preview(), None);
+        assert_eq!(state.window_order(), &[w2, w1, w3]);
+        assert_eq!(state.window(w2).expect("w2").desired_pose.rect, r1_orig);
+        assert_eq!(state.window(w1).expect("w1").desired_pose.rect, r2_orig);
+        assert_eq!(state.window(w3).expect("w3").desired_pose.rect, r3_orig);
+        assert!(
+            !cancel_fx.iter().any(|e| matches!(
+                e,
+                Effect::ConfigureWindow { id, size, .. }
+                    if *id == w2 && *size != Size::new(r1_orig.width as i32, r1_orig.height as i32)
+            )),
+            "CancelGrab must never configure transient preview dimensions"
+        );
+    }
+
+    #[test]
+    fn cross_output_drag_reverts_origin_live_preview_and_resize_grab_still_configures_live() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let out2 = make_output(2, "DP-2", 1000.0, 0.0, 1000.0, 600.0, 2);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let r1_orig = state.window(w1).expect("w1").desired_pose.rect;
+        let r2_orig = state.window(w2).expect("w2").desired_pose.rect;
+
+        // Drag w2 onto w1 (same output) -> live preview swaps w1 into w2's slot, drop_preview = None.
+        let _ = reduce(
+            &mut state,
+            Action::BeginMove {
+                window: w2,
+                pointer: (r2_orig.x + 50.0, r2_orig.y + 50.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (r1_orig.x + 100.0, r1_orig.y + 100.0),
+            },
+        );
+        assert_eq!(state.drop_preview(), None);
+        assert_eq!(state.window(w1).expect("w1").desired_pose.rect, r2_orig);
+
+        // Drag onto independent output 2 -> origin output live preview reverts w1 back to r1_orig!
+        let cross_fx = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (1400.0, 300.0),
+            },
+        );
+        assert!(
+            !cross_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { .. })),
+            "cross-output UpdateGrab must emit zero ConfigureWindow effects"
+        );
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.rect,
+            r1_orig,
+            "dragging onto another independent output must cleanly revert origin preview"
+        );
+        let _ = reduce(&mut state, Action::CancelGrab);
+        assert_eq!(state.window(w2).expect("w2").workspace, 1);
+        assert_eq!(state.window(w1).expect("w1").desired_pose.rect, r1_orig);
+        assert_eq!(state.window(w2).expect("w2").desired_pose.rect, r2_orig);
+
+        // Sanity check: ActiveGrab::Resize MUST still emit ConfigureWindow live during UpdateGrab!
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: w1,
+                pointer: (r1_orig.x + r1_orig.width - 10.0, r1_orig.y + 100.0),
+                edges: Some(ResizeEdges::RIGHT),
+            },
+        );
+        let resize_fx = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (r1_orig.x + r1_orig.width + 60.0, r1_orig.y + 100.0),
+            },
+        );
+        assert!(
+            resize_fx
+                .iter()
+                .any(|e| matches!(e, Effect::ConfigureWindow { id, .. } if *id == w1)),
+            "ActiveGrab::Resize MUST still emit ConfigureWindow live during UpdateGrab"
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
     }
 }

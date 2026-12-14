@@ -536,6 +536,88 @@ mod tests {
     }
 
     #[test]
+    fn drop_target_decoration_uses_nine_slice_fast_path_across_themes_and_respects_reduced_motion()
+    {
+        let set = CompiledDecorationSet::builtin_default();
+        let drop_ctx = WindowDecorationContext {
+            window_id: WindowId(42),
+            drop_target: true,
+            ..WindowDecorationContext::default()
+        };
+        let default_drop_spec = set.evaluate(&drop_ctx);
+
+        // Also validate neon-style dual-tone solid rings + pulsing outer/inner glow stays 9-slice.
+        let neon_drop_spec = DecorationSpec {
+            borders: vec![
+                BorderLayerSpec {
+                    widths: BorderWidths::Uniform(3.0),
+                    placement: kylver_core::BorderPlacement::Outside,
+                    paint: BorderPaint::Solid(ColorRef::token("text.success")),
+                    dash: None,
+                    ..BorderLayerSpec::default()
+                },
+                BorderLayerSpec {
+                    widths: BorderWidths::Uniform(1.5),
+                    placement: kylver_core::BorderPlacement::Inside,
+                    paint: BorderPaint::Solid(ColorRef::token_alpha("border.accent", 0.85)),
+                    dash: None,
+                    ..BorderLayerSpec::default()
+                },
+            ],
+            glows: default_drop_spec.glows.clone(),
+            ..default_drop_spec.clone()
+        };
+
+        let mut light_tokens = SemanticTokens::dark_default();
+        light_tokens.is_light = true;
+
+        for (label, tokens) in [
+            ("dark", SemanticTokens::dark_default()),
+            ("light", light_tokens),
+        ] {
+            let look = KylverLook::from_tokens(&tokens);
+            for (pack, spec) in [("default", &default_drop_spec), ("neon", &neon_drop_spec)] {
+                let resolved = resolve_spec(spec, &tokens, &look);
+                let comp_t0 = compile_window_decoration(&resolved, 800, 600, 0.0, true);
+                let comp_t1 = compile_window_decoration(&resolved, 800, 600, 0.9, true);
+
+                let ul0 = comp_t0.underlay.as_ref().expect("drop_target underlay");
+                let ov0 = comp_t0.overlay.as_ref().expect("drop_target overlay");
+                assert!(
+                    matches!(ul0.mode, RenderMode::NineSlice { .. }),
+                    "{label}/{pack}: drop_target underlay must use NineSlice fast path"
+                );
+                assert!(
+                    matches!(ov0.mode, RenderMode::NineSlice { .. }),
+                    "{label}/{pack}: drop_target overlay must use NineSlice fast path"
+                );
+                assert!(
+                    ov0.instances
+                        .iter()
+                        .all(|inst| inst.params[1] != KIND_DASHED),
+                    "{label}/{pack}: drop_target must not emit KIND_DASHED instances"
+                );
+                // With animations enabled, breathing outer glow changes opacity between t=0 and t=0.9.
+                let ul1 = comp_t1.underlay.as_ref().expect("drop_target underlay t1");
+                assert_ne!(
+                    ul0.mode.cache_key(),
+                    ul1.mode.cache_key(),
+                    "{label}/{pack}: breathing drop_target glow must animate when animations_enabled"
+                );
+
+                // Reduced motion (`animations_enabled = false`) must freeze pulse statically.
+                let rm_t0 = compile_window_decoration(&resolved, 800, 600, 0.0, false);
+                let rm_t1 = compile_window_decoration(&resolved, 800, 600, 0.9, false);
+                assert_eq!(
+                    rm_t0.underlay.expect("rm ul0").mode.cache_key(),
+                    rm_t1.underlay.expect("rm ul1").mode.cache_key(),
+                    "{label}/{pack}: reduced motion must freeze drop_target glow statically"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn spring_transition_converges_and_settles_to_idle() {
         let tokens = SemanticTokens::dark_default();
         let mut set = CompiledDecorationSet::builtin_default();

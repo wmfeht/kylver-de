@@ -1754,6 +1754,88 @@ return M
             assert!((rects[2].width - 949.0).abs() <= 1.0);
         }
 
+        // Live layout-shift preview in BOTH bundled `kylver.master` and `kylver.dwindle`:
+        // dragging w2 onto w1 previews the swap live with zero mid-drag ConfigureWindow,
+        // suppressed drop_preview, frozen hit-test stability, and clean CancelGrab revert.
+        for layout_id in [DEFAULT_MASTER_LAYOUT_ID, DEFAULT_DWINDLE_LAYOUT_ID] {
+            let mut state = CompositorState::new(Size::new(1920, 1080));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetWorkspaceLayout(layout_id.to_owned()),
+                Some(&mut reg),
+            );
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: w1 }, Some(&mut reg));
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: w2 }, Some(&mut reg));
+            let _ = reduce_with_layout(&mut state, Action::WindowAdded { id: w3 }, Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::ResizeMaster { delta: 0.10 },
+                Some(&mut reg),
+            );
+
+            let r1_orig = state.window(w1).expect("w1").desired_pose.rect;
+            let r2_orig = state.window(w2).expect("w2").desired_pose.rect;
+            let r3_orig = state.window(w3).expect("w3").desired_pose.rect;
+
+            let begin_fx = reduce_with_layout(
+                &mut state,
+                Action::BeginMove {
+                    window: w2,
+                    pointer: (r2_orig.x + 60.0, r2_orig.y + 60.0),
+                },
+                Some(&mut reg),
+            );
+            assert!(
+                !begin_fx
+                    .iter()
+                    .any(|e| matches!(e, kylver_core::Effect::ConfigureWindow { .. })),
+                "{layout_id}: BeginMove must emit zero ConfigureWindow"
+            );
+
+            // Hover near right edge of w1's wide primary slot -> w1 shifts into w2's slot live!
+            let target_pt = (r1_orig.x + r1_orig.width - 25.0, r1_orig.y + 120.0);
+            let update_fx = reduce_with_layout(
+                &mut state,
+                Action::UpdateGrab { pointer: target_pt },
+                Some(&mut reg),
+            );
+            assert!(
+                !update_fx
+                    .iter()
+                    .any(|e| matches!(e, kylver_core::Effect::ConfigureWindow { .. })),
+                "{layout_id}: UpdateGrab must emit zero ConfigureWindow"
+            );
+            assert_eq!(state.drop_preview(), None);
+            assert_eq!(state.active_drop_target(), Some(w1));
+            assert_eq!(
+                state.window(w1).expect("w1").desired_pose.rect,
+                r2_orig,
+                "{layout_id}: w1 must shift into w2's slot during live preview"
+            );
+            assert_eq!(state.window(w3).expect("w3").desired_pose.rect, r3_orig);
+
+            // 1px nudge inside w1's frozen pre-drag slot must not oscillate.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::UpdateGrab {
+                    pointer: (target_pt.0 - 1.0, target_pt.1),
+                },
+                Some(&mut reg),
+            );
+            assert_eq!(state.active_drop_target(), Some(w1));
+            assert_eq!(state.window(w1).expect("w1").desired_pose.rect, r2_orig);
+
+            // CancelGrab restores exact pre-drag rects and order.
+            let _ = reduce_with_layout(&mut state, Action::CancelGrab, Some(&mut reg));
+            assert_eq!(state.window_order(), &[w1, w2, w3]);
+            assert_eq!(state.window(w1).expect("w1").desired_pose.rect, r1_orig);
+            assert_eq!(state.window(w2).expect("w2").desired_pose.rect, r2_orig);
+            assert_eq!(state.window(w3).expect("w3").desired_pose.rect, r3_orig);
+        }
+
         // 3-window vertical stack edge tests in bundled `kylver.master`:
         // Top stack window's outer top screen edge dragged down (+100) must shrink it (523 -> 423).
         for edges in [Some(ResizeEdges::TOP), None] {
