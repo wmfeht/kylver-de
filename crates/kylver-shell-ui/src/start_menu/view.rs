@@ -1796,7 +1796,11 @@ fn pinned_tile_visual(tile: &PinnedTile, selected: bool, look: &KylverLook) -> E
             .radius(radius_px(look, 6.0))
             .fill(kit.c.text_base)
             .a11y_hidden()
-            .child(icons::render_icon(icon_spec.art, 22.0, kit.c.bg_base))
+            .child(icons::render_icon(
+                icon_spec.art,
+                22.0,
+                look.transparency.opaque(look.bg_base),
+            ))
     } else if icon_spec.name == IconName::AppWindow {
         // Monogram badge for apps without a dedicated Lucide icon.
         row()
@@ -2852,7 +2856,11 @@ fn app_icon_tile(look: &KylverLook, spec: AppIconSpec, label: &str, selected: bo
             .radius(radius_px(look, 4.0))
             .fill(kit.c.text_base)
             .a11y_hidden()
-            .child(icons::render_icon(spec.art, 16.0, kit.c.bg_base));
+            .child(icons::render_icon(
+                spec.art,
+                16.0,
+                look.transparency.opaque(look.bg_base),
+            ));
     }
 
     if spec.name == IconName::AppWindow {

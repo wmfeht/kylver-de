@@ -4322,4 +4322,119 @@ success = "#7bc47f"
             );
         }
     }
+
+    #[test]
+    fn start_menu_branded_app_icon_glyphs_stay_opaque_at_zero_surface_opacity() {
+        use kylver_tokens::SemanticTokens;
+
+        let mut tokens = SemanticTokens::dark_default();
+        tokens.transparency.surface_opacity = 0.0;
+        tokens.transparency.raised_opacity = 0.0;
+        tokens.transparency.frosted_glass = false;
+        let look = KylverLook::from_tokens(&tokens);
+        // Sanity check: `kit.c.bg_base` has alpha 0.0 under `surface_opacity = 0.0`, while
+        // `look.transparency.opaque(look.bg_base)` stays opaque (`a = 1.0`).
+        assert!(look.kit.c.bg_base.a.abs() < 1e-4);
+        assert!((look.transparency.opaque(look.bg_base).a - 1.0).abs() < 1e-6);
+
+        let mut launcher = fixture_launcher();
+        launcher.apps.push(sample_app(
+            "kylver",
+            "Kylver Settings",
+            "kylver-settings",
+            false,
+            AppBadge::None,
+            &["settings"],
+        ));
+        launcher.menu_tree =
+            build_kylver_menu_tree(&launcher.apps, kylver_services::bundled_preset_names());
+        launcher.pins = PinStore::from_ids(["apps.kylver".to_owned()]);
+
+        let state = StartMenuState::new(look.clone(), launcher, LauncherConfig::default());
+        let mut panel = StartMenu::from_state(state)
+            .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
+            .into_rune_panel()
+            .expect("create start menu panel");
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        panel.set_viewport((1440.0, 900.0), 1.0);
+        panel.set_visible(true);
+        panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let meta = panel
+            .step_frame(0.0, &dispatcher)
+            .expect("render home")
+            .expect("commit home");
+        assert_eq!(meta.glass.blur_px, 0);
+        assert_eq!(meta.glass.opacity_u8, 0);
+
+        // 1. Pinned tile (`pinned_tile_visual` branded_tile branch) glyph must remain opaque.
+        let srgb = panel.cpu_runtime().runtime().srgb_blend();
+        let expected_glyph = expected_premul(look.transparency.opaque(look.bg_base), srgb);
+        let (pin_rect, _) = panel
+            .cpu_runtime()
+            .runtime()
+            .presented(&pinned_tile_key("apps.kylver"))
+            .expect("branded pinned tile presented");
+        let pin_glyph = panel
+            .cpu_runtime()
+            .instances()
+            .iter()
+            .copied()
+            .find(|inst| {
+                inst.params[1] != 0.0
+                    && inst.rect[0] >= pin_rect[0] - 1.0
+                    && inst.rect[1] >= pin_rect[1] - 1.0
+                    && inst.rect[0] + inst.rect[2] <= pin_rect[0] + pin_rect[2] + 1.0
+                    && inst.rect[1] + inst.rect[3] <= pin_rect[1] + pin_rect[3] + 1.0
+                    && approx_rgba(inst.fill, expected_glyph, 0.02)
+            })
+            .expect("branded pinned tile icon glyph must render with opaque bg_base fill");
+        assert!(
+            (pin_glyph.fill[3] - 1.0).abs() < 0.02,
+            "branded pinned tile glyph alpha must stay opaque at surface_opacity=0.0, got {:?}",
+            pin_glyph.fill
+        );
+
+        // 2. Browse Apps row (`app_icon_tile` branded_tile branch) glyph must remain opaque.
+        panel.cpu_runtime_mut().update_state(|s, _tx| {
+            s.open_all_apps(None);
+            true
+        });
+        panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("render browse apps");
+        let row_idx = panel
+            .cpu_runtime()
+            .runtime()
+            .state
+            .browse_rows
+            .iter()
+            .position(|r| r.item_id == "apps.kylver")
+            .expect("apps.kylver row in browse apps");
+        let (row_rect, _) = panel
+            .cpu_runtime()
+            .runtime()
+            .presented(&row_element_key(row_idx))
+            .expect("apps.kylver browse row presented");
+        let row_glyph = panel
+            .cpu_runtime()
+            .instances()
+            .iter()
+            .copied()
+            .find(|inst| {
+                inst.params[1] != 0.0
+                    && inst.rect[0] >= row_rect[0] - 1.0
+                    && inst.rect[1] >= row_rect[1] - 1.0
+                    && inst.rect[0] + inst.rect[2] <= row_rect[0] + row_rect[2] + 1.0
+                    && inst.rect[1] + inst.rect[3] <= row_rect[1] + row_rect[3] + 1.0
+                    && approx_rgba(inst.fill, expected_glyph, 0.02)
+            })
+            .expect("branded app_icon_tile glyph must render with opaque bg_base fill");
+        assert!(
+            (row_glyph.fill[3] - 1.0).abs() < 0.02,
+            "branded app_icon_tile glyph alpha must stay opaque at surface_opacity=0.0, got {:?}",
+            row_glyph.fill
+        );
+    }
 }
