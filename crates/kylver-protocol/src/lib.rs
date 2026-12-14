@@ -6,6 +6,6 @@ pub mod ipc;
 pub mod shm_ring;
 pub mod wayland;
 
-pub use ipc::ActivitySnapshot;
+pub use ipc::{ActivitySnapshot, AppCatalogWireEntry};
 pub use kylver_tokens as tokens;
 pub use wayland::{pack_u64, unpack_u64};

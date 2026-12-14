@@ -8,7 +8,7 @@ use kylver_protocol::ipc::{
 ///
 /// Updated directly when `kylver-shell-core` receives a `kylver_shell_v1.state_snapshot` event
 /// from the compositor.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct KylverCompositorSnapshot {
     raw: CompositorSnapshot,
     connected: bool,
@@ -83,6 +83,7 @@ impl KylverCompositorSnapshot {
                     maximized: false,
                     urgent: false,
                     geometry: [12, 42, 1896, 1026],
+                    ..WindowSummary::default()
                 }],
                 outputs: vec![OutputSummary {
                     name: "DP-1".to_owned(),
@@ -152,15 +153,25 @@ impl KylverCompositorSnapshot {
         &self.raw.windows
     }
 
-    /// Returns the currently focused top-level window, if any.
+    /// Returns all non-stashed top-level windows currently participating in regular workspaces.
+    #[must_use]
+    pub fn visible_windows(&self) -> Vec<&WindowSummary> {
+        self.raw.windows.iter().filter(|w| !w.stashed).collect()
+    }
+
+    /// Returns the currently focused non-stashed top-level window, if any.
     #[must_use]
     pub fn focused_window(&self) -> Option<&WindowSummary> {
         if let Some(focused_id) = self.raw.focused_window_id
-            && let Some(win) = self.raw.windows.iter().find(|w| w.id == focused_id)
+            && let Some(win) = self
+                .raw
+                .windows
+                .iter()
+                .find(|w| w.id == focused_id && !w.stashed)
         {
             return Some(win);
         }
-        self.raw.windows.iter().find(|w| w.focused)
+        self.raw.windows.iter().find(|w| w.focused && !w.stashed)
     }
 
     /// Returns the active layout plugin ID (falling back to the active workspace's `layout_id`).
@@ -299,6 +310,7 @@ mod tests {
                     maximized: false,
                     urgent: false,
                     geometry: [0, 30, 1280, 1410],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 42,
@@ -311,6 +323,7 @@ mod tests {
                     maximized: false,
                     urgent: false,
                     geometry: [1280, 30, 1280, 1410],
+                    ..WindowSummary::default()
                 },
             ],
             outputs: vec![OutputSummary {

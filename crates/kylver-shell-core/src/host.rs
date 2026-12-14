@@ -5,15 +5,17 @@
 //! [`ServiceHub`] reactive snapshots, and [`ShellAction`]s on a single `calloop` loop, and
 //! signals readiness/shutdown via `sd_notify`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
 use std::future::Future;
-use std::io::{BufRead, BufReader, Write};
-use std::os::fd::BorrowedFd;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,15 +26,18 @@ use calloop_wayland_source::WaylandSource;
 use kylver_luau::{
     ExtensionKind, ExtensionManager, ExtensionStatus, ManifestSource, ModalCtx, ModalSpec,
 };
-use kylver_protocol::ipc::{ActivitySnapshot, PanelSummary, sd_notify_ready, sd_notify_stopping};
+use kylver_protocol::ipc::{
+    ActivitySnapshot, AppCatalogWireEntry, PanelSummary, sd_notify_ready, sd_notify_stopping,
+};
 use kylver_protocol::shm_ring::FrameCommitMeta;
 use kylver_services::bluetooth::validate_bluetooth_address;
 use kylver_services::idle::default_stay_awake_path;
 use kylver_services::io_host::{ProcessRunSpec, process_run};
 use kylver_services::launcher::actions::{
-    detect_terminal_command, open_recent_file_with_env, reap_exited_children,
+    detect_terminal_command, open_recent_file_with_env, parse_exec_argv, reap_exited_children,
     spawn_command_line_with_env,
 };
+use kylver_services::launcher::{LauncherActionKind, MenuKind};
 use kylver_services::pipewire::{VOLUME_MAX, VOLUME_MIN, volume_to_percent};
 use kylver_services::polkit::PolkitPromptKind;
 use kylver_services::{
@@ -41,6 +46,7 @@ use kylver_services::{
     ServiceHub, ServiceSlice, SessionPowerAction, ShellSnapshot, SliceRevisions,
 };
 use rune::{KeyEvent, PointerButton};
+use rustix::fs::{MemfdFlags, memfd_create};
 use thiserror::Error;
 use wayland_client::Connection;
 use wayland_client::backend::ObjectId;
@@ -203,6 +209,7 @@ trait HostTransport {
     fn switch_keyboard_layout(&mut self, delta: i32) -> bool;
     fn set_keyboard_layout_index(&mut self, index: u32) -> bool;
     fn sync_activity_snapshot(&self, json_payload: &str) -> bool;
+    fn sync_app_catalog_fd(&self, memfd: BorrowedFd<'_>, byte_size: u32) -> bool;
     fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool;
     fn clear_idle_timeout(&mut self, kind: IdleNotificationKind);
     fn sync_text_input(
@@ -347,6 +354,10 @@ impl HostTransport for WaylandShellState {
 
     fn sync_activity_snapshot(&self, json_payload: &str) -> bool {
         WaylandShellState::sync_activity_snapshot(self, json_payload)
+    }
+
+    fn sync_app_catalog_fd(&self, memfd: BorrowedFd<'_>, byte_size: u32) -> bool {
+        WaylandShellState::sync_app_catalog_fd(self, memfd, byte_size)
     }
 
     fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
@@ -711,6 +722,7 @@ impl ShellHost {
             latest_snapshot: initial_snapshot,
             last_slices: initial_slices,
             last_activity_snapshot: None,
+            last_app_catalog: None,
             activity_pipewire_ready,
             activity_media_ready,
             activity_tray_ready,
@@ -727,6 +739,8 @@ impl ShellHost {
             settings_socket_override: None,
             #[cfg(test)]
             settings_bin_override: None,
+            #[cfg(test)]
+            launched_desktop_apps: None,
         };
 
         // Mount registered global panels (e.g. StartMenu) and per-output status bars.
@@ -749,6 +763,7 @@ impl ShellHost {
         // steady-state loop.
         runtime.arm_idle_timers();
         runtime.sync_activity_snapshot_if_changed(true);
+        runtime.sync_app_catalog_if_changed(true);
         runtime.process_wayland_events();
         runtime.commit_pending_frames();
         let _ = connection.flush();
@@ -1131,6 +1146,9 @@ fn run_event_loop<T: HostTransport>(
     }
 }
 
+#[cfg(test)]
+type LaunchedDesktopAppLog = Arc<Mutex<Vec<(String, u32, String, Vec<String>, bool)>>>;
+
 struct HostRuntime<T: HostTransport> {
     hub: ServiceHub,
     wayland: T,
@@ -1149,6 +1167,7 @@ struct HostRuntime<T: HostTransport> {
     latest_snapshot: Arc<ShellSnapshot>,
     last_slices: SliceRevisions,
     last_activity_snapshot: Option<ActivitySnapshot>,
+    last_app_catalog: Option<Vec<AppCatalogWireEntry>>,
     activity_pipewire_ready: bool,
     activity_media_ready: bool,
     activity_tray_ready: bool,
@@ -1165,6 +1184,8 @@ struct HostRuntime<T: HostTransport> {
     settings_socket_override: Option<PathBuf>,
     #[cfg(test)]
     settings_bin_override: Option<String>,
+    #[cfg(test)]
+    launched_desktop_apps: Option<LaunchedDesktopAppLog>,
 }
 
 /// Computes initial `(pipewire_ready, media_ready, tray_ready)` flags for gating the first
@@ -1248,6 +1269,169 @@ pub fn build_activity_snapshot(snapshot: &ShellSnapshot) -> ActivitySnapshot {
     activity
 }
 
+/// Extracts the executable basename from a parsed `.desktop` `Exec=` argv, skipping leading
+/// `env` / `KEY=VALUE` wrapper tokens.
+fn extract_exec_basename(exec_argv: &[String]) -> String {
+    for tok in exec_argv {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed);
+        if base == "env" || trimmed.contains('=') {
+            continue;
+        }
+        return base.to_owned();
+    }
+    exec_argv
+        .first()
+        .and_then(|tok| Path::new(tok).file_name().and_then(|s| s.to_str()))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Builds a deterministic sorted list of [`AppCatalogWireEntry`] items from the live
+/// [`ShellSnapshot::launcher`] state (all installed desktop applications in `apps` and `menu_tree`,
+/// incorporating Start Menu pins, recent command-history rank, resolved icon paths, and fallback
+/// `exec_argv`) for `kylver_shell_manager_v1.sync_app_catalog_fd` (protocol v6).
+#[must_use]
+pub fn build_app_catalog(snapshot: &ShellSnapshot) -> Vec<AppCatalogWireEntry> {
+    let launcher = &snapshot.launcher;
+
+    // Build recency rank lookup from command-runner MRU history (highest rank = most recent).
+    let history_entries = &launcher.command_history.entries;
+    let history_len = history_entries.len();
+    let mut recent_ranks: HashMap<String, u32> = HashMap::new();
+    for (idx, hist) in history_entries.iter().enumerate() {
+        let rank = u32::try_from(history_len.saturating_sub(idx)).unwrap_or(u32::MAX);
+        let argv = parse_exec_argv(&hist.command);
+        let base = extract_exec_basename(&argv).to_ascii_lowercase();
+        if !base.is_empty() {
+            recent_ranks
+                .entry(base)
+                .and_modify(|existing| *existing = (*existing).max(rank))
+                .or_insert(rank);
+        }
+    }
+
+    let mut entries = Vec::with_capacity(launcher.apps.len());
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+
+    for app in &launcher.apps {
+        let desktop_id = app.desktop_id.trim();
+        if desktop_id.is_empty() || !seen_ids.insert(desktop_id.to_owned()) {
+            continue;
+        }
+        let exec_argv = parse_exec_argv(&app.exec);
+        let exec_basename = extract_exec_basename(&exec_argv);
+        let app_id = app
+            .startup_wm_class
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(desktop_id)
+            .to_owned();
+        let pinned = launcher.pins.is_pinned(&app.id) || launcher.pins.is_pinned(desktop_id);
+        let recent_rank = recent_ranks
+            .get(&exec_basename.to_ascii_lowercase())
+            .copied()
+            .max(recent_ranks.get(&desktop_id.to_ascii_lowercase()).copied())
+            .unwrap_or(0);
+
+        entries.push(AppCatalogWireEntry {
+            desktop_id: desktop_id.to_owned(),
+            name: app.name.clone(),
+            generic_name: app.generic_name.clone(),
+            app_id,
+            keywords: app.keywords.clone(),
+            exec_basename,
+            icon_name: app.icon_name.clone(),
+            icon_path: app
+                .icon_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            pinned,
+            recent_rank,
+            exec_argv,
+            terminal: app.terminal,
+        });
+    }
+
+    // Include any additional `MenuKind::App` entries present in `menu_tree` that were not already
+    // collected from `launcher.apps`.
+    for item_id in &launcher.menu_tree.order {
+        let Some(item) = launcher.menu_tree.items.get(item_id) else {
+            continue;
+        };
+        if item.kind != MenuKind::App {
+            continue;
+        }
+        let desktop_id = if !item.app_id.trim().is_empty() {
+            item.app_id.trim()
+        } else {
+            item.id
+                .strip_prefix("apps.")
+                .unwrap_or(item.id.as_str())
+                .trim()
+        };
+        if desktop_id.is_empty() || !seen_ids.insert(desktop_id.to_owned()) {
+            continue;
+        }
+        let (exec_argv, terminal) = match &item.action_kind {
+            LauncherActionKind::LaunchApp { exec, terminal, .. } => {
+                (parse_exec_argv(exec), *terminal)
+            }
+            _ => (Vec::new(), false),
+        };
+        let exec_basename = extract_exec_basename(&exec_argv);
+        let pinned = launcher.pins.is_pinned(&item.id) || launcher.pins.is_pinned(desktop_id);
+        let recent_rank = recent_ranks
+            .get(&exec_basename.to_ascii_lowercase())
+            .copied()
+            .max(recent_ranks.get(&desktop_id.to_ascii_lowercase()).copied())
+            .unwrap_or(0);
+
+        entries.push(AppCatalogWireEntry {
+            desktop_id: desktop_id.to_owned(),
+            name: item.label.clone(),
+            generic_name: item.description.clone(),
+            app_id: desktop_id.to_owned(),
+            keywords: item.aliases.clone(),
+            exec_basename,
+            icon_name: item.app_icon.clone(),
+            icon_path: item
+                .icon_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            pinned,
+            recent_rank,
+            exec_argv,
+            terminal,
+        });
+    }
+
+    entries.sort_by(|a, b| a.desktop_id.cmp(&b.desktop_id));
+    entries
+}
+
+fn write_app_catalog_memfd(bytes: &[u8]) -> std::io::Result<(File, u32)> {
+    let byte_size = u32::try_from(bytes.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "app catalog JSON exceeds u32 byte length",
+        )
+    })?;
+    let owned_fd =
+        memfd_create(c"kylver-app-catalog", MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?;
+    let mut file = File::from(owned_fd);
+    file.write_all(bytes)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok((file, byte_size))
+}
+
 impl<T: HostTransport> HostRuntime<T> {
     const fn is_activity_snapshot_ready(&self) -> bool {
         self.activity_pipewire_ready && self.activity_media_ready && self.activity_tray_ready
@@ -1265,6 +1449,84 @@ impl<T: HostTransport> HostRuntime<T> {
             let _ = self.wayland.sync_activity_snapshot(&json);
             self.last_activity_snapshot = Some(next);
         }
+    }
+
+    fn sync_app_catalog_if_changed(&mut self, force: bool) {
+        let next = build_app_catalog(&self.latest_snapshot);
+        if !force && self.last_app_catalog.as_ref() == Some(&next) {
+            return;
+        }
+        let bytes = match serde_json::to_vec(&next) {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to serialize app catalog for compositor sync");
+                return;
+            }
+        };
+        let (file, byte_size) = match write_app_catalog_memfd(&bytes) {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to create memfd for sync_app_catalog_fd");
+                return;
+            }
+        };
+        if self.wayland.sync_app_catalog_fd(file.as_fd(), byte_size) {
+            self.last_app_catalog = Some(next);
+        }
+    }
+
+    fn handle_launch_desktop_app(&mut self, desktop_id: &str, target_workspace: u32) {
+        let Some((resolved_id, program, args, terminal)) =
+            resolve_desktop_app_launch(&self.latest_snapshot, desktop_id)
+        else {
+            tracing::warn!(
+                %desktop_id,
+                target_workspace,
+                "cannot launch desktop app requested by compositor: no matching entry in launcher catalog"
+            );
+            return;
+        };
+
+        #[cfg(test)]
+        if let Some(ref recorder) = self.launched_desktop_apps {
+            recorder.lock().expect("launched_desktop_apps lock").push((
+                resolved_id,
+                target_workspace,
+                program,
+                args,
+                terminal,
+            ));
+            return;
+        }
+
+        let comp = self.latest_snapshot.compositor.raw();
+        let wayland_display =
+            (!comp.wayland_display.is_empty()).then(|| comp.wayland_display.clone());
+        let xwayland_display = comp.xwayland_display.clone();
+        tracing::info!(
+            desktop_id = %resolved_id,
+            target_workspace,
+            program = %program,
+            terminal,
+            "launching desktop app requested via kylver_shell_v1.launch_desktop_app"
+        );
+        self.hub.spawn_blocking(move || {
+            if let Err(err) = spawn_desktop_app_scoped(
+                &resolved_id,
+                &program,
+                &args,
+                terminal,
+                wayland_display.as_deref(),
+                xwayland_display.as_deref(),
+            ) {
+                tracing::warn!(
+                    desktop_id = %resolved_id,
+                    program = %program,
+                    error = %err,
+                    "failed to launch desktop app from overview ghost card"
+                );
+            }
+        });
     }
 
     fn arm_idle_timers(&mut self) {
@@ -1589,6 +1851,7 @@ impl<T: HostTransport> HostRuntime<T> {
         let pipewire_changed = snapshot.slices.pipewire != prev_slices.pipewire;
         let media_changed = snapshot.slices.media != prev_slices.media;
         let tray_changed = snapshot.slices.tray != prev_slices.tray;
+        let launcher_changed = snapshot.slices.launcher != prev_slices.launcher;
         if pipewire_changed {
             self.activity_pipewire_ready = true;
         }
@@ -1604,6 +1867,9 @@ impl<T: HostTransport> HostRuntime<T> {
 
         if activity_changed {
             self.sync_activity_snapshot_if_changed(false);
+        }
+        if launcher_changed {
+            self.sync_app_catalog_if_changed(false);
         }
 
         if theme_changed {
@@ -1803,11 +2069,7 @@ impl<T: HostTransport> HostRuntime<T> {
                     desktop_id,
                     target_workspace,
                 } => {
-                    tracing::info!(
-                        %desktop_id,
-                        target_workspace,
-                        "received launch_desktop_app event (full ghost launch wired in Phase 5)"
-                    );
+                    self.handle_launch_desktop_app(&desktop_id, target_workspace);
                 }
                 WaylandEvent::IdleChanged { kind, idled } => {
                     let actions = self.idle_daemon.on_idle_notification(kind, idled);
@@ -5230,6 +5492,212 @@ fn build_detached_app_command(
     Ok(cmd)
 }
 
+static SCOPE_LAUNCH_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn resolve_desktop_app_launch(
+    snapshot: &ShellSnapshot,
+    desktop_id: &str,
+) -> Option<(String, String, Vec<String>, bool)> {
+    let needle = desktop_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+
+    if let Some(app) = snapshot.launcher.apps.iter().find(|app| {
+        app.desktop_id == needle || app.id == needle || app.desktop_id.eq_ignore_ascii_case(needle)
+    }) {
+        let argv = parse_exec_argv(&app.exec);
+        let (program, args) = argv.split_first()?;
+        if program.trim().is_empty() {
+            return None;
+        }
+        return Some((
+            app.desktop_id.clone(),
+            program.clone(),
+            args.to_vec(),
+            app.terminal,
+        ));
+    }
+
+    for item_id in &snapshot.launcher.menu_tree.order {
+        let Some(item) = snapshot.launcher.menu_tree.items.get(item_id) else {
+            continue;
+        };
+        if item.kind != MenuKind::App {
+            continue;
+        }
+        let item_desktop_id = if !item.app_id.trim().is_empty() {
+            item.app_id.trim()
+        } else {
+            item.id
+                .strip_prefix("apps.")
+                .unwrap_or(item.id.as_str())
+                .trim()
+        };
+        if (item_desktop_id == needle
+            || item.id == needle
+            || item_desktop_id.eq_ignore_ascii_case(needle))
+            && let LauncherActionKind::LaunchApp { exec, terminal, .. } = &item.action_kind
+        {
+            let argv = parse_exec_argv(exec);
+            let (program, args) = argv.split_first()?;
+            if program.trim().is_empty() {
+                return None;
+            }
+            return Some((
+                item_desktop_id.to_owned(),
+                program.clone(),
+                args.to_vec(),
+                *terminal,
+            ));
+        }
+    }
+
+    None
+}
+
+fn sanitize_systemd_scope_unit(desktop_id: &str, seq: u64) -> String {
+    let mut slug = String::new();
+    for ch in desktop_id.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            slug.push(ch);
+        } else {
+            slug.push('_');
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches(|c| c == '.' || c == '-' || c == '_');
+    let slug = if slug.is_empty() { "desktop" } else { slug };
+    format!("app-kylver-{slug}-{}-{seq}.scope", std::process::id())
+}
+
+fn is_systemd_user_active() -> bool {
+    let runtime_dir = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => return false,
+    };
+    let has_systemd_socket = runtime_dir.join("systemd/private").exists();
+    if !has_systemd_socket {
+        return false;
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join("systemd-run").is_file())
+}
+
+fn build_scoped_desktop_app_command(
+    desktop_id: &str,
+    program: &str,
+    args: &[String],
+    terminal: bool,
+    wayland_display: Option<&str>,
+    xwayland_display: Option<&str>,
+    use_systemd_scope: bool,
+) -> Result<Command, String> {
+    if !use_systemd_scope {
+        return build_detached_app_command(
+            program,
+            args,
+            terminal,
+            wayland_display,
+            xwayland_display,
+        );
+    }
+    if program.trim().is_empty() {
+        return Err("empty program name".to_owned());
+    }
+
+    let seq = SCOPE_LAUNCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let unit_name = sanitize_systemd_scope_unit(desktop_id, seq);
+
+    let mut cmd = Command::new("systemd-run");
+    cmd.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        &format!("--unit={unit_name}"),
+        "--",
+    ]);
+
+    if terminal {
+        let (term_bin, term_args) = detect_terminal_command()
+            .ok_or_else(|| "no terminal emulator found in $TERMINAL or $PATH".to_owned())?;
+        cmd.arg(term_bin).args(term_args).arg(program).args(args);
+    } else {
+        cmd.arg(program).args(args);
+    }
+
+    cmd.env("XDG_SESSION_TYPE", "wayland")
+        .env("MOZ_ENABLE_WAYLAND", "1")
+        .env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if std::env::var("RUST_LOG")
+        .ok()
+        .is_some_and(|v| v.starts_with("kylver="))
+    {
+        cmd.env_remove("RUST_LOG");
+    }
+    if let Some(wd) = wayland_display.filter(|s| !s.is_empty()) {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    if let Some(xd) = xwayland_display.filter(|s| !s.is_empty()) {
+        cmd.env("DISPLAY", xd);
+    } else {
+        cmd.env_remove("DISPLAY");
+    }
+    Ok(cmd)
+}
+
+fn spawn_desktop_app_scoped(
+    desktop_id: &str,
+    program: &str,
+    args: &[String],
+    terminal: bool,
+    wayland_display: Option<&str>,
+    xwayland_display: Option<&str>,
+) -> Result<(), String> {
+    if is_systemd_user_active()
+        && let Ok(mut scoped_cmd) = build_scoped_desktop_app_command(
+            desktop_id,
+            program,
+            args,
+            terminal,
+            wayland_display,
+            xwayland_display,
+            true,
+        )
+    {
+        match scoped_cmd.spawn() {
+            Ok(child) => {
+                let mut guard = HOST_SPAWNED_CHILDREN
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.retain_mut(|existing| matches!(existing.try_wait(), Ok(None)));
+                guard.push(child);
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::debug!(
+                    desktop_id,
+                    program,
+                    error = %err,
+                    "systemd-run --user --scope launch failed; falling back to direct spawn"
+                );
+            }
+        }
+    }
+
+    spawn_detached_app(program, args, terminal, wayland_display, xwayland_display)
+}
+
 fn spawn_detached_app(
     program: &str,
     args: &[String],
@@ -5283,6 +5751,7 @@ mod tests {
         keyboard_layout_switches: Vec<i32>,
         keyboard_layout_indices: Vec<u32>,
         activity_snapshots: Vec<String>,
+        app_catalogs: Vec<String>,
         idle_timeouts: Vec<(IdleNotificationKind, u32)>,
         cleared_idle_timeouts: Vec<IdleNotificationKind>,
         text_input_syncs: Vec<PanelImeState>,
@@ -5506,6 +5975,22 @@ mod tests {
             true
         }
 
+        fn sync_app_catalog_fd(&self, memfd: BorrowedFd<'_>, byte_size: u32) -> bool {
+            use std::io::Read as _;
+            let owned = memfd.try_clone_to_owned().expect("clone catalog memfd");
+            let mut file = File::from(owned);
+            file.seek(SeekFrom::Start(0)).expect("rewind catalog memfd");
+            let mut buf = vec![0_u8; byte_size as usize];
+            file.read_exact(&mut buf).expect("read catalog memfd bytes");
+            let json = String::from_utf8(buf).expect("valid utf8 catalog json");
+            self.records
+                .lock()
+                .expect("records lock")
+                .app_catalogs
+                .push(json);
+            true
+        }
+
         fn register_idle_timeout(&mut self, kind: IdleNotificationKind, timeout_ms: u32) -> bool {
             self.records
                 .lock()
@@ -5619,6 +6104,7 @@ mod tests {
             latest_snapshot: snap,
             last_slices: slices,
             last_activity_snapshot: None,
+            last_app_catalog: None,
             activity_pipewire_ready: true,
             activity_media_ready: true,
             activity_tray_ready: true,
@@ -5633,6 +6119,7 @@ mod tests {
             session_quit_requested: false,
             settings_socket_override: None,
             settings_bin_override: None,
+            launched_desktop_apps: None,
         };
         (runtime, records)
     }
@@ -6056,6 +6543,7 @@ kinds = ["service"]
             latest_snapshot: snap,
             last_slices: slices,
             last_activity_snapshot: None,
+            last_app_catalog: None,
             activity_pipewire_ready: true,
             activity_media_ready: true,
             activity_tray_ready: true,
@@ -6070,6 +6558,7 @@ kinds = ["service"]
             session_quit_requested: false,
             settings_socket_override: None,
             settings_bin_override: None,
+            launched_desktop_apps: None,
         };
 
         let dispatch = |host: &mut HostRuntime<MockHostTransport>,
@@ -9223,6 +9712,186 @@ return M
             records.lock().expect("lock").activity_snapshots.len(),
             1,
             "once PipeWire, Media, and Tray have all reported, initial ActivitySnapshot must push"
+        );
+    }
+
+    #[test]
+    fn app_catalog_builds_from_launcher_deduplicates_syncs_and_dispatches_launch_desktop_app() {
+        use kylver_services::launcher::{AppBadge, DesktopApp, PinStore, build_kylver_menu_tree};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = ServiceHub::offline();
+        let (mut host, records) = new_test_host_with_hub(
+            hub.clone(),
+            DisplayCutouts::empty(),
+            tmp.path().join("stay-awake"),
+        );
+
+        let firefox = DesktopApp {
+            id: "apps.org.mozilla.firefox".to_owned(),
+            desktop_id: "org.mozilla.firefox".to_owned(),
+            name: "Firefox".to_owned(),
+            generic_name: "Web Browser".to_owned(),
+            comment: "Browse the web".to_owned(),
+            exec: "/usr/bin/firefox --new-window".to_owned(),
+            raw_exec: "/usr/bin/firefox --new-window %u".to_owned(),
+            icon_name: "firefox".to_owned(),
+            icon_path: Some(PathBuf::from(
+                "/usr/share/icons/hicolor/128x128/apps/firefox.png",
+            )),
+            keywords: vec!["internet".to_owned(), "browser".to_owned()],
+            categories: vec!["Network".to_owned()],
+            terminal: false,
+            startup_wm_class: Some("firefox".to_owned()),
+            badge: AppBadge::None,
+            desktop_file: PathBuf::from("/usr/share/applications/org.mozilla.firefox.desktop"),
+        };
+        let htop = DesktopApp {
+            id: "apps.htop".to_owned(),
+            desktop_id: "htop".to_owned(),
+            name: "htop".to_owned(),
+            generic_name: "Process Viewer".to_owned(),
+            comment: "Show System Processes".to_owned(),
+            exec: "htop".to_owned(),
+            raw_exec: "htop".to_owned(),
+            icon_name: "htop".to_owned(),
+            icon_path: None,
+            keywords: vec!["system".to_owned(), "monitor".to_owned()],
+            categories: vec!["System".to_owned()],
+            terminal: true,
+            startup_wm_class: None,
+            badge: AppBadge::Tui,
+            desktop_file: PathBuf::from("/usr/share/applications/htop.desktop"),
+        };
+
+        let mut snap = (*host.latest_snapshot).clone();
+        snap.launcher.apps = vec![firefox.clone(), htop.clone()];
+        snap.launcher.pins = PinStore::from_ids(vec!["apps.org.mozilla.firefox".to_owned()]);
+        snap.launcher.menu_tree = build_kylver_menu_tree::<&str>(&snap.launcher.apps, &[]);
+        snap.slices.launcher = snap.slices.launcher.wrapping_add(1);
+        host.apply_service_snapshot(Arc::new(snap.clone()));
+
+        // First launcher update pushes synced catalog over sync_app_catalog_fd.
+        assert_eq!(records.lock().expect("lock").app_catalogs.len(), 1);
+        let parsed: Vec<AppCatalogWireEntry> =
+            serde_json::from_str(&records.lock().expect("lock").app_catalogs[0])
+                .expect("valid catalog JSON");
+        assert_eq!(parsed.len(), 2);
+        // Sorted deterministically by desktop_id: htop then org.mozilla.firefox.
+        assert_eq!(parsed[0].desktop_id, "htop");
+        assert!(!parsed[0].pinned);
+        assert_eq!(parsed[0].exec_basename, "htop");
+        assert_eq!(parsed[0].exec_argv, vec!["htop"]);
+
+        assert_eq!(parsed[1].desktop_id, "org.mozilla.firefox");
+        assert_eq!(parsed[1].name, "Firefox");
+        assert_eq!(parsed[1].generic_name, "Web Browser");
+        assert_eq!(parsed[1].app_id, "firefox");
+        assert_eq!(parsed[1].exec_basename, "firefox");
+        assert_eq!(
+            parsed[1].exec_argv,
+            vec!["/usr/bin/firefox", "--new-window"]
+        );
+        assert_eq!(
+            parsed[1].icon_path.as_deref(),
+            Some("/usr/share/icons/hicolor/128x128/apps/firefox.png")
+        );
+        assert!(parsed[1].pinned);
+
+        // Unchanged catalog on a subsequent Launcher slice bump is deduplicated (not resent).
+        let mut same_snap = snap.clone();
+        same_snap.slices.launcher = same_snap.slices.launcher.wrapping_add(1);
+        host.apply_service_snapshot(Arc::new(same_snap));
+        assert_eq!(
+            records.lock().expect("lock").app_catalogs.len(),
+            1,
+            "unchanged app catalog must not be resent"
+        );
+
+        // Mutating pins changes catalog -> resent once.
+        let mut updated_snap = snap.clone();
+        updated_snap.launcher.pins = PinStore::from_ids(vec![
+            "apps.org.mozilla.firefox".to_owned(),
+            "apps.htop".to_owned(),
+        ]);
+        updated_snap.slices.launcher = updated_snap.slices.launcher.wrapping_add(2);
+        host.apply_service_snapshot(Arc::new(updated_snap));
+        assert_eq!(records.lock().expect("lock").app_catalogs.len(), 2);
+
+        // Verify systemd-run --user --scope command builder and direct fallback builder.
+        let scoped = build_scoped_desktop_app_command(
+            "org.mozilla.firefox",
+            "/usr/bin/firefox",
+            &["--new-window".to_owned()],
+            false,
+            Some("wayland-1"),
+            Some(":0"),
+            true,
+        )
+        .expect("build scoped command");
+        assert_eq!(scoped.get_program(), "systemd-run");
+        let scoped_args: Vec<String> = scoped
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(scoped_args.contains(&"--user".to_owned()));
+        assert!(scoped_args.contains(&"--scope".to_owned()));
+        assert!(
+            scoped_args
+                .iter()
+                .any(|a| a.starts_with("--unit=app-kylver-org.mozilla.firefox-")
+                    && a.ends_with(".scope"))
+        );
+        assert!(scoped_args.ends_with(&[
+            "--".to_owned(),
+            "/usr/bin/firefox".to_owned(),
+            "--new-window".to_owned()
+        ]));
+
+        let direct = build_scoped_desktop_app_command(
+            "org.mozilla.firefox",
+            "/usr/bin/firefox",
+            &["--new-window".to_owned()],
+            false,
+            Some("wayland-1"),
+            None,
+            false,
+        )
+        .expect("build direct fallback command");
+        assert_eq!(direct.get_program(), "/usr/bin/firefox");
+
+        // WaylandEvent::LaunchDesktopApp resolves and dispatches the matching desktop app cleanly.
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        host.launched_desktop_apps = Some(Arc::clone(&launched));
+        host.wayland.push_event(WaylandEvent::LaunchDesktopApp {
+            desktop_id: "org.mozilla.firefox".to_owned(),
+            target_workspace: 3,
+        });
+        host.wayland.push_event(WaylandEvent::LaunchDesktopApp {
+            desktop_id: "htop".to_owned(),
+            target_workspace: 2,
+        });
+        host.wayland.push_event(WaylandEvent::LaunchDesktopApp {
+            desktop_id: "nonexistent.app".to_owned(),
+            target_workspace: 1,
+        });
+        host.process_wayland_events();
+
+        let launched_guard = launched.lock().expect("lock");
+        assert_eq!(launched_guard.len(), 2);
+        assert_eq!(
+            launched_guard[0],
+            (
+                "org.mozilla.firefox".to_owned(),
+                3,
+                "/usr/bin/firefox".to_owned(),
+                vec!["--new-window".to_owned()],
+                false,
+            )
+        );
+        assert_eq!(
+            launched_guard[1],
+            ("htop".to_owned(), 2, "htop".to_owned(), Vec::new(), true)
         );
     }
 }

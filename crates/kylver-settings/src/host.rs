@@ -2409,7 +2409,10 @@ impl KylverSettingsHost for LiveSettingsHost {
 
     fn focus_settings_window(&self) -> Result<(), String> {
         if let Some(status) = self.query_compositor_status()
-            && let Some(win) = status.windows.iter().find(|w| w.app_id == crate::APP_ID)
+            && let Some(win) = status
+                .windows
+                .iter()
+                .find(|w| !w.stashed && w.app_id == crate::APP_ID)
         {
             let _ = self.send_ipc(&ControlRequest::WindowFocus { id: win.id });
         }

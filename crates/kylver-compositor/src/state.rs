@@ -31,10 +31,10 @@ use kylver_luau::{
 };
 use kylver_protocol::{
     ipc::{
-        CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,
-        CompositorSnapshot, CursorSnapshot, InputDeviceSummary, InputSnapshot,
-        KeyboardLayoutSnapshot, KeyboardLockState, NightLightCommand, NightLightSnapshot,
-        OutputSummary, OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
+        AppCatalogWireEntry, CaptureAction, CaptureAudioMode, CaptureEventPayload,
+        CaptureOverlayMode, CaptureTarget, CompositorSnapshot, CursorSnapshot, InputDeviceSummary,
+        InputSnapshot, KeyboardLayoutSnapshot, KeyboardLockState, NightLightCommand,
+        NightLightSnapshot, OutputSummary, OverviewSnapshot, WindowSummary, WorkspaceSnapshot,
     },
     wayland::server::{
         kylver_rune_surface_manager_v1::KylverRuneSurfaceManagerV1,
@@ -221,7 +221,10 @@ use crate::{
     session_lock::SessionLockRuntime,
     shell_protocol::{ShellPanelRecord, ShellProtocolState, panel_layer_rank},
     shell_supervisor::{ShellOwnershipMode, SupervisorStatus},
-    stash::{StashConfig, StashEvalDecision, StashSuspendManager, StashWindowContext, open_pidfd},
+    stash::{
+        OverviewConfig, StashConfig, StashEvalDecision, StashSuspendManager, StashWindowContext,
+        open_pidfd,
+    },
     syncobj::{
         SyncobjInitStatus, build_vulkan_dmabuf_feedback, clear_surface_sync_points,
         evaluate_syncobj_readiness, snapshot_surface_sync_points,
@@ -652,6 +655,70 @@ struct ActiveKeyRepeat {
     interval: Duration,
 }
 
+/// TTL for pending ghost-card launch workspace affinity entries (`15 s`).
+const GHOST_LAUNCH_AFFINITY_TTL: Duration = Duration::from_secs(15);
+/// Maximum concurrent pending ghost-card launch affinity entries tracked by [`KylverState`].
+const MAX_PENDING_GHOST_LAUNCH_AFFINITIES: usize = 16;
+
+/// Short-lived launch affinity recorded when executing [`Effect::LaunchDesktopApp`] so slow-starting
+/// applications still map onto the workspace where the user triggered the ghost launch even if the
+/// user switches workspaces during startup.
+#[derive(Debug, Clone)]
+struct PendingGhostLaunchAffinity {
+    desktop_id: String,
+    app_id: String,
+    exec_basename: String,
+    target_workspace: u32,
+    target_output: OutputId,
+    expires_at: Instant,
+}
+
+impl PendingGhostLaunchAffinity {
+    fn matches_app_id(&self, incoming_app_id: &str) -> bool {
+        let needle = incoming_app_id.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let needle_leaf = needle.rsplit('.').next().unwrap_or(needle);
+        let check = |cand: &str| {
+            let trimmed = cand.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if trimmed.eq_ignore_ascii_case(needle) {
+                return true;
+            }
+            let cand_leaf = trimmed.rsplit('.').next().unwrap_or(trimmed);
+            !cand_leaf.is_empty()
+                && (cand_leaf.eq_ignore_ascii_case(needle)
+                    || cand_leaf.eq_ignore_ascii_case(needle_leaf))
+        };
+        check(&self.app_id) || check(&self.desktop_id) || check(&self.exec_basename)
+    }
+}
+
+/// Cached desktop application metadata synced from `kylver-shell` over `kylver_shell_v1` v6 for
+/// ghost card rendering (icon lookup, display name) and disconnected-shell fallback execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedGhostAppMeta {
+    /// Canonical `.desktop` entry ID (e.g. `"org.gimp.GIMP"`).
+    pub desktop_id: String,
+    /// Localized display name (e.g. `"GIMP"`).
+    pub name: String,
+    /// Wayland `app_id` / `StartupWMClass`.
+    pub app_id: String,
+    /// Basename of the `.desktop` executable (e.g. `"gimp"`, `"firefox"`).
+    pub exec_basename: String,
+    /// Raw `.desktop` `Icon=` name.
+    pub icon_name: String,
+    /// Resolved absolute path to the PNG/SVG icon file on disk, if available.
+    pub icon_path: Option<String>,
+    /// Fallback command argv used when `kylver-shell` is disconnected.
+    pub exec_argv: Vec<String>,
+    /// Whether the `.desktop` entry specifies `Terminal=true`.
+    pub terminal: bool,
+}
+
 /// Unified Smithay + [`kylver_core`] compositor state shared by nested and headless backends.
 pub struct KylverState {
     /// Pure Elm compositor model.
@@ -837,6 +904,13 @@ pub struct KylverState {
     /// Hybrid Window Stash suspension manager (`WaylandSuspended` + `systemd --user`
     /// `FreezeUnit`/`ThawUnit`).
     pub stash: StashSuspendManager,
+    /// Cached synced Start Menu app catalog metadata & fallback `exec_argv` keyed by `desktop_id`.
+    app_catalog_cache: HashMap<String, CachedGhostAppMeta>,
+    /// Short-lived workspace affinities for recently launched overview ghost apps (`15 s` TTL).
+    pending_ghost_launches: Vec<PendingGhostLaunchAffinity>,
+    /// Newly mapped windows that have not yet received their first non-empty `app_id` (or an
+    /// explicit `xdg_activation_v1` routing), eligible once for ghost-launch workspace affinity.
+    unrouted_new_windows: HashSet<WindowId>,
     /// Captured `(pid, pidfd)` per native Wayland toplevel window (recorded on `new_toplevel` to
     /// prevent PID-reuse TOCTOU windows between window creation and stashing).
     wayland_window_pidfds: HashMap<WindowId, (u32, OwnedFd)>,
@@ -1393,6 +1467,12 @@ impl KylverState {
             }
         }
 
+        #[cfg(test)]
+        let overview_cfg = OverviewConfig::default();
+        #[cfg(not(test))]
+        let overview_cfg = OverviewConfig::load_default();
+        core.set_overview_config(overview_cfg.cell_size, overview_cfg.max_ghost_cards);
+
         let now = Instant::now();
         let spring_config = SpringConfig {
             workspace_slide_gap: initial_theme.tokens.motion.workspace_slide_gap,
@@ -1488,6 +1568,9 @@ impl KylverState {
             wlr_data_control_state,
             clipboard_persistence,
             stash,
+            app_catalog_cache: HashMap::new(),
+            pending_ghost_launches: Vec::new(),
+            unrouted_new_windows: HashSet::new(),
             wayland_window_pidfds: HashMap::new(),
             clipboard_owner_client: None,
             clipboard_owner_source: None,
@@ -2142,6 +2225,16 @@ impl KylverState {
         );
         let prev_workspace_layouts =
             persist_layout_change.then(|| self.core.workspace_layouts().clone());
+        let added_window_id = match action {
+            Action::WindowAdded { id } => Some(id),
+            _ => None,
+        };
+        let metadata_app_id = match &action {
+            Action::WindowMetadataChanged { id, app_id, .. } if !app_id.trim().is_empty() => {
+                Some((*id, app_id.clone()))
+            }
+            _ => None,
+        };
         let removed_window_id = match action {
             Action::WindowRemoved { id } => Some(id),
             _ => None,
@@ -2157,7 +2250,16 @@ impl KylverState {
             self.persist_workspace_layouts();
         }
         self.execute_effects(effects);
+        if let Some(added_id) = added_window_id {
+            self.unrouted_new_windows.insert(added_id);
+        }
+        if let Some((meta_id, app_id)) = metadata_app_id
+            && self.unrouted_new_windows.remove(&meta_id)
+        {
+            self.try_apply_ghost_launch_affinity(meta_id, &app_id, Instant::now());
+        }
         if let Some(removed_id) = removed_window_id {
+            self.unrouted_new_windows.remove(&removed_id);
             self.image_capture.handle_window_removed(removed_id);
         }
         if !self.core.is_locked() && self.image_capture.has_damage_tracking_sessions() {
@@ -2344,6 +2446,15 @@ impl KylverState {
         let perf_snap = self.perf.snapshot();
         let overview = if self.core.is_overview_active() {
             let ov = self.core.overview();
+            let ghost_app_ids: Vec<String> = ov
+                .filtered_items
+                .iter()
+                .filter_map(|item| item.ghost_app_id().map(str::to_owned))
+                .collect();
+            let selected_ghost_app_id = ov
+                .selected_item
+                .as_ref()
+                .and_then(|item| item.ghost_app_id().map(str::to_owned));
             Some(OverviewSnapshot {
                 active: ov.active,
                 workspace: ov.workspace,
@@ -2351,6 +2462,11 @@ impl KylverState {
                 window_ids: ov.items.iter().map(|id| id.0).collect(),
                 filter_query: ov.filter_query.clone(),
                 total_window_count: ov.all_items.len(),
+                ghost_app_ids,
+                selected_ghost_app_id,
+                scroll_x: ov.camera_x,
+                scroll_y: ov.camera_y,
+                stashed_window_count: self.core.stash_len(),
             })
         } else {
             None
@@ -2698,7 +2814,9 @@ impl KylverState {
         self.core
             .window_order()
             .iter()
-            .filter_map(|&id| {
+            .copied()
+            .chain(self.core.stashed_window_order())
+            .filter_map(|id| {
                 let win_state = self.core.window(id)?;
                 let (app_id, title) = self
                     .windows
@@ -2729,6 +2847,8 @@ impl KylverState {
                     maximized: win_state.maximized,
                     urgent: win_state.urgent,
                     geometry,
+                    stashed: win_state.stashed,
+                    suspend_state: win_state.stash_suspend_state.as_str().to_owned(),
                 })
             })
             .collect()
@@ -3195,6 +3315,227 @@ impl KylverState {
     pub fn set_stash_config(&mut self, config: StashConfig) {
         self.stash.set_config(config);
         self.reevaluate_stashed_windows();
+    }
+
+    /// Updates the compositor's `[overview]` configuration (`cell_size`, `max_ghost_cards`) and
+    /// syncs it into [`kylver_core::CompositorState`].
+    pub fn set_overview_config(&mut self, config: OverviewConfig) {
+        let sanitized = config.sanitized();
+        self.core
+            .set_overview_config(sanitized.cell_size, sanitized.max_ghost_cards);
+        self.metadata_revision = self.metadata_revision.wrapping_add(1);
+    }
+
+    /// Reloads layered `[stash]` and `[overview]` sections from `shell.toml` / `kylver.toml`
+    /// default paths and applies them live.
+    pub fn reload_shell_toml_config(&mut self) {
+        self.set_stash_config(StashConfig::load_default());
+        self.set_overview_config(OverviewConfig::load_default());
+    }
+
+    /// Reloads layered `[stash]` and `[overview]` sections from explicit `paths` in ascending
+    /// precedence order and applies them live.
+    pub fn reload_shell_toml_from_paths(&mut self, paths: &[PathBuf]) {
+        self.set_stash_config(StashConfig::load_layered(paths));
+        self.set_overview_config(OverviewConfig::load_layered(paths));
+    }
+
+    fn record_ghost_launch_affinity(
+        &mut self,
+        desktop_id: &str,
+        target_workspace: u32,
+        target_output: OutputId,
+        now: Instant,
+    ) {
+        self.pending_ghost_launches
+            .retain(|entry| entry.expires_at > now);
+        while self.pending_ghost_launches.len() >= MAX_PENDING_GHOST_LAUNCH_AFFINITIES {
+            self.pending_ghost_launches.remove(0);
+        }
+        let meta = self.ghost_app_meta(desktop_id);
+        let app_id = meta
+            .as_ref()
+            .map_or_else(|| desktop_id.to_owned(), |m| m.app_id.clone());
+        let exec_basename = meta
+            .as_ref()
+            .map_or_else(String::new, |m| m.exec_basename.clone());
+        self.pending_ghost_launches
+            .push(PendingGhostLaunchAffinity {
+                desktop_id: desktop_id.to_owned(),
+                app_id,
+                exec_basename,
+                target_workspace: target_workspace.max(1),
+                target_output,
+                expires_at: now + GHOST_LAUNCH_AFFINITY_TTL,
+            });
+    }
+
+    fn try_apply_ghost_launch_affinity(&mut self, id: WindowId, app_id: &str, now: Instant) {
+        self.pending_ghost_launches
+            .retain(|entry| entry.expires_at > now);
+        let Some(idx) = self
+            .pending_ghost_launches
+            .iter()
+            .position(|entry| entry.matches_app_id(app_id))
+        else {
+            return;
+        };
+        let affinity = self.pending_ghost_launches.remove(idx);
+        let current_ws = self
+            .core
+            .window(id)
+            .filter(|w| !w.stashed)
+            .map(|w| w.workspace);
+        if let Some(ws) = current_ws
+            && ws != affinity.target_workspace
+        {
+            info!(
+                ?id,
+                app_id,
+                desktop_id = %affinity.desktop_id,
+                from_workspace = ws,
+                target_workspace = affinity.target_workspace,
+                target_output = ?affinity.target_output,
+                "routing newly mapped ghost-launched window to launch affinity workspace"
+            );
+            self.dispatch(Action::MoveWindowsToWorkspace {
+                windows: vec![id],
+                workspace: affinity.target_workspace,
+            });
+            self.sync_window_output_membership(id);
+        }
+    }
+
+    /// Ingests a synced Start Menu application catalog from `kylver-shell` (`sync_app_catalog_fd`
+    /// v6), caches display metadata & fallback `exec_argv` keyed by `desktop_id`, and dispatches
+    /// [`Action::SyncAppCatalog`] so `Mod+O` ghost cards evaluate synchronously at 0 ms latency.
+    pub fn on_shell_app_catalog_sync(&mut self, wire_entries: Vec<AppCatalogWireEntry>) {
+        let mut next_cache = HashMap::with_capacity(wire_entries.len());
+        let mut core_entries = Vec::with_capacity(wire_entries.len());
+
+        for entry in wire_entries {
+            let desktop_id = entry.desktop_id.trim();
+            if desktop_id.is_empty() {
+                continue;
+            }
+            let desktop_id = desktop_id.to_owned();
+            let app_id = if entry.app_id.trim().is_empty() {
+                desktop_id.clone()
+            } else {
+                entry.app_id.clone()
+            };
+            let name = if entry.name.trim().is_empty() {
+                desktop_id.clone()
+            } else {
+                entry.name.clone()
+            };
+            let icon_path = entry
+                .icon_path
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty());
+
+            next_cache.insert(
+                desktop_id.clone(),
+                CachedGhostAppMeta {
+                    desktop_id: desktop_id.clone(),
+                    name: name.clone(),
+                    app_id: app_id.clone(),
+                    exec_basename: entry.exec_basename.clone(),
+                    icon_name: entry.icon_name.clone(),
+                    icon_path: icon_path.clone(),
+                    exec_argv: entry.exec_argv,
+                    terminal: entry.terminal,
+                },
+            );
+
+            core_entries.push(kylver_core::AppCatalogEntry {
+                desktop_id,
+                name,
+                generic_name: entry.generic_name,
+                app_id,
+                keywords: entry.keywords,
+                exec_basename: entry.exec_basename,
+                icon_name: entry.icon_name,
+                icon_path,
+                pinned: entry.pinned,
+                recent_rank: entry.recent_rank,
+            });
+        }
+
+        self.app_catalog_cache = next_cache;
+        self.metadata_revision = self.metadata_revision.wrapping_add(1);
+        self.dispatch(Action::SyncAppCatalog(core_entries));
+    }
+
+    /// Looks up cached ghost launcher metadata for `desktop_id` (falling back to any entry synced
+    /// directly via [`Action::SyncAppCatalog`]).
+    #[must_use]
+    pub fn ghost_app_meta(&self, desktop_id: &str) -> Option<CachedGhostAppMeta> {
+        if let Some(meta) = self.app_catalog_cache.get(desktop_id) {
+            return Some(meta.clone());
+        }
+        self.core
+            .app_catalog()
+            .iter()
+            .find(|e| e.desktop_id == desktop_id)
+            .map(|e| CachedGhostAppMeta {
+                desktop_id: e.desktop_id.clone(),
+                name: if e.name.trim().is_empty() {
+                    e.desktop_id.clone()
+                } else {
+                    e.name.clone()
+                },
+                app_id: if e.app_id.trim().is_empty() {
+                    e.desktop_id.clone()
+                } else {
+                    e.app_id.clone()
+                },
+                exec_basename: e.exec_basename.clone(),
+                icon_name: e.icon_name.clone(),
+                icon_path: e.icon_path.clone(),
+                exec_argv: Vec::new(),
+                terminal: false,
+            })
+    }
+
+    fn spawn_process_effect(&mut self, program: &str, args: &[String]) {
+        #[cfg(test)]
+        self.spawned_commands
+            .push((program.to_owned(), args.to_vec()));
+        info!(
+            cmd = %program,
+            ?args,
+            wayland_display = %self.socket_name,
+            xwayland_display = ?self.xwayland_display,
+            "executing SpawnProcess effect"
+        );
+        let activation_token = self.mint_external_activation_token(None);
+        let (xcursor_theme, cursor_size_px) = self.effective_cursor_config();
+        let xcursor_size = cursor_size_px.to_string();
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("XDG_ACTIVATION_TOKEN", &activation_token)
+            .env("XCURSOR_SIZE", xcursor_size)
+            .env("XCURSOR_THEME", xcursor_theme)
+            .env_remove("WAYLAND_SOCKET");
+        if std::env::var("RUST_LOG")
+            .ok()
+            .is_some_and(|v| v.starts_with("kylver="))
+        {
+            cmd.env_remove("RUST_LOG");
+        }
+        if let Some(ref xdisp) = self.xwayland_display {
+            cmd.env("DISPLAY", xdisp);
+        } else {
+            cmd.env_remove("DISPLAY");
+        }
+        if let Err(err) = cmd.spawn() {
+            self.xdg_activation_state
+                .remove_token(&XdgActivationToken::from(activation_token));
+            warn!(cmd = %program, error = %err, "failed to spawn process");
+        }
     }
 
     /// Returns `true` if `xdg_wm_base::ping` hung-client checks should be sent for `id`.
@@ -5465,12 +5806,63 @@ impl KylverState {
                 target_workspace,
                 target_output,
             } => {
-                tracing::info!(
-                    %desktop_id,
+                self.record_ghost_launch_affinity(
+                    &desktop_id,
                     target_workspace,
-                    target_output = ?target_output,
-                    "overview ghost app launch requested (shell bridge wired in Phase 5)"
+                    target_output,
+                    Instant::now(),
                 );
+                if self
+                    .shell
+                    .send_launch_desktop_app(&desktop_id, target_workspace)
+                {
+                    info!(
+                        %desktop_id,
+                        target_workspace,
+                        target_output = ?target_output,
+                        "dispatched overview ghost launch to kylver-shell via kylver_shell_v1 v6"
+                    );
+                } else if let Some(meta) = self.app_catalog_cache.get(&desktop_id).cloned()
+                    && let Some((program, args)) = meta.exec_argv.split_first()
+                    && !program.trim().is_empty()
+                {
+                    if meta.terminal {
+                        let term = self.terminal_cmd.trim();
+                        let term_bin = if term.is_empty() {
+                            "foot".to_owned()
+                        } else {
+                            term.to_owned()
+                        };
+                        let mut wrapped_args = Vec::with_capacity(meta.exec_argv.len() + 1);
+                        wrapped_args.push("-e".to_owned());
+                        wrapped_args.extend(meta.exec_argv.iter().cloned());
+                        info!(
+                            %desktop_id,
+                            target_workspace,
+                            target_output = ?target_output,
+                            terminal = %term_bin,
+                            program = %program,
+                            "kylver-shell disconnected; launching Terminal=true ghost app via configured terminal fallback"
+                        );
+                        self.spawn_process_effect(&term_bin, &wrapped_args);
+                    } else {
+                        info!(
+                            %desktop_id,
+                            target_workspace,
+                            target_output = ?target_output,
+                            program = %program,
+                            "kylver-shell disconnected; launching ghost app via cached exec_argv fallback"
+                        );
+                        self.spawn_process_effect(program, args);
+                    }
+                } else {
+                    warn!(
+                        %desktop_id,
+                        target_workspace,
+                        target_output = ?target_output,
+                        "cannot launch overview ghost app: kylver-shell v6 disconnected and no fallback exec_argv cached"
+                    );
+                }
             }
             Effect::SetKeyboardFocus { id } => {
                 if self.core.is_locked() {
@@ -5523,42 +5915,7 @@ impl KylverState {
                 }
             }
             Effect::SpawnProcess { program, args } => {
-                #[cfg(test)]
-                self.spawned_commands.push((program.clone(), args.clone()));
-                info!(
-                    cmd = %program,
-                    ?args,
-                    wayland_display = %self.socket_name,
-                    xwayland_display = ?self.xwayland_display,
-                    "executing SpawnProcess effect"
-                );
-                let activation_token = self.mint_external_activation_token(None);
-                let (xcursor_theme, cursor_size_px) = self.effective_cursor_config();
-                let xcursor_size = cursor_size_px.to_string();
-                let mut cmd = Command::new(&program);
-                cmd.args(&args)
-                    .env("WAYLAND_DISPLAY", &self.socket_name)
-                    .env("XDG_SESSION_TYPE", "wayland")
-                    .env("XDG_ACTIVATION_TOKEN", &activation_token)
-                    .env("XCURSOR_SIZE", xcursor_size)
-                    .env("XCURSOR_THEME", xcursor_theme)
-                    .env_remove("WAYLAND_SOCKET");
-                if std::env::var("RUST_LOG")
-                    .ok()
-                    .is_some_and(|v| v.starts_with("kylver="))
-                {
-                    cmd.env_remove("RUST_LOG");
-                }
-                if let Some(ref xdisp) = self.xwayland_display {
-                    cmd.env("DISPLAY", xdisp);
-                } else {
-                    cmd.env_remove("DISPLAY");
-                }
-                if let Err(err) = cmd.spawn() {
-                    self.xdg_activation_state
-                        .remove_token(&XdgActivationToken::from(activation_token));
-                    warn!(cmd = %program, error = %err, "failed to spawn process");
-                }
+                self.spawn_process_effect(&program, &args);
             }
             Effect::QuitCompositor => {
                 info!("executing QuitCompositor effect");
@@ -11154,6 +11511,7 @@ impl XdgActivationHandler for KylverState {
         let is_external = token_data.client_id.is_none();
 
         if fresh && (is_external || verdict_trusted) {
+            self.unrouted_new_windows.remove(&id);
             if let Some(win) = self.core.window(id).cloned() {
                 if win.stashed {
                     let target_workspace = self.core.active_workspace();

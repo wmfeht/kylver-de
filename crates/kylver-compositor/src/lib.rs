@@ -65,7 +65,9 @@ pub use locker_supervisor::{
 pub use shell_supervisor::{
     ShellOwnershipMode, ShellSupervisor, SupervisorPolicy, SupervisorPollOutcome, SupervisorStatus,
 };
-pub use stash::{StashConfig, StashSuspendManager, StashWindowContext, UnitFreezer};
+pub use stash::{
+    OverviewConfig, StashConfig, StashSuspendManager, StashWindowContext, UnitFreezer,
+};
 
 /// Compositor execution backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

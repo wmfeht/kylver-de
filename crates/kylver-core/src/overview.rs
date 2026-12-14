@@ -70,7 +70,8 @@ const OVERVIEW_UNSELECTED_OPACITY: f32 = 0.92;
 const OVERVIEW_SELECTED_Z: i32 = 50;
 const OVERVIEW_BASE_Z: i32 = 10;
 const GHOST_ICON_LOGICAL_SIZE: f32 = 64.0;
-const MAX_GHOST_CARDS_HARD_CAP: usize = 8;
+/// Hard upper clamp on the number of ghost launcher cards displayed in filtered overview mode.
+pub const MAX_GHOST_CARDS_HARD_CAP: usize = 8;
 
 /// Identifies a selectable card inside the global `Mod+O` overview.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

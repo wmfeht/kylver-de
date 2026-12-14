@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget, ControlRequest,
-    DecorationCommand, DpmsAction, InputCommand, LauncherAction, LockAction, MonitorCommand,
-    NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand, default_socket_path,
+    DecorationCommand, Direction, DpmsAction, InputCommand, LauncherAction, LockAction,
+    MonitorCommand, NightLightCommand, OverviewAction, ThemeCommand, WallpaperCommand,
+    default_socket_path,
 };
 use kylver_tokens::{
     AccelProfile, ClickMethod, MAX_ACCEL_SPEED, MAX_CURSOR_SIZE, MAX_REPEAT_DELAY_MS,
@@ -101,12 +102,15 @@ pub enum Command {
         command: OverviewSubcommand,
     },
 
-    /// List, focus, close, or toggle floating state on top-level windows.
+    /// List, focus, close, stash, unstash, or toggle floating state on top-level windows.
     Window {
         /// Window action to run.
         #[command(subcommand)]
         command: WindowSubcommand,
     },
+
+    /// List open and stashed top-level windows (shorthand for `window list`).
+    Windows,
 
     /// Control the `kylver-shell` Start Menu / launcher.
     Launcher {
@@ -233,6 +237,7 @@ impl Command {
             Self::Layout { command } => command.to_request(),
             Self::Overview { command } => command.to_request(),
             Self::Window { command } => command.to_request(),
+            Self::Windows => ControlRequest::WindowList,
             Self::Launcher { command } => command.to_request(),
             Self::Bar { command } => command.to_request(),
             Self::Theme { command } => command.to_request(),
@@ -366,25 +371,83 @@ impl LayoutSubcommand {
     }
 }
 
+/// Cardinal navigation direction for `kylverctl overview move`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliDirection {
+    /// Move selection left.
+    Left,
+    /// Move selection right.
+    Right,
+    /// Move selection up.
+    Up,
+    /// Move selection down.
+    Down,
+}
+
+impl From<CliDirection> for Direction {
+    fn from(dir: CliDirection) -> Self {
+        match dir {
+            CliDirection::Left => Self::Left,
+            CliDirection::Right => Self::Right,
+            CliDirection::Up => Self::Up,
+            CliDirection::Down => Self::Down,
+        }
+    }
+}
+
+fn parse_finite_f32(raw: &str) -> Result<f32, String> {
+    let parsed: f32 = raw
+        .parse()
+        .map_err(|_| format!("invalid floating-point number `{raw}`"))?;
+    if !parsed.is_finite() {
+        return Err(format!("expected finite number, got `{raw}`"));
+    }
+    Ok(parsed)
+}
+
 /// Subcommands under `kylverctl overview`.
-#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+#[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum OverviewSubcommand {
-    /// Toggle overview mode (confirms if active, opens if inactive).
+    /// Toggle overview mode (cancels if active, opens if inactive).
     Toggle,
 
     /// Open overview mode if currently inactive.
     Open,
 
-    /// Close overview mode (confirms selected window by default; pass `--cancel` to restore origin).
+    /// Close overview mode (confirms selected item by default; pass `--cancel` to restore origin).
     Close {
         /// Cancel overview and restore the pre-overview workspace and focused window.
         #[arg(long, default_value_t = false)]
         cancel: bool,
     },
 
-    /// Replace the active overview snippet filter query (omit or pass `""` to clear).
+    /// Confirm overview and pull the selected window into the origin workspace at primary slot 0.
+    ConfirmPull,
+
+    /// Move overview selection in a cardinal 2D grid / row direction.
+    Move {
+        /// Navigation direction (`left`, `right`, `up`, `down`).
+        #[arg(value_enum)]
+        direction: CliDirection,
+    },
+
+    /// Jump overview selection up/down by a signed workspace/stash section delta.
+    JumpSection {
+        /// Signed section delta (`-1` previous section, `1` next section).
+        #[arg(allow_hyphen_values = true, value_name = "DELTA")]
+        delta: i32,
+    },
+
+    /// Scroll the unfiltered overview grid vertically by `delta_y` logical pixels.
+    Scroll {
+        /// Signed vertical scroll offset delta in logical pixels (e.g. `120` or `-120`).
+        #[arg(allow_hyphen_values = true, value_name = "DELTA_Y", value_parser = parse_finite_f32)]
+        delta_y: f32,
+    },
+
+    /// Replace the active overview filter query (omit or pass `""` to clear).
     Filter {
-        /// Snippet filter query string (empty string clears the filter).
+        /// Filter query string (empty string clears the filter).
         #[arg(value_name = "QUERY", default_value = "")]
         query: String,
     },
@@ -398,6 +461,12 @@ impl OverviewSubcommand {
             Self::Toggle => OverviewAction::Toggle,
             Self::Open => OverviewAction::Open,
             Self::Close { cancel } => OverviewAction::Close { confirm: !*cancel },
+            Self::ConfirmPull => OverviewAction::ConfirmPull,
+            Self::Move { direction } => OverviewAction::MoveSelection {
+                direction: (*direction).into(),
+            },
+            Self::JumpSection { delta } => OverviewAction::JumpSection { delta: *delta },
+            Self::Scroll { delta_y } => OverviewAction::Scroll { delta_y: *delta_y },
             Self::Filter { query } => OverviewAction::SetFilter {
                 query: query.clone(),
             },
@@ -409,7 +478,7 @@ impl OverviewSubcommand {
 /// Subcommands under `kylverctl window`.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum WindowSubcommand {
-    /// List open top-level windows.
+    /// List open and stashed top-level windows.
     List,
 
     /// Focus a window by compositor window ID.
@@ -432,6 +501,21 @@ pub enum WindowSubcommand {
         #[arg(value_name = "ID")]
         id: Option<u64>,
     },
+
+    /// Stash a window by ID into the hidden Window Stash, or stash the focused window when omitted.
+    Stash {
+        /// Optional window ID (defaults to the focused window).
+        #[arg(value_name = "ID")]
+        id: Option<u64>,
+    },
+
+    /// Unstash a stashed window by ID into the active workspace, or unstash the most recently
+    /// stashed window when omitted.
+    Unstash {
+        /// Optional window ID (defaults to the most recently stashed window).
+        #[arg(value_name = "ID")]
+        id: Option<u64>,
+    },
 }
 
 impl WindowSubcommand {
@@ -443,6 +527,8 @@ impl WindowSubcommand {
             Self::Focus { id } => ControlRequest::WindowFocus { id: *id },
             Self::Close { id } => ControlRequest::WindowClose { id: *id },
             Self::Float { id } => ControlRequest::WindowToggleFloat { id: *id },
+            Self::Stash { id } => ControlRequest::StashWindow { id: *id },
+            Self::Unstash { id } => ControlRequest::UnstashWindow { id: *id },
         }
     }
 }
@@ -3763,5 +3849,80 @@ mod tests {
                 "expected parse failure for invalid input argv: {case:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_window_stash_unstash_windows_alias_and_overview_v2_subcommands() {
+        assert_eq!(
+            parse(&["window", "stash"])
+                .expect("window stash")
+                .to_request(),
+            Some(ControlRequest::StashWindow { id: None })
+        );
+        assert_eq!(
+            parse(&["window", "stash", "42"])
+                .expect("window stash id")
+                .to_request(),
+            Some(ControlRequest::StashWindow { id: Some(42) })
+        );
+        assert_eq!(
+            parse(&["window", "unstash"])
+                .expect("window unstash")
+                .to_request(),
+            Some(ControlRequest::UnstashWindow { id: None })
+        );
+        assert_eq!(
+            parse(&["window", "unstash", "99"])
+                .expect("window unstash id")
+                .to_request(),
+            Some(ControlRequest::UnstashWindow { id: Some(99) })
+        );
+        assert_eq!(
+            parse(&["windows"]).expect("windows alias").to_request(),
+            Some(ControlRequest::WindowList)
+        );
+        assert_eq!(
+            parse(&["overview", "confirm-pull"])
+                .expect("overview confirm-pull")
+                .to_request(),
+            Some(ControlRequest::Overview {
+                action: OverviewAction::ConfirmPull,
+            })
+        );
+        for (arg, expected) in [
+            ("left", Direction::Left),
+            ("right", Direction::Right),
+            ("up", Direction::Up),
+            ("down", Direction::Down),
+        ] {
+            assert_eq!(
+                parse(&["overview", "move", arg])
+                    .expect("overview move")
+                    .to_request(),
+                Some(ControlRequest::Overview {
+                    action: OverviewAction::MoveSelection {
+                        direction: expected,
+                    },
+                })
+            );
+        }
+        assert_eq!(
+            parse(&["overview", "jump-section", "-1"])
+                .expect("overview jump-section")
+                .to_request(),
+            Some(ControlRequest::Overview {
+                action: OverviewAction::JumpSection { delta: -1 },
+            })
+        );
+        assert_eq!(
+            parse(&["overview", "scroll", "-120.5"])
+                .expect("overview scroll")
+                .to_request(),
+            Some(ControlRequest::Overview {
+                action: OverviewAction::Scroll { delta_y: -120.5 },
+            })
+        );
+        assert!(parse(&["overview", "scroll", "NaN"]).is_err());
+        assert!(parse(&["overview", "move", "diagonal"]).is_err());
     }
 }

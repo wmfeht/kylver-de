@@ -262,6 +262,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [80, 60, 1200, 760],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 102,
@@ -274,6 +275,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [0, 32, 720, 868],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 103,
@@ -286,6 +288,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [0, 32, 1440, 868],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 104,
@@ -298,6 +301,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [0, 32, 1440, 868],
+                    ..WindowSummary::default()
                 },
             ];
             CompositorSnapshot {
@@ -419,6 +423,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [0, 32, 720, 868],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 102,
@@ -431,6 +436,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [720, 32, 720, 434],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 103,
@@ -443,6 +449,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [720, 466, 720, 434],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 104,
@@ -455,6 +462,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [0, 32, 1440, 868],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 105,
@@ -467,6 +475,7 @@ pub fn build_compositor_snapshot(
                     maximized: false,
                     urgent: false,
                     geometry: [0, 32, 1440, 868],
+                    ..WindowSummary::default()
                 },
             ],
             outputs: vec![primary_output, secondary_output],

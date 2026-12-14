@@ -225,9 +225,9 @@ pub fn build_workspace_slots(
         );
     }
 
-    // Account for any windows reported on workspaces that did not appear in `workspaces`.
+    // Account for any non-stashed windows reported on workspaces that did not appear in `workspaces`.
     let mut window_counts: BTreeMap<u32, usize> = BTreeMap::new();
-    for win in compositor.open_windows() {
+    for win in compositor.visible_windows() {
         if win.workspace_id > 0 {
             *window_counts.entry(win.workspace_id).or_insert(0) += 1;
         }
@@ -301,11 +301,11 @@ pub fn active_workspace_window_count(compositor: &KylverCompositorSnapshot) -> u
     }
     let active_id = compositor.active_workspace_id();
     if active_id == 0 {
-        return compositor.open_windows().len();
+        return compositor.visible_windows().len();
     }
     compositor
-        .open_windows()
-        .iter()
+        .visible_windows()
+        .into_iter()
         .filter(|w| w.workspace_id == active_id)
         .count()
 }
@@ -2382,6 +2382,7 @@ mod tests {
                     maximized: false,
                     urgent: false,
                     geometry: [12, 42, 700, 846],
+                    ..WindowSummary::default()
                 },
                 WindowSummary {
                     id: 78,
@@ -2394,6 +2395,7 @@ mod tests {
                     maximized: false,
                     urgent: false,
                     geometry: [724, 42, 704, 846],
+                    ..WindowSummary::default()
                 },
             ],
             outputs: vec![OutputSummary {
@@ -3344,5 +3346,67 @@ mod tests {
             bottom.y >= 865.0,
             "ShellComponent StatusBar must dynamically re-translate to Bottom edge: {bottom:?}"
         );
+    }
+
+    #[test]
+    fn stashed_window_does_not_create_phantom_workspace_pill_or_inflate_window_count() {
+        let snap = KylverCompositorSnapshot::from_protocol(CompositorSnapshot {
+            wayland_display: "wayland-bar-stash-test".to_owned(),
+            active_workspace: 1,
+            active_layout: "kylver.master".to_owned(),
+            focused_window_id: Some(10),
+            workspaces: vec![WorkspaceSnapshot {
+                id: 1,
+                name: "1".to_owned(),
+                layout_id: "kylver.master".to_owned(),
+                window_count: 1,
+                active: true,
+                urgent: false,
+            }],
+            windows: vec![
+                WindowSummary {
+                    id: 10,
+                    app_id: "foot".to_owned(),
+                    title: "Active".to_owned(),
+                    workspace_id: 1,
+                    focused: true,
+                    geometry: [0, 32, 1280, 868],
+                    ..WindowSummary::default()
+                },
+                WindowSummary {
+                    id: 20,
+                    app_id: "firefox".to_owned(),
+                    title: "Stashed WS 2".to_owned(),
+                    workspace_id: 2,
+                    stashed: true,
+                    suspend_state: "process_frozen".to_owned(),
+                    geometry: [0, 32, 1280, 868],
+                    ..WindowSummary::default()
+                },
+                WindowSummary {
+                    id: 21,
+                    app_id: "code".to_owned(),
+                    title: "Stashed WS 1".to_owned(),
+                    workspace_id: 1,
+                    stashed: true,
+                    suspend_state: "wayland_suspended".to_owned(),
+                    geometry: [0, 32, 1280, 868],
+                    ..WindowSummary::default()
+                },
+            ],
+            ..CompositorSnapshot::default()
+        });
+
+        let pills = build_workspace_slots(&snap, 1);
+        assert!(
+            pills.iter().all(|p| p.id != 2),
+            "stashed window on WS 2 must not create a phantom occupied WS 2 pill: {pills:?}"
+        );
+        let ws1 = pills.iter().find(|p| p.id == 1).expect("WS 1 pill");
+        assert_eq!(
+            ws1.window_count, 1,
+            "stashed window on WS 1 must not inflate WS 1 window_count"
+        );
+        assert_eq!(active_workspace_window_count(&snap), 1);
     }
 }

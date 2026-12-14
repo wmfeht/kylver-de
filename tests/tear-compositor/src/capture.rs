@@ -77,6 +77,7 @@ fn sample_windows() -> Vec<WindowSummary> {
             floating: false,
             fullscreen: false,
             geometry: [100, 100, 401, 301],
+            ..WindowSummary::default()
         },
         WindowSummary {
             id: 2,
@@ -87,6 +88,7 @@ fn sample_windows() -> Vec<WindowSummary> {
             floating: true,
             fullscreen: false,
             geometry: [-500, -500, 200, 200],
+            ..WindowSummary::default()
         },
         WindowSummary {
             id: 3,
@@ -97,6 +99,7 @@ fn sample_windows() -> Vec<WindowSummary> {
             floating: false,
             fullscreen: false,
             geometry: [10, 10, 0, 100],
+            ..WindowSummary::default()
         },
     ]
 }

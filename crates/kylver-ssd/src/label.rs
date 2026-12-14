@@ -28,6 +28,10 @@ use crate::overview_filter::{
     overview_empty_state_cache_key, overview_filter_bar_cache_key, quantize_empty_state_width,
     quantize_filter_bar_width,
 };
+use crate::overview_ghost::{
+    CompiledOverviewGhostCard, OverviewGhostCardSpec, build_ghost_card_el,
+    overview_ghost_card_cache_key,
+};
 use crate::overview_section::{
     CompiledOverviewSectionHeader, OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
     OVERVIEW_SECTION_HEADER_HEIGHT, OverviewSectionHeaderSpec, build_empty_workspace_hint_el,
@@ -59,6 +63,9 @@ const MAX_COMPILED_SECTION_CACHE: usize = 64;
 /// Maximum number of compiled overview square card frame variants retained in the CPU-side
 /// instance cache.
 const MAX_COMPILED_CARD_FRAME_CACHE: usize = 32;
+/// Maximum number of compiled overview ghost launcher cards retained in the CPU-side instance
+/// cache.
+const MAX_COMPILED_GHOST_CARD_CACHE: usize = 64;
 
 /// Declarative specification of an overview window label pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,6 +253,10 @@ enum LabelViewKind {
         spec: OverviewCardFrameSpec,
         size: u32,
     },
+    OverviewGhostCard {
+        spec: OverviewGhostCardSpec,
+        size: u32,
+    },
 }
 
 #[derive(Clone)]
@@ -284,6 +295,7 @@ pub(crate) struct LabelCompiler {
     hud_cache: HashMap<u64, CompiledOverviewHud>,
     section_cache: HashMap<u64, CompiledOverviewSectionHeader>,
     card_frame_cache: HashMap<u64, CompiledOverviewCardFrame>,
+    ghost_card_cache: HashMap<u64, CompiledOverviewGhostCard>,
 }
 
 impl LabelCompiler {
@@ -312,6 +324,7 @@ impl LabelCompiler {
             hud_cache: HashMap::new(),
             section_cache: HashMap::new(),
             card_frame_cache: HashMap::new(),
+            ghost_card_cache: HashMap::new(),
         }
     }
 
@@ -340,11 +353,17 @@ impl LabelCompiler {
         self.card_frame_cache.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn ghost_card_cache_len(&self) -> usize {
+        self.ghost_card_cache.len()
+    }
+
     fn clear_caches(&mut self) {
         self.cache.clear();
         self.hud_cache.clear();
         self.section_cache.clear();
         self.card_frame_cache.clear();
+        self.ghost_card_cache.clear();
     }
 
     fn prepare_runtime(&mut self, look: &KylverLook, theme_revision: u64) {
@@ -657,6 +676,46 @@ impl LabelCompiler {
         self.card_frame_cache.insert(cache_key, compiled.clone());
         compiled
     }
+
+    /// Compiles a uniform square overview ghost launcher card on the shared Rune runtime and
+    /// glyph atlas.
+    pub(crate) fn compile_overview_ghost_card(
+        &mut self,
+        spec: &OverviewGhostCardSpec,
+        look: &KylverLook,
+        theme_revision: u64,
+    ) -> CompiledOverviewGhostCard {
+        self.prepare_runtime(look, theme_revision);
+
+        let size = normalize_card_frame_size(spec.cell_size);
+        let cache_key = overview_ghost_card_cache_key(spec, theme_revision);
+
+        if let Some(cached) = self.ghost_card_cache.get(&cache_key) {
+            return cached.clone();
+        }
+
+        let next_state = LabelViewState {
+            kind: LabelViewKind::OverviewGhostCard {
+                spec: spec.clone(),
+                size,
+            },
+            look: look.clone(),
+        };
+
+        let instances = self.render_view(size, size, next_state);
+        let compiled = CompiledOverviewGhostCard {
+            width: size,
+            height: size,
+            cache_key,
+            instances,
+        };
+
+        if self.ghost_card_cache.len() >= MAX_COMPILED_GHOST_CARD_CACHE {
+            self.ghost_card_cache.clear();
+        }
+        self.ghost_card_cache.insert(cache_key, compiled.clone());
+        compiled
+    }
 }
 
 fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El {
@@ -711,6 +770,9 @@ fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El
         }
         LabelViewKind::OverviewCardFrame { spec, size } => {
             build_card_frame_el(&state.look, spec, *size)
+        }
+        LabelViewKind::OverviewGhostCard { spec, size } => {
+            build_ghost_card_el(&state.look, spec, *size)
         }
     }
 }

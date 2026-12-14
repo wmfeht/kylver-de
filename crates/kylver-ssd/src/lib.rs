@@ -25,6 +25,7 @@ pub mod hit_test;
 pub mod label;
 pub mod overview_card;
 pub mod overview_filter;
+pub mod overview_ghost;
 pub mod overview_section;
 pub mod policy;
 pub mod renderer;
@@ -70,6 +71,10 @@ pub use overview_filter::{
     OVERVIEW_FILTER_BAR_MIN_WIDTH, OVERVIEW_HUD_WIDTH_BUCKET_PX, OverviewEmptyStateSpec,
     OverviewFilterBarSpec, overview_empty_state_cache_key, overview_filter_bar_cache_key,
     quantize_empty_state_width, quantize_filter_bar_width,
+};
+pub use overview_ghost::{
+    CompiledOverviewGhostCard, OVERVIEW_GHOST_ICON_SIZE, OverviewGhostCardSpec,
+    overview_ghost_card_cache_key,
 };
 pub use overview_section::{
     CompiledOverviewSectionHeader, OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
@@ -317,6 +322,20 @@ impl SsdEngine {
         self.sync_theme(tokens, theme_revision);
         self.label_compiler
             .compile_overview_card_frame(spec, &self.look, theme_revision)
+    }
+
+    /// Compiles a uniform square overview ghost launcher card into Rune GPU instances backed by
+    /// this engine's shared CPU-rasterized glyph [`Atlas`].
+    #[must_use]
+    pub fn compile_overview_ghost_card(
+        &mut self,
+        spec: &OverviewGhostCardSpec,
+        tokens: &SemanticTokens,
+        theme_revision: u64,
+    ) -> CompiledOverviewGhostCard {
+        self.sync_theme(tokens, theme_revision);
+        self.label_compiler
+            .compile_overview_ghost_card(spec, &self.look, theme_revision)
     }
 
     /// Returns a shared reference to the engine's CPU-rasterized Rune glyph and SVG icon [`Atlas`]
@@ -2164,6 +2183,85 @@ mod tests {
         assert_eq!(normalize_card_frame_size(0), DEFAULT_OVERVIEW_CARD_SIZE);
         assert_eq!(normalize_card_frame_size(50), MIN_OVERVIEW_CARD_SIZE);
         assert_eq!(normalize_card_frame_size(999), MAX_OVERVIEW_CARD_SIZE);
+    }
+
+    #[test]
+    fn overview_ghost_card_compiles_caches_invalidates_and_toggles_external_icon() {
+        let tokens = SemanticTokens::dark_default();
+        let mut engine = SsdEngine::new(&tokens, 1);
+
+        let fallback_spec = OverviewGhostCardSpec {
+            cell_size: 260,
+            app_id: "org.mozilla.firefox".to_owned(),
+            icon_name: "firefox".to_owned(),
+            name: "Firefox".to_owned(),
+            selected: false,
+            hovered: false,
+            has_external_icon_texture: false,
+        };
+        let c1 = engine.compile_overview_ghost_card(&fallback_spec, &tokens, 1);
+        assert_eq!(c1.width, 260);
+        assert_eq!(c1.height, 260);
+        assert!(!c1.instances.is_empty());
+        assert_eq!(
+            c1.cache_key,
+            overview_ghost_card_cache_key(&fallback_spec, 1)
+        );
+        assert!(
+            engine.glyph_atlas().rasterized() > 0 && !engine.glyph_atlas().data.is_empty(),
+            "ghost card must rasterize + Launch text and fallback icon into shared atlas"
+        );
+        assert_eq!(engine.label_compiler.ghost_card_cache_len(), 1);
+
+        // Exact repeat hits CPU instance cache without growing cache size.
+        let c1_hit = engine.compile_overview_ghost_card(&fallback_spec, &tokens, 1);
+        assert_eq!(c1_hit.cache_key, c1.cache_key);
+        assert_eq!(c1_hit.instances.len(), c1.instances.len());
+        assert_eq!(engine.label_compiler.ghost_card_cache_len(), 1);
+
+        // Selected and hovered produce distinct cache keys.
+        let selected_spec = OverviewGhostCardSpec {
+            selected: true,
+            ..fallback_spec.clone()
+        };
+        let hovered_spec = OverviewGhostCardSpec {
+            hovered: true,
+            ..fallback_spec.clone()
+        };
+        let c_sel = engine.compile_overview_ghost_card(&selected_spec, &tokens, 1);
+        let c_hov = engine.compile_overview_ghost_card(&hovered_spec, &tokens, 1);
+        assert_ne!(c_sel.cache_key, c1.cache_key);
+        assert_ne!(c_hov.cache_key, c1.cache_key);
+        assert_ne!(c_sel.cache_key, c_hov.cache_key);
+
+        // External PNG icon toggle omits the fallback icon tile -> distinct cache key & fewer instances.
+        let external_spec = OverviewGhostCardSpec {
+            has_external_icon_texture: true,
+            ..fallback_spec.clone()
+        };
+        let c_ext = engine.compile_overview_ghost_card(&external_spec, &tokens, 1);
+        assert_ne!(c_ext.cache_key, c1.cache_key);
+        assert!(
+            c_ext.instances.len() < c1.instances.len(),
+            "has_external_icon_texture=true ({}) must omit fallback icon instances ({})",
+            c_ext.instances.len(),
+            c1.instances.len()
+        );
+
+        // Different apps with external PNG textures share a single ghost frame cache key!
+        let other_external = OverviewGhostCardSpec {
+            app_id: "org.gimp.GIMP".to_owned(),
+            icon_name: "gimp".to_owned(),
+            name: "GIMP".to_owned(),
+            ..external_spec.clone()
+        };
+        let c_ext_other = engine.compile_overview_ghost_card(&other_external, &tokens, 1);
+        assert_eq!(c_ext_other.cache_key, c_ext.cache_key);
+
+        // Theme revision bump invalidates cache key and clears stale entries.
+        let rev2 = engine.compile_overview_ghost_card(&fallback_spec, &tokens, 2);
+        assert_ne!(rev2.cache_key, c1.cache_key);
+        assert_eq!(engine.label_compiler.ghost_card_cache_len(), 1);
     }
 
     #[test]

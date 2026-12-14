@@ -25,7 +25,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_core::{StashSuspendState, WindowId};
+use kylver_core::{
+    DEFAULT_MAX_GHOST_CARDS, DEFAULT_OVERVIEW_CELL_SIZE, MAX_GHOST_CARDS_HARD_CAP,
+    MAX_OVERVIEW_CELL_SIZE, MIN_OVERVIEW_CELL_SIZE, StashSuspendState, WindowId,
+};
 use kylver_protocol::ipc::ActivitySnapshot;
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use serde::{Deserialize, Serialize};
@@ -232,6 +235,126 @@ impl StashConfig {
         self.never_freeze
             .iter()
             .any(|pat| matches_app_id_pattern(pat, app_id))
+    }
+}
+
+/// Configuration under `[overview]` controlling uniform square preview cell sizing and ghost
+/// launcher card limits in global `Mod+O` overview.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverviewConfig {
+    /// Target logical side length (px) of each uniform square preview cell (`160.0..=400.0`).
+    pub cell_size: f32,
+    /// Maximum number of ghost launcher cards prepended when no window matches well (`0..=8`).
+    pub max_ghost_cards: usize,
+}
+
+impl Default for OverviewConfig {
+    fn default() -> Self {
+        Self {
+            cell_size: DEFAULT_OVERVIEW_CELL_SIZE,
+            max_ghost_cards: DEFAULT_MAX_GHOST_CARDS,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct OverviewConfigEnvelope {
+    overview: Option<PartialOverviewConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PartialOverviewConfig {
+    cell_size: Option<f32>,
+    max_ghost_cards: Option<usize>,
+}
+
+impl PartialOverviewConfig {
+    fn apply_onto(self, cfg: &mut OverviewConfig) {
+        if let Some(v) = self.cell_size {
+            cfg.cell_size = if v.is_finite() {
+                v.clamp(MIN_OVERVIEW_CELL_SIZE, MAX_OVERVIEW_CELL_SIZE)
+            } else {
+                DEFAULT_OVERVIEW_CELL_SIZE
+            };
+        }
+        if let Some(v) = self.max_ghost_cards {
+            cfg.max_ghost_cards = v.min(MAX_GHOST_CARDS_HARD_CAP);
+        }
+    }
+}
+
+impl OverviewConfig {
+    /// Returns a copy with `cell_size` clamped to `160.0..=400.0` and `max_ghost_cards` clamped to
+    /// `0..=8`.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            cell_size: if self.cell_size.is_finite() {
+                self.cell_size
+                    .clamp(MIN_OVERVIEW_CELL_SIZE, MAX_OVERVIEW_CELL_SIZE)
+            } else {
+                DEFAULT_OVERVIEW_CELL_SIZE
+            },
+            max_ghost_cards: self.max_ghost_cards.min(MAX_GHOST_CARDS_HARD_CAP),
+        }
+    }
+
+    /// Parses an `[overview]` TOML table from a full TOML configuration document.
+    ///
+    /// Missing keys fall back to [`OverviewConfig::default`]; out-of-range values are clamped.
+    ///
+    /// # Errors
+    /// Returns [`toml::de::Error`] if `raw` is not valid TOML or has mistyped `[overview]` fields.
+    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
+        let env: OverviewConfigEnvelope = toml::from_str(raw)?;
+        let mut cfg = Self::default();
+        if let Some(partial) = env.overview {
+            partial.apply_onto(&mut cfg);
+        }
+        Ok(cfg.sanitized())
+    }
+
+    /// Loads `[overview]` configuration by merging each existing TOML layer in ascending
+    /// precedence order (later layers override individual fields from earlier layers).
+    #[must_use]
+    pub fn load_layered(paths: &[PathBuf]) -> Self {
+        let mut cfg = Self::default();
+        for path in paths {
+            let Ok(raw) = fs::read_to_string(path) else {
+                continue;
+            };
+            match toml::from_str::<OverviewConfigEnvelope>(&raw) {
+                Ok(env) => {
+                    if let Some(partial) = env.overview {
+                        partial.apply_onto(&mut cfg);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to parse [overview] config layer; skipping"
+                    );
+                }
+            }
+        }
+        cfg.sanitized()
+    }
+
+    /// Loads layered `[overview]` configuration from `/usr/share/kylver/shell.toml`,
+    /// `$XDG_CONFIG_HOME/kylver/shell.toml` (falling back to `~/.config/kylver/shell.toml`), and
+    /// optional fallback `kylver.toml`.
+    #[must_use]
+    pub fn load_default() -> Self {
+        let mut layers = vec![PathBuf::from(SYSTEM_SHELL_CONFIG_PATH)];
+        if let Some(cfg_dir) = user_config_root() {
+            layers.push(cfg_dir.join(USER_SHELL_CONFIG_REL));
+            layers.push(cfg_dir.join(FALLBACK_COMPOSITOR_CONFIG_REL));
+        }
+        Self::load_layered(&layers)
     }
 }
 
@@ -1477,6 +1600,55 @@ mod tests {
             has_unsignaled_explicit_sync: false,
             has_active_child_workload: false,
         }
+    }
+
+    #[test]
+    fn overview_config_toml_loads_layered_and_clamps_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sys_shell = dir.path().join("sys-shell.toml");
+        let user_shell = dir.path().join("user-shell.toml");
+        fs::write(
+            &sys_shell,
+            r#"
+            [overview]
+            cell_size = 310.0
+            max_ghost_cards = 6
+            "#,
+        )
+        .expect("write sys shell.toml");
+        fs::write(
+            &user_shell,
+            r#"
+            [overview]
+            max_ghost_cards = 2
+            "#,
+        )
+        .expect("write user shell.toml");
+
+        let layered = OverviewConfig::load_layered(&[sys_shell, user_shell]);
+        assert!((layered.cell_size - 310.0).abs() < 1e-4);
+        assert_eq!(layered.max_ghost_cards, 2);
+
+        // Out-of-range values clamp strictly to 160..=400 and 0..=8.
+        let low =
+            OverviewConfig::from_toml_str("[overview]\ncell_size = 20.0\nmax_ghost_cards = 0\n")
+                .expect("parse low");
+        assert!((low.cell_size - MIN_OVERVIEW_CELL_SIZE).abs() < 1e-4);
+        assert_eq!(low.max_ghost_cards, 0);
+
+        let high =
+            OverviewConfig::from_toml_str("[overview]\ncell_size = 999.0\nmax_ghost_cards = 99\n")
+                .expect("parse high");
+        assert!((high.cell_size - MAX_OVERVIEW_CELL_SIZE).abs() < 1e-4);
+        assert_eq!(high.max_ghost_cards, MAX_GHOST_CARDS_HARD_CAP);
+
+        let nan_sanitized = OverviewConfig {
+            cell_size: f32::NAN,
+            max_ghost_cards: 12,
+        }
+        .sanitized();
+        assert!((nan_sanitized.cell_size - DEFAULT_OVERVIEW_CELL_SIZE).abs() < 1e-4);
+        assert_eq!(nan_sanitized.max_ghost_cards, MAX_GHOST_CARDS_HARD_CAP);
     }
 
     #[test]

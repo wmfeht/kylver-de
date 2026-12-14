@@ -19,7 +19,7 @@ use anyhow::Context;
 use kylver_core::{Action, DpmsMode, OutputId, OutputInsets, WindowId};
 use kylver_gpu::PanelId;
 use kylver_protocol::{
-    ipc::{ActivitySnapshot, CaptureEventPayload, PanelSummary},
+    ipc::{ActivitySnapshot, AppCatalogWireEntry, CaptureEventPayload, PanelSummary},
     shm_ring::{FrameCommitMeta, PanelGlassSpec, RingLayout, ShmRingReader},
     wayland::{
         server::{
@@ -56,6 +56,8 @@ use crate::{
 
 /// Maximum byte length accepted for a `kylver_shell_manager_v1.shell_reply_fd` payload (4 MiB).
 const MAX_SHELL_REPLY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum byte length accepted for a `kylver_shell_manager_v1.sync_app_catalog_fd` payload (2 MiB).
+const MAX_APP_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 /// Conservative byte ceiling for inline Wayland string events (`state_snapshot`, `theme_changed`).
 /// `wayland-backend`'s server socket uses a fixed 4096-byte outgoing buffer (`DEFAULT_MAX_BUFFER_SIZE`)
 /// and silently disconnects the client (`DisconnectReason::ConnectionClosed`) on any message that
@@ -116,20 +118,28 @@ fn send_theme_changed(manager: &KylverShellManagerV1, toml_payload: &str) {
     }
 }
 
-fn read_shell_reply_memfd(memfd: OwnedFd, byte_size: u32) -> anyhow::Result<String> {
-    let size = usize::try_from(byte_size).context("shell_reply_fd byte_size overflows usize")?;
-    if size > MAX_SHELL_REPLY_BYTES {
-        anyhow::bail!(
-            "shell_reply_fd payload size {size} exceeds cap {MAX_SHELL_REPLY_BYTES} bytes"
-        );
+fn read_bounded_memfd(
+    memfd: OwnedFd,
+    byte_size: u32,
+    max_bytes: usize,
+    label: &str,
+) -> anyhow::Result<String> {
+    let size =
+        usize::try_from(byte_size).with_context(|| format!("{label} byte_size overflows usize"))?;
+    if size > max_bytes {
+        anyhow::bail!("{label} payload size {size} exceeds cap {max_bytes} bytes");
     }
     let file = File::from(memfd);
     let mut buf = vec![0_u8; size];
     if size > 0 {
         file.read_exact_at(&mut buf, 0)
-            .context("failed to read shell_reply_fd memfd bytes")?;
+            .with_context(|| format!("failed to read {label} memfd bytes"))?;
     }
-    String::from_utf8(buf).context("shell_reply_fd payload is not valid UTF-8")
+    String::from_utf8(buf).with_context(|| format!("{label} payload is not valid UTF-8"))
+}
+
+fn read_shell_reply_memfd(memfd: OwnedFd, byte_size: u32) -> anyhow::Result<String> {
+    read_bounded_memfd(memfd, byte_size, MAX_SHELL_REPLY_BYTES, "shell_reply_fd")
 }
 
 /// Logical output-local bounding rectangle of an out-of-process `kylver-shell` panel.
@@ -1530,14 +1540,33 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                 state.dispatch(Action::SetKeyboardLayoutIndex(index));
             }
             kylver_shell_manager_v1::Request::SyncAppCatalogFd { memfd, byte_size } => {
-                match read_shell_reply_memfd(memfd, byte_size) {
+                match read_bounded_memfd(
+                    memfd,
+                    byte_size,
+                    MAX_APP_CATALOG_BYTES,
+                    "sync_app_catalog_fd",
+                ) {
                     Ok(json_payload) => {
-                        debug!(
-                            client_id = ?client.id(),
-                            bytes = json_payload.len(),
-                            "stored synced app catalog payload from kylver-shell (v6)"
-                        );
-                        state.shell.set_app_catalog_json(json_payload);
+                        match serde_json::from_str::<Vec<AppCatalogWireEntry>>(&json_payload) {
+                            Ok(entries) => {
+                                debug!(
+                                    client_id = ?client.id(),
+                                    bytes = json_payload.len(),
+                                    entries = entries.len(),
+                                    "parsed synced app catalog payload from kylver-shell (v6)"
+                                );
+                                state.shell.set_app_catalog_json(json_payload);
+                                state.on_shell_app_catalog_sync(entries);
+                            }
+                            Err(err) => {
+                                warn!(
+                                    client_id = ?client.id(),
+                                    bytes = json_payload.len(),
+                                    error = %err,
+                                    "ignoring malformed kylver_shell_manager_v1.sync_app_catalog_fd JSON"
+                                );
+                            }
+                        }
                     }
                     Err(err) => {
                         warn!(
@@ -4103,6 +4132,268 @@ mod tests {
             client.shell_commands.len(),
             2,
             "expected initial locked press + 1 repeat before policy disabled audio keys"
+        );
+    }
+
+    #[test]
+    fn sync_app_catalog_fd_drives_empty_desktop_ghost_launch_and_disconnected_fallback() {
+        use std::fs::File;
+        use std::io::Write as _;
+        use std::os::fd::AsFd as _;
+
+        use kylver_core::{Action, CloseOverviewMode, OverviewItemId};
+        use kylver_protocol::ipc::AppCatalogWireEntry;
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use wayland_client::Proxy;
+
+        #[derive(Default)]
+        struct GhostShellClient {
+            manager: Option<ClientManager>,
+            launched_apps: Vec<(String, u32)>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for GhostShellClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                    && interface == "kylver_shell_manager_v1"
+                {
+                    state.manager =
+                        Some(registry.bind::<ClientManager, _, _>(name, version.min(6), qh, ()));
+                }
+            }
+        }
+
+        impl Dispatch<ClientManager, ()> for GhostShellClient {
+            fn event(
+                state: &mut Self,
+                _: &ClientManager,
+                event: ClientManagerEvent,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let ClientManagerEvent::LaunchDesktopApp {
+                    desktop_id,
+                    target_workspace,
+                } = event
+                {
+                    state.launched_apps.push((desktop_id, target_workspace));
+                }
+            }
+        }
+
+        let mut display = Display::<KylverState>::new().expect("create display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-ghost-launch-test".to_owned(),
+            kylver_core::Size::new(1920, 1080),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("create state");
+
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+            .expect("insert trusted shell");
+        let conn = Connection::from_socket(client_sock).expect("client connection");
+        let mut queue = conn.new_event_queue::<GhostShellClient>();
+        let qh = queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut client = GhostShellClient::default();
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    queue: &mut wayland_client::EventQueue<GhostShellClient>,
+                    client: &mut GhostShellClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).expect("dispatch server");
+                display.flush_clients().expect("flush server");
+                if let Some(guard) = queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).expect("dispatch client");
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        let manager = client.manager.clone().expect("bound v6 manager");
+        assert!(manager.version() >= 6);
+
+        // 1. Push app catalog over sync_app_catalog_fd (v6).
+        let catalog = vec![
+            AppCatalogWireEntry {
+                desktop_id: "org.gimp.GIMP".to_owned(),
+                name: "GIMP".to_owned(),
+                generic_name: "Image Editor".to_owned(),
+                app_id: "gimp".to_owned(),
+                keywords: vec!["photo".to_owned(), "draw".to_owned()],
+                exec_basename: "gimp".to_owned(),
+                icon_name: "gimp".to_owned(),
+                icon_path: Some("/usr/share/icons/gimp.png".to_owned()),
+                pinned: true,
+                recent_rank: 3,
+                exec_argv: vec!["/bin/true".to_owned(), "--gimp-fallback".to_owned()],
+                terminal: false,
+            },
+            AppCatalogWireEntry {
+                desktop_id: "org.mozilla.firefox".to_owned(),
+                name: "Firefox".to_owned(),
+                generic_name: "Web Browser".to_owned(),
+                app_id: "firefox".to_owned(),
+                keywords: vec!["web".to_owned()],
+                exec_basename: "firefox".to_owned(),
+                icon_name: "firefox".to_owned(),
+                icon_path: None,
+                pinned: false,
+                recent_rank: 1,
+                exec_argv: vec!["/bin/true".to_owned(), "--firefox-fallback".to_owned()],
+                terminal: false,
+            },
+            AppCatalogWireEntry {
+                desktop_id: "htop".to_owned(),
+                name: "htop".to_owned(),
+                generic_name: "Process Viewer".to_owned(),
+                app_id: "htop".to_owned(),
+                keywords: vec!["monitor".to_owned()],
+                exec_basename: "htop".to_owned(),
+                icon_name: "htop".to_owned(),
+                icon_path: None,
+                pinned: false,
+                recent_rank: 0,
+                exec_argv: vec!["/bin/true".to_owned(), "--htop".to_owned()],
+                terminal: true,
+            },
+        ];
+        let payload = serde_json::to_vec(&catalog).expect("serialize catalog");
+        let owned_fd = memfd_create(c"test-catalog", MemfdFlags::CLOEXEC).expect("memfd");
+        let mut mem_file = File::from(owned_fd);
+        mem_file.write_all(&payload).expect("write catalog memfd");
+        manager.sync_app_catalog_fd(mem_file.as_fd(), payload.len() as u32);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert_eq!(state.core.app_catalog().len(), 3);
+        assert_eq!(
+            state
+                .ghost_app_meta("org.gimp.GIMP")
+                .expect("cached gimp meta")
+                .exec_argv,
+            vec!["/bin/true", "--gimp-fallback"]
+        );
+        assert!(
+            state
+                .ghost_app_meta("htop")
+                .expect("cached htop meta")
+                .terminal
+        );
+
+        // 2. Switch to workspace 3 on empty desktop (0 windows), open Mod+O, type "gimp",
+        //    verify ghost card is auto-selected, and press Enter -> launch_desktop_app(ws=3)!
+        state.dispatch(Action::SwitchWorkspace(3));
+        assert_eq!(state.core.active_workspace(), 3);
+        state.dispatch(Action::OpenOverview);
+        assert!(state.core.is_overview_active());
+        state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+        assert_eq!(
+            state.core.overview().selected_item,
+            Some(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))
+        );
+        state.dispatch(Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        });
+        assert!(!state.core.is_overview_active());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        assert_eq!(
+            client.launched_apps,
+            vec![("org.gimp.GIMP".to_owned(), 3)],
+            "Confirm on selected ghost card must send launch_desktop_app targeting origin_workspace"
+        );
+
+        // 2b. Workspace affinity: user switches to WS 1 before GIMP finishes starting up;
+        //     when GIMP maps and reports app_id="gimp", it routes to WS 3 automatically!
+        state.dispatch(Action::SwitchWorkspace(1));
+        assert_eq!(state.core.active_workspace(), 1);
+        let slow_win = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: slow_win });
+        assert_eq!(state.core.window(slow_win).expect("slow_win").workspace, 1);
+        state.dispatch(Action::WindowMetadataChanged {
+            id: slow_win,
+            app_id: "gimp".to_owned(),
+            title: "GNU Image Manipulation Program".to_owned(),
+        });
+        assert_eq!(
+            state.core.window(slow_win).expect("slow_win").workspace,
+            3,
+            "slow-starting ghost app must route to the launch target workspace (WS 3)"
+        );
+
+        // 3. Reject oversized (> 2 MiB) and malformed sync_app_catalog_fd payloads without
+        //    clobbering the valid synced catalog.
+        let bad_fd = memfd_create(c"test-bad-catalog", MemfdFlags::CLOEXEC).expect("bad memfd");
+        let mut bad_file = File::from(bad_fd);
+        bad_file.write_all(b"not-valid-json").expect("write bad");
+        manager.sync_app_catalog_fd(bad_file.as_fd(), 14);
+        let huge_fd = memfd_create(c"test-huge-catalog", MemfdFlags::CLOEXEC).expect("huge memfd");
+        manager.sync_app_catalog_fd(huge_fd.as_fd(), (super::MAX_APP_CATALOG_BYTES as u32) + 1);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(
+            state.core.app_catalog().len(),
+            3,
+            "malformed/oversized catalog payloads must not overwrite existing catalog"
+        );
+
+        // 4. Disconnect kylver-shell -> ghost card Enter falls back to spawning cached exec_argv,
+        //    and Terminal=true entries wrap exec_argv with `terminal_cmd -e <argv...>`!
+        manager.destroy();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(!state.shell.is_connected());
+
+        state.spawned_commands.clear();
+        state.dispatch(Action::OpenOverview);
+        state.dispatch(Action::OverviewSetFilter("firefox".to_owned()));
+        state.dispatch(Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        });
+        assert_eq!(
+            state.spawned_commands,
+            vec![(
+                "/bin/true".to_owned(),
+                vec!["--firefox-fallback".to_owned()]
+            )],
+            "when kylver-shell is disconnected, ghost launch must fall back to cached exec_argv"
+        );
+
+        state.terminal_cmd = "alacritty".to_owned();
+        state.spawned_commands.clear();
+        state.dispatch(Action::OpenOverview);
+        state.dispatch(Action::OverviewSetFilter("htop".to_owned()));
+        state.dispatch(Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        });
+        assert_eq!(
+            state.spawned_commands,
+            vec![(
+                "alacritty".to_owned(),
+                vec!["-e".to_owned(), "/bin/true".to_owned(), "--htop".to_owned()]
+            )],
+            "Terminal=true disconnected fallback must wrap exec_argv with configured terminal `-e`"
         );
     }
 }

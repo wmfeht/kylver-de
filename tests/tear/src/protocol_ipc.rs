@@ -387,6 +387,7 @@ impl Host for IpcHost {
                         floating: id % 2 == 0,
                         fullscreen: false,
                         geometry: [-10, 30, 800, 600],
+                        ..WindowSummary::default()
                     })
                     .collect();
                 let snap = CompositorSnapshot {
@@ -466,6 +467,7 @@ impl Host for IpcHost {
                             String::new()
                         },
                         total_window_count: window_count,
+                        ..OverviewSnapshot::default()
                     }),
                     compositor_fps: 144,
                     compositor_cpu_tenths: 25,

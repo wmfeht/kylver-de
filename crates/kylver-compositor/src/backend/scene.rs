@@ -12,6 +12,9 @@
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
+    fs::File,
+    io::{Cursor, Read as _},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -40,11 +43,11 @@ use kylver_protocol::{
     wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole},
 };
 use kylver_ssd::{
-    CompiledOverviewCardFrame, CompiledOverviewHud, CompiledOverviewSectionHeader, CompiledPass,
-    CompiledTabIndicator, CompiledWindowLabel, DEFAULT_LABEL_HEIGHT, DecorationPass,
-    OverviewCardFrameSpec, OverviewEmptyStateSpec, OverviewFilterBarSpec,
-    OverviewSectionHeaderSpec, RenderMode, SsdEngine, SsdMetrics, SsdNegotiationPolicy,
-    SsdSceneBuilder, SsdWindowSpec, WindowLabelSpec,
+    CompiledOverviewCardFrame, CompiledOverviewGhostCard, CompiledOverviewHud,
+    CompiledOverviewSectionHeader, CompiledPass, CompiledTabIndicator, CompiledWindowLabel,
+    DEFAULT_LABEL_HEIGHT, DecorationPass, OverviewCardFrameSpec, OverviewEmptyStateSpec,
+    OverviewFilterBarSpec, OverviewGhostCardSpec, OverviewSectionHeaderSpec, RenderMode, SsdEngine,
+    SsdMetrics, SsdNegotiationPolicy, SsdSceneBuilder, SsdWindowSpec, WindowLabelSpec,
 };
 use kylver_tokens::{Rgba, SemanticTokens};
 use rune::render::Instance;
@@ -477,9 +480,269 @@ struct OverviewSectionRenderPlan {
     empty_hint: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
 }
 
+/// Maximum number of decoded `.desktop` PNG icons retained in the bounded overview ghost icon LRU
+/// texture cache.
+const MAX_GHOST_ICON_CACHE_ENTRIES: usize = 16;
+/// Maximum file size in bytes accepted when decoding a `.desktop` PNG icon file (2 MiB).
+const MAX_GHOST_ICON_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum decoded PNG dimension in pixels accepted for a ghost card icon texture.
+const MAX_GHOST_ICON_DIMENSION: u32 = 2048;
+/// Maximum pixel allocation budget (16 MiB) enforced before decoding a ghost icon PNG.
+const MAX_GHOST_ICON_DECODE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
+/// Domain salt mixed into ghost-card underneath label cache keys when hosted alongside ghost card
+/// frames in [`DecorationSurfaceId::OverviewGhostCard`].
+const GHOST_LABEL_KEY_SALT: u64 = 0x686f_7374_6c61_626c;
+
+enum GhostIconCacheEntry {
+    Loaded {
+        _texture: wgpu::Texture,
+        view: wgpu::TextureView,
+        view_id: u64,
+        generation: u64,
+        width: u32,
+        height: u32,
+        last_used: u64,
+    },
+    Unavailable {
+        last_used: u64,
+    },
+}
+
+impl GhostIconCacheEntry {
+    fn touch(&mut self, tick: u64) {
+        match self {
+            Self::Loaded { last_used, .. } | Self::Unavailable { last_used } => *last_used = tick,
+        }
+    }
+
+    const fn last_used(&self) -> u64 {
+        match self {
+            Self::Loaded { last_used, .. } | Self::Unavailable { last_used } => *last_used,
+        }
+    }
+
+    const fn view_id(&self) -> Option<u64> {
+        match self {
+            Self::Loaded { view_id, .. } => Some(*view_id),
+            Self::Unavailable { .. } => None,
+        }
+    }
+}
+
+/// Bounded LRU cache (max 16 entries, `<= 2 MiB` file size cap) decoding `.desktop` PNG icon files
+/// into `wgpu::Texture`s for overview ghost launcher cards, silently falling back to vector icons
+/// for SVG, missing, oversized, or unreadable files.
+#[derive(Default)]
+struct GhostIconCache {
+    entries: HashMap<String, GhostIconCacheEntry>,
+    access_counter: u64,
+    next_generation: u64,
+}
+
+impl GhostIconCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            access_counter: 0,
+            next_generation: 1,
+        }
+    }
+
+    fn clear(&mut self) -> Vec<u64> {
+        let evicted: Vec<u64> = self
+            .entries
+            .values()
+            .filter_map(GhostIconCacheEntry::view_id)
+            .collect();
+        self.entries.clear();
+        evicted
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn loaded_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| matches!(entry, GhostIconCacheEntry::Loaded { .. }))
+            .count()
+    }
+
+    fn external_views(&self) -> impl Iterator<Item = (u64, ExternalTextureRef<'_>)> {
+        self.entries.values().filter_map(|entry| match entry {
+            GhostIconCacheEntry::Loaded {
+                view,
+                view_id,
+                generation,
+                ..
+            } => Some((
+                *view_id,
+                ExternalTextureRef {
+                    view,
+                    generation: *generation,
+                },
+            )),
+            GhostIconCacheEntry::Unavailable { .. } => None,
+        })
+    }
+
+    fn get_or_load(
+        &mut self,
+        ctx: &VulkanHostContext,
+        path_str: &str,
+        next_view_id: &mut u64,
+    ) -> (Option<(u64, u32, u32)>, Vec<u64>) {
+        let key = path_str.trim();
+        if key.is_empty() {
+            return (None, Vec::new());
+        }
+
+        self.access_counter = self.access_counter.wrapping_add(1);
+        let tick = self.access_counter;
+
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.touch(tick);
+            return match entry {
+                GhostIconCacheEntry::Loaded {
+                    view_id,
+                    width,
+                    height,
+                    ..
+                } => (Some((*view_id, *width, *height)), Vec::new()),
+                GhostIconCacheEntry::Unavailable { .. } => (None, Vec::new()),
+            };
+        }
+
+        let evicted = self.evict_if_full();
+        let decoded = decode_png_icon_file(Path::new(key));
+        match decoded {
+            Some((width, height, rgba)) => {
+                let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+                    label: Some("kylver-overview-ghost-icon"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                ctx.queue().write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width.saturating_mul(4)),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let view_id = *next_view_id;
+                *next_view_id = next_view_id
+                    .wrapping_add(1)
+                    .max(INTERMEDIATE_SCENE_VIEW_ID + 1);
+                let generation = self.next_generation;
+                self.next_generation = self.next_generation.wrapping_add(1).max(1);
+
+                self.entries.insert(
+                    key.to_owned(),
+                    GhostIconCacheEntry::Loaded {
+                        _texture: texture,
+                        view,
+                        view_id,
+                        generation,
+                        width,
+                        height,
+                        last_used: tick,
+                    },
+                );
+                (Some((view_id, width, height)), evicted)
+            }
+            None => {
+                self.entries.insert(
+                    key.to_owned(),
+                    GhostIconCacheEntry::Unavailable { last_used: tick },
+                );
+                (None, evicted)
+            }
+        }
+    }
+
+    fn evict_if_full(&mut self) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        while self.entries.len() >= MAX_GHOST_ICON_CACHE_ENTRIES {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used())
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key)
+                && let Some(view_id) = removed.view_id()
+            {
+                evicted.push(view_id);
+            }
+        }
+        evicted
+    }
+}
+
+fn decode_png_icon_file(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let ext = path.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("png") {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_GHOST_ICON_FILE_BYTES {
+        return None;
+    }
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(meta.len().min(MAX_GHOST_ICON_FILE_BYTES)).unwrap_or(0));
+    file.take(MAX_GHOST_ICON_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_GHOST_ICON_FILE_BYTES {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_GHOST_ICON_DIMENSION);
+    limits.max_image_height = Some(MAX_GHOST_ICON_DIMENSION);
+    limits.max_alloc = Some(MAX_GHOST_ICON_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 || w > MAX_GHOST_ICON_DIMENSION || h > MAX_GHOST_ICON_DIMENSION {
+        return None;
+    }
+    Some((w, h, rgba.into_raw()))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct OverviewCardRenderPlan {
     frame: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
+    ghost_icon_view: Option<(u64, u32, u32)>,
     label: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
 }
 
@@ -499,6 +762,7 @@ struct DecorationSyncKey {
     overview_selected_hash: u64,
     overview_hovered_hash: u64,
     overview_workspace: u32,
+    overview_origin_workspace: u32,
     overview_filter_hash: u64,
     overview_matched_count: usize,
     overview_ghost_count: usize,
@@ -609,6 +873,7 @@ pub struct StageBSceneHost {
     overview_filter_bar: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     overview_empty_state: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     deco_view_ids: HashMap<DecorationSurfaceId, (u64, u64)>,
+    ghost_icon_cache: GhostIconCache,
     next_deco_view_id: u64,
     deco_ctx_generation: u64,
     last_deco_sync_key: Option<DecorationSyncKey>,
@@ -675,6 +940,7 @@ impl StageBSceneHost {
             overview_filter_bar: None,
             overview_empty_state: None,
             deco_view_ids: HashMap::new(),
+            ghost_icon_cache: GhostIconCache::new(),
             next_deco_view_id: INTERMEDIATE_SCENE_VIEW_ID + 1,
             deco_ctx_generation: 0,
             last_deco_sync_key: None,
@@ -763,6 +1029,11 @@ impl StageBSceneHost {
                 .evict_texture(SceneTextureKey::ExternalView(view_id));
         }
         self.deco_view_ids.clear();
+        for view_id in self.ghost_icon_cache.clear() {
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ExternalView(view_id));
+        }
         self.last_deco_sync_key = None;
     }
 
@@ -824,6 +1095,7 @@ impl StageBSceneHost {
         let overview_selected = overview.selected;
         let overview_hovered = overview.hovered;
         let overview_workspace = overview.workspace;
+        let overview_origin_workspace = overview.origin_workspace.max(1);
         let overview_matched_count = overview.items.len();
         let overview_ghost_count = overview
             .filtered_items
@@ -898,6 +1170,10 @@ impl StageBSceneHost {
                 );
                 fnv1a_mix_u64(
                     &mut overview_cards_hash,
+                    u64::from(card.cell_rect.x.to_bits()),
+                );
+                fnv1a_mix_u64(
+                    &mut overview_cards_hash,
                     u64::from(card.cell_rect.y.to_bits()),
                 );
                 let suspend_bits: u64 = match card.suspend_state {
@@ -952,6 +1228,7 @@ impl StageBSceneHost {
             overview_selected_hash: hash_overview_item(overview.selected_item.as_ref()),
             overview_hovered_hash: hash_overview_item(overview.hovered_item.as_ref()),
             overview_workspace,
+            overview_origin_workspace,
             overview_filter_hash: fnv1a_hash_str(&overview.filter_query),
             overview_matched_count,
             overview_ghost_count,
@@ -1349,6 +1626,7 @@ impl StageBSceneHost {
 
         let mut keep_section_keys = HashSet::new();
         let mut keep_card_keys = HashSet::new();
+        let mut keep_ghost_keys = HashSet::new();
 
         if overview_active {
             // Sync visible overview section divider headers and empty-workspace inline hints.
@@ -1434,57 +1712,182 @@ impl StageBSceneHost {
             }
             self.overview_section_plans = next_section_plans;
 
-            // Sync visible uniform square card frames (all identical variants reuse one GPU
-            // surface keyed by deterministic cache_key).
+            // Sync visible uniform square card frames (windows) and ghost launcher cards (desktop
+            // apps). Identical card variants reuse a single GPU surface keyed by cache_key.
             let mut next_card_plans = Vec::with_capacity(overview_cards_snapshot.len());
             for card in &overview_cards_snapshot {
                 let cy = card.cell_rect.y - ov_origin_y - overview_scroll_y;
                 let ch = card.cell_rect.height;
-                let frame = if cy + ch > overview_avail_top && cy < out_h_f {
-                    let spec = OverviewCardFrameSpec {
-                        cell_size: card.cell_rect.width.round().max(1.0) as u32,
-                        selected: card.selected,
-                        hovered: card.hovered,
-                        stashed: card.stashed,
-                        suspend_state: card.suspend_state,
-                    };
-                    let compiled_frame = state.ssd_engine.compile_overview_card_frame(
-                        &spec,
-                        &snap.tokens,
-                        theme_rev,
-                    );
-                    keep_card_keys.insert(compiled_frame.cache_key);
-                    self.sync_overview_card_frame_pass(
-                        ctx,
-                        &compiled_frame,
-                        &state.ssd_engine,
-                        &mut updated,
-                    )
-                    .map(|meta| {
-                        (
-                            meta.surface_id,
-                            compiled_frame.width,
-                            compiled_frame.height,
-                            meta.target_width,
-                            meta.target_height,
-                        )
-                    })
-                } else {
-                    None
-                };
+                let visible = cy + ch > overview_avail_top && cy < out_h_f;
 
-                let label = card
-                    .window_id()
-                    .and_then(|win_id| next_plans.get(&win_id).and_then(|p| p.label));
+                match &card.item {
+                    OverviewItemId::Window(win_id) => {
+                        let frame = if visible {
+                            let spec = OverviewCardFrameSpec {
+                                cell_size: card.cell_rect.width.round().max(1.0) as u32,
+                                selected: card.selected,
+                                hovered: card.hovered,
+                                stashed: card.stashed,
+                                suspend_state: card.suspend_state,
+                            };
+                            let compiled_frame = state.ssd_engine.compile_overview_card_frame(
+                                &spec,
+                                &snap.tokens,
+                                theme_rev,
+                            );
+                            keep_card_keys.insert(compiled_frame.cache_key);
+                            self.sync_overview_card_frame_pass(
+                                ctx,
+                                &compiled_frame,
+                                &state.ssd_engine,
+                                &mut updated,
+                            )
+                            .map(|meta| {
+                                (
+                                    meta.surface_id,
+                                    compiled_frame.width,
+                                    compiled_frame.height,
+                                    meta.target_width,
+                                    meta.target_height,
+                                )
+                            })
+                        } else {
+                            None
+                        };
 
-                next_card_plans.push(OverviewCardRenderPlan { frame, label });
+                        let label = next_plans.get(win_id).and_then(|p| p.label);
+                        next_card_plans.push(OverviewCardRenderPlan {
+                            frame,
+                            ghost_icon_view: None,
+                            label,
+                        });
+                    }
+                    OverviewItemId::GhostApp(desktop_id) => {
+                        let (frame, ghost_icon_view, label) = if visible {
+                            let meta = state.ghost_app_meta(desktop_id);
+                            let name = meta
+                                .as_ref()
+                                .map_or_else(|| desktop_id.clone(), |m| m.name.clone());
+                            let app_id = meta
+                                .as_ref()
+                                .map_or_else(|| desktop_id.clone(), |m| m.app_id.clone());
+                            let icon_name = meta
+                                .as_ref()
+                                .map_or_else(String::new, |m| m.icon_name.clone());
+                            let icon_path = meta.as_ref().and_then(|m| m.icon_path.as_deref());
+
+                            let ghost_icon_view = if let Some(path) = icon_path {
+                                let (loaded, evicted) = self.ghost_icon_cache.get_or_load(
+                                    ctx,
+                                    path,
+                                    &mut self.next_deco_view_id,
+                                );
+                                for evicted_view_id in evicted {
+                                    let _ = self.compositor.evict_texture(
+                                        SceneTextureKey::ExternalView(evicted_view_id),
+                                    );
+                                }
+                                loaded
+                            } else {
+                                None
+                            };
+
+                            let ghost_spec = OverviewGhostCardSpec {
+                                cell_size: card.cell_rect.width.round().max(1.0) as u32,
+                                app_id,
+                                icon_name,
+                                name: name.clone(),
+                                selected: card.selected,
+                                hovered: card.hovered,
+                                has_external_icon_texture: ghost_icon_view.is_some(),
+                            };
+                            let compiled_ghost = state.ssd_engine.compile_overview_ghost_card(
+                                &ghost_spec,
+                                &snap.tokens,
+                                theme_rev,
+                            );
+                            keep_ghost_keys.insert(compiled_ghost.cache_key);
+                            let frame = self
+                                .sync_overview_ghost_card_pass(
+                                    ctx,
+                                    &compiled_ghost,
+                                    &state.ssd_engine,
+                                    &mut updated,
+                                )
+                                .map(|meta| {
+                                    (
+                                        meta.surface_id,
+                                        compiled_ghost.width,
+                                        compiled_ghost.height,
+                                        meta.target_width,
+                                        meta.target_height,
+                                    )
+                                });
+
+                            let label_spec = WindowLabelSpec {
+                                window_id: WindowId(0),
+                                title: name,
+                                app_id: String::new(),
+                                badge: None,
+                                origin_badge: Some(format!(
+                                    "Launch on Workspace {overview_origin_workspace}"
+                                )),
+                                stash_status: None,
+                                max_width: card.label_rect.width.round().max(1.0) as u32,
+                                height: card
+                                    .label_rect
+                                    .height
+                                    .round()
+                                    .max(DEFAULT_LABEL_HEIGHT as f32)
+                                    as u32,
+                                selected: card.selected,
+                                hovered: card.hovered,
+                            };
+                            let compiled_label = state.ssd_engine.compile_window_label(
+                                &label_spec,
+                                &snap.tokens,
+                                theme_rev,
+                            );
+                            let label_surface_key = compiled_label.cache_key ^ GHOST_LABEL_KEY_SALT;
+                            keep_ghost_keys.insert(label_surface_key);
+                            let label = self
+                                .sync_overview_ghost_label_pass(
+                                    ctx,
+                                    label_surface_key,
+                                    &compiled_label,
+                                    &state.ssd_engine,
+                                    &mut updated,
+                                )
+                                .map(|meta| {
+                                    (
+                                        meta.surface_id,
+                                        compiled_label.width,
+                                        compiled_label.height,
+                                        meta.target_width,
+                                        meta.target_height,
+                                    )
+                                });
+
+                            (frame, ghost_icon_view, label)
+                        } else {
+                            (None, None, None)
+                        };
+
+                        next_card_plans.push(OverviewCardRenderPlan {
+                            frame,
+                            ghost_icon_view,
+                            label,
+                        });
+                    }
+                }
             }
             self.overview_card_plans = next_card_plans;
 
-            for removed in self
-                .decoration_host
-                .prune_overview_surfaces(&keep_section_keys, &keep_card_keys)
-            {
+            for removed in self.decoration_host.prune_overview_surfaces(
+                &keep_section_keys,
+                &keep_card_keys,
+                &keep_ghost_keys,
+            ) {
                 self.evict_decoration_view_id(removed);
             }
 
@@ -1587,6 +1990,9 @@ impl StageBSceneHost {
                 }
                 DecorationSurfaceId::OverviewCardFrame(key) => {
                     !overview_active || !keep_card_keys.contains(key)
+                }
+                DecorationSurfaceId::OverviewGhostCard(key) => {
+                    !overview_active || !keep_ghost_keys.contains(key)
                 }
                 DecorationSurfaceId::NineSlicePatch(_)
                 | DecorationSurfaceId::WindowNineSlice { .. }
@@ -1865,6 +2271,57 @@ impl StageBSceneHost {
             Ok(meta) => meta,
             Err(err) => {
                 warn!(error = %err, "failed to render overview card frame Rune surface");
+                return None;
+            }
+        };
+        self.register_decoration_output(meta, updated);
+        Some(meta)
+    }
+
+    fn sync_overview_ghost_card_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        compiled: &CompiledOverviewGhostCard,
+        ssd_engine: &SsdEngine,
+        updated: &mut bool,
+    ) -> Option<DecorationDrawOutput> {
+        let meta = match self.decoration_host.render_overview_ghost_card(
+            ctx,
+            compiled.cache_key,
+            compiled.width,
+            compiled.height,
+            &compiled.instances,
+            ssd_engine.glyph_atlas(),
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                warn!(error = %err, "failed to render overview ghost card Rune surface");
+                return None;
+            }
+        };
+        self.register_decoration_output(meta, updated);
+        Some(meta)
+    }
+
+    fn sync_overview_ghost_label_pass(
+        &mut self,
+        ctx: &VulkanHostContext,
+        surface_key: u64,
+        compiled: &CompiledWindowLabel,
+        ssd_engine: &SsdEngine,
+        updated: &mut bool,
+    ) -> Option<DecorationDrawOutput> {
+        let meta = match self.decoration_host.render_overview_ghost_card(
+            ctx,
+            surface_key,
+            compiled.width,
+            compiled.height,
+            &compiled.instances,
+            ssd_engine.glyph_atlas(),
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                warn!(error = %err, "failed to render overview ghost card label Rune surface");
                 return None;
             }
         };
@@ -2992,7 +3449,8 @@ impl StageBSceneHost {
             }
         }
 
-        // Snapshot all live `DecorationRenderHost` texture views once for `SceneResources`.
+        // Snapshot all live `DecorationRenderHost` texture views and decoded ghost PNG icon views
+        // once for `SceneResources`.
         let deco_external_views: Vec<(u64, ExternalTextureRef<'_>)> = self
             .deco_view_ids
             .iter()
@@ -3000,6 +3458,7 @@ impl StageBSceneHost {
                 let view = self.decoration_host.sampleable_view(surf_id)?;
                 Some((view_id, ExternalTextureRef { view, generation }))
             })
+            .chain(self.ghost_icon_cache.external_views())
             .collect();
 
         // Track only DMA-BUF IDs actually referenced by draw items in this frame pass so hidden
@@ -3291,6 +3750,39 @@ impl StageBSceneHost {
                         1.0,
                         viewport_clip,
                     );
+
+                    // Composite decoded `.desktop` PNG icon quad centered inside the ghost frame
+                    // (aspect-preserving fit inside `card.visual_rect`, straight-alpha blended).
+                    if let Some((icon_view_id, iw, ih)) = plan.ghost_icon_view {
+                        let slot_w = card.visual_rect.width.max(1.0);
+                        let slot_h = card.visual_rect.height.max(1.0);
+                        let src_w = iw.max(1) as f32;
+                        let src_h = ih.max(1) as f32;
+                        let fit_scale = (slot_w / src_w).min(slot_h / src_h);
+                        let draw_w = (src_w * fit_scale).max(1.0);
+                        let draw_h = (src_h * fit_scale).max(1.0);
+                        let slot_x = card.visual_rect.x - src_origin_x - overview_scroll_x;
+                        let slot_y = card.visual_rect.y - src_origin_y - overview_scroll_y;
+                        let icon_rect = Rect::new(
+                            slot_x + (slot_w - draw_w) * 0.5,
+                            slot_y + (slot_h - draw_h) * 0.5,
+                            draw_w,
+                            draw_h,
+                        );
+                        let full_uv = Rect::new(0.0, 0.0, 1.0, 1.0);
+                        if let Some((final_rect, final_uv)) = match viewport_clip {
+                            Some(vp) => clip_rect_with_uv(icon_rect, full_uv, vp),
+                            None => Some((icon_rect, full_uv)),
+                        } {
+                            let mut quad = SceneQuad::new(screen_pose(final_rect, 1.0));
+                            quad.uv_rect = final_uv;
+                            quad.flags.straight_alpha = true;
+                            pending_items.push(SceneItem::TexturedQuad {
+                                texture: SceneTextureKey::ExternalView(icon_view_id),
+                                quad,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -11874,6 +12366,250 @@ mod tests {
             pixel_at(&rgba_1x_reloaded, 96, 40, 40),
             [0, 0, 255, 255],
             "cursor_generation bump must reload theme and update rendered 1.0x pixels"
+        );
+    }
+
+    #[test]
+    fn overview_ghost_cards_render_png_icon_vector_fallback_lru_cap_and_evict_on_close() {
+        use kylver_core::{Action, CloseOverviewMode, OverviewItemId};
+        use kylver_protocol::ipc::AppCatalogWireEntry;
+
+        let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png_path = dir.path().join("gimp.png");
+        let svg_path = dir.path().join("inkscape.svg");
+        let missing_path = dir.path().join("missing.png");
+
+        // Write a real 32x32 bright magenta PNG icon and a dummy SVG file.
+        let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([255, 0, 220, 255]));
+        img.save(&png_path).expect("save test png");
+        std::fs::write(&svg_path, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+            .expect("write dummy svg");
+
+        let display =
+            smithay::reexports::wayland_server::Display::<KylverState>::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-ghost-scene-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+
+        state.on_shell_app_catalog_sync(vec![
+            AppCatalogWireEntry {
+                desktop_id: "org.gimp.GIMP".to_owned(),
+                name: "GIMP Photo".to_owned(),
+                generic_name: "Image Editor".to_owned(),
+                app_id: "gimp".to_owned(),
+                keywords: vec!["photo".to_owned()],
+                exec_basename: "gimp".to_owned(),
+                icon_name: "gimp".to_owned(),
+                icon_path: Some(png_path.to_string_lossy().into_owned()),
+                pinned: true,
+                recent_rank: 5,
+                exec_argv: vec!["gimp".to_owned()],
+                terminal: false,
+            },
+            AppCatalogWireEntry {
+                desktop_id: "org.inkscape.Photo".to_owned(),
+                name: "Inkscape Photo".to_owned(),
+                generic_name: "Vector Photo Editor".to_owned(),
+                app_id: "inkscape".to_owned(),
+                keywords: vec!["photo".to_owned()],
+                exec_basename: "inkscape".to_owned(),
+                icon_name: "inkscape".to_owned(),
+                icon_path: Some(svg_path.to_string_lossy().into_owned()),
+                pinned: false,
+                recent_rank: 2,
+                exec_argv: vec!["inkscape".to_owned()],
+                terminal: false,
+            },
+            AppCatalogWireEntry {
+                desktop_id: "org.missing.Photo".to_owned(),
+                name: "Missing Photo".to_owned(),
+                generic_name: "Photo Viewer".to_owned(),
+                app_id: "missing-photo".to_owned(),
+                keywords: vec!["photo".to_owned()],
+                exec_basename: "missing-photo".to_owned(),
+                icon_name: "image-x-generic".to_owned(),
+                icon_path: Some(missing_path.to_string_lossy().into_owned()),
+                pinned: false,
+                recent_rank: 1,
+                exec_argv: vec!["missing-photo".to_owned()],
+                terminal: false,
+            },
+        ]);
+
+        // Open overview on empty desktop (workspace 2) and filter for "photo" -> 3 ghost cards!
+        state.dispatch(Action::SwitchWorkspace(2));
+        state.dispatch(Action::OpenOverview);
+        state.dispatch(Action::OverviewSetFilter("photo".to_owned()));
+        state.reconciler.reconcile(&state.core, 0.016);
+        assert_eq!(state.core.overview().cards.len(), 3);
+        assert!(
+            state
+                .core
+                .overview()
+                .cards
+                .iter()
+                .all(|c| matches!(c.item, OverviewItemId::GhostApp(_)))
+        );
+
+        let _ = host.sync_window_decorations(
+            panel_host.context(),
+            panel_host.context_generation(),
+            &mut state,
+        );
+        assert_eq!(host.overview_card_plans.len(), 3);
+
+        // Card 0 (GIMP with valid PNG) has external PNG icon texture; Cards 1 (SVG) and 2 (missing)
+        // fall back cleanly to None (vector Rune icon).
+        assert!(
+            host.overview_card_plans[0].ghost_icon_view.is_some(),
+            "valid PNG icon_path must load into GhostIconCache"
+        );
+        assert!(
+            host.overview_card_plans[1].ghost_icon_view.is_none(),
+            "SVG icon_path must fall back silently to Rune vector icon"
+        );
+        assert!(
+            host.overview_card_plans[2].ghost_icon_view.is_none(),
+            "missing icon_path must fall back silently to Rune vector icon"
+        );
+        for plan in &host.overview_card_plans {
+            assert!(
+                matches!(
+                    plan.frame,
+                    Some((DecorationSurfaceId::OverviewGhostCard(_), ..))
+                ),
+                "every ghost card must host an OverviewGhostCard frame surface"
+            );
+            assert!(
+                matches!(
+                    plan.label,
+                    Some((DecorationSurfaceId::OverviewGhostCard(_), ..))
+                ),
+                "every ghost card must host an underneath label pill surface"
+            );
+        }
+        assert_eq!(host.ghost_icon_cache.len(), 3);
+        assert_eq!(host.ghost_icon_cache.loaded_count(), 1);
+
+        // Render full scene and verify the decoded magenta PNG icon pixels appear centered inside
+        // card 0's visual_rect!
+        let (out_tex, out_view) = create_offscreen_target(
+            panel_host.context(),
+            1280,
+            720,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let spec = OutputRenderTargetSpec {
+            output_id: OutputId::DEFAULT,
+            logical_rect: Rect::new(0.0, 0.0, 1280.0, 720.0),
+            physical_size: (1280, 720),
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            mirror_source: None,
+            color_matrix: None,
+        };
+        let _ = host
+            .render_output_frame_into_view(
+                &mut state,
+                &mut panel_host,
+                &out_view,
+                Some(&out_tex),
+                wgpu::TextureFormat::Rgba8Unorm,
+                spec,
+                StageBRenderOptions::display(),
+            )
+            .expect("render overview with ghost cards");
+
+        let rgba =
+            readback_texture_rgba(panel_host.context(), &out_tex, 1280, 720).expect("readback");
+        let (scroll_x, scroll_y) = state.reconciler.overview_scroll_offset();
+        let card0 = &state.core.overview().cards[0];
+        let cx = (card0.visual_rect.x - scroll_x + card0.visual_rect.width * 0.5).round() as u32;
+        let cy = (card0.visual_rect.y - scroll_y + card0.visual_rect.height * 0.5).round() as u32;
+        let center_px = pixel_at(&rgba, 1280, cx, cy);
+        assert!(
+            center_px[0] >= 230 && center_px[1] <= 30 && center_px[2] >= 195,
+            "ghost card 0 center ({cx},{cy}) must show decoded magenta PNG icon, got {center_px:?}"
+        );
+
+        // Verify bounded LRU eviction caps GhostIconCache strictly at 16 entries.
+        let mut total_evicted = 0_usize;
+        for i in 0..20_u32 {
+            let p = dir.path().join(format!("lru-{i}.png"));
+            let tile = image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 200, 100, 255]));
+            tile.save(&p).expect("save lru png");
+            let (loaded, evicted) = host.ghost_icon_cache.get_or_load(
+                panel_host.context(),
+                &p.to_string_lossy(),
+                &mut host.next_deco_view_id,
+            );
+            assert!(loaded.is_some());
+            total_evicted += evicted.len();
+            assert!(
+                host.ghost_icon_cache.len() <= MAX_GHOST_ICON_CACHE_ENTRIES,
+                "GhostIconCache must never exceed {MAX_GHOST_ICON_CACHE_ENTRIES} entries"
+            );
+        }
+        assert!(
+            total_evicted > 0,
+            "expected LRU evictions beyond 16 entries"
+        );
+
+        // Closing overview evicts ALL OverviewGhostCard GPU surfaces cleanly with zero VRAM leaks!
+        state.dispatch(Action::CloseOverview {
+            mode: CloseOverviewMode::Cancel,
+        });
+        state.reconciler.reconcile(&state.core, 0.016);
+        let _ = host.sync_window_decorations(
+            panel_host.context(),
+            panel_host.context_generation(),
+            &mut state,
+        );
+        assert!(host.overview_card_plans.is_empty());
+        assert!(
+            !host.deco_view_ids.keys().any(|id| matches!(
+                id,
+                DecorationSurfaceId::OverviewGhostCard(_)
+                    | DecorationSurfaceId::OverviewCardFrame(_)
+                    | DecorationSurfaceId::OverviewSectionHeader(_)
+                    | DecorationSurfaceId::OverviewFilterBar
+                    | DecorationSurfaceId::OverviewEmptyState
+            )),
+            "closing overview must evict all OverviewGhostCard and overview HUD GPU surfaces"
+        );
+    }
+
+    #[test]
+    fn decode_png_icon_file_rejects_oversized_ihdr_png_bomb_before_pixel_allocation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bomb_path = dir.path().join("bomb-4096.png");
+
+        // Create a tiny compressed solid-color 4096x4096 PNG (only a few KiB on disk, well below
+        // the 2 MiB file size cap, but 64 MiB uncompressed and > 2048px dimension cap).
+        let huge = image::RgbaImage::from_pixel(4096, 4096, image::Rgba([0, 0, 0, 255]));
+        huge.save(&bomb_path).expect("save 4096x4096 png");
+        let on_disk_len = std::fs::metadata(&bomb_path).expect("meta").len();
+        assert!(
+            on_disk_len < MAX_GHOST_ICON_FILE_BYTES,
+            "test fixture must be < 2 MiB on disk to exercise IHDR/Limits rejection (got {on_disk_len} bytes)"
+        );
+
+        assert!(
+            decode_png_icon_file(&bomb_path).is_none(),
+            "decode_png_icon_file must reject 4096x4096 PNG via image::Limits before pixel allocation"
         );
     }
 }

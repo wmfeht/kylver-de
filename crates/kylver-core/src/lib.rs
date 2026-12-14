@@ -44,16 +44,17 @@ pub use overview::{
     DEFAULT_OVERVIEW_CELL_SIZE, DEFAULT_OVERVIEW_LABEL_GAP, DEFAULT_OVERVIEW_LABEL_HEIGHT,
     DEFAULT_OVERVIEW_ZOOM, EMPTY_SECTION_PLACEHOLDER_HEIGHT, GOOD_APP_MATCH_THRESHOLD,
     GOOD_WINDOW_MATCH_THRESHOLD, GlobalOverviewLayout, GlobalOverviewLayoutInput,
-    GlobalOverviewSectionInput, GlobalOverviewWindow, MAX_OVERVIEW_CELL_SIZE,
-    MAX_OVERVIEW_FILTER_CHARS, MIN_OVERVIEW_CELL_SIZE, OVERVIEW_BOTTOM_MARGIN,
-    OVERVIEW_FILTER_HUD_INSET, OVERVIEW_MAX_CONTAINER_WIDTH, OVERVIEW_SIDE_MARGIN,
-    OVERVIEW_TOP_MARGIN, OverviewCardGeometry, OverviewDirection, OverviewFilterResult,
-    OverviewItemId, OverviewLayout, OverviewLayoutInput, OverviewSectionHeaderGeometry,
-    OverviewSectionKind, OverviewState, OverviewWindow, ROW_GAP, SECTION_GAP, SECTION_HEADER_GAP,
-    SECTION_HEADER_HEIGHT, compute_global_overview_layout, compute_overview_poses,
-    derive_overview_cards, filter_overview_items, fuzzy_subsequence_score, hit_test_card_or_label,
-    hit_test_card_or_label_scrolled, match_overview_window, rank_global_overview_items,
-    score_app_catalog_entry, score_fuzzy_candidate, score_overview_window_fuzzy,
+    GlobalOverviewSectionInput, GlobalOverviewWindow, MAX_GHOST_CARDS_HARD_CAP,
+    MAX_OVERVIEW_CELL_SIZE, MAX_OVERVIEW_FILTER_CHARS, MIN_OVERVIEW_CELL_SIZE,
+    OVERVIEW_BOTTOM_MARGIN, OVERVIEW_FILTER_HUD_INSET, OVERVIEW_MAX_CONTAINER_WIDTH,
+    OVERVIEW_SIDE_MARGIN, OVERVIEW_TOP_MARGIN, OverviewCardGeometry, OverviewDirection,
+    OverviewFilterResult, OverviewItemId, OverviewLayout, OverviewLayoutInput,
+    OverviewSectionHeaderGeometry, OverviewSectionKind, OverviewState, OverviewWindow, ROW_GAP,
+    SECTION_GAP, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT, compute_global_overview_layout,
+    compute_overview_poses, derive_overview_cards, filter_overview_items, fuzzy_subsequence_score,
+    hit_test_card_or_label, hit_test_card_or_label_scrolled, match_overview_window,
+    rank_global_overview_items, score_app_catalog_entry, score_fuzzy_candidate,
+    score_overview_window_fuzzy,
 };
 pub use session_lock::{DpmsMode, LidCloseAction, PowerButtonAction, SessionLockPhase};
 pub use spring::{ReconciledWindow, SpringConfig, SpringReconciler, SpringScalar};
@@ -735,6 +736,19 @@ pub enum StashSuspendState {
     ProcessFrozen,
 }
 
+impl StashSuspendState {
+    /// Returns the canonical wire string representation for IPC snapshots and CLI output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::StashedExempt => "stashed_exempt",
+            Self::WaylandSuspended => "wayland_suspended",
+            Self::ProcessFrozen => "process_frozen",
+        }
+    }
+}
+
 /// Resolution mode when closing the `Mod+O` overview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseOverviewMode {
@@ -1075,6 +1089,24 @@ impl CompositorState {
     #[must_use]
     pub const fn overview(&self) -> &OverviewState {
         &self.overview
+    }
+
+    /// Updates `[overview]` configuration (`cell_size` clamped to
+    /// [`MIN_OVERVIEW_CELL_SIZE`]..=[`MAX_OVERVIEW_CELL_SIZE`], `max_ghost_cards` clamped to
+    /// `0..=MAX_GHOST_CARDS_HARD_CAP`) and recomputes overview layout immediately if active.
+    pub fn set_overview_config(&mut self, cell_size: f32, max_ghost_cards: usize) {
+        let clamped_cell = if cell_size.is_finite() {
+            cell_size.clamp(MIN_OVERVIEW_CELL_SIZE, MAX_OVERVIEW_CELL_SIZE)
+        } else {
+            DEFAULT_OVERVIEW_CELL_SIZE
+        };
+        let clamped_ghosts = max_ghost_cards.min(MAX_GHOST_CARDS_HARD_CAP);
+        self.overview.cell_size = clamped_cell;
+        self.overview.max_ghost_cards = clamped_ghosts;
+        if self.overview.active {
+            apply_overview_filter(self, &mut None, false);
+            apply_layout(self, &mut None);
+        }
     }
 
     /// Returns the synced Start Menu desktop application catalog used for ghost overview cards.

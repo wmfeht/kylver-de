@@ -1018,8 +1018,8 @@ impl ServiceHubInner {
             // concurrent compositor updates during disk scanning are never clobbered.
             next.open_windows = snap
                 .compositor
-                .open_windows()
-                .iter()
+                .visible_windows()
+                .into_iter()
                 .map(OpenWindowEntry::from)
                 .collect();
             if disk_command_history.is_none() {
@@ -1852,7 +1852,7 @@ impl ServiceHub {
         let next_outputs = snapshot.outputs.clone();
         let next_night_light = snapshot.night_light.clone();
         let next = KylverCompositorSnapshot::from_protocol(snapshot);
-        let fullscreen_active = next.open_windows().iter().any(|w| w.fullscreen);
+        let fullscreen_active = next.visible_windows().into_iter().any(|w| w.fullscreen);
         self.inner
             .notifications
             .set_fullscreen_active(fullscreen_active);
@@ -1871,8 +1871,8 @@ impl ServiceHub {
             if comp_changed {
                 outputs_changed = snap.compositor.outputs() != next.outputs();
                 let next_windows: Vec<OpenWindowEntry> = next
-                    .open_windows()
-                    .iter()
+                    .visible_windows()
+                    .into_iter()
                     .map(OpenWindowEntry::from)
                     .collect();
                 let windows_changed = snap.launcher.open_windows != next_windows;
@@ -3127,6 +3127,7 @@ mod tests {
                 maximized: false,
                 urgent: false,
                 geometry: [0, 0, 800, 600],
+                ..WindowSummary::default()
             }],
             outputs: Vec::new(),
             panels: Vec::new(),
@@ -3180,6 +3181,54 @@ mod tests {
         assert!(!hub.toggle_pin("   ").expect("blank toggle_pin"));
         assert!(!hub.toggle_pin("root").expect("root toggle_pin"));
         assert_eq!(launcher_hits.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn stashed_windows_are_excluded_from_launcher_and_fullscreen_quiet_mode() {
+        let hub = ServiceHub::offline();
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            wayland_display: "wayland-stash-filter-test".to_owned(),
+            active_workspace: 1,
+            active_layout: "master".to_owned(),
+            focused_window_id: Some(55),
+            windows: vec![
+                WindowSummary {
+                    id: 55,
+                    app_id: "foot".to_owned(),
+                    title: "Shell".to_owned(),
+                    workspace_id: 1,
+                    focused: true,
+                    geometry: [0, 0, 800, 600],
+                    ..WindowSummary::default()
+                },
+                WindowSummary {
+                    id: 99,
+                    app_id: "firefox".to_owned(),
+                    title: "Hidden Fullscreen".to_owned(),
+                    workspace_id: 3,
+                    fullscreen: true,
+                    stashed: true,
+                    suspend_state: "process_frozen".to_owned(),
+                    geometry: [0, 0, 1920, 1080],
+                    ..WindowSummary::default()
+                },
+            ],
+            ..CompositorSnapshot::default()
+        });
+
+        let snap = hub.snapshot();
+        assert_eq!(snap.compositor.open_windows().len(), 2);
+        assert_eq!(snap.compositor.visible_windows().len(), 1);
+        assert_eq!(
+            snap.launcher.open_windows.len(),
+            1,
+            "stashed windows must be excluded from launcher.open_windows"
+        );
+        assert_eq!(snap.launcher.open_windows[0].window_id, 55);
+        assert!(
+            !snap.notifications.fullscreen_quiet_active,
+            "stashed fullscreen windows must not activate fullscreen notification quiet mode"
+        );
     }
 
     #[test]

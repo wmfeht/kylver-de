@@ -981,7 +981,7 @@ impl RealHostBridge {
             "input_snapshot" => serialize_json(&snap.compositor.raw().input),
             "workspaces" => serialize_json(snap.compositor.workspaces()),
             "outputs" => serialize_json(snap.compositor.outputs()),
-            "windows" => serialize_json(snap.compositor.open_windows()),
+            "windows" => serialize_json(&snap.compositor.visible_windows()),
             "active_window" => serialize_json(&snap.compositor.focused_window()),
             "active_layout" => Ok(json!(snap.compositor.active_layout())),
             "switch_workspace" => {
@@ -4661,7 +4661,7 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
             "active_workspace": snap.compositor.active_workspace(),
             "outputs": snap.compositor.outputs(),
             "focused_output": snap.compositor.focused_output(),
-            "windows": snap.compositor.open_windows(),
+            "windows": snap.compositor.visible_windows(),
             "active_window": snap.compositor.focused_window(),
             "active_layout": snap.compositor.active_layout(),
             "active_layout_icon": snap.compositor.active_layout_icon(),
