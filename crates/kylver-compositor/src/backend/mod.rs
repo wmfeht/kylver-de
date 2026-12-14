@@ -4,6 +4,7 @@
 use anyhow::Context;
 use smithay::reexports::wayland_server::Display;
 
+pub mod damage;
 pub mod drm;
 pub mod headless;
 pub mod nested;

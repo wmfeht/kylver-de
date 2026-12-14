@@ -40,10 +40,10 @@ pub use client_import::{
 };
 pub use compositor::{
     COLOR_MATRIX_WGSL, ColorMatrixPass, ColorMatrixUniforms, ExternalTextureRef, OutputNdcBasis,
-    RoundedClipRect, SCENE_WGSL, SceneCompositor, SceneCompositorStats, SceneFrame, SceneItem,
-    SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, SsdDrawItem,
-    compute_output_ndc_basis, hidpi_ssd_surface_size, is_identity_color_matrix,
-    readback_texture_rgba,
+    PhysicalRect, RoundedClipRect, SCENE_WGSL, SceneCompositor, SceneCompositorStats, SceneFrame,
+    SceneItem, SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey,
+    SsdDrawItem, compute_output_ndc_basis, hidpi_ssd_surface_size, is_identity_color_matrix,
+    readback_texture_rgba, sanitize_scissor_rects,
 };
 pub use decoration_host::{DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId};
 pub use device::{
