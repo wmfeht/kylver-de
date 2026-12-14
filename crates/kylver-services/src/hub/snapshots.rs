@@ -1,0 +1,292 @@
+use kylver_protocol::ipc::CompositorSnapshot;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::{
+    CaptureServiceSnapshot, ServiceHub, ServiceHubInner, ServiceSlice, ShellDecorationSnapshot,
+    SliceRevisions, Subscriber, SubscriberEntry,
+};
+use crate::{
+    BluetoothSnapshot, ClipboardEntry, ClockSnapshot, DisplayBrightnessInfo, Fcitx5Snapshot,
+    IdleSnapshot, KylverCompositorSnapshot, LauncherSnapshot, MediaSnapshot, MonitorSnapshot,
+    NetworkSnapshot, NotificationSnapshot, OpenWindowEntry, PipeWireSnapshot, PolkitSnapshot,
+    PortalPickerSnapshot, PowerSnapshot, ShellConfig, ThemeSnapshot, TraySnapshot,
+};
+
+/// Immutable reactive state snapshot shared across all mounted `kylver-shell` surfaces.
+#[derive(Clone, Debug)]
+pub struct ShellSnapshot {
+    /// Live compositor workspaces, active layout, open windows, and outputs.
+    pub compositor: KylverCompositorSnapshot,
+    /// Formatted local wall-clock time and date.
+    pub clock: ClockSnapshot,
+    /// Resolved semantic theme tokens and active preset metadata.
+    pub theme: ThemeSnapshot,
+    /// Resolved active window decoration pack specification for shell surfaces.
+    pub decoration: ShellDecorationSnapshot,
+    /// User shell configuration (`shell.toml`).
+    pub config: ShellConfig,
+    /// Launcher providers snapshot (apps, open windows, recent files, pins, menu tree).
+    pub launcher: LauncherSnapshot,
+    /// SNI / DBusMenu system tray snapshot.
+    pub tray: TraySnapshot,
+    /// MPRIS2 media playback snapshot.
+    pub media: MediaSnapshot,
+    /// NetworkManager connectivity and Wi-Fi snapshot.
+    pub network: NetworkSnapshot,
+    /// UPower battery and PowerProfilesDaemon snapshot.
+    pub power: PowerSnapshot,
+    /// PipeWire / WirePlumber audio snapshot.
+    pub pipewire: PipeWireSnapshot,
+    /// Idle inhibitor / stay-awake snapshot.
+    pub idle: IdleSnapshot,
+    /// Fcitx5 input method indicator snapshot.
+    pub fcitx5: Fcitx5Snapshot,
+    /// BlueZ Bluetooth adapter and device snapshot.
+    pub bluetooth: BluetoothSnapshot,
+    /// Clipboard history entries (most recent first).
+    pub clipboard: Vec<ClipboardEntry>,
+    /// Desktop notification center, active toast deck, and DND snapshot.
+    pub notifications: NotificationSnapshot,
+    /// Native compositor screen & video capture status and recent captures.
+    pub capture: CaptureServiceSnapshot,
+    /// Per-connector display brightness state (sysfs backlights and external DDC/CI displays).
+    pub brightness_by_connector: BTreeMap<String, DisplayBrightnessInfo>,
+    /// Reactive display/keyboard backlight and Night Light state.
+    pub monitor: MonitorSnapshot,
+    /// Native PolicyKit1 authentication agent registration status and active/queued prompts.
+    pub polkit: PolkitSnapshot,
+    /// Session D-Bus ScreenCast source picker active request and queue depth.
+    pub portal_picker: PortalPickerSnapshot,
+    /// Per-slice monotonic revision counters.
+    pub slices: SliceRevisions,
+    /// Global monotonically increasing snapshot revision.
+    pub revision: u64,
+}
+
+pub(super) fn replace_changed<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    if *slot == value {
+        return false;
+    }
+    *slot = value;
+    true
+}
+
+impl ShellSnapshot {
+    fn update_windows(
+        &mut self,
+        next: KylverCompositorSnapshot,
+        changed: &mut Vec<ServiceSlice>,
+    ) -> bool {
+        if self.compositor == next {
+            return false;
+        }
+        let outputs_changed = self.compositor.outputs() != next.outputs();
+        let next_windows: Vec<OpenWindowEntry> = next
+            .visible_windows()
+            .into_iter()
+            .map(OpenWindowEntry::from)
+            .collect();
+
+        let windows_changed = replace_changed(&mut self.launcher.open_windows, next_windows);
+        self.compositor = next;
+        changed.push(ServiceSlice::Compositor);
+        if windows_changed {
+            changed.push(ServiceSlice::Launcher);
+        }
+        outputs_changed
+    }
+}
+
+impl ServiceHubInner {
+    pub(super) fn snapshot(&self) -> ShellSnapshot {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn mutate_slice(
+        &self,
+        slice: ServiceSlice,
+        update: impl FnOnce(&mut ShellSnapshot) -> bool,
+    ) {
+        self.mutate_slices(|snap| {
+            if update(snap) {
+                vec![slice]
+            } else {
+                Vec::new()
+            }
+        });
+    }
+
+    pub(super) fn mutate_slices(
+        &self,
+        update: impl FnOnce(&mut ShellSnapshot) -> Vec<ServiceSlice>,
+    ) {
+        let (updated, changed_slices) = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = update(&mut guard);
+            if changed.is_empty() {
+                return;
+            }
+            for &slice in &changed {
+                guard.slices.bump(slice);
+            }
+            guard.revision = guard.revision.saturating_add(1);
+            (guard.clone(), changed)
+        };
+
+        let listeners: Vec<Subscriber> = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|entry| {
+                entry
+                    .interest
+                    .is_none_or(|wanted| changed_slices.iter().any(|s| wanted.contains(s)))
+            })
+            .map(|entry| Arc::clone(&entry.listener))
+            .collect();
+        for listener in listeners {
+            listener(&updated);
+        }
+    }
+
+    pub(super) fn set_slice<T: PartialEq>(
+        &self,
+        slice: ServiceSlice,
+        field: fn(&mut ShellSnapshot) -> &mut T,
+        value: T,
+    ) {
+        self.mutate_slice(slice, |snap| replace_changed(field(snap), value));
+    }
+
+    pub(super) fn refresh_clock(&self) {
+        self.set_slice(
+            ServiceSlice::Clock,
+            |snap| &mut snap.clock,
+            ClockSnapshot::now(),
+        );
+    }
+}
+
+impl ServiceHub {
+    /// Returns a cloned copy of the latest [`ShellSnapshot`].
+    #[must_use]
+    pub fn snapshot(&self) -> ShellSnapshot {
+        self.inner.snapshot()
+    }
+
+    /// Registers a reactive listener invoked whenever any [`ServiceSlice`] updates.
+    pub fn subscribe(&self, listener: impl Fn(&ShellSnapshot) + Send + Sync + 'static) {
+        self.add_subscriber(None, Arc::new(listener));
+    }
+
+    /// Registers a selective reactive listener invoked only when one of the specified
+    /// [`ServiceSlice`] domains changes.
+    pub fn subscribe_slices(
+        &self,
+        interest: &'static [ServiceSlice],
+        listener: impl Fn(&ShellSnapshot) + Send + Sync + 'static,
+    ) {
+        self.add_subscriber(Some(interest), Arc::new(listener));
+    }
+
+    fn add_subscriber(&self, interest: Option<&'static [ServiceSlice]>, listener: Subscriber) {
+        self.inner
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(SubscriberEntry { interest, listener });
+    }
+
+    /// Updates compositor state from a `kylver_shell_v1.state_snapshot` payload, bumping
+    /// [`ServiceSlice::Compositor`] when compositor state changes, bumping
+    /// [`ServiceSlice::Launcher`] when open windows change, and triggering per-connector
+    /// brightness discovery when `outputs` changes (notifying each matching subscriber at most
+    /// once).
+    pub fn update_compositor_snapshot(&self, snapshot: CompositorSnapshot) {
+        let next_capture = snapshot.capture.clone();
+        let next_outputs = snapshot.outputs.clone();
+        let next_night_light = snapshot.night_light.clone();
+        let next = KylverCompositorSnapshot::from_protocol(snapshot);
+        let fullscreen_active = next.visible_windows().into_iter().any(|w| w.fullscreen);
+        self.inner
+            .notifications
+            .set_fullscreen_active(fullscreen_active);
+        let mut outputs_changed = false;
+        self.inner.mutate_slices(|snap| {
+            let mut changed = Vec::new();
+            outputs_changed = snap.update_windows(next, &mut changed);
+            if replace_changed(&mut snap.capture.status, next_capture) {
+                changed.push(ServiceSlice::Capture);
+            }
+            if let Some(nl) = next_night_light {
+                let enabled = replace_changed(&mut snap.monitor.night_light_enabled, nl.enabled);
+                let kelvin =
+                    replace_changed(&mut snap.monitor.night_light_kelvin, nl.effective_kelvin);
+                if enabled || kelvin {
+                    changed.push(ServiceSlice::Monitor);
+                }
+            }
+            changed
+        });
+        if outputs_changed {
+            let _ = self.inner.monitors.on_outputs_changed(&next_outputs);
+        }
+    }
+
+    /// Refreshes the wall-clock snapshot immediately and wakes [`ServiceSlice::Clock`]
+    /// subscribers if the formatted time changed.
+    pub fn refresh_clock(&self) {
+        self.inner.refresh_clock();
+    }
+
+    /// Replaces the in-memory [`ClockSnapshot`] directly (ideal for deterministic headless runs
+    /// and tests) and wakes [`ServiceSlice::Clock`] subscribers when values change.
+    pub fn set_clock_snapshot(&self, clock: ClockSnapshot) {
+        self.inner
+            .set_slice(ServiceSlice::Clock, |snap| &mut snap.clock, clock);
+    }
+
+    /// Synchronizes the aggregated [`ShellSnapshot`] from every underlying service's current
+    /// in-memory snapshot (useful in offline mode where background D-Bus loops are not started)
+    /// and notifies subscribers for any slices whose values changed.
+    pub fn sync_service_snapshots(&self) {
+        // Read each service before acquiring the shared state lock. Publish once.
+        macro_rules! sync_slices {
+            ($($slice:ident => $field:ident: $read:expr),+ $(,)?) => {
+                $(let $field = $read;)+
+                self.inner.mutate_slices(|snap| {
+                    let mut changed = Vec::new();
+                    $(
+                        if replace_changed(&mut snap.$field, $field) {
+                            changed.push(ServiceSlice::$slice);
+                        }
+                    )+
+                    changed
+                });
+            };
+        }
+        sync_slices! {
+            Tray => tray: self.inner.tray.snapshot(),
+            Media => media: self.inner.media.snapshot(),
+            Network => network: self.inner.network.snapshot(),
+            Power => power: self.inner.power.snapshot(),
+            PipeWire => pipewire: self.inner.pipewire.snapshot(),
+            Idle => idle: self.inner.idle.snapshot(),
+            Fcitx5 => fcitx5: self.inner.fcitx5.snapshot(),
+            Bluetooth => bluetooth: self.inner.bluetooth.snapshot(),
+            Clipboard => clipboard: self.inner.clipboard.list(),
+            Notifications => notifications: self.inner.notifications.snapshot(),
+            Monitors => brightness_by_connector: self.inner.monitors.snapshot(),
+            Polkit => polkit: self.inner.polkit.snapshot(),
+            PortalPicker => portal_picker: self.inner.portal_picker.snapshot(),
+        }
+    }
+}
