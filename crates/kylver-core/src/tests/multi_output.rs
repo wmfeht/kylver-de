@@ -4,7 +4,7 @@ use super::*;
 fn multi_output_isolates_workspaces_and_translates_poses_globally() {
     let mut state = CompositorState::new(Size::new(1920, 1080));
     // Adding a second output requesting workspace 1 must automatically assign distinct ws 2.
-    let out2 = make_output(2, "HDMI-A-1", 1920.0, 0.0, 1280.0, 720.0, 1);
+    let out2 = make_output(2, "HDMI-A-1", Rect::new(1920.0, 0.0, 1280.0, 720.0), 1);
     let _ = reduce(&mut state, Action::OutputAdded(out2));
 
     assert_eq!(state.outputs().len(), 2);
@@ -70,7 +70,7 @@ fn multi_output_isolates_workspaces_and_translates_poses_globally() {
 #[test]
 fn output_removal_migrates_workspaces_and_floating_windows_to_primary() {
     let mut state = CompositorState::new(Size::new(1920, 1080));
-    let out2 = make_output(2, "DP-2", 1920.0, 0.0, 1920.0, 1080.0, 2);
+    let out2 = make_output(2, "DP-2", Rect::new(1920.0, 0.0, 1920.0, 1080.0), 2);
     let _ = reduce(&mut state, Action::OutputAdded(out2));
 
     let w1 = state.allocate_window_id();
@@ -122,7 +122,7 @@ fn output_removal_migrates_workspaces_and_floating_windows_to_primary() {
 #[test]
 fn cross_output_move_grab_previews_and_transfers_window_on_release() {
     let mut state = CompositorState::new(Size::new(1000, 600));
-    let out2 = make_output(2, "DP-2", 1000.0, 0.0, 1000.0, 600.0, 2);
+    let out2 = make_output(2, "DP-2", Rect::new(1000.0, 0.0, 1000.0, 600.0), 2);
     let _ = reduce(&mut state, Action::OutputAdded(out2));
 
     let w1 = state.allocate_window_id();
@@ -220,7 +220,7 @@ fn stateful_layout_drag_and_drop_preview_translate_for_non_origin_output() {
     }
 
     let mut state = CompositorState::new(Size::new(1920, 1080));
-    let mut out2 = make_output(2, "DP-2", 1920.0, 100.0, 1280.0, 720.0, 2);
+    let mut out2 = make_output(2, "DP-2", Rect::new(1920.0, 100.0, 1280.0, 720.0), 2);
     out2.insets = OutputInsets::new(0, 0, 40, 0);
     let _ = reduce(&mut state, Action::OutputAdded(out2));
     let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
@@ -280,7 +280,7 @@ fn stateful_layout_drag_and_drop_preview_translate_for_non_origin_output() {
 #[test]
 fn mirror_output_excluded_from_workspaces_hit_test_focus_and_switch() {
     let mut state = CompositorState::new(Size::new(1920, 1080));
-    let mut mirror = make_output(2, "HDMI-A-1", 1920.0, 0.0, 1920.0, 1080.0, 2);
+    let mut mirror = make_output(2, "HDMI-A-1", Rect::new(1920.0, 0.0, 1920.0, 1080.0), 2);
     mirror.mirror_of = Some(OutputId(1));
     let _ = reduce(&mut state, Action::OutputAdded(mirror));
 
@@ -310,7 +310,7 @@ fn unmirroring_output_after_primary_disconnect_recovers_focus_and_emits_effect()
     let w1 = state.allocate_window_id();
     let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
 
-    let mut mirror = make_output(2, "HDMI-A-1", 0.0, 0.0, 1920.0, 1080.0, 1);
+    let mut mirror = make_output(2, "HDMI-A-1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 1);
     mirror.mirror_of = Some(OutputId(1));
     let _ = reduce(&mut state, Action::OutputAdded(mirror.clone()));
 
@@ -332,7 +332,7 @@ fn unmirroring_output_after_primary_disconnect_recovers_focus_and_emits_effect()
 #[test]
 fn begin_resize_focuses_secondary_output_and_workspace_switch_translates_floating_rects() {
     let mut state = CompositorState::new(Size::new(1000, 600));
-    let out2 = make_output(2, "DP-2", 1000.0, 0.0, 1000.0, 600.0, 2);
+    let out2 = make_output(2, "DP-2", Rect::new(1000.0, 0.0, 1000.0, 600.0), 2);
     let _ = reduce(&mut state, Action::OutputAdded(out2));
 
     // Create 3 tiled windows (master + 2 stack) on output 2 (workspace 2).
@@ -456,7 +456,7 @@ fn maximize_uses_owning_output_usable_rect_in_multi_output_setup() {
 #[test]
 fn two_outputs_keep_independent_workspace_master_ratios() {
     let mut state = CompositorState::new(Size::new(1920, 1080));
-    let out2 = make_output(2, "DP-2", 1920.0, 0.0, 1920.0, 1080.0, 2);
+    let out2 = make_output(2, "DP-2", Rect::new(1920.0, 0.0, 1920.0, 1080.0), 2);
     let _ = reduce(&mut state, Action::OutputAdded(out2));
 
     // Populate Output 1 (workspace 1) with 2 windows.
@@ -527,7 +527,7 @@ fn floating_rect_on_non_origin_and_left_inset_output_is_output_local_and_never_d
             insets: OutputInsets::new(32, 0, 50, 0),
         },
     );
-    let mut out2 = make_output(2, "DP-2", 1920.0, 100.0, 1280.0, 720.0, 2);
+    let mut out2 = make_output(2, "DP-2", Rect::new(1920.0, 100.0, 1280.0, 720.0), 2);
     out2.insets = OutputInsets::new(30, 0, 40, 0);
     let _ = reduce(&mut state, Action::OutputAdded(out2));
 
@@ -622,7 +622,7 @@ fn floating_windows_translate_and_clamp_on_output_updates_insets_and_cross_outpu
             insets: OutputInsets::new(36, 0, 0, 0),
         },
     );
-    let mut out2 = make_output(2, "DP-2", 1920.0, 0.0, 1920.0, 1080.0, 2);
+    let mut out2 = make_output(2, "DP-2", Rect::new(1920.0, 0.0, 1920.0, 1080.0), 2);
     let _ = reduce(&mut state, Action::OutputAdded(out2.clone()));
     let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
 
@@ -752,7 +752,7 @@ fn floating_windows_translate_and_clamp_on_output_updates_insets_and_cross_outpu
     );
 
     // Adding a new output 3 adopting existing workspace 2 translates its floating windows onto output 3.
-    let out3 = make_output(3, "HDMI-A-1", 1920.0, 0.0, 1280.0, 720.0, 2);
+    let out3 = make_output(3, "HDMI-A-1", Rect::new(1920.0, 0.0, 1280.0, 720.0), 2);
     let _ = reduce(&mut state, Action::OutputAdded(out3));
     let adopted_big = state.window(w_big).expect("w_big");
     assert_eq!(
@@ -772,7 +772,12 @@ fn fullscreen_preserved_for_modal_descendant_and_other_output_but_exits_for_unre
     let out2 = OutputId(2);
     let _ = reduce(
         &mut state,
-        Action::OutputAdded(make_output(2, "DP-2", 1280.0, 0.0, 1280.0, 720.0, 2)),
+        Action::OutputAdded(make_output(
+            2,
+            "DP-2",
+            Rect::new(1280.0, 0.0, 1280.0, 720.0),
+            2,
+        )),
     );
     let _ = reduce(&mut state, Action::FocusOutput { id: out1 });
     let parent = state.allocate_window_id();
@@ -957,7 +962,7 @@ fn maximized_preserved_for_floating_windows_other_outputs_and_floating_layout() 
 #[test]
 fn cross_output_drag_reverts_origin_live_preview_and_resize_grab_still_configures_live() {
     let mut state = CompositorState::new(Size::new(1000, 600));
-    let out2 = make_output(2, "DP-2", 1000.0, 0.0, 1000.0, 600.0, 2);
+    let out2 = make_output(2, "DP-2", Rect::new(1000.0, 0.0, 1000.0, 600.0), 2);
     let _ = reduce(&mut state, Action::OutputAdded(out2));
 
     let w1 = state.allocate_window_id();

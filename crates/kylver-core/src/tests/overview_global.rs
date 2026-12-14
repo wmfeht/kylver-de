@@ -6,7 +6,7 @@ fn overview_multimonitor_confirm_pull_and_cancel_with_floating_clamp() {
     let _ = reduce(&mut state, Action::SetTopInset(32));
     let out1 = OutputId::DEFAULT;
     let out2 = OutputId(2);
-    let mut out2_spec = make_output(2, "DP-2", 1280.0, 0.0, 1920.0, 1080.0, 2);
+    let mut out2_spec = make_output(2, "DP-2", Rect::new(1280.0, 0.0, 1920.0, 1080.0), 2);
     out2_spec.insets = OutputInsets::new(32, 0, 0, 0);
     let _ = reduce(&mut state, Action::OutputAdded(out2_spec));
 

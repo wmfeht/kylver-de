@@ -3,20 +3,20 @@
 //! reconciliation ([`SpringReconciler`]), inverse hit-testing, interactive move/resize grab state
 //! machines, and pluggable [`LayoutEngine`] support.
 
-pub mod action;
+mod action;
 pub mod astronomy;
 pub mod decoration;
-pub mod effect;
-pub mod geometry;
+mod effect;
+mod geometry;
 pub mod layout_contract;
-pub mod layout_engine;
+mod layout_engine;
 pub mod night_light;
 pub mod output;
 pub mod overview;
-pub mod reducer;
+mod reducer;
 pub mod session_lock;
 pub mod spring;
-pub mod state;
+mod state;
 
 pub use action::{
     Action, AudioAction, BrightnessAction, BrightnessTarget, KeyChord, KeyModifiers, MediaAction,

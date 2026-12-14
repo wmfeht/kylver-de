@@ -457,7 +457,10 @@ fn dispatch_hardware_effect(ctx: &mut ReduceCtx<'_, '_>, action: Action) {
             modal_id,
             args_json,
         },
-        _ => return,
+        other => {
+            debug_assert!(false, "unhandled Action variant in reducer: {other:?}");
+            return;
+        }
     };
     ctx.effects.push(effect);
 }

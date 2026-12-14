@@ -710,7 +710,7 @@ fn removing_sole_remaining_output_does_not_panic_and_closes_overview() {
     assert_eq!(state.active_workspace(), 2);
 
     // Plugging in a fresh output cleanly adopts focus and restores focused window.
-    let out2 = make_output(2, "DP-1", 0.0, 0.0, 1920.0, 1080.0, 1);
+    let out2 = make_output(2, "DP-1", Rect::new(0.0, 0.0, 1920.0, 1080.0), 1);
     let add_fx = reduce(&mut state, Action::OutputAdded(out2));
     assert!(add_fx.contains(&Effect::OutputFocusChanged {
         output: OutputId(2)

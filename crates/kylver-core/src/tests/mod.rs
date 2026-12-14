@@ -61,11 +61,11 @@ impl LayoutEngine for MockStatefulLayout {
     }
 }
 
-fn make_output(id: u32, name: &str, x: f32, y: f32, w: f32, h: f32, ws: u32) -> OutputCoreState {
+fn make_output(id: u32, name: &str, logical_rect: Rect, ws: u32) -> OutputCoreState {
     OutputCoreState {
         id: OutputId(id),
         name: name.to_owned(),
-        logical_rect: Rect::new(x, y, w, h),
+        logical_rect,
         scale_120: 120,
         transform: 0,
         insets: OutputInsets::default(),
