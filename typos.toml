@@ -30,6 +30,51 @@ keybinds = "keybinds"
 keybindings = "keybindings"
 ioctls = "ioctls"
 reconciler = "reconciler"
+unparseable = "unparseable"
+# MPRIS signal and audio device brand.
+seeked = "seeked"
+shure = "shure"
+
+[default.extend-identifiers]
+PNGs = "PNGs"
+# FFmpeg audio output label, PipeWire buffer fields, Vulkan semaphores.
+aout = "aout"
+datas = "datas"
+datas_ptr = "datas_ptr"
+n_datas = "n_datas"
+spa_buffer_datas_mut = "spa_buffer_datas_mut"
+wait_sems = "wait_sems"
+# Local abbreviations: ancestor/ancillary, reversed pair, intersection coordinates.
+anc = "anc"
+anc_buf = "anc_buf"
+anc_space = "anc_space"
+ba = "ba"
+cr_ba = "cr_ba"
+snap_ba = "snap_ba"
+iy0 = "iy0"
+iy1 = "iy1"
+# Inhibitor handles.
+inh = "inh"
+inh1 = "inh1"
+inh2 = "inh2"
+_tl_inh = "_tl_inh"
+_roleless_inh2 = "_roleless_inh2"
+lock_inh = "lock_inh"
+roleless_inh = "roleless_inh"
+
+[type.json.extend-identifiers]
+# Emoji names and search keywords.
+Claus = "Claus"
+claus = "claus"
+hashi = "hashi"
+strat = "strat"
+
+[type.rust]
+# Backspace tests remove the last character of “café”.
+extend-ignore-re = ['"caf"']
+
+[type.md]
+extend-ignore-re = ['\bmis-clipped\b']
 
 [files]
 extend-exclude = ["target/", "Cargo.lock"]

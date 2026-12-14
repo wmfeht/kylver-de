@@ -247,7 +247,7 @@ impl VirtualKeyboardRegistry {
         self.physical_mods = mods;
     }
 
-    /// Updates only the active physical layout group on [`Self::physical_mods`] without clobbering
+    /// Updates only the active physical layout group without clobbering
     /// physical modifier or lock flags (`CapsLock`, `NumLock`).
     pub fn set_physical_layout_group(&mut self, group: u32) {
         self.physical_mods.serialized.layout_effective = group;
@@ -266,12 +266,12 @@ impl VirtualKeyboardRegistry {
         self.active_virtual_keymap = None;
     }
 
-    /// Updates [`Self::physical_mods`] after a physical key event completes.
+    /// Updates the cached physical modifiers after a physical key event completes.
     ///
     /// When no virtual keyboard currently contributes modifiers, this copies `live_keyboard_mods`
     /// in O(1). When a virtual keyboard *does* have active modifiers, it recomputes the exact
     /// physical modifier state from `physical_pressed_keys` plus preserved physical locks so
-    /// virtual modifiers never bleed into [`Self::physical_mods`].
+    /// virtual modifiers never bleed into the cached physical state.
     pub fn sync_physical_mods_after_physical_key(
         &mut self,
         live_keyboard_mods: ModifiersState,
