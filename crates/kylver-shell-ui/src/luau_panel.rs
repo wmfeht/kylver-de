@@ -1,6 +1,7 @@
 //! Anchored Luau popup panel surface ([`LuauPanelSurface`]) and non-interactive HUD / OSD
 //! overlay surface ([`LuauHudSurface`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -32,6 +33,7 @@ pub struct LuauPanelSurface {
     tooltip_anchors: Arc<TooltipAnchorCache>,
     image_pool: Arc<ScaledImagePool>,
     dispatcher: ShellDispatcher,
+    has_rendered_popup: AtomicBool,
 }
 
 impl std::fmt::Debug for LuauPanelSurface {
@@ -56,16 +58,21 @@ impl LuauPanelSurface {
             tooltip_anchors: Arc::new(TooltipAnchorCache::default()),
             image_pool: default_image_cache(),
             dispatcher,
+            has_rendered_popup: AtomicBool::new(false),
         }
     }
 
-    fn active_owner_and_rect(&self, ctx: &SurfaceContext) -> Option<(String, LogicalRect)> {
+    fn active_owner_and_rect(
+        &self,
+        ctx: &SurfaceContext,
+    ) -> Option<(String, Option<String>, LogicalRect)> {
         let popups = self
             .popups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let active = popups.active()?;
         let owner = active.kind.owner_id().to_owned();
+        let content_panel_id = active.content_panel_id.clone();
         let mut rect = active.kind.card_rect();
         if !rect.width.is_finite() || rect.width < 120.0 {
             let raw_output = ctx.output_size();
@@ -111,7 +118,7 @@ impl LuauPanelSurface {
                 height: 420.0,
             };
         }
-        Some((owner, rect))
+        Some((owner, content_panel_id, rect))
     }
 }
 
@@ -185,7 +192,12 @@ impl ShellComponent for LuauPanelSurface {
         LUAU_OVERLAY_SLICES
     }
 
+    fn on_show(&mut self) {
+        self.has_rendered_popup.store(false, Ordering::Release);
+    }
+
     fn on_hide(&mut self) {
+        self.has_rendered_popup.store(false, Ordering::Release);
         self.image_pool.clear();
         self.tooltip_anchors.clear();
     }
@@ -268,8 +280,16 @@ impl ShellComponent for LuauPanelSurface {
     }
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
-        let Some((owner_id, card_rect)) = self.active_owner_and_rect(ctx) else {
-            return el().w_full().h_full();
+        let Some((owner_id, content_panel_id, card_rect)) = self.active_owner_and_rect(ctx) else {
+            self.has_rendered_popup.store(false, Ordering::Release);
+            if ctx.visible {
+                self.dispatcher.dispatch(ShellAction::DismissPopout);
+            }
+            return el().key("luau-panel-empty").w_full().h_full().on_press(
+                |host: &mut ComponentHost| {
+                    host.dispatch(ShellAction::DismissPopout);
+                },
+            );
         };
 
         let look = crate::look_from_snapshot(&ctx.snapshot);
@@ -309,7 +329,7 @@ impl ShellComponent for LuauPanelSurface {
         );
         let panel_ctx = PanelCtx {
             monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),
-            panel_id: Some(owner_id.clone()),
+            panel_id: Some(content_panel_id.unwrap_or_else(|| owner_id.clone())),
             width: inner_content_width,
             max_height: inner_max_height,
             font_scale: panel_style.font_scale,
@@ -336,8 +356,17 @@ impl ShellComponent for LuauPanelSurface {
         };
 
         let Some(view_node) = maybe_node else {
-            return el().w_full().h_full();
+            self.has_rendered_popup.store(false, Ordering::Release);
+            if ctx.visible {
+                self.dispatcher.dispatch(ShellAction::DismissPopout);
+            }
+            return el().key("luau-panel-empty").w_full().h_full().on_press(
+                |host: &mut ComponentHost| {
+                    host.dispatch(ShellAction::DismissPopout);
+                },
+            );
         };
+        self.has_rendered_popup.store(true, Ordering::Release);
 
         let action_sink: Arc<dyn LuauActionSink> = Arc::new(ExtensionActionSink::new(
             Arc::clone(&self.extensions),
@@ -381,6 +410,40 @@ impl ShellComponent for LuauPanelSurface {
                     .absolute(card_x, card_y)
                     .child(card),
             )
+    }
+
+    fn has_custom_input_region(&self) -> bool {
+        true
+    }
+
+    fn input_region(
+        &self,
+        ctx: &SurfaceContext,
+        elements: &[rune::ElementInfo],
+    ) -> Option<Vec<LogicalRect>> {
+        if !ctx.visible || !self.has_rendered_popup.load(Ordering::Acquire) {
+            return Some(Vec::new());
+        }
+        let has_active_popout = self
+            .popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active()
+            .is_some();
+        if !has_active_popout {
+            return Some(Vec::new());
+        }
+        let has_rendered_backdrop = elements
+            .iter()
+            .any(|el| el.key.as_deref() == Some("luau-panel-backdrop"));
+        if has_rendered_backdrop {
+            // Full-surface input region so clicks on the popup card work and clicks outside hit
+            // `luau-panel-backdrop` to dismiss the popup.
+            None
+        } else {
+            // Empty click-through input region whenever no interactive popup + backdrop is mounted.
+            Some(Vec::new())
+        }
     }
 }
 
@@ -931,5 +994,363 @@ return ext
             card_rect[1] + card_rect[3] <= kylver_shell_core::DEFAULT_OUTPUT_HEIGHT - 7.5,
             "fallback height must clamp card within DEFAULT_OUTPUT_HEIGHT: {card_rect:?}"
         );
+    }
+
+    #[test]
+    fn luau_panel_empty_or_unrenderable_popup_is_click_through_and_self_dismisses() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("nil-panel");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.nil"
+name = "Nil"
+version = "0.1.0"
+kinds = ["panel"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local ext = {}
+function ext.render_panel(_state, _ctx)
+    return nil
+end
+return ext
+"#,
+        )
+        .expect("script");
+
+        let ok_dir = tmp.path().join("ok-panel");
+        std::fs::create_dir_all(&ok_dir).expect("mkdir");
+        std::fs::write(
+            ok_dir.join("manifest.toml"),
+            r#"
+id = "test.ok"
+name = "OK"
+version = "0.1.0"
+kinds = ["panel"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ok_dir.join("init.luau"),
+            r#"
+local ext = {}
+function ext.render_panel(_state, _ctx)
+    return ui.col({ ui.text("Visible card") })
+end
+return ext
+"#,
+        )
+        .expect("script");
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+
+        let mgr = Arc::new(Mutex::new(mgr));
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let anchors = Arc::new(BarAnchorRegistry::new());
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let hidden_ctx = SurfaceContext::new(
+            LUAU_PANEL_SURFACE_ID,
+            Arc::clone(&snap),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            false,
+        );
+        let surface = LuauPanelSurface::new(
+            Arc::clone(&mgr),
+            Arc::clone(&popups),
+            Arc::clone(&anchors),
+            dispatcher.clone(),
+        );
+        let mut driver =
+            ComponentPanelDriver::new(Box::new(surface), hidden_ctx, dispatcher.clone())
+                .expect("create panel driver");
+
+        // 1. Initially hidden -> empty click-through input region.
+        assert_eq!(driver.input_region(), Some(Vec::new()));
+
+        // 2. Visible with NO active popout in PopupCoordinator -> empty click-through + self-dismiss.
+        let visible_ctx = SurfaceContext::new(
+            LUAU_PANEL_SURFACE_ID,
+            Arc::clone(&snap),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        driver.set_visible(true);
+        driver.on_context(&visible_ctx);
+        assert_eq!(driver.input_region(), Some(Vec::new()));
+        let _ = driver.step_frame(0.0, &dispatcher).expect("step empty");
+        assert_eq!(
+            driver.input_region(),
+            Some(Vec::new()),
+            "empty luau-panel must remain click-through"
+        );
+        assert_eq!(
+            rx.try_recv().expect("self-dismiss action"),
+            ShellAction::DismissPopout
+        );
+
+        // 3. Valid popup -> full-surface input region (`None`) after frame commit so backdrop clicks work.
+        {
+            let mut p = popups.lock().expect("popups");
+            let _ = p.request_anchored_card(
+                "test.ok",
+                LogicalRect::from_array([1200.0, 0.0, 48.0, 30.0]),
+                (340.0, 320.0),
+                (1440.0, 900.0),
+                None,
+                Instant::now(),
+            );
+        }
+        driver.on_context(&visible_ctx);
+        let _ = driver.step_frame(1.0 / 60.0, &dispatcher).expect("step ok");
+        assert_eq!(
+            driver.input_region(),
+            None,
+            "active rendered popup with backdrop must use full-surface input region"
+        );
+
+        // 4. Hide and re-show with an extension whose render_panel returns `nil`:
+        //    stale elements from `test.ok` must NOT leak a blocking input region even BEFORE step_frame!
+        driver.set_visible(false);
+        let hidden_ctx = SurfaceContext::new(
+            LUAU_PANEL_SURFACE_ID,
+            Arc::clone(&snap),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            false,
+        );
+        driver.on_context(&hidden_ctx);
+        assert_eq!(driver.input_region(), Some(Vec::new()));
+
+        {
+            let mut p = popups.lock().expect("popups");
+            let _ = p.request_anchored_card(
+                "test.nil",
+                LogicalRect::from_array([1200.0, 0.0, 48.0, 30.0]),
+                (340.0, 320.0),
+                (1440.0, 900.0),
+                None,
+                Instant::now(),
+            );
+        }
+        driver.set_visible(true);
+        driver.on_context(&visible_ctx);
+        assert_eq!(
+            driver.input_region(),
+            Some(Vec::new()),
+            "re-showing must stay click-through until the new popup actually renders"
+        );
+        let _ = driver
+            .step_frame(2.0 / 60.0, &dispatcher)
+            .expect("step nil panel");
+        assert_eq!(
+            driver.input_region(),
+            Some(Vec::new()),
+            "popup whose render_panel returns nil must stay click-through"
+        );
+        assert_eq!(
+            rx.try_recv().expect("self-dismiss nil panel"),
+            ShellAction::DismissPopout
+        );
+
+        // 5. Unknown owner_id (reproducing the pre-fix tray `manage` / `dbusmenu` bug) also
+        //    stays click-through and self-dismisses instead of trapping clicks forever.
+        {
+            let mut p = popups.lock().expect("popups");
+            let _ = p.request_anchored_card(
+                "nonexistent.owner",
+                LogicalRect::from_array([1200.0, 0.0, 48.0, 30.0]),
+                (340.0, 320.0),
+                (1440.0, 900.0),
+                None,
+                Instant::now(),
+            );
+        }
+        driver.on_context(&visible_ctx);
+        let _ = driver
+            .step_frame(3.0 / 60.0, &dispatcher)
+            .expect("step unknown owner");
+        assert_eq!(driver.input_region(), Some(Vec::new()));
+        assert_eq!(
+            rx.try_recv().expect("self-dismiss unknown owner"),
+            ShellAction::DismissPopout
+        );
+    }
+
+    #[test]
+    fn bundled_kylver_tray_manage_and_backdrop_dismiss_restore_click_through() {
+        let bundled_dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+        let hub = ServiceHub::offline();
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let anchors = Arc::new(BarAnchorRegistry::new());
+        let bridge = Arc::new(
+            kylver_shell_core::RealHostBridge::new(
+                hub.clone(),
+                dispatcher.clone(),
+                Arc::clone(&popups),
+            )
+            .with_bar_anchors(Arc::clone(&anchors)),
+        );
+
+        let mut mgr = ExtensionManager::with_dirs(bridge.clone(), Some(bundled_dir), None);
+        let _ = mgr.discover_and_load();
+        assert!(
+            mgr.extension_manifest("kylver.tray").is_some(),
+            "bundled kylver.tray extension must load"
+        );
+        bridge.refresh_modal_cache_from(&mgr);
+        let mgr = Arc::new(Mutex::new(mgr));
+        bridge.attach_extensions(&mgr);
+        // Drain any startup actions emitted by unrelated bundled extensions during init.
+        while rx.try_recv().is_ok() {}
+
+        anchors.record(kylver_shell_core::BarWidgetAnchor {
+            owner_id: "kylver.tray".to_owned(),
+            monitor_name: "DP-1".to_owned(),
+            monitor_global_id: Some(1),
+            section: kylver_shell_core::BarSection::Right,
+            order: 0,
+            rect: LogicalRect::from_array([1280.0, 0.0, 48.0, 30.0]),
+            has_panel: true,
+        });
+
+        let snap = Arc::new(hub.snapshot());
+        let hidden_ctx = SurfaceContext::new(
+            LUAU_PANEL_SURFACE_ID,
+            Arc::clone(&snap),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            false,
+        );
+        let surface = LuauPanelSurface::new(
+            Arc::clone(&mgr),
+            Arc::clone(&popups),
+            Arc::clone(&anchors),
+            dispatcher.clone(),
+        );
+        let mut driver =
+            ComponentPanelDriver::new(Box::new(surface), hidden_ctx.clone(), dispatcher.clone())
+                .expect("create panel driver");
+        assert_eq!(driver.input_region(), Some(Vec::new()));
+
+        // 1. Hovering the tray drawer must NOT open luau-panel or block clicks.
+        {
+            let mut m = mgr.lock().expect("mgr lock");
+            m.dispatch_action(
+                "kylver.tray",
+                "hover_change",
+                serde_json::json!({ "hovered": true }),
+            )
+            .expect("hover enter");
+            m.dispatch_action(
+                "kylver.tray",
+                "hover_change",
+                serde_json::json!({ "hovered": false }),
+            )
+            .expect("hover leave");
+        }
+        assert!(popups.lock().expect("popups").active().is_none());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(driver.input_region(), Some(Vec::new()));
+
+        // 2. Clicking the tray chevron (`toggle_manage`) opens `kylver.tray` with sub-panel `manage`.
+        {
+            let mut m = mgr.lock().expect("mgr lock");
+            m.dispatch_action(
+                "kylver.tray",
+                "toggle_manage",
+                serde_json::json!({ "monitor": "DP-1" }),
+            )
+            .expect("toggle_manage open");
+        }
+        assert_eq!(
+            popups.lock().expect("popups").active_popout_owner(),
+            Some("kylver.tray")
+        );
+        assert_eq!(
+            popups.lock().expect("popups").active_content_panel_id(),
+            Some("manage")
+        );
+        assert_eq!(
+            rx.try_recv().expect("ShowPanel"),
+            ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned())
+        );
+        assert_eq!(
+            rx.try_recv().expect("RequestRedraw"),
+            ShellAction::RequestRedraw
+        );
+
+        // 3. LuauPanelSurface renders the real `kylver.tray` Manage Tray card (NOT an empty trap!)
+        //    and activates full-surface input region so outside clicks hit `luau-panel-backdrop`.
+        let visible_ctx = SurfaceContext::new(
+            LUAU_PANEL_SURFACE_ID,
+            Arc::clone(&snap),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        driver.set_visible(true);
+        driver.on_context(&visible_ctx);
+        let meta = driver
+            .step_frame(0.0, &dispatcher)
+            .expect("render tray manage panel")
+            .expect("commit frame");
+        assert!(meta.instance_count > 0);
+        assert_eq!(
+            driver.input_region(),
+            None,
+            "rendered tray manage popup must accept backdrop + card input"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "valid tray manage render must not self-dismiss"
+        );
+
+        // 4. Clicking outside the tray card hits `luau-panel-backdrop` and emits DismissPopout!
+        driver.on_pointer_move(20.0, 20.0);
+        driver.on_pointer_button(20.0, 20.0, rune::PointerButton::Primary, true);
+        driver.on_pointer_button(20.0, 20.0, rune::PointerButton::Primary, false);
+        let _ = driver
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("step after backdrop click");
+        assert_eq!(
+            rx.try_recv().expect("backdrop DismissPopout"),
+            ShellAction::DismissPopout
+        );
+
+        // 5. Hiding after DismissPopout restores empty click-through input region.
+        let _ = popups.lock().expect("popups").dismiss();
+        driver.set_visible(false);
+        driver.on_context(&hidden_ctx);
+        assert_eq!(
+            driver.input_region(),
+            Some(Vec::new()),
+            "dismissed tray popup must restore empty click-through input region"
+        );
+
+        hub.stop();
     }
 }

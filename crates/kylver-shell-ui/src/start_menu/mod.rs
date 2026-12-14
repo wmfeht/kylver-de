@@ -16,6 +16,9 @@
 pub mod state;
 pub mod view;
 
+use kylver_kit::fonts::{
+    ShellFonts, apply_shell_fonts_to_runtime, register_shell_fonts_on_runtime,
+};
 use kylver_services::{ServiceSlice, ShellSnapshot};
 use kylver_shell_core::{
     ComponentHost, KeyboardMode, PanelDriver, PanelRuntimeError, RunePanelComponent,
@@ -41,6 +44,7 @@ pub use view::{component_view, view};
 /// interactivity, or use as a [`ShellComponent`] trait object.
 pub struct StartMenu {
     state: StartMenuState,
+    explicit_fonts: Option<ShellFonts>,
 }
 
 impl Default for StartMenu {
@@ -56,13 +60,17 @@ impl StartMenu {
     pub fn new() -> Self {
         Self {
             state: StartMenuState::default(),
+            explicit_fonts: None,
         }
     }
 
     /// Creates a [`StartMenu`] initialized from an explicit [`StartMenuState`].
     #[must_use]
     pub const fn from_state(state: StartMenuState) -> Self {
-        Self { state }
+        Self {
+            state,
+            explicit_fonts: None,
+        }
     }
 
     /// Creates a [`StartMenu`] pre-populated from a live [`ShellSnapshot`].
@@ -70,7 +78,16 @@ impl StartMenu {
     pub fn from_snapshot(snapshot: &ShellSnapshot) -> Self {
         Self {
             state: StartMenuState::from_snapshot(snapshot),
+            explicit_fonts: None,
         }
+    }
+
+    /// Configures explicit [`ShellFonts`] applied via [`apply_shell_fonts_to_runtime`] instead of
+    /// querying host system fonts (useful for deterministic headless tests).
+    #[must_use]
+    pub fn with_shell_fonts(mut self, fonts: ShellFonts) -> Self {
+        self.explicit_fonts = Some(fonts);
+        self
     }
 
     /// Returns the canonical [`SurfaceSpec`] for the Start Menu (`panel_id = "launcher"`,
@@ -112,11 +129,17 @@ impl StartMenu {
     ///
     /// # Errors
     /// Returns [`PanelRuntimeError`] if creating the backing `memfd` ring fails.
-    pub fn into_rune_panel(self) -> Result<RunePanelComponent<StartMenuState>, PanelRuntimeError> {
+    pub fn into_rune_panel(
+        mut self,
+    ) -> Result<RunePanelComponent<StartMenuState>, PanelRuntimeError> {
         let spec = Self::surface_spec();
-        let component = RunePanelComponent::new(spec, self.state, view::view)?
+        let initial_families = self.state.look.families.clone();
+        if let Some(fonts) = self.explicit_fonts.clone() {
+            self.state.set_shell_fonts(Some(fonts));
+        }
+        let mut component = RunePanelComponent::new(spec, self.state, view::view)?
             .with_interested_slices(START_MENU_SLICES)
-            .with_on_snapshot(StartMenuState::apply_context)
+            .with_on_snapshot_tx(|state, ctx, tx| state.apply_context_with_tx(ctx, Some(tx)))
             .with_on_key(StartMenuState::handle_fallback_key)
             .with_on_command(StartMenuState::handle_command)
             .with_on_action_drain(StartMenuState::drain_actions)
@@ -124,6 +147,14 @@ impl StartMenu {
             .with_on_hide(StartMenuState::on_hide)
             .with_glass_fn(StartMenuState::glass_spec)
             .with_keyboard_mode_fn(|state, _spec| state.keyboard_mode());
+
+        let rt = component.cpu_runtime_mut().runtime_mut();
+        match self.explicit_fonts {
+            Some(fonts) => apply_shell_fonts_to_runtime(rt, &fonts, Some(&initial_families)),
+            None => {
+                let _ = register_shell_fonts_on_runtime(rt, Some(&initial_families));
+            }
+        }
         Ok(component)
     }
 
@@ -3730,6 +3761,680 @@ success = "#7bc47f"
                 0.02
             ),
             "malformed accent must fall back to look.accent"
+        );
+    }
+
+    fn find_filled_rect_instance(
+        instances: &[rune::render::Instance],
+        rect: [f32; 4],
+    ) -> Option<rune::render::Instance> {
+        let eps = 1.5;
+        instances.iter().copied().find(|inst| {
+            inst.params[1] == 0.0
+                && inst.fill[3] > 0.0
+                && (inst.rect[0] - rect[0]).abs() <= eps
+                && (inst.rect[1] - rect[1]).abs() <= eps
+                && (inst.rect[2] - rect[2]).abs() <= eps
+                && (inst.rect[3] - rect[3]).abs() <= eps
+        })
+    }
+
+    fn render_panel_with_tokens(
+        tokens: kylver_tokens::SemanticTokens,
+        layout: LauncherLayout,
+    ) -> (
+        RunePanelComponent<StartMenuState>,
+        kylver_protocol::shm_ring::FrameCommitMeta,
+        KylverLook,
+    ) {
+        let look = KylverLook::from_tokens(&tokens);
+        let state = StartMenuState::new(
+            look.clone(),
+            fixture_launcher(),
+            LauncherConfig {
+                layout,
+                max_recent: 8,
+                show_open_windows: true,
+                ..LauncherConfig::default()
+            },
+        );
+        let mut panel = StartMenu::from_state(state)
+            .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
+            .into_rune_panel()
+            .expect("create start menu rune panel");
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        panel.set_viewport((1440.0, 900.0), 1.0);
+        panel.set_visible(true);
+        panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let meta = panel
+            .step_frame(0.0, &dispatcher)
+            .expect("step frame")
+            .expect("commit frame");
+        (panel, meta, look)
+    }
+
+    #[test]
+    fn start_menu_glass_spec_and_panel_fill_reflect_disabled_and_low_medium_high_transparency() {
+        use kylver_protocol::shm_ring::PanelGlassSpec;
+        use kylver_tokens::SemanticTokens;
+
+        let fallback = StartMenu::surface_spec();
+        assert!(fallback.glass_blur_px > 0);
+        assert!(fallback.glass_opacity_u8 < u8::MAX);
+
+        // 1. Transparency completely disabled -> opaque 255, blur 0, opaque panel & sub-surfaces.
+        let mut disabled_tokens = SemanticTokens::dark_default();
+        disabled_tokens.transparency.surface_opacity = 1.0;
+        disabled_tokens.transparency.raised_opacity = 1.0;
+        disabled_tokens.transparency.frosted_glass = false;
+        disabled_tokens.transparency.backdrop_blur = 24.0;
+
+        let (disabled_panel, disabled_meta, disabled_look) =
+            render_panel_with_tokens(disabled_tokens.clone(), LauncherLayout::StartMenu);
+        assert!(!disabled_look.transparency.enabled);
+        assert_eq!(
+            disabled_panel
+                .cpu_runtime()
+                .runtime()
+                .state
+                .glass_spec(&fallback),
+            PanelGlassSpec {
+                blur_px: 0,
+                opacity_u8: 255,
+            }
+        );
+        assert_eq!(
+            disabled_meta.glass,
+            PanelGlassSpec {
+                blur_px: 0,
+                opacity_u8: 255,
+            }
+        );
+        let disabled_srgb = disabled_panel.cpu_runtime().runtime().srgb_blend();
+        let (panel_rect, _) = disabled_panel
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-panel")
+            .expect("panel presented");
+        let disabled_panel_inst =
+            find_filled_rect_instance(disabled_panel.cpu_runtime().instances(), panel_rect)
+                .expect("panel rect instance");
+        assert!(
+            (disabled_panel_inst.fill[3] - 1.0).abs() < 0.01,
+            "disabled transparency must render opaque panel fill, got {:?}",
+            disabled_panel_inst.fill
+        );
+        assert!(approx_rgba(
+            disabled_panel_inst.fill,
+            expected_premul(
+                disabled_look
+                    .transparency
+                    .panel_fill(disabled_look.bg_overlay),
+                disabled_srgb
+            ),
+            0.02
+        ));
+
+        let (disabled_omacast, _, _) =
+            render_panel_with_tokens(disabled_tokens, LauncherLayout::Omacast);
+        let (footer_rect, _) = disabled_omacast
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-footer")
+            .expect("omacast footer presented");
+        let disabled_footer_inst =
+            find_rect_instance(disabled_omacast.cpu_runtime().instances(), footer_rect)
+                .expect("disabled omacast footer rect");
+        assert!(
+            (disabled_footer_inst.fill[3] - 1.0).abs() < 0.01,
+            "disabled transparency must keep opaque omacast footer, got {:?}",
+            disabled_footer_inst.fill
+        );
+
+        // 2. Low, medium, and high opacity with frosted glass blur both ON and OFF.
+        for frosted in [false, true] {
+            let mut prev_panel_alpha = 0.0_f32;
+            for (level, expected_u8) in [(0.25_f32, 64_u8), (0.55_f32, 140_u8), (0.90_f32, 230_u8)]
+            {
+                let mut tokens = SemanticTokens::dark_default();
+                tokens.transparency.surface_opacity = level;
+                tokens.transparency.raised_opacity = 0.96;
+                tokens.transparency.frosted_glass = frosted;
+                tokens.transparency.backdrop_blur = 24.0;
+
+                let (panel, meta, look) =
+                    render_panel_with_tokens(tokens, LauncherLayout::StartMenu);
+                let expected_blur = if frosted { 24 } else { 0 };
+                assert_eq!(
+                    meta.glass,
+                    PanelGlassSpec {
+                        blur_px: expected_blur,
+                        opacity_u8: expected_u8,
+                    },
+                    "frosted={frosted} level={level} glass_spec mismatch"
+                );
+
+                let srgb = panel.cpu_runtime().runtime().srgb_blend();
+                let (rect, _) = panel
+                    .cpu_runtime()
+                    .runtime()
+                    .presented("startmenu-panel")
+                    .expect("panel presented");
+                let inst = find_filled_rect_instance(panel.cpu_runtime().instances(), rect)
+                    .expect("panel rect instance");
+                let expected_fill =
+                    expected_premul(look.transparency.panel_fill(look.bg_overlay), srgb);
+                assert!(
+                    approx_rgba(inst.fill, expected_fill, 0.02),
+                    "frosted={frosted} level={level}: panel fill {:?} != expected {:?}",
+                    inst.fill,
+                    expected_fill
+                );
+                assert!(
+                    inst.fill[3] > prev_panel_alpha,
+                    "panel alpha must increase monotonically: level={level}, prev={prev_panel_alpha}, cur={}",
+                    inst.fill[3]
+                );
+                prev_panel_alpha = inst.fill[3];
+            }
+            assert!(
+                prev_panel_alpha < disabled_panel_inst.fill[3],
+                "enabled translucent alpha ({prev_panel_alpha}) must stay below disabled opaque alpha ({})",
+                disabled_panel_inst.fill[3]
+            );
+        }
+    }
+
+    #[test]
+    fn start_menu_subregions_preserve_transparency_without_opaque_fills() {
+        use kylver_protocol::shm_ring::PanelGlassSpec;
+        use kylver_tokens::SemanticTokens;
+
+        // Low surface_opacity with high raised_opacity verifies no sub-region paints an opaque
+        // 0.96 / 1.0 rectangle over a translucent Start Menu card.
+        let mut tokens = SemanticTokens::dark_default();
+        tokens.transparency.surface_opacity = 0.30;
+        tokens.transparency.raised_opacity = 0.96;
+        tokens.transparency.frosted_glass = true;
+        tokens.transparency.backdrop_blur = 20.0;
+
+        // 1. Classic StartMenu layout: panel, search box, All apps button, pinned tile, context menu.
+        let (mut panel, meta, look) =
+            render_panel_with_tokens(tokens.clone(), LauncherLayout::StartMenu);
+        assert_eq!(meta.glass.blur_px, 20);
+        assert_eq!(meta.glass.opacity_u8, 77);
+        let srgb = panel.cpu_runtime().runtime().srgb_blend();
+
+        let (panel_rect, _) = panel
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-panel")
+            .expect("panel rect");
+        let panel_inst = find_filled_rect_instance(panel.cpu_runtime().instances(), panel_rect)
+            .expect("panel inst");
+        assert!(
+            panel_inst.fill[3] < 0.35,
+            "panel must be translucent at 0.30 opacity, got {}",
+            panel_inst.fill[3]
+        );
+
+        let (search_rect, _) = panel
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-search-box")
+            .expect("search box rect");
+        let search_inst = find_filled_rect_instance(panel.cpu_runtime().instances(), search_rect)
+            .expect("search box inst");
+        assert!(
+            search_inst.fill[3] < 0.30,
+            "search box must not paint an opaque fill over translucent panel, got {}",
+            search_inst.fill[3]
+        );
+        assert!(approx_rgba(
+            search_inst.fill,
+            expected_premul(view::control_surface_fill(&look), srgb),
+            0.02
+        ));
+
+        let (all_apps_rect, _) = panel
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-all-apps-btn")
+            .expect("all apps rect");
+        let all_apps_inst =
+            find_filled_rect_instance(panel.cpu_runtime().instances(), all_apps_rect)
+                .expect("all apps inst");
+        assert!(
+            all_apps_inst.fill[3] < 0.30,
+            "All apps button must stay translucent, got {}",
+            all_apps_inst.fill[3]
+        );
+
+        let (pin_rect, _) = panel
+            .cpu_runtime()
+            .runtime()
+            .presented(&pinned_tile_key("apps.foot"))
+            .expect("pinned tile rect");
+        let pin_inst = find_filled_rect_instance(panel.cpu_runtime().instances(), pin_rect)
+            .expect("pinned inst");
+        assert!(
+            pin_inst.fill[3] < 0.30,
+            "pinned tile must scale with overlay opacity, got {}",
+            pin_inst.fill[3]
+        );
+
+        // Open right-click context menu on a pinned tile and verify its popup backdrop stays
+        // translucent (capped at overlay_opacity) rather than painting an opaque surface.
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        panel.cpu_runtime_mut().update_state(|s, _tx| {
+            s.open_context_menu(
+                "apps.foot".to_owned(),
+                "Foot Terminal".to_owned(),
+                false,
+                ContextMenuOrigin::PinnedTile { index: 0 },
+                PointerPress { x: 860.0, y: 260.0 },
+            );
+            true
+        });
+        panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("step frame with context menu");
+        let (ctx_item_rect, _) = panel
+            .cpu_runtime()
+            .runtime()
+            .presented("ctx-launch")
+            .expect("context menu item presented");
+        // Find the popup card container rect enclosing `ctx-launch` (larger than the item, smaller
+        // than the Start Menu panel).
+        let ctx_popup_inst = panel
+            .cpu_runtime()
+            .instances()
+            .iter()
+            .copied()
+            .rfind(|inst| {
+                inst.params[1] == 0.0
+                    && inst.fill[3] > 0.0
+                    && inst.rect[0] <= ctx_item_rect[0] + 1.0
+                    && inst.rect[1] <= ctx_item_rect[1] + 1.0
+                    && inst.rect[0] + inst.rect[2] >= ctx_item_rect[0] + ctx_item_rect[2] - 1.0
+                    && inst.rect[1] + inst.rect[3] >= ctx_item_rect[1] + ctx_item_rect[3] - 1.0
+                    && inst.rect[2] < 400.0
+                    && inst.rect[3] > ctx_item_rect[3] + 8.0
+            })
+            .expect("context menu popup surface rect");
+        assert!(
+            ctx_popup_inst.fill[3] <= 0.35,
+            "context menu popup must inherit transparency cap, got {}",
+            ctx_popup_inst.fill[3]
+        );
+
+        // 2. Omacast layout: footer strip must remain translucent (not opaque `kit.c.layer_01`).
+        let (omacast_panel, _, omacast_look) =
+            render_panel_with_tokens(tokens.clone(), LauncherLayout::Omacast);
+        let omacast_srgb = omacast_panel.cpu_runtime().runtime().srgb_blend();
+        let (footer_rect, _) = omacast_panel
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-footer")
+            .expect("omacast footer rect");
+        let footer_inst = find_rect_instance(omacast_panel.cpu_runtime().instances(), footer_rect)
+            .expect("omacast footer inst");
+        assert!(
+            footer_inst.fill[3] < 0.20,
+            "Omacast footer must stay softly translucent rather than opaque layer_01, got {}",
+            footer_inst.fill[3]
+        );
+        assert!(approx_rgba(
+            footer_inst.fill,
+            expected_premul(view::omacast_footer_fill(&omacast_look), omacast_srgb),
+            0.02
+        ));
+
+        // 3. ShellComponent (`component_view`) adapter mirrors translucent fills identically.
+        let hub = ServiceHub::offline();
+        let mut snap = hub.snapshot();
+        snap.theme.tokens = tokens;
+        snap.theme.revision = 5;
+        snap.config.launcher.layout = LauncherLayout::Omacast;
+        let snap = Arc::new(snap);
+        let ctx = SurfaceContext::new(START_MENU_ID, snap, None, (1440.0, 900.0), 1.0, true);
+        let (tx_c, _rx_c) = mpsc::channel();
+        let disp_c = ShellDispatcher::from_mpsc(tx_c);
+        let mut comp = StartMenu::from_state(StartMenuState::new(
+            omacast_look.clone(),
+            fixture_launcher(),
+            LauncherConfig {
+                layout: LauncherLayout::Omacast,
+                ..LauncherConfig::default()
+            },
+        ));
+        comp.on_context(&ctx);
+        let host = ComponentHost::new(Box::new(comp), ctx, disp_c);
+        let mut rt = CpuPanelRuntime::new(
+            START_MENU_ID,
+            host,
+            |host, cx| host.component.view(&host.ctx, cx),
+            (1440.0, 900.0),
+            1.0,
+        )
+        .expect("component runtime");
+        let _ = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("step component_view");
+        let (comp_panel_rect, _) = rt
+            .runtime()
+            .presented("startmenu-panel")
+            .expect("component_view panel rect");
+        let comp_panel_inst = find_filled_rect_instance(rt.instances(), comp_panel_rect)
+            .expect("component panel inst");
+        assert!(
+            comp_panel_inst.fill[3] < 0.35,
+            "component_view panel must be translucent, got {}",
+            comp_panel_inst.fill[3]
+        );
+        let (comp_footer_rect, _) = rt
+            .runtime()
+            .presented("startmenu-footer")
+            .expect("component_view footer rect");
+        let comp_footer_inst =
+            find_rect_instance(rt.instances(), comp_footer_rect).expect("component footer inst");
+        assert!(
+            comp_footer_inst.fill[3] < 0.20,
+            "component_view omacast footer must stay translucent, got {}",
+            comp_footer_inst.fill[3]
+        );
+    }
+
+    #[test]
+    fn start_menu_inherits_fonts_base_size_borders_corner_roundness_and_theme_colors() {
+        use kylver_tokens::{SemanticTokens, kylver_light, tokyo_night};
+
+        // 1. Font families apply at init and live-update via `on_context` (`with_on_snapshot_tx`).
+        let hub = ServiceHub::offline();
+        let mut snap1 = hub.snapshot();
+        snap1.theme.tokens = tokyo_night();
+        snap1.theme.tokens.typography.sans = "IBM Plex Sans".to_owned();
+        snap1.theme.tokens.typography.mono = "FiraCode Nerd Font".to_owned();
+        snap1.slices.theme = 1;
+
+        let mut panel = StartMenu::from_snapshot(&snap1)
+            .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
+            .into_rune_panel()
+            .expect("panel with custom fonts");
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        panel.set_viewport((1440.0, 900.0), 1.0);
+        panel.set_visible(true);
+        let (init_sans, init_mono) = panel.cpu_runtime().runtime().state.resolved_font_families();
+        assert!(
+            init_sans.contains("IBM Plex Sans"),
+            "initial sans stack must include configured sans font: {init_sans}"
+        );
+        assert!(
+            init_mono.contains("FiraCode Nerd Font"),
+            "initial mono stack must include configured mono font: {init_mono}"
+        );
+
+        let mut snap2 = snap1.clone();
+        snap2.theme.tokens.typography.sans = "Ubuntu".to_owned();
+        snap2.theme.tokens.typography.mono = "DejaVu Sans Mono".to_owned();
+        snap2.slices.theme = 2;
+        let ctx2 = SurfaceContext::new(
+            START_MENU_ID,
+            Arc::new(snap2),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        panel.on_context(&ctx2);
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("step after font family change");
+        let (updated_sans, updated_mono) =
+            panel.cpu_runtime().runtime().state.resolved_font_families();
+        assert!(
+            updated_sans.contains("Ubuntu"),
+            "live theme update must propagate sans family: {updated_sans}"
+        );
+        assert!(
+            updated_mono.contains("DejaVu Sans Mono"),
+            "live theme update must propagate mono family: {updated_mono}"
+        );
+
+        // 2. Base text size (`typography.base_size`) scales typography and row/chrome heights.
+        let mut small_tokens = SemanticTokens::dark_default();
+        small_tokens.typography.base_size = 12.0;
+        let (small_panel, _, _) = render_panel_with_tokens(small_tokens, LauncherLayout::StartMenu);
+
+        let mut large_tokens = SemanticTokens::dark_default();
+        large_tokens.typography.base_size = 18.0;
+        let (large_panel, _, _) = render_panel_with_tokens(large_tokens, LauncherLayout::StartMenu);
+
+        let (small_search, _) = small_panel
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-search-box")
+            .expect("small search box");
+        let (large_search, _) = large_panel
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-search-box")
+            .expect("large search box");
+        assert!(
+            large_search[3] > small_search[3],
+            "18pt base_size must grow search box height: 12pt={}, 18pt={}",
+            small_search[3],
+            large_search[3]
+        );
+        let (small_footer, _) = small_panel
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-footer")
+            .expect("small footer");
+        let (large_footer, _) = large_panel
+            .cpu_runtime()
+            .runtime()
+            .presented("startmenu-footer")
+            .expect("large footer");
+        assert!(
+            large_footer[3] > small_footer[3],
+            "18pt base_size must grow footer height: 12pt={}, 18pt={}",
+            small_footer[3],
+            large_footer[3]
+        );
+
+        // 3. Panel border toggle (`effects.panel_border`).
+        let mut bordered_tokens = SemanticTokens::dark_default();
+        bordered_tokens.effects.panel_border = true;
+        let (bordered_panel, _, _) =
+            render_panel_with_tokens(bordered_tokens, LauncherLayout::StartMenu);
+        assert!(
+            bordered_panel
+                .cpu_runtime()
+                .runtime()
+                .presented("startmenu-panel-border")
+                .is_some(),
+            "startmenu-panel-border must render when panel_border = true"
+        );
+
+        let mut borderless_tokens = SemanticTokens::dark_default();
+        borderless_tokens.effects.panel_border = false;
+        let (borderless_panel, _, _) =
+            render_panel_with_tokens(borderless_tokens, LauncherLayout::StartMenu);
+        assert!(
+            borderless_panel
+                .cpu_runtime()
+                .runtime()
+                .presented("startmenu-panel-border")
+                .is_none(),
+            "startmenu-panel-border must be omitted when panel_border = false"
+        );
+
+        // 4. Corner roundness (`roundness`) and `base_radius` both scale rendered panel radii.
+        for (roundness, base_radius, expected_radius) in [
+            (0.0_f32, 4.0_f32, 0.0_f32),
+            (1.0_f32, 0.0_f32, 0.0_f32),
+            (1.0_f32, 4.0_f32, 12.0_f32),
+            (1.5_f32, 4.0_f32, 18.0_f32),
+            (1.0_f32, 8.0_f32, 24.0_f32),
+        ] {
+            let mut tokens = SemanticTokens::dark_default();
+            tokens.roundness = roundness;
+            tokens.base_radius = base_radius;
+            let (p, _, _) = render_panel_with_tokens(tokens, LauncherLayout::StartMenu);
+            let (rect, _) = p
+                .cpu_runtime()
+                .runtime()
+                .presented("startmenu-panel")
+                .expect("panel presented");
+            let inst = find_rect_instance(p.cpu_runtime().instances(), rect).expect("panel inst");
+            for corner in inst.radii {
+                assert!(
+                    (corner - expected_radius).abs() < 0.05,
+                    "roundness={roundness} base_radius={base_radius}: expected corner {expected_radius}, got {:?}",
+                    inst.radii
+                );
+            }
+        }
+
+        // 5. Theme palette colors (`tokyo_night` vs `kylver_light`) propagate to panel fills.
+        for theme in [tokyo_night(), kylver_light()] {
+            let (p, _, look) = render_panel_with_tokens(theme, LauncherLayout::StartMenu);
+            let srgb = p.cpu_runtime().runtime().srgb_blend();
+            let (rect, _) = p
+                .cpu_runtime()
+                .runtime()
+                .presented("startmenu-panel")
+                .expect("panel presented");
+            let inst =
+                find_filled_rect_instance(p.cpu_runtime().instances(), rect).expect("panel inst");
+            let expected = expected_premul(look.transparency.panel_fill(look.bg_overlay), srgb);
+            assert!(
+                approx_rgba(inst.fill, expected, 0.02),
+                "theme {} panel fill {:?} != expected {:?}",
+                look.name,
+                inst.fill,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn start_menu_branded_app_icon_glyphs_stay_opaque_at_zero_surface_opacity() {
+        use kylver_tokens::SemanticTokens;
+
+        let mut tokens = SemanticTokens::dark_default();
+        tokens.transparency.surface_opacity = 0.0;
+        tokens.transparency.raised_opacity = 0.0;
+        tokens.transparency.frosted_glass = false;
+        let look = KylverLook::from_tokens(&tokens);
+        // Sanity check: `kit.c.bg_base` has alpha 0.0 under `surface_opacity = 0.0`, while
+        // `look.transparency.opaque(look.bg_base)` stays opaque (`a = 1.0`).
+        assert!(look.kit.c.bg_base.a.abs() < 1e-4);
+        assert!((look.transparency.opaque(look.bg_base).a - 1.0).abs() < 1e-6);
+
+        let mut launcher = fixture_launcher();
+        launcher.apps.push(sample_app(
+            "kylver",
+            "Kylver Settings",
+            "kylver-settings",
+            false,
+            AppBadge::None,
+            &["settings"],
+        ));
+        launcher.menu_tree =
+            build_kylver_menu_tree(&launcher.apps, kylver_services::bundled_preset_names());
+        launcher.pins = PinStore::from_ids(["apps.kylver".to_owned()]);
+
+        let state = StartMenuState::new(look.clone(), launcher, LauncherConfig::default());
+        let mut panel = StartMenu::from_state(state)
+            .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
+            .into_rune_panel()
+            .expect("create start menu panel");
+        let (tx, _rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        panel.set_viewport((1440.0, 900.0), 1.0);
+        panel.set_visible(true);
+        panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let meta = panel
+            .step_frame(0.0, &dispatcher)
+            .expect("render home")
+            .expect("commit home");
+        assert_eq!(meta.glass.blur_px, 0);
+        assert_eq!(meta.glass.opacity_u8, 0);
+
+        // 1. Pinned tile (`pinned_tile_visual` branded_tile branch) glyph must remain opaque.
+        let srgb = panel.cpu_runtime().runtime().srgb_blend();
+        let expected_glyph = expected_premul(look.transparency.opaque(look.bg_base), srgb);
+        let (pin_rect, _) = panel
+            .cpu_runtime()
+            .runtime()
+            .presented(&pinned_tile_key("apps.kylver"))
+            .expect("branded pinned tile presented");
+        let pin_glyph = panel
+            .cpu_runtime()
+            .instances()
+            .iter()
+            .copied()
+            .find(|inst| {
+                inst.params[1] != 0.0
+                    && inst.rect[0] >= pin_rect[0] - 1.0
+                    && inst.rect[1] >= pin_rect[1] - 1.0
+                    && inst.rect[0] + inst.rect[2] <= pin_rect[0] + pin_rect[2] + 1.0
+                    && inst.rect[1] + inst.rect[3] <= pin_rect[1] + pin_rect[3] + 1.0
+                    && approx_rgba(inst.fill, expected_glyph, 0.02)
+            })
+            .expect("branded pinned tile icon glyph must render with opaque bg_base fill");
+        assert!(
+            (pin_glyph.fill[3] - 1.0).abs() < 0.02,
+            "branded pinned tile glyph alpha must stay opaque at surface_opacity=0.0, got {:?}",
+            pin_glyph.fill
+        );
+
+        // 2. Browse Apps row (`app_icon_tile` branded_tile branch) glyph must remain opaque.
+        panel.cpu_runtime_mut().update_state(|s, _tx| {
+            s.open_all_apps(None);
+            true
+        });
+        panel.cpu_runtime_mut().runtime_mut().settle_all();
+        let _ = panel
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("render browse apps");
+        let row_idx = panel
+            .cpu_runtime()
+            .runtime()
+            .state
+            .browse_rows
+            .iter()
+            .position(|r| r.item_id == "apps.kylver")
+            .expect("apps.kylver row in browse apps");
+        let (row_rect, _) = panel
+            .cpu_runtime()
+            .runtime()
+            .presented(&row_element_key(row_idx))
+            .expect("apps.kylver browse row presented");
+        let row_glyph = panel
+            .cpu_runtime()
+            .instances()
+            .iter()
+            .copied()
+            .find(|inst| {
+                inst.params[1] != 0.0
+                    && inst.rect[0] >= row_rect[0] - 1.0
+                    && inst.rect[1] >= row_rect[1] - 1.0
+                    && inst.rect[0] + inst.rect[2] <= row_rect[0] + row_rect[2] + 1.0
+                    && inst.rect[1] + inst.rect[3] <= row_rect[1] + row_rect[3] + 1.0
+                    && approx_rgba(inst.fill, expected_glyph, 0.02)
+            })
+            .expect("branded app_icon_tile glyph must render with opaque bg_base fill");
+        assert!(
+            (row_glyph.fill[3] - 1.0).abs() < 0.02,
+            "branded app_icon_tile glyph alpha must stay opaque at surface_opacity=0.0, got {:?}",
+            row_glyph.fill
         );
     }
 }

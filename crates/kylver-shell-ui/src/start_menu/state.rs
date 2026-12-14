@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use kylver_kit::fonts::{ShellFonts, shell_fonts};
 use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::ScrollBar;
 use kylver_protocol::shm_ring::PanelGlassSpec;
@@ -368,6 +369,7 @@ pub struct StartMenuState {
     pending_actions: Vec<ShellAction>,
     last_pointer_pos: Option<(f32, f32)>,
     last_slices: Option<SliceRevisions>,
+    shell_fonts: Option<ShellFonts>,
 }
 
 impl Default for StartMenuState {
@@ -422,9 +424,40 @@ impl StartMenuState {
             pending_actions: Vec::new(),
             last_pointer_pos: None,
             last_slices: None,
+            shell_fonts: None,
         };
         state.rebuild_all();
         state
+    }
+
+    /// Configures explicit [`ShellFonts`] used when resolving `(sans, mono)` font stacks for Rune
+    /// instead of probing host fonts (useful for deterministic headless tests).
+    #[must_use]
+    pub fn with_shell_fonts(mut self, fonts: ShellFonts) -> Self {
+        self.shell_fonts = Some(fonts);
+        self
+    }
+
+    /// Replaces the optional explicit [`ShellFonts`] used when syncing Rune font families.
+    pub fn set_shell_fonts(&mut self, fonts: Option<ShellFonts>) {
+        self.shell_fonts = fonts;
+    }
+
+    /// Returns the resolved CSS `(sans, mono)` font family lists for [`Self::look`], preserving
+    /// any registered Nerd Font fallback.
+    #[must_use]
+    pub fn resolved_font_families(&self) -> (String, String) {
+        match &self.shell_fonts {
+            Some(fonts) => fonts.families_for_look(&self.look.families),
+            None => shell_fonts().families_for_look(&self.look.families),
+        }
+    }
+
+    /// Applies the active `(sans, mono)` typography families from [`Self::look`] onto Rune via
+    /// [`Tx::set_font_families`].
+    pub fn sync_font_families(&self, tx: &mut Tx) {
+        let (sans, mono) = self.resolved_font_families();
+        tx.set_font_families(sans, mono);
     }
 
     /// Replaces the search [`ProviderRegistry`] on this state and rebuilds ranked search rows.
@@ -472,6 +505,13 @@ impl StartMenuState {
     /// Synchronizes theme, launcher config, apps, open windows, recent files, pins, and visibility
     /// from an updated [`SurfaceContext`]. Returns `true` when state changed and requires redraw.
     pub fn apply_context(&mut self, ctx: &SurfaceContext) -> bool {
+        self.apply_context_with_tx(ctx, None)
+    }
+
+    /// Synchronizes theme, launcher config, apps, open windows, recent files, pins, visibility,
+    /// and Rune typography font families from an updated [`SurfaceContext`]. Returns `true` when
+    /// state changed and requires redraw.
+    pub fn apply_context_with_tx(&mut self, ctx: &SurfaceContext, tx: Option<&mut Tx>) -> bool {
         let mut changed = false;
         let mut invalidate_context_menu = false;
 
@@ -498,6 +538,7 @@ impl StartMenuState {
         self.last_slices = Some(snap.slices);
 
         let prev_top_inset = self.effective_top_inset();
+        let prev_families = self.look.families.clone();
 
         if theme_changed || config_changed {
             let next_look = crate::look_from_snapshot(snap);
@@ -512,6 +553,12 @@ impl StartMenuState {
                 changed = true;
             }
             if theme_changed {
+                changed = true;
+            }
+            if let Some(tx) = tx
+                && (prev.is_none() || self.look.families != prev_families)
+            {
+                self.sync_font_families(tx);
                 changed = true;
             }
         }
@@ -606,22 +653,22 @@ impl StartMenuState {
     }
 
     /// Computes the dynamic [`PanelGlassSpec`] emitted on `commit_frame` from [`Self::look`].
+    ///
+    /// When transparency is disabled (`!t.enabled`), returns an opaque, zero-blur spec
+    /// (`blur_px = 0`, `opacity_u8 = 255`) instead of falling back to hardcoded [`SurfaceSpec`]
+    /// defaults.
     #[must_use]
-    pub fn glass_spec(&self, fallback: &SurfaceSpec) -> PanelGlassSpec {
+    pub fn glass_spec(&self, _fallback: &SurfaceSpec) -> PanelGlassSpec {
         let t = &self.look.transparency;
+        if !t.enabled {
+            return PanelGlassSpec::default();
+        }
         let blur_px = if t.frosted_glass && t.backdrop_blur.is_finite() && t.backdrop_blur > 0.0 {
-            t.backdrop_blur.round() as u32
-        } else if t.enabled {
+            t.backdrop_blur.round().clamp(0.0, 64.0) as u32
+        } else {
             0
-        } else {
-            fallback.glass_blur_px
         };
-        let opacity_f = if t.enabled {
-            t.overlay_opacity
-        } else {
-            f32::from(fallback.glass_opacity_u8) / 255.0
-        };
-        let opacity_u8 = (opacity_f.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let opacity_u8 = (t.overlay_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         PanelGlassSpec {
             blur_px,
             opacity_u8,

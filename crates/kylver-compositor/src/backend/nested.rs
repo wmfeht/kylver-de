@@ -76,7 +76,7 @@ use crate::{
         SsdCursorIcon, SsdHoverState, SsdPointerOutcome, has_obstructing_panel_at,
         has_override_redirect_at, route_ssd_button_press_with_policy,
     },
-    state::KylverState,
+    state::{INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL, KylverState},
     write_ready_file,
     xwayland::{ManagedWindow, XWaylandHost},
 };
@@ -2232,6 +2232,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     let mut needs_redraw = true;
     let mut dpms_black_presented = false;
     let mut dpms_force_black_repaint = false;
+    let mut last_inactive_frame_cb = Instant::now();
 
     if let Some(sig) = signal_watcher.drain_signal() {
         info!(
@@ -2484,6 +2485,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
 
             let mut trigger_gpu_lost = panel_host.gpu_lost();
             let mut ran_captures = false;
+            let mut sent_visible_frame_callbacks = false;
 
             if !trigger_gpu_lost && should_render {
                 let acquired = match surface_host.acquire_current_texture() {
@@ -2704,7 +2706,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                     {
                                         let _ = logind.poll(&mut state, true, Instant::now());
                                     }
-                                    state.send_frame_callbacks();
+                                    state.send_visible_frame_callbacks();
+                                    sent_visible_frame_callbacks = true;
                                     state.shell.flush_frame_dones();
                                     state.rune_surfaces.flush_frame_dones();
                                     if suboptimal {
@@ -2775,6 +2778,23 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         &mut surface_recovery,
                     )?;
                     needs_redraw = true;
+                }
+            }
+
+            // Deliver frame callbacks to visible and actively captured off-workspace windows even
+            // when the active workspace is idle (so toplevel screencasts on inactive workspaces
+            // continue at full nested cadence), while throttling uncaptured inactive-workspace
+            // windows to `INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL`.
+            if dpms_on {
+                if !sent_visible_frame_callbacks && state.has_visible_pending_frame_callbacks() {
+                    state.send_visible_frame_callbacks();
+                }
+                if state.has_inactive_pending_frame_callbacks()
+                    && last_inactive_frame_cb.elapsed()
+                        >= INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL
+                {
+                    state.send_inactive_frame_callbacks();
+                    last_inactive_frame_cb = Instant::now();
                 }
             }
 

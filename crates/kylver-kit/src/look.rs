@@ -33,11 +33,13 @@ pub const BASE_RADIUS: Radius = Radius {
     xl: 14.0,
 };
 
-/// Minimum overlay opacity kept when frosted glass blur is enabled.
-pub const OVERLAY_ALPHA_FLOOR_FROSTED: f32 = 0.72;
+/// Minimum overlay opacity floor when frosted glass blur is enabled (`0.0` honors user opacity
+/// down to fully transparent while keeping foreground text and icons opaque).
+pub const OVERLAY_ALPHA_FLOOR_FROSTED: f32 = 0.0;
 
-/// Minimum overlay opacity kept when transparency is active without frosted blur.
-pub const OVERLAY_ALPHA_FLOOR_PLAIN: f32 = 0.82;
+/// Minimum overlay opacity floor when transparency is active without frosted blur (`0.0` honors
+/// user opacity down to fully transparent while keeping foreground text and icons opaque).
+pub const OVERLAY_ALPHA_FLOOR_PLAIN: f32 = 0.0;
 
 /// Primary proportional UI (`sans`) and monospace (`mono`) font family names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -125,7 +127,8 @@ pub struct Transparency {
     pub surface_opacity: f32,
     /// Effective opacity (`0.0..=1.0`) for raised chrome and cards.
     pub raised_opacity: f32,
-    /// Effective opacity (`0.0..=1.0`) for floating overlays, floored for legibility.
+    /// Effective opacity (`0.0..=1.0`) for floating overlays, tracking the active surface/raised
+    /// transparency tokens cleanly.
     pub overlay_opacity: f32,
     /// `true` when frosted-glass backdrop blur and rim highlight are active.
     pub frosted_glass: bool,
@@ -182,7 +185,10 @@ impl Transparency {
         } else {
             OVERLAY_ALPHA_FLOOR_PLAIN
         };
-        let overlay_opacity = raised_opacity.max(floor).clamp(0.0, 1.0);
+        let overlay_opacity = surface_opacity
+            .min(raised_opacity)
+            .max(floor)
+            .clamp(0.0, 1.0);
         let (backdrop_blur, frost_border) = if norm.frosted_glass {
             let rim = Color {
                 r: 1.0,
@@ -230,15 +236,14 @@ impl Transparency {
     }
 
     /// Returns the panel surface fill for `base`, applying [`Self::overlay_opacity`] when
-    /// transparency is enabled or keeping a crisp near-opaque `0.98` card fill when disabled.
+    /// transparency is enabled or keeping a fully opaque (`a = 1.0`) surface fill when disabled.
     #[must_use]
     pub fn panel_fill(self, base: Color) -> Color {
+        if !self.enabled {
+            return Color { a: 1.0, ..base };
+        }
         let base_a = clamp_unit(base.a, 1.0);
-        let factor = if self.enabled {
-            clamp_unit(self.overlay_opacity, 1.0)
-        } else {
-            0.98
-        };
+        let factor = clamp_unit(self.overlay_opacity, 1.0);
         Color {
             a: clamp_unit(base_a * factor, 1.0),
             ..base
@@ -637,7 +642,7 @@ impl KylverLook {
         };
 
         let tile_alpha = if transparency.enabled {
-            (0.72 * transparency.raised_opacity).clamp(0.0, 1.0)
+            (0.72 * transparency.overlay_opacity).clamp(0.0, 1.0)
         } else {
             0.72
         };
@@ -1022,7 +1027,7 @@ mod tests {
         assert!(focused.transparency.frosted_glass);
         assert!((focused.transparency.surface_opacity - 0.80).abs() < 1e-4);
         assert!((focused.transparency.raised_opacity - 0.85).abs() < 1e-4);
-        assert!((focused.transparency.overlay_opacity - 0.85).abs() < 1e-4);
+        assert!((focused.transparency.overlay_opacity - 0.80).abs() < 1e-4);
 
         let unfocused = KylverLook::from_tokens_with_focus(&tokens, false);
         // 20% * 1.5 = 30% transparency -> 0.70 alpha
@@ -1192,5 +1197,62 @@ mod tests {
                 "invalid width {invalid} must normalize to None"
             );
         }
+    }
+
+    #[test]
+    fn transparency_honors_disabled_and_low_medium_high_opacity_without_high_floors() {
+        // 1. Disabled transparency produces fully opaque panel fills and zero blur.
+        let mut disabled_tokens = SemanticTokens::dark_default();
+        disabled_tokens.transparency.surface_opacity = 1.0;
+        disabled_tokens.transparency.raised_opacity = 1.0;
+        disabled_tokens.transparency.frosted_glass = false;
+        disabled_tokens.transparency.backdrop_blur = 24.0;
+        let disabled = KylverLook::from_tokens(&disabled_tokens);
+        assert!(!disabled.transparency.enabled);
+        assert!(!disabled.transparency.frosted_glass);
+        assert_eq!(disabled.transparency.backdrop_blur, 0.0);
+        assert!((disabled.transparency.overlay_opacity - 1.0).abs() < 1e-6);
+        // Even though `surface.overlay` carries alpha < 1.0, disabled transparency forces 1.0.
+        assert!((disabled.transparency.panel_fill(disabled.bg_overlay).a - 1.0).abs() < 1e-6);
+
+        // 2. Low, medium, and high opacities propagate faithfully with frosted blur on AND off.
+        for frosted in [false, true] {
+            for level in [0.20_f32, 0.55_f32, 0.90_f32] {
+                let mut tokens = SemanticTokens::dark_default();
+                tokens.transparency.surface_opacity = level;
+                tokens.transparency.raised_opacity = 0.96;
+                tokens.transparency.frosted_glass = frosted;
+                tokens.transparency.backdrop_blur = 18.0;
+
+                let look = KylverLook::from_tokens(&tokens);
+                assert!(look.transparency.enabled);
+                assert_eq!(look.transparency.frosted_glass, frosted);
+                assert!(
+                    (look.transparency.overlay_opacity - level).abs() < 1e-4,
+                    "frosted={frosted} level={level}: expected overlay_opacity={level}, got {}",
+                    look.transparency.overlay_opacity
+                );
+                let expected_blur = if frosted { 18.0 } else { 0.0 };
+                assert!((look.transparency.backdrop_blur - expected_blur).abs() < 1e-4);
+
+                let expected_panel_a = look.bg_overlay.a * level;
+                assert!(
+                    (look.transparency.panel_fill(look.bg_overlay).a - expected_panel_a).abs()
+                        < 1e-4
+                );
+                assert!(
+                    (look.fill.tile.a - (0.72 * level)).abs() < 1e-4,
+                    "tile fill alpha must track overlay_opacity"
+                );
+            }
+        }
+
+        // 3. Lowering raised_opacity alone also lowers overlay_opacity cleanly.
+        let mut raised_only = SemanticTokens::dark_default();
+        raised_only.transparency.surface_opacity = 0.95;
+        raised_only.transparency.raised_opacity = 0.35;
+        raised_only.transparency.frosted_glass = false;
+        let raised_look = KylverLook::from_tokens(&raised_only);
+        assert!((raised_look.transparency.overlay_opacity - 0.35).abs() < 1e-4);
     }
 }

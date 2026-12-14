@@ -1615,6 +1615,8 @@ impl<T: HostTransport> HostRuntime<T> {
                 let _ = guard_panel_call(panel_id, "set_visible(false)", || {
                     panel.driver.set_visible(false);
                 });
+                panel.wayland.set_input_region(Some(&[]));
+                panel.last_input_region = Some(Vec::new());
                 panel.wayland.set_visible(false);
                 panel.last_visible = Some(false);
                 panel.wayland.set_keyboard_interactivity(KeyboardMode::None);
@@ -1628,6 +1630,8 @@ impl<T: HostTransport> HostRuntime<T> {
                 let _ = guard_panel_call(panel_id, "set_visible(false)", || {
                     panel.driver.set_visible(false);
                 });
+                panel.wayland.set_input_region(Some(&[]));
+                panel.last_input_region = Some(Vec::new());
                 panel.wayland.set_visible(false);
                 panel.last_visible = Some(false);
                 panel.wayland.set_keyboard_interactivity(KeyboardMode::None);
@@ -3105,14 +3109,14 @@ impl<T: HostTransport> HostRuntime<T> {
                 let _ = self.hub.reload_theme();
                 self.wayland.reload_theme();
             }
-            ShellAction::ShowPanel(id) => self.set_panel_visibility(&id, true),
+            ShellAction::ShowPanel(id) => self.request_action_panel_visibility(&id, true),
             ShellAction::HidePanel(id) => self.set_panel_visibility(&id, false),
             ShellAction::TogglePanel(id) => {
                 let currently_visible = self
                     .panels
                     .get(&id)
                     .is_some_and(|panel| panel.driver.is_visible());
-                self.set_panel_visibility(&id, !currently_visible);
+                self.request_action_panel_visibility(&id, !currently_visible);
             }
             ShellAction::ToggleLauncher(route) => {
                 self.handle_launcher_command("toggle", route.as_deref());
@@ -3124,7 +3128,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.handle_launcher_command("close", None);
             }
             ShellAction::SetPanelVisibility { id, visible } => {
-                self.set_panel_visibility(&id, visible);
+                self.request_action_panel_visibility(&id, visible);
             }
             ShellAction::SetKeyboardMode { id, mode } => {
                 if let Some(panel) = self.panels.get_mut(&id) {
@@ -3524,6 +3528,26 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.recover_from_panel_panic(&id);
             }
         }
+    }
+
+    fn request_action_panel_visibility(&mut self, panel_id: &str, visible: bool) {
+        if visible && panel_id == LUAU_PANEL_SURFACE_ID {
+            let has_active_popout = self
+                .popups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active()
+                .is_some();
+            if !has_active_popout {
+                tracing::debug!(
+                    panel_id,
+                    "ignoring ShowPanel for luau-panel because PopupCoordinator has no active popout"
+                );
+                self.set_panel_visibility(panel_id, false);
+                return;
+            }
+        }
+        self.set_panel_visibility(panel_id, visible);
     }
 
     fn set_panel_visibility(&mut self, panel_id: &str, visible: bool) {
@@ -4310,6 +4334,19 @@ impl<T: HostTransport> HostRuntime<T> {
                         if persisted.as_object().is_some_and(|m| !m.is_empty()) {
                             let _ = mgr.on_config_changed(ext_id, persisted);
                         }
+                    }
+                }
+                if !enabled {
+                    let dismissed_popup = self
+                        .popups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .dismiss_if_owner(ext_id);
+                    if dismissed_popup {
+                        self.set_panel_visibility(LUAU_PANEL_SURFACE_ID, false);
+                    }
+                    if self.active_modal.clear_if_ext(ext_id) {
+                        self.set_panel_visibility(LUAU_MODAL_SURFACE_ID, false);
                     }
                 }
                 self.refresh_visible_panels();
@@ -10981,6 +11018,131 @@ return Sync
             records.lock().expect("records").input_regions.last(),
             Some(&("notifications-toast".to_owned(), Some(Vec::new()))),
             "hiding panel must clear its wl_surface input region back to empty"
+        );
+    }
+
+    #[test]
+    fn luau_panel_guards_prevent_empty_fullscreen_show_and_clear_input_on_panic() {
+        use crate::overlay_host::{PopoutKind, PopupCardSpec};
+
+        let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+        let panel_spec = SurfaceSpec {
+            panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+            role: PanelRole::Panel,
+            layer: SurfaceLayer::Top,
+            placement: crate::surface::SurfacePlacement::FullScreen,
+            exclusive_zone: None,
+            keyboard_mode: KeyboardMode::OnDemand,
+            initially_visible: false,
+            glass_blur_px: 16,
+            glass_opacity_u8: 238,
+        };
+        let panel_driver =
+            RunePanelComponent::new(panel_spec, false, |_, _| rune::el().w_full().h_full())
+                .expect("luau-panel driver")
+                .with_on_show(|vis| *vis = true)
+                .with_on_hide(|vis| *vis = false)
+                .with_input_region_fn(
+                    |vis, _spec, _els| if *vis { None } else { Some(Vec::new()) },
+                );
+        runtime
+            .mount_panel(Box::new(panel_driver), None)
+            .expect("mount luau-panel");
+
+        // On mount while hidden, custom-input luau-panel starts with empty click-through region.
+        assert_eq!(
+            records.lock().expect("records").input_regions.last(),
+            Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), Some(Vec::new())))
+        );
+
+        // 1. ShowPanel / TogglePanel / SetPanelVisibility(true) with NO active PopupCoordinator
+        //    entry must keep luau-panel hidden and click-through!
+        for action in [
+            ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()),
+            ShellAction::TogglePanel(LUAU_PANEL_SURFACE_ID.to_owned()),
+            ShellAction::SetPanelVisibility {
+                id: LUAU_PANEL_SURFACE_ID.to_owned(),
+                visible: true,
+            },
+        ] {
+            runtime.handle_action(action);
+            assert!(
+                !runtime.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible(),
+                "luau-panel must remain hidden when PopupCoordinator has no active popout"
+            );
+            assert_eq!(
+                records.lock().expect("records").input_regions.last(),
+                Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), Some(Vec::new())))
+            );
+        }
+
+        // 2. With an active popout, ShowPanel succeeds and full-surface input region is restored;
+        //    DismissPopout hides luau-panel and restores empty click-through input region.
+        let _ = runtime.popups.lock().expect("popups").request_popout(
+            PopoutKind::Card(PopupCardSpec {
+                owner_id: "kylver.tray".to_owned(),
+                panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+                section: BarSection::Right,
+                anchor_rect: LogicalRect::from_array([1200.0, 0.0, 48.0, 30.0]),
+                size: (320.0, 260.0),
+                max_height: None,
+                bar_edge: BarEdge::Top,
+                bar_thickness: 30.0,
+                gaps_out: 8.0,
+                monitor_size: (1440.0, 900.0),
+                monitor_global_id: None,
+                outside_click_dismiss: true,
+            }),
+            false,
+            Instant::now(),
+        );
+        runtime.handle_action(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
+        assert!(runtime.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible());
+        assert_eq!(
+            records.lock().expect("records").input_regions.last(),
+            Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), None)),
+            "active luau-panel must accept backdrop + card input"
+        );
+
+        runtime.handle_action(ShellAction::DismissPopout);
+        assert!(!runtime.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible());
+        assert_eq!(
+            records.lock().expect("records").input_regions.last(),
+            Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), Some(Vec::new()))),
+            "DismissPopout must restore empty click-through input region"
+        );
+
+        // 3. Panic recovery on an active luau-panel must also clear input_region to empty!
+        let _ = runtime.popups.lock().expect("popups").request_popout(
+            PopoutKind::Card(PopupCardSpec {
+                owner_id: "kylver.tray".to_owned(),
+                panel_id: LUAU_PANEL_SURFACE_ID.to_owned(),
+                section: BarSection::Right,
+                anchor_rect: LogicalRect::from_array([1200.0, 0.0, 48.0, 30.0]),
+                size: (320.0, 260.0),
+                max_height: None,
+                bar_edge: BarEdge::Top,
+                bar_thickness: 30.0,
+                gaps_out: 8.0,
+                monitor_size: (1440.0, 900.0),
+                monitor_global_id: None,
+                outside_click_dismiss: true,
+            }),
+            false,
+            Instant::now(),
+        );
+        runtime.handle_action(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
+        assert_eq!(
+            records.lock().expect("records").input_regions.last(),
+            Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), None))
+        );
+        runtime.recover_from_panel_panic(LUAU_PANEL_SURFACE_ID);
+        assert!(!runtime.panels[LUAU_PANEL_SURFACE_ID].driver.is_visible());
+        assert!(runtime.popups.lock().expect("popups").active().is_none());
+        assert_eq!(
+            records.lock().expect("records").input_regions.last(),
+            Some(&(LUAU_PANEL_SURFACE_ID.to_owned(), Some(Vec::new()))),
+            "panic recovery must install empty click-through input region"
         );
     }
 }
