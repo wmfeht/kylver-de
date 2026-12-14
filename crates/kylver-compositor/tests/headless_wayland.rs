@@ -4994,3 +4994,850 @@ fn pointer_focus_refresh_preserves_active_pointer_constraint() {
     let _ = w1_cleanup_noop(&mut queue_a, &mut client_a);
     harness.handle.stop().expect("clean headless shutdown");
 }
+
+#[derive(Debug, Default, Clone)]
+struct TrackedSurfaceEvents {
+    entered_outputs: Vec<String>,
+    left_outputs: Vec<String>,
+    preferred_buffer_scales: Vec<i32>,
+    preferred_buffer_transforms: Vec<wl_output::Transform>,
+    preferred_scales: Vec<u32>,
+}
+
+#[derive(Default)]
+struct CursorScaleTestClient {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
+    fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    outputs: Vec<wl_output::WlOutput>,
+    output_names: HashMap<ObjectId, String>,
+    output_scales: HashMap<ObjectId, i32>,
+    pending_configure_serial: Option<u32>,
+    pointer_enter_serial: Option<u32>,
+    pointer_entered_surface: Option<ObjectId>,
+    surfaces: HashMap<u32, TrackedSurfaceEvents>,
+}
+
+impl CursorScaleTestClient {
+    fn connect(handle: &HeadlessHandle) -> (Connection, EventQueue<Self>, Self) {
+        let stream =
+            UnixStream::connect(handle.socket_path()).expect("connect cursor scale client");
+        let conn = Connection::from_socket(stream).expect("create Wayland connection");
+        let mut queue = conn.new_event_queue::<Self>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut state = Self::default();
+        queue.roundtrip(&mut state).expect("registry roundtrip 1");
+        queue.roundtrip(&mut state).expect("registry roundtrip 2");
+        (conn, queue, state)
+    }
+
+    fn surface_events(&self, tag: u32) -> TrackedSurfaceEvents {
+        self.surfaces.get(&tag).cloned().unwrap_or_default()
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                        name,
+                        version.min(6),
+                        qh,
+                        (),
+                    ));
+                }
+                "wl_shm" => {
+                    state.shm =
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                        name,
+                        version.min(5),
+                        qh,
+                        (),
+                    ));
+                }
+                "wl_seat" => {
+                    state.seat =
+                        Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale_manager = Some(
+                        registry.bind::<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "wl_output" => {
+                    let out =
+                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
+                    state.outputs.push(out);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+            && caps.contains(wl_seat::Capability::Pointer)
+            && state.pointer.is_none()
+        {
+            state.pointer = Some(seat.get_pointer(qh, ()));
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial, surface, ..
+            } => {
+                state.pointer_enter_serial = Some(serial);
+                state.pointer_entered_surface = Some(surface.id());
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_entered_surface = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_output::Event::Name { name } => {
+                state.output_names.insert(output.id(), name);
+            }
+            wl_output::Event::Scale { factor } => {
+                state.output_scales.insert(output.id(), factor);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, u32> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        &tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let entry = state.surfaces.entry(tag).or_default();
+        match event {
+            wl_surface::Event::Enter { output } => {
+                let name = state
+                    .output_names
+                    .get(&output.id())
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:?}", output.id()));
+                entry.entered_outputs.push(name);
+            }
+            wl_surface::Event::Leave { output } => {
+                let name = state
+                    .output_names
+                    .get(&output.id())
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:?}", output.id()));
+                entry.left_outputs.push(name);
+            }
+            wl_surface::Event::PreferredBufferScale { factor } => {
+                entry.preferred_buffer_scales.push(factor);
+            }
+            wl_surface::Event::PreferredBufferTransform {
+                transform: WEnum::Value(t),
+            } => {
+                entry.preferred_buffer_transforms.push(t);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, u32> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        &tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state
+                .surfaces
+                .entry(tag)
+                .or_default()
+                .preferred_scales
+                .push(scale);
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CursorScaleTestClient {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for CursorScaleTestClient {
+    fn event(
+        state: &mut Self,
+        _: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            state.pending_configure_serial = Some(serial);
+        }
+    }
+}
+
+wayland_client::delegate_noop!(CursorScaleTestClient: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(CursorScaleTestClient: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(CursorScaleTestClient: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(CursorScaleTestClient: ignore wl_buffer::WlBuffer);
+wayland_client::delegate_noop!(CursorScaleTestClient: ignore xdg_toplevel::XdgToplevel);
+wayland_client::delegate_noop!(CursorScaleTestClient: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+
+fn pump_cursor_scale_until(
+    queue: &mut EventQueue<CursorScaleTestClient>,
+    state: &mut CursorScaleTestClient,
+    timeout: Duration,
+    mut predicate: impl FnMut(&CursorScaleTestClient) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        queue.roundtrip(state).expect("cursor scale roundtrip");
+        if predicate(state) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!(
+        "timed out waiting for cursor scale event: surfaces={:?}, pointer_enter_serial={:?}, pointer_entered_surface={:?}",
+        state.surfaces, state.pointer_enter_serial, state.pointer_entered_surface,
+    );
+}
+
+fn create_cursor_test_shm_buffer(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<CursorScaleTestClient>,
+    w: i32,
+    h: i32,
+) -> (File, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer) {
+    let fd = rustix::fs::memfd_create("kylver-cursor-test-buf", MemfdFlags::CLOEXEC)
+        .expect("create memfd");
+    let mut memfd = File::from(fd);
+    let stride = w * 4;
+    memfd
+        .write_all(&vec![0xff_u8; (stride * h) as usize])
+        .expect("write shm bytes");
+    let pool = shm.create_pool(memfd.as_fd(), stride * h, qh, ());
+    let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, qh, ());
+    (memfd, pool, buffer)
+}
+
+#[test]
+fn cursor_surface_enters_scaled_output_and_switches_or_hides_cleanly() {
+    let harness = TestHarness::start(Size::new(1920, 1080));
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 240,
+                transform: 0,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 2.0x");
+
+    let (_conn, mut queue, mut client) = CursorScaleTestClient::connect(&harness.handle);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let pointer = client.pointer.clone().expect("wl_pointer");
+    let fs_mgr = client
+        .fractional_scale_manager
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    // Verify wl_output.scale = 2 is advertised for kylver-0.
+    assert!(
+        client.output_scales.values().any(|&s| s == 2),
+        "expected wl_output.scale = 2 on kylver-0, got {:?}",
+        client.output_scales
+    );
+
+    const TAG_TOPLEVEL: u32 = 1;
+    const TAG_CURSOR_A: u32 = 2;
+    const TAG_CURSOR_B: u32 = 3;
+
+    let surface = compositor.create_surface(&qh, TAG_TOPLEVEL);
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    let (_win_memfd, win_pool, win_buf) = create_cursor_test_shm_buffer(&shm, &qh, 400, 300);
+    surface.commit();
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pending_configure_serial.is_some()
+            && c.surface_events(TAG_TOPLEVEL)
+                .entered_outputs
+                .iter()
+                .any(|n| n == "kylver-0")
+    });
+    let configure_serial = client
+        .pending_configure_serial
+        .take()
+        .expect("configure serial");
+    xdg_surface.ack_configure(configure_serial);
+    surface.attach(Some(&win_buf), 0, 0);
+    surface.commit();
+    queue.roundtrip(&mut client).expect("commit toplevel");
+
+    // Wait for window fade-in so hit-testing sees it, then move pointer inside.
+    let pose = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let poses = harness.handle.window_poses().expect("query poses");
+            if let Some(p) = poses.into_iter().next()
+                && p.visual.opacity > 0.5
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for window visibility"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let px = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let py = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+    harness
+        .handle
+        .send_pointer_motion(px, py)
+        .expect("move pointer into toplevel");
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_enter_serial.is_some() && c.pointer_entered_surface == Some(surface.id())
+    });
+    let enter_serial = client.pointer_enter_serial.expect("pointer enter serial");
+
+    // 1. Set cursor surface A (fractional scale requested BEFORE set_cursor).
+    let cursor_a = compositor.create_surface(&qh, TAG_CURSOR_A);
+    let cursor_a_fs = fs_mgr.get_fractional_scale(&cursor_a, &qh, TAG_CURSOR_A);
+    let (_ca_memfd, ca_pool, ca_buf) = create_cursor_test_shm_buffer(&shm, &qh, 48, 48);
+    cursor_a.set_buffer_scale(2);
+    cursor_a.attach(Some(&ca_buf), 0, 0);
+    cursor_a.commit();
+    pointer.set_cursor(enter_serial, Some(&cursor_a), 0, 0);
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR_A);
+        ev.entered_outputs == vec!["kylver-0"]
+            && ev.preferred_buffer_scales.last() == Some(&2)
+            && ev.preferred_scales.last() == Some(&240)
+    });
+
+    // 2. Switch to cursor surface B BEFORE requesting wp_fractional_scale_v1:
+    //    cursor A must leave kylver-0, and cursor B must immediately receive wl_surface.enter
+    //    and preferred_buffer_scale(2) even without wp_fractional_scale_v1.
+    let cursor_b = compositor.create_surface(&qh, TAG_CURSOR_B);
+    let (_cb_memfd, cb_pool, cb_buf) = create_cursor_test_shm_buffer(&shm, &qh, 48, 48);
+    cursor_b.set_buffer_scale(2);
+    cursor_b.attach(Some(&cb_buf), 0, 0);
+    cursor_b.commit();
+    pointer.set_cursor(enter_serial, Some(&cursor_b), 0, 0);
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev_a = c.surface_events(TAG_CURSOR_A);
+        let ev_b = c.surface_events(TAG_CURSOR_B);
+        ev_a.left_outputs == vec!["kylver-0"]
+            && ev_b.entered_outputs == vec!["kylver-0"]
+            && ev_b.preferred_buffer_scales.last() == Some(&2)
+    });
+
+    // Requesting wp_fractional_scale_v1 after set_cursor must immediately report 240.
+    let cursor_b_fs = fs_mgr.get_fractional_scale(&cursor_b, &qh, TAG_CURSOR_B);
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.surface_events(TAG_CURSOR_B).preferred_scales.last() == Some(&240)
+    });
+
+    // 3. Hide cursor (surface = None): cursor B must leave kylver-0.
+    pointer.set_cursor(enter_serial, None, 0, 0);
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.surface_events(TAG_CURSOR_B).left_outputs == vec!["kylver-0"]
+    });
+
+    // 4. Re-activate cursor A, then destroy it while active: compositor must not retain dead handles.
+    pointer.set_cursor(enter_serial, Some(&cursor_a), 0, 0);
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.surface_events(TAG_CURSOR_A).entered_outputs == vec!["kylver-0", "kylver-0"]
+    });
+    cursor_a_fs.destroy();
+    cursor_a.destroy();
+    queue
+        .roundtrip(&mut client)
+        .expect("destroy active cursor A");
+
+    // Re-activating cursor B after A's destruction must still cleanly enter kylver-0.
+    pointer.set_cursor(enter_serial, Some(&cursor_b), 0, 0);
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.surface_events(TAG_CURSOR_B).entered_outputs == vec!["kylver-0", "kylver-0"]
+    });
+
+    cursor_b_fs.destroy();
+    cursor_b.destroy();
+    ca_buf.destroy();
+    ca_pool.destroy();
+    cb_buf.destroy();
+    cb_pool.destroy();
+    toplevel.destroy();
+    xdg_surface.destroy();
+    win_buf.destroy();
+    win_pool.destroy();
+    surface.destroy();
+    let _ = queue.roundtrip(&mut client);
+    harness.handle.stop().expect("clean cursor scale shutdown");
+}
+
+#[test]
+fn cursor_surface_tracks_pointer_crossing_different_scale_outputs_and_output_removal() {
+    let harness = TestHarness::start_with_layout(Size::new(1280, 720), Some("kylver.floating"));
+
+    // Add second output DP-2 at x = 1280 with 2.0x scale (1920x1080 -> logical 960x540).
+    let out2_id = harness
+        .handle
+        .add_virtual_output(OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 120_000,
+            scale_120: 240,
+            transform: 0,
+            x: 1280,
+            y: 0,
+            enabled: true,
+            ..OutputSummary::default()
+        })
+        .expect("add DP-2 at 2.0x");
+    assert_eq!(out2_id, OutputId(2));
+
+    let (_conn, mut queue, mut client) = CursorScaleTestClient::connect(&harness.handle);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let pointer = client.pointer.clone().expect("wl_pointer");
+    let fs_mgr = client
+        .fractional_scale_manager
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    const TAG_TOPLEVEL: u32 = 1;
+    const TAG_CURSOR: u32 = 2;
+
+    let surface = compositor.create_surface(&qh, TAG_TOPLEVEL);
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    let (_win_memfd, win_pool, win_buf) = create_cursor_test_shm_buffer(&shm, &qh, 600, 400);
+    surface.commit();
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pending_configure_serial.is_some()
+            && c.surface_events(TAG_TOPLEVEL)
+                .entered_outputs
+                .iter()
+                .any(|n| n == "kylver-0")
+    });
+    let configure_serial = client
+        .pending_configure_serial
+        .take()
+        .expect("configure serial");
+    xdg_surface.ack_configure(configure_serial);
+    surface.attach(Some(&win_buf), 0, 0);
+    surface.commit();
+    queue
+        .roundtrip(&mut client)
+        .expect("commit floating window");
+
+    let pose = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let poses = harness.handle.window_poses().expect("query poses");
+            if let Some(p) = poses.into_iter().next()
+                && p.visual.opacity > 0.5
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for floating window fade-in"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Drag the floating window so it straddles the boundary x = 1280 between kylver-0 and DP-2
+    // while keeping its center on kylver-0 (workspace 1).
+    let start_x = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let start_y = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+    const KEY_LEFTMETA: u32 = 125;
+    const BTN_LEFT: u32 = 0x110;
+    harness
+        .handle
+        .send_pointer_motion(start_x, start_y)
+        .expect("move pointer onto window");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, true)
+        .expect("press Mod");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, true)
+        .expect("begin drag");
+    harness
+        .handle
+        .send_pointer_motion(1160.0, 260.0)
+        .expect("drag window across boundary");
+    harness
+        .handle
+        .send_pointer_button(BTN_LEFT, false)
+        .expect("end drag");
+    harness
+        .handle
+        .send_key(KEY_LEFTMETA, false)
+        .expect("release Mod");
+
+    // Wait for spring settle so the window spans both outputs around x = 1280.
+    let straddling = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let poses = harness.handle.window_poses().expect("query poses");
+            if let Some(p) = poses.into_iter().next()
+                && p.visual.rect.x < 1200.0
+                && p.visual.rect.x + p.visual.rect.width > 1360.0
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for straddling window pose"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mid_y = f64::from(straddling.visual.rect.y + straddling.visual.rect.height * 0.5);
+
+    // Place pointer on the kylver-0 (1.0x) half of the window and set a custom cursor surface.
+    harness
+        .handle
+        .send_pointer_motion(1200.0, mid_y)
+        .expect("move pointer to kylver-0 half");
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_enter_serial.is_some() && c.pointer_entered_surface == Some(surface.id())
+    });
+    let enter_serial = client.pointer_enter_serial.expect("pointer enter serial");
+
+    let cursor = compositor.create_surface(&qh, TAG_CURSOR);
+    let cursor_fs = fs_mgr.get_fractional_scale(&cursor, &qh, TAG_CURSOR);
+    let (_c_memfd, c_pool, c_buf) = create_cursor_test_shm_buffer(&shm, &qh, 24, 24);
+    cursor.attach(Some(&c_buf), 0, 0);
+    cursor.commit();
+    pointer.set_cursor(enter_serial, Some(&cursor), 0, 0);
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.entered_outputs == vec!["kylver-0"]
+            && ev.preferred_scales.last() == Some(&120)
+            && ev.preferred_buffer_scales.last() == Some(&1)
+    });
+
+    // Move pointer across into the DP-2 (2.0x) half of the same window: cursor stays active and
+    // must leave kylver-0, enter DP-2, and update preferred scale to 240 / 2.
+    harness
+        .handle
+        .send_pointer_motion(1360.0, mid_y)
+        .expect("move pointer to DP-2 half");
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.left_outputs.last().map(String::as_str) == Some("kylver-0")
+            && ev.entered_outputs.last().map(String::as_str) == Some("DP-2")
+            && ev.preferred_scales.last() == Some(&240)
+            && ev.preferred_buffer_scales.last() == Some(&2)
+    });
+
+    // Move pointer back to kylver-0 (1.0x): must leave DP-2, enter kylver-0, scale back to 120 / 1.
+    harness
+        .handle
+        .send_pointer_motion(1200.0, mid_y)
+        .expect("move pointer back to kylver-0 half");
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.left_outputs.last().map(String::as_str) == Some("DP-2")
+            && ev.entered_outputs.last().map(String::as_str) == Some("kylver-0")
+            && ev.preferred_scales.last() == Some(&120)
+            && ev.preferred_buffer_scales.last() == Some(&1)
+    });
+
+    // Cross back to DP-2, then hot-unplug DP-2: cursor must leave DP-2, enter kylver-0, and
+    // drop preferred scale back to 120 / 1.
+    harness
+        .handle
+        .send_pointer_motion(1360.0, mid_y)
+        .expect("move pointer to DP-2 before removal");
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.entered_outputs.last().map(String::as_str) == Some("DP-2")
+            && ev.preferred_scales.last() == Some(&240)
+    });
+
+    assert!(
+        harness
+            .handle
+            .remove_virtual_output(out2_id)
+            .expect("remove DP-2")
+    );
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.left_outputs.last().map(String::as_str) == Some("DP-2")
+            && ev.entered_outputs.last().map(String::as_str) == Some("kylver-0")
+            && ev.preferred_scales.last() == Some(&120)
+            && ev.preferred_buffer_scales.last() == Some(&1)
+    });
+
+    cursor_fs.destroy();
+    cursor.destroy();
+    c_buf.destroy();
+    c_pool.destroy();
+    toplevel.destroy();
+    xdg_surface.destroy();
+    win_buf.destroy();
+    win_pool.destroy();
+    surface.destroy();
+    let _ = queue.roundtrip(&mut client);
+    harness
+        .handle
+        .stop()
+        .expect("clean cross-output cursor shutdown");
+}
+
+#[test]
+fn cursor_surface_updates_preferred_scale_and_transform_on_live_output_reconfigure() {
+    let harness = TestHarness::start(Size::new(1920, 1080));
+
+    let (_conn, mut queue, mut client) = CursorScaleTestClient::connect(&harness.handle);
+    let qh = queue.handle();
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm_base = client.wm_base.clone().expect("xdg_wm_base");
+    let pointer = client.pointer.clone().expect("wl_pointer");
+    let fs_mgr = client
+        .fractional_scale_manager
+        .clone()
+        .expect("wp_fractional_scale_manager_v1");
+
+    const TAG_TOPLEVEL: u32 = 1;
+    const TAG_CURSOR: u32 = 2;
+
+    let surface = compositor.create_surface(&qh, TAG_TOPLEVEL);
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    let (_win_memfd, win_pool, win_buf) = create_cursor_test_shm_buffer(&shm, &qh, 400, 300);
+    surface.commit();
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pending_configure_serial.is_some()
+    });
+    let configure_serial = client
+        .pending_configure_serial
+        .take()
+        .expect("configure serial");
+    xdg_surface.ack_configure(configure_serial);
+    surface.attach(Some(&win_buf), 0, 0);
+    surface.commit();
+    queue.roundtrip(&mut client).expect("commit toplevel");
+
+    let pose = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let poses = harness.handle.window_poses().expect("query poses");
+            if let Some(p) = poses.into_iter().next()
+                && p.visual.opacity > 0.5
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for window fade-in"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let px = f64::from(pose.visual.rect.x + pose.visual.rect.width * 0.5);
+    let py = f64::from(pose.visual.rect.y + pose.visual.rect.height * 0.5);
+    harness
+        .handle
+        .send_pointer_motion(px, py)
+        .expect("move pointer into toplevel");
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.pointer_enter_serial.is_some() && c.pointer_entered_surface == Some(surface.id())
+    });
+    let enter_serial = client.pointer_enter_serial.expect("pointer enter serial");
+
+    let cursor = compositor.create_surface(&qh, TAG_CURSOR);
+    let cursor_fs = fs_mgr.get_fractional_scale(&cursor, &qh, TAG_CURSOR);
+    let (_c_memfd, c_pool, c_buf) = create_cursor_test_shm_buffer(&shm, &qh, 24, 24);
+    cursor.attach(Some(&c_buf), 0, 0);
+    cursor.commit();
+    pointer.set_cursor(enter_serial, Some(&cursor), 0, 0);
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.entered_outputs == vec!["kylver-0"]
+            && ev.preferred_scales.last() == Some(&120)
+            && ev.preferred_buffer_scales.last() == Some(&1)
+    });
+
+    // Live reconfigure output to 1.5x (180) + 90-degree transform while cursor surface is active.
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 180,
+                transform: 1,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 1.5x rotated 90");
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.preferred_scales.last() == Some(&180)
+            && ev.preferred_buffer_scales.last() == Some(&2)
+            && ev.preferred_buffer_transforms.last() == Some(&wl_output::Transform::_90)
+    });
+
+    // Live reconfigure output to 2.0x (240) + Normal transform.
+    harness
+        .handle
+        .reconfigure_output(
+            OutputId(1),
+            OutputSummary {
+                name: "kylver-0".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 240,
+                transform: 0,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure kylver-0 to 2.0x normal");
+
+    pump_cursor_scale_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        let ev = c.surface_events(TAG_CURSOR);
+        ev.preferred_scales.last() == Some(&240)
+            && ev.preferred_buffer_scales.last() == Some(&2)
+            && ev.preferred_buffer_transforms.last() == Some(&wl_output::Transform::Normal)
+    });
+
+    cursor_fs.destroy();
+    cursor.destroy();
+    c_buf.destroy();
+    c_pool.destroy();
+    toplevel.destroy();
+    xdg_surface.destroy();
+    win_buf.destroy();
+    win_pool.destroy();
+    surface.destroy();
+    let _ = queue.roundtrip(&mut client);
+    harness
+        .handle
+        .stop()
+        .expect("clean live reconfigure cursor shutdown");
+}

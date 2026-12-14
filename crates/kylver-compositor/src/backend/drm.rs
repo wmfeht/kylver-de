@@ -4304,6 +4304,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
         }
     }
     rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
+    rt.state.sync_cursor_output_membership();
     rt.state.sync_output_management();
     rt.state.sync_xwayland_scale();
     sync_all_hw_cursors(rt);
@@ -9454,6 +9455,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
     }
 
     rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
+    rt.state.sync_cursor_output_membership();
     sync_all_hw_cursors(rt);
     sync_drm_gamma_and_night_light(rt);
     let scale = f64::from(target_scale_120) / 120.0;

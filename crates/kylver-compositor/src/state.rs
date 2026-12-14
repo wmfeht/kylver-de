@@ -5851,7 +5851,7 @@ impl KylverState {
 
     /// Synchronizes `wl_output::enter` / `wl_output::leave` membership and preferred fractional
     /// scale for every managed window, its subsurfaces, popups, override-redirect X11 windows,
-    /// `kylver_shell_v1` panels, and any active DnD preview icon.
+    /// `kylver_shell_v1` panels, active client cursor surface, and any active DnD preview icon.
     pub fn sync_all_window_output_memberships(&self) {
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
         for id in ids {
@@ -5869,8 +5869,80 @@ impl KylverState {
                 self.sync_surface_outputs_inner(&wl, bounds, None);
             }
         }
+        self.sync_cursor_output_membership();
         self.sync_dnd_icon_output_membership();
         self.sync_panel_output_memberships();
+    }
+
+    /// Synchronizes `wl_output::enter` / `wl_output::leave` membership and preferred fractional
+    /// scale / buffer scale / buffer transform for the active client cursor surface (and any
+    /// subsurfaces) based on the output under [`Self::pointer_location`].
+    pub fn sync_cursor_output_membership(&self) {
+        let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status else {
+            return;
+        };
+        if !cursor_surface.is_alive() {
+            return;
+        }
+        let target = self
+            .outputs
+            .output_at_point(self.pointer_location)
+            .or_else(|| self.focused_output())
+            .or_else(|| self.primary_output());
+        if let Some(out) = target {
+            self.sync_surface_outputs_inner(cursor_surface, out.logical_rect, Some(out.id));
+        } else {
+            self.leave_surface_tree_all_outputs(cursor_surface);
+        }
+    }
+
+    /// Updates [`Self::cursor_status`], leaving all entered outputs on any replaced client cursor
+    /// surface and synchronizing output membership and preferred scale for a newly active cursor
+    /// surface.
+    pub(crate) fn set_cursor_status(&mut self, image: CursorImageStatus) {
+        let image = match image {
+            CursorImageStatus::Surface(surf) if !surf.is_alive() => {
+                CursorImageStatus::default_named()
+            }
+            other => other,
+        };
+        let prev = std::mem::replace(&mut self.cursor_status, image);
+        if let CursorImageStatus::Surface(ref old_surface) = prev {
+            let kept_same = matches!(
+                &self.cursor_status,
+                CursorImageStatus::Surface(new_surface) if new_surface == old_surface
+            );
+            if !kept_same {
+                self.leave_surface_tree_all_outputs(old_surface);
+            }
+        }
+        self.sync_cursor_output_membership();
+    }
+
+    fn leave_surface_tree_all_outputs(&self, surface: &WlSurface) {
+        with_surface_tree_downward(
+            surface,
+            (),
+            |_, _, &()| TraversalAction::DoChildren(()),
+            |surf, states, &()| {
+                let entered: Vec<OutputId> = states
+                    .data_map
+                    .get::<Mutex<SurfaceOutputState>>()
+                    .map(|lock| {
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        std::mem::take(&mut guard.entered)
+                    })
+                    .unwrap_or_default();
+                for oid in entered {
+                    if let Some(out) = self.outputs.get(oid) {
+                        out.wl_output.leave(surf);
+                    }
+                }
+            },
+            |_, _, &()| true,
+        );
     }
 
     fn sync_panel_output_memberships(&self) {
@@ -5920,6 +5992,9 @@ impl KylverState {
             if let Some(wl) = or_win.wl_surface() {
                 leave_surface_tree_on_output(&wl, output_id, wl_output);
             }
+        }
+        if let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status {
+            leave_surface_tree_on_output(cursor_surface, output_id, wl_output);
         }
         if let Some(ref icon) = self.dnd_icon {
             leave_surface_tree_on_output(&icon.surface, output_id, wl_output);
@@ -6448,6 +6523,7 @@ impl KylverState {
         self.sync_image_copy_cursors();
         self.needs_redraw = true;
         if self.overview_pan_drag {
+            self.sync_cursor_output_membership();
             if delta.x != 0.0 {
                 self.dispatch(Action::OverviewPanCamera(-delta.x as f32));
             }
@@ -6472,6 +6548,7 @@ impl KylverState {
                 },
             );
             pointer.frame(self);
+            self.sync_cursor_output_membership();
             if self.core.overview().hovered.is_some() {
                 self.dispatch(Action::OverviewHoverWindow(None));
             }
@@ -6493,6 +6570,7 @@ impl KylverState {
             );
             pointer.frame(self);
         }
+        self.sync_cursor_output_membership();
 
         let hovered = self.overview_window_at(next.x as f32, next.y as f32);
         if hovered != self.core.overview().hovered {
@@ -6623,6 +6701,7 @@ impl KylverState {
                         );
                         pointer.relative_motion(self, Some((focus, bounds.loc)), &rel_event);
                         pointer.frame(self);
+                        self.sync_cursor_output_membership();
                         return true;
                     }
                 }
@@ -6652,6 +6731,7 @@ impl KylverState {
         );
         pointer.relative_motion(self, under.clone(), &rel_event);
         pointer.frame(self);
+        self.sync_cursor_output_membership();
 
         if !self.core.is_locked()
             && let Some((ref target, origin)) = under
@@ -6722,6 +6802,7 @@ impl KylverState {
             );
         }
         pointer.frame(self);
+        self.sync_cursor_output_membership();
         if !self.core.is_locked()
             && let Some((ref target, origin)) = under
         {
@@ -8786,6 +8867,7 @@ impl KylverState {
                             && self.surface_supports_tablet(&wl)
                         {
                             tool.proximity_in(pos, (wl, origin), &tablet, serial, time_ms);
+                            self.sync_cursor_output_membership();
                         } else {
                             self.apply_pointer_motion(pos, time_ms);
                         }
@@ -8841,6 +8923,7 @@ impl KylverState {
                 {
                     queue_tablet_tool_axes(&tool, &event);
                     tool.motion(pos, Some((wl, origin)), &tablet, serial, time_ms);
+                    self.sync_cursor_output_membership();
                 } else {
                     tool.proximity_out(time_ms);
                     self.apply_pointer_motion(pos, time_ms);
@@ -8905,6 +8988,7 @@ impl KylverState {
                     }
                     queue_tablet_tool_axes(&tool, &event);
                     tool.motion(pos, Some((wl, origin)), &tablet, serial, time_ms);
+                    self.sync_cursor_output_membership();
                     match event.tip_state() {
                         TabletToolTipState::Down => {
                             tool.tip_down(serial, time_ms);
@@ -9724,10 +9808,12 @@ impl CompositorHandler for KylverState {
             self.sync_pointer_focus_if_changed(self.elapsed_ms());
         }
 
-        if get_parent(surface).is_some()
-            && let Some(win_id) = self.window_id_for_surface(surface)
-        {
-            self.sync_window_output_membership(win_id);
+        if get_parent(surface).is_some() {
+            if let Some(win_id) = self.window_id_for_surface(surface) {
+                self.sync_window_output_membership(win_id);
+            } else if matches!(self.cursor_status, CursorImageStatus::Surface(_)) {
+                self.sync_cursor_output_membership();
+            }
         }
 
         if self.idle_tracker.inhibitor_surface_count() > 0
@@ -9849,6 +9935,23 @@ impl CompositorHandler for KylverState {
                     });
                 }
             }
+        }
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        if matches!(&self.cursor_status, CursorImageStatus::Surface(cs) if cs == surface) {
+            self.set_cursor_status(CursorImageStatus::default_named());
+            self.sync_image_copy_cursors();
+            self.needs_redraw = true;
+        }
+        if self
+            .dnd_icon
+            .as_ref()
+            .is_some_and(|icon| icon.surface == *surface)
+            && let Some(icon) = self.dnd_icon.take()
+        {
+            self.leave_surface_tree_all_outputs(&icon.surface);
+            self.needs_redraw = true;
         }
     }
 }
@@ -10292,7 +10395,7 @@ impl SeatHandler for KylverState {
                 return;
             }
         }
-        self.cursor_status = image;
+        self.set_cursor_status(image);
         self.sync_image_copy_cursors();
         self.needs_redraw = true;
     }
@@ -10303,7 +10406,8 @@ impl TabletSeatHandler for KylverState {
         if self.core.is_locked() {
             return;
         }
-        self.cursor_status = image;
+        self.set_cursor_status(image);
+        self.sync_image_copy_cursors();
         self.needs_redraw = true;
     }
 }
@@ -10665,6 +10769,7 @@ impl PointerConstraintsHandler for KylverState {
             let next = self.clamp_pointer((bounds.loc.x + local_x, bounds.loc.y + local_y).into());
             self.pointer_location = next;
             pointer.set_location(next);
+            self.sync_cursor_output_membership();
             self.sync_image_copy_cursors();
             self.needs_redraw = true;
         }
