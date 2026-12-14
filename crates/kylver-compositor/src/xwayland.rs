@@ -2178,7 +2178,11 @@ impl KylverState {
             return None;
         }
         if let Some(&win_id) = self.surface_to_window.get(&surface.id())
-            && matches!(self.windows.get(&win_id), Some(ManagedWindow::X11(_)))
+            && (matches!(self.windows.get(&win_id), Some(ManagedWindow::X11(_)))
+                || surface
+                    .client()
+                    .as_ref()
+                    .is_some_and(|c| self.is_xwayland_client(c)))
         {
             return Some(self.xwayland_scale_for_window(win_id));
         }

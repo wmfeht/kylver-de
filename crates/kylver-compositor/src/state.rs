@@ -14030,7 +14030,12 @@ impl PointerConstraintsHandler for KylverState {
                 .surface_bounds_for_wl(surface)
                 .map(|r| r.loc)
                 .unwrap_or_default();
-            let local = self.pointer_location - origin;
+            let raw_local = self.pointer_location - origin;
+            let local = if let Some((sx, sy)) = self.xwayland_surface_scale(surface) {
+                Point::<f64, Logical>::from((raw_local.x * sx, raw_local.y * sy))
+            } else {
+                raw_local
+            };
             with_pointer_constraint(surface, pointer, |constraint| {
                 if let Some(c) = constraint
                     && !c.is_active()
@@ -14068,8 +14073,13 @@ impl PointerConstraintsHandler for KylverState {
             )
         });
         if active_lock && let Some(bounds) = self.surface_bounds_for_wl(surface) {
-            let local_x = location.x.clamp(0.0, (bounds.size.w - 1.0).max(0.0));
-            let local_y = location.y.clamp(0.0, (bounds.size.h - 1.0).max(0.0));
+            let logical_hint = if let Some((sx, sy)) = self.xwayland_surface_scale(surface) {
+                Point::<f64, Logical>::from((location.x / sx, location.y / sy))
+            } else {
+                location
+            };
+            let local_x = logical_hint.x.clamp(0.0, (bounds.size.w - 1.0).max(0.0));
+            let local_y = logical_hint.y.clamp(0.0, (bounds.size.h - 1.0).max(0.0));
             let next = self.clamp_pointer((bounds.loc.x + local_x, bounds.loc.y + local_y).into());
             self.auto_centered_pointer = None;
             self.pointer_location = next;
@@ -25684,6 +25694,286 @@ mod tests {
                     if window_id == win_b
             ),
             "SSD titlebar click on floating B must work normally once pointer lock is released"
+        );
+    }
+
+    #[test]
+    fn xwayland_native_pointer_constraint_region_and_cursor_position_hint_scale_by_output() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        use kylver_protocol::ipc::OutputSummary;
+        use wayland_client::{
+            Connection, Dispatch, QueueHandle,
+            protocol::{wl_compositor, wl_pointer, wl_region, wl_registry, wl_seat, wl_surface},
+        };
+        use wayland_protocols::{
+            wp::pointer_constraints::zv1::client::{
+                zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+            },
+            xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+        };
+
+        #[derive(Default)]
+        struct XwLockClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<wl_seat::WlSeat>,
+            constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+            pointer: Option<wl_pointer::WlPointer>,
+            locked: bool,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for XwLockClient {
+            fn event(
+                state: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                        }
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                        }
+                        "wl_seat" => {
+                            state.seat = Some(reg.bind(name, version.min(7), qh, ()));
+                        }
+                        "zwp_pointer_constraints_v1" => {
+                            state.constraints = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        impl Dispatch<xdg_surface::XdgSurface, ()> for XwLockClient {
+            fn event(
+                _: &mut Self,
+                surf: &xdg_surface::XdgSurface,
+                ev: xdg_surface::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let xdg_surface::Event::Configure { serial } = ev {
+                    surf.ack_configure(serial);
+                }
+            }
+        }
+        impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for XwLockClient {
+            fn event(
+                state: &mut Self,
+                _: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
+                ev: zwp_locked_pointer_v1::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    zwp_locked_pointer_v1::Event::Locked => state.locked = true,
+                    zwp_locked_pointer_v1::Event::Unlocked => state.locked = false,
+                    _ => {}
+                }
+            }
+        }
+        wayland_client::delegate_noop!(XwLockClient: ignore wl_compositor::WlCompositor);
+        wayland_client::delegate_noop!(XwLockClient: ignore wl_region::WlRegion);
+        wayland_client::delegate_noop!(XwLockClient: ignore wl_surface::WlSurface);
+        wayland_client::delegate_noop!(XwLockClient: ignore xdg_wm_base::XdgWmBase);
+        wayland_client::delegate_noop!(XwLockClient: ignore xdg_toplevel::XdgToplevel);
+        wayland_client::delegate_noop!(XwLockClient: ignore wl_seat::WlSeat);
+        wayland_client::delegate_noop!(XwLockClient: ignore wl_pointer::WlPointer);
+        wayland_client::delegate_noop!(
+            XwLockClient: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1
+        );
+
+        let pump = |display: &mut Display<KylverState>,
+                    state: &mut KylverState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<XwLockClient>,
+                    cli: &mut XwLockClient| {
+            for _ in 0..8 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = eq.dispatch_pending(cli);
+            }
+        };
+
+        // 4K output at 1.5x scale (logical 2560x1440, physical 3840x2160) under default Native mode.
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-xwayland-pointer-constraint-test".to_owned(),
+            Size::new(2560, 1440),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        state.headless_mode = true;
+        let out_id = state.outputs.primary_output().expect("primary output").id;
+        state
+            .reconfigure_output(
+                out_id,
+                OutputSummary {
+                    name: "DP-1".to_owned(),
+                    width: 3840,
+                    height: 2160,
+                    refresh_mhz: 60_000,
+                    scale_120: 180,
+                    x: 0,
+                    y: 0,
+                    enabled: true,
+                    ..OutputSummary::default()
+                },
+            )
+            .expect("configure 4K @ 1.5x");
+
+        let (s_sock, c_sock) = UnixStream::pair().expect("unix pair");
+        let _ = s_sock.set_nonblocking(true);
+        let _ = c_sock.set_nonblocking(true);
+        let xw_client = display
+            .handle()
+            .insert_client(s_sock, Arc::new(ClientState::default()))
+            .expect("insert xw client");
+        state.xwayland_client = Some(xw_client);
+        state.sync_xwayland_scale();
+
+        let conn = Connection::from_socket(c_sock).expect("client connection");
+        let mut eq = conn.new_event_queue::<XwLockClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut cli = XwLockClient::default();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        cli.pointer = Some(cli.seat.as_ref().expect("wl_seat").get_pointer(&qh, ()));
+        let compositor = cli.compositor.as_ref().expect("wl_compositor");
+        let surf = compositor.create_surface(&qh, ());
+        let xdg = cli
+            .wm_base
+            .as_ref()
+            .expect("xdg_wm_base")
+            .get_xdg_surface(&surf, &qh, ());
+        let _top = xdg.get_toplevel(&qh, ());
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        let win_id = *state.core.window_order().first().expect("window mapped");
+        state.dispatch(Action::SetFullscreen {
+            id: win_id,
+            fullscreen: true,
+        });
+        for _ in 0..180 {
+            if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+                break;
+            }
+        }
+
+        // X11 physical region (1800, 900, 600, 450) == logical (1200..1600, 600..900) at 1.5x.
+        let region_outside = cli
+            .compositor
+            .as_ref()
+            .expect("wl_compositor")
+            .create_region(&qh, ());
+        region_outside.add(1800, 900, 600, 450);
+
+        // 1. Pointer at logical (500, 500) -> X11 (750, 750) is OUTSIDE region -> must not lock.
+        state.apply_pointer_motion((500.0, 500.0).into(), 10);
+        let lock_first = cli
+            .constraints
+            .as_ref()
+            .expect("pointer constraints")
+            .lock_pointer(
+                &surf,
+                cli.pointer.as_ref().expect("wl_pointer"),
+                Some(&region_outside),
+                zwp_pointer_constraints_v1::Lifetime::Persistent,
+                &qh,
+                (),
+            );
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            !cli.locked && !state.is_pointer_locked(),
+            "pointer outside X11 physical constraint region must not activate lock"
+        );
+
+        // Moving into logical (1300, 700) -> X11 (1950, 1050) activates via try_activate.
+        state.apply_pointer_motion((1300.0, 700.0).into(), 20);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            cli.locked && state.is_pointer_locked(),
+            "moving into logical (1300, 700) -> X11 (1950, 1050) must activate lock"
+        );
+
+        // 2. Destroy and re-create constraint while pointer is ALREADY at logical (1300, 700):
+        //    PointerConstraintsHandler::new_constraint must scale local coords by 1.5x and
+        //    activate immediately without requiring another motion event.
+        lock_first.destroy();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        cli.locked = false;
+
+        let region_inside = cli
+            .compositor
+            .as_ref()
+            .expect("wl_compositor")
+            .create_region(&qh, ());
+        region_inside.add(1800, 900, 600, 450);
+        let lock_second = cli
+            .constraints
+            .as_ref()
+            .expect("pointer constraints")
+            .lock_pointer(
+                &surf,
+                cli.pointer.as_ref().expect("wl_pointer"),
+                Some(&region_inside),
+                zwp_pointer_constraints_v1::Lifetime::Persistent,
+                &qh,
+                (),
+            );
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            cli.locked && state.is_pointer_locked(),
+            "new_constraint must scale pointer location into X11 physical space and activate immediately"
+        );
+
+        // 3. cursor_position_hint in X11 physical coords (1920, 1080) must divide by 1.5x to land
+        //    at exact logical center (1280, 720) rather than overshooting to (1920, 1080).
+        lock_second.set_cursor_position_hint(1920.0, 1080.0);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            (state.pointer_location.x - 1280.0).abs() < 1e-3
+                && (state.pointer_location.y - 720.0).abs() < 1e-3,
+            "X11 cursor_position_hint (1920, 1080) at 1.5x must warp pointer to logical (1280, 720), got {:?}",
+            state.pointer_location
+        );
+
+        lock_second.set_cursor_position_hint(3000.0, 1500.0);
+        surf.commit();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(
+            (state.pointer_location.x - 2000.0).abs() < 1e-3
+                && (state.pointer_location.y - 1000.0).abs() < 1e-3,
+            "X11 cursor_position_hint (3000, 1500) at 1.5x must warp pointer to logical (2000, 1000), got {:?}",
+            state.pointer_location
         );
     }
 

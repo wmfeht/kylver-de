@@ -9285,14 +9285,9 @@ fn evaluate_drm_multi_plane_scanout(
         if !or_win.alive() || !override_redirect_belongs_to_output(state, or_win, output_id) {
             continue;
         }
-        let geo = or_win.geometry();
-        if geo.size.w > 0 && geo.size.h > 0 {
-            let local_rect = Rect::new(
-                geo.loc.x as f32 - origin_x,
-                geo.loc.y as f32 - origin_y,
-                geo.size.w as f32,
-                geo.size.h as f32,
-            );
+        let geo = state.x11_surface_logical_rect(or_win);
+        if geo.width > 0.0 && geo.height > 0.0 {
+            let local_rect = Rect::new(geo.x - origin_x, geo.y - origin_y, geo.width, geo.height);
             blockers.push(OverlayBlocker {
                 kind: OverlayBlockerKind::ShellPanel,
                 rect: logical_to_physical_scanout_rect(local_rect, caps),
