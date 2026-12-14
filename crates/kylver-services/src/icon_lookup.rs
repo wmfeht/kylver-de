@@ -18,7 +18,7 @@ pub const MAX_RASTER_ICON_DIMENSION: u32 = 2048;
 /// [`load_raster_icon`].
 pub const MAX_RASTER_ICON_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 
-const ICON_EXTENSIONS: &[&str] = &["svg", "png", "xpm"];
+const ICON_EXTENSIONS: &[&str] = &["svg", "svgz", "png", "ico"];
 
 const THEME_SUBDIRS: &[&str] = &[
     "scalable/status",
@@ -74,6 +74,9 @@ const THEME_SUBDIRS: &[&str] = &[
     "panel/16",
     "symbolic/status",
     "symbolic/apps",
+    "symbolic/panel",
+    "symbolic/actions",
+    "symbolic/devices",
     "status",
     "apps",
     "panel",
@@ -146,12 +149,15 @@ pub fn is_symbolic_icon(name_or_path: &str) -> bool {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(trimmed);
-    let without_ext = stem
-        .strip_suffix(".svg")
-        .or_else(|| stem.strip_suffix(".png"))
-        .or_else(|| stem.strip_suffix(".symbolic.png"))
-        .unwrap_or(stem);
-    stem.ends_with(".symbolic.png")
+    let lower = stem.to_ascii_lowercase();
+    let without_ext = lower
+        .strip_suffix(".symbolic.png")
+        .or_else(|| lower.strip_suffix(".svgz"))
+        .or_else(|| lower.strip_suffix(".svg"))
+        .or_else(|| lower.strip_suffix(".png"))
+        .or_else(|| lower.strip_suffix(".ico"))
+        .unwrap_or(&lower);
+    lower.ends_with(".symbolic.png")
         || without_ext.ends_with("-symbolic")
         || without_ext.ends_with("-symbolic-rtl")
         || without_ext.ends_with("-symbolic-ltr")
@@ -416,12 +422,32 @@ pub(crate) fn parse_icon_file_uri(raw: &str) -> Option<PathBuf> {
     Some(PathBuf::from(decoded))
 }
 
+fn is_nonempty_icon_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
 fn has_known_icon_extension(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".svg")
+        || lower.ends_with(".svgz")
         || lower.ends_with(".png")
-        || lower.ends_with(".xpm")
         || lower.ends_with(".ico")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".bmp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".xpm")
+}
+
+fn is_supported_icon_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return true;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "svg" | "svgz" | "png" | "ico" | "webp" | "jpg" | "jpeg" | "bmp" | "gif"
+    )
 }
 
 fn find_icon_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -430,13 +456,13 @@ fn find_icon_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
     }
     if has_known_icon_extension(name) {
         let exact = dir.join(name);
-        if exact.is_file() {
+        if is_supported_icon_extension(&exact) && is_nonempty_icon_file(&exact) {
             return Some(exact);
         }
         let rel = Path::new(name);
         for ext in ICON_EXTENSIONS {
             let candidate = dir.join(rel.with_extension(ext));
-            if candidate.is_file() {
+            if is_nonempty_icon_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -445,12 +471,12 @@ fn find_icon_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
 
     for ext in ICON_EXTENSIONS {
         let candidate = dir.join(format!("{name}.{ext}"));
-        if candidate.is_file() {
+        if is_nonempty_icon_file(&candidate) {
             return Some(candidate);
         }
     }
     let exact = dir.join(name);
-    if exact.is_file() {
+    if is_supported_icon_extension(&exact) && is_nonempty_icon_file(&exact) {
         return Some(exact);
     }
     None
@@ -472,16 +498,23 @@ fn find_icon_in_theme_root(theme_root: &Path, name: &str) -> Option<PathBuf> {
 }
 
 fn resolve_direct_icon_path(path: &Path) -> Option<PathBuf> {
-    if path.is_file() {
+    if is_supported_icon_extension(path) && is_nonempty_icon_file(path) {
         return Some(path.to_path_buf());
     }
-    if path.extension().is_none()
-        && let Some(raw) = path.to_str()
-    {
-        for ext in ICON_EXTENSIONS {
-            let candidate = PathBuf::from(format!("{raw}.{ext}"));
-            if candidate.is_file() {
-                return Some(candidate);
+    if let Some(raw) = path.to_str() {
+        if has_known_icon_extension(raw) {
+            for ext in ICON_EXTENSIONS {
+                let candidate = path.with_extension(ext);
+                if is_nonempty_icon_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        } else {
+            for ext in ICON_EXTENSIONS {
+                let candidate = PathBuf::from(format!("{raw}.{ext}"));
+                if is_nonempty_icon_file(&candidate) {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -517,8 +550,14 @@ pub fn resolve_xdg_icon_with_themes(
     let mut all_roots = Vec::new();
     let app_theme_root = icon_theme_path
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .and_then(|s| {
+            if has_file_uri_prefix(s) {
+                parse_icon_file_uri(s)
+            } else {
+                Some(PathBuf::from(s))
+            }
+        });
     if let Some(ref p) = app_theme_root {
         all_roots.push(p.clone());
     }

@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::f32::consts::TAU;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use image::imageops::FilterType;
 use kylver_kit::fonts::active_nerd_font_family;
@@ -315,14 +316,34 @@ struct ImageCacheKey {
     decode_h: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+#[derive(Clone, Debug)]
+struct PoolEntry {
+    status: ScaledImageStatus,
+    stamp: Option<FileStamp>,
+    synthetic: bool,
+}
+
 struct ImagePoolInner {
     capacity: usize,
-    entries: HashMap<ImageCacheKey, ScaledImageStatus>,
+    entries: HashMap<ImageCacheKey, PoolEntry>,
     order: VecDeque<ImageCacheKey>,
 }
 
-/// Bounded LRU image cache decoding local raster assets on demand and downscaling them to the
-/// requested logical decode dimensions.
+/// Bounded LRU image cache decoding local raster (PNG, JPEG, WebP, BMP, GIF, ICO) and vector
+/// (SVG, SVGZ) assets on demand, scaling them to the requested logical decode dimensions and
+/// automatically invalidating entries when the underlying file changes on disk.
 pub struct ScaledImagePool {
     inner: Mutex<ImagePoolInner>,
 }
@@ -397,10 +418,22 @@ impl ScaledImagePool {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.insert(key, ScaledImageStatus::Ready(data));
+        inner.insert(
+            key,
+            PoolEntry {
+                status: ScaledImageStatus::Ready(data),
+                stamp: None,
+                synthetic: true,
+            },
+        );
     }
 
-    /// Looks up or synchronously decodes and caches a local raster image path.
+    /// Looks up or synchronously decodes and caches a local raster or SVG/SVGZ image path.
+    ///
+    /// Disk-backed entries are validated against the live filesystem stamp (`len`, `mtime`, and on
+    /// Unix `ino`/`ctime`) so in-place icon updates (e.g. dynamic system tray badges) invalidate
+    /// stale pixels while unchanged files retain their exact [`Pixels`] handle with zero atlas
+    /// re-upload.
     #[must_use]
     pub fn get_or_load(
         &self,
@@ -408,10 +441,9 @@ impl ScaledImagePool {
         decode_w: Option<f32>,
         decode_h: Option<f32>,
     ) -> ScaledImageStatus {
-        let normalized_path = source.strip_prefix("file://").unwrap_or(source).trim();
-        if normalized_path.is_empty() {
+        let Some(normalized_path) = normalize_image_source_path(source) else {
             return ScaledImageStatus::Failed;
-        }
+        };
         let target_w = decode_w
             .filter(|v| v.is_finite() && *v > 0.0)
             .map_or(0, |v| (v.ceil() as u32).min(MAX_DECODE_DIMENSION));
@@ -420,7 +452,7 @@ impl ScaledImagePool {
             .map_or(0, |v| (v.ceil() as u32).min(MAX_DECODE_DIMENSION));
 
         let key = ImageCacheKey {
-            source: normalized_path.to_owned(),
+            source: normalized_path.clone(),
             decode_w: target_w,
             decode_h: target_h,
         };
@@ -430,38 +462,84 @@ impl ScaledImagePool {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(status) = inner.touch_and_get(&key) {
+            if let Some(status) = inner.touch_and_get_synthetic(&key) {
                 return status;
             }
         }
 
-        let decoded = decode_raster_file(Path::new(normalized_path), target_w, target_h)
-            .map_or(ScaledImageStatus::Failed, ScaledImageStatus::Ready);
+        let path = Path::new(&normalized_path);
+        let live_stamp = read_file_stamp(path);
+
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(status) = inner.touch_and_get_if_fresh(&key, live_stamp) {
+                return status;
+            }
+        }
+
+        let decoded = if live_stamp.is_some() {
+            decode_image_file(path, target_w, target_h)
+                .map_or(ScaledImageStatus::Failed, ScaledImageStatus::Ready)
+        } else {
+            ScaledImageStatus::Failed
+        };
 
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.insert(key, decoded.clone());
+        inner.insert(
+            key,
+            PoolEntry {
+                status: decoded.clone(),
+                stamp: live_stamp,
+                synthetic: false,
+            },
+        );
         decoded
     }
 }
 
 impl ImagePoolInner {
-    fn touch_and_get(&mut self, key: &ImageCacheKey) -> Option<ScaledImageStatus> {
-        let status = self.entries.get(key)?.clone();
+    fn touch(&mut self, key: &ImageCacheKey) {
         if let Some(pos) = self.order.iter().position(|k| k == key) {
             let _ = self.order.remove(pos);
         }
         self.order.push_back(key.clone());
+    }
+
+    fn touch_and_get_synthetic(&mut self, key: &ImageCacheKey) -> Option<ScaledImageStatus> {
+        let entry = self.entries.get(key)?;
+        if !entry.synthetic {
+            return None;
+        }
+        let status = entry.status.clone();
+        self.touch(key);
         Some(status)
     }
 
-    fn insert(&mut self, key: ImageCacheKey, status: ScaledImageStatus) {
+    fn touch_and_get_if_fresh(
+        &mut self,
+        key: &ImageCacheKey,
+        live_stamp: Option<FileStamp>,
+    ) -> Option<ScaledImageStatus> {
+        let entry = self.entries.get(key)?;
+        if entry.synthetic || entry.stamp != live_stamp {
+            return None;
+        }
+        let status = entry.status.clone();
+        self.touch(key);
+        Some(status)
+    }
+
+    fn insert(&mut self, key: ImageCacheKey, entry: PoolEntry) {
         if let Some(pos) = self.order.iter().position(|k| k == &key) {
             let _ = self.order.remove(pos);
         }
-        self.entries.insert(key.clone(), status);
+        self.entries.insert(key.clone(), entry);
         self.order.push_back(key);
         while self.entries.len() > self.capacity {
             if let Some(oldest) = self.order.pop_front() {
@@ -473,31 +551,167 @@ impl ImagePoolInner {
     }
 }
 
-fn decode_raster_file(path: &Path, target_w: u32, target_h: u32) -> Option<CachedPixels> {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(err) => {
-            tracing::debug!(path = %path.display(), error = %err, "raster image stat failed");
-            return None;
-        }
-    };
-    if !meta.is_file() || meta.len() > MAX_IMAGE_FILE_BYTES {
-        tracing::warn!(
-            path = %path.display(),
-            bytes = meta.len(),
-            max_bytes = MAX_IMAGE_FILE_BYTES,
-            "skipping raster image outside size limits"
-        );
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
         return None;
     }
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(decoded) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(decoded);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn normalize_image_source_path(source: &str) -> Option<String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let is_file_uri = trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"));
+    if is_file_uri {
+        let rest = &trimmed[7..];
+        let path_part = if let Some(after_host) = rest.strip_prefix("localhost/") {
+            format!("/{after_host}")
+        } else {
+            rest.to_owned()
+        };
+        let decoded = percent_decode_uri_path(&path_part);
+        if decoded.trim().is_empty() || decoded.contains('\0') {
+            return None;
+        }
+        return Some(decoded);
+    }
+    Some(trimmed.to_owned())
+}
+
+fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
+}
+
+fn looks_like_svg_bytes(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return true;
+    }
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let trimmed = trimmed
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |idx| &trimmed[idx..]);
+    let starts_ci = |prefix: &[u8]| {
+        trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    starts_ci(b"<svg") || starts_ci(b"<?xml") || starts_ci(b"<!doctype") || starts_ci(b"<!--")
+}
+
+fn decode_svg_bytes(
+    path: &Path,
+    bytes: &[u8],
+    target_w: u32,
+    target_h: u32,
+) -> Option<CachedPixels> {
+    let max_w = if target_w > 0 {
+        target_w.min(MAX_DECODE_DIMENSION)
+    } else {
+        MAX_DECODE_DIMENSION
+    };
+    let max_h = if target_h > 0 {
+        target_h.min(MAX_DECODE_DIMENSION)
+    } else {
+        MAX_DECODE_DIMENSION
+    };
+    let requested_px = if target_w > 0 || target_h > 0 {
+        target_w.max(target_h).min(MAX_DECODE_DIMENSION)
+    } else {
+        0
+    };
+    let (mut w, mut h, mut rgba) = match rune::image::svg_rgba(bytes, requested_px) {
+        Ok(out) => out,
         Err(err) => {
-            tracing::warn!(path = %path.display(), error = %err, "failed to read raster image");
+            tracing::warn!(path = %path.display(), error = %err, "failed to rasterize SVG image");
             return None;
         }
     };
-    let mut reader = match image::ImageReader::new(std::io::Cursor::new(&bytes))
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if w > max_w || h > max_h {
+        let scale = (f64::from(max_w) / f64::from(w)).min(f64::from(max_h) / f64::from(h));
+        let fit_px = ((f64::from(w.max(h)) * scale).floor() as u32).clamp(1, max_w.max(max_h));
+        let (rw, rh, rrgba) = match rune::image::svg_rgba(bytes, fit_px) {
+            Ok(out) => out,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to re-rasterize fitted SVG image"
+                );
+                return None;
+            }
+        };
+        w = rw;
+        h = rh;
+        rgba = rrgba;
+    }
+    let expected_len = usize::try_from(w)
+        .ok()?
+        .checked_mul(usize::try_from(h).ok()?)?
+        .checked_mul(4)?;
+    if w == 0 || h == 0 || rgba.len() != expected_len {
+        return None;
+    }
+    Some(CachedPixels::new(w, h, Arc::from(rgba)))
+}
+
+fn decode_raster_bytes(
+    path: &Path,
+    bytes: &[u8],
+    target_w: u32,
+    target_h: u32,
+) -> Option<CachedPixels> {
+    let mut reader = match image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
     {
         Ok(r) => r,
@@ -514,7 +728,7 @@ fn decode_raster_file(path: &Path, target_w: u32, target_h: u32) -> Option<Cache
     let dyn_img = match reader.decode() {
         Ok(img) => img,
         Err(err) => {
-            tracing::warn!(path = %path.display(), error = %err, "failed to decode raster image");
+            tracing::debug!(path = %path.display(), error = %err, "failed to decode raster image");
             return None;
         }
     };
@@ -540,6 +754,42 @@ fn decode_raster_file(path: &Path, target_w: u32, target_h: u32) -> Option<Cache
     let rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
     Some(CachedPixels::new(w, h, Arc::from(rgba.into_raw())))
+}
+
+fn decode_image_file(path: &Path, target_w: u32, target_h: u32) -> Option<CachedPixels> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            tracing::debug!(path = %path.display(), error = %err, "image stat failed");
+            return None;
+        }
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_FILE_BYTES {
+        tracing::warn!(
+            path = %path.display(),
+            bytes = meta.len(),
+            max_bytes = MAX_IMAGE_FILE_BYTES,
+            "skipping image outside size limits"
+        );
+        return None;
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "failed to read image file");
+            return None;
+        }
+    };
+    if is_svg_path(path) {
+        return decode_svg_bytes(path, &bytes, target_w, target_h);
+    }
+    if let Some(raster) = decode_raster_bytes(path, &bytes, target_w, target_h) {
+        return Some(raster);
+    }
+    if looks_like_svg_bytes(&bytes) {
+        return decode_svg_bytes(path, &bytes, target_w, target_h);
+    }
+    None
 }
 
 /// Creates a shared bounded [`ScaledImagePool`] with `capacity`.
@@ -1623,6 +1873,20 @@ fn render_image_node<S: LuauHostTarget>(
             img_el = img_el.clip_rounded(r);
         }
         return apply_props::<S>(img_el, props, ctx, path);
+    }
+
+    if placeholder_bg.is_none() && w <= 32.0 && h <= 32.0 && fit == ImageFit::Contain {
+        let tint = props
+            .style
+            .color
+            .as_deref()
+            .map_or(look.text_muted, |tok| resolve_color(tok, look));
+        let fallback_icon = el().size(w, h).center().child(icon_el(
+            IconName::Info,
+            (w.min(h) * 0.85).max(10.0),
+            tint,
+        ));
+        return apply_props::<S>(fallback_icon, props, ctx, path);
     }
 
     let fallback_bg = placeholder_bg
@@ -4976,5 +5240,299 @@ mod tests {
         assert_eq!(cache.get("mounted-a"), Some(rect(10.0)));
         assert_eq!(cache.get("mounted-c"), Some(rect(70.0)));
         assert_eq!(cache.get("new-d"), Some(rect(100.0)));
+    }
+
+    fn gzip_stored_bytes(payload: &[u8]) -> Vec<u8> {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in payload {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        crc = !crc;
+        let len = u16::try_from(payload.len()).expect("test payload fits single stored block");
+        let mut out = Vec::with_capacity(10 + 5 + payload.len() + 8);
+        // RFC 1952 gzip header (ID1, ID2, CM=8, FLG=0, MTIME=0, XFL=0, OS=255).
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+        // Single final stored DEFLATE block.
+        out.push(0x01);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(payload);
+        // CRC32 + ISIZE trailer.
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn scaled_image_pool_decodes_svg_svgz_ico_and_invalidates_on_file_update() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let pool = ScaledImagePool::new(8);
+
+        // 1. Standard third-party .svg icon decodes to non-empty colored RGBA8 pixels.
+        let svg_path = tmp.path().join("discord.svg");
+        let blue_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#3366ff"/></svg>"##;
+        std::fs::write(&svg_path, blue_svg).expect("write svg");
+        let svg_str = svg_path.to_string_lossy().into_owned();
+        let first_px = match pool.get_or_load(&svg_str, Some(36.0), Some(36.0)) {
+            ScaledImageStatus::Ready(px) => px,
+            ScaledImageStatus::Failed => panic!("expected .svg icon to decode cleanly"),
+        };
+        assert_eq!((first_px.width, first_px.height), (36, 36));
+        let center_idx = ((18 * first_px.width + 18) * 4) as usize;
+        assert_eq!(
+            &first_px.rgba[center_idx..center_idx + 4],
+            &[0x33, 0x66, 0xff, 0xff],
+            "rasterized SVG center pixel must match fill color"
+        );
+
+        // Repeated lookup without disk changes must reuse the exact same Arc buffer / Pixels handle.
+        let cached_px = match pool.get_or_load(&svg_str, Some(36.0), Some(36.0)) {
+            ScaledImageStatus::Ready(px) => px,
+            ScaledImageStatus::Failed => panic!("expected cached .svg hit"),
+        };
+        assert!(
+            Arc::ptr_eq(&first_px.rgba, &cached_px.rgba),
+            "unchanged file must reuse the exact cached RGBA allocation"
+        );
+
+        // 2. Dynamic in-place update of the same path (e.g. unread badge) must invalidate cache.
+        let red_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#ee2233"/><circle cx="20" cy="4" r="3" fill="#ffffff"/></svg>"##;
+        std::fs::write(&svg_path, red_svg).expect("overwrite svg");
+        let updated_px = match pool.get_or_load(&svg_str, Some(36.0), Some(36.0)) {
+            ScaledImageStatus::Ready(px) => px,
+            ScaledImageStatus::Failed => panic!("expected updated .svg to reload cleanly"),
+        };
+        assert!(
+            !Arc::ptr_eq(&first_px.rgba, &updated_px.rgba),
+            "modified file must decode fresh pixels instead of returning stale cache"
+        );
+        assert_eq!(
+            &updated_px.rgba[center_idx..center_idx + 4],
+            &[0xee, 0x22, 0x33, 0xff],
+            "reloaded SVG must reflect updated fill color"
+        );
+
+        // 3. Gzipped .svgz icon decodes cleanly via Rune's sandboxed SVGZ path.
+        let svgz_path = tmp.path().join("breeze-tray.svgz");
+        let green_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 16"><rect width="32" height="16" fill="#22aa44"/></svg>"##;
+        std::fs::write(&svgz_path, gzip_stored_bytes(green_svg)).expect("write svgz");
+        match pool.get_or_load(&svgz_path.to_string_lossy(), Some(40.0), Some(16.0)) {
+            ScaledImageStatus::Ready(px) => {
+                assert!(px.width <= 40 && px.height <= 16);
+                let mid = (((px.height / 2) * px.width + (px.width / 2)) * 4) as usize;
+                assert_eq!(&px.rgba[mid..mid + 4], &[0x22, 0xaa, 0x44, 0xff]);
+            }
+            ScaledImageStatus::Failed => panic!("expected .svgz icon to decode cleanly"),
+        }
+
+        // 4. .ico file decodes cleanly via enabled image::ico feature.
+        let ico_path = tmp.path().join("wine-app.ico");
+        let ico_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([0xAA, 0x55, 0x11, 0xFF]));
+        ico_img
+            .save_with_format(&ico_path, image::ImageFormat::Ico)
+            .expect("save ico");
+        match pool.get_or_load(&ico_path.to_string_lossy(), Some(32.0), Some(32.0)) {
+            ScaledImageStatus::Ready(px) => {
+                assert_eq!((px.width, px.height), (16, 16));
+                assert_eq!(&px.rgba[0..4], &[0xAA, 0x55, 0x11, 0xFF]);
+            }
+            ScaledImageStatus::Failed => panic!("expected .ico icon to decode cleanly"),
+        }
+
+        // 5. Missing file initially caches Failed, then loads immediately once created.
+        let delayed_path = tmp.path().join("delayed.png");
+        let delayed_str = delayed_path.to_string_lossy().into_owned();
+        assert!(matches!(
+            pool.get_or_load(&delayed_str, Some(32.0), Some(32.0)),
+            ScaledImageStatus::Failed
+        ));
+        let delayed_img = image::RgbaImage::from_pixel(8, 8, image::Rgba([0x10, 0x90, 0xE0, 0xFF]));
+        delayed_img.save(&delayed_path).expect("create delayed png");
+        match pool.get_or_load(&delayed_str, Some(32.0), Some(32.0)) {
+            ScaledImageStatus::Ready(px) => {
+                assert_eq!((px.width, px.height), (8, 8));
+                assert_eq!(&px.rgba[0..4], &[0x10, 0x90, 0xE0, 0xFF]);
+            }
+            ScaledImageStatus::Failed => panic!("newly created file must invalidate Failed entry"),
+        }
+
+        // 6. Malformed SVG fails gracefully without panicking.
+        let bad_svg = tmp.path().join("broken.svg");
+        std::fs::write(&bad_svg, b"<svg><unclosed").expect("write broken svg");
+        assert!(matches!(
+            pool.get_or_load(&bad_svg.to_string_lossy(), Some(32.0), Some(32.0)),
+            ScaledImageStatus::Failed
+        ));
+    }
+
+    #[test]
+    fn cpu_panel_runtime_renders_svg_and_pixmap_tray_icons_into_image_atlas() {
+        use kylver_protocol::shm_ring::{ImageAtlasDelta, ShmRingReader};
+        use kylver_services::tray::cache_pixmap_png;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let svg_path = tmp.path().join("third-party-app.svg");
+        std::fs::write(
+            &svg_path,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#2288ee"/></svg>"##,
+        )
+        .expect("write svg");
+
+        // Synthesize an SNI IconPixmap cached PNG with opaque magenta ARGB32 (A=FF, R=E0, G=30, B=C0).
+        let argb: Vec<u8> = [0xFFu8, 0xE0, 0x30, 0xC0].repeat(16 * 16);
+        let pixmap_png = cache_pixmap_png(tmp.path(), 16, 16, &argb).expect("cache SNI pixmap PNG");
+
+        struct TrayRenderState {
+            pool: Arc<ScaledImagePool>,
+            svg_source: String,
+            pixmap_source: String,
+            tick: u32,
+        }
+
+        impl LuauHostTarget for TrayRenderState {
+            fn emit_shell_action(&mut self, _action: ShellAction) {}
+        }
+
+        fn render_tray_state(s: &TrayRenderState, _cx: &mut rune::Cx<TrayRenderState>) -> El {
+            let look = KylverLook::default();
+            let ctx = RenderViewCtx::panel(&look, "kylver.tray", Arc::new(NoopActionSink))
+                .with_image_pool(Arc::clone(&s.pool));
+            let tree = ViewNode::Row {
+                props: NodeProps {
+                    style: NodeStyle {
+                        gap: Some(4.0),
+                        align: Some(Align::Center),
+                        ..NodeStyle::default()
+                    },
+                    ..NodeProps::default()
+                },
+                children: vec![
+                    ViewNode::Image {
+                        props: NodeProps::default(),
+                        source: s.svg_source.clone(),
+                        width: Some(18.0),
+                        height: Some(18.0),
+                        symbolic_tint: false,
+                        fit: ImageFit::Contain,
+                        decode_width: None,
+                        decode_height: None,
+                        placeholder_bg: None,
+                        anchor: None,
+                    },
+                    ViewNode::Image {
+                        props: NodeProps::default(),
+                        source: s.pixmap_source.clone(),
+                        width: Some(18.0),
+                        height: Some(18.0),
+                        symbolic_tint: false,
+                        fit: ImageFit::Contain,
+                        decode_width: None,
+                        decode_height: None,
+                        placeholder_bg: None,
+                        anchor: None,
+                    },
+                ],
+            };
+            render_view_node_for::<TrayRenderState>(&tree, &ctx)
+        }
+
+        let state = TrayRenderState {
+            pool: create_image_cache(8),
+            svg_source: svg_path.to_string_lossy().into_owned(),
+            pixmap_source: pixmap_png.to_string_lossy().into_owned(),
+            tick: 0,
+        };
+
+        let mut rt =
+            CpuPanelRuntime::new("tray-svg-e2e", state, render_tray_state, (120.0, 32.0), 1.0)
+                .expect("create tray runtime");
+
+        let meta1 = rt
+            .step_frame(0.0, Default::default())
+            .expect("step 1")
+            .expect("commit 1");
+        assert!(
+            rt.ring_layout().image_region_bytes() > 0,
+            "SVG + IconPixmap tray icons must emit KIND_IMAGE and upgrade ring to v2 image atlas"
+        );
+
+        let reader = ShmRingReader::from_fd(
+            rt.try_clone_ring_fd().expect("clone ring fd"),
+            rt.ring_layout().total_byte_size(),
+        )
+        .expect("open v2 shm reader");
+        let delta1 = reader
+            .read_slot_image_delta(meta1.slot_idx as usize)
+            .expect("read delta 1")
+            .expect("image delta present");
+        assert!(
+            !delta1.updates.is_empty(),
+            "first frame must upload rasterized SVG and IconPixmap pixels to ImageAtlas"
+        );
+        // Verify the uploaded atlas RGBA bytes contain both the SVG blue (#2288ee) and
+        // IconPixmap magenta (#e030c0) pixels — proving real icons rendered instead of placeholders.
+        let has_pixel = |delta: &ImageAtlasDelta, target: [u8; 4]| {
+            delta.updates.iter().any(|u| {
+                u.rgba.as_chunks::<4>().0.iter().any(|px| {
+                    px[0].abs_diff(target[0]) <= 2
+                        && px[1].abs_diff(target[1]) <= 2
+                        && px[2].abs_diff(target[2]) <= 2
+                        && px[3] >= 250
+                })
+            })
+        };
+        assert!(
+            has_pixel(&delta1, [0x22, 0x88, 0xee, 0xff]),
+            "ImageAtlas must contain rasterized SVG blue pixels"
+        );
+        assert!(
+            has_pixel(&delta1, [0xe0, 0x30, 0xc0, 0xff]),
+            "ImageAtlas must contain SNI IconPixmap magenta pixels"
+        );
+
+        // Steady frame with unchanged files must emit zero dirty image atlas updates.
+        rt.update_state(|s, _tx| {
+            s.tick += 1;
+            true
+        });
+        let meta2 = rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("step 2")
+            .expect("commit 2");
+        let delta2 = reader
+            .read_slot_image_delta(meta2.slot_idx as usize)
+            .expect("read delta 2")
+            .expect("header present");
+        assert!(
+            delta2.updates.is_empty(),
+            "unchanged SVG/PNG tray icons must not churn ImageAtlas"
+        );
+
+        // Overwriting the SVG file on disk (e.g. dynamic unread badge) must upload new pixels.
+        std::fs::write(
+            &svg_path,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#11dd55"/><circle cx="18" cy="6" r="4" fill="#ff3322"/></svg>"##,
+        )
+        .expect("overwrite svg with green badge");
+        rt.update_state(|s, _tx| {
+            s.tick += 1;
+            true
+        });
+        let meta3 = rt
+            .step_frame(2.0 / 60.0, Default::default())
+            .expect("step 3")
+            .expect("commit 3");
+        let delta3 = reader
+            .read_slot_image_delta(meta3.slot_idx as usize)
+            .expect("read delta 3")
+            .expect("header present");
+        assert!(
+            has_pixel(&delta3, [0x11, 0xdd, 0x55, 0xff]),
+            "overwritten SVG tray icon must upload updated green pixels to ImageAtlas"
+        );
     }
 }
