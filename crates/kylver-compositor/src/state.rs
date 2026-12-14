@@ -66,11 +66,11 @@ use smithay::{
             utils::{on_commit_buffer_handler, with_renderer_surface_state},
         },
     },
-    delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_dmabuf,
-    delegate_drm_syncobj, delegate_foreign_toplevel_list, delegate_fractional_scale,
-    delegate_idle_inhibit, delegate_output, delegate_pointer_constraints,
-    delegate_pointer_gestures, delegate_presentation, delegate_relative_pointer, delegate_seat,
-    delegate_shm, delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
+    delegate_content_type, delegate_cursor_shape, delegate_dmabuf, delegate_drm_syncobj,
+    delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
+    delegate_output, delegate_pointer_constraints, delegate_pointer_gestures,
+    delegate_presentation, delegate_relative_pointer, delegate_seat, delegate_shm,
+    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
     delegate_xdg_decoration, delegate_xdg_dialog, delegate_xdg_shell, delegate_xdg_system_bell,
     delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
     desktop::{
@@ -128,8 +128,17 @@ use smithay::{
             backend::{ClientData, ClientId, DisconnectReason, ObjectId},
             delegate_dispatch, delegate_global_dispatch,
             protocol::{
-                wl_buffer, wl_data_device_manager::DndAction, wl_data_source::WlDataSource,
-                wl_output, wl_seat, wl_surface::WlSurface,
+                wl_buffer,
+                wl_callback::WlCallback,
+                wl_compositor::WlCompositor,
+                wl_data_device_manager::DndAction,
+                wl_data_source::WlDataSource,
+                wl_output,
+                wl_region::{self, WlRegion},
+                wl_seat,
+                wl_subcompositor::WlSubcompositor,
+                wl_subsurface::WlSubsurface,
+                wl_surface::WlSurface,
             },
         },
     },
@@ -138,8 +147,9 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-            SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, add_blocker,
-            add_pre_commit_hook, get_parent, get_role, with_states, with_surface_tree_downward,
+            RegionUserData, SubsurfaceCachedState, SubsurfaceUserData, SurfaceAttributes,
+            SurfaceData, SurfaceUserData, TraversalAction, add_blocker, add_pre_commit_hook,
+            get_parent, get_role, with_states, with_surface_tree_downward,
         },
         content_type::{ContentTypeState, ContentTypeSurfaceCachedState},
         cursor_shape::CursorShapeManagerState,
@@ -234,6 +244,7 @@ use crate::{
         surface_has_unsignaled_acquire_point,
     },
     theme_watch::ThemeWatcher,
+    virtual_keyboard::VirtualKeyboardRegistry,
     xkb_state::XkbRuntimeState,
     xwayland::{ManagedWindow, XWaylandScaleMode, XWaylandSelectionBridge},
 };
@@ -1031,6 +1042,8 @@ pub struct KylverState {
     /// Server-side Wayland IME stack state (`zwp_text_input_v3`, `zwp_input_method_v2`,
     /// `zwp_virtual_keyboard_manager_v1`) and tracked candidate popups.
     pub ime: ImeState,
+    /// Per-instance `zwp_virtual_keyboard_v1` keymaps, held keys, and modifier contributions.
+    pub virtual_keyboards: VirtualKeyboardRegistry,
     /// Optional connector name captured from `kylver_shell_manager_v1.set_dpms` while dispatching
     /// `Action::SetDpms`.
     pending_dpms_target_output: Option<String>,
@@ -1685,6 +1698,7 @@ impl KylverState {
             idle_tracker,
             session_lock,
             ime,
+            virtual_keyboards: VirtualKeyboardRegistry::new(),
             pending_dpms_target_output: None,
             pending_dpms_apply: None,
             last_broadcast_lock_state: (false, false),
@@ -9913,6 +9927,20 @@ impl KylverState {
         fired_any
     }
 
+    /// Disarms any active compositor key-repeat chord whose required modifier is no longer active.
+    pub(crate) fn disarm_key_repeat_for_modifiers(&mut self) {
+        if let Some(ref repeat) = self.active_key_repeat {
+            let mods = self.keyboard.modifier_state();
+            let req = repeat.chord.modifiers;
+            if (req.mod_key && !mods.logo && !mods.alt)
+                || (req.shift && !mods.shift)
+                || (req.ctrl && !mods.ctrl)
+            {
+                self.active_key_repeat = None;
+            }
+        }
+    }
+
     /// Processes a raw XKB keycode press or release through held-key tracking, the Wayland IME
     /// grab arbitration layer, VT switcher, overview keyboard interceptor, and Luau workflow
     /// keybind registry.
@@ -9929,7 +9957,13 @@ impl KylverState {
         time: u32,
         now: Instant,
     ) {
-        let is_repeat = key_state == KeyState::Pressed
+        let is_virtual = self.ime.is_virtual_keyboard_dispatching();
+        if !is_virtual && self.virtual_keyboards.has_active_virtual_keymap() {
+            let _ = crate::virtual_keyboard::restore_physical_keymap_if_virtual_active(self);
+        }
+
+        let is_repeat = !is_virtual
+            && key_state == KeyState::Pressed
             && self.xkb_runtime.pressed_keycodes().contains(&keycode);
         match key_state {
             KeyState::Released => {
@@ -9946,7 +9980,9 @@ impl KylverState {
             }
             KeyState::Pressed => {}
         }
-        self.xkb_runtime.record_key_transition(keycode, key_state);
+        if !is_virtual {
+            self.xkb_runtime.record_key_transition(keycode, key_state);
+        }
         if self.core.is_locked() {
             let _ = self.poll_session_lock();
             self.sync_lock_keyboard_focus();
@@ -10133,22 +10169,22 @@ impl KylverState {
 
         // If a modifier required by an armed key-repeat chord was released (e.g. releasing `Mod`
         // while holding `H` during `Mod+Shift+H` resize), disarm the repeat immediately.
-        if key_state == KeyState::Released
-            && let Some(ref repeat) = self.active_key_repeat
-        {
-            let mods = self.keyboard.modifier_state();
-            let req = repeat.chord.modifiers;
-            if (req.mod_key && !mods.logo && !mods.alt)
-                || (req.shift && !mods.shift)
-                || (req.ctrl && !mods.ctrl)
-            {
-                self.active_key_repeat = None;
-            }
+        if key_state == KeyState::Released {
+            self.disarm_key_repeat_for_modifiers();
         }
 
         // Keep cached XKB layout and locked modifier flags (`Caps Lock`, `Num Lock`) in sync so
         // `kylver.osd` and `kylver-shell` immediately receive `compositor.changed`.
         let mod_state = self.keyboard.modifier_state();
+        if !is_virtual {
+            let xkb_runtime = &self.xkb_runtime;
+            self.virtual_keyboards
+                .sync_physical_mods_after_physical_key(
+                    mod_state,
+                    xkb_runtime.pressed_keycodes(),
+                    || xkb_runtime.compile_physical_keymap(),
+                );
+        }
         let next_locks = KeyboardLockState {
             caps_lock: mod_state.caps_lock,
             num_lock: mod_state.num_lock,
@@ -10157,9 +10193,11 @@ impl KylverState {
         if locks_changed {
             self.keyboard_locks = next_locks;
         }
-        let active_group = Layout(mod_state.serialized.layout_effective);
-        if self.xkb_runtime.sync_active_layout_from_xkb(active_group) || locks_changed {
-            self.push_shell_state_snapshot();
+        if !self.virtual_keyboards.has_active_virtual_keymap() {
+            let active_group = Layout(mod_state.serialized.layout_effective);
+            if self.xkb_runtime.sync_active_layout_from_xkb(active_group) || locks_changed {
+                self.push_shell_state_snapshot();
+            }
         }
 
         // If a suppressed modifier key release changed XKB modifier state (for example, releasing
@@ -13495,7 +13533,59 @@ impl PointerConstraintsHandler for KylverState {
     }
 }
 
-delegate_compositor!(KylverState);
+// Expand `delegate_compositor!(KylverState)` so `WlRegion` can drop non-positive rectangle
+// dimensions (`width <= 0 || height <= 0`) before Smithay 0.7.0's `Size::from` debug_assert
+// panics on negative client regions (e.g. LibreOffice sending `(-1, -1)`).
+delegate_global_dispatch!(KylverState: [
+    WlCompositor: ()
+] => CompositorState);
+delegate_global_dispatch!(KylverState: [
+    WlSubcompositor: ()
+] => CompositorState);
+delegate_dispatch!(KylverState: [
+    WlCompositor: ()
+] => CompositorState);
+delegate_dispatch!(KylverState: [
+    WlSurface: SurfaceUserData
+] => CompositorState);
+delegate_dispatch!(KylverState: [
+    WlCallback: ()
+] => CompositorState);
+delegate_dispatch!(KylverState: [
+    WlSubcompositor: ()
+] => CompositorState);
+delegate_dispatch!(KylverState: [
+    WlSubsurface: SubsurfaceUserData
+] => CompositorState);
+
+impl Dispatch<WlRegion, RegionUserData> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlRegion,
+        request: wl_region::Request,
+        data: &RegionUserData,
+        dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wl_region::Request::Add { width, height, .. }
+            | wl_region::Request::Subtract { width, height, .. }
+                if width <= 0 || height <= 0 =>
+            {
+                debug!(
+                    width,
+                    height, "ignoring non-positive wl_region rectangle request"
+                );
+            }
+            other => {
+                <CompositorState as Dispatch<WlRegion, RegionUserData, Self>>::request(
+                    state, client, resource, other, data, dhandle, data_init,
+                );
+            }
+        }
+    }
+}
 delegate_shm!(KylverState);
 delegate_dmabuf!(KylverState);
 delegate_drm_syncobj!(KylverState);

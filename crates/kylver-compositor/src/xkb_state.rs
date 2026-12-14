@@ -490,6 +490,9 @@ impl XkbRuntimeState {
             num_lock: state.modifiers.num_lock,
         };
         let _ = state.sync_led_state_from_keyboard();
+        state
+            .virtual_keyboards
+            .on_physical_keymap_reconfigured(state.modifiers);
 
         let slots = parse_layout_slots(&normalized.layout, &normalized.variant);
         let snapshot = build_snapshot(&normalized, &slots, &keymap_names, target_index);
@@ -509,6 +512,60 @@ impl XkbRuntimeState {
         Ok(self.snapshot.clone())
     }
 
+    /// Compiles and returns the canonical `XKB_KEYMAP_FORMAT_TEXT_V1` string and compiled
+    /// [`xkb::Keymap`] for the active physical [`KeyboardConfig`], or `None` if `xkbcommon`
+    /// cannot compile it.
+    #[must_use]
+    pub fn compile_physical_keymap(&self) -> Option<(String, xkb::Keymap)> {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let options = (!self.config.options.is_empty()).then(|| self.config.options.clone());
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            &self.config.rules,
+            &self.config.model,
+            &self.config.layout,
+            &self.config.variant,
+            options,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )?;
+        let text = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        Some((text, keymap))
+    }
+
+    /// Re-installs the configured physical XKB keymap onto `keyboard` and restores the active
+    /// physical layout group (used when restoring from a custom `zwp_virtual_keyboard_v1` keymap).
+    pub fn restore_physical_keymap(
+        &self,
+        state: &mut KylverState,
+        keyboard: &KeyboardHandle<KylverState>,
+    ) -> bool {
+        let options = (!self.config.options.is_empty()).then(|| self.config.options.clone());
+        let xkb_config = XkbConfig {
+            rules: &self.config.rules,
+            model: &self.config.model,
+            layout: &self.config.layout,
+            variant: &self.config.variant,
+            options,
+        };
+        if keyboard.set_xkb_config(state, xkb_config).is_err() {
+            return false;
+        }
+        let target_group = self.snapshot.active_index;
+        keyboard.with_xkb_state(state, |mut ctx| {
+            let count = {
+                let xkb = ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
+                u32::try_from(xkb.layouts().count()).unwrap_or(0)
+            };
+            let clamped = if target_group < count {
+                target_group
+            } else {
+                0
+            };
+            ctx.set_layout(Layout(clamped));
+        });
+        true
+    }
+
     /// Cycles the active XKB layout group by `delta` (positive or negative, including extreme
     /// values such as `i32::MIN`), wrapping cleanly around the live layout count.
     ///
@@ -521,6 +578,17 @@ impl XkbRuntimeState {
     ) -> KeyboardLayoutSnapshot {
         if state.core.is_locked() {
             state.sync_lock_keyboard_focus();
+        }
+        let allow_focus_delivery = Self::allow_focus_delivery(state, keyboard);
+        if state.virtual_keyboards.has_active_virtual_keymap() {
+            state.virtual_keyboards.clear_active_virtual_keymap();
+            if self.restore_physical_keymap(state, keyboard) {
+                crate::virtual_keyboard::reconcile_modifiers_for_physical_layout(
+                    state,
+                    self.snapshot.active_index,
+                    allow_focus_delivery,
+                );
+            }
         }
 
         let (keymap_names, next_index) = keyboard.with_xkb_state(state, |mut ctx| {
@@ -547,6 +615,18 @@ impl XkbRuntimeState {
         });
 
         state.modifiers = keyboard.modifier_state();
+        state.keyboard_locks = KeyboardLockState {
+            caps_lock: state.modifiers.caps_lock,
+            num_lock: state.modifiers.num_lock,
+        };
+        let _ = state.sync_led_state_from_keyboard();
+        if !state.virtual_keyboards.has_active_vk_modifiers() {
+            state.virtual_keyboards.set_physical_mods(state.modifiers);
+        } else {
+            state
+                .virtual_keyboards
+                .set_physical_layout_group(next_index);
+        }
         self.snapshot = build_snapshot(&self.config, &self.slots, &keymap_names, next_index);
         self.snapshot.clone()
     }
@@ -564,6 +644,17 @@ impl XkbRuntimeState {
     ) -> Result<KeyboardLayoutSnapshot, String> {
         if state.core.is_locked() {
             state.sync_lock_keyboard_focus();
+        }
+        let allow_focus_delivery = Self::allow_focus_delivery(state, keyboard);
+        if state.virtual_keyboards.has_active_virtual_keymap() {
+            state.virtual_keyboards.clear_active_virtual_keymap();
+            if self.restore_physical_keymap(state, keyboard) {
+                crate::virtual_keyboard::reconcile_modifiers_for_physical_layout(
+                    state,
+                    self.snapshot.active_index,
+                    allow_focus_delivery,
+                );
+            }
         }
 
         let result = keyboard.with_xkb_state(state, |mut ctx| {
@@ -585,6 +676,16 @@ impl XkbRuntimeState {
 
         let keymap_names = result?;
         state.modifiers = keyboard.modifier_state();
+        state.keyboard_locks = KeyboardLockState {
+            caps_lock: state.modifiers.caps_lock,
+            num_lock: state.modifiers.num_lock,
+        };
+        let _ = state.sync_led_state_from_keyboard();
+        if !state.virtual_keyboards.has_active_vk_modifiers() {
+            state.virtual_keyboards.set_physical_mods(state.modifiers);
+        } else {
+            state.virtual_keyboards.set_physical_layout_group(index);
+        }
         self.snapshot = build_snapshot(&self.config, &self.slots, &keymap_names, index);
         Ok(self.snapshot.clone())
     }
@@ -838,6 +939,7 @@ impl XkbRuntimeState {
         });
 
         state.modifiers = keyboard.modifier_state();
+        state.virtual_keyboards.set_physical_mods(state.modifiers);
         state.keyboard_locks = KeyboardLockState {
             caps_lock: state.modifiers.caps_lock,
             num_lock: state.modifiers.num_lock,

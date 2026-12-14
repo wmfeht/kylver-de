@@ -25,29 +25,25 @@ use kylver_core::OutputId;
 use smithay::{
     backend::input::{KeyState, Keycode},
     desktop::{PopupKind, PopupManager, find_popup_root_surface},
-    input::keyboard::{FilterResult, KeyboardHandle, Keysym, KeysymHandle, ModifiersState, xkb},
+    input::keyboard::{
+        FilterResult, KeyboardHandle, KeyboardTarget, Keysym, KeysymHandle, ModifiersState, xkb,
+    },
     reexports::{
         wayland_protocols::wp::text_input::zv3::server::{
             zwp_text_input_manager_v3::ZwpTextInputManagerV3,
             zwp_text_input_v3::{self, ZwpTextInputV3},
         },
-        wayland_protocols_misc::{
-            zwp_input_method_v2::server::{
-                zwp_input_method_keyboard_grab_v2::{self, ZwpInputMethodKeyboardGrabV2},
-                zwp_input_method_manager_v2::{self, ZwpInputMethodManagerV2},
-                zwp_input_method_v2::{self, ZwpInputMethodV2},
-                zwp_input_popup_surface_v2::{self, ZwpInputPopupSurfaceV2},
-            },
-            zwp_virtual_keyboard_v1::server::{
-                zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
-                zwp_virtual_keyboard_v1::{self, ZwpVirtualKeyboardV1},
-            },
+        wayland_protocols_misc::zwp_input_method_v2::server::{
+            zwp_input_method_keyboard_grab_v2::{self, ZwpInputMethodKeyboardGrabV2},
+            zwp_input_method_manager_v2::{self, ZwpInputMethodManagerV2},
+            zwp_input_method_v2::{self, ZwpInputMethodV2},
+            zwp_input_popup_surface_v2::{self, ZwpInputPopupSurfaceV2},
         },
         wayland_server::{
             Client, DataInit, Dispatch, DisplayHandle, Resource,
             backend::{ClientId, ObjectId},
             delegate_dispatch, delegate_global_dispatch,
-            protocol::wl_surface::WlSurface,
+            protocol::{wl_keyboard::KeyState as WlKeyState, wl_surface::WlSurface},
         },
     },
     utils::{Logical, Point, Rectangle, Serial, Size},
@@ -58,10 +54,8 @@ use smithay::{
             InputMethodManagerGlobalData, InputMethodManagerState, InputMethodPopupSurfaceUserData,
             InputMethodUserData, PopupSurface,
         },
+        seat::WaylandFocus,
         text_input::{TextInputManagerState, TextInputSeat, TextInputUserData},
-        virtual_keyboard::{
-            VirtualKeyboardManagerGlobalData, VirtualKeyboardManagerState, VirtualKeyboardUserData,
-        },
     },
 };
 use tracing::debug;
@@ -72,6 +66,7 @@ use crate::{
     state::{
         KylverState, resolve_committed_surface_size, vt_switch_target, window_geometry_offset,
     },
+    virtual_keyboard::VirtualKeyboardManagerState,
 };
 
 /// Logical pixel gap placed between the text caret rectangle and the IME candidate popup.
@@ -659,10 +654,37 @@ where
     }
 
     let keyboard = state.keyboard.clone();
+    let has_ime_grab = has_ime_keyboard_grab(state);
+    if !state.core.is_locked() && state.ime.is_virtual_keyboard_dispatching() && has_ime_grab {
+        let (decision, mods_changed) =
+            keyboard.input_intercept(state, keycode, key_state, compositor_filter);
+        return match decision {
+            FilterResult::Intercept(val) => ImeKeyRouting::Fallthrough(Some(val)),
+            FilterResult::Forward => {
+                if let Some(focus) = keyboard.current_focus()
+                    && let Some(surface) = focus.wl_surface()
+                    && let Some(client) = surface.client()
+                {
+                    let wl_state: WlKeyState = key_state.into();
+                    let evdev = keycode.raw().saturating_sub(8);
+                    for kbd in keyboard.client_keyboards(&client) {
+                        kbd.key(serial.into(), time, evdev, wl_state);
+                    }
+                    if mods_changed {
+                        let seat = state.seat.clone();
+                        let mods = keyboard.modifier_state();
+                        KeyboardTarget::modifiers(&focus, &seat, state, mods, serial);
+                    }
+                }
+                ImeKeyRouting::Fallthrough(None)
+            }
+        };
+    }
+
     let ime_grab_active = !state.core.is_locked()
         && !state.shell.is_capture_overlay_visible()
         && !state.ime.is_virtual_keyboard_dispatching()
-        && has_ime_keyboard_grab(state);
+        && has_ime_grab;
 
     if !ime_grab_active {
         let intercepted =
@@ -1490,50 +1512,9 @@ impl Dispatch<ZwpInputMethodV2, InputMethodUserData<Self>> for KylverState {
     }
 }
 
-delegate_global_dispatch!(KylverState: [
-    ZwpVirtualKeyboardManagerV1: VirtualKeyboardManagerGlobalData
-] => VirtualKeyboardManagerState);
-
-delegate_dispatch!(KylverState: [
-    ZwpVirtualKeyboardManagerV1: ()
-] => VirtualKeyboardManagerState);
-
-impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Self>> for KylverState {
-    fn request(
-        state: &mut Self,
-        client: &Client,
-        resource: &ZwpVirtualKeyboardV1,
-        request: zwp_virtual_keyboard_v1::Request,
-        data: &VirtualKeyboardUserData<Self>,
-        dhandle: &DisplayHandle,
-        data_init: &mut DataInit<'_, Self>,
-    ) {
-        if state.core.is_locked() && !matches!(request, zwp_virtual_keyboard_v1::Request::Destroy) {
-            debug!("dropping zwp_virtual_keyboard_v1 request while session is locked");
-            return;
-        }
-
-        let _dispatch_guard = state.ime.enter_virtual_keyboard_dispatch();
-        <VirtualKeyboardManagerState as Dispatch<
-            ZwpVirtualKeyboardV1,
-            VirtualKeyboardUserData<Self>,
-            Self,
-        >>::request(state, client, resource, request, data, dhandle, data_init);
-    }
-
-    fn destroyed(
-        state: &mut Self,
-        client: ClientId,
-        resource: &ZwpVirtualKeyboardV1,
-        data: &VirtualKeyboardUserData<Self>,
-    ) {
-        <VirtualKeyboardManagerState as Dispatch<
-            ZwpVirtualKeyboardV1,
-            VirtualKeyboardUserData<Self>,
-            Self,
-        >>::destroyed(state, client, resource, data);
-    }
-}
+// `zwp_virtual_keyboard_manager_v1` and `zwp_virtual_keyboard_v1` dispatch are implemented in
+// `crate::virtual_keyboard` so virtual-keyboard input routes through `KylverState::handle_key_event`
+// and releases held keys & modifiers cleanly on destroy.
 
 #[cfg(test)]
 mod tests {
