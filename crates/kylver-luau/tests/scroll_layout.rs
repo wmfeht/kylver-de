@@ -3427,3 +3427,445 @@ fn toggle_floating_on_scrolled_off_column_clamps_into_owning_output() {
         "floating a scrolled-off column on output 2 must land inside output 2 [1920..3840]x[36..1080], got {floated11:?}"
     );
 }
+
+#[test]
+fn focus_cycle_follows_reordered_column_order_and_ignores_swap_master() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    for id in 1..=4 {
+        add_win(&mut state, &mut reg, id);
+    }
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(1), WindowId(2), WindowId(3), WindowId(4)]
+    );
+
+    // Initial order: FocusNext from w4 cycles 1 -> 2 -> 3 -> 4.
+    let mut seq = Vec::new();
+    for _ in 0..4 {
+        let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+        seq.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        seq,
+        vec![WindowId(1), WindowId(2), WindowId(3), WindowId(4)]
+    );
+
+    // Focus w1 and move it right twice: columns become [w2, w3, w1, w4].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(2), WindowId(3), WindowId(1), WindowId(4)]
+    );
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+
+    // FocusNext from w1 must follow column order: w4 -> w2 -> w3 -> w1.
+    let mut next_seq = Vec::new();
+    for _ in 0..4 {
+        let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+        next_seq.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        next_seq,
+        vec![WindowId(4), WindowId(2), WindowId(3), WindowId(1)],
+        "FocusNext must follow on-screen column order after MoveDirection reordering"
+    );
+
+    // FocusPrev from w1 must mirror column order: w3 -> w2 -> w4 -> w1.
+    let mut prev_seq = Vec::new();
+    for _ in 0..4 {
+        let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+        prev_seq.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        prev_seq,
+        vec![WindowId(3), WindowId(2), WindowId(4), WindowId(1)],
+        "FocusPrev must mirror on-screen column order after MoveDirection reordering"
+    );
+
+    // SwapMaster in scroll moves no columns and must not desync FocusNext/FocusPrev or state.order.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(3) },
+        Some(&mut reg),
+    );
+    let order_before_swap = state.active_workspace_window_order();
+    let _ = reduce_with_layout(&mut state, Action::SwapMaster, Some(&mut reg));
+    assert_eq!(
+        state.active_workspace_window_order(),
+        order_before_swap,
+        "SwapMaster must be a no-op on scroll layout"
+    );
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(2), WindowId(3), WindowId(1), WindowId(4)]
+    );
+
+    let mut after_swap_next = Vec::new();
+    for _ in 0..4 {
+        let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+        after_swap_next.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        after_swap_next,
+        vec![WindowId(1), WindowId(4), WindowId(2), WindowId(3)],
+        "SwapMaster in scroll must not alter FocusNext cycle"
+    );
+
+    // Adding w5 while w2 is focused inserts w5 right of w2: [w2, w5, w3, w1, w4].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    add_win(&mut state, &mut reg, 5);
+    assert_eq!(state.focused_window(), Some(WindowId(5)));
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![
+            WindowId(2),
+            WindowId(5),
+            WindowId(3),
+            WindowId(1),
+            WindowId(4)
+        ]
+    );
+    let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(5)));
+    let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+}
+
+#[test]
+fn focus_cycle_walks_stacked_and_tabbed_columns_top_to_bottom() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    for id in 1..=4 {
+        add_win(&mut state, &mut reg, id);
+    }
+
+    // Focus w2, consume w3 into w2's column -> [[w1], [w2, w3], [w4]].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    cmd0(&mut state, &mut reg, "consume_window_into_column");
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(1), WindowId(2), WindowId(3), WindowId(4)]
+    );
+
+    // Move stacked column right -> [[w1], [w4], [w2, w3]].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    // Focus w3 and move it up within the stack -> [[w1], [w4], [w3, w2]].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(3) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Up),
+        Some(&mut reg),
+    );
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(1), WindowId(4), WindowId(3), WindowId(2)]
+    );
+
+    // Stacked column: FocusNext from w1 walks columns left-to-right, top-to-bottom within column.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    let mut stacked_next = Vec::new();
+    for _ in 0..4 {
+        let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+        stacked_next.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        stacked_next,
+        vec![WindowId(4), WindowId(3), WindowId(2), WindowId(1)],
+        "FocusNext must walk columns left-to-right and stacked windows top-to-bottom"
+    );
+
+    let mut stacked_prev = Vec::new();
+    for _ in 0..4 {
+        let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+        stacked_prev.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        stacked_prev,
+        vec![WindowId(2), WindowId(3), WindowId(4), WindowId(1)],
+        "FocusPrev must reverse column and stack order"
+    );
+
+    // Convert column 3 ([w3, w2]) to tabbed display with w3 active and w2 hidden.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(3) },
+        Some(&mut reg),
+    );
+    cmd0(&mut state, &mut reg, "toggle_column_tabbed_display");
+    assert!(!pose(&state, 3).hidden);
+    assert!(pose(&state, 2).hidden);
+
+    // Cycle forward across tabbed column: w4 -> w3 (visible) -> w2 (unhidden!) -> w1.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(4) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert!(!pose(&state, 3).hidden);
+    assert!(pose(&state, 2).hidden);
+
+    let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    assert!(
+        !pose(&state, 2).hidden && pose(&state, 3).hidden,
+        "FocusNext onto a background tab must activate and unhide it"
+    );
+
+    let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(1)));
+
+    // Cycle backward across tabbed column: w1 -> w2 (visible) -> w3 (unhidden!) -> w4.
+    let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(2)));
+    assert!(!pose(&state, 2).hidden && pose(&state, 3).hidden);
+
+    let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(3)));
+    assert!(
+        !pose(&state, 3).hidden && pose(&state, 2).hidden,
+        "FocusPrev onto an earlier tab must activate and unhide it"
+    );
+
+    let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(4)));
+}
+
+#[test]
+fn focus_cycle_with_mixed_tiled_floating_and_fullscreen_in_scroll() {
+    let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+    for id in 1..=5 {
+        add_win(&mut state, &mut reg, id);
+    }
+
+    // Float w4 and w5; reorder tiled columns [w1, w2, w3] -> [w2, w3, w1].
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(4) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::ToggleFloating { id: WindowId(5) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut reg),
+    );
+    assert_eq!(
+        ws_order(&state, &mut reg, 1),
+        vec![WindowId(2), WindowId(3), WindowId(1)]
+    );
+
+    // Canonical cycle order is tiled columns [w2, w3, w1] followed by floating [w4, w5].
+    let mut next_seq = Vec::new();
+    for _ in 0..5 {
+        let _ = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+        next_seq.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        next_seq,
+        vec![
+            WindowId(4),
+            WindowId(5),
+            WindowId(2),
+            WindowId(3),
+            WindowId(1)
+        ],
+        "FocusNext must cycle tiled columns in order then floating windows"
+    );
+
+    // FocusPrev from w2 wraps to last floating window (w5), then w4, then last column (w1).
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::FocusWindow { id: WindowId(2) },
+        Some(&mut reg),
+    );
+    let mut prev_seq = Vec::new();
+    for _ in 0..5 {
+        let _ = reduce_with_layout(&mut state, Action::FocusPrev, Some(&mut reg));
+        prev_seq.push(state.focused_window().expect("focused"));
+    }
+    assert_eq!(
+        prev_seq,
+        vec![
+            WindowId(5),
+            WindowId(4),
+            WindowId(1),
+            WindowId(3),
+            WindowId(2)
+        ],
+        "FocusPrev must reverse tiled + floating canonical order"
+    );
+
+    // Fullscreen on reordered w1: FocusNext moves to floating w4 (next in order) and exits fullscreen.
+    let _ = reduce_with_layout(
+        &mut state,
+        Action::SetFullscreen {
+            id: WindowId(1),
+            fullscreen: true,
+        },
+        Some(&mut reg),
+    );
+    assert!(win(&state, 1).fullscreen);
+    let fs_next_fx = reduce_with_layout(&mut state, Action::FocusNext, Some(&mut reg));
+    assert_eq!(state.focused_window(), Some(WindowId(4)));
+    assert!(
+        !win(&state, 1).fullscreen,
+        "FocusNext from fullscreen w1 to non-fullscreen w4 must exit fullscreen on w1"
+    );
+    assert!(
+        fs_next_fx.iter().any(|fx| matches!(
+            fx,
+            Effect::ConfigureWindow {
+                id,
+                fullscreen: false,
+                ..
+            } if *id == WindowId(1)
+        )),
+        "exiting fullscreen on FocusNext must emit ConfigureWindow(fullscreen=false)"
+    );
+
+    // Tiled-only reordered columns [w2, w3, w1, w4] with fullscreen: FocusNext/FocusPrev follow
+    // column order and exit fullscreen cleanly.
+    let (mut fs_state, mut fs_reg) = new_scroll_harness(1920, 1080);
+    for id in 1..=4 {
+        add_win(&mut fs_state, &mut fs_reg, id);
+    }
+    let _ = reduce_with_layout(
+        &mut fs_state,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut fs_reg),
+    );
+    let _ = reduce_with_layout(
+        &mut fs_state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut fs_reg),
+    );
+    let _ = reduce_with_layout(
+        &mut fs_state,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut fs_reg),
+    );
+    assert_eq!(
+        ws_order(&fs_state, &mut fs_reg, 1),
+        vec![WindowId(2), WindowId(3), WindowId(1), WindowId(4)]
+    );
+
+    let _ = reduce_with_layout(
+        &mut fs_state,
+        Action::SetFullscreen {
+            id: WindowId(1),
+            fullscreen: true,
+        },
+        Some(&mut fs_reg),
+    );
+    let _ = reduce_with_layout(&mut fs_state, Action::FocusNext, Some(&mut fs_reg));
+    assert_eq!(fs_state.focused_window(), Some(WindowId(4)));
+    assert!(!win(&fs_state, 1).fullscreen);
+
+    let _ = reduce_with_layout(
+        &mut fs_state,
+        Action::SetFullscreen {
+            id: WindowId(1),
+            fullscreen: true,
+        },
+        Some(&mut fs_reg),
+    );
+    let _ = reduce_with_layout(&mut fs_state, Action::FocusPrev, Some(&mut fs_reg));
+    assert_eq!(fs_state.focused_window(), Some(WindowId(3)));
+    assert!(!win(&fs_state, 1).fullscreen);
+
+    // Two fullscreen windows in reordered columns [w2, w1]: cycling keeps both fullscreen and
+    // raises the newly focused fullscreen window above the other.
+    let (mut two_fs, mut two_reg) = new_scroll_harness(1920, 1080);
+    add_win(&mut two_fs, &mut two_reg, 1);
+    add_win(&mut two_fs, &mut two_reg, 2);
+    let _ = reduce_with_layout(
+        &mut two_fs,
+        Action::FocusWindow { id: WindowId(1) },
+        Some(&mut two_reg),
+    );
+    let _ = reduce_with_layout(
+        &mut two_fs,
+        Action::MoveDirection(Direction::Right),
+        Some(&mut two_reg),
+    );
+    assert_eq!(
+        ws_order(&two_fs, &mut two_reg, 1),
+        vec![WindowId(2), WindowId(1)]
+    );
+    let _ = reduce_with_layout(
+        &mut two_fs,
+        Action::SetFullscreen {
+            id: WindowId(2),
+            fullscreen: true,
+        },
+        Some(&mut two_reg),
+    );
+    let _ = reduce_with_layout(
+        &mut two_fs,
+        Action::SetFullscreen {
+            id: WindowId(1),
+            fullscreen: true,
+        },
+        Some(&mut two_reg),
+    );
+    assert_eq!(two_fs.focused_window(), Some(WindowId(1)));
+    let _ = reduce_with_layout(&mut two_fs, Action::FocusNext, Some(&mut two_reg));
+    assert_eq!(two_fs.focused_window(), Some(WindowId(2)));
+    assert!(win(&two_fs, 1).fullscreen && win(&two_fs, 2).fullscreen);
+    assert!(pose(&two_fs, 2).z_index > pose(&two_fs, 1).z_index);
+    let _ = reduce_with_layout(&mut two_fs, Action::FocusPrev, Some(&mut two_reg));
+    assert_eq!(two_fs.focused_window(), Some(WindowId(1)));
+    assert!(win(&two_fs, 1).fullscreen && win(&two_fs, 2).fullscreen);
+    assert!(pose(&two_fs, 1).z_index > pose(&two_fs, 2).z_index);
+}
