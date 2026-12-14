@@ -1,0 +1,426 @@
+//! Wayland `XdgShellHandler`, `XdgDialogHandler`, `XdgSystemBellHandler`,
+//! `ForeignToplevelListHandler`, `XdgDecorationHandler`, `FractionalScaleHandler`, and
+//! `OutputHandler` implementations on [`KylverState`].
+
+use std::time::Instant;
+
+use kylver_core::{Action, ResizeEdges, Size, WindowId};
+use smithay::{
+    desktop::{
+        PopupGrab, PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
+        find_popup_root_surface,
+    },
+    input::{Seat, pointer::Focus},
+    reexports::{
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+            shell::server::xdg_toplevel,
+        },
+        wayland_server::{
+            Resource,
+            protocol::{wl_output, wl_seat, wl_surface::WlSurface},
+        },
+    },
+    utils::Serial,
+    wayland::{
+        foreign_toplevel_list::{ForeignToplevelListHandler, ForeignToplevelListState},
+        fractional_scale::FractionalScaleHandler,
+        output::OutputHandler,
+        shell::xdg::{
+            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+            decoration::XdgDecorationHandler, dialog::XdgDialogHandler,
+        },
+        xdg_system_bell::XdgSystemBellHandler,
+    },
+};
+use tracing::{debug, warn};
+
+use crate::focus::FocusTarget;
+
+use super::KylverState;
+
+type ConfigureKey = (Size, bool, bool, bool, bool);
+
+fn map_xdg_resize_edge(edges: xdg_toplevel::ResizeEdge) -> Option<ResizeEdges> {
+    match edges {
+        xdg_toplevel::ResizeEdge::Top => Some(ResizeEdges::TOP),
+        xdg_toplevel::ResizeEdge::Bottom => Some(ResizeEdges::BOTTOM),
+        xdg_toplevel::ResizeEdge::Left => Some(ResizeEdges::LEFT),
+        xdg_toplevel::ResizeEdge::Right => Some(ResizeEdges::RIGHT),
+        xdg_toplevel::ResizeEdge::TopLeft => Some(ResizeEdges::TOP_LEFT),
+        xdg_toplevel::ResizeEdge::TopRight => Some(ResizeEdges::TOP_RIGHT),
+        xdg_toplevel::ResizeEdge::BottomLeft => Some(ResizeEdges::BOTTOM_LEFT),
+        xdg_toplevel::ResizeEdge::BottomRight => Some(ResizeEdges::BOTTOM_RIGHT),
+        _ => None,
+    }
+}
+
+fn grab_conflicts(is_grabbed: bool, matches_cur: bool, matches_prev: bool) -> bool {
+    is_grabbed && !matches_cur && !matches_prev
+}
+
+impl KylverState {
+    fn window_configure_key(&self, id: WindowId) -> Option<ConfigureKey> {
+        self.core.window(id).map(|w| {
+            (
+                w.configured_size,
+                w.activated,
+                w.configured_tiled,
+                w.configured_fullscreen,
+                w.configured_maximized,
+            )
+        })
+    }
+
+    fn pointer_f32(&self) -> (f32, f32) {
+        (
+            self.pointer_location.x as f32,
+            self.pointer_location.y as f32,
+        )
+    }
+
+    fn install_popup_seat_grabs(
+        &mut self,
+        seat: &Seat<Self>,
+        mut grab: PopupGrab<Self>,
+        serial: Serial,
+    ) {
+        let keyboard = self
+            .shell
+            .exclusive_keyboard_surface()
+            .is_none()
+            .then(|| seat.get_keyboard())
+            .flatten();
+        let ime_grab_active = keyboard
+            .as_ref()
+            .is_some_and(crate::ime::is_ime_keyboard_grab);
+        let prev_serial = grab.previous_serial().unwrap_or(serial);
+
+        let kbd_conflicts = keyboard.as_ref().is_some_and(|kbd| {
+            !ime_grab_active
+                && grab_conflicts(
+                    kbd.is_grabbed(),
+                    kbd.has_grab(serial),
+                    kbd.has_grab(prev_serial),
+                )
+        });
+        if kbd_conflicts {
+            grab.ungrab(PopupUngrabStrategy::All);
+            return;
+        }
+        if let Some(pointer) = seat.get_pointer() {
+            if grab_conflicts(
+                pointer.is_grabbed(),
+                pointer.has_grab(serial),
+                pointer.has_grab(prev_serial),
+            ) {
+                grab.ungrab(PopupUngrabStrategy::All);
+                return;
+            }
+            pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+        }
+        if let Some(kbd) = keyboard
+            && !ime_grab_active
+        {
+            kbd.set_focus(self, grab.current_grab(), serial);
+            kbd.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+        }
+    }
+
+    fn handle_maximize_state_request(&mut self, surface: ToplevelSurface, maximized: bool) {
+        let wl_id = surface.wl_surface().id();
+        if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
+            unmapped.requested_maximized = Some(maximized);
+            surface.with_pending_state(|pending| {
+                if maximized {
+                    pending.states.set(xdg_toplevel::State::Maximized);
+                } else {
+                    pending.states.unset(xdg_toplevel::State::Maximized);
+                }
+            });
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+            return;
+        }
+        let configured = if let Some(&id) = self.surface_to_window.get(&wl_id) {
+            let before = self.window_configure_key(id);
+            self.dispatch(Action::SetMaximized { id, maximized });
+            before != self.window_configure_key(id)
+        } else {
+            false
+        };
+        if !configured {
+            surface.send_configure();
+        }
+    }
+
+    fn handle_fullscreen_state_request(&mut self, surface: ToplevelSurface, fullscreen: bool) {
+        let wl_id = surface.wl_surface().id();
+        if let Some(unmapped) = self.unmapped_wayland_toplevels.get_mut(&wl_id) {
+            unmapped.requested_fullscreen = Some(fullscreen);
+            surface.with_pending_state(|pending| {
+                if fullscreen {
+                    pending.states.set(xdg_toplevel::State::Fullscreen);
+                } else {
+                    pending.states.unset(xdg_toplevel::State::Fullscreen);
+                }
+            });
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+            return;
+        }
+        if let Some(&id) = self.surface_to_window.get(&wl_id) {
+            self.dispatch(Action::SetFullscreen { id, fullscreen });
+        }
+    }
+
+    fn handle_toplevel_metadata_changed(&mut self, surface: &ToplevelSurface) {
+        if let Some(&win_id) = self.surface_to_window.get(&surface.wl_surface().id())
+            && self.sync_window_metadata(win_id)
+        {
+            return;
+        }
+        self.push_shell_state_snapshot();
+    }
+
+    fn apply_server_side_decoration(&self, toplevel: &ToplevelSurface) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        if !self
+            .unmapped_wayland_toplevels
+            .contains_key(&toplevel.wl_surface().id())
+            || toplevel.is_initial_configure_sent()
+        {
+            toplevel.send_configure();
+        }
+    }
+}
+
+impl OutputHandler for KylverState {}
+
+impl XdgShellHandler for KylverState {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        self.unmapped_wayland_toplevels
+            .remove(&surface.wl_surface().id());
+        let _ = self.register_wayland_toplevel(surface, None, None);
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        let wl_id = surface.wl_surface().id();
+        self.unmapped_wayland_toplevels.remove(&wl_id);
+        let _ = self.unmanage_wayland_toplevel(&wl_id, "xdg_toplevel destroyed");
+        if !self.rune_surfaces.prune_dead_surfaces().is_empty() {
+            self.needs_redraw = true;
+        }
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        let popup_kind = PopupKind::Xdg(surface.clone());
+        let parent_win = find_popup_root_surface(&popup_kind)
+            .ok()
+            .and_then(|root| self.surface_to_window.get(&root.id()).copied());
+        if let Some(win_id) = parent_win
+            && let Some(out_id) = self.core.output_for_window(win_id)
+        {
+            self.sync_surface_to_output(surface.wl_surface(), out_id);
+        } else {
+            self.enter_surface_on_focused_output(surface.wl_surface());
+        }
+        self.unconstrain_popup(&surface, positioner);
+        if let Err(err) = self.popups.track_popup(popup_kind) {
+            warn!(error = %err, "failed to track xdg_popup");
+        }
+        if let Some(win_id) = parent_win {
+            self.sync_window_output_membership(win_id);
+        }
+        if let Err(err) = surface.send_configure() {
+            warn!(error = %err, "failed to configure xdg_popup");
+        }
+        self.recompute_idle_inhibition(Instant::now());
+        self.needs_redraw = true;
+    }
+
+    fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        self.popups.cleanup();
+        self.sync_pointer_focus_if_changed(self.elapsed_ms());
+        self.recompute_idle_inhibition(Instant::now());
+        self.needs_redraw = true;
+    }
+
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if self.core.is_locked() {
+            surface.send_popup_done();
+            return;
+        }
+        let Some(seat) = Seat::<Self>::from_resource(&seat) else {
+            return;
+        };
+        let kind = PopupKind::Xdg(surface);
+        let Ok(root_surface) = find_popup_root_surface(&kind) else {
+            return;
+        };
+        match self
+            .popups
+            .grab_popup(FocusTarget::Wayland(root_surface), kind, &seat, serial)
+        {
+            Ok(grab) => self.install_popup_seat_grabs(&seat, grab, serial),
+            Err(err) => debug!(?err, "denied xdg_popup grab"),
+        }
+    }
+
+    fn reposition_request(
+        &mut self,
+        surface: PopupSurface,
+        positioner: PositionerState,
+        token: u32,
+    ) {
+        self.unconstrain_popup(&surface, positioner);
+        let popup_kind = PopupKind::Xdg(surface.clone());
+        if let Ok(root) = find_popup_root_surface(&popup_kind)
+            && let Some(&win_id) = self.surface_to_window.get(&root.id())
+        {
+            self.sync_window_output_membership(win_id);
+        }
+        surface.send_repositioned(token);
+        if let Err(err) = surface.send_configure() {
+            warn!(error = %err, "failed to configure repositioned xdg_popup");
+        }
+        self.sync_pointer_focus_if_changed(self.elapsed_ms());
+        self.needs_redraw = true;
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
+        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+            let pointer = self.pointer_f32();
+            self.dispatch(Action::BeginMove {
+                window: id,
+                pointer,
+            });
+        }
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: wl_seat::WlSeat,
+        _serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) {
+            let pointer = self.pointer_f32();
+            self.dispatch(Action::BeginResize {
+                window: id,
+                pointer,
+                edges: map_xdg_resize_edge(edges),
+            });
+        }
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        self.handle_maximize_state_request(surface, true);
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        self.handle_maximize_state_request(surface, false);
+    }
+
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _output: Option<wl_output::WlOutput>,
+    ) {
+        self.handle_fullscreen_state_request(surface, true);
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.handle_fullscreen_state_request(surface, false);
+    }
+
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        self.handle_toplevel_metadata_changed(&surface);
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        self.handle_toplevel_metadata_changed(&surface);
+    }
+
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        if !self.modal_windows.is_empty() {
+            self.sync_core_modal_parents();
+        }
+        let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) else {
+            return;
+        };
+        if self.maybe_rescue_overview_close_modal_for_child(id) {
+            return;
+        }
+        let relocated = self.relocate_unmapped_child_to_parent_workspace(id);
+        if !relocated && self.modal_windows.contains(&id) {
+            self.apply_modal_presentation(id, &surface);
+        }
+    }
+}
+
+impl XdgDialogHandler for KylverState {
+    fn modal_changed(&mut self, toplevel: ToplevelSurface, is_modal: bool) {
+        let Some(&id) = self.surface_to_window.get(&toplevel.wl_surface().id()) else {
+            return;
+        };
+        if is_modal {
+            let was_focused = self.core.focused_window() == Some(id);
+            self.modal_windows.insert(id);
+            self.sync_core_modal_parents();
+            if self.maybe_rescue_overview_close_modal_for_child(id) {
+                return;
+            }
+            let restored_maximized = was_focused && self.restore_pending_maximized_for_modal(id);
+            self.apply_modal_presentation_with_focus_hint(id, &toplevel, restored_maximized);
+        } else {
+            let was_focused = self.core.focused_window() == Some(id);
+            let parent_id = self.modal_parent_window(id);
+            if self.modal_windows.remove(&id) {
+                self.sync_core_modal_parents();
+                self.restore_focus_after_modal(parent_id, was_focused);
+            }
+        }
+    }
+}
+
+impl XdgSystemBellHandler for KylverState {
+    fn ring(&mut self, surface: Option<WlSurface>) {
+        let _ = self.ring_system_bell_at(surface.as_ref(), Instant::now());
+    }
+}
+
+impl ForeignToplevelListHandler for KylverState {
+    fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
+        &mut self.foreign_toplevel_list
+    }
+}
+
+impl XdgDecorationHandler for KylverState {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        self.apply_server_side_decoration(&toplevel);
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
+        self.apply_server_side_decoration(&toplevel);
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        self.apply_server_side_decoration(&toplevel);
+    }
+}
+
+impl FractionalScaleHandler for KylverState {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        self.sync_surface_preferred_scale(&surface);
+    }
+}
