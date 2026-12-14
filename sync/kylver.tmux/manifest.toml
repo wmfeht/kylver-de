@@ -1,0 +1,55 @@
+id = "kylver.tmux"
+name = "tmux Multiplexer"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "cli"
+description = "Syncs Kylver statusline, pane border, and mode colors into tmux."
+default_mode = "auto"
+
+templates = [
+    "templates/theme.conf.tmpl",
+]
+
+[detect]
+binaries = ["tmux"]
+paths = [
+    "$XDG_CONFIG_HOME/tmux",
+    "$HOME/.tmux.conf",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/tmux/kylver-theme.conf",
+    "$XDG_CONFIG_HOME/tmux/tmux.conf",
+    "$HOME/.tmux.conf",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = [
+    { program = "tmux", args_prefix = ["source-file"] },
+]
+dbus = []
+
+[defaults]
+status_position = "bottom"
+live_reload = false
+
+[[settings_schema]]
+key = "status_position"
+label = "Status Bar Position"
+description = "Place the tmux status bar along the top or bottom edge."
+section = "Layout"
+type = "enum"
+options = [
+    { value = "bottom", label = "Bottom", description = "Standard bottom status bar" },
+    { value = "top", label = "Top", description = "Top status bar aligned with desktop chrome" },
+]
+
+[[settings_schema]]
+key = "live_reload"
+label = "Reload Active tmux Server"
+description = "Invoke `tmux source-file` automatically after theme updates."
+section = "Reload"
+type = "bool"

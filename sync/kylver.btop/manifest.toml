@@ -1,0 +1,41 @@
+id = "kylver.btop"
+name = "btop++ System Monitor"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "cli"
+description = "Syncs Kylver theme colors and graph gradients into btop++ and triggers live reload."
+default_mode = "auto"
+
+templates = [
+    "templates/kylver.theme.tmpl",
+]
+
+[detect]
+binaries = ["btop"]
+paths = [
+    "$XDG_CONFIG_HOME/btop",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/btop/themes/kylver.theme",
+    "$XDG_CONFIG_HOME/btop/btop.conf",
+]
+reads = []
+gsettings_schemas = []
+signals = [
+    { process = "btop", signal = "USR2" },
+]
+commands = []
+dbus = []
+
+[defaults]
+transparent_background = false
+
+[[settings_schema]]
+key = "transparent_background"
+label = "Transparent Background"
+description = "Leave btop's background unset so the host terminal's background and opacity show through."
+section = "Appearance"
+type = "bool"

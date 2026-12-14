@@ -3,22 +3,21 @@
 //! tracebacks, and schema-driven native settings controls for the selected extension.
 
 use std::borrow::Cow;
-use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_luau::{SettingFieldKind, SettingFieldSchema};
+use kylver_luau::SettingFieldSchema;
 use kylver_services::EditorTarget;
-use rune::{Color, Cursor, El, Tx, col, row, text};
-use serde_json::{Number, Value};
+use rune::{Color, Cursor, El, col, row, text};
 
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, Range, RowSpec,
-    action_button, badge_pill, choice_menu, control_border, group_card, icon_button,
-    keyed_apply_text_field, keyed_draft_text_field_submit, keyed_number_stepper,
-    keyed_slider_control, mono_font, option_row, panel_border, row_desc_font, row_title_font,
-    section_heading, segmented_toggles_owned, small_medium_font, switch_control, switch_row,
+    BadgeTone, ChoiceOption, ChoiceSpec, RowSpec, action_button, badge_pill, choice_menu,
+    group_card, icon_button, mono_font, option_row, row_desc_font, row_title_font, section_heading,
+    switch_control,
 };
 use crate::host::{ExtensionHealth, ExtensionSettingsDescriptor, format_theme_display_name};
+use crate::schema_form::{
+    SchemaFormTarget, build_schema_rows, field_matches_needle, schema_matches_search,
+};
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the Extensions & Scripts page.
@@ -58,14 +57,7 @@ fn extension_matches(ext: &ExtensionSettingsDescriptor, needle: &str) -> bool {
     {
         return true;
     }
-    ext.settings_schema.iter().any(|field| {
-        field.key.to_ascii_lowercase().contains(needle)
-            || field.label.to_ascii_lowercase().contains(needle)
-            || field
-                .description
-                .as_deref()
-                .is_some_and(|d| d.to_ascii_lowercase().contains(needle))
-    })
+    schema_matches_search(&ext.settings_schema, needle)
 }
 
 /// Resolves the safe copy-on-edit [`EditorTarget`] for a shell extension's entry `.luau` script.
@@ -580,8 +572,8 @@ fn selected_extension_settings_section(
     needle: &str,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
+    let editor_target = extension_editor_target(state, ext);
     if ext.settings_schema.is_empty() {
-        let target = extension_editor_target(state, ext);
         let open_btn = action_button(
             look,
             format!("extensions-empty-schema-open-{}", ext.id),
@@ -589,7 +581,7 @@ fn selected_extension_settings_section(
             Some(IconName::ExternalLink),
             false,
             false,
-            move |s, _| s.open_in_editor(&target),
+            move |s, _| s.open_in_editor(&editor_target),
         );
         return group_card(
             look,
@@ -605,461 +597,30 @@ fn selected_extension_settings_section(
         );
     }
 
-    let mut rows = Vec::new();
-    for field in &ext.settings_schema {
-        let field_matches = needle.is_empty()
-            || ext.name.to_ascii_lowercase().contains(needle)
-            || ext.id.to_ascii_lowercase().contains(needle)
-            || field.key.to_ascii_lowercase().contains(needle)
-            || field.label.to_ascii_lowercase().contains(needle)
-            || field
-                .description
-                .as_deref()
-                .is_some_and(|d| d.to_ascii_lowercase().contains(needle))
-            || SEARCH_KEYWORDS.contains(needle);
-        if !field_matches {
-            continue;
-        }
-        rows.push(Some(schema_field_row(state, look, ext, field, menu_layer)));
-    }
+    let ext_matches = needle.is_empty()
+        || ext.name.to_ascii_lowercase().contains(needle)
+        || ext.id.to_ascii_lowercase().contains(needle)
+        || SEARCH_KEYWORDS.contains(needle);
+    let visible_fields: Vec<&SettingFieldSchema> = ext
+        .settings_schema
+        .iter()
+        .filter(|field| ext_matches || field_matches_needle(field, needle))
+        .collect();
 
-    group_card(look, rows)
-}
-
-fn schema_field_row(
-    state: &SettingsState,
-    look: &KylverLook,
-    ext: &ExtensionSettingsDescriptor,
-    field: &SettingFieldSchema,
-    menu_layer: &mut Vec<El>,
-) -> El {
-    let ext_id = ext.id.clone();
-    let key = field.key.clone();
-    let row_key = format!("ext-{}-{}", ext.id, field.key);
-    let desc = field.description.as_deref().unwrap_or("");
-    let current_val = ext.values.get(&field.key);
-
-    match &field.kind {
-        SettingFieldKind::Bool => {
-            let checked = current_val.and_then(Value::as_bool).unwrap_or(false);
-            switch_row(
-                look,
-                RowSpec::new(&row_key, &field.label, desc),
-                checked,
-                move |s, on, _| s.update_extension_setting(&ext_id, &key, Value::Bool(on)),
-            )
-        }
-        SettingFieldKind::Int {
-            min,
-            max,
-            step,
-            unit,
-        } => {
-            let val = current_val
-                .and_then(Value::as_i64)
-                .or_else(|| {
-                    current_val
-                        .and_then(Value::as_f64)
-                        .map(|f| f.round() as i64)
-                })
-                .unwrap_or_else(|| min.unwrap_or(0));
-            let step_f = step.filter(|&s| s > 0).unwrap_or(1) as f64;
-            let unit_str = unit.as_deref().unwrap_or("");
-            let control = if let (Some(lo), Some(hi)) = (*min, *max) {
-                let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-                keyed_slider_control(
-                    state,
-                    look,
-                    row_key.clone(),
-                    field.label.clone(),
-                    val as f64,
-                    Range::new(lo as f64, hi as f64, step_f),
-                    unit_str,
-                    move |s, v, _| {
-                        s.update_extension_setting(
-                            &ext_id,
-                            &key,
-                            Value::Number(Number::from(v.round() as i64)),
-                        );
-                    },
-                )
-            } else {
-                let (lo, hi) = unbounded_int_range(*min, *max, val);
-                keyed_number_stepper(
-                    look,
-                    row_key.clone(),
-                    field.label.clone(),
-                    val as f64,
-                    Range::new(lo as f64, hi as f64, step_f),
-                    unit_str,
-                    false,
-                    move |s, v, _| {
-                        s.update_extension_setting(
-                            &ext_id,
-                            &key,
-                            Value::Number(Number::from(v.round() as i64)),
-                        );
-                    },
-                )
-            };
-            option_row(look, RowSpec::new(&row_key, &field.label, desc), control)
-        }
-        SettingFieldKind::Float {
-            min,
-            max,
-            step,
-            unit,
-        } => {
-            let finite_min = min.filter(|v| v.is_finite());
-            let finite_max = max.filter(|v| v.is_finite());
-            let val = current_val
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite())
-                .unwrap_or_else(|| finite_min.unwrap_or(0.0));
-            let step_f = step
-                .filter(|&v| v.is_finite() && v > 0.0)
-                .unwrap_or(0.1)
-                .max(0.001);
-            let unit_str = unit.as_deref().unwrap_or("");
-            let control = if let (Some(lo), Some(hi)) = (finite_min, finite_max) {
-                let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-                keyed_slider_control(
-                    state,
-                    look,
-                    row_key.clone(),
-                    field.label.clone(),
-                    val,
-                    Range::new(lo, hi, step_f),
-                    unit_str,
-                    move |s, v, _| {
-                        if let Some(num) = Number::from_f64(v) {
-                            s.update_extension_setting(&ext_id, &key, Value::Number(num));
-                        }
-                    },
-                )
-            } else {
-                let (lo, hi) = unbounded_float_range(finite_min, finite_max, val);
-                keyed_number_stepper(
-                    look,
-                    row_key.clone(),
-                    field.label.clone(),
-                    val,
-                    Range::new(lo, hi, step_f),
-                    unit_str,
-                    false,
-                    move |s, v, _| {
-                        if let Some(num) = Number::from_f64(v) {
-                            s.update_extension_setting(&ext_id, &key, Value::Number(num));
-                        }
-                    },
-                )
-            };
-            option_row(look, RowSpec::new(&row_key, &field.label, desc), control)
-        }
-        SettingFieldKind::Enum { options } => {
-            let current = current_val
-                .and_then(Value::as_str)
-                .or_else(|| options.first().map(|o| o.value.as_str()))
-                .unwrap_or("");
-            let control = if options.len() <= 3 {
-                let choices: Vec<OwnedSegmentChoice> = options
-                    .iter()
-                    .map(|opt| {
-                        let ext_id = ext_id.clone();
-                        let key = key.clone();
-                        let val = opt.value.clone();
-                        let active = opt.value == current;
-                        (
-                            opt.label.clone(),
-                            active,
-                            Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                                s.update_extension_setting(
-                                    &ext_id,
-                                    &key,
-                                    Value::String(val.clone()),
-                                );
-                            }) as PickHandler,
-                        )
-                    })
-                    .collect();
-                segmented_toggles_owned(look, &row_key, choices)
-            } else {
-                let current_label = options
-                    .iter()
-                    .find(|o| o.value == current)
-                    .map_or_else(|| current.to_owned(), |o| o.label.clone());
-                let menu_opts: Vec<ChoiceOption> = options
-                    .iter()
-                    .map(|opt| {
-                        let ext_id = ext_id.clone();
-                        let key = key.clone();
-                        let val = opt.value.clone();
-                        let selected = opt.value == current;
-                        ChoiceOption::new(opt.label.clone(), selected, move |s, _| {
-                            s.update_extension_setting(&ext_id, &key, Value::String(val.clone()));
-                        })
-                    })
-                    .collect();
-                choice_menu(
-                    state,
-                    look,
-                    ChoiceSpec {
-                        id: Cow::Owned(row_key.clone()),
-                        title: Cow::Owned(field.label.clone()),
-                        current: current_label,
-                        disabled: menu_opts.is_empty(),
-                        options: menu_opts,
-                    },
-                    menu_layer,
-                )
-            };
-            option_row(look, RowSpec::new(&row_key, &field.label, desc), control)
-        }
-        SettingFieldKind::String { placeholder, .. } => {
-            let current = current_val.and_then(Value::as_str).unwrap_or("");
-            let ph = placeholder
-                .clone()
-                .unwrap_or_else(|| format!("Enter {}", field.label.to_ascii_lowercase()));
-            let control = keyed_apply_text_field(
-                state,
-                look,
-                row_key.clone(),
-                field.label.clone(),
-                ph,
-                current,
-                200.0,
-                move |s, text_val, _| {
-                    s.update_extension_setting(&ext_id, &key, Value::String(text_val));
-                },
-            );
-            option_row(look, RowSpec::new(&row_key, &field.label, desc), control)
-        }
-        SettingFieldKind::StringList => {
-            string_list_schema_row(state, look, &row_key, &ext_id, &key, field, current_val)
-        }
-        SettingFieldKind::ObjectList { .. } => {
-            let count = current_val.and_then(Value::as_array).map_or(0, Vec::len);
-            let count_label = if count == 1 {
-                "1 item".to_owned()
-            } else {
-                format!("{count} items")
-            };
-            let target = extension_editor_target(state, ext);
-            let open_btn = action_button(
-                look,
-                format!("settings-objlist-open-{row_key}"),
-                "Open extension in Editor",
-                Some(IconName::ExternalLink),
-                false,
-                false,
-                move |s, _| s.open_in_editor(&target),
-            );
-            let control = row()
-                .gap(8.0)
-                .items_center()
-                .child(badge_pill(look, count_label, BadgeTone::Muted))
-                .child(open_btn);
-            option_row(look, RowSpec::new(&row_key, &field.label, desc), control)
-        }
-    }
-}
-
-fn string_list_schema_row(
-    state: &SettingsState,
-    look: &KylverLook,
-    row_key: &str,
-    ext_id: &str,
-    key: &str,
-    field: &SettingFieldSchema,
-    current_val: Option<&Value>,
-) -> El {
-    let c = &look.kit.c;
-    let items: Vec<String> = current_val
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut chips = row().w_full().wrap().gap(6.0).items_center();
-    if items.is_empty() {
-        chips = chips.child(
-            text("No items configured.")
-                .font(row_desc_font(look))
-                .color(c.text_muted),
-        );
-    } else {
-        for (idx, item) in items.into_iter().enumerate() {
-            let rm_ext = ext_id.to_owned();
-            let rm_key = key.to_owned();
-            let chip = row()
-                .key(format!("settings-strlist-{row_key}-chip-{idx}"))
-                .px(8.0)
-                .py(4.0)
-                .gap(6.0)
-                .items_center()
-                .radius(look.round(999.0).min(12.0))
-                .fill(look.fill.muted)
-                .border(1.0, control_border(look))
-                .child(
-                    text(item.clone())
-                        .font(small_medium_font(look))
-                        .color(c.text_base),
-                )
-                .child(
-                    row()
-                        .key(format!("settings-strlist-{row_key}-rm-{idx}"))
-                        .role("button")
-                        .label(format!("Remove {item}"))
-                        .size(16.0, 16.0)
-                        .center()
-                        .radius(look.round(4.0))
-                        .hover(c.hover)
-                        .cursor(Cursor::Pointer)
-                        .focusable(true)
-                        .press_on_return()
-                        .on_press_tx(move |s: &mut SettingsState, _| {
-                            s.remove_extension_string_list_item(&rm_ext, &rm_key, idx);
-                        })
-                        .child(look.icon_el(IconName::Close, 11.0, c.text_muted)),
-                );
-            chips = chips.child(chip);
-        }
-    }
-
-    let draft_key = format!("strlist-draft-{row_key}");
-    let add_ext_enter = ext_id.to_owned();
-    let add_key_enter = key.to_owned();
-    let draft_key_enter = draft_key.clone();
-    let input = keyed_draft_text_field_submit(
+    let target = SchemaFormTarget::Extension(ext.id.clone());
+    let rows = build_schema_rows(
         state,
         look,
-        draft_key.clone(),
-        format!("Add item to {}", field.label),
-        "Add item\u{2026}".to_owned(),
-        200.0,
-        move |s, raw, _| {
-            if !raw.trim().is_empty() {
-                s.add_extension_string_list_item(&add_ext_enter, &add_key_enter, &raw);
-                if let Some(ed) = s.draft_edits.get_mut(&draft_key_enter) {
-                    ed.clear();
-                }
-            }
-        },
+        &target,
+        &visible_fields,
+        &|key| ext.values.get(key),
+        Some(editor_target),
+        menu_layer,
     );
-
-    let add_ext_btn = ext_id.to_owned();
-    let add_key_btn = key.to_owned();
-    let draft_key_btn = draft_key;
-    let add_btn = action_button(
-        look,
-        format!("settings-strlist-{row_key}-add"),
-        "Add",
-        Some(IconName::Plus),
-        false,
-        false,
-        move |s, _| {
-            let raw = s
-                .draft_edits
-                .get(&draft_key_btn)
-                .map(|ed| ed.text.clone())
-                .unwrap_or_default();
-            if !raw.trim().is_empty() {
-                s.add_extension_string_list_item(&add_ext_btn, &add_key_btn, &raw);
-                if let Some(ed) = s.draft_edits.get_mut(&draft_key_btn) {
-                    ed.clear();
-                }
-            }
-        },
-    );
-
-    let mut body = col()
-        .key(format!("settings-row-{row_key}"))
-        .w_full()
-        .min_w(0.0)
-        .px(18.0)
-        .py(15.0)
-        .gap(10.0)
-        .child(
-            text(field.label.clone())
-                .font(row_title_font(look))
-                .color(c.text_base),
-        );
-
-    if let Some(desc) = field.description.as_deref()
-        && !desc.is_empty()
-    {
-        body = body.child(
-            text(desc.to_owned())
-                .font(row_desc_font(look))
-                .color(c.text_muted)
-                .wrap(),
-        );
-    }
-
-    body.child(chips).child(
-        row()
-            .w_full()
-            .pt(2.0)
-            .gap(8.0)
-            .items_center()
-            .border_sides([0.0, 0.0, 0.0, 0.0], panel_border(look))
-            .child(input)
-            .child(add_btn),
-    )
+    group_card(look, rows)
 }
 
 fn format_layout_label(id: &str) -> String {
     let short = id.strip_prefix("kylver.").unwrap_or(id);
     format_theme_display_name(short)
-}
-
-fn unbounded_int_range(min: Option<i64>, max: Option<i64>, val: i64) -> (i64, i64) {
-    const SPAN: i64 = 10_000;
-    match (min, max) {
-        (Some(lo), None) => (lo, lo.saturating_add(SPAN).max(val)),
-        (None, Some(hi)) => (hi.saturating_sub(SPAN).min(val), hi),
-        (None, None) => (val.min(-SPAN), val.max(SPAN)),
-        (Some(lo), Some(hi)) => {
-            if lo <= hi {
-                (lo, hi)
-            } else {
-                (hi, lo)
-            }
-        }
-    }
-}
-
-fn unbounded_float_range(min: Option<f64>, max: Option<f64>, val: f64) -> (f64, f64) {
-    const SPAN: f64 = 10_000.0;
-    let v = if val.is_finite() { val } else { 0.0 };
-    match (min, max) {
-        (Some(lo), None) => {
-            let hi = if (lo + SPAN).is_finite() {
-                (lo + SPAN).max(v)
-            } else {
-                lo.max(v)
-            };
-            (lo, hi)
-        }
-        (None, Some(hi)) => {
-            let lo = if (hi - SPAN).is_finite() {
-                (hi - SPAN).min(v)
-            } else {
-                hi.min(v)
-            };
-            (lo, hi)
-        }
-        (None, None) => (v.min(-SPAN), v.max(SPAN)),
-        (Some(lo), Some(hi)) => {
-            if lo <= hi {
-                (lo, hi)
-            } else {
-                (hi, lo)
-            }
-        }
-    }
 }

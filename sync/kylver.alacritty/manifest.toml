@@ -1,0 +1,47 @@
+id = "kylver.alacritty"
+name = "Alacritty Terminal"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "terminal"
+description = "Syncs Kylver theme colors, ANSI 16 palette, font, and opacity to Alacritty."
+default_mode = "auto"
+
+templates = [
+    "templates/theme.toml.tmpl",
+]
+
+[detect]
+binaries = ["alacritty"]
+paths = [
+    "$XDG_CONFIG_HOME/alacritty",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/alacritty/kylver-theme.toml",
+    "$XDG_CONFIG_HOME/alacritty/alacritty.toml",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = []
+dbus = []
+
+[defaults]
+sync_font = true
+sync_opacity = true
+
+[[settings_schema]]
+key = "sync_font"
+label = "Sync Monospace Font"
+description = "Mirror Kylver's monospace font family and size into alacritty.toml."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_opacity"
+label = "Sync Window Opacity"
+description = "Mirror Kylver's surface opacity token into Alacritty's window.opacity setting."
+section = "Appearance"
+type = "bool"

@@ -13,6 +13,12 @@ pub const DEFAULT_XDG_DATA_DIRS: &str = "/usr/local/share:/usr/share";
 /// Specification.
 pub const DEFAULT_XDG_CONFIG_DIRS: &str = "/etc/xdg";
 
+/// Immutable distribution-level directory containing bundled external sync plugins.
+pub const SYSTEM_SYNC_DIR: &str = "/usr/share/kylver/sync";
+
+/// Environment variable specifying an extra external sync plugin directory override.
+pub const SYNC_DIR_ENV_VAR: &str = "KYLVER_SYNC_DIR";
+
 /// Environment-injectable snapshot of XDG Base Directory variables and process paths.
 ///
 /// Construct via [`XdgEnv::from_env`] in production code or populate fields directly in hermetic
@@ -232,6 +238,46 @@ pub fn kylver_data_file_candidates(env: &XdgEnv, rel_file: &str) -> Vec<PathBuf>
         .into_iter()
         .map(|root| normalize_lexical(&root.join(rel_file)))
         .collect()
+}
+
+/// Resolves the per-user external sync plugins directory: `$XDG_CONFIG_HOME/kylver/sync` or
+/// `~/.config/kylver/sync`.
+#[must_use]
+pub fn user_sync_dir() -> Option<PathBuf> {
+    XdgEnv::from_env()
+        .kylver_config_dir()
+        .map(|dir| dir.join("sync"))
+}
+
+/// Returns layered external sync plugin search directories in ascending precedence order using
+/// the current process environment and [`SYNC_DIR_ENV_VAR`] (`$KYLVER_SYNC_DIR`) when set:
+///
+/// 1. `$XDG_DATA_DIRS` entries (reversed, e.g. `/usr/share/kylver/sync` ->
+///    `/usr/local/share/kylver/sync`)
+/// 2. `<exe_dir>/../share/kylver/sync` (relocatable prefix installs)
+/// 3. `$XDG_DATA_HOME/kylver/sync` (`~/.local/share/kylver/sync`)
+/// 4. Development checkout directories (`<exe_dir>/../../sync`, `<cwd>/sync`) when present
+/// 5. `$KYLVER_SYNC_DIR` (if set and non-empty)
+/// 6. `$XDG_CONFIG_HOME/kylver/sync` (`~/.config/kylver/sync`) as highest precedence
+#[must_use]
+pub fn default_sync_dirs() -> Vec<PathBuf> {
+    let env = XdgEnv::from_env();
+    let env_override = read_non_empty_path(SYNC_DIR_ENV_VAR);
+    default_sync_dirs_with_env(&env, env_override.as_deref(), None)
+}
+
+/// Deterministic helper backing [`default_sync_dirs`] for isolated unit tests and explicit CLI
+/// overrides.
+///
+/// Passes `env_override` (e.g. `$KYLVER_SYNC_DIR`) and `explicit_override` through to
+/// [`kylver_layered_asset_dirs`] (`"sync"`).
+#[must_use]
+pub fn default_sync_dirs_with_env(
+    env: &XdgEnv,
+    env_override: Option<&Path>,
+    explicit_override: Option<&Path>,
+) -> Vec<PathBuf> {
+    kylver_layered_asset_dirs(env, "sync", env_override, explicit_override, true)
 }
 
 fn read_non_empty_path(var: &str) -> Option<PathBuf> {
@@ -690,5 +736,55 @@ mod tests {
         let live = XdgEnv::from_env();
         assert!(!live.data_dirs().is_empty());
         assert!(!live.config_dirs().is_empty());
+    }
+
+    #[test]
+    fn default_sync_dirs_follows_layered_precedence() {
+        assert_eq!(SYSTEM_SYNC_DIR, "/usr/share/kylver/sync");
+        assert_eq!(SYNC_DIR_ENV_VAR, "KYLVER_SYNC_DIR");
+
+        let env = XdgEnv {
+            home: Some(PathBuf::from("/home/alice")),
+            xdg_config_home: Some(PathBuf::from("/home/alice/.config")),
+            xdg_data_dirs: Some("/usr/local/share:/usr/share".to_owned()),
+            exe_dir: Some(PathBuf::from("/work/kylver-de/target/debug")),
+            cwd: Some(PathBuf::from("/work/kylver-de")),
+            ..XdgEnv::default()
+        };
+
+        assert_eq!(
+            default_sync_dirs_with_env(
+                &env,
+                Some(Path::new("/env/sync")),
+                Some(Path::new("/cli/sync")),
+            ),
+            vec![
+                PathBuf::from("/usr/share/kylver/sync"),
+                PathBuf::from("/usr/local/share/kylver/sync"),
+                PathBuf::from("/work/kylver-de/target/share/kylver/sync"),
+                PathBuf::from("/home/alice/.local/share/kylver/sync"),
+                PathBuf::from("/work/kylver-de/sync"),
+                PathBuf::from("/env/sync"),
+                PathBuf::from("/cli/sync"),
+                PathBuf::from("/home/alice/.config/kylver/sync"),
+            ]
+        );
+
+        let installed_env = XdgEnv {
+            home: Some(PathBuf::from("/home/alice")),
+            ..XdgEnv::default()
+        };
+        assert_eq!(
+            default_sync_dirs_with_env(&installed_env, None, None),
+            vec![
+                PathBuf::from(SYSTEM_SYNC_DIR),
+                PathBuf::from("/usr/local/share/kylver/sync"),
+                PathBuf::from("/home/alice/.local/share/kylver/sync"),
+                PathBuf::from("/home/alice/.config/kylver/sync"),
+            ]
+        );
+
+        // Process-env convenience wrapper returns at least the default system data dirs.
+        assert!(!default_sync_dirs().is_empty());
     }
 }

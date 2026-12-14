@@ -1,5 +1,8 @@
 //! Curated built-in semantic theme presets shipped with `kylver-de`.
 
+use std::collections::BTreeMap;
+
+use crate::ansi::AnsiPalette;
 use crate::color::Rgba;
 use crate::tokens::{
     BorderTokens, DEFAULT_DECORATION_ID, MotionTokens, SemanticTokens, SpaceTokens,
@@ -107,6 +110,8 @@ pub fn kylver() -> SemanticTokens {
             glow_spread: 0.0,
             ..SurfaceEffectsTokens::dark_default()
         },
+        ansi: Some(AnsiPalette::kylver_default()),
+        external: external_hints("everforest", "dark", "Everforest Dark", "Everforest Dark"),
     }
 }
 
@@ -163,6 +168,25 @@ pub fn tokyo_night() -> SemanticTokens {
             glow_spread: 0.0,
             ..SurfaceEffectsTokens::dark_default()
         },
+        ansi: Some(AnsiPalette {
+            black: Rgba::from_rgb8(0x15, 0x16, 0x1e),
+            red: Rgba::from_rgb8(0xf7, 0x76, 0x8e),
+            green: Rgba::from_rgb8(0x9e, 0xce, 0x6a),
+            yellow: Rgba::from_rgb8(0xe0, 0xaf, 0x68),
+            blue: Rgba::from_rgb8(0x7a, 0xa2, 0xf7),
+            magenta: Rgba::from_rgb8(0xbb, 0x9a, 0xf7),
+            cyan: Rgba::from_rgb8(0x7d, 0xcf, 0xff),
+            white: Rgba::from_rgb8(0xa9, 0xb1, 0xd6),
+            bright_black: Rgba::from_rgb8(0x41, 0x48, 0x68),
+            bright_red: Rgba::from_rgb8(0xff, 0x89, 0x9d),
+            bright_green: Rgba::from_rgb8(0xb9, 0xf2, 0x7c),
+            bright_yellow: Rgba::from_rgb8(0xff, 0x9e, 0x64),
+            bright_blue: Rgba::from_rgb8(0x8d, 0xb0, 0xff),
+            bright_magenta: Rgba::from_rgb8(0xc7, 0xa9, 0xff),
+            bright_cyan: Rgba::from_rgb8(0xa4, 0xda, 0xff),
+            bright_white: Rgba::from_rgb8(0xc0, 0xca, 0xf5),
+        }),
+        external: external_hints("tokyonight-night", "dark", "Tokyo Night", "Tokyo Night"),
     }
 }
 
@@ -213,6 +237,30 @@ pub fn catppuccin_mocha() -> SemanticTokens {
             glow_spread: 0.0,
             ..SurfaceEffectsTokens::dark_default()
         },
+        ansi: Some(AnsiPalette {
+            black: Rgba::from_rgb8(0x45, 0x47, 0x5a),
+            red: Rgba::from_rgb8(0xf3, 0x8b, 0xa8),
+            green: Rgba::from_rgb8(0xa6, 0xe3, 0xa1),
+            yellow: Rgba::from_rgb8(0xf9, 0xe2, 0xaf),
+            blue: Rgba::from_rgb8(0x89, 0xb4, 0xfa),
+            magenta: Rgba::from_rgb8(0xf5, 0xc2, 0xe7),
+            cyan: Rgba::from_rgb8(0x94, 0xe2, 0xd5),
+            white: Rgba::from_rgb8(0xba, 0xc2, 0xde),
+            bright_black: Rgba::from_rgb8(0x58, 0x5b, 0x70),
+            bright_red: Rgba::from_rgb8(0xf7, 0xa1, 0xb8),
+            bright_green: Rgba::from_rgb8(0xb8, 0xeb, 0xb4),
+            bright_yellow: Rgba::from_rgb8(0xfa, 0xe9, 0xc3),
+            bright_blue: Rgba::from_rgb8(0xa0, 0xc4, 0xfc),
+            bright_magenta: Rgba::from_rgb8(0xf8, 0xd2, 0xed),
+            bright_cyan: Rgba::from_rgb8(0xa9, 0xea, 0xe0),
+            bright_white: Rgba::from_rgb8(0xcd, 0xd6, 0xf4),
+        }),
+        external: external_hints(
+            "catppuccin-mocha",
+            "dark",
+            "Catppuccin Mocha",
+            "Catppuccin Mocha",
+        ),
     }
 }
 
@@ -263,6 +311,25 @@ pub fn nord() -> SemanticTokens {
             glow_spread: 0.0,
             ..SurfaceEffectsTokens::dark_default()
         },
+        ansi: Some(AnsiPalette {
+            black: Rgba::from_rgb8(0x3b, 0x42, 0x52),
+            red: Rgba::from_rgb8(0xd0, 0x6f, 0x79),
+            green: Rgba::from_rgb8(0xa3, 0xbe, 0x8c),
+            yellow: Rgba::from_rgb8(0xeb, 0xcb, 0x8b),
+            blue: Rgba::from_rgb8(0x81, 0xa1, 0xc1),
+            magenta: Rgba::from_rgb8(0xb4, 0x8e, 0xad),
+            cyan: Rgba::from_rgb8(0x88, 0xc0, 0xd0),
+            white: Rgba::from_rgb8(0xe5, 0xe9, 0xf0),
+            bright_black: Rgba::from_rgb8(0x61, 0x6e, 0x88),
+            bright_red: Rgba::from_rgb8(0xdf, 0x84, 0x8d),
+            bright_green: Rgba::from_rgb8(0xb7, 0xd1, 0xa1),
+            bright_yellow: Rgba::from_rgb8(0xf2, 0xd8, 0xa2),
+            bright_blue: Rgba::from_rgb8(0x95, 0xb4, 0xd3),
+            bright_magenta: Rgba::from_rgb8(0xc8, 0xa4, 0xc1),
+            bright_cyan: Rgba::from_rgb8(0x8f, 0xbc, 0xbb),
+            bright_white: Rgba::from_rgb8(0xec, 0xef, 0xf4),
+        }),
+        external: external_hints("nord", "dark", "Nord", "Nord"),
     }
 }
 
@@ -313,6 +380,25 @@ pub fn gruvbox_dark() -> SemanticTokens {
             glow_spread: 0.0,
             ..SurfaceEffectsTokens::dark_default()
         },
+        ansi: Some(AnsiPalette {
+            black: Rgba::from_rgb8(0x1d, 0x20, 0x21),
+            red: Rgba::from_rgb8(0xe0, 0x51, 0x41),
+            green: Rgba::from_rgb8(0x98, 0x97, 0x1a),
+            yellow: Rgba::from_rgb8(0xd7, 0x99, 0x21),
+            blue: Rgba::from_rgb8(0x45, 0x85, 0x88),
+            magenta: Rgba::from_rgb8(0xb1, 0x62, 0x86),
+            cyan: Rgba::from_rgb8(0x68, 0x9d, 0x6a),
+            white: Rgba::from_rgb8(0xeb, 0xdb, 0xb2),
+            bright_black: Rgba::from_rgb8(0x92, 0x83, 0x74),
+            bright_red: Rgba::from_rgb8(0xfb, 0x49, 0x34),
+            bright_green: Rgba::from_rgb8(0xb8, 0xbb, 0x26),
+            bright_yellow: Rgba::from_rgb8(0xfa, 0xbd, 0x2f),
+            bright_blue: Rgba::from_rgb8(0x83, 0xa5, 0x98),
+            bright_magenta: Rgba::from_rgb8(0xd3, 0x86, 0x9b),
+            bright_cyan: Rgba::from_rgb8(0x8e, 0xc0, 0x7c),
+            bright_white: Rgba::from_rgb8(0xfb, 0xf1, 0xc7),
+        }),
+        external: external_hints("gruvbox", "dark", "Gruvbox Dark", "Gruvbox Dark Medium"),
     }
 }
 
@@ -363,5 +449,49 @@ pub fn kylver_light() -> SemanticTokens {
             glow_spread: 0.0,
             ..SurfaceEffectsTokens::dark_default()
         },
+        ansi: Some(AnsiPalette {
+            black: Rgba::from_rgb8(0xdc, 0xe2, 0xee),
+            red: Rgba::from_rgb8(0xdc, 0x26, 0x26),
+            green: Rgba::from_rgb8(0x15, 0x80, 0x3d),
+            yellow: Rgba::from_rgb8(0xa1, 0x62, 0x07),
+            blue: Rgba::from_rgb8(0x25, 0x63, 0xeb),
+            magenta: Rgba::from_rgb8(0x93, 0x33, 0xea),
+            cyan: Rgba::from_rgb8(0x0e, 0x74, 0x90),
+            white: Rgba::from_rgb8(0x33, 0x41, 0x55),
+            bright_black: Rgba::from_rgb8(0x52, 0x60, 0x77),
+            bright_red: Rgba::from_rgb8(0xb9, 0x1c, 0x1c),
+            bright_green: Rgba::from_rgb8(0x16, 0x65, 0x34),
+            bright_yellow: Rgba::from_rgb8(0x85, 0x4d, 0x0e),
+            bright_blue: Rgba::from_rgb8(0x1d, 0x4e, 0xd8),
+            bright_magenta: Rgba::from_rgb8(0x7e, 0x22, 0xce),
+            bright_cyan: Rgba::from_rgb8(0x15, 0x5e, 0x75),
+            bright_white: Rgba::from_rgb8(0x11, 0x18, 0x27),
+        }),
+        external: external_hints("shine", "light", "One Light", "Default Light Modern"),
     }
+}
+
+fn external_hints(
+    neovim_colorscheme: &str,
+    neovim_background: &str,
+    zed_theme: &str,
+    vscode_theme: &str,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    BTreeMap::from([
+        (
+            "neovim".to_owned(),
+            BTreeMap::from([
+                ("colorscheme".to_owned(), neovim_colorscheme.to_owned()),
+                ("background".to_owned(), neovim_background.to_owned()),
+            ]),
+        ),
+        (
+            "zed".to_owned(),
+            BTreeMap::from([("theme".to_owned(), zed_theme.to_owned())]),
+        ),
+        (
+            "vscode".to_owned(),
+            BTreeMap::from([("theme".to_owned(), vscode_theme.to_owned())]),
+        ),
+    ])
 }

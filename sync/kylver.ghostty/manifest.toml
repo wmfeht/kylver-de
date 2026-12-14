@@ -1,0 +1,60 @@
+id = "kylver.ghostty"
+name = "Ghostty Terminal"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "terminal"
+description = "Syncs Kylver theme colors, ANSI 16 palette, font, and background opacity to Ghostty."
+default_mode = "auto"
+
+templates = [
+    "templates/theme.tmpl",
+]
+
+[detect]
+binaries = ["ghostty"]
+paths = [
+    "$XDG_CONFIG_HOME/ghostty",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/ghostty/themes/kylver",
+    "$XDG_CONFIG_HOME/ghostty/config",
+]
+reads = []
+gsettings_schemas = []
+signals = [
+    { process = "ghostty", signal = "USR2" },
+]
+commands = []
+dbus = []
+
+[defaults]
+sync_font = true
+sync_opacity = true
+opacity_override = 0.0
+
+[[settings_schema]]
+key = "sync_font"
+label = "Sync Monospace Font"
+description = "Mirror Kylver's monospace font family and base size into Ghostty's managed config block."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_opacity"
+label = "Sync Background Opacity"
+description = "Mirror Kylver's surface opacity token into Ghostty's background-opacity setting."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "opacity_override"
+label = "Custom Opacity Override"
+description = "Leave at 0 to follow Kylver's surface opacity token, or set an explicit Ghostty opacity."
+section = "Appearance"
+type = "float"
+min = 0.0
+max = 1.0
+step = 0.05

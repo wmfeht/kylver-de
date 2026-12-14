@@ -1,6 +1,7 @@
-//! Settings page views for all fifteen Kylver configuration domains.
+//! Settings page views for all sixteen Kylver configuration domains.
 
 pub mod about;
+pub mod app_sync;
 pub mod appearance;
 pub mod audio;
 pub mod bar;

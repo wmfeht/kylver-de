@@ -1,0 +1,47 @@
+id = "kylver.foot"
+name = "Foot Terminal"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "terminal"
+description = "Syncs Kylver theme colors, ANSI 16 palette, font, and opacity to Foot."
+default_mode = "auto"
+
+templates = [
+    "templates/theme.ini.tmpl",
+]
+
+[detect]
+binaries = ["foot"]
+paths = [
+    "$XDG_CONFIG_HOME/foot",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/foot/kylver-theme.ini",
+    "$XDG_CONFIG_HOME/foot/foot.ini",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = []
+dbus = []
+
+[defaults]
+sync_font = true
+sync_opacity = true
+
+[[settings_schema]]
+key = "sync_font"
+label = "Sync Monospace Font"
+description = "Write Kylver's monospace font family and size into Foot's theme include."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_opacity"
+label = "Sync Background Opacity"
+description = "Mirror Kylver's surface opacity token to Foot's colors.alpha setting."
+section = "Appearance"
+type = "bool"

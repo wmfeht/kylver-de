@@ -21,6 +21,8 @@ pub enum PluginKind {
     Workflow,
     /// Declarative in-compositor window decoration pack (borders, shadows, glow).
     Decoration,
+    /// Sandboxed external application theme and settings sync reducer.
+    Sync,
 }
 
 /// Fine-grained capability declared in `manifest.toml` and enforced at runtime.

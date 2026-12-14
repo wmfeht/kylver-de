@@ -1,0 +1,563 @@
+//! Golden integration tests validating every bundled `sync/kylver.*` Luau sync plugin
+//! across bundled themes (`kylver`, `tokyo-night`, `kylver-light`) and all 4 `ThemeTone`s.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+
+use kylver_luau::{
+    ManagedBlockPlacement, ManifestSource, ReloadAction, SyncContextInput, SyncOp, SyncPathsInput,
+    SyncPlan, SyncPlugin, discover_sync_plugins_with_sources,
+};
+use kylver_tokens::{InputConfig, SemanticTokens, ThemeTone, preset_by_name};
+
+const EXPECTED_BUNDLED_TARGETS: &[&str] = &[
+    "kylver.alacritty",
+    "kylver.btop",
+    "kylver.foot",
+    "kylver.ghostty",
+    "kylver.gtk",
+    "kylver.kitty",
+    "kylver.neovim",
+    "kylver.qt",
+    "kylver.tmux",
+    "kylver.vscode",
+    "kylver.xresources",
+    "kylver.zed",
+];
+
+const TEST_THEMES: &[&str] = &["kylver", "tokyo-night", "kylver-light"];
+
+const TEST_TONES: &[ThemeTone] = &[
+    ThemeTone::Default,
+    ThemeTone::Darker,
+    ThemeTone::Lighter,
+    ThemeTone::Contrast,
+];
+
+fn repo_sync_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sync")
+        .canonicalize()
+        .expect("resolve repository sync/ directory")
+}
+
+fn sample_paths() -> SyncPathsInput {
+    SyncPathsInput {
+        home: "/home/tester".to_owned(),
+        config_home: "/home/tester/.config".to_owned(),
+        data_home: "/home/tester/.local/share".to_owned(),
+        cache_home: "/home/tester/.cache".to_owned(),
+        state_home: "/home/tester/.local/state".to_owned(),
+    }
+}
+
+fn sample_input_config() -> InputConfig {
+    let mut cfg = InputConfig::default();
+    cfg.cursor.theme = Some("Bibata-Modern-Classic".to_owned());
+    cfg.cursor.size = Some(24);
+    cfg
+}
+
+fn load_all_bundled_sync_plugins() -> BTreeMap<String, SyncPlugin> {
+    let sync_dir = repo_sync_dir();
+    let discovered = discover_sync_plugins_with_sources(&[(sync_dir, ManifestSource::Bundled)]);
+    let mut plugins = BTreeMap::new();
+    for item in discovered {
+        let plugin = item.unwrap_or_else(|(path, err)| {
+            panic!(
+                "failed to load bundled sync plugin {}: {err}",
+                path.display()
+            )
+        });
+        plugin.manifest().validate().unwrap_or_else(|err| {
+            panic!(
+                "manifest validation failed for {}: {err}",
+                plugin.manifest().id
+            )
+        });
+        let id = plugin.manifest().id.clone();
+        assert!(
+            plugins.insert(id.clone(), plugin).is_none(),
+            "duplicate bundled sync target id `{id}`"
+        );
+    }
+    plugins
+}
+
+fn build_context(theme_slug: &str, tone: ThemeTone) -> SyncContextInput {
+    let raw_tokens: SemanticTokens = preset_by_name(theme_slug)
+        .unwrap_or_else(|| panic!("missing bundled preset `{theme_slug}`"));
+    let input = sample_input_config();
+    let mut ctx = SyncContextInput::from_tokens(raw_tokens, tone, &input, sample_paths());
+    ctx.appearance.icon_theme = Some("Papirus-Dark".to_owned());
+    ctx
+}
+
+fn collect_serialized_payloads(plan: &SyncPlan) -> String {
+    let mut out = String::new();
+    for op in &plan.ops {
+        match op {
+            SyncOp::Write { content, .. } | SyncOp::ManagedBlock { content, .. } => {
+                out.push_str(content);
+                out.push('\n');
+            }
+            SyncOp::MergeJson { patch, .. } | SyncOp::MergeToml { patch, .. } => {
+                out.push_str(&serde_json::to_string(patch).expect("serialize patch"));
+                out.push('\n');
+            }
+            SyncOp::MergeIni { sections, .. } => {
+                out.push_str(&serde_json::to_string(sections).expect("serialize ini sections"));
+                out.push('\n');
+            }
+            SyncOp::Symlink { target, .. } => {
+                out.push_str(target);
+                out.push('\n');
+            }
+            SyncOp::Remove { path } => {
+                out.push_str(path);
+                out.push('\n');
+            }
+            SyncOp::GSettings { schema, key, value } => {
+                out.push_str(schema);
+                out.push('.');
+                out.push_str(key);
+                out.push('=');
+                out.push_str(&value.to_plain_string());
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn assert_no_unexpanded_placeholders(
+    target_id: &str,
+    theme: &str,
+    tone: ThemeTone,
+    plan: &SyncPlan,
+) {
+    for (idx, op) in plan.ops.iter().enumerate() {
+        match op {
+            SyncOp::Write { path, content, .. } | SyncOp::ManagedBlock { path, content, .. } => {
+                assert!(
+                    !content.contains("{{"),
+                    "{target_id} ({theme}/{tone:?}) ops[{idx}] ({path}) contains unexpanded `{{{{` placeholder:\n{content}"
+                );
+                assert!(
+                    !content.contains("}}"),
+                    "{target_id} ({theme}/{tone:?}) ops[{idx}] ({path}) contains unexpanded `}}}}` placeholder:\n{content}"
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn all_12_bundled_sync_targets_exist_and_validate() {
+    let plugins = load_all_bundled_sync_plugins();
+    let actual: BTreeSet<&str> = plugins.keys().map(String::as_str).collect();
+    let expected: BTreeSet<&str> = EXPECTED_BUNDLED_TARGETS.iter().copied().collect();
+
+    assert_eq!(
+        actual, expected,
+        "bundled sync targets in sync/ must match the 12 expected targets"
+    );
+
+    for (id, plugin) in &plugins {
+        let manifest = plugin.manifest();
+        assert_eq!(manifest.id, *id);
+        assert!(!manifest.name.trim().is_empty(), "{id}: empty name");
+        assert!(
+            !manifest.description.trim().is_empty(),
+            "{id}: empty description"
+        );
+        assert!(
+            !manifest.settings_schema.is_empty(),
+            "{id}: expected RuneShell settings_schema entries"
+        );
+        for field in &manifest.settings_schema {
+            assert!(
+                manifest.defaults.contains_key(&field.key),
+                "{id}: settings_schema key `{}` missing from [defaults]",
+                field.key
+            );
+        }
+        assert!(
+            !manifest.permissions.writes.is_empty(),
+            "{id}: expected non-empty permissions.writes"
+        );
+    }
+}
+
+#[test]
+fn all_12_bundled_sync_targets_evaluate_cleanly_across_themes_and_tones() {
+    let plugins = load_all_bundled_sync_plugins();
+    let mut evaluation_count = 0usize;
+
+    for (id, plugin) in &plugins {
+        for &theme_slug in TEST_THEMES {
+            let mut tone_payloads: HashMap<ThemeTone, String> = HashMap::new();
+
+            for &tone in TEST_TONES {
+                let ctx = build_context(theme_slug, tone);
+                let plan = plugin.reduce(&ctx).unwrap_or_else(|err| {
+                    panic!("{id} failed reduce for {theme_slug}/{tone:?}: {err}")
+                });
+
+                assert!(
+                    !plan.ops.is_empty(),
+                    "{id} emitted empty ops for {theme_slug}/{tone:?}"
+                );
+                plan.validate_against(plugin.manifest())
+                    .unwrap_or_else(|err| {
+                        panic!("{id} plan failed validate_against for {theme_slug}/{tone:?}: {err}")
+                    });
+                assert_no_unexpanded_placeholders(id, theme_slug, tone, &plan);
+
+                tone_payloads.insert(tone, collect_serialized_payloads(&plan));
+                evaluation_count += 1;
+            }
+
+            // Every bundled target outputs tone-adjusted hex/RGB color tokens and must reflect
+            // tone shifts between Default, Darker, Lighter, and Contrast.
+            let default_out = &tone_payloads[&ThemeTone::Default];
+            let darker_out = &tone_payloads[&ThemeTone::Darker];
+            let lighter_out = &tone_payloads[&ThemeTone::Lighter];
+            let contrast_out = &tone_payloads[&ThemeTone::Contrast];
+
+            assert_ne!(
+                default_out, darker_out,
+                "{id} ({theme_slug}): Darker tone did not change rendered output vs Default"
+            );
+            assert_ne!(
+                default_out, lighter_out,
+                "{id} ({theme_slug}): Lighter tone did not change rendered output vs Default"
+            );
+            assert_ne!(
+                default_out, contrast_out,
+                "{id} ({theme_slug}): Contrast tone did not change rendered output vs Default"
+            );
+            assert_ne!(
+                darker_out, contrast_out,
+                "{id} ({theme_slug}): Contrast tone produced identical output to Darker"
+            );
+        }
+    }
+
+    assert_eq!(
+        evaluation_count,
+        EXPECTED_BUNDLED_TARGETS.len() * TEST_THEMES.len() * TEST_TONES.len(),
+        "expected 12 * 3 * 4 = 144 evaluations"
+    );
+}
+
+#[test]
+fn gtk_uses_top_css_managed_block_and_emits_file_ops_before_gsettings() {
+    let plugins = load_all_bundled_sync_plugins();
+    let gtk = &plugins["kylver.gtk"];
+
+    assert!(
+        gtk.manifest().permissions.reads.is_empty(),
+        "kylver.gtk should not declare unused permissions.reads"
+    );
+
+    let ctx = build_context("kylver", ThemeTone::Default);
+    let plan = gtk.reduce(&ctx).expect("gtk reduce");
+
+    let mut seen_gsettings = false;
+    let mut found_gtk3_block = false;
+    let mut found_gtk4_block = false;
+    for op in &plan.ops {
+        match op {
+            SyncOp::GSettings { .. } => {
+                seen_gsettings = true;
+            }
+            SyncOp::ManagedBlock {
+                path,
+                marker,
+                comment,
+                content,
+                create_if_missing,
+                placement,
+            } => {
+                assert!(
+                    !seen_gsettings,
+                    "file op `{path}` must be emitted before gsettings ops"
+                );
+                assert_eq!(marker, "kylver.gtk");
+                assert_eq!(comment, "/*");
+                assert_eq!(*placement, ManagedBlockPlacement::Top);
+                assert!(!*create_if_missing);
+                assert_eq!(content, "@import url(\"kylver-colors.css\");");
+                if path == "$XDG_CONFIG_HOME/gtk-3.0/gtk.css" {
+                    found_gtk3_block = true;
+                } else if path == "$XDG_CONFIG_HOME/gtk-4.0/gtk.css" {
+                    found_gtk4_block = true;
+                }
+            }
+            other => {
+                assert!(
+                    !seen_gsettings,
+                    "file op `{other:?}` must be emitted before gsettings ops"
+                );
+            }
+        }
+    }
+
+    assert!(seen_gsettings, "expected gsettings ops after file ops");
+    assert!(
+        found_gtk3_block,
+        "expected managed_block for gtk-3.0/gtk.css"
+    );
+    assert!(
+        found_gtk4_block,
+        "expected managed_block for gtk-4.0/gtk.css"
+    );
+}
+
+#[test]
+fn alacritty_foot_zed_tmux_and_vscode_preserve_user_configs_and_cover_variants() {
+    let plugins = load_all_bundled_sync_plugins();
+
+    // Alacritty union-appends general.import instead of clobbering user imports.
+    let alacritty = &plugins["kylver.alacritty"];
+    let alacritty_plan = alacritty
+        .reduce(&build_context("kylver", ThemeTone::Default))
+        .expect("alacritty reduce");
+    let has_append_import = alacritty_plan.ops.iter().any(|op| {
+        matches!(
+            op,
+            SyncOp::MergeToml {
+                path,
+                create_if_missing: false,
+                append_arrays,
+                ..
+            } if path == "$XDG_CONFIG_HOME/alacritty/alacritty.toml"
+                && append_arrays == &vec!["general.import".to_owned()]
+        )
+    });
+    assert!(
+        has_append_import,
+        "kylver.alacritty must set append_arrays = [\"general.import\"] on alacritty.toml"
+    );
+
+    // Foot places [main]\ninclude=... at the top of foot.ini.
+    let foot = &plugins["kylver.foot"];
+    let foot_plan = foot
+        .reduce(&build_context("kylver", ThemeTone::Default))
+        .expect("foot reduce");
+    let has_top_foot_block = foot_plan.ops.iter().any(|op| {
+        matches!(
+            op,
+            SyncOp::ManagedBlock {
+                path,
+                placement: ManagedBlockPlacement::Top,
+                create_if_missing: false,
+                content,
+                ..
+            } if path == "$XDG_CONFIG_HOME/foot/foot.ini"
+                && content.starts_with("[main]\ninclude=")
+        )
+    });
+    assert!(
+        has_top_foot_block,
+        "kylver.foot must place [main]\\ninclude=... at placement = Top in foot.ini"
+    );
+
+    // Zed always populates both light and dark fields in patch.theme for ThemeSelection::Dynamic.
+    let zed = &plugins["kylver.zed"];
+    for theme_slug in ["tokyo-night", "kylver-light"] {
+        let zed_plan = zed
+            .reduce(&build_context(theme_slug, ThemeTone::Default))
+            .expect("zed reduce");
+        let patch = match &zed_plan.ops[0] {
+            SyncOp::MergeJson { patch, .. } => patch,
+            other => panic!("expected MergeJson op for zed, got {other:?}"),
+        };
+        let theme_obj = patch
+            .get("theme")
+            .and_then(|v| v.as_object())
+            .expect("zed theme object");
+        assert!(
+            theme_obj
+                .get("light")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty()),
+            "zed ({theme_slug}) must populate non-empty theme.light: {theme_obj:?}"
+        );
+        assert!(
+            theme_obj
+                .get("dark")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty()),
+            "zed ({theme_slug}) must populate non-empty theme.dark: {theme_obj:?}"
+        );
+    }
+
+    // tmux covers both $XDG_CONFIG_HOME/tmux/tmux.conf and $HOME/.tmux.conf and escapes special chars.
+    let tmux = &plugins["kylver.tmux"];
+    let mut tmux_ctx = build_context("kylver", ThemeTone::Default);
+    tmux_ctx.paths.config_home = "/home/user/$dir\"with\\slash".to_owned();
+    let tmux_plan = tmux.reduce(&tmux_ctx).expect("tmux reduce");
+    let expected_escaped =
+        r#"source-file -q "/home/user/\$dir\"with\\slash/tmux/kylver-theme.conf""#;
+    let tmux_blocks: Vec<&str> = tmux_plan
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            SyncOp::ManagedBlock {
+                path,
+                content,
+                create_if_missing: false,
+                ..
+            } => {
+                assert_eq!(content, expected_escaped);
+                Some(path.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(tmux_blocks.contains(&"$XDG_CONFIG_HOME/tmux/tmux.conf"));
+    assert!(tmux_blocks.contains(&"$HOME/.tmux.conf"));
+
+    // VS Code covers both Code/User/settings.json and Code - OSS/User/settings.json.
+    let vscode = &plugins["kylver.vscode"];
+    let vscode_plan = vscode
+        .reduce(&build_context("tokyo-night", ThemeTone::Default))
+        .expect("vscode reduce");
+    let vscode_paths: Vec<&str> = vscode_plan
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            SyncOp::MergeJson {
+                path,
+                create_if_missing: false,
+                ..
+            } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(vscode_paths.contains(&"$XDG_CONFIG_HOME/Code/User/settings.json"));
+    assert!(vscode_paths.contains(&"$XDG_CONFIG_HOME/Code - OSS/User/settings.json"));
+}
+
+#[test]
+fn neovim_prefers_native_colorscheme_on_default_tone_and_sanitizes_comments() {
+    let plugins = load_all_bundled_sync_plugins();
+    let nvim = &plugins["kylver.neovim"];
+
+    let default_plan = nvim
+        .reduce(&build_context("tokyo-night", ThemeTone::Default))
+        .expect("neovim default reduce");
+    let default_lua = match &default_plan.ops[0] {
+        SyncOp::Write { content, .. } => content,
+        other => panic!("expected write op, got {other:?}"),
+    };
+    assert!(
+        default_lua.contains("colorscheme = \"tokyonight-night\""),
+        "expected native colorscheme hint on default tone:\n{default_lua}"
+    );
+
+    let darker_plan = nvim
+        .reduce(&build_context("tokyo-night", ThemeTone::Darker))
+        .expect("neovim darker reduce");
+    let darker_lua = match &darker_plan.ops[0] {
+        SyncOp::Write { content, .. } => content,
+        other => panic!("expected write op, got {other:?}"),
+    };
+    assert!(
+        darker_lua.contains("colorscheme = nil"),
+        "expected generated palette fallback (colorscheme = nil) on Darker tone:\n{darker_lua}"
+    );
+
+    // Theme names with newlines must never inject executable lines out of the Lua header comment.
+    let mut newline_ctx = build_context("tokyo-night", ThemeTone::Default);
+    newline_ctx.theme.name = "Evil\nprint('pwned')\r\nTheme".to_owned();
+    let newline_plan = nvim.reduce(&newline_ctx).expect("neovim newline reduce");
+    let newline_lua = match &newline_plan.ops[0] {
+        SyncOp::Write { content, .. } => content,
+        other => panic!("expected write op, got {other:?}"),
+    };
+    let header_line = newline_lua
+        .lines()
+        .nth(1)
+        .expect("second header comment line");
+    assert!(
+        header_line.starts_with("-- Theme: Evil print('pwned') Theme"),
+        "expected sanitized single-line comment header, got: {header_line}"
+    );
+    assert!(
+        newline_lua.contains("name = \"Evil\\nprint('pwned')\\r\\nTheme\""),
+        "expected escaped Lua string literal:\n{newline_lua}"
+    );
+}
+
+#[test]
+fn kitty_settings_overrides_and_opt_in_reload_commands_validate() {
+    let plugins = load_all_bundled_sync_plugins();
+
+    // Kitty muted palette + opacity override + no unused reads
+    let kitty = &plugins["kylver.kitty"];
+    assert!(
+        kitty.manifest().permissions.reads.is_empty(),
+        "kylver.kitty should not declare unused permissions.reads"
+    );
+    let base_ctx = build_context("tokyo-night", ThemeTone::Default);
+    let base_plan = kitty.reduce(&base_ctx).expect("kitty default reduce");
+
+    let mut muted_ctx = base_ctx.clone();
+    muted_ctx
+        .settings
+        .insert("palette_style".to_owned(), serde_json::json!("muted"));
+    muted_ctx
+        .settings
+        .insert("opacity_override".to_owned(), serde_json::json!(0.85));
+    let muted_plan = kitty.reduce(&muted_ctx).expect("kitty muted reduce");
+
+    let base_conf = match &base_plan.ops[0] {
+        SyncOp::Write { content, .. } => content,
+        other => panic!("expected write op, got {other:?}"),
+    };
+    let muted_conf = match &muted_plan.ops[0] {
+        SyncOp::Write { content, .. } => content,
+        other => panic!("expected write op, got {other:?}"),
+    };
+    assert_ne!(base_conf, muted_conf);
+    assert!(muted_conf.contains("background_opacity 0.85"));
+
+    // tmux live_reload command allowlist validation
+    let tmux = &plugins["kylver.tmux"];
+    let mut tmux_ctx = build_context("kylver", ThemeTone::Default);
+    tmux_ctx
+        .settings
+        .insert("live_reload".to_owned(), serde_json::json!(true));
+    tmux_ctx
+        .settings
+        .insert("status_position".to_owned(), serde_json::json!("top"));
+    let tmux_plan = tmux.reduce(&tmux_ctx).expect("tmux live_reload reduce");
+    tmux_plan
+        .validate_against(tmux.manifest())
+        .expect("tmux live_reload plan validates");
+    assert!(matches!(
+        tmux_plan.reload.as_slice(),
+        [ReloadAction::Command { program, args }]
+            if program == "tmux" && args.first().map(String::as_str) == Some("source-file")
+    ));
+
+    // xresources run_xrdb command allowlist validation
+    let xres = &plugins["kylver.xresources"];
+    let mut xres_ctx = build_context("kylver", ThemeTone::Default);
+    xres_ctx
+        .settings
+        .insert("run_xrdb".to_owned(), serde_json::json!(true));
+    let xres_plan = xres.reduce(&xres_ctx).expect("xresources run_xrdb reduce");
+    xres_plan
+        .validate_against(xres.manifest())
+        .expect("xresources run_xrdb plan validates");
+    assert!(matches!(
+        xres_plan.reload.as_slice(),
+        [ReloadAction::Command { program, args }]
+            if program == "xrdb" && args.first().map(String::as_str) == Some("-merge")
+    ));
+}

@@ -9,6 +9,7 @@ pub mod font_picker;
 pub mod host;
 pub mod instance;
 pub mod pages;
+pub mod schema_form;
 pub mod state;
 pub mod view;
 pub mod watcher;
@@ -43,6 +44,7 @@ pub use instance::{
     FocusRequest, SOCKET_NAME, SingleInstanceServer, default_socket_path, try_focus_existing,
     try_focus_existing_at,
 };
+pub use schema_form::SchemaFormTarget;
 pub use state::{
     DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup,
     NavSection, SettingsPage, SettingsState, ThemeFilter, key_event_to_chord,
