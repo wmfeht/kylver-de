@@ -4236,4 +4236,347 @@ return M
             );
         }
     }
+
+    #[test]
+    fn bundled_layouts_focus_and_move_direction_are_spatial() {
+        use kylver_core::{
+            Action, CompositorState, Direction, LayoutEngine, Rect, Size, reduce_with_layout,
+        };
+
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut reg = LayoutPluginRegistry::discover(vec![layouts_root], None);
+        let available = reg.ordered_layout_ids();
+
+        // 1. Issue #126 tiled repro across `kylver.master` and `kylver.dwindle` at 1920x1080:
+        //    win1: (12, 12, 1037, 1056) left
+        //    win2: (1059, 12, 849, 523) top-right
+        //    win3: (1059, 545, 849, 523) bottom-right
+        let left_rect = Rect::new(12.0, 12.0, 1037.0, 1056.0);
+        let top_right_rect = Rect::new(1059.0, 12.0, 849.0, 523.0);
+        let bottom_right_rect = Rect::new(1059.0, 545.0, 849.0, 523.0);
+
+        for layout_id in [DEFAULT_MASTER_LAYOUT_ID, DEFAULT_DWINDLE_LAYOUT_ID] {
+            reg.drop_workspace_state(1);
+            let mut state = CompositorState::new(Size::new(1920, 1080));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: available.clone(),
+                    default_layout: layout_id.to_owned(),
+                },
+                Some(&mut reg),
+            );
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut reg));
+            }
+            assert_eq!(
+                state.window(w1).expect("w1").desired_pose.rect,
+                left_rect,
+                "{layout_id}"
+            );
+            assert_eq!(
+                state.window(w2).expect("w2").desired_pose.rect,
+                top_right_rect,
+                "{layout_id}"
+            );
+            assert_eq!(
+                state.window(w3).expect("w3").desired_pose.rect,
+                bottom_right_rect,
+                "{layout_id}"
+            );
+
+            // FocusDirection: win3 + Left -> win1 (not win2); win1 + Down/Up/Left -> no-op.
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Left),
+                Some(&mut reg),
+            );
+            assert_eq!(
+                state.focused_window(),
+                Some(w1),
+                "{layout_id}: FocusDirection(Left) from bottom-right w3 must focus left w1"
+            );
+
+            for dir in [Direction::Down, Direction::Up, Direction::Left] {
+                let _ = reduce_with_layout(&mut state, Action::FocusDirection(dir), Some(&mut reg));
+                assert_eq!(
+                    state.focused_window(),
+                    Some(w1),
+                    "{layout_id}: FocusDirection({dir:?}) from full-height left w1 must be a no-op"
+                );
+            }
+
+            // FocusDirection: win3 + Up -> win2; win2 + Left -> win1; win2 + Down -> win3;
+            // boundary directions on win2/win3 are no-ops.
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w3 }, Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Up),
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(w2), "{layout_id}");
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Up),
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(w2), "{layout_id}");
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Right),
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(w2), "{layout_id}");
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Left),
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(w1), "{layout_id}");
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w2 }, Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Down),
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+            for dir in [Direction::Down, Direction::Right] {
+                let _ = reduce_with_layout(&mut state, Action::FocusDirection(dir), Some(&mut reg));
+                assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+            }
+
+            // MoveDirection: win3 + Left swaps with left win1 (moving win3 into left slot and
+            // leaving win2 untouched at top-right).
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::MoveDirection(Direction::Left),
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w3, w2, w1],
+                "{layout_id}: MoveDirection(Left) from w3 must swap with w1, not w2"
+            );
+            assert_eq!(
+                state.window(w3).expect("w3").desired_pose.rect,
+                left_rect,
+                "{layout_id}"
+            );
+            assert_eq!(
+                state.window(w2).expect("w2").desired_pose.rect,
+                top_right_rect,
+                "{layout_id}"
+            );
+            assert_eq!(
+                state.window(w1).expect("w1").desired_pose.rect,
+                bottom_right_rect,
+                "{layout_id}"
+            );
+
+            // MoveDirection from left win3 in Down/Up/Left -> no-op.
+            for dir in [Direction::Down, Direction::Up, Direction::Left] {
+                let _ = reduce_with_layout(&mut state, Action::MoveDirection(dir), Some(&mut reg));
+                assert_eq!(
+                    state.active_workspace_window_order(),
+                    vec![w3, w2, w1],
+                    "{layout_id}: MoveDirection({dir:?}) from left slot must be a no-op"
+                );
+            }
+
+            // MoveDirection(Up) from bottom-right w1 swaps with top-right w2; Up/Right at top
+            // edge are no-ops.
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w1 }, Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::MoveDirection(Direction::Up),
+                Some(&mut reg),
+            );
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w3, w1, w2],
+                "{layout_id}"
+            );
+            assert_eq!(
+                state.window(w1).expect("w1").desired_pose.rect,
+                top_right_rect,
+                "{layout_id}"
+            );
+            assert_eq!(
+                state.window(w2).expect("w2").desired_pose.rect,
+                bottom_right_rect,
+                "{layout_id}"
+            );
+            for dir in [Direction::Up, Direction::Right] {
+                let _ = reduce_with_layout(&mut state, Action::MoveDirection(dir), Some(&mut reg));
+                assert_eq!(
+                    state.active_workspace_window_order(),
+                    vec![w3, w1, w2],
+                    "{layout_id}"
+                );
+            }
+        }
+
+        // 2. 4-window `kylver.dwindle`: bottom-right-right w4 + MoveDirection(Up) must swap with
+        //    top-right w2 (above it), NOT bottom-right-left w3 (to its left in list order).
+        {
+            reg.drop_workspace_state(1);
+            let mut state = CompositorState::new(Size::new(1920, 1080));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: available.clone(),
+                    default_layout: DEFAULT_DWINDLE_LAYOUT_ID.to_owned(),
+                },
+                Some(&mut reg),
+            );
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            let w4 = state.allocate_window_id();
+            for id in [w1, w2, w3, w4] {
+                let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut reg));
+            }
+            let w2_rect_before = state.window(w2).expect("w2").desired_pose.rect;
+            let w3_rect_before = state.window(w3).expect("w3").desired_pose.rect;
+            let w4_rect_before = state.window(w4).expect("w4").desired_pose.rect;
+            assert_eq!(state.focused_window(), Some(w4));
+
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::MoveDirection(Direction::Up),
+                Some(&mut reg),
+            );
+            assert_eq!(
+                state.active_workspace_window_order(),
+                vec![w1, w4, w3, w2],
+                "dwindle: MoveDirection(Up) from bottom-right w4 must swap with top-right w2"
+            );
+            assert_eq!(
+                state.window(w4).expect("w4").desired_pose.rect,
+                w2_rect_before
+            );
+            assert_eq!(
+                state.window(w3).expect("w3").desired_pose.rect,
+                w3_rect_before
+            );
+            assert_eq!(
+                state.window(w2).expect("w2").desired_pose.rect,
+                w4_rect_before
+            );
+        }
+
+        // 3. Issue #126 floating repro across all three layouts (`master`, `dwindle`, `floating`):
+        //    create w1, w2, w3 and place them at x=1300, 700, 100 (right-to-left against creation
+        //    order). Focus w2: Right -> w1, Left -> w3. MoveDirection is a no-op for floating.
+        for layout_id in [
+            DEFAULT_MASTER_LAYOUT_ID,
+            DEFAULT_DWINDLE_LAYOUT_ID,
+            DEFAULT_FLOATING_LAYOUT_ID,
+        ] {
+            reg.drop_workspace_state(1);
+            let mut state = CompositorState::new(Size::new(1920, 1080));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: available.clone(),
+                    default_layout: layout_id.to_owned(),
+                },
+                Some(&mut reg),
+            );
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut reg));
+            }
+            let r1 = Rect::new(1300.0, 200.0, 400.0, 300.0);
+            let r2 = Rect::new(700.0, 200.0, 400.0, 300.0);
+            let r3 = Rect::new(100.0, 200.0, 400.0, 300.0);
+            for (id, rect) in [(w1, r1), (w2, r2), (w3, r3)] {
+                let _ = reduce_with_layout(
+                    &mut state,
+                    Action::SetFloatingRect { id, rect },
+                    Some(&mut reg),
+                );
+            }
+
+            let _ = reduce_with_layout(&mut state, Action::FocusWindow { id: w2 }, Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Right),
+                Some(&mut reg),
+            );
+            assert_eq!(
+                state.focused_window(),
+                Some(w1),
+                "{layout_id}: Right from middle floating w2 (x=700) must focus rightmost w1 (x=1300)"
+            );
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Right),
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(w1), "{layout_id}");
+
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Left),
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(w2), "{layout_id}");
+
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Left),
+                Some(&mut reg),
+            );
+            assert_eq!(
+                state.focused_window(),
+                Some(w3),
+                "{layout_id}: Left from middle floating w2 (x=700) must focus leftmost w3 (x=100)"
+            );
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusDirection(Direction::Left),
+                Some(&mut reg),
+            );
+            assert_eq!(state.focused_window(), Some(w3), "{layout_id}");
+
+            // MoveDirection on floating windows does not alter window order or rects.
+            let order_before = state.active_workspace_window_order();
+            for dir in [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down,
+            ] {
+                let _ = reduce_with_layout(&mut state, Action::MoveDirection(dir), Some(&mut reg));
+                assert_eq!(
+                    state.active_workspace_window_order(),
+                    order_before,
+                    "{layout_id}: MoveDirection({dir:?}) on floating window must be a no-op"
+                );
+                assert_eq!(
+                    state.window(w1).expect("w1").desired_pose.rect,
+                    r1,
+                    "{layout_id}"
+                );
+                assert_eq!(
+                    state.window(w2).expect("w2").desired_pose.rect,
+                    r2,
+                    "{layout_id}"
+                );
+                assert_eq!(
+                    state.window(w3).expect("w3").desired_pose.rect,
+                    r3,
+                    "{layout_id}"
+                );
+            }
+        }
+    }
 }
