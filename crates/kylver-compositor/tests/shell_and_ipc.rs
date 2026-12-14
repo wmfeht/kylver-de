@@ -232,8 +232,11 @@ struct TrustedShellClient {
     frame_dones: Vec<(u32, u32, u32)>,
     pointer_entered_surface_ids: Vec<wayland_client::backend::ObjectId>,
     pointer_enters: Vec<(wayland_client::backend::ObjectId, f64, f64)>,
+    current_pointer_surface: Option<wayland_client::backend::ObjectId>,
     pointer_button_count: usize,
+    pointer_button_surfaces: Vec<Option<wayland_client::backend::ObjectId>>,
     keyboard_entered_surface_ids: Vec<wayland_client::backend::ObjectId>,
+    current_keyboard_surface: Option<wayland_client::backend::ObjectId>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for TrustedShellClient {
@@ -383,16 +386,25 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TrustedShellClient {
                 surface_y,
                 ..
             } => {
+                state.current_pointer_surface = Some(surface.id());
                 state.pointer_entered_surface_ids.push(surface.id());
                 state
                     .pointer_enters
                     .push((surface.id(), surface_x, surface_y));
+            }
+            wl_pointer::Event::Leave { surface, .. }
+                if state.current_pointer_surface.as_ref() == Some(&surface.id()) =>
+            {
+                state.current_pointer_surface = None;
             }
             wl_pointer::Event::Button {
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
                 ..
             } => {
                 state.pointer_button_count += 1;
+                state
+                    .pointer_button_surfaces
+                    .push(state.current_pointer_surface.clone());
             }
             _ => {}
         }
@@ -408,8 +420,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for TrustedShellClient {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_keyboard::Event::Enter { surface, .. } = event {
-            state.keyboard_entered_surface_ids.push(surface.id());
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                state.current_keyboard_surface = Some(surface.id());
+                state.keyboard_entered_surface_ids.push(surface.id());
+            }
+            wl_keyboard::Event::Leave { surface, .. }
+                if state.current_keyboard_surface.as_ref() == Some(&surface.id()) =>
+            {
+                state.current_keyboard_surface = None;
+            }
+            _ => {}
         }
     }
 }
@@ -1568,5 +1589,193 @@ fn theme_set_and_roundness_ipc_broadcast_theme_changed_toml() {
     .expect("wallpaper clear");
     assert!(clear_wp.is_ok());
 
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn capture_overlay_focus_and_pointer_above_open_start_menu() {
+    let harness = Harness::start(Size::new(1280, 720));
+
+    // Open a managed window so we can also verify clean focus restoration once all panels close.
+    let untrusted_stream =
+        UnixStream::connect(harness.handle.socket_path()).expect("connect untrusted");
+    let untrusted_conn = Connection::from_socket(untrusted_stream).expect("untrusted conn");
+    let mut untrusted_queue = untrusted_conn.new_event_queue::<UntrustedClient>();
+    let u_qh = untrusted_queue.handle();
+    let _u_reg = untrusted_conn.display().get_registry(&u_qh, ());
+    let mut untrusted = UntrustedClient::default();
+    untrusted_queue
+        .roundtrip(&mut untrusted)
+        .expect("untrusted roundtrip");
+    untrusted.keyboard = Some(
+        untrusted
+            .seat
+            .as_ref()
+            .expect("seat")
+            .get_keyboard(&u_qh, ()),
+    );
+    let win_surface = untrusted
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&u_qh, ());
+    let win_xdg = untrusted
+        .wm_base
+        .as_ref()
+        .expect("wm_base")
+        .get_xdg_surface(&win_surface, &u_qh, ());
+    let win_toplevel = win_xdg.get_toplevel(&u_qh, ());
+    win_surface.commit();
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.last_configure_size.is_some() && u.keyboard_focused,
+    );
+
+    // Connect trusted shell with both keyboard and pointer bound.
+    let trusted_stream = harness
+        .handle
+        .connect_trusted_shell()
+        .expect("connect trusted shell");
+    let trusted_conn = Connection::from_socket(trusted_stream).expect("trusted conn");
+    let mut trusted_queue = trusted_conn.new_event_queue::<TrustedShellClient>();
+    let t_qh = trusted_queue.handle();
+    let _t_reg = trusted_conn.display().get_registry(&t_qh, ());
+    let mut shell = TrustedShellClient::default();
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("trusted roundtrip");
+    shell.pointer = Some(shell.seat.as_ref().expect("seat").get_pointer(&t_qh, ()));
+    shell.keyboard = Some(shell.seat.as_ref().expect("seat").get_keyboard(&t_qh, ()));
+    let manager = shell
+        .manager
+        .as_ref()
+        .expect("kylver_shell_manager_v1")
+        .clone();
+    let compositor = shell.compositor.as_ref().expect("wl_compositor").clone();
+
+    // Create `capture-overlay` BEFORE `launcher` so `launcher` gets a higher PanelId.
+    let capture_surface = compositor.create_surface(&t_qh, ());
+    let capture_panel = manager.create_panel(
+        &capture_surface,
+        None,
+        PanelRole::Modal,
+        PanelLayer::Overlay,
+        "capture-overlay".to_owned(),
+        &t_qh,
+        100,
+    );
+    capture_panel.set_geometry(0, 0, 1280, 720);
+    capture_panel.set_keyboard_interactivity(KeyboardInteractivity::None);
+    capture_panel.set_visible(0);
+
+    let launcher_surface = compositor.create_surface(&t_qh, ());
+    let launcher_panel = manager.create_panel(
+        &launcher_surface,
+        None,
+        PanelRole::Launcher,
+        PanelLayer::Overlay,
+        "launcher".to_owned(),
+        &t_qh,
+        101,
+    );
+    launcher_panel.set_geometry(0, 0, 1280, 720);
+    launcher_panel.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    launcher_panel.set_visible(1);
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("flush initial panel setup");
+
+    // 1. Start Menu is open and owns exclusive keyboard + pointer focus.
+    harness
+        .handle
+        .send_pointer_motion(500.0, 320.0)
+        .expect("move pointer over launcher");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| {
+            s.current_keyboard_surface.as_ref() == Some(&launcher_surface.id())
+                && s.current_pointer_surface.as_ref() == Some(&launcher_surface.id())
+        },
+    );
+
+    // 2. Show `capture-overlay` WITHOUT hiding `launcher`: keyboard + pointer focus MUST move to
+    //    `capture-overlay`, and clicking at (500, 320) MUST hit `capture-overlay`, NOT `launcher`.
+    capture_panel.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    capture_panel.set_visible(1);
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| {
+            s.current_keyboard_surface.as_ref() == Some(&capture_surface.id())
+                && s.current_pointer_surface.as_ref() == Some(&capture_surface.id())
+        },
+    );
+
+    shell.pointer_button_surfaces.clear();
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("press left button on capture-overlay");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release left button on capture-overlay");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| !s.pointer_button_surfaces.is_empty(),
+    );
+    assert_eq!(
+        shell.pointer_button_surfaces,
+        vec![Some(capture_surface.id())],
+        "pointer clicks must target capture-overlay, never passing through to launcher"
+    );
+
+    // 3. Hide `capture-overlay` (cancel or complete): keyboard + pointer focus MUST return cleanly
+    //    to the still-visible Start Menu (`launcher`).
+    capture_panel.set_keyboard_interactivity(KeyboardInteractivity::None);
+    capture_panel.set_visible(0);
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| {
+            s.current_keyboard_surface.as_ref() == Some(&launcher_surface.id())
+                && s.current_pointer_surface.as_ref() == Some(&launcher_surface.id())
+        },
+    );
+
+    // 4. Close Start Menu -> keyboard focus returns cleanly to the managed window.
+    launcher_panel.set_keyboard_interactivity(KeyboardInteractivity::None);
+    launcher_panel.set_visible(0);
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("flush launcher hide");
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.keyboard_focused,
+    );
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.current_keyboard_surface.is_none(),
+    );
+
+    capture_panel.destroy();
+    launcher_panel.destroy();
+    capture_surface.destroy();
+    launcher_surface.destroy();
+    win_toplevel.destroy();
+    win_xdg.destroy();
+    win_surface.destroy();
     harness.handle.stop().expect("clean shutdown");
 }
