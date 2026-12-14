@@ -18,27 +18,29 @@
 use std::{
     collections::HashMap,
     io::{self, Cursor},
-    os::fd::{AsFd, OwnedFd},
+    os::fd::OwnedFd,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use image::{ImageFormat, RgbaImage, imageops};
+use rustix::{
+    event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
+    io::{Errno, read as rustix_read, write as rustix_write},
+};
 use thiserror::Error;
 use tokio::{
-    io::Interest,
-    net::UnixStream as TokioUnixStream,
     sync::{mpsc, oneshot},
-    time::{Instant as TokioInstant, sleep_until, timeout as tokio_timeout},
+    time::timeout as tokio_timeout,
 };
 use tracing::{debug, warn};
 use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
-    backend::WaylandError,
+    Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
+    backend::{ReadEventsGuard, WaylandError},
     protocol::{
         wl_buffer::WlBuffer,
         wl_output::{self, WlOutput},
@@ -656,11 +658,32 @@ pub enum CaptureError {
     ImageEncode(String),
 }
 
+#[derive(Clone, Debug)]
+struct WorkerCommandSender {
+    tx: mpsc::UnboundedSender<WorkerCommand>,
+    wakeup: Arc<OwnedFd>,
+}
+
+impl WorkerCommandSender {
+    fn send(&self, cmd: WorkerCommand) -> Result<(), CaptureError> {
+        self.tx.send(cmd).map_err(|_| CaptureError::WorkerStopped)?;
+        signal_eventfd(&self.wakeup);
+        Ok(())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
 /// Thread-safe handle to the background `kylver-pw-wl` Wayland capture client worker.
 #[derive(Debug)]
 pub struct WaylandCaptureClient {
     catalog: Arc<RwLock<CaptureCatalog>>,
-    cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
+    cmd_tx: WorkerCommandSender,
+    alive: Arc<AtomicBool>,
+    #[cfg(test)]
+    poll_iterations: Arc<AtomicU64>,
     next_session_id: AtomicU64,
     next_snapshot_id: AtomicU64,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -668,7 +691,7 @@ pub struct WaylandCaptureClient {
 
 struct SnapshotCancelGuard {
     snapshot_id: u64,
-    cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
+    cmd_tx: WorkerCommandSender,
     armed: bool,
 }
 
@@ -699,15 +722,37 @@ impl WaylandCaptureClient {
 
     /// Starts the `kylver-pw-wl` worker thread over an already established Wayland [`Connection`].
     pub fn connect_with_connection(conn: Connection) -> Result<Self, CaptureError> {
+        let wakeup_fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+            .map_err(|err| CaptureError::WorkerSpawn(format!("eventfd failed: {err}")))?;
+        let wakeup = Arc::new(wakeup_fd);
         let catalog = Arc::new(RwLock::new(CaptureCatalog::new()));
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        #[cfg(test)]
+        let poll_iterations = Arc::new(AtomicU64::new(0));
+        let (raw_tx, cmd_rx) = mpsc::unbounded_channel();
+        let cmd_tx = WorkerCommandSender {
+            tx: raw_tx,
+            wakeup: Arc::clone(&wakeup),
+        };
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), CaptureError>>(1);
         let worker_catalog = Arc::clone(&catalog);
+        let worker_alive = Arc::clone(&alive);
+        #[cfg(test)]
+        let worker_iterations = Arc::clone(&poll_iterations);
 
         let handle = thread::Builder::new()
             .name("kylver-pw-wl".to_owned())
             .spawn(move || {
-                run_wayland_worker(conn, worker_catalog, cmd_rx, ready_tx);
+                run_wayland_worker(
+                    conn,
+                    worker_catalog,
+                    cmd_rx,
+                    wakeup,
+                    worker_alive,
+                    #[cfg(test)]
+                    worker_iterations,
+                    ready_tx,
+                );
             })
             .map_err(|err| CaptureError::WorkerSpawn(err.to_string()))?;
 
@@ -715,6 +760,9 @@ impl WaylandCaptureClient {
             Ok(Ok(())) => Ok(Self {
                 catalog,
                 cmd_tx,
+                alive,
+                #[cfg(test)]
+                poll_iterations,
                 next_session_id: AtomicU64::new(1),
                 next_snapshot_id: AtomicU64::new(1),
                 worker: Mutex::new(Some(handle)),
@@ -728,6 +776,18 @@ impl WaylandCaptureClient {
                 Err(CaptureError::WorkerStopped)
             }
         }
+    }
+
+    /// Returns `true` while the background `kylver-pw-wl` worker thread is still running and
+    /// connected to the Wayland compositor.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.cmd_tx.is_closed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_iterations(&self) -> u64 {
+        self.poll_iterations.load(Ordering::Relaxed)
     }
 
     /// Returns a cloned snapshot of the live output and toplevel catalog.
@@ -839,9 +899,7 @@ impl WaylandCaptureClient {
 
     /// Dispatches a [`CaptureSessionCommand`] to the `kylver-pw-wl` worker thread.
     pub fn send_session_command(&self, cmd: CaptureSessionCommand) -> Result<(), CaptureError> {
-        self.cmd_tx
-            .send(WorkerCommand::Session(cmd))
-            .map_err(|_| CaptureError::WorkerStopped)
+        self.cmd_tx.send(WorkerCommand::Session(cmd))
     }
 
     /// Signals the `kylver-pw-wl` worker thread to tear down all active sessions and exit cleanly.
@@ -855,6 +913,7 @@ impl WaylandCaptureClient {
         {
             let _ = handle.join();
         }
+        self.alive.store(false, Ordering::Release);
     }
 }
 
@@ -1097,7 +1156,7 @@ struct CursorCaptureSubsession {
     constraints: Option<SessionConstraints>,
     pool: Option<ShmBufferPool>,
     in_flight: Option<InFlightFrame>,
-    retry_deadline: Option<TokioInstant>,
+    retry_deadline: Option<Instant>,
     state: CursorState,
     stopped: bool,
 }
@@ -1125,7 +1184,7 @@ struct ContinuousCaptureSession {
     preferred_format: Option<PixelFormat>,
     pool: Option<ShmBufferPool>,
     in_flight: Option<InFlightFrame>,
-    retry_deadline: Option<TokioInstant>,
+    retry_deadline: Option<Instant>,
     paused: bool,
     stopped: bool,
     event_tx: mpsc::UnboundedSender<CaptureSessionEvent>,
@@ -1314,8 +1373,8 @@ impl CaptureClientState {
         }
     }
 
-    fn earliest_retry_deadline(&self) -> Option<TokioInstant> {
-        let mut earliest: Option<TokioInstant> = None;
+    fn earliest_retry_deadline(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
         for session in self.sessions.values() {
             if session.paused || session.stopped {
                 continue;
@@ -1333,7 +1392,7 @@ impl CaptureClientState {
         earliest
     }
 
-    fn fire_due_retries(&mut self, now: TokioInstant, qh: &QueueHandle<Self>) {
+    fn fire_due_retries(&mut self, now: Instant, qh: &QueueHandle<Self>) {
         let mut due_content = Vec::new();
         let mut due_cursor = Vec::new();
         for (&session_id, session) in &mut self.sessions {
@@ -1798,23 +1857,133 @@ impl CaptureClientState {
     }
 }
 
+struct WorkerAliveGuard {
+    alive: Arc<AtomicBool>,
+}
+
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+    }
+}
+
+fn signal_eventfd(fd: &OwnedFd) {
+    let one = 1_u64.to_ne_bytes();
+    loop {
+        match rustix_write(fd, &one) {
+            Ok(_) | Err(Errno::AGAIN) => break,
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn drain_eventfd(fd: &OwnedFd) {
+    let mut buf = [0_u8; 8];
+    loop {
+        match rustix_read(fd, &mut buf) {
+            Ok(_) => continue,
+            Err(Errno::INTR) => continue,
+            Err(Errno::AGAIN) | Err(_) => break,
+        }
+    }
+}
+
+fn duration_to_timespec(dur: Duration) -> Timespec {
+    Timespec::try_from(dur).unwrap_or(Timespec {
+        tv_sec: i64::MAX,
+        tv_nsec: 0,
+    })
+}
+
+/// Drains all queued commands from `cmd_rx`. Returns `false` when the worker should shut down.
+fn drain_worker_commands(
+    cmd_rx: &mut mpsc::UnboundedReceiver<WorkerCommand>,
+    state: &mut CaptureClientState,
+    qh: &QueueHandle<CaptureClientState>,
+) -> bool {
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(WorkerCommand::Snapshot {
+                snapshot_id,
+                target,
+                include_cursor,
+                reply_tx,
+            }) => {
+                state.start_snapshot(snapshot_id, target, include_cursor, reply_tx, qh);
+            }
+            Ok(WorkerCommand::CancelSnapshot { snapshot_id }) => {
+                state.cancel_snapshot(snapshot_id);
+            }
+            Ok(WorkerCommand::Session(cmd)) => {
+                state.handle_session_command(cmd, qh);
+            }
+            Ok(WorkerCommand::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                return false;
+            }
+            Err(mpsc::error::TryRecvError::Empty) => return true,
+        }
+    }
+}
+
+const MAX_PREPARE_READ_ATTEMPTS: usize = 16;
+
+fn flush_nonblocking(conn: &Connection) -> Result<bool, DispatchError> {
+    match conn.flush() {
+        Ok(()) => Ok(false),
+        Err(WaylandError::Io(io_err))
+            if io_err.kind() == io::ErrorKind::WouldBlock
+                || io_err.kind() == io::ErrorKind::Interrupted =>
+        {
+            Ok(true)
+        }
+        Err(err) => Err(DispatchError::Backend(err)),
+    }
+}
+
+fn prepare_read_with<T, FStep>(mut step: FStep) -> Result<(T, bool), DispatchError>
+where
+    FStep: FnMut() -> Result<(Option<T>, bool), DispatchError>,
+{
+    for _ in 0..MAX_PREPARE_READ_ATTEMPTS {
+        let (maybe_guard, flush_pending) = step()?;
+        if let Some(read_guard) = maybe_guard {
+            return Ok((read_guard, flush_pending));
+        }
+    }
+
+    Err(DispatchError::Backend(WaylandError::Io(io::Error::other(
+        "Wayland prepare_read() repeatedly returned None after dispatch_pending",
+    ))))
+}
+
+/// Dispatches all pending Wayland events, flushes outgoing requests, and acquires a
+/// [`ReadEventsGuard`] for the next `poll()` wait.
+///
+/// Boundedly loops if `prepare_read()` returns `None` (indicating events are already buffered in
+/// `event_queue`) so the caller never enters a tight busy-spin.
+fn prepare_read_after_dispatch<D>(
+    conn: &Connection,
+    event_queue: &mut EventQueue<D>,
+    state: &mut D,
+) -> Result<(ReadEventsGuard, bool), DispatchError> {
+    prepare_read_with(|| {
+        let _ = event_queue.dispatch_pending(state)?;
+        let flush_pending = flush_nonblocking(conn)?;
+        Ok((event_queue.prepare_read(), flush_pending))
+    })
+}
+
 fn run_wayland_worker(
     conn: Connection,
     catalog: Arc<RwLock<CaptureCatalog>>,
     mut cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
+    wakeup_fd: Arc<OwnedFd>,
+    alive: Arc<AtomicBool>,
+    #[cfg(test)] poll_iterations: Arc<AtomicU64>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), CaptureError>>,
 ) {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            let _ = ready_tx.send(Err(CaptureError::WorkerSpawn(err.to_string())));
-            return;
-        }
-    };
+    let _alive_guard = WorkerAliveGuard { alive };
 
     let mut event_queue: EventQueue<CaptureClientState> = conn.new_event_queue();
     let qh = event_queue.handle();
@@ -1835,148 +2004,122 @@ fn run_wayland_worker(
         return;
     }
 
-    let dup_wl_fd = match conn.as_fd().try_clone_to_owned() {
-        Ok(fd) => fd,
-        Err(err) => {
-            let _ = ready_tx.send(Err(CaptureError::WorkerSpawn(err.to_string())));
-            return;
-        }
-    };
-
-    let std_wl_stream = std::os::unix::net::UnixStream::from(dup_wl_fd);
-    if let Err(err) = std_wl_stream.set_nonblocking(true) {
-        let _ = ready_tx.send(Err(CaptureError::WorkerSpawn(err.to_string())));
-        return;
-    }
-
     let _ = ready_tx.send(Ok(()));
 
-    runtime.block_on(async move {
-        let async_stream = match TokioUnixStream::from_std(std_wl_stream) {
-            Ok(stream) => stream,
-            Err(err) => {
-                warn!(error = %err, "failed to wrap Wayland socket in tokio UnixStream");
-                state.teardown_all(StopReason::Disconnected);
-                return;
-            }
-        };
+    // Level-triggered kernel poll(2) loop: guarantees the worker blocks at 0% CPU whenever no
+    // Wayland bytes, commands, or retry deadlines are pending, and exits cleanly on peer EOF.
+    loop {
+        // Drain eventfd BEFORE draining cmd_rx so concurrent senders can never lose a wakeup.
+        drain_eventfd(&wakeup_fd);
+        if !drain_worker_commands(&mut cmd_rx, &mut state, &qh) {
+            state.teardown_all(StopReason::Requested);
+            let _ = conn.flush();
+            break;
+        }
 
-        loop {
-            if let Err(err) = event_queue.dispatch_pending(&mut state) {
-                warn!(error = %err, "Wayland dispatch_pending failed");
-                state.teardown_all(StopReason::Disconnected);
-                break;
-            }
-            let flush_pending = match conn.flush() {
-                Ok(()) => false,
-                Err(WaylandError::Io(io_err)) if io_err.kind() == io::ErrorKind::WouldBlock => true,
+        state.fire_due_retries(Instant::now(), &qh);
+
+        let (read_guard, flush_pending) =
+            match prepare_read_after_dispatch(&conn, &mut event_queue, &mut state) {
+                Ok(prepared) => prepared,
                 Err(err) => {
-                    debug!(error = %err, "Wayland connection flush ended");
+                    debug!(error = %err, "Wayland worker ending before poll");
                     state.teardown_all(StopReason::Disconnected);
                     break;
                 }
             };
 
-            let Some(read_guard) = event_queue.prepare_read() else {
+        let poll_timeout = if let Some(deadline) = state.earliest_retry_deadline() {
+            let now = Instant::now();
+            if deadline <= now {
+                drop(read_guard);
+                state.fire_due_retries(now, &qh);
                 continue;
-            };
+            }
+            Some(duration_to_timespec(
+                deadline.saturating_duration_since(now),
+            ))
+        } else {
+            None
+        };
 
-            let retry_deadline = state.earliest_retry_deadline();
-            let has_retry = retry_deadline.is_some();
-            let retry_target = retry_deadline.unwrap_or_else(TokioInstant::now);
+        #[cfg(test)]
+        poll_iterations.fetch_add(1, Ordering::Relaxed);
 
-            tokio::select! {
-                maybe_cmd = cmd_rx.recv() => {
+        let (wl_revents, wakeup_revents) = {
+            let wl_fd = read_guard.connection_fd();
+            let mut wl_events = PollFlags::IN;
+            if flush_pending {
+                wl_events |= PollFlags::OUT;
+            }
+            let mut poll_fds = [
+                PollFd::new(&wl_fd, wl_events),
+                PollFd::new(&wakeup_fd, PollFlags::IN),
+            ];
+            match poll(&mut poll_fds, poll_timeout.as_ref()) {
+                Ok(_) => (poll_fds[0].revents(), poll_fds[1].revents()),
+                Err(Errno::INTR) => {
                     drop(read_guard);
-                    match maybe_cmd {
-                        Some(WorkerCommand::Snapshot {
-                            snapshot_id,
-                            target,
-                            include_cursor,
-                            reply_tx,
-                        }) => {
-                            state.start_snapshot(snapshot_id, target, include_cursor, reply_tx, &qh);
-                        }
-                        Some(WorkerCommand::CancelSnapshot { snapshot_id }) => {
-                            state.cancel_snapshot(snapshot_id);
-                        }
-                        Some(WorkerCommand::Session(cmd)) => {
-                            state.handle_session_command(cmd, &qh);
-                        }
-                        Some(WorkerCommand::Shutdown) | None => {
-                            state.teardown_all(StopReason::Requested);
-                            let _ = conn.flush();
-                            break;
-                        }
-                    }
+                    continue;
                 }
-                () = sleep_until(retry_target), if has_retry => {
+                Err(err) => {
                     drop(read_guard);
-                    state.fire_due_retries(TokioInstant::now(), &qh);
-                }
-                writable_res = async_stream.writable(), if flush_pending => {
-                    drop(read_guard);
-                    match writable_res {
-                        Ok(()) => {
-                            let flush_res = async_stream.try_io(Interest::WRITABLE, || {
-                                match conn.flush() {
-                                    Ok(()) => Ok(()),
-                                    Err(WaylandError::Io(io_err)) => Err(io_err),
-                                    Err(WaylandError::Protocol(proto_err)) => {
-                                        Err(io::Error::other(proto_err.to_string()))
-                                    }
-                                }
-                            });
-                            match flush_res {
-                                Ok(()) => {}
-                                Err(io_err) if io_err.kind() == io::ErrorKind::WouldBlock => {}
-                                Err(err) => {
-                                    debug!(error = %err, "Wayland socket flush ended");
-                                    state.teardown_all(StopReason::Disconnected);
-                                    break;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "Wayland UnixStream writable wait failed");
-                            state.teardown_all(StopReason::Disconnected);
-                            break;
-                        }
-                    }
-                }
-                ready_res = async_stream.readable() => {
-                    match ready_res {
-                        Ok(()) => {
-                            let read_res = async_stream.try_io(Interest::READABLE, || {
-                                match read_guard.read() {
-                                    Ok(n) => Ok(n),
-                                    Err(WaylandError::Io(io_err)) => Err(io_err),
-                                    Err(WaylandError::Protocol(proto_err)) => {
-                                        Err(io::Error::other(proto_err.to_string()))
-                                    }
-                                }
-                            });
-                            match read_res {
-                                Ok(_) => {}
-                                Err(io_err) if io_err.kind() == io::ErrorKind::WouldBlock => {}
-                                Err(err) => {
-                                    debug!(error = %err, "Wayland socket read ended");
-                                    state.teardown_all(StopReason::Disconnected);
-                                    break;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            drop(read_guard);
-                            warn!(error = %err, "Wayland UnixStream readable wait failed");
-                            state.teardown_all(StopReason::Disconnected);
-                            break;
-                        }
-                    }
+                    warn!(error = %err, "Wayland poll() failed");
+                    state.teardown_all(StopReason::Disconnected);
+                    break;
                 }
             }
+        };
+
+        if wakeup_revents.intersects(PollFlags::ERR | PollFlags::NVAL | PollFlags::HUP) {
+            drop(read_guard);
+            warn!(
+                ?wakeup_revents,
+                "Wayland worker wakeup eventfd closed unexpectedly"
+            );
+            state.teardown_all(StopReason::Disconnected);
+            break;
         }
-    });
+
+        if wl_revents.contains(PollFlags::NVAL) {
+            drop(read_guard);
+            debug!("Wayland socket fd invalidated");
+            state.teardown_all(StopReason::Disconnected);
+            break;
+        }
+
+        if wl_revents.contains(PollFlags::IN) {
+            match read_guard.read() {
+                Ok(_) => {
+                    if let Err(err) = event_queue.dispatch_pending(&mut state) {
+                        debug!(error = %err, "Wayland dispatch_pending failed after read");
+                        state.teardown_all(StopReason::Disconnected);
+                        break;
+                    }
+                }
+                Err(WaylandError::Io(io_err))
+                    if io_err.kind() == io::ErrorKind::WouldBlock
+                        || io_err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => {
+                    debug!(error = %err, "Wayland socket read ended");
+                    state.teardown_all(StopReason::Disconnected);
+                    break;
+                }
+            }
+            if wl_revents.intersects(PollFlags::HUP | PollFlags::ERR) {
+                debug!(?wl_revents, "Wayland socket hangup/error after read");
+                state.teardown_all(StopReason::Disconnected);
+                break;
+            }
+        } else {
+            drop(read_guard);
+            if wl_revents.intersects(PollFlags::HUP | PollFlags::ERR) {
+                debug!(?wl_revents, "Wayland socket hangup/error");
+                state.teardown_all(StopReason::Disconnected);
+                break;
+            }
+        }
+    }
 }
 
 impl Dispatch<WlRegistry, ()> for CaptureClientState {
@@ -2759,7 +2902,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameDispatchKey> for CaptureClientSta
                                 );
                                 if !session.paused && !session.stopped {
                                     session.retry_deadline =
-                                        Some(TokioInstant::now() + UNKNOWN_FAILURE_RETRY_BACKOFF);
+                                        Some(Instant::now() + UNKNOWN_FAILURE_RETRY_BACKOFF);
                                 }
                             }
                         }
@@ -2833,7 +2976,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameDispatchKey> for CaptureClientSta
                                 );
                                 if !session.paused && !session.stopped && !cursor.stopped {
                                     cursor.retry_deadline =
-                                        Some(TokioInstant::now() + UNKNOWN_FAILURE_RETRY_BACKOFF);
+                                        Some(Instant::now() + UNKNOWN_FAILURE_RETRY_BACKOFF);
                                 }
                             }
                         }
@@ -2896,7 +3039,7 @@ pub const fn combine_presentation_time_ns(tv_sec_hi: u32, tv_sec_lo: u32, tv_nse
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use wayland_client::protocol::wl_output;
     use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::Options;
 
@@ -3115,5 +3258,420 @@ mod tests {
         let full = pending.commit_done();
         assert_eq!((full.width, full.height), (2560, 1440));
         assert_eq!(full.shm_formats, vec![wl_shm::Format::Xrgb8888]);
+    }
+
+    fn encode_wl_msg(object_id: u32, opcode: u16, payload: &[u8]) -> Vec<u8> {
+        let total_len = 8 + payload.len();
+        let size_and_op = ((total_len as u32) << 16) | u32::from(opcode);
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&object_id.to_ne_bytes());
+        out.extend_from_slice(&size_and_op.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn push_wl_string(buf: &mut Vec<u8>, s: &str) {
+        let len_with_nul = (s.len() + 1) as u32;
+        buf.extend_from_slice(&len_with_nul.to_ne_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    }
+
+    fn encode_wl_global(registry_id: u32, name: u32, interface: &str, version: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&name.to_ne_bytes());
+        push_wl_string(&mut payload, interface);
+        payload.extend_from_slice(&version.to_ne_bytes());
+        encode_wl_msg(registry_id, 0, &payload)
+    }
+
+    fn encode_wl_callback_done(callback_id: u32, serial: u32) -> Vec<u8> {
+        let mut out = encode_wl_msg(callback_id, 0, &serial.to_ne_bytes());
+        out.extend_from_slice(&encode_wl_msg(1, 1, &callback_id.to_ne_bytes()));
+        out
+    }
+
+    fn encode_wl_output_name_and_done(output_id: u32, name: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        push_wl_string(&mut payload, name);
+        let mut out = encode_wl_msg(output_id, 4, &payload);
+        out.extend_from_slice(&encode_wl_msg(output_id, 2, &[]));
+        out
+    }
+
+    fn read_wl_msg(sock: &mut std::os::unix::net::UnixStream) -> (u32, u16, Vec<u8>) {
+        use std::io::Read;
+
+        let mut hdr = [0_u8; 8];
+        sock.read_exact(&mut hdr).expect("read Wayland header");
+        let object_id = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let size_and_op = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let size = (size_and_op >> 16) as usize;
+        let opcode = (size_and_op & 0xffff) as u16;
+        let payload_len = size.saturating_sub(8);
+        let mut payload = vec![0_u8; payload_len];
+        if payload_len > 0 {
+            sock.read_exact(&mut payload)
+                .expect("read Wayland message payload");
+        }
+        (object_id, opcode, payload)
+    }
+
+    /// Spawns a live [`WaylandCaptureClient`] connected to an in-process Unix socketpair peer,
+    /// completing both initial registry roundtrips and advertising minimal capture globals +
+    /// output `"DP-TEST"`.
+    pub(crate) fn spawn_test_mock_client() -> (
+        super::WaylandCaptureClient,
+        std::os::unix::net::UnixStream,
+        u32,
+    ) {
+        use std::{io::Write, os::unix::net::UnixStream, thread, time::Duration};
+
+        use wayland_client::Connection;
+
+        let (client_sock, mut server_sock) = UnixStream::pair().expect("UnixStream::pair");
+        server_sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set server read timeout");
+        server_sock
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set server write timeout");
+
+        let server_handle = thread::spawn(move || {
+            let mut registry_id = 0_u32;
+            let mut syncs_answered = 0_u32;
+            while syncs_answered < 2 {
+                let (obj_id, opcode, payload) = read_wl_msg(&mut server_sock);
+                if obj_id == 1 && opcode == 1 && payload.len() >= 4 {
+                    // wl_display.get_registry(new_id)
+                    registry_id =
+                        u32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                } else if obj_id == 1 && opcode == 0 && payload.len() >= 4 {
+                    // wl_display.sync(callback_id)
+                    let cb_id =
+                        u32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    if syncs_answered == 0 && registry_id != 0 {
+                        for (name, iface, ver) in [
+                            (1_u32, "wl_shm", 1_u32),
+                            (2, "wl_output", 4),
+                            (3, "ext_output_image_capture_source_manager_v1", 1),
+                            (4, "ext_image_copy_capture_manager_v1", 1),
+                        ] {
+                            server_sock
+                                .write_all(&encode_wl_global(registry_id, name, iface, ver))
+                                .expect("write wl_registry.global");
+                        }
+                    }
+                    syncs_answered += 1;
+                    server_sock
+                        .write_all(&encode_wl_callback_done(cb_id, syncs_answered))
+                        .expect("write wl_callback.done");
+                } else if obj_id == registry_id && opcode == 0 && payload.len() >= 12 {
+                    // wl_registry.bind(name, interface_str, version, new_id)
+                    let global_name =
+                        u32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    let new_id_off = payload.len() - 4;
+                    let new_id = u32::from_ne_bytes([
+                        payload[new_id_off],
+                        payload[new_id_off + 1],
+                        payload[new_id_off + 2],
+                        payload[new_id_off + 3],
+                    ]);
+                    if global_name == 2 {
+                        server_sock
+                            .write_all(&encode_wl_output_name_and_done(new_id, "DP-TEST"))
+                            .expect("write wl_output.name + done");
+                    }
+                }
+            }
+            (server_sock, registry_id)
+        });
+
+        let conn = Connection::from_socket(client_sock).expect("Connection::from_socket");
+        let client = super::WaylandCaptureClient::connect_with_connection(conn)
+            .expect("connect_with_connection");
+        let (server_sock, registry_id) = server_handle.join().expect("server handshake thread");
+        (client, server_sock, registry_id)
+    }
+
+    #[tokio::test]
+    async fn wayland_worker_blocks_at_idle_after_startup_events_and_commands() {
+        use std::{io::Write, time::Duration};
+
+        use super::{CaptureError, CaptureTarget};
+
+        let (client, mut server_sock, registry_id) = spawn_test_mock_client();
+        assert!(client.is_alive());
+        assert_eq!(client.outputs().len(), 1);
+        assert_eq!(client.outputs()[0].connector_name, "DP-TEST");
+
+        // 1. Idle right after startup: worker must block in poll() without busy-spinning.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let idle_start = client.poll_iterations();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let idle_after_startup = client.poll_iterations();
+        assert!(
+            idle_after_startup.saturating_sub(idle_start) <= 2,
+            "worker spun while idle after startup: before={idle_start} after={idle_after_startup}"
+        );
+
+        // 2. Wake with incoming Wayland events, then verify it returns cleanly to blocking idle.
+        for global_name in 100..105_u32 {
+            server_sock
+                .write_all(&encode_wl_global(
+                    registry_id,
+                    global_name,
+                    "kylver_test_unused_global",
+                    1,
+                ))
+                .expect("write synthetic wl_registry.global");
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let after_events = client.poll_iterations();
+        assert!(
+            after_events > idle_start,
+            "worker should wake to dispatch incoming Wayland events"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let idle_after_events = client.poll_iterations();
+        assert!(
+            idle_after_events.saturating_sub(after_events) <= 2,
+            "worker spun while idle after Wayland events: before={after_events} after={idle_after_events}"
+        );
+
+        // 3. Wake with a worker command (snapshot for missing output), then verify idle blocking.
+        let snap_err = client
+            .capture_snapshot_with_timeout(
+                CaptureTarget::Output("NONEXISTENT".to_owned()),
+                false,
+                Duration::from_secs(1),
+            )
+            .await
+            .expect_err("unknown output snapshot must error");
+        assert!(matches!(snap_err, CaptureError::TargetNotFound(_)));
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let after_cmd = client.poll_iterations();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let idle_after_cmd = client.poll_iterations();
+        assert!(
+            idle_after_cmd.saturating_sub(after_cmd) <= 2,
+            "worker spun while idle after command: before={after_cmd} after={idle_after_cmd}"
+        );
+
+        client.shutdown();
+        assert!(!client.is_alive());
+    }
+
+    #[tokio::test]
+    async fn wayland_worker_handles_partial_reads_eagain_and_prepare_read_none_without_spinning() {
+        use std::{io::Write, os::unix::net::UnixStream, time::Duration};
+
+        use wayland_client::{
+            Connection, Dispatch, EventQueue, QueueHandle,
+            protocol::wl_registry::{self, WlRegistry},
+        };
+
+        use super::prepare_read_after_dispatch;
+
+        let (client, mut server_sock, registry_id) = spawn_test_mock_client();
+
+        // Write only the first 4 bytes of a 12-byte wl_display.delete_id message so the worker's
+        // read hits EAGAIN/WouldBlock mid-frame; it must return to blocking poll() without spinning.
+        let full_msg = encode_wl_msg(1, 1, &999_u32.to_ne_bytes());
+        server_sock
+            .write_all(&full_msg[..4])
+            .expect("write partial Wayland header");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let partial_start = client.poll_iterations();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let partial_end = client.poll_iterations();
+        assert!(
+            partial_end.saturating_sub(partial_start) <= 2,
+            "worker spun on partial read / EAGAIN: before={partial_start} after={partial_end}"
+        );
+
+        // Complete the message plus another full event, then confirm idle blocking resumes.
+        let mut rest = full_msg[4..].to_vec();
+        rest.extend_from_slice(&encode_wl_global(
+            registry_id,
+            200,
+            "kylver_test_unused_global",
+            1,
+        ));
+        server_sock
+            .write_all(&rest)
+            .expect("write remainder + global");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let completed_start = client.poll_iterations();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let completed_end = client.poll_iterations();
+        assert!(
+            completed_end.saturating_sub(completed_start) <= 2,
+            "worker spun after completing partial read: before={completed_start} after={completed_end}"
+        );
+        client.shutdown();
+
+        // Directly verify `prepare_read_after_dispatch` drains buffered EventQueue events when
+        // `event_queue.prepare_read()` returns `None` instead of spinning.
+        struct CountGlobals {
+            seen: usize,
+        }
+        impl Dispatch<WlRegistry, ()> for CountGlobals {
+            fn event(
+                state: &mut Self,
+                _: &WlRegistry,
+                event: wl_registry::Event,
+                (): &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(event, wl_registry::Event::Global { .. }) {
+                    state.seen += 1;
+                }
+            }
+        }
+
+        let (c_sock, mut s_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let conn = Connection::from_socket(c_sock).expect("Connection::from_socket");
+        let mut queue: EventQueue<CountGlobals> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut counter = CountGlobals { seen: 0 };
+        let _reg = conn.display().get_registry(&qh, ());
+        conn.flush().expect("flush get_registry");
+
+        let (obj_id, opcode, payload) = read_wl_msg(&mut s_sock);
+        assert_eq!((obj_id, opcode), (1, 1));
+        let reg_id = u32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+
+        s_sock
+            .write_all(&encode_wl_global(reg_id, 1, "kylver_buffered_global", 1))
+            .expect("write buffered global");
+        // Read into EventQueue without calling dispatch_pending() so the event sits buffered.
+        let guard = queue.prepare_read().expect("initial prepare_read");
+        assert!(guard.read().expect("read buffered global") >= 1);
+        assert_eq!(counter.seen, 0);
+
+        let (fresh_guard, flush_pending) =
+            prepare_read_after_dispatch(&conn, &mut queue, &mut counter)
+                .expect("prepare_read_after_dispatch drains buffered queue");
+        drop(fresh_guard);
+        assert!(!flush_pending);
+        assert_eq!(counter.seen, 1);
+
+        // Verify `prepare_read() == None` (buffered events remaining on sys/libwayland backends)
+        // drains via dispatch_pending and succeeds once clear, and aborts boundedly instead of
+        // busy-spinning if prepare_read() never yields a guard.
+        let mut attempts = 0_usize;
+        let (token, flush_needed) = super::prepare_read_with(|| {
+            attempts += 1;
+            Ok(((attempts >= 3).then_some("guard"), false))
+        })
+        .expect("transient prepare_read() == None must recover after dispatch");
+        assert_eq!(token, "guard");
+        assert!(!flush_needed);
+        assert_eq!(attempts, 3);
+
+        let mut stuck_attempts = 0_usize;
+        let stuck_err = super::prepare_read_with(|| -> Result<(Option<()>, bool), _> {
+            stuck_attempts += 1;
+            Ok((None, false))
+        })
+        .expect_err("persistent prepare_read() == None must fail boundedly instead of spinning");
+        assert_eq!(stuck_attempts, super::MAX_PREPARE_READ_ATTEMPTS);
+        assert!(stuck_err.to_string().contains("prepare_read"));
+    }
+
+    #[tokio::test]
+    async fn wayland_worker_exits_cleanly_on_peer_eof_and_half_close_without_spinning() {
+        use std::{net::Shutdown, time::Duration};
+
+        use super::{
+            CaptureError, CaptureSessionCommand, CaptureSessionEvent, CaptureTarget, StopReason,
+        };
+
+        // 1. Full peer close (POLLHUP): tears down active session + pending snapshot and exits.
+        let (client, server_sock, _registry_id) = spawn_test_mock_client();
+        let client = std::sync::Arc::new(client);
+        let (session_id, mut session_rx) = client
+            .start_session(
+                CaptureTarget::Output("DP-TEST".to_owned()),
+                CursorMode::Hidden,
+                false,
+            )
+            .expect("start continuous session");
+
+        let client_for_snap = std::sync::Arc::clone(&client);
+        let snap_task = tokio::spawn(async move {
+            client_for_snap
+                .capture_snapshot_with_timeout(
+                    CaptureTarget::Output("DP-TEST".to_owned()),
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+        });
+
+        // Give the worker a moment to register the session & snapshot before peer EOF.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(server_sock);
+
+        let stopped_ev = tokio::time::timeout(Duration::from_secs(1), session_rx.recv())
+            .await
+            .expect("session stop event must arrive promptly on peer EOF")
+            .expect("session channel must emit Stopped before closing");
+        assert!(matches!(
+            stopped_ev,
+            CaptureSessionEvent::Stopped {
+                reason: StopReason::Disconnected
+            }
+        ));
+
+        let snap_res = tokio::time::timeout(Duration::from_secs(1), snap_task)
+            .await
+            .expect("snapshot future must resolve promptly on peer EOF")
+            .expect("snapshot task join");
+        assert!(matches!(snap_res, Err(CaptureError::WorkerStopped)));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while client.is_alive() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !client.is_alive(),
+            "worker must mark itself not-alive and exit cleanly on peer EOF"
+        );
+        assert!(
+            client.poll_iterations() < 50,
+            "worker spun on peer EOF: iterations={}",
+            client.poll_iterations()
+        );
+        assert!(matches!(
+            client.send_session_command(CaptureSessionCommand::Pause { session_id }),
+            Err(CaptureError::WorkerStopped)
+        ));
+
+        // 2. Peer write-side half-close (Shutdown::Write): also exits cleanly without spinning.
+        let (client2, server_sock2, _registry_id2) = spawn_test_mock_client();
+        server_sock2
+            .shutdown(Shutdown::Write)
+            .expect("half-close peer write end");
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(1);
+        while client2.is_alive() && std::time::Instant::now() < deadline2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !client2.is_alive(),
+            "worker must exit cleanly on peer write half-close"
+        );
+        assert!(
+            client2.poll_iterations() < 50,
+            "worker spun on half-close: iterations={}",
+            client2.poll_iterations()
+        );
+        drop(server_sock2);
     }
 }

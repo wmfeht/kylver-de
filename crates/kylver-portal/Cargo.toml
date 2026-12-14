@@ -18,7 +18,7 @@ image.workspace = true
 kylver-protocol = { workspace = true, features = ["client"] }
 kylver-tokens.workspace = true
 pipewire.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["event"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

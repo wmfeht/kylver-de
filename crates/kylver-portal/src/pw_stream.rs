@@ -79,6 +79,24 @@ pub const CURSOR_MAX_HEIGHT: u32 = 128;
 /// PipeWire sentinel node ID returned before a stream has been assigned a real graph node ID.
 pub const PW_ID_INVALID: u32 = u32::MAX;
 
+/// PipeWire [`StreamFlags`] used when connecting ScreenCast output streams.
+///
+/// `DRIVER | MAP_BUFFERS` delegates buffer allocation to PipeWire's built-in SHM (`MemFd` /
+/// `MemPtr`) allocator and maps `spa_data[0].data` for zero-FD-churn frame writes. Because
+/// PipeWire's built-in allocator cannot allocate `SPA_DATA_DmaBuf` buffers, streams connected with
+/// these flags advertise and negotiate SHM/MemFd formats only until explicit GPU DMA-BUF capture
+/// and `StreamFlags::ALLOC_BUFFERS` export are wired end-to-end.
+pub const STREAM_CONNECT_FLAGS: StreamFlags =
+    StreamFlags::from_bits_truncate(StreamFlags::DRIVER.bits() | StreamFlags::MAP_BUFFERS.bits());
+
+/// Returns `true` only when `flags` enable explicit application-side buffer allocation
+/// (`ALLOC_BUFFERS` without `MAP_BUFFERS`), which is required before a stream can advertise or
+/// negotiate `SPA_DATA_DmaBuf`.
+#[must_use]
+pub const fn stream_flags_support_dmabuf(flags: StreamFlags) -> bool {
+    flags.contains(StreamFlags::ALLOC_BUFFERS) && !flags.contains(StreamFlags::MAP_BUFFERS)
+}
+
 /// PipeWire stream capture pacing signal driven by consumer state transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapturePacing {
@@ -673,6 +691,109 @@ pub fn build_video_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwErr
 
     pods.push(build_shm_format_pod(size, &cfg.shm_formats, &fr_props)?);
     Ok(pods)
+}
+
+/// Builds the serialized `SPA_TYPE_OBJECT_Format` (`ParamType::EnumFormat`) pods advertised by
+/// [`PwStreamEngine`] streams connected with [`STREAM_CONNECT_FLAGS`].
+///
+/// When [`stream_flags_support_dmabuf`] is `false` (the `DRIVER | MAP_BUFFERS` SHM allocator
+/// path), modifier-bearing [`StreamConfig::dmabuf_formats`] entries are omitted so PipeWire
+/// consumers negotiate `MemFd`/`MemPtr` SHM formats rather than DMA-BUF formats that PipeWire's
+/// built-in allocator cannot allocate.
+pub fn build_stream_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwError> {
+    if stream_flags_support_dmabuf(STREAM_CONNECT_FLAGS) {
+        return build_video_format_pods(cfg);
+    }
+    let mut shm_only = cfg.clone();
+    shm_only.dmabuf_formats.clear();
+    build_video_format_pods(&shm_only)
+}
+
+/// Action returned by [`resolve_format_negotiation`] for a PipeWire `param_changed(Format)` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatNegotiationAction {
+    /// Two-step modifier negotiation requires re-advertising `EnumFormat` pods via
+    /// `pw_stream_update_params` before announcing `ParamBuffers`.
+    UpdateEnumFormat {
+        /// Fixated DRM modifier when DMA-BUF is supported, or `None` when falling back to SHM.
+        chosen_modifier: Option<u64>,
+        /// Serialized `ParamType::EnumFormat` pods to pass to `pw_stream_update_params`.
+        format_pods: Vec<Vec<u8>>,
+    },
+    /// Format negotiation settled; announce `ParamBuffers` + `ParamMeta` pods and notify the
+    /// capture backend.
+    AnnounceBuffers {
+        /// Settled buffer allocation kind consistent with the stream's [`StreamFlags`].
+        allocation: BufferAllocationKind,
+        /// Serialized `ParamType::Buffers` and `ParamType::Meta` pods to pass to
+        /// `pw_stream_update_params`.
+        param_pods: Vec<Vec<u8>>,
+    },
+}
+
+/// Resolves a parsed `SPA_PARAM_Format` pod against `cfg` and `stream_flags`.
+///
+/// Guarantees that streams connected with `MAP_BUFFERS` (where [`stream_flags_support_dmabuf`] is
+/// `false`) never fixate a DMA-BUF modifier and never request `SPA_DATA_DmaBuf` in
+/// `SPA_PARAM_Buffers`, even defensively if a consumer offers a modifier-bearing format pod.
+pub fn resolve_format_negotiation(
+    cfg: &StreamConfig,
+    parsed: &ParsedVideoFormat,
+    stream_flags: StreamFlags,
+    slot_count: i32,
+) -> Result<FormatNegotiationAction, PwError> {
+    let allow_dmabuf = stream_flags_support_dmabuf(stream_flags);
+
+    if parsed.modifier_fixation_required {
+        if allow_dmabuf {
+            let (chosen_modifier, format_pods) = build_fixated_format_pods(cfg, parsed)?;
+            return Ok(FormatNegotiationAction::UpdateEnumFormat {
+                chosen_modifier,
+                format_pods,
+            });
+        }
+        if parsed.width == 0 || parsed.height == 0 {
+            return Err(PwError::Pool(PoolError::InvalidGeometry {
+                width: parsed.width,
+                height: parsed.height,
+                reason: "fixated format dimensions must be non-zero",
+            }));
+        }
+        let size = Rectangle {
+            width: parsed.width,
+            height: parsed.height,
+        };
+        let fr_props = framerate_properties(cfg.effective_max_refresh_hz());
+        let shm_pod = build_shm_format_pod(size, &cfg.shm_formats, &fr_props)?;
+        return Ok(FormatNegotiationAction::UpdateEnumFormat {
+            chosen_modifier: None,
+            format_pods: vec![shm_pod],
+        });
+    }
+
+    let (is_dmabuf, allocation) = if allow_dmabuf {
+        match parsed.modifier {
+            Some(modifier) => (true, BufferAllocationKind::Dmabuf { modifier }),
+            None => (false, BufferAllocationKind::MemFd),
+        }
+    } else {
+        (false, BufferAllocationKind::MemFd)
+    };
+
+    let mut param_pods = Vec::new();
+    param_pods.push(build_param_buffers_pod(
+        parsed.width,
+        parsed.height,
+        parsed.format,
+        is_dmabuf,
+        slot_count,
+    )?);
+    param_pods.extend(build_param_meta_pods(cfg.cursor_mode)?);
+
+    Ok(FormatNegotiationAction::AnnounceBuffers {
+        allocation,
+        param_pods,
+    })
 }
 
 /// Builds step-2 fixated `SPA_TYPE_OBJECT_Format` (`ParamType::EnumFormat`) pods after PipeWire
@@ -1359,7 +1480,12 @@ fn handle_create_stream(
         }
     };
 
-    let format_pods = match build_video_format_pods(&config) {
+    let mut config = config;
+    if !stream_flags_support_dmabuf(STREAM_CONNECT_FLAGS) {
+        config.dmabuf_formats.clear();
+    }
+
+    let format_pods = match build_stream_format_pods(&config) {
         Ok(pods) => pods,
         Err(err) => {
             let _ = event_tx.send(PwStreamEvent::Error {
@@ -1425,76 +1551,74 @@ fn handle_create_stream(
                 (st.config.clone(), st.stream_id, st.event_tx.clone())
             };
 
-            // Step 1 of two-step DRM modifier negotiation: if PipeWire returned an unfixated
-            // modifier set (SPA_POD_PROP_FLAG_DONT_FIXATE), select a concrete modifier (or fall
-            // back to SHM) and update EnumFormat WITHOUT DONT_FIXATE before announcing buffers.
-            if parsed.modifier_fixation_required {
-                match build_fixated_format_pods(&cfg_snapshot, &parsed) {
-                    Ok((chosen_mod, fixated_pods)) => {
-                        let mut pod_refs: Vec<&Pod> = fixated_pods
-                            .iter()
-                            .filter_map(|bytes| Pod::from_bytes(bytes))
-                            .collect();
-                        if !pod_refs.is_empty()
-                            && let Err(err) = stream_ref.update_params(&mut pod_refs)
-                        {
-                            warn!(
-                                stream_id,
-                                ?chosen_mod,
-                                error = %err,
-                                "pw_stream_update_params failed during modifier fixation"
-                            );
-                        }
-                    }
-                    Err(err) => {
+            if parsed.modifier.is_some() && !stream_flags_support_dmabuf(STREAM_CONNECT_FLAGS) {
+                warn!(
+                    stream_id,
+                    modifier = ?parsed.modifier,
+                    "client negotiated modifier-bearing format on MAP_BUFFERS SHM stream; enforcing MemFd/MemPtr buffer params"
+                );
+            }
+
+            let default_slots = i32::try_from(DEFAULT_POOL_SLOTS).unwrap_or(3);
+            let action = match resolve_format_negotiation(
+                &cfg_snapshot,
+                &parsed,
+                STREAM_CONNECT_FLAGS,
+                default_slots,
+            ) {
+                Ok(action) => action,
+                Err(err) => {
+                    warn!(
+                        stream_id,
+                        error = %err,
+                        "failed to resolve negotiated PipeWire format parameters"
+                    );
+                    return;
+                }
+            };
+
+            match action {
+                FormatNegotiationAction::UpdateEnumFormat {
+                    chosen_modifier,
+                    format_pods,
+                } => {
+                    let mut pod_refs: Vec<&Pod> = format_pods
+                        .iter()
+                        .filter_map(|bytes| Pod::from_bytes(bytes))
+                        .collect();
+                    if !pod_refs.is_empty()
+                        && let Err(err) = stream_ref.update_params(&mut pod_refs)
+                    {
                         warn!(
                             stream_id,
+                            ?chosen_modifier,
                             error = %err,
-                            "failed to build fixated format pods during modifier negotiation"
+                            "pw_stream_update_params failed during modifier fixation"
                         );
                     }
                 }
-                return;
+                FormatNegotiationAction::AnnounceBuffers {
+                    allocation,
+                    param_pods,
+                } => {
+                    user_data.borrow_mut().negotiated = Some(parsed.clone());
+                    let mut pod_refs: Vec<&Pod> = param_pods
+                        .iter()
+                        .filter_map(|bytes| Pod::from_bytes(bytes))
+                        .collect();
+                    if !pod_refs.is_empty()
+                        && let Err(err) = stream_ref.update_params(&mut pod_refs)
+                    {
+                        warn!(stream_id, error = %err, "pw_stream_update_params failed");
+                    }
+
+                    let _ = event_tx.send(PwStreamEvent::FormatNegotiated {
+                        stream_id,
+                        format: parsed,
+                        allocation,
+                    });
+                }
             }
-
-            user_data.borrow_mut().negotiated = Some(parsed.clone());
-
-            let is_dmabuf = parsed.modifier.is_some();
-            let allocation = match parsed.modifier {
-                Some(modifier) => BufferAllocationKind::Dmabuf { modifier },
-                None => BufferAllocationKind::MemFd,
-            };
-
-            let mut param_bytes: Vec<Vec<u8>> = Vec::new();
-            let default_slots = i32::try_from(DEFAULT_POOL_SLOTS).unwrap_or(3);
-            if let Ok(buf_pod) = build_param_buffers_pod(
-                parsed.width,
-                parsed.height,
-                parsed.format,
-                is_dmabuf,
-                default_slots,
-            ) {
-                param_bytes.push(buf_pod);
-            }
-            if let Ok(meta_pods) = build_param_meta_pods(cfg_snapshot.cursor_mode) {
-                param_bytes.extend(meta_pods);
-            }
-
-            let mut pod_refs: Vec<&Pod> = param_bytes
-                .iter()
-                .filter_map(|bytes| Pod::from_bytes(bytes))
-                .collect();
-            if !pod_refs.is_empty()
-                && let Err(err) = stream_ref.update_params(&mut pod_refs)
-            {
-                warn!(stream_id, error = %err, "pw_stream_update_params failed");
-            }
-
-            let _ = event_tx.send(PwStreamEvent::FormatNegotiated {
-                stream_id,
-                format: parsed,
-                allocation,
-            });
         })
         .register()
     {
@@ -1515,12 +1639,7 @@ fn handle_create_stream(
     // Connect with DRIVER | MAP_BUFFERS so PipeWire allocates SHM/MemFd/MemPtr buffers, shares
     // each buffer's constant FD once with consumers during negotiation, and maps `spa_data.data`
     // for zero-FD-churn population.
-    if let Err(err) = stream.connect(
-        Direction::Output,
-        None,
-        StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS,
-        &mut pod_refs,
-    ) {
+    if let Err(err) = stream.connect(Direction::Output, None, STREAM_CONNECT_FLAGS, &mut pod_refs) {
         let _ = event_tx.send(PwStreamEvent::Error {
             stream_id,
             message: format!("pw_stream_connect failed: {err}"),
@@ -1541,12 +1660,15 @@ fn handle_create_stream(
 fn handle_update_params(
     streams: &mut HashMap<u64, ActivePwStream>,
     stream_id: u64,
-    config: StreamConfig,
+    mut config: StreamConfig,
 ) {
     let Some(active) = streams.get(&stream_id) else {
         return;
     };
-    let format_pods = match build_video_format_pods(&config) {
+    if !stream_flags_support_dmabuf(STREAM_CONNECT_FLAGS) {
+        config.dmabuf_formats.clear();
+    }
+    let format_pods = match build_stream_format_pods(&config) {
         Ok(pods) => pods,
         Err(err) => {
             warn!(stream_id, error = %err, "failed to rebuild format pods on UpdateParams");
@@ -2877,5 +2999,177 @@ mod tests {
         let t_unconn = sm.on_pw_state_changed(&StreamState::Unconnected, PW_ID_INVALID);
         assert_eq!(t_unconn.state, StreamLifecycle::Created);
         assert_eq!(t_unconn.pacing_change, Some(CapturePacing::Paused));
+    }
+
+    #[test]
+    fn stream_format_and_buffer_negotiation_match_map_buffers_shm_capabilities() {
+        use pipewire::{spa::buffer::DataType, stream::StreamFlags};
+
+        use super::{
+            FormatNegotiationAction, ParsedVideoFormat, STREAM_CONNECT_FLAGS,
+            build_stream_format_pods, resolve_format_negotiation, stream_flags_support_dmabuf,
+        };
+        use crate::dmabuf_pool::BufferAllocationKind;
+
+        assert_eq!(
+            STREAM_CONNECT_FLAGS,
+            StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS
+        );
+        assert!(!stream_flags_support_dmabuf(STREAM_CONNECT_FLAGS));
+        assert!(stream_flags_support_dmabuf(
+            StreamFlags::DRIVER | StreamFlags::ALLOC_BUFFERS
+        ));
+        assert!(!stream_flags_support_dmabuf(
+            StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS | StreamFlags::ALLOC_BUFFERS
+        ));
+
+        // Even if a caller populates dmabuf_formats, active MAP_BUFFERS streams advertise only
+        // SHM EnumFormat pods with no SPA_FORMAT_VIDEO_modifier property.
+        let cfg = sample_stream_config();
+        assert!(!cfg.dmabuf_formats.is_empty());
+        let stream_pods = build_stream_format_pods(&cfg).expect("build stream format pods");
+        assert_eq!(
+            stream_pods.len(),
+            1,
+            "MAP_BUFFERS stream must advertise only SHM EnumFormat pod"
+        );
+
+        let pod = Pod::from_bytes(&stream_pods[0]).expect("valid SHM stream pod");
+        let parsed = parse_video_format_pod(pod).expect("parse SHM stream pod");
+        assert_eq!(parsed.format, PixelFormat::Xrgb8888);
+        assert_eq!(parsed.modifier, None);
+        assert!(parsed.modifiers.is_empty());
+        assert!(!parsed.modifier_fixation_required);
+
+        let (_, Value::Object(obj)) =
+            PodDeserializer::deserialize_any_from(pod.as_bytes()).expect("deserialize pod object")
+        else {
+            panic!("expected SPA Object");
+        };
+        assert!(
+            !obj.properties
+                .iter()
+                .any(|p| p.key == FormatProperties::VideoModifier.as_raw()),
+            "SHM stream EnumFormat must not carry SPA_FORMAT_VIDEO_modifier"
+        );
+
+        let expected_shm_mask: i32 =
+            (1_i32 << DataType::MemFd.as_raw()) | (1_i32 << DataType::MemPtr.as_raw());
+        let dmabuf_bit: i32 = 1_i32 << DataType::DmaBuf.as_raw();
+
+        // 1. Standard SHM negotiation announces MemFd|MemPtr ParamBuffers and never DmaBuf.
+        let action = resolve_format_negotiation(&cfg, &parsed, STREAM_CONNECT_FLAGS, 3)
+            .expect("resolve SHM negotiation");
+        let FormatNegotiationAction::AnnounceBuffers {
+            allocation,
+            param_pods,
+        } = action
+        else {
+            panic!("expected AnnounceBuffers for SHM format");
+        };
+        assert_eq!(allocation, BufferAllocationKind::MemFd);
+        let (_, Value::Object(buf_obj)) = PodDeserializer::deserialize_any_from(&param_pods[0])
+            .expect("deserialize ParamBuffers")
+        else {
+            panic!("expected SPA Object for ParamBuffers");
+        };
+        let data_type = buf_obj
+            .properties
+            .iter()
+            .find_map(|p| (p.key == spa_sys::SPA_PARAM_BUFFERS_dataType).then_some(&p.value))
+            .expect("SPA_PARAM_BUFFERS_dataType property");
+        assert_eq!(*data_type, Value::Int(expected_shm_mask));
+        if let Value::Int(mask) = *data_type {
+            assert_eq!(mask & dmabuf_bit, 0);
+        }
+
+        // 2. Defensive guard: if a consumer sends an unfixated modifier-bearing format under
+        // MAP_BUFFERS, fall back to SHM-only EnumFormat instead of fixating a DMA-BUF modifier.
+        let unfixated_dmabuf = ParsedVideoFormat {
+            format: PixelFormat::Xrgb8888,
+            width: 1920,
+            height: 1080,
+            framerate_num: 0,
+            framerate_denom: 1,
+            modifier: Some(DRM_FORMAT_MOD_LINEAR),
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID],
+            modifier_fixation_required: true,
+        };
+        let fallback_action =
+            resolve_format_negotiation(&cfg, &unfixated_dmabuf, STREAM_CONNECT_FLAGS, 3)
+                .expect("resolve unfixated fallback");
+        let FormatNegotiationAction::UpdateEnumFormat {
+            chosen_modifier,
+            format_pods,
+        } = fallback_action
+        else {
+            panic!("expected UpdateEnumFormat SHM fallback");
+        };
+        assert_eq!(chosen_modifier, None);
+        assert_eq!(format_pods.len(), 1);
+        let parsed_fb =
+            parse_video_format_pod(Pod::from_bytes(&format_pods[0]).expect("fallback pod"))
+                .expect("parse fallback pod");
+        assert_eq!(parsed_fb.modifier, None);
+        assert!(!parsed_fb.modifier_fixation_required);
+
+        // 3. Defensive guard: even if a fixated modifier-bearing format arrives under MAP_BUFFERS,
+        // never request SPA_DATA_DmaBuf in SPA_PARAM_Buffers.
+        let fixated_dmabuf = ParsedVideoFormat {
+            modifier_fixation_required: false,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+            ..unfixated_dmabuf
+        };
+        let clamped_action =
+            resolve_format_negotiation(&cfg, &fixated_dmabuf, STREAM_CONNECT_FLAGS, 3)
+                .expect("resolve defensive MAP_BUFFERS format");
+        let FormatNegotiationAction::AnnounceBuffers {
+            allocation: clamped_alloc,
+            param_pods: clamped_pods,
+        } = clamped_action
+        else {
+            panic!("expected AnnounceBuffers for fixated format");
+        };
+        assert_eq!(clamped_alloc, BufferAllocationKind::MemFd);
+        let (_, Value::Object(clamped_buf)) =
+            PodDeserializer::deserialize_any_from(&clamped_pods[0])
+                .expect("deserialize defensive ParamBuffers")
+        else {
+            panic!("expected SPA Object for ParamBuffers");
+        };
+        assert!(clamped_buf.properties.iter().any(|p| {
+            p.key == spa_sys::SPA_PARAM_BUFFERS_dataType && p.value == Value::Int(expected_shm_mask)
+        }));
+
+        // 4. Contrast: when explicit ALLOC_BUFFERS (without MAP_BUFFERS) is used, DMA-BUF is
+        // allowed and encodes 1 << SPA_DATA_DmaBuf.
+        let alloc_action = resolve_format_negotiation(
+            &cfg,
+            &fixated_dmabuf,
+            StreamFlags::DRIVER | StreamFlags::ALLOC_BUFFERS,
+            3,
+        )
+        .expect("resolve ALLOC_BUFFERS DMA-BUF format");
+        let FormatNegotiationAction::AnnounceBuffers {
+            allocation: dmabuf_alloc,
+            param_pods: dmabuf_pods,
+        } = alloc_action
+        else {
+            panic!("expected AnnounceBuffers for ALLOC_BUFFERS");
+        };
+        assert_eq!(
+            dmabuf_alloc,
+            BufferAllocationKind::Dmabuf {
+                modifier: DRM_FORMAT_MOD_LINEAR
+            }
+        );
+        let (_, Value::Object(dmabuf_buf)) = PodDeserializer::deserialize_any_from(&dmabuf_pods[0])
+            .expect("deserialize DMA-BUF ParamBuffers")
+        else {
+            panic!("expected SPA Object for ParamBuffers");
+        };
+        assert!(dmabuf_buf.properties.iter().any(|p| {
+            p.key == spa_sys::SPA_PARAM_BUFFERS_dataType && p.value == Value::Int(dmabuf_bit)
+        }));
     }
 }
