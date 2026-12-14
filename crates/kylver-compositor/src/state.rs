@@ -63,7 +63,9 @@ use smithay::{
         },
         renderer::{
             sync::Fence,
-            utils::{on_commit_buffer_handler, with_renderer_surface_state},
+            utils::{
+                RendererSurfaceStateUserData, on_commit_buffer_handler, with_renderer_surface_state,
+            },
         },
     },
     delegate_content_type, delegate_cursor_shape, delegate_dmabuf, delegate_drm_syncobj,
@@ -763,6 +765,75 @@ struct PendingToplevelPlacement {
     prev_last_maximized_focus: Option<WindowId>,
 }
 
+/// Edge alignment used to anchor a window's stale client buffer inside `content_rect` while a
+/// top- or left-edge resize is in progress or awaiting the client's matching commit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContentResizeAnchor {
+    /// Anchor the right edge of stale client content to `content_rect.x + content_rect.width`
+    /// (used when dragging the left edge).
+    pub anchor_right: bool,
+    /// Anchor the bottom edge of stale client content to `content_rect.y + content_rect.height`
+    /// (used when dragging the top edge).
+    pub anchor_bottom: bool,
+}
+
+impl ContentResizeAnchor {
+    /// Derives the opposite-edge content anchor from interactive [`ResizeEdges`].
+    #[must_use]
+    pub const fn from_edges(edges: ResizeEdges) -> Self {
+        Self {
+            anchor_right: edges.left && !edges.right,
+            anchor_bottom: edges.top && !edges.bottom,
+        }
+    }
+
+    /// Returns `true` if either horizontal-right or vertical-bottom anchoring is active.
+    #[must_use]
+    pub const fn is_anchored(self) -> bool {
+        self.anchor_right || self.anchor_bottom
+    }
+}
+
+/// Computes the logical `(dx, dy)` offset applied to client surface content inside `content_rect`
+/// so stale buffers stay pinned to the fixed opposite edge(s) during top/left edge resizes.
+///
+/// Works for both growing (`content_rect > committed`, shifting right/down) and shrinking
+/// (`content_rect < committed`, shifting left/up so the moving edge clips rather than the fixed
+/// edge).
+#[must_use]
+pub fn compute_resize_anchor_offset(
+    content_rect: Rect,
+    committed: Size,
+    anchor: ContentResizeAnchor,
+) -> (f32, f32) {
+    let dx = if anchor.anchor_right && committed.width > 0 {
+        content_rect.width - committed.width as f32
+    } else {
+        0.0
+    };
+    let dy = if anchor.anchor_bottom && committed.height > 0 {
+        content_rect.height - committed.height as f32
+    } else {
+        0.0
+    };
+    (dx, dy)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingResizeAnchor {
+    anchor: ContentResizeAnchor,
+    serial: Option<Serial>,
+    target_content_size: Size,
+}
+
+/// Cached logical buffer size stored on a `wl_surface`'s `data_map` so headless sessions
+/// (`track_renderer_buffers == false`, where Smithay's `RendererSurfaceState` is not populated)
+/// retain each mapped surface's logical buffer bounds across subsequent bufferless commits.
+#[derive(Debug, Default)]
+struct CachedSurfaceBufferSize {
+    logical_buffer_size: Mutex<Option<Size>>,
+}
+
 /// Unified Smithay + [`kylver_core`] compositor state shared by nested and headless backends.
 pub struct KylverState {
     /// Pure Elm compositor model.
@@ -917,6 +988,16 @@ pub struct KylverState {
     /// Native Wayland `xdg_toplevel` surfaces unmapped by committing a null buffer, retained so
     /// the client can perform a fresh initial commit + buffer attach to remap the same role object.
     unmapped_wayland_toplevels: HashMap<ObjectId, UnmappedWaylandToplevel>,
+    /// Latest compositor-initiated size configure serial per Wayland window that has not yet been
+    /// acknowledged by the client (prevents stale in-flight commits from reverting a compositor
+    /// resize on floating windows).
+    pending_compositor_resize_serial: HashMap<WindowId, Serial>,
+    /// Window currently being re-framed to match its own client-committed size, so its echo
+    /// configure does not populate [`Self::pending_compositor_resize_serial`].
+    suppress_compositor_resize_serial_for: Option<WindowId>,
+    /// Retained bottom/right resize anchors for windows whose top/left edge was resized and whose
+    /// client has not yet committed a buffer matching the new configure size.
+    pending_resize_anchors: HashMap<WindowId, PendingResizeAnchor>,
     /// Timestamp of the most recent visual bell pulse (for scene flash and shell hooks).
     pub last_visual_bell: Option<Instant>,
     /// Cumulative number of accepted `xdg_system_bell_v1::ring` requests.
@@ -1646,6 +1727,9 @@ impl KylverState {
             modal_windows: HashSet::new(),
             pending_toplevel_placement: HashMap::new(),
             unmapped_wayland_toplevels: HashMap::new(),
+            pending_compositor_resize_serial: HashMap::new(),
+            suppress_compositor_resize_serial_for: None,
+            pending_resize_anchors: HashMap::new(),
             last_visual_bell: None,
             system_bell_count: 0,
             pending_bell_event: None,
@@ -2304,6 +2388,7 @@ impl KylverState {
                 | Action::ToggleFloating { .. }
                 | Action::ToggleFocusedFloating
                 | Action::SetFloatingRect { .. }
+                | Action::UpdateFloatingRect { .. }
                 | Action::SetMaximized { .. }
                 | Action::ToggleMaximize
                 | Action::SetUrgent { .. }
@@ -2386,6 +2471,27 @@ impl KylverState {
                 let ws = self.core.active_workspace();
                 self.sync_workspace_size_hints_into_core(ws, None);
             }
+            Action::ToggleFloating { id } => {
+                if self
+                    .core
+                    .window(*id)
+                    .is_some_and(|w| !w.stashed && !w.floating)
+                {
+                    let hints = self.compute_window_size_hints(*id, Some(true));
+                    let _ = self.core.set_window_size_hints(*id, hints);
+                }
+            }
+            Action::ToggleFocusedFloating => {
+                if let Some(id) = self.core.focused_window()
+                    && self
+                        .core
+                        .window(id)
+                        .is_some_and(|w| !w.stashed && !w.floating)
+                {
+                    let hints = self.compute_window_size_hints(id, Some(true));
+                    let _ = self.core.set_window_size_hints(id, hints);
+                }
+            }
             _ => {}
         }
         let prev_workspace_layouts =
@@ -2399,6 +2505,41 @@ impl KylverState {
                 Some((*id, app_id.clone()))
             }
             _ => None,
+        };
+        let ending_resize_grab = matches!(action, Action::EndGrab)
+            .then(|| match self.core.active_grab() {
+                Some(kylver_core::ActiveGrab::Resize { window, edges, .. }) => {
+                    Some((*window, ContentResizeAnchor::from_edges(*edges)))
+                }
+                _ => None,
+            })
+            .flatten();
+        enum ClearResizeAnchor {
+            None,
+            Window(WindowId),
+            Workspace(u32),
+            All,
+        }
+        let clear_anchor = match &action {
+            Action::BeginMove { window, .. } => ClearResizeAnchor::Window(*window),
+            Action::SetFullscreen { id, .. }
+            | Action::SetMaximized { id, .. }
+            | Action::ToggleFloating { id }
+            | Action::SetFloatingRect { id, .. }
+            | Action::StashWindow(id) => ClearResizeAnchor::Window(*id),
+            Action::ToggleFullscreen
+            | Action::ToggleMaximize
+            | Action::ToggleFocusedFloating
+            | Action::ResizeFocused { .. }
+            | Action::StashFocused => self
+                .core
+                .focused_window()
+                .map_or(ClearResizeAnchor::None, ClearResizeAnchor::Window),
+            Action::SetWorkspaceLayout(_) | Action::CycleWorkspaceLayout => {
+                ClearResizeAnchor::Workspace(self.core.active_workspace())
+            }
+            Action::SetWorkspaceLayouts(_) => ClearResizeAnchor::All,
+            _ => ClearResizeAnchor::None,
         };
         let removed_window_id = match action {
             Action::WindowRemoved { id } => Some(id),
@@ -2415,6 +2556,54 @@ impl KylverState {
             self.persist_workspace_layouts();
         }
         self.execute_effects(effects);
+        match clear_anchor {
+            ClearResizeAnchor::None => {}
+            ClearResizeAnchor::Window(win_id) => {
+                self.pending_resize_anchors.remove(&win_id);
+            }
+            ClearResizeAnchor::Workspace(ws) => {
+                self.pending_resize_anchors
+                    .retain(|wid, _| self.core.window(*wid).is_some_and(|w| w.workspace != ws));
+            }
+            ClearResizeAnchor::All => {
+                self.pending_resize_anchors.clear();
+            }
+        }
+        if let Some((win_id, anchor)) = ending_resize_grab {
+            if anchor.is_anchored()
+                && let Some(win) = self.core.window(win_id)
+            {
+                let insets = crate::ssd_input::desired_window_content_insets(
+                    self,
+                    win_id,
+                    kylver_ssd::SsdNegotiationPolicy::default(),
+                );
+                let content_rect = insets.content_rect(win.desired_pose.rect);
+                let target_size = Size::new(
+                    (content_rect.width.round() as i32).max(1),
+                    (content_rect.height.round() as i32).max(1),
+                );
+                let already_matches = (win.committed_size.width - target_size.width).abs() <= 1
+                    && (win.committed_size.height - target_size.height).abs() <= 1;
+                if already_matches {
+                    self.pending_resize_anchors.remove(&win_id);
+                } else {
+                    self.pending_resize_anchors
+                        .entry(win_id)
+                        .and_modify(|entry| {
+                            entry.anchor = anchor;
+                            entry.target_content_size = target_size;
+                        })
+                        .or_insert(PendingResizeAnchor {
+                            anchor,
+                            serial: self.pending_compositor_resize_serial.get(&win_id).copied(),
+                            target_content_size: target_size,
+                        });
+                }
+            } else {
+                self.pending_resize_anchors.remove(&win_id);
+            }
+        }
         if post_sync_size_hints {
             let ws = self.core.active_workspace();
             if self.sync_workspace_size_hints_into_core(ws, None) && !self.core.is_overview_active()
@@ -2437,6 +2626,8 @@ impl KylverState {
         }
         if let Some(removed_id) = removed_window_id {
             self.unrouted_new_windows.remove(&removed_id);
+            self.pending_compositor_resize_serial.remove(&removed_id);
+            self.pending_resize_anchors.remove(&removed_id);
             self.image_capture.handle_window_removed(removed_id);
         }
         if !self.core.is_locked() && self.image_capture.has_damage_tracking_sessions() {
@@ -5719,6 +5910,8 @@ impl KylverState {
             None
         };
         self.pending_toplevel_placement.remove(&id);
+        self.pending_compositor_resize_serial.remove(&id);
+        self.pending_resize_anchors.remove(&id);
         self.surface_to_window.remove(wl_id);
         let removed_window = self.windows.remove(&id);
         if was_modal || !self.modal_windows.is_empty() {
@@ -6687,8 +6880,10 @@ impl KylverState {
                 if let Some(window) = self.windows.get(&id) {
                     match window {
                         ManagedWindow::Wayland(toplevel) => {
-                            toplevel.with_pending_state(|pending| {
-                                pending.size = Some((content_w.max(1), content_h.max(1)).into());
+                            let next_size = Size::new(content_w.max(1), content_h.max(1));
+                            let prev_size = toplevel.with_pending_state(|pending| {
+                                let prev = pending.size;
+                                pending.size = Some((next_size.width, next_size.height).into());
                                 if activated {
                                     pending.states.set(xdg_toplevel::State::Activated);
                                 } else {
@@ -6721,8 +6916,34 @@ impl KylverState {
                                         pending.states.unset(edge);
                                     }
                                 }
+                                prev
                             });
-                            toplevel.send_configure();
+                            let serial = toplevel.send_configure();
+                            let size_changed = prev_size
+                                .is_none_or(|p| p.w != next_size.width || p.h != next_size.height);
+                            if self.suppress_compositor_resize_serial_for != Some(id)
+                                && size_changed
+                            {
+                                self.pending_compositor_resize_serial.insert(id, serial);
+                            }
+                            if let Some(kylver_core::ActiveGrab::Resize { window, edges, .. }) =
+                                self.core.active_grab()
+                                && *window == id
+                            {
+                                let anchor = ContentResizeAnchor::from_edges(*edges);
+                                if anchor.is_anchored() {
+                                    self.pending_resize_anchors.insert(
+                                        id,
+                                        PendingResizeAnchor {
+                                            anchor,
+                                            serial: Some(serial),
+                                            target_content_size: next_size,
+                                        },
+                                    );
+                                } else {
+                                    self.pending_resize_anchors.remove(&id);
+                                }
+                            }
                         }
                         ManagedWindow::X11(x11) => {
                             let _ = x11.set_fullscreen(fullscreen);
@@ -8676,6 +8897,39 @@ impl KylverState {
         });
     }
 
+    /// Returns the active or post-grab pending [`ContentResizeAnchor`] for `win_id` so stale
+    /// buffers stay pinned to the fixed bottom/right edge(s) during top/left interactive resizes.
+    #[must_use]
+    pub fn content_resize_anchor(&self, win_id: WindowId) -> ContentResizeAnchor {
+        if let Some(kylver_core::ActiveGrab::Resize { window, edges, .. }) = self.core.active_grab()
+            && *window == win_id
+        {
+            return ContentResizeAnchor::from_edges(*edges);
+        }
+        self.pending_resize_anchors
+            .get(&win_id)
+            .map_or(ContentResizeAnchor::default(), |entry| entry.anchor)
+    }
+
+    /// Computes the logical `(dx, dy)` stale-content anchor shift for `win_id` inside
+    /// `content_rect` during top/left edge resizes.
+    #[must_use]
+    pub fn resize_anchor_offset_for_window(
+        &self,
+        win_id: WindowId,
+        content_rect: Rect,
+    ) -> (f32, f32) {
+        let anchor = self.content_resize_anchor(win_id);
+        if !anchor.is_anchored() {
+            return (0.0, 0.0);
+        }
+        let committed = self
+            .core
+            .window(win_id)
+            .map_or(Size::new(0, 0), |w| w.committed_size);
+        compute_resize_anchor_offset(content_rect, committed, anchor)
+    }
+
     fn surface_bounds_for_wl(&self, surface: &WlSurface) -> Option<Rectangle<f64, Logical>> {
         if let Some(&win_id) = self.surface_to_window.get(&surface.id())
             && let Some(win) = self.core.window(win_id)
@@ -8699,15 +8953,22 @@ impl KylverState {
             } else {
                 (0, 0).into()
             };
+            let insets = crate::ssd_input::window_content_insets(
+                self,
+                win_id,
+                kylver_ssd::SsdNegotiationPolicy::default(),
+            );
+            let content_rect = insets.content_rect(pose.rect);
+            let (anchor_dx, anchor_dy) = self.resize_anchor_offset_for_window(win_id, content_rect);
             let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
             return Some(Rectangle::new(
                 (
                     f64::from(
-                        vis_x.round() as i32
+                        (vis_x + f64::from(anchor_dx) * pose_scale).round() as i32
                             - (f64::from(geo_offset.x) * pose_scale).round() as i32,
                     ),
                     f64::from(
-                        vis_y.round() as i32
+                        (vis_y + f64::from(anchor_dy) * pose_scale).round() as i32
                             - (f64::from(geo_offset.y) * pose_scale).round() as i32,
                     ),
                 )
@@ -11729,7 +11990,7 @@ impl KylverState {
         // 4. Find the topmost visible managed window across all enabled outputs containing
         //    global logical `(px, py)` in a single zero-clone, zero-allocation pass (ordering by
         //    highest `(z_index, id)`), then resolve subsurfaces via `under_from_surface_tree`.
-        let mut best: Option<(i32, WindowId, f32, f32, f32)> = None;
+        let mut best: Option<(i32, WindowId, f32, f32, Rect, f32)> = None;
         for &win_id in self.core.window_order() {
             let Some(w) = self.core.window(win_id) else {
                 continue;
@@ -11769,10 +12030,10 @@ impl KylverState {
             {
                 continue;
             }
-            best = Some((effective_z, win_id, vis_x, vis_y, pose.scale));
+            best = Some((effective_z, win_id, vis_x, vis_y, pose.rect, pose.scale));
         }
 
-        if let Some((_, win_id, vis_x, vis_y, scale)) = best
+        if let Some((_, win_id, vis_x, vis_y, pose_rect, scale)) = best
             && let Some(window) = self.windows.get(&win_id)
             && let Some(wl_surface) = window.wl_surface()
         {
@@ -11786,9 +12047,11 @@ impl KylverState {
                 win_id,
                 kylver_ssd::SsdNegotiationPolicy::default(),
             );
+            let content_rect = insets.content_rect(pose_rect);
+            let (anchor_dx, anchor_dy) = self.resize_anchor_offset_for_window(win_id, content_rect);
             let pose_scale = f64::from(scale.clamp(0.05, 8.0));
-            let content_origin_x = vis_x + insets.left * scale;
-            let content_origin_y = vis_y + insets.top * scale;
+            let content_origin_x = vis_x + (insets.left + anchor_dx) * scale;
+            let content_origin_y = vis_y + (insets.top + anchor_dy) * scale;
             let surface_origin: Point<f64, Logical> = (
                 f64::from(
                     content_origin_x.round() as i32
@@ -12297,11 +12560,23 @@ impl CompositorHandler for KylverState {
                 let mut guard = states.cached_state.get::<SurfaceAttributes>();
                 let attrs = guard.current();
                 let scale = attrs.buffer_scale.max(1);
+                let swaps_axes = matches!(
+                    attrs.buffer_transform,
+                    wl_output::Transform::_90
+                        | wl_output::Transform::_270
+                        | wl_output::Transform::Flipped90
+                        | wl_output::Transform::Flipped270
+                );
                 let (size, buffer) = match attrs.buffer.as_ref() {
                     Some(BufferAssignment::NewBuffer(buf)) => {
                         let size = if buf.is_alive() {
                             smithay::backend::renderer::buffer_dimensions(buf).map(|dims| {
-                                Size::new((dims.w / scale).max(1), (dims.h / scale).max(1))
+                                let (bw, bh) = if swaps_axes {
+                                    (dims.h, dims.w)
+                                } else {
+                                    (dims.w, dims.h)
+                                };
+                                Size::new((bw / scale).max(1), (bh / scale).max(1))
                             })
                         } else {
                             None
@@ -12313,6 +12588,26 @@ impl CompositorHandler for KylverState {
                     }
                     Some(BufferAssignment::Removed) | None => (None, None),
                 };
+                states
+                    .data_map
+                    .insert_if_missing_threadsafe(CachedSurfaceBufferSize::default);
+                if let Some(cached_size) = states.data_map.get::<CachedSurfaceBufferSize>()
+                    && let Ok(mut slot) = cached_size.logical_buffer_size.lock()
+                {
+                    match commit_info.kind {
+                        PendingBufferCommitKind::Removed => {
+                            *slot = None;
+                        }
+                        PendingBufferCommitKind::NewBuffer => {
+                            *slot = size;
+                        }
+                        PendingBufferCommitKind::None => {
+                            if let Some(sz) = size {
+                                *slot = Some(sz);
+                            }
+                        }
+                    }
+                }
                 (size, buffer, commit_info, attrs.buffer_delta)
             });
 
@@ -12507,19 +12802,29 @@ impl CompositorHandler for KylverState {
             let _ = self.maybe_rescue_overview_close_modal_for_child(win_id);
         }
 
-        // Resolve logical committed size honoring `xdg_surface::set_window_geometry` and
-        // `wp_viewporter` destination size so Chromium delegated overlays (which may attach a 1x1
+        let rune_fallback_size = self
+            .rune_surfaces
+            .surface(&surface.id())
+            .and_then(RuneSurfaceRecord::logical_size);
+        let root_fallback_size = fallback_size.or(rune_fallback_size);
+
+        // Resolve logical committed size honoring clamped `xdg_surface::set_window_geometry`
+        // (intersected with the root+subsurface bounding box per xdg-shell) and `wp_viewporter`
+        // destination size so Chromium delegated overlays (which may attach a 1x1
         // `wp_single_pixel_buffer_v1` stretched via `wp_viewport` to the root surface) do not
         // report bogus 1x1 window sizes or trigger spurious resize crossfades. For bufferless
         // `kylver_rune_surface_v1` windows, fall back to the logical dimensions from
         // `commit_frame`.
-        let committed_size =
-            resolve_committed_surface_size(surface, self.track_renderer_buffers, fallback_size)
-                .or_else(|| {
-                    self.rune_surfaces
-                        .surface(&surface.id())
-                        .and_then(RuneSurfaceRecord::logical_size)
-                });
+        let prev_committed_size = self
+            .core
+            .window(win_id)
+            .map(|w| w.committed_size)
+            .filter(|s| s.width > 0 && s.height > 0);
+        let committed_size = resolve_committed_surface_size(
+            surface,
+            self.track_renderer_buffers,
+            root_fallback_size,
+        );
         if let Some(size) = committed_size {
             // Once a toplevel commits its first mapped buffer/frame, its initial workspace
             // placement is settled so late `set_parent` calls never teleport mapped windows.
@@ -12533,25 +12838,91 @@ impl CompositorHandler for KylverState {
             }
         }
 
-        // For floating Wayland windows with fixed client dimensions (`min_size == max_size > 0`,
-        // common in windowed games and dialogs), expand the outer floating frame by any active SSD
-        // chrome insets so the titlebar/borders never crop the bottom or right edge of the client.
+        // Reconcile pending compositor-initiated resize configures and post-grab resize anchors
+        // against Smithay's live `XdgToplevelSurfaceData::pending_configures()` queue.
+        let has_pending_compositor_resize =
+            if let Some(&req_serial) = self.pending_compositor_resize_serial.get(&win_id) {
+                let still_pending = with_states(surface, |states| {
+                    states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        .and_then(|mutex| mutex.lock().ok())
+                        .is_some_and(|guard| {
+                            guard
+                                .pending_configures()
+                                .iter()
+                                .any(|cfg| cfg.serial == req_serial)
+                        })
+                });
+                if !still_pending {
+                    self.pending_compositor_resize_serial.remove(&win_id);
+                }
+                still_pending
+            } else {
+                false
+            };
+
+        if self.core.grabbed_window() != Some(win_id)
+            && let Some(anchor_entry) = self.pending_resize_anchors.get(&win_id).copied()
+        {
+            let serial_still_pending = anchor_entry.serial.is_some_and(|req_serial| {
+                with_states(surface, |states| {
+                    states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        .and_then(|mutex| mutex.lock().ok())
+                        .is_some_and(|guard| {
+                            guard
+                                .pending_configures()
+                                .iter()
+                                .any(|cfg| cfg.serial == req_serial)
+                        })
+                })
+            });
+            let committed_matches_target = committed_size.is_some_and(|sz| {
+                (sz.width - anchor_entry.target_content_size.width).abs() <= 1
+                    && (sz.height - anchor_entry.target_content_size.height).abs() <= 1
+            });
+            if !serial_still_pending || committed_matches_target {
+                self.pending_resize_anchors.remove(&win_id);
+            }
+        }
+
+        // For floating Wayland windows (both in `kylver.floating` and individually floated windows
+        // in tiled layouts), keep the outer floating frame sized to:
+        // 1. Clamped fixed client dimensions (`min_size == max_size > 0`, honoring clamped
+        //    effective window geometry whenever a buffer is attached), OR
+        // 2. The client's newly committed effective window geometry when no compositor-initiated
+        //    resize configure is still pending and no interactive grab/fullscreen/maximized state
+        //    is active.
         if matches!(self.windows.get(&win_id), Some(ManagedWindow::Wayland(_)))
             && self.core.grabbed_window() != Some(win_id)
             && let Some(win) = self.core.window(win_id)
             && !win.fullscreen
-            && (win.floating || self.core.is_floating_layout())
+            && !win.maximized
+            && !win.stashed
+            && (win.floating || self.core.is_workspace_floating_layout(win.workspace))
         {
-            let fixed_client_size = with_states(surface, |states| {
-                let mut guard = states.cached_state.get::<SurfaceCachedState>();
-                let cur = guard.current();
-                if cur.min_size.w > 0 && cur.min_size.h > 0 && cur.min_size == cur.max_size {
-                    Some((cur.min_size.w, cur.min_size.h))
+            let clamped_raw_hints = self
+                .windows
+                .get(&win_id)
+                .map(raw_managed_window_size_hints)
+                .unwrap_or(WindowSizeHints::UNCONSTRAINED);
+            let fixed_client_size =
+                if clamped_raw_hints.is_fixed_width() && clamped_raw_hints.is_fixed_height() {
+                    Some((clamped_raw_hints.min_width, clamped_raw_hints.min_height))
                 } else {
                     None
-                }
+                };
+            let client_committed_new_geometry = committed_size.filter(|&sz| {
+                !has_pending_compositor_resize
+                    && (commit_buffer_kind == PendingBufferCommitKind::NewBuffer
+                        || prev_committed_size != Some(sz))
             });
-            if let Some((min_w, min_h)) = fixed_client_size {
+            let target_client_size = fixed_client_size
+                .or_else(|| client_committed_new_geometry.map(|sz| (sz.width, sz.height)));
+
+            if let Some((client_w, client_h)) = target_client_size {
                 let insets = crate::ssd_input::floating_window_ssd_insets(
                     self,
                     win_id,
@@ -12574,9 +12945,9 @@ impl CompositorHandler for KylverState {
                     });
                 let max_w = usable.width.max(1.0);
                 let max_h = usable.height.max(1.0);
-                let target_outer_w = (min_w as f32 + insets.left + insets.right).min(max_w);
-                let target_outer_h = (min_h as f32 + insets.top + insets.bottom).min(max_h);
-                let cur_rect = win.desired_pose.rect;
+                let target_outer_w = (client_w as f32 + insets.left + insets.right).min(max_w);
+                let target_outer_h = (client_h as f32 + insets.top + insets.bottom).min(max_h);
+                let cur_rect = win.floating_rect.unwrap_or(win.desired_pose.rect);
                 if (cur_rect.width - target_outer_w).abs() > 0.5
                     || (cur_rect.height - target_outer_h).abs() > 0.5
                 {
@@ -12584,12 +12955,23 @@ impl CompositorHandler for KylverState {
                     let max_x = (usable.x + max_w - target_outer_w).max(min_x);
                     let min_y = usable.y;
                     let max_y = (usable.y + max_h - target_outer_h).max(min_y);
-                    let x = cur_rect.x.clamp(min_x, max_x);
-                    let y = cur_rect.y.clamp(min_y, max_y);
-                    self.dispatch(Action::SetFloatingRect {
+                    let (raw_x, raw_y) = if self.modal_windows.contains(&win_id) {
+                        (
+                            (cur_rect.x + (cur_rect.width - target_outer_w) * 0.5).round(),
+                            (cur_rect.y + (cur_rect.height - target_outer_h) * 0.5).round(),
+                        )
+                    } else {
+                        (cur_rect.x, cur_rect.y)
+                    };
+                    let x = raw_x.clamp(min_x, max_x);
+                    let y = raw_y.clamp(min_y, max_y);
+                    let prev_suppress = self.suppress_compositor_resize_serial_for;
+                    self.suppress_compositor_resize_serial_for = Some(win_id);
+                    self.dispatch(Action::UpdateFloatingRect {
                         id: win_id,
                         rect: Rect::new(x, y, target_outer_w, target_outer_h),
                     });
+                    self.suppress_compositor_resize_serial_for = prev_suppress;
                 }
             }
         }
@@ -13737,63 +14119,227 @@ fn resolve_acyclic_modal_parent(
     Some(parent_id)
 }
 
+fn surface_local_logical_size(
+    states: &SurfaceData,
+    is_root: bool,
+    root_fallback_size: Option<Size>,
+) -> Option<smithay::utils::Size<i32, Logical>> {
+    if let Some(rs_data) = states.data_map.get::<RendererSurfaceStateUserData>() {
+        let guard = rs_data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sz) = guard.surface_size().filter(|sz| sz.w > 0 && sz.h > 0) {
+            return Some(sz);
+        }
+        // `RendererSurfaceState` is present and has no mapped view: the surface has no buffer
+        // attached (unless it is a bufferless `kylver_rune_surface_v1` root surface with an
+        // explicit fallback size).
+        return is_root
+            .then_some(root_fallback_size)
+            .flatten()
+            .filter(|sz| sz.width > 0 && sz.height > 0)
+            .map(|sz| (sz.width, sz.height).into());
+    }
+
+    let (has_live_buffer, attr_buf_size) = {
+        let mut guard = states.cached_state.get::<SurfaceAttributes>();
+        let attrs = guard.current();
+        let scale = attrs.buffer_scale.max(1);
+        let swaps_axes = matches!(
+            attrs.buffer_transform,
+            wl_output::Transform::_90
+                | wl_output::Transform::_270
+                | wl_output::Transform::Flipped90
+                | wl_output::Transform::Flipped270
+        );
+        let cached_buf_size = || {
+            states
+                .data_map
+                .get::<CachedSurfaceBufferSize>()
+                .and_then(|c| c.logical_buffer_size.lock().ok().and_then(|g| *g))
+        };
+        match attrs.buffer.as_ref() {
+            Some(BufferAssignment::NewBuffer(buf)) => {
+                let sz = if buf.is_alive() {
+                    smithay::backend::renderer::buffer_dimensions(buf).map(|dims| {
+                        let (bw, bh) = if swaps_axes {
+                            (dims.h, dims.w)
+                        } else {
+                            (dims.w, dims.h)
+                        };
+                        Size::new((bw / scale).max(1), (bh / scale).max(1))
+                    })
+                } else {
+                    None
+                }
+                .or_else(cached_buf_size);
+                (true, sz)
+            }
+            Some(BufferAssignment::Removed) => (false, None),
+            None => {
+                let cached = cached_buf_size();
+                (cached.is_some(), cached)
+            }
+        }
+    };
+
+    let fallback_sz = is_root
+        .then_some(root_fallback_size)
+        .flatten()
+        .filter(|sz| sz.width > 0 && sz.height > 0);
+    let mapped = has_live_buffer || fallback_sz.is_some();
+    if !mapped {
+        return None;
+    }
+
+    let viewport_dst = states
+        .cached_state
+        .get::<ViewportCachedState>()
+        .current()
+        .size()
+        .filter(|sz| sz.w > 0 && sz.h > 0);
+    if viewport_dst.is_some() {
+        return viewport_dst;
+    }
+
+    attr_buf_size
+        .or(fallback_sz)
+        .filter(|sz| sz.width > 0 && sz.height > 0)
+        .map(|sz| (sz.width, sz.height).into())
+}
+
+/// Computes the logical bounding box of `root` and all mapped descendant subsurfaces in `root`'s
+/// surface-local coordinate space (`(0, 0)` = root surface top-left).
+///
+/// Returns `None` when neither the root surface nor any mapped subsurface has a known positive
+/// logical size.
+#[must_use]
+pub fn surface_tree_bounding_box(
+    root: &WlSurface,
+    root_fallback_size: Option<Size>,
+) -> Option<Rectangle<i32, Logical>> {
+    let root_id = root.id();
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut found_any = false;
+
+    with_surface_tree_downward(
+        root,
+        Point::<i32, Logical>::from((0, 0)),
+        |surf, states, &parent_loc| {
+            let is_root = surf.id() == root_id;
+            let Some(sz) = surface_local_logical_size(states, is_root, root_fallback_size) else {
+                return TraversalAction::SkipChildren;
+            };
+            let offset = if is_root {
+                Point::from((0, 0))
+            } else {
+                states
+                    .cached_state
+                    .get::<SubsurfaceCachedState>()
+                    .current()
+                    .location
+            };
+            let loc = parent_loc + offset;
+            min_x = min_x.min(loc.x);
+            min_y = min_y.min(loc.y);
+            max_x = max_x.max(loc.x.saturating_add(sz.w));
+            max_y = max_y.max(loc.y.saturating_add(sz.h));
+            found_any = true;
+            TraversalAction::DoChildren(loc)
+        },
+        |_, _, _| {},
+        |_, _, _| true,
+    );
+
+    if found_any && max_x > min_x && max_y > min_y {
+        Some(Rectangle::new(
+            Point::from((min_x, min_y)),
+            (max_x - min_x, max_y - min_y).into(),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Computes the effective `xdg-shell` window geometry for `surface` in surface-local logical
+/// coordinates by clamping/intersecting any positive `xdg_surface::set_window_geometry` with the
+/// bounding box of `surface` and its mapped subsurfaces.
+///
+/// Per `xdg-shell`:
+/// - When `set_window_geometry` is unset, defaults to the surface-tree bounding box.
+/// - When `set_window_geometry` is set and the surface tree has a known bounding box, clamps the
+///   geometry to their intersection (falling back to the bounding box if disjoint).
+/// - Before any buffer is attached (`bbox == None`), returns the positive declared geometry if any.
+#[must_use]
+pub fn effective_window_geometry(
+    surface: &WlSurface,
+    root_fallback_size: Option<Size>,
+) -> Option<Rectangle<i32, Logical>> {
+    let declared_geo = with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry
+            .filter(|geo| geo.size.w > 0 && geo.size.h > 0)
+    });
+    let bbox = surface_tree_bounding_box(surface, root_fallback_size);
+
+    match (declared_geo, bbox) {
+        (Some(geo), Some(bb)) => {
+            let x0 = geo.loc.x.max(bb.loc.x);
+            let y0 = geo.loc.y.max(bb.loc.y);
+            let x1 = geo
+                .loc
+                .x
+                .saturating_add(geo.size.w)
+                .min(bb.loc.x.saturating_add(bb.size.w));
+            let y1 = geo
+                .loc
+                .y
+                .saturating_add(geo.size.h)
+                .min(bb.loc.y.saturating_add(bb.size.h));
+            if x1 > x0 && y1 > y0 {
+                Some(Rectangle::new(
+                    Point::from((x0, y0)),
+                    (x1 - x0, y1 - y0).into(),
+                ))
+            } else {
+                Some(bb)
+            }
+        }
+        (None, Some(bb)) => Some(bb),
+        (Some(geo), None) => Some(geo),
+        (None, None) => None,
+    }
+}
+
 /// Resolves a committed surface's logical size, preferring `xdg_surface::set_window_geometry`
-/// when positive, then `wp_viewporter`-adjusted `RendererSurfaceState::surface_size` (or
-/// `ViewportCachedState::size` in headless mode), and finally raw buffer dimensions divided by
-/// `buffer_scale`.
+/// clamped to the surface-tree bounding box (per `xdg-shell`), then `wp_viewporter`-adjusted
+/// `RendererSurfaceState::surface_size` (or `ViewportCachedState::size` in headless mode), and
+/// finally raw buffer dimensions divided by `buffer_scale`.
 #[must_use]
 pub fn resolve_committed_surface_size(
     surface: &WlSurface,
-    track_renderer_buffers: bool,
+    _track_renderer_buffers: bool,
     fallback_buffer_size: Option<Size>,
 ) -> Option<Size> {
-    let xdg_geo_size = with_states(surface, |states| {
-        states
-            .cached_state
-            .get::<SurfaceCachedState>()
-            .current()
-            .geometry
-            .and_then(|geo| {
-                (geo.size.w > 0 && geo.size.h > 0).then(|| Size::new(geo.size.w, geo.size.h))
-            })
-    });
-    if xdg_geo_size.is_some() {
-        return xdg_geo_size;
-    }
-
-    if track_renderer_buffers
-        && let Some(surf_size) = with_renderer_surface_state(surface, |rs| rs.surface_size())
-            .flatten()
-            .filter(|sz| sz.w > 0 && sz.h > 0)
-    {
-        return Some(Size::new(surf_size.w, surf_size.h));
-    }
-
-    let viewport_dst = with_states(surface, |states| {
-        states
-            .cached_state
-            .get::<ViewportCachedState>()
-            .current()
-            .size()
-            .filter(|sz| sz.w > 0 && sz.h > 0)
-            .map(|sz| Size::new(sz.w, sz.h))
-    });
-    viewport_dst.or(fallback_buffer_size)
+    effective_window_geometry(surface, fallback_buffer_size)
+        .map(|geo| Size::new(geo.size.w, geo.size.h))
 }
 
-/// Returns the client-declared `xdg_surface::set_window_geometry` top-left offset (used to align
-/// CSD-shadowed clients like Chromium/GTK4 flush against compositor borders and popups).
+/// Returns the effective `xdg_surface::set_window_geometry` top-left offset clamped to the
+/// bounding box of `surface` and its mapped subsurfaces (used to align CSD-shadowed clients like
+/// Chromium/GTK4 flush against compositor borders and popups while preventing out-of-bounds
+/// negative geometry offsets from creating empty bands).
 #[must_use]
 pub fn window_geometry_offset(surface: &WlSurface) -> Point<i32, Logical> {
-    with_states(surface, |states| {
-        states
-            .cached_state
-            .get::<SurfaceCachedState>()
-            .current()
-            .geometry
-            .map(|geo| geo.loc)
-            .unwrap_or_default()
-    })
+    effective_window_geometry(surface, None)
+        .map(|geo| geo.loc)
+        .unwrap_or_default()
 }
 
 /// Decodes XKB `XF86_Switch_VT_1..=XF86_Switch_VT_12` keysyms (`Ctrl+Alt+F1..F12`) into Linux
@@ -13831,17 +14377,58 @@ pub(crate) fn managed_window_metadata(window: &ManagedWindow) -> (String, String
 
 pub(crate) fn raw_managed_window_size_hints(window: &ManagedWindow) -> WindowSizeHints {
     match window {
-        ManagedWindow::Wayland(toplevel) => with_states(toplevel.wl_surface(), |states| {
-            let mut guard = states.cached_state.get::<SurfaceCachedState>();
-            let cur = guard.current();
-            WindowSizeHints {
-                min_width: cur.min_size.w.max(0),
-                min_height: cur.min_size.h.max(0),
-                max_width: cur.max_size.w.max(0),
-                max_height: cur.max_size.h.max(0),
+        ManagedWindow::Wayland(toplevel) => {
+            let surface = toplevel.wl_surface();
+            let (raw_hints, declared_geo) = with_states(surface, |states| {
+                let mut guard = states.cached_state.get::<SurfaceCachedState>();
+                let cur = guard.current();
+                (
+                    WindowSizeHints {
+                        min_width: cur.min_size.w.max(0),
+                        min_height: cur.min_size.h.max(0),
+                        max_width: cur.max_size.w.max(0),
+                        max_height: cur.max_size.h.max(0),
+                    }
+                    .normalized(),
+                    cur.geometry.filter(|geo| geo.size.w > 0 && geo.size.h > 0),
+                )
+            });
+            let Some(bbox) = surface_tree_bounding_box(surface, None) else {
+                return raw_hints;
+            };
+            let Some(eff_geo) = effective_window_geometry(surface, None) else {
+                return raw_hints;
+            };
+            let clamped_w_from_geo = declared_geo.is_some_and(|geo| geo.size.w > eff_geo.size.w);
+            let clamped_h_from_geo = declared_geo.is_some_and(|geo| geo.size.h > eff_geo.size.h);
+
+            let mut hints = raw_hints;
+            if (clamped_w_from_geo || hints.is_fixed_width())
+                && hints.min_width > eff_geo.size.w
+                && eff_geo.size.w <= bbox.size.w
+            {
+                hints.min_width = eff_geo.size.w;
+                if hints.max_width > 0
+                    && hints.max_width > eff_geo.size.w
+                    && raw_hints.is_fixed_width()
+                {
+                    hints.max_width = eff_geo.size.w;
+                }
             }
-            .normalized()
-        }),
+            if (clamped_h_from_geo || hints.is_fixed_height())
+                && hints.min_height > eff_geo.size.h
+                && eff_geo.size.h <= bbox.size.h
+            {
+                hints.min_height = eff_geo.size.h;
+                if hints.max_height > 0
+                    && hints.max_height > eff_geo.size.h
+                    && raw_hints.is_fixed_height()
+                {
+                    hints.max_height = eff_geo.size.h;
+                }
+            }
+            hints.normalized()
+        }
         ManagedWindow::X11(x11) => {
             let min = x11.min_size().unwrap_or_default();
             let max = x11.max_size().unwrap_or_default();

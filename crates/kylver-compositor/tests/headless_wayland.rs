@@ -1233,13 +1233,20 @@ fn layout_focus_policy_hover_for_tiling_and_click_for_floating() {
             s.windows.get(&2).is_some_and(|w| w.activated)
         });
 
-        // Wait briefly for the floating cascade spring animation to settle so w1's top-left
-        // corner `(150..186, 100..136)` is cleanly exposed beside w2 `(186.., 136..)`.
+        // Wait briefly for the floating window spring animation to settle and resolve an exposed
+        // coordinate inside w1's visual rect (since floating windows now re-frame to their
+        // committed buffer size per issue #138).
         std::thread::sleep(Duration::from_millis(250));
         queue.roundtrip(&mut state).expect("roundtrip settle");
-
-        let w1_x = 158.0;
-        let w1_y = 108.0;
+        let poses = harness.handle.window_poses().expect("query floating poses");
+        let w1_rect = poses
+            .iter()
+            .min_by_key(|p| p.id.0)
+            .expect("w1 pose")
+            .visual
+            .rect;
+        let w1_x = f64::from(w1_rect.x + (w1_rect.width * 0.5).min(8.0));
+        let w1_y = f64::from(w1_rect.y + (w1_rect.height * 0.5).min(8.0));
         harness
             .handle
             .send_pointer_motion(w1_x, w1_y)

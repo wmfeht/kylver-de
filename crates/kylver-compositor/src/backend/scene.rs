@@ -86,8 +86,8 @@ use crate::{
     shell_protocol::ShellPanelRecord,
     ssd_input::{SsdCursorIcon, SsdHoverState, build_ssd_window_spec_with_policy},
     state::{
-        KylverState, managed_window_metadata, resolve_committed_surface_size,
-        window_geometry_offset,
+        ContentResizeAnchor, KylverState, compute_resize_anchor_offset, managed_window_metadata,
+        resolve_committed_surface_size, window_geometry_offset,
     },
     wallpaper::WallpaperRenderer,
     xwayland::ManagedWindow,
@@ -4106,8 +4106,12 @@ impl StageBSceneHost {
             // scaled `visual_rect` and Luau decorations during scaled overview workspace slides.
             let content_viewport_clip = viewport_clip.map(|vp| unscale_clip_for_pose(vp, pose));
 
+            let resize_anchor = state.content_resize_anchor(win_id);
+            let anchor_offset =
+                compute_resize_anchor_offset(content_rect, committed_size, resize_anchor);
+
             // 3a. Exposed growing backdrop pad strips (`surface.base`) behind client surfaces.
-            for strip in compute_logical_pad_strips(content_rect, committed_size)
+            for strip in compute_logical_pad_strips(content_rect, committed_size, resize_anchor)
                 .into_iter()
                 .flatten()
             {
@@ -4158,11 +4162,12 @@ impl StageBSceneHost {
                             i32::try_from(panel_surf.width().max(1)).unwrap_or(1),
                             i32::try_from(panel_surf.height().max(1)).unwrap_or(1),
                         );
-                        if let Some((draw_rect, uv_rect)) = compute_native_cropped_quad(
+                        if let Some((draw_rect, uv_rect)) = compute_native_cropped_quad_f32(
                             content_rect,
-                            rune_size,
+                            (rune_size.0 as f32, rune_size.1 as f32),
                             Rect::new(0.0, 0.0, 1.0, 1.0),
-                            geo_offset,
+                            (geo_offset.x as f32, geo_offset.y as f32),
+                            anchor_offset,
                         ) && let Some((final_rect, final_uv)) =
                             clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)
                         {
@@ -4199,6 +4204,7 @@ impl StageBSceneHost {
                                 content_radius_px,
                                 resolved,
                                 geo_offset,
+                                anchor_offset,
                                 px_per_logical,
                                 snap_pixel_grid,
                             )
@@ -4211,6 +4217,7 @@ impl StageBSceneHost {
                                 resolved,
                                 sub_offset,
                                 geo_offset,
+                                anchor_offset,
                                 px_per_logical,
                                 snap_pixel_grid,
                             )
@@ -7884,9 +7891,16 @@ fn child_pose_sharing_pivot(parent_pose: &WindowPose, child_rect: Rect) -> Windo
     }
 }
 
-/// Computes up to two non-overlapping exposed grow-pad rectangles (`[right_strip, bottom_strip]`)
-/// in logical coordinates when the committed client buffer is smaller than `content_rect`.
-fn compute_logical_pad_strips(content_rect: Rect, committed: Size) -> [Option<Rect>; 2] {
+/// Computes up to two non-overlapping exposed grow-pad rectangles in logical coordinates when the
+/// committed client buffer is smaller than `content_rect`.
+///
+/// Honors [`ContentResizeAnchor`] so uncovered strips appear along the moving edge(s) (left/top
+/// when bottom-right anchored during top/left edge resizes; right/bottom when top-left anchored).
+fn compute_logical_pad_strips(
+    content_rect: Rect,
+    committed: Size,
+    anchor: ContentResizeAnchor,
+) -> [Option<Rect>; 2] {
     let vis_w = content_rect.width.max(0.0);
     let vis_h = content_rect.height.max(0.0);
     if vis_w <= 0.0 || vis_h <= 0.0 {
@@ -7899,29 +7913,36 @@ fn compute_logical_pad_strips(content_rect: Rect, committed: Size) -> [Option<Re
     let covered_w = (committed.width as f32).clamp(0.0, vis_w);
     let covered_h = (committed.height as f32).clamp(0.0, vis_h);
 
-    let right_strip = if vis_w > covered_w + 0.5 {
-        Some(Rect::new(
-            content_rect.x + covered_w,
-            content_rect.y,
-            vis_w - covered_w,
-            vis_h,
-        ))
+    let horiz_strip = if vis_w > covered_w + 0.5 {
+        let pad_w = vis_w - covered_w;
+        let strip_x = if anchor.anchor_right {
+            content_rect.x
+        } else {
+            content_rect.x + covered_w
+        };
+        Some(Rect::new(strip_x, content_rect.y, pad_w, vis_h))
     } else {
         None
     };
 
-    let bottom_strip = if vis_h > covered_h + 0.5 && covered_w > 0.0 {
-        Some(Rect::new(
-            content_rect.x,
-            content_rect.y + covered_h,
-            covered_w,
-            vis_h - covered_h,
-        ))
+    let vert_strip = if vis_h > covered_h + 0.5 && covered_w > 0.0 {
+        let pad_h = vis_h - covered_h;
+        let covered_x = if anchor.anchor_right {
+            content_rect.x + (vis_w - covered_w)
+        } else {
+            content_rect.x
+        };
+        let strip_y = if anchor.anchor_bottom {
+            content_rect.y
+        } else {
+            content_rect.y + covered_h
+        };
+        Some(Rect::new(covered_x, strip_y, covered_w, pad_h))
     } else {
         None
     };
 
-    [right_strip, bottom_strip]
+    [horiz_strip, vert_strip]
 }
 
 /// Returns physical pixels per output-local logical unit along the logical `(X, Y)` axes
@@ -8069,16 +8090,19 @@ fn compute_native_cropped_quad(
         (surface_size.0 as f32, surface_size.1 as f32),
         src_uv,
         (geo_offset.x as f32, geo_offset.y as f32),
+        (0.0, 0.0),
     )
 }
 
 /// Floating-point counterpart of [`compute_native_cropped_quad`] supporting physical-pixel-exact
-/// fractional-scale buffer dimensions and snapped CSD `geo_offset`s.
+/// fractional-scale buffer dimensions, snapped CSD `geo_offset`s (including negative offsets when
+/// a subsurface extends past `(0, 0)`), and top/left resize `anchor_offset`s.
 fn compute_native_cropped_quad_f32(
     content_rect: Rect,
     surface_size: (f32, f32),
     src_uv: Rect,
     geo_offset: (f32, f32),
+    anchor_offset: (f32, f32),
 ) -> Option<(Rect, Rect)> {
     let surf_w = surface_size.0;
     let surf_h = surface_size.1;
@@ -8086,33 +8110,42 @@ fn compute_native_cropped_quad_f32(
         return None;
     }
 
-    let gx = geo_offset.0.clamp(0.0, surf_w);
-    let gy = geo_offset.1.clamp(0.0, surf_h);
-    let avail_w = (surf_w - gx).max(0.0);
-    let avail_h = (surf_h - gy).max(0.0);
-    let draw_w = avail_w.min(content_rect.width);
-    let draw_h = avail_h.min(content_rect.height);
-    if draw_w <= 0.0 || draw_h <= 0.0 {
+    // Positive `geo_offset` crops off left/top CSD shadow regions inside the root surface before
+    // placement so shadows never bleed into exposed resize pad strips. Negative `geo_offset`
+    // (valid only when a mapped subsurface extends past `(0, 0)`) shifts the root surface inward
+    // relative to the window geometry origin.
+    let crop_l = geo_offset.0.clamp(0.0, surf_w);
+    let crop_t = geo_offset.1.clamp(0.0, surf_h);
+    let neg_x = (-geo_offset.0).max(0.0);
+    let neg_y = (-geo_offset.1).max(0.0);
+    let avail_w = (surf_w - crop_l).max(0.0);
+    let avail_h = (surf_h - crop_t).max(0.0);
+    if avail_w <= 0.0 || avail_h <= 0.0 {
         return None;
     }
 
-    let u0 = src_uv.x + (gx / surf_w) * src_uv.width;
-    let v0 = src_uv.y + (gy / surf_h) * src_uv.height;
-    let du = (draw_w / surf_w) * src_uv.width;
-    let dv = (draw_h / surf_h) * src_uv.height;
+    let base_rect = Rect::new(
+        content_rect.x + anchor_offset.0 + neg_x,
+        content_rect.y + anchor_offset.1 + neg_y,
+        avail_w,
+        avail_h,
+    );
+    let base_uv = Rect::new(
+        src_uv.x + (crop_l / surf_w) * src_uv.width,
+        src_uv.y + (crop_t / surf_h) * src_uv.height,
+        (avail_w / surf_w) * src_uv.width,
+        (avail_h / surf_h) * src_uv.height,
+    );
 
-    Some((
-        Rect::new(content_rect.x, content_rect.y, draw_w, draw_h),
-        Rect::new(u0, v0, du, dv),
-    ))
+    clip_rect_with_uv(base_rect, base_uv, content_rect)
 }
 
 /// Builds the textured [`SceneQuad`] for a window's root surface, applying 1:1 native physical
-/// buffer sizing (when `snap_pixel_grid` is `true`) and clipping to the window's rounded
-/// `content_rect` when `content_radius_px > 0.0`.
+/// buffer sizing (when `snap_pixel_grid` is `true`), top/left resize anchoring, and clipping to
+/// the window's rounded `content_rect` when `content_radius_px > 0.0`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "root surface quad construction threads pose, content rect, viewport clip, radius, buffer metrics, geo offset, and pixel-grid scale"
+    reason = "root surface quad construction threads pose, content rect, viewport clip, radius, buffer metrics, geo/anchor offsets, and pixel-grid scale"
 )]
 fn build_root_surface_quad(
     pose: &WindowPose,
@@ -8121,6 +8154,7 @@ fn build_root_surface_quad(
     content_radius_px: f32,
     resolved: &ResolvedSurfaceBuffer,
     geo_offset: Point<i32, Logical>,
+    anchor_offset: (f32, f32),
     px_per_logical: (f32, f32),
     snap_pixel_grid: bool,
 ) -> Option<SceneQuad> {
@@ -8138,8 +8172,21 @@ fn build_root_surface_quad(
             geo_offset.y as f32
         },
     );
-    let (draw_rect, uv_rect) =
-        compute_native_cropped_quad_f32(content_rect, (eff_w, eff_h), resolved.src_uv, eff_geo)?;
+    let eff_anchor = if snap_pixel_grid {
+        (
+            snap_coord_to_physical_grid(anchor_offset.0, px_per_logical.0),
+            snap_coord_to_physical_grid(anchor_offset.1, px_per_logical.1),
+        )
+    } else {
+        anchor_offset
+    };
+    let (draw_rect, uv_rect) = compute_native_cropped_quad_f32(
+        content_rect,
+        (eff_w, eff_h),
+        resolved.src_uv,
+        eff_geo,
+        eff_anchor,
+    )?;
     let (final_rect, final_uv) = clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)?;
     let mut quad = SceneQuad::new(child_pose_sharing_pivot(pose, final_rect));
     quad.uv_rect = final_uv;
@@ -8150,12 +8197,13 @@ fn build_root_surface_quad(
 }
 
 /// Builds the textured [`SceneQuad`] for a child `wl_subsurface`, keeping it locked to the
-/// window's snapped physical pixel grid when at rest, sizing native-scale buffers 1:1, and
-/// clipping against the window's rounded `content_rect` (`RoundedClipRect`) so corner-reaching
-/// subsurfaces respect rounded window corners without rounding interior subsurface edges.
+/// window's snapped physical pixel grid when at rest, shifting in lockstep with any active
+/// top/left resize anchor, sizing native-scale buffers 1:1, and clipping against the window's
+/// rounded `content_rect` (`RoundedClipRect`) so corner-reaching subsurfaces respect rounded
+/// window corners without rounding interior subsurface edges.
 #[expect(
     clippy::too_many_arguments,
-    reason = "subsurface quad construction threads pose, content rect, viewport clip, radius, buffer metrics, subsurface/geo offsets, and pixel-grid scale"
+    reason = "subsurface quad construction threads pose, content rect, viewport clip, radius, buffer metrics, subsurface/geo/anchor offsets, and pixel-grid scale"
 )]
 fn build_subsurface_quad(
     pose: &WindowPose,
@@ -8165,13 +8213,14 @@ fn build_subsurface_quad(
     resolved: &ResolvedSurfaceBuffer,
     sub_offset: Point<i32, Logical>,
     geo_offset: Point<i32, Logical>,
+    anchor_offset: (f32, f32),
     px_per_logical: (f32, f32),
     snap_pixel_grid: bool,
 ) -> Option<SceneQuad> {
     let (eff_w, eff_h, _, _) =
         resolve_surface_logical_draw_size(resolved, px_per_logical, snap_pixel_grid);
-    let rel_x = (sub_offset.x - geo_offset.x) as f32;
-    let rel_y = (sub_offset.y - geo_offset.y) as f32;
+    let rel_x = anchor_offset.0 + (sub_offset.x - geo_offset.x) as f32;
+    let rel_y = anchor_offset.1 + (sub_offset.y - geo_offset.y) as f32;
     let sub_x = content_rect.x
         + if snap_pixel_grid {
             snap_coord_to_physical_grid(rel_x, px_per_logical.0)
@@ -15256,6 +15305,7 @@ mod tests {
                 8.0,
                 &resolved_root,
                 (0, 0).into(),
+                (0.0, 0.0),
                 px_per_logical,
                 true,
             )
@@ -15292,6 +15342,7 @@ mod tests {
                 &resolved_sub,
                 (13, 29).into(),
                 (0, 0).into(),
+                (0.0, 0.0),
                 px_per_logical,
                 true,
             )
@@ -15321,6 +15372,7 @@ mod tests {
                 &resolved_sub,
                 (0, 0).into(),
                 (0, 0).into(),
+                (0.0, 0.0),
                 px_per_logical,
                 true,
             )
@@ -16235,5 +16287,258 @@ mod tests {
             fs_corner[0] > 220 && fs_corner[2] < 30,
             "fullscreen subsurface corner (0, 0) must stay sharp red with radius 0, got {fs_corner:?}"
         );
+    }
+
+    #[test]
+    fn top_left_resize_anchor_pins_root_subsurface_and_pad_strips_for_grow_shrink_and_csd() {
+        let base_pose = WindowPose {
+            rect: Rect::new(114.0, 35.0, 1222.0, 731.0),
+            z_index: 10,
+            decorations: kylver_core::DecorationStyle::FloatingTitlebar,
+            ..WindowPose::default()
+        };
+        let content_rect = Rect::new(116.0, 67.0, 1218.0, 697.0);
+        let stale_committed = Size::new(1068, 597);
+        let resolved_root = ResolvedSurfaceBuffer {
+            texture_key: SceneTextureKey::ShmBuffer(ClientBufferId(1)),
+            buffer_id: Some(ClientBufferId(1)),
+            buffer_size: (1068, 597),
+            surface_size: (1068, 597),
+            src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            commit: None,
+            is_dmabuf: false,
+            dmabuf_format: None,
+            buffer_transform: OutputTransform::Normal,
+            is_opaque: true,
+            held_buffer: None,
+        };
+        let resolved_sub = ResolvedSurfaceBuffer {
+            texture_key: SceneTextureKey::ShmBuffer(ClientBufferId(2)),
+            buffer_id: Some(ClientBufferId(2)),
+            buffer_size: (200, 100),
+            surface_size: (200, 100),
+            ..resolved_root.clone()
+        };
+
+        // 1. TOP_LEFT grow: stale 1068x597 buffer stays pinned to fixed bottom-right (1334, 764),
+        //    subsurface shifts by (+150, +100) in lockstep, and pad strips fill left & top edges.
+        let tl_anchor = ContentResizeAnchor::from_edges(kylver_core::ResizeEdges::TOP_LEFT);
+        let tl_off = compute_resize_anchor_offset(content_rect, stale_committed, tl_anchor);
+        assert_eq!(tl_off, (150.0, 100.0));
+
+        let root_quad = build_root_surface_quad(
+            &base_pose,
+            content_rect,
+            content_rect,
+            8.0,
+            &resolved_root,
+            (0, 0).into(),
+            tl_off,
+            (1.0, 1.0),
+            false,
+        )
+        .expect("TOP_LEFT root quad");
+        assert_eq!(root_quad.pose.rect, Rect::new(266.0, 167.0, 1068.0, 597.0));
+        assert_eq!(root_quad.uv_rect, Rect::new(0.0, 0.0, 1.0, 1.0));
+        assert_eq!(
+            root_quad.clip_rect,
+            Some(RoundedClipRect::new(content_rect, 8.0))
+        );
+
+        let sub_quad = build_subsurface_quad(
+            &base_pose,
+            content_rect,
+            content_rect,
+            8.0,
+            &resolved_sub,
+            (20, 30).into(),
+            (0, 0).into(),
+            tl_off,
+            (1.0, 1.0),
+            false,
+        )
+        .expect("TOP_LEFT sub quad");
+        assert_eq!(sub_quad.pose.rect, Rect::new(286.0, 197.0, 200.0, 100.0));
+        assert_eq!(
+            sub_quad.clip_rect,
+            Some(RoundedClipRect::new(content_rect, 8.0))
+        );
+
+        let tl_strips = compute_logical_pad_strips(content_rect, stale_committed, tl_anchor);
+        assert_eq!(
+            tl_strips,
+            [
+                Some(Rect::new(116.0, 67.0, 150.0, 697.0)),
+                Some(Rect::new(266.0, 67.0, 1068.0, 100.0)),
+            ]
+        );
+
+        // 2. TOP_LEFT shrink: content_rect shrinks to (416, 267, 918, 497) while bottom-right
+        //    stays at (1334, 764); left/top of stale buffer is cropped via UV shift and zero pad
+        //    strips are emitted.
+        let shrunk_content = Rect::new(416.0, 267.0, 918.0, 497.0);
+        let shrink_off = compute_resize_anchor_offset(shrunk_content, stale_committed, tl_anchor);
+        assert_eq!(shrink_off, (-150.0, -100.0));
+        let shrunk_root = build_root_surface_quad(
+            &base_pose,
+            shrunk_content,
+            shrunk_content,
+            8.0,
+            &resolved_root,
+            (0, 0).into(),
+            shrink_off,
+            (1.0, 1.0),
+            false,
+        )
+        .expect("TOP_LEFT shrunk root quad");
+        assert_eq!(shrunk_root.pose.rect, shrunk_content);
+        assert!((shrunk_root.uv_rect.x - 150.0 / 1068.0).abs() < 1e-5);
+        assert!((shrunk_root.uv_rect.y - 100.0 / 597.0).abs() < 1e-5);
+        assert!((shrunk_root.uv_rect.width - 918.0 / 1068.0).abs() < 1e-5);
+        assert!((shrunk_root.uv_rect.height - 497.0 / 597.0).abs() < 1e-5);
+        assert_eq!(
+            compute_logical_pad_strips(shrunk_content, stale_committed, tl_anchor),
+            [None, None]
+        );
+
+        // 3. TOP_LEFT grow with CSD shadow (`geo_offset = (20, 20)` on 1108x637 buffer):
+        //    left/top 20px shadow is cropped before placement so it never bleeds into left/top pad.
+        let resolved_csd = ResolvedSurfaceBuffer {
+            buffer_size: (1108, 637),
+            surface_size: (1108, 637),
+            ..resolved_root.clone()
+        };
+        let csd_quad = build_root_surface_quad(
+            &base_pose,
+            content_rect,
+            content_rect,
+            0.0,
+            &resolved_csd,
+            (20, 20).into(),
+            tl_off,
+            (1.0, 1.0),
+            false,
+        )
+        .expect("TOP_LEFT CSD root quad");
+        assert_eq!(csd_quad.pose.rect, Rect::new(266.0, 167.0, 1068.0, 597.0));
+        assert!((csd_quad.uv_rect.x - 20.0 / 1108.0).abs() < 1e-5);
+        assert!((csd_quad.uv_rect.y - 20.0 / 637.0).abs() < 1e-5);
+        assert!((csd_quad.uv_rect.width - 1068.0 / 1108.0).abs() < 1e-5);
+        assert!((csd_quad.uv_rect.height - 597.0 / 637.0).abs() < 1e-5);
+
+        // 4. TOP-only, LEFT-only, and BOTTOM_RIGHT pad strip placement.
+        let top_anchor = ContentResizeAnchor::from_edges(kylver_core::ResizeEdges::TOP);
+        assert_eq!(
+            compute_logical_pad_strips(
+                Rect::new(266.0, 67.0, 1068.0, 697.0),
+                stale_committed,
+                top_anchor
+            ),
+            [None, Some(Rect::new(266.0, 67.0, 1068.0, 100.0))]
+        );
+        let left_anchor = ContentResizeAnchor::from_edges(kylver_core::ResizeEdges::LEFT);
+        assert_eq!(
+            compute_logical_pad_strips(
+                Rect::new(116.0, 167.0, 1218.0, 597.0),
+                stale_committed,
+                left_anchor
+            ),
+            [Some(Rect::new(116.0, 167.0, 150.0, 597.0)), None]
+        );
+        let br_anchor = ContentResizeAnchor::from_edges(kylver_core::ResizeEdges::BOTTOM_RIGHT);
+        assert_eq!(
+            compute_logical_pad_strips(content_rect, stale_committed, br_anchor),
+            [
+                Some(Rect::new(1184.0, 67.0, 150.0, 697.0)),
+                Some(Rect::new(116.0, 664.0, 1068.0, 100.0)),
+            ]
+        );
+
+        // 5. Once client commits matching 1218x697 buffer: quad fills content_rect with zero pads.
+        let matched_committed = Size::new(1218, 697);
+        let resolved_matched = ResolvedSurfaceBuffer {
+            buffer_size: (1218, 697),
+            surface_size: (1218, 697),
+            ..resolved_root
+        };
+        let matched_off = compute_resize_anchor_offset(content_rect, matched_committed, tl_anchor);
+        assert_eq!(matched_off, (0.0, 0.0));
+        let matched_quad = build_root_surface_quad(
+            &base_pose,
+            content_rect,
+            content_rect,
+            8.0,
+            &resolved_matched,
+            (0, 0).into(),
+            matched_off,
+            (1.0, 1.0),
+            false,
+        )
+        .expect("matched root quad");
+        assert_eq!(matched_quad.pose.rect, content_rect);
+        assert_eq!(
+            compute_logical_pad_strips(content_rect, matched_committed, tl_anchor),
+            [None, None]
+        );
+    }
+
+    #[test]
+    fn negative_subsurface_geo_offset_aligns_subsurface_and_root_without_overlap() {
+        let pose = WindowPose {
+            rect: Rect::new(100.0, 100.0, 300.0, 230.0),
+            z_index: 1,
+            decorations: kylver_core::DecorationStyle::None,
+            ..WindowPose::default()
+        };
+        let content_rect = pose.rect;
+        let root_buf = ResolvedSurfaceBuffer {
+            texture_key: SceneTextureKey::ShmBuffer(ClientBufferId(10)),
+            buffer_id: Some(ClientBufferId(10)),
+            buffer_size: (300, 200),
+            surface_size: (300, 200),
+            src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            commit: None,
+            is_dmabuf: false,
+            dmabuf_format: None,
+            buffer_transform: OutputTransform::Normal,
+            is_opaque: true,
+            held_buffer: None,
+        };
+        let top_sub_buf = ResolvedSurfaceBuffer {
+            texture_key: SceneTextureKey::ShmBuffer(ClientBufferId(11)),
+            buffer_id: Some(ClientBufferId(11)),
+            buffer_size: (300, 30),
+            surface_size: (300, 30),
+            ..root_buf.clone()
+        };
+        // Valid subsurface at (0, -30) -> clamped geo_offset = (0, -30): subsurface fills y=100..130
+        // and root fills y=130..330 with zero overlap and zero empty band.
+        let sub_quad = build_subsurface_quad(
+            &pose,
+            content_rect,
+            content_rect,
+            0.0,
+            &top_sub_buf,
+            (0, -30).into(),
+            (0, -30).into(),
+            (0.0, 0.0),
+            (1.0, 1.0),
+            false,
+        )
+        .expect("subsurface quad");
+        let root_quad = build_root_surface_quad(
+            &pose,
+            content_rect,
+            content_rect,
+            0.0,
+            &root_buf,
+            (0, -30).into(),
+            (0.0, 0.0),
+            (1.0, 1.0),
+            false,
+        )
+        .expect("root quad");
+        assert_eq!(sub_quad.pose.rect, Rect::new(100.0, 100.0, 300.0, 30.0));
+        assert_eq!(root_quad.pose.rect, Rect::new(100.0, 130.0, 300.0, 200.0));
     }
 }
