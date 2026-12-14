@@ -77,8 +77,9 @@ use smithay::{
             Device as BasicDrmDevice, DriverCapability,
             buffer::Buffer as DrmBuffer,
             control::{
-                Device as ControlDevice, Mode, ModeFlags, ModeTypeFlags, connector, crtc,
-                dumbbuffer::DumbBuffer, framebuffer, plane, property,
+                AtomicCommitFlags, Device as ControlDevice, Mode, ModeFlags, ModeTypeFlags,
+                atomic::AtomicModeReq, connector, crtc, dumbbuffer::DumbBuffer, framebuffer, plane,
+                property,
             },
         },
         input::{
@@ -177,6 +178,10 @@ const PANEL_RENDERER_IDLE_RECLAIM_FRAMES: u64 = 120;
 /// Throttled cadence for `wl_surface.frame` callbacks on inactive workspaces so hidden windows do
 /// not spin at 144 Hz while still avoiding swapchain stalls in background apps.
 const INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Short backoff before retrying a DRM commit after a transient kernel `EBUSY` response (for
+/// example while an earlier non-blocking cursor-plane-only commit is finishing on the CRTC).
+const DRM_EBUSY_RETRY_DELAY: Duration = Duration::from_millis(2);
 
 /// Preferred scanout FourCCs in priority order for GBM swapchain allocation.
 const PREFERRED_SCANOUT_FOURCCS: [Fourcc; 4] = [
@@ -449,13 +454,14 @@ fn map_buffer_hotspot_for_transform(
 }
 
 /// Selects the single enabled independent [`OutputId`] owning the hardware cursor plane for
-/// `pointer_location` across all `(id, logical_rect, enabled, is_mirror)` outputs.
-fn select_cursor_owner_output(
-    outputs: &[(OutputId, Rect, bool, bool)],
+/// `pointer_location` from an iterator of `(id, logical_rect, enabled, is_mirror)` tuples without
+/// heap allocation.
+fn select_cursor_owner_output_iter(
+    outputs: impl IntoIterator<Item = (OutputId, Rect, bool, bool)>,
     pointer_location: Point<f64, Logical>,
 ) -> Option<OutputId> {
     outputs
-        .iter()
+        .into_iter()
         .find(|(_, rect, enabled, is_mirror)| {
             *enabled
                 && !*is_mirror
@@ -464,7 +470,17 @@ fn select_cursor_owner_output(
                 && pointer_location.x < f64::from(rect.x + rect.width.max(1.0))
                 && pointer_location.y < f64::from(rect.y + rect.height.max(1.0))
         })
-        .map(|(id, _, _, _)| *id)
+        .map(|(id, _, _, _)| id)
+}
+
+/// Selects the single enabled independent [`OutputId`] owning the hardware cursor plane for
+/// `pointer_location` across all `(id, logical_rect, enabled, is_mirror)` outputs.
+#[cfg(test)]
+fn select_cursor_owner_output(
+    outputs: &[(OutputId, Rect, bool, bool)],
+    pointer_location: Point<f64, Logical>,
+) -> Option<OutputId> {
+    select_cursor_owner_output_iter(outputs.iter().copied(), pointer_location)
 }
 
 /// Creates a DRM property blob for a serialized `struct drm_color_lut` slice (`8` bytes/entry)
@@ -1220,6 +1236,261 @@ fn atomic_cursor_has_pending_update(
     tracker.is_active() && current_state != last_applied
 }
 
+/// Cached KMS property handles on a CRTC cursor plane required for cursor-plane-only atomic
+/// position updates (`CRTC_X` and `CRTC_Y`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DrmCursorPlaneAtomicProps {
+    crtc_x: Option<property::Handle>,
+    crtc_y: Option<property::Handle>,
+}
+
+impl DrmCursorPlaneAtomicProps {
+    /// Probes `plane` on `drm` for `"CRTC_X"` and `"CRTC_Y"` property handles.
+    fn probe(drm: &impl ControlDevice, plane: plane::Handle) -> Self {
+        let Ok(props) = drm.get_properties(plane) else {
+            return Self::default();
+        };
+        let mut out = Self::default();
+        for (&handle, _) in props.iter() {
+            let Ok(info) = drm.get_property(handle) else {
+                continue;
+            };
+            match info.name().to_bytes() {
+                b"CRTC_X" => out.crtc_x = Some(handle),
+                b"CRTC_Y" => out.crtc_y = Some(handle),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    const fn is_supported(self) -> bool {
+        self.crtc_x.is_some() && self.crtc_y.is_some()
+    }
+}
+
+/// Returns `true` when `err` represents a transient kernel `EBUSY` (`errno == 16`) response.
+fn is_io_error_busy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::ResourceBusy || err.raw_os_error() == Some(16)
+}
+
+/// Returns `true` when a Smithay [`smithay::backend::drm::DrmError`] wraps a transient kernel
+/// `EBUSY` response from `drmModeAtomicCommit` / `drmModePageFlip`.
+fn is_drm_error_busy(err: &smithay::backend::drm::DrmError) -> bool {
+    matches!(
+        err,
+        smithay::backend::drm::DrmError::Access(access) if is_io_error_busy(&access.source)
+    )
+}
+
+/// Submits a cursor-plane-only atomic KMS commit updating only `CRTC_X` and `CRTC_Y` using
+/// `AtomicCommitFlags::NONBLOCK` (without `PAGE_FLIP_EVENT` or `ALLOW_MODESET`).
+///
+/// Precondition: `cursor_plane` is already attached on its CRTC with the target `FB_ID`,
+/// dimensions, and transform, so only its screen-space origin `(origin.0, origin.1)` changed.
+fn submit_drm_cursor_plane_move(
+    drm: &impl ControlDevice,
+    cursor_plane: plane::Handle,
+    props: DrmCursorPlaneAtomicProps,
+    origin: (i32, i32),
+) -> std::io::Result<()> {
+    let (Some(crtc_x_prop), Some(crtc_y_prop)) = (props.crtc_x, props.crtc_y) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "DRM cursor plane is missing CRTC_X/CRTC_Y property handles for cursor-only atomic commit",
+        ));
+    };
+    let mut req = AtomicModeReq::new();
+    req.add_property(
+        cursor_plane,
+        crtc_x_prop,
+        property::Value::SignedRange(i64::from(origin.0)),
+    );
+    req.add_property(
+        cursor_plane,
+        crtc_y_prop,
+        property::Value::SignedRange(i64::from(origin.1)),
+    );
+    drm.atomic_commit(AtomicCommitFlags::NONBLOCK, req)
+}
+
+/// Snapshot of global compositor and input state captured around `handle_drm_input` to decide
+/// whether a pointer motion event is eligible for a cursor-plane-only DRM update instead of a
+/// full-scene redraw across all enabled outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointerMotionCommitContext {
+    /// Whether the handled input event was `PointerMotion` or `PointerMotionAbsolute`.
+    is_pointer_motion: bool,
+    /// Whether this input event woke one or more sleeping DPMS outputs.
+    woke_dpms: bool,
+    /// Whether `SsdHoverState` changed visual hover zone or resize icon.
+    ssd_hover_changed: bool,
+    /// Whether an interactive compositor move/resize grab is active.
+    active_grab: bool,
+    /// Whether workspace overview mode is active.
+    overview_active: bool,
+    /// Whether a Wayland drag-and-drop session or drag icon surface is active.
+    dnd_active: bool,
+    /// Whether a Wayland pointer lock or confinement constraint is active.
+    pointer_constraint_active: bool,
+    /// Whether `KylverState::needs_redraw` is already set (e.g., cursor sprite/surface change,
+    /// focus-follows-mouse focus change, output focus change, or dispatched compositor action).
+    state_needs_redraw: bool,
+    /// Whether `core.focused_window()` changed during this pointer motion.
+    focused_window_changed: bool,
+    /// Whether `core.focused_output()` changed during this pointer motion.
+    focused_output_changed: bool,
+    /// Whether the hardware cursor owner output changed (cross-output pointer transition).
+    cursor_owner_output_changed: bool,
+    /// Whether a VT switch was queued while handling this event.
+    vt_switch_pending: bool,
+}
+
+/// Returns `true` when global compositor and input state allows handling a pointer motion event
+/// via direct hardware cursor plane updates rather than marking all enabled outputs dirty.
+#[must_use]
+const fn should_use_cursor_plane_only_commit(ctx: PointerMotionCommitContext) -> bool {
+    ctx.is_pointer_motion
+        && !ctx.woke_dpms
+        && !ctx.ssd_hover_changed
+        && !ctx.active_grab
+        && !ctx.overview_active
+        && !ctx.dnd_active
+        && !ctx.pointer_constraint_active
+        && !ctx.state_needs_redraw
+        && !ctx.focused_window_changed
+        && !ctx.focused_output_changed
+        && !ctx.cursor_owner_output_changed
+        && !ctx.vt_switch_pending
+}
+
+/// Per-output cursor and presentation state snapshot captured immediately after
+/// [`sync_all_hw_cursors`] to plan whether an output can update via cursor-plane-only DRM commit
+/// or must fall back to `needs_redraw = true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutputCursorMotionSnapshot {
+    /// Whether this output slot is enabled and powered on (`!dpms_off`).
+    is_active_output: bool,
+    /// Whether this output mirrors another output (mirrored outputs render the cursor in software).
+    is_mirror: bool,
+    /// Whether this output uses legacy (non-atomic) KMS.
+    is_legacy: bool,
+    /// Whether the pointer currently belongs to this output (or to its mirror source).
+    pointer_on_this_output: bool,
+    /// Whether the hardware cursor plane was active on this output BEFORE `sync_all_hw_cursors`.
+    was_hw_cursor_active: bool,
+    /// Whether the hardware cursor plane is active on this output AFTER `sync_all_hw_cursors`.
+    is_hw_cursor_active: bool,
+    /// Whether this output still needs its initial modeset commit or has a pending modeset.
+    needs_modeset_or_first_frame: bool,
+    /// Whether a primary-plane VBlank/page-flip is already in flight on this CRTC.
+    vblank_pending: bool,
+    /// Whether this output slot already has `needs_redraw = true` scheduled.
+    already_needs_redraw: bool,
+    /// Whether the atomic cursor plane handle and `CRTC_X`/`CRTC_Y` properties are available.
+    atomic_cursor_move_supported: bool,
+    /// Atomic cursor plane attachment tracker.
+    tracker: AtomicCursorPlaneTracker,
+    /// Desired atomic cursor state `(fb, pos, hotspot, transform)` after `sync_all_hw_cursors`.
+    current_atomic: Option<AtomicCursorAppliedState>,
+    /// Last atomic cursor state confirmed committed to this CRTC.
+    last_applied_atomic: Option<AtomicCursorAppliedState>,
+}
+
+/// Action to execute on a single DRM output slot for a pure pointer motion event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerMotionCommitPlan {
+    /// No DRM commit and no scene redraw required on this output (inactive/unaffected output,
+    /// legacy cursor ioctl already applied, or physical cursor origin unchanged).
+    NoOp,
+    /// Submit an atomic cursor-plane-only commit updating `CRTC_X`/`CRTC_Y` to `origin` with
+    /// `AtomicCommitFlags::NONBLOCK` (no `PAGE_FLIP_EVENT`, no `needs_redraw`, no `vblank_pending`).
+    AtomicCursorPlaneMove { origin: (i32, i32) },
+    /// Fall back to marking this output slot dirty (`needs_redraw = true`) so the next full
+    /// commit applies the cursor sprite/attach/detach/software-cursor/mirror update or coalesces
+    /// the cursor position behind an in-flight `vblank_pending` primary flip.
+    FallbackNeedsRedraw,
+}
+
+/// Evaluates [`PointerMotionCommitPlan`] for a single DRM output slot when global
+/// [`should_use_cursor_plane_only_commit`] returned `true`.
+#[must_use]
+fn plan_output_cursor_motion_commit(snap: OutputCursorMotionSnapshot) -> PointerMotionCommitPlan {
+    if !snap.is_active_output {
+        return PointerMotionCommitPlan::NoOp;
+    }
+
+    // Mirrored outputs draw the cursor in software onto the mirrored framebuffer; only outputs
+    // mirroring the pointer's current output need to redraw.
+    if snap.is_mirror {
+        return if snap.pointer_on_this_output {
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        } else {
+            PointerMotionCommitPlan::NoOp
+        };
+    }
+
+    if snap.is_legacy {
+        // On legacy KMS, `sync_all_hw_cursors` already executed `set_cursor2`/`move_cursor` (on
+        // the owner output) or `clear_cursor` (on non-owner outputs). Fall back to redraw only if
+        // software cursor compositing is active or transitioning to/from hardware cursor so a
+        // baked software cursor is never left stale on the primary plane.
+        if snap.pointer_on_this_output {
+            if snap.was_hw_cursor_active && snap.is_hw_cursor_active {
+                return PointerMotionCommitPlan::NoOp;
+            }
+            return PointerMotionCommitPlan::FallbackNeedsRedraw;
+        }
+        return PointerMotionCommitPlan::NoOp;
+    }
+
+    // Atomic KMS path.
+    if !snap.pointer_on_this_output {
+        if !snap.was_hw_cursor_active && !snap.is_hw_cursor_active && !snap.tracker.plane_attached {
+            return PointerMotionCommitPlan::NoOp;
+        }
+        return PointerMotionCommitPlan::FallbackNeedsRedraw;
+    }
+
+    if !snap.was_hw_cursor_active
+        || !snap.is_hw_cursor_active
+        || !snap.tracker.plane_attached
+        || snap.needs_modeset_or_first_frame
+        || !snap.atomic_cursor_move_supported
+    {
+        return PointerMotionCommitPlan::FallbackNeedsRedraw;
+    }
+
+    let (
+        Some((cur_fb, cur_pos, cur_hotspot, cur_transform)),
+        Some((prev_fb, prev_pos, prev_hotspot, prev_transform)),
+    ) = (snap.current_atomic, snap.last_applied_atomic)
+    else {
+        return PointerMotionCommitPlan::FallbackNeedsRedraw;
+    };
+
+    // Sprite double-buffer `FB_ID` swap or plane rotation change requires a full synchronized
+    // atomic commit rather than a position-only `CRTC_X`/`CRTC_Y` commit.
+    if cur_fb != prev_fb || cur_transform != prev_transform {
+        return PointerMotionCommitPlan::FallbackNeedsRedraw;
+    }
+
+    let cur_origin = cursor_plane_origin(cur_pos, cur_hotspot);
+    let prev_origin = cursor_plane_origin(prev_pos, prev_hotspot);
+    if cur_origin == prev_origin {
+        return PointerMotionCommitPlan::NoOp;
+    }
+
+    // If a primary-plane flip is already in flight on this CRTC or a full redraw is already
+    // queued for this turn, avoid a redundant or guaranteed-EBUSY atomic cursor-only commit and
+    // coalesce the updated cursor position into the next frame.
+    if snap.vblank_pending || snap.already_needs_redraw {
+        return PointerMotionCommitPlan::FallbackNeedsRedraw;
+    }
+
+    PointerMotionCommitPlan::AtomicCursorPlaneMove { origin: cur_origin }
+}
+
 /// Outcome of uploading a named XCursor sprite into [`DrmHardwareCursor`]'s KMS dumb buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NamedCursorUpload {
@@ -1304,6 +1575,7 @@ struct DrmHardwareCursor {
     drm_fd: DrmDeviceFd,
     crtc: crtc::Handle,
     cursor_plane: Option<plane::Handle>,
+    atomic_move_props: DrmCursorPlaneAtomicProps,
     supported_transforms: Vec<OutputTransform>,
     is_legacy: bool,
     caps: HardwareCursorCaps,
@@ -1331,6 +1603,7 @@ impl DrmHardwareCursor {
         crtc: crtc::Handle,
         cursor_size: smithay::utils::Size<u32, BufferCoords>,
         cursor_plane_info: Option<&PlaneInfo>,
+        atomic_move_props: DrmCursorPlaneAtomicProps,
         supported_transforms: Vec<OutputTransform>,
         is_legacy: bool,
     ) -> Self {
@@ -1350,6 +1623,7 @@ impl DrmHardwareCursor {
             drm_fd,
             crtc,
             cursor_plane: cursor_plane_info.map(|info| info.handle),
+            atomic_move_props,
             supported_transforms,
             is_legacy,
             caps,
@@ -1845,6 +2119,33 @@ impl DrmHardwareCursor {
         )
     }
 
+    const fn cursor_plane(&self) -> Option<plane::Handle> {
+        self.cursor_plane
+    }
+
+    const fn atomic_move_props(&self) -> DrmCursorPlaneAtomicProps {
+        self.atomic_move_props
+    }
+
+    /// Submits a cursor-plane-only atomic `CRTC_X`/`CRTC_Y` update and records it as applied on
+    /// success. On failure (including `EBUSY`), leaves `last_applied_atomic` untouched so the
+    /// updated cursor position is preserved and committed on the next full frame.
+    fn apply_atomic_cursor_plane_move(
+        &mut self,
+        drm: &impl ControlDevice,
+        origin: (i32, i32),
+    ) -> std::io::Result<()> {
+        let Some(plane) = self.cursor_plane else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "atomic DRM hardware cursor has no cursor plane handle",
+            ));
+        };
+        submit_drm_cursor_plane_move(drm, plane, self.atomic_move_props, origin)?;
+        self.mark_atomic_commit_applied();
+        Ok(())
+    }
+
     /// Handles an atomic commit failure while the hardware cursor plane was active.
     ///
     /// When the failing commit used a non-`Normal` hardware plane rotation, downgrades
@@ -1971,6 +2272,7 @@ struct DrmOutputSlot {
     pending_frame: Option<PresentedFrame>,
     last_vblank: Option<LastVBlankSample>,
     vblank_pending: bool,
+    busy_retry_at: Option<Instant>,
     dpms_off: bool,
     locked_frame_pending: bool,
     locked_frame_presented: bool,
@@ -2647,6 +2949,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.has_ctm_color_override = false;
                     slot.last_night_light_sync = None;
                     slot.vblank_pending = false;
+                    slot.busy_retry_at = None;
                     slot.locked_frame_pending = false;
                     slot.locked_frame_presented = false;
                     slot.last_frame_direct_scanout = false;
@@ -2753,6 +3056,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     slot.backdrop_blur.invalidate();
                     slot.last_night_light_sync = None;
                     slot.vblank_pending = false;
+                    slot.busy_retry_at = None;
                     if slot.enabled {
                         if keep_internal_clamshell_off && is_internal_connector(&slot.name) {
                             let _ = slot.drm_surface.clear();
@@ -2806,6 +3110,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                         .map(|frame| std::mem::take(&mut frame.feedbacks));
                     slot.current_frame = promoted;
                     slot.vblank_pending = false;
+                    slot.busy_retry_at = None;
                     promote_locked_frame_on_vblank(
                         &mut slot.locked_frame_pending,
                         &mut slot.locked_frame_presented,
@@ -3135,6 +3440,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             let mut any_active_output = false;
             let mut any_ready_work = false;
             let mut any_render_work = false;
+            let loop_now = Instant::now();
+            let mut next_busy_retry: Option<Duration> = None;
             let mut any_vblank_pending = false;
 
             for slot in rt.outputs.values() {
@@ -3152,7 +3459,15 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 if slot_work {
                     any_render_work = true;
                     if !slot.vblank_pending {
-                        any_ready_work = true;
+                        if let Some(retry_at) = slot.busy_retry_at
+                            && retry_at > loop_now
+                        {
+                            let remaining = retry_at.saturating_duration_since(loop_now);
+                            next_busy_retry =
+                                Some(next_busy_retry.map_or(remaining, |prev| prev.min(remaining)));
+                        } else {
+                            any_ready_work = true;
+                        }
                     }
                 }
             }
@@ -3216,6 +3531,7 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             wait_timeout = compute_drm_wait_timeout(
                 wait_timeout,
                 &[
+                    next_busy_retry,
                     shell_supervisor.next_wakeup(now),
                     xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)),
                     rt.state.night_light.next_wakeup(now),
@@ -3387,11 +3703,18 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     let shell_pending = rt.state.shell.has_pending_commits();
                     let has_crossfades = rt.scene.has_active_crossfades();
 
+                    let render_now = Instant::now();
                     let ready_output_ids: Vec<OutputId> = rt
                         .outputs
                         .values()
                         .filter(|slot| {
                             if !slot.is_active() || slot.vblank_pending {
+                                return false;
+                            }
+                            if slot
+                                .busy_retry_at
+                                .is_some_and(|retry_at| retry_at > render_now)
+                            {
                                 return false;
                             }
                             let pending_panel_render = shell_pending
@@ -3711,6 +4034,10 @@ fn create_drm_output_slot(
     let cursor_plane_info = (!drm_surface.is_legacy())
         .then(|| drm_surface.planes().cursor.first().cloned())
         .flatten();
+    let cursor_atomic_props = cursor_plane_info
+        .as_ref()
+        .map(|info| DrmCursorPlaneAtomicProps::probe(&drm_surface, info.handle))
+        .unwrap_or_default();
     let cursor_supported_transforms = cursor_plane_info
         .as_ref()
         .map(|info| query_plane_supported_transforms(&drm_surface, info.handle))
@@ -3720,6 +4047,7 @@ fn create_drm_output_slot(
         crtc_handle,
         drm.cursor_size(),
         cursor_plane_info.as_ref(),
+        cursor_atomic_props,
         cursor_supported_transforms,
         drm_surface.is_legacy(),
     );
@@ -3782,6 +4110,7 @@ fn create_drm_output_slot(
         pending_frame: None,
         last_vblank: None,
         vblank_pending: false,
+        busy_retry_at: None,
         dpms_off: false,
         locked_frame_pending: false,
         locked_frame_presented: false,
@@ -3972,6 +4301,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
                         slot.pending_frame = None;
                         mode_switch_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                         slot.vblank_pending = false;
+                        slot.busy_retry_at = None;
                         slot.first_frame = true;
                         slot.needs_redraw = true;
                         switched_mode = Some(replacement);
@@ -4065,6 +4395,7 @@ fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
             slot.current_frame = None;
             slot.pending_frame = None;
             slot.vblank_pending = false;
+            slot.busy_retry_at = None;
             slot.last_night_light_sync = None;
             slot.first_frame = true;
             slot.needs_redraw = true;
@@ -4571,6 +4902,7 @@ fn power_off_drm_slots(
         }
         slot.dpms_off = true;
         slot.vblank_pending = false;
+        slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
         slot.locked_frame_presented = false;
         slot.needs_redraw = false;
@@ -4666,6 +4998,7 @@ fn wake_drm_slots(
         }
         slot.dpms_off = false;
         slot.vblank_pending = false;
+        slot.busy_retry_at = None;
         slot.locked_frame_pending = false;
         slot.locked_frame_presented = false;
         slot.current_frame = None;
@@ -4796,24 +5129,30 @@ fn handle_lid_switch_toggle(rt: &mut DrmRuntime, lid_closed: bool, now: Instant)
     }
 }
 
-/// Synchronizes hardware cursor planes across all DRM output slots so ONLY the single enabled,
-/// powered-on independent output containing `rt.state.pointer_location` activates its hardware
-/// cursor plane while every other output cleanly hides its cursor plane.
-fn sync_all_hw_cursors(rt: &mut DrmRuntime) {
-    let ssd_icon = rt.scene.ssd_hover.cursor_icon();
-    let descriptors: Vec<(OutputId, Rect, bool, bool)> = rt
-        .outputs
-        .values()
-        .map(|slot| {
+/// Returns the enabled, powered-on independent [`OutputId`] currently containing
+/// `rt.state.pointer_location`, without allocating.
+fn current_cursor_owner_output(rt: &DrmRuntime) -> Option<OutputId> {
+    select_cursor_owner_output_iter(
+        rt.outputs.values().map(|slot| {
             (
                 slot.output_id,
                 slot.logical_rect(&rt.state),
                 slot.is_active(),
                 slot.mirror_of.is_some(),
             )
-        })
-        .collect();
-    let owner_id = select_cursor_owner_output(&descriptors, rt.state.pointer_location);
+        }),
+        rt.state.pointer_location,
+    )
+}
+
+/// Synchronizes hardware cursor planes across all DRM output slots so ONLY the single enabled,
+/// powered-on independent output containing `rt.state.pointer_location` activates its hardware
+/// cursor plane while every other output cleanly hides its cursor plane.
+///
+/// Returns the resolved cursor owner [`OutputId`] (if any).
+fn sync_all_hw_cursors(rt: &mut DrmRuntime) -> Option<OutputId> {
+    let ssd_icon = rt.scene.ssd_hover.cursor_icon();
+    let owner_id = current_cursor_owner_output(rt);
 
     for slot in rt.outputs.values_mut() {
         if !slot.is_active() {
@@ -4834,6 +5173,73 @@ fn sync_all_hw_cursors(rt: &mut DrmRuntime) {
             scale_120,
             output_transform,
         );
+    }
+    owner_id
+}
+
+/// Applies cursor-plane-only DRM updates across output slots for a pure pointer motion event,
+/// falling back to `slot.needs_redraw = true` on any slot whose cursor plane cannot be updated
+/// independently (sprite `FB_ID` swap, rotation change, software cursor, mirrored output, active
+/// `vblank_pending`, or atomic commit `EBUSY`/error).
+fn apply_cursor_plane_only_pointer_motion(
+    rt: &mut DrmRuntime,
+    owner_output: Option<OutputId>,
+    prev_owner_output: Option<OutputId>,
+    prev_owner_was_hw_active: bool,
+    prev_other_hw_cursor_active: bool,
+) {
+    if prev_other_hw_cursor_active {
+        rt.mark_all_enabled_outputs_dirty();
+        return;
+    }
+
+    for (&output_id, slot) in &mut rt.outputs {
+        let is_mirror = slot.mirror_of.is_some();
+        let pointer_on_this_output = if is_mirror {
+            owner_output.is_some() && slot.mirror_of == owner_output
+        } else {
+            owner_output == Some(output_id)
+        };
+        let was_hw_cursor_active =
+            !is_mirror && prev_owner_output == Some(output_id) && prev_owner_was_hw_active;
+        let snap = OutputCursorMotionSnapshot {
+            is_active_output: slot.is_active(),
+            is_mirror,
+            is_legacy: slot.drm_surface.is_legacy(),
+            pointer_on_this_output,
+            was_hw_cursor_active,
+            is_hw_cursor_active: slot.hw_cursor.is_active(),
+            needs_modeset_or_first_frame: slot.first_frame || slot.drm_surface.commit_pending(),
+            vblank_pending: slot.vblank_pending,
+            already_needs_redraw: slot.needs_redraw,
+            atomic_cursor_move_supported: slot.hw_cursor.cursor_plane().is_some()
+                && slot.hw_cursor.atomic_move_props().is_supported(),
+            tracker: slot.hw_cursor.tracker,
+            current_atomic: slot.hw_cursor.current_atomic_state(),
+            last_applied_atomic: slot.hw_cursor.last_applied_atomic,
+        };
+        match plan_output_cursor_motion_commit(snap) {
+            PointerMotionCommitPlan::NoOp => {}
+            PointerMotionCommitPlan::AtomicCursorPlaneMove { origin } => {
+                if let Err(err) = slot
+                    .hw_cursor
+                    .apply_atomic_cursor_plane_move(&rt.drm, origin)
+                {
+                    debug!(
+                        ?output_id,
+                        connector = %slot.name,
+                        ?origin,
+                        ebusy = is_io_error_busy(&err),
+                        error = %err,
+                        "cursor-plane-only DRM atomic commit failed; falling back to output redraw"
+                    );
+                    slot.needs_redraw = true;
+                }
+            }
+            PointerMotionCommitPlan::FallbackNeedsRedraw => {
+                slot.needs_redraw = true;
+            }
+        }
     }
 }
 
@@ -5038,8 +5444,10 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
     }
 
     // Wake sleeping wake-eligible outputs on qualifying user input.
+    let mut woke_dpms = false;
     if rt.dpms.should_wake_on_input(wake_kind) {
         let woke = wake_drm_slots(rt, Some(wake_kind), None, now);
+        woke_dpms = woke;
         if woke && !rt.state.core.is_dpms_on() {
             rt.state.dispatch(Action::SetDpms(DpmsMode::On));
             let _ = rt.state.take_pending_dpms_apply();
@@ -5123,32 +5531,80 @@ fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>
         }
     }
 
+    let is_pointer_motion = matches!(
+        event,
+        InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. }
+    );
+    let prev_focused_window = rt.state.core.focused_window();
+    let prev_focused_output = rt.state.core.focused_output();
+    let (prev_cursor_owner, prev_owner_was_hw_active, prev_other_hw_cursor_active) =
+        if is_pointer_motion {
+            let owner = current_cursor_owner_output(rt);
+            let owner_active = owner
+                .and_then(|id| rt.outputs.get(&id))
+                .is_some_and(|slot| slot.hw_cursor.is_active());
+            let other_active = rt
+                .outputs
+                .iter()
+                .any(|(&id, slot)| Some(id) != owner && slot.hw_cursor.is_active());
+            (owner, owner_active, other_active)
+        } else {
+            (None, false, false)
+        };
+
     let device_ctx = extract_drm_device_context(&rt.devices, &event);
     rt.state
         .handle_input_event_with_device_context::<LibinputInputBackend>(event, device_ctx.as_ref());
-    if rt.state.core.is_locked()
+    let ssd_hover_changed = if rt.state.core.is_locked()
         || rt.state.core.active_grab().is_some()
         || rt.state.has_popup_grab()
         || rt.state.dnd_active
         || pointer_obstructed_above_windows(&rt.state)
     {
-        let _ = rt.scene.ssd_hover.clear();
+        rt.scene.ssd_hover.clear()
     } else {
-        let _ = rt.scene.ssd_hover.update_from_pointer_with_policy(
+        rt.scene.ssd_hover.update_from_pointer_with_policy(
             &rt.state,
             rt.state.pointer_location.x as f32,
             rt.state.pointer_location.y as f32,
             rt.scene.ssd_negotiation(),
-        );
-    }
-    sync_all_hw_cursors(rt);
-    if let Some(vt) = rt.state.take_pending_vt_switch() {
+        )
+    };
+    let next_cursor_owner = sync_all_hw_cursors(rt);
+    let pending_vt = rt.state.take_pending_vt_switch();
+    if let Some(vt) = pending_vt {
         info!(vt, "switching virtual terminal via libseat");
         if let Err(err) = rt.session.change_vt(vt) {
             warn!(vt, error = %err, "failed to switch virtual terminal");
         }
     }
-    rt.mark_all_enabled_outputs_dirty();
+
+    let commit_ctx = PointerMotionCommitContext {
+        is_pointer_motion,
+        woke_dpms,
+        ssd_hover_changed,
+        active_grab: rt.state.core.active_grab().is_some(),
+        overview_active: rt.state.core.is_overview_active(),
+        dnd_active: rt.state.dnd_active || rt.state.dnd_icon.is_some(),
+        pointer_constraint_active: rt.state.has_active_pointer_constraint(),
+        state_needs_redraw: rt.state.needs_redraw,
+        focused_window_changed: rt.state.core.focused_window() != prev_focused_window,
+        focused_output_changed: rt.state.core.focused_output() != prev_focused_output,
+        cursor_owner_output_changed: prev_cursor_owner != next_cursor_owner,
+        vt_switch_pending: pending_vt.is_some(),
+    };
+
+    if should_use_cursor_plane_only_commit(commit_ctx) {
+        apply_cursor_plane_only_pointer_motion(
+            rt,
+            next_cursor_owner,
+            prev_cursor_owner,
+            prev_owner_was_hw_active,
+            prev_other_hw_cursor_active,
+        );
+    } else {
+        rt.mark_all_enabled_outputs_dirty();
+    }
 }
 
 fn drm_frame_interval(refresh_mhz: u32) -> Duration {
@@ -5696,6 +6152,16 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
                     "DMA-BUF scanout slot path unavailable; falling back to CPU dumb-buffer scanout"
                 );
             }
+            Err(CompositedFrameError::Busy) => {
+                debug!(
+                    ?output_id,
+                    connector = %slot.name,
+                    "DRM commit returned EBUSY; keeping output dirty for short backoff retry"
+                );
+                slot.busy_retry_at = Some(Instant::now() + DRM_EBUSY_RETRY_DELAY);
+                slot.needs_redraw = true;
+                handled = true;
+            }
             Err(CompositedFrameError::RetryLater(reason)) => {
                 warn!(
                     ?output_id,
@@ -5739,6 +6205,7 @@ fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
 enum CompositedFrameError {
     DeviceLost,
     FallbackToCpu(String),
+    Busy,
     RetryLater(String),
 }
 
@@ -6164,7 +6631,8 @@ fn try_direct_scanout_frame_for_slot(
         for (pid, slot_idx, frame_seq) in queued_overlay_dones {
             rt.state.shell.queue_frame_done(pid, slot_idx, frame_seq);
         }
-        if overlays.is_empty() && cursor_was_active {
+        let busy = is_drm_error_busy(&err);
+        if overlays.is_empty() && cursor_was_active && !busy {
             if slot.hw_cursor.handle_atomic_commit_error() {
                 debug!(
                     connector = %slot.name,
@@ -6175,7 +6643,7 @@ fn try_direct_scanout_frame_for_slot(
             return Err(DirectScanoutFallbackReason::SoftwareCursorActive);
         }
         if !overlays.is_empty() {
-            if output_transform != OutputTransform::Normal {
+            if !busy && output_transform != OutputTransform::Normal {
                 for assignment in overlays {
                     if let Some(supported) = slot
                         .overlay_plane_supported_transforms
@@ -6195,7 +6663,7 @@ fn try_direct_scanout_frame_for_slot(
                 OverlayBlockerKind::HudOrOsd,
             ));
         }
-        if primary_transform_plan.kms_transform != Transform::Normal {
+        if !busy && primary_transform_plan.kms_transform != Transform::Normal {
             slot.primary_plane_supported_transforms
                 .retain(|&t| t != output_transform);
         }
@@ -6230,6 +6698,7 @@ fn try_direct_scanout_frame_for_slot(
         feedbacks,
     ));
     slot.vblank_pending = true;
+    slot.busy_retry_at = None;
     slot.first_frame = false;
     slot.locked_frame_pending = false;
     slot.needs_redraw = false;
@@ -6585,9 +7054,13 @@ fn render_composited_dmabuf_frame_for_slot(
         slot.first_frame,
     )
     .map_err(|err| {
-        CompositedFrameError::RetryLater(format!(
-            "DRM commit/page_flip failed for composited GBM frame: {err}"
-        ))
+        if is_drm_error_busy(&err) {
+            CompositedFrameError::Busy
+        } else {
+            CompositedFrameError::RetryLater(format!(
+                "DRM commit/page_flip failed for composited GBM frame: {err}"
+            ))
+        }
     })?;
 
     slot.active_overlay_planes.clear();
@@ -6597,6 +7070,7 @@ fn render_composited_dmabuf_frame_for_slot(
         feedbacks,
     ));
     slot.vblank_pending = true;
+    slot.busy_retry_at = None;
     slot.first_frame = false;
     slot.locked_frame_pending = rt.state.is_session_lock_secure();
     slot.needs_redraw = cursor_failed;
@@ -6798,7 +7272,7 @@ fn render_composited_cpu_fallback_frame_for_slot(
         false,
         false,
     );
-    let cursor_failed = queue_composited_planes(
+    let cursor_failed = match queue_composited_planes(
         &slot.drm_surface,
         (out_w, out_h),
         fb_handle,
@@ -6807,12 +7281,23 @@ fn render_composited_cpu_fallback_frame_for_slot(
         &slot.active_overlay_planes,
         &mut slot.hw_cursor,
         slot.first_frame,
-    )
-    .map_err(|err| {
-        GpuError::ScanoutTarget(format!(
-            "DRM commit/page_flip failed for CPU fallback: {err}"
-        ))
-    })?;
+    ) {
+        Ok(failed) => failed,
+        Err(err) if is_drm_error_busy(&err) => {
+            debug!(
+                connector = %slot.name,
+                "DRM CPU-fallback commit returned EBUSY; keeping output dirty for short backoff retry"
+            );
+            slot.busy_retry_at = Some(Instant::now() + DRM_EBUSY_RETRY_DELAY);
+            slot.needs_redraw = true;
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(GpuError::ScanoutTarget(format!(
+                "DRM commit/page_flip failed for CPU fallback: {err}"
+            )));
+        }
+    };
 
     slot.active_overlay_planes.clear();
     slot.pending_frame = Some(PresentedFrame::new(
@@ -6820,6 +7305,7 @@ fn render_composited_cpu_fallback_frame_for_slot(
         feedbacks,
     ));
     slot.vblank_pending = true;
+    slot.busy_retry_at = None;
     slot.first_frame = false;
     slot.locked_frame_pending = rt.state.is_session_lock_secure();
     slot.needs_redraw = cursor_failed;
@@ -7477,7 +7963,7 @@ fn queue_composited_planes(
             hw_cursor.mark_atomic_commit_applied();
             Ok(false)
         }
-        Err(err) if cursor_active && !drm_surface.is_legacy() => {
+        Err(err) if cursor_active && !drm_surface.is_legacy() && !is_drm_error_busy(&err) => {
             let downgraded_rotation = hw_cursor.handle_atomic_commit_error();
             if downgraded_rotation {
                 warn!(
@@ -9454,6 +9940,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
             slot.current_frame = None;
             slot.pending_frame = None;
             slot.vblank_pending = false;
+            slot.busy_retry_at = None;
             slot.active_overlay_planes.clear();
             pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
             slot.last_frame_direct_scanout = false;
@@ -9491,6 +9978,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.hw_cursor.reinitialize();
                 slot.first_frame = true;
                 slot.vblank_pending = false;
+                slot.busy_retry_at = None;
                 slot.current_frame = None;
                 slot.pending_frame = None;
                 rt.dpms.register_output(&slot.name, OutputPowerState::On);
@@ -9561,6 +10049,7 @@ fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
                 slot.pending_frame = None;
                 pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
                 slot.vblank_pending = false;
+                slot.busy_retry_at = None;
                 slot.first_frame = true;
                 clear_overlay_cache = true;
             } else if scale_or_transform_changed {
@@ -13544,5 +14033,487 @@ mod tests {
             .expect("post-drain idle dispatch");
         let snap = readiness.take();
         assert_eq!(snap, DrmLoopReadiness::default());
+    }
+
+    #[test]
+    fn pointer_motion_commit_context_gates_cursor_plane_only_path() {
+        use super::{PointerMotionCommitContext, should_use_cursor_plane_only_commit};
+
+        let base = PointerMotionCommitContext {
+            is_pointer_motion: true,
+            woke_dpms: false,
+            ssd_hover_changed: false,
+            active_grab: false,
+            overview_active: false,
+            dnd_active: false,
+            pointer_constraint_active: false,
+            state_needs_redraw: false,
+            focused_window_changed: false,
+            focused_output_changed: false,
+            cursor_owner_output_changed: false,
+            vt_switch_pending: false,
+        };
+
+        // Pure pointer motion with unchanged state is eligible for cursor-plane-only commit.
+        assert!(should_use_cursor_plane_only_commit(base));
+
+        // Non-pointer-motion input events (keyboard, buttons, scroll) always trigger redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                is_pointer_motion: false,
+                ..base
+            }
+        ));
+        // Waking a sleeping DPMS output requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                woke_dpms: true,
+                ..base
+            }
+        ));
+        // SSD hover visual/icon transition requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                ssd_hover_changed: true,
+                ..base
+            }
+        ));
+        // Active move/resize grab requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                active_grab: true,
+                ..base
+            }
+        ));
+        // Workspace overview active requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                overview_active: true,
+                ..base
+            }
+        ));
+        // Active DnD drag / drag icon requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                dnd_active: true,
+                ..base
+            }
+        ));
+        // Active pointer lock or confinement constraint falls back cleanly.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                pointer_constraint_active: true,
+                ..base
+            }
+        ));
+        // Any state mutation already marking needs_redraw (e.g. cursor surface change, panel/tooltip).
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                state_needs_redraw: true,
+                ..base
+            }
+        ));
+        // Focus-follows-mouse window focus transition requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                focused_window_changed: true,
+                ..base
+            }
+        ));
+        // Focused output change requires a full redraw.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                focused_output_changed: true,
+                ..base
+            }
+        ));
+        // Cross-output cursor owner transition (hiding on old output & attaching on new output).
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                cursor_owner_output_changed: true,
+                ..base
+            }
+        ));
+        // Pending VT switch falls back cleanly.
+        assert!(!should_use_cursor_plane_only_commit(
+            PointerMotionCommitContext {
+                vt_switch_pending: true,
+                ..base
+            }
+        ));
+    }
+
+    #[test]
+    fn plan_output_cursor_motion_commit_covers_atomic_legacy_mirror_and_fallbacks() {
+        use std::num::NonZeroU32;
+
+        use smithay::utils::Transform;
+
+        use super::{
+            AtomicCursorPlaneTracker, OutputCursorMotionSnapshot, PointerMotionCommitPlan,
+            plan_output_cursor_motion_commit,
+        };
+
+        let fb1 = framebuffer::Handle::from(NonZeroU32::new(201).expect("non-zero fb1"));
+        let fb2 = framebuffer::Handle::from(NonZeroU32::new(202).expect("non-zero fb2"));
+        let attached_active = AtomicCursorPlaneTracker {
+            available: true,
+            active: true,
+            plane_attached: true,
+        };
+
+        let atomic_owner_move = OutputCursorMotionSnapshot {
+            is_active_output: true,
+            is_mirror: false,
+            is_legacy: false,
+            pointer_on_this_output: true,
+            was_hw_cursor_active: true,
+            is_hw_cursor_active: true,
+            needs_modeset_or_first_frame: false,
+            vblank_pending: false,
+            already_needs_redraw: false,
+            atomic_cursor_move_supported: true,
+            tracker: attached_active,
+            current_atomic: Some((fb1, (320, 180), (4, 6), Transform::Normal)),
+            last_applied_atomic: Some((fb1, (300, 180), (4, 6), Transform::Normal)),
+        };
+
+        // 1. Pure atomic cursor move with unchanged FB_ID/transform -> AtomicCursorPlaneMove.
+        assert_eq!(
+            plan_output_cursor_motion_commit(atomic_owner_move),
+            PointerMotionCommitPlan::AtomicCursorPlaneMove { origin: (316, 174) }
+        );
+
+        // 2. Negative screen-space origin near top-left edge with non-zero hotspot works cleanly.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                current_atomic: Some((fb1, (2, 1), (8, 10), Transform::Normal)),
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::AtomicCursorPlaneMove { origin: (-6, -9) }
+        );
+
+        // 3. Subpixel/clamped motion where physical origin did not change -> NoOp (0 ioctls).
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                current_atomic: Some((fb1, (300, 180), (4, 6), Transform::Normal)),
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::NoOp
+        );
+
+        // 4. Cursor sprite FB_ID swap falls back to needs_redraw = true.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                current_atomic: Some((fb2, (320, 180), (4, 6), Transform::Normal)),
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+
+        // 5. Plane rotation change falls back to needs_redraw = true.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                current_atomic: Some((fb1, (320, 180), (4, 6), Transform::_90)),
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+
+        // 6. Software cursor active (or just transitioned from software cursor) falls back.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_hw_cursor_active: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                was_hw_cursor_active: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+
+        // 7. Unattached cursor plane, pending modeset/first_frame, or missing CRTC_X/Y props fall back.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                tracker: AtomicCursorPlaneTracker {
+                    available: true,
+                    active: true,
+                    plane_attached: false,
+                },
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                needs_modeset_or_first_frame: true,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                atomic_cursor_move_supported: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+
+        // 8. In-flight primary flip (`vblank_pending`) or already-dirty output coalesces cleanly.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                vblank_pending: true,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                already_needs_redraw: true,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+
+        // 9. Multi-monitor non-owner atomic output: detached -> NoOp; still attached -> Fallback.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                pointer_on_this_output: false,
+                was_hw_cursor_active: false,
+                is_hw_cursor_active: false,
+                tracker: AtomicCursorPlaneTracker {
+                    available: true,
+                    active: false,
+                    plane_attached: false,
+                },
+                last_applied_atomic: None,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::NoOp
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                pointer_on_this_output: false,
+                was_hw_cursor_active: false,
+                is_hw_cursor_active: false,
+                tracker: AtomicCursorPlaneTracker {
+                    available: true,
+                    active: false,
+                    plane_attached: true,
+                },
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+
+        // 10. Inactive (DPMS-off) output is always NoOp.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_active_output: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::NoOp
+        );
+
+        // 11. Mirrored output redraws ONLY when mirroring the pointer owner output.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_mirror: true,
+                pointer_on_this_output: true,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_mirror: true,
+                pointer_on_this_output: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::NoOp
+        );
+
+        // 12. Legacy KMS: active HW cursor already updated via move_cursor -> NoOp; software cursor -> Fallback.
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_legacy: true,
+                atomic_cursor_move_supported: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::NoOp
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_legacy: true,
+                is_hw_cursor_active: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::FallbackNeedsRedraw
+        );
+        assert_eq!(
+            plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+                is_legacy: true,
+                pointer_on_this_output: false,
+                was_hw_cursor_active: false,
+                is_hw_cursor_active: false,
+                ..atomic_owner_move
+            }),
+            PointerMotionCommitPlan::NoOp
+        );
+    }
+
+    #[test]
+    fn submit_drm_cursor_plane_move_uses_nonblock_only_and_handles_ebusy_and_errors() {
+        use std::{
+            cell::RefCell,
+            fs::File,
+            io,
+            num::NonZeroU32,
+            os::fd::{AsFd, BorrowedFd},
+        };
+
+        use smithay::{
+            backend::drm::DrmError,
+            reexports::drm::{
+                Device as BasicDrmDevice,
+                control::{
+                    AtomicCommitFlags, Device as ControlDevice, atomic::AtomicModeReq, property,
+                },
+            },
+            utils::Transform,
+        };
+
+        use super::{
+            AtomicCursorPlaneTracker, DrmCursorPlaneAtomicProps, atomic_cursor_has_pending_update,
+            is_drm_error_busy, is_io_error_busy, submit_drm_cursor_plane_move,
+        };
+
+        #[derive(Default)]
+        struct MockCursorDrmState {
+            commits: Vec<u32>,
+            next_error: Option<i32>,
+        }
+
+        struct MockCursorDrmDevice {
+            dummy_fd: File,
+            state: RefCell<MockCursorDrmState>,
+        }
+
+        impl MockCursorDrmDevice {
+            fn new() -> Self {
+                Self {
+                    dummy_fd: File::open("/dev/null").expect("open /dev/null for mock DRM fd"),
+                    state: RefCell::new(MockCursorDrmState::default()),
+                }
+            }
+        }
+
+        impl AsFd for MockCursorDrmDevice {
+            fn as_fd(&self) -> BorrowedFd<'_> {
+                self.dummy_fd.as_fd()
+            }
+        }
+
+        impl BasicDrmDevice for MockCursorDrmDevice {}
+
+        impl ControlDevice for MockCursorDrmDevice {
+            fn atomic_commit(
+                &self,
+                flags: AtomicCommitFlags,
+                _req: AtomicModeReq,
+            ) -> io::Result<()> {
+                let mut st = self.state.borrow_mut();
+                st.commits.push(flags.bits());
+                if let Some(errno) = st.next_error.take() {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                Ok(())
+            }
+        }
+
+        let drm = MockCursorDrmDevice::new();
+        let cursor_plane = plane::Handle::from(NonZeroU32::new(77).expect("non-zero cursor plane"));
+        let props = DrmCursorPlaneAtomicProps {
+            crtc_x: Some(property::Handle::from(
+                NonZeroU32::new(10).expect("non-zero CRTC_X"),
+            )),
+            crtc_y: Some(property::Handle::from(
+                NonZeroU32::new(11).expect("non-zero CRTC_Y"),
+            )),
+        };
+        let fb = framebuffer::Handle::from(NonZeroU32::new(301).expect("non-zero fb"));
+        let mut tracker = AtomicCursorPlaneTracker::default();
+        tracker.mark_ready();
+        tracker.set_active(true);
+        tracker.mark_atomic_commit_applied();
+        let mut last_applied = Some((fb, (100, 100), (4, 6), Transform::Normal));
+
+        // 1. Missing CRTC_X/CRTC_Y props fails with Unsupported without touching DRM ioctl.
+        let missing_err = submit_drm_cursor_plane_move(
+            &drm,
+            cursor_plane,
+            DrmCursorPlaneAtomicProps::default(),
+            (96, 94),
+        )
+        .expect_err("missing CRTC_X/CRTC_Y must fail");
+        assert_eq!(missing_err.kind(), io::ErrorKind::Unsupported);
+        assert!(drm.state.borrow().commits.is_empty());
+
+        // 2. Successful cursor-plane-only commit uses strictly AtomicCommitFlags::NONBLOCK
+        //    (NO PAGE_FLIP_EVENT, NO ALLOW_MODESET, NO PAGE_FLIP_ASYNC) and clears pending state.
+        let moved_state = Some((fb, (140, 120), (4, 6), Transform::Normal));
+        assert!(atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            moved_state,
+            last_applied,
+        ));
+        submit_drm_cursor_plane_move(&drm, cursor_plane, props, (136, 114))
+            .expect("atomic cursor-plane-only move should succeed");
+        last_applied = moved_state;
+        assert!(!atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            moved_state,
+            last_applied,
+        ));
+        let recorded = drm.state.borrow().commits.clone();
+        assert_eq!(recorded, vec![AtomicCommitFlags::NONBLOCK.bits()]);
+        assert_eq!(recorded[0] & AtomicCommitFlags::PAGE_FLIP_EVENT.bits(), 0);
+        assert_eq!(recorded[0] & AtomicCommitFlags::ALLOW_MODESET.bits(), 0);
+        assert_eq!(recorded[0] & AtomicCommitFlags::PAGE_FLIP_ASYNC.bits(), 0);
+
+        // 3. Negative screen-space origin (near top-left corner with hotspot) commits cleanly.
+        submit_drm_cursor_plane_move(&drm, cursor_plane, props, (-4, -6))
+            .expect("negative cursor origin should commit cleanly");
+
+        // 4. Kernel EBUSY leaves `last_applied` untouched so pending cursor update is preserved
+        //    for the fallback redraw, and `is_io_error_busy` classifies both errno 16 & ResourceBusy.
+        drm.state.borrow_mut().next_error = Some(16); // EBUSY
+        let next_moved = Some((fb, (200, 150), (4, 6), Transform::Normal));
+        let ebusy_err = submit_drm_cursor_plane_move(&drm, cursor_plane, props, (196, 144))
+            .expect_err("simulated EBUSY should propagate");
+        assert!(is_io_error_busy(&ebusy_err));
+        assert!(is_io_error_busy(&io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "busy"
+        )));
+        assert!(atomic_cursor_has_pending_update(
+            false,
+            tracker,
+            next_moved,
+            last_applied,
+        ));
+
+        // 5. Non-EBUSY errors (e.g. EINVAL, DeviceInactive) are NOT misclassified as busy.
+        drm.state.borrow_mut().next_error = Some(22); // EINVAL
+        let einval_err = submit_drm_cursor_plane_move(&drm, cursor_plane, props, (196, 144))
+            .expect_err("simulated EINVAL should propagate");
+        assert!(!is_io_error_busy(&einval_err));
+        assert!(!is_drm_error_busy(&DrmError::DeviceInactive));
     }
 }
