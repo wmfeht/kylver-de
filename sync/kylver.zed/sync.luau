@@ -7,87 +7,116 @@ local function hex6(color: string): string
 	return string.format("#%02x%02x%02x", c.r, c.g, c.b)
 end
 
+local function alpha(color: string, opacity: number): string
+	return kylver.color.with_alpha(hex6(color), opacity)
+end
+
+local function dim(color: string, bg: string): string
+	return kylver.color.blend(hex6(color), bg, 0.25)
+end
+
 function Sync.reduce(ctx: SyncContext): SyncPlan
 	local t = ctx.theme
 	local sync_theme = ctx.settings.sync_theme ~= false
-	local sync_fonts = ctx.settings.sync_fonts ~= false
-
-	local patch: { [string]: any } = {}
-
-	if sync_theme then
-		local hint = t.external.zed
-		local hint_theme = if hint ~= nil and type(hint.theme) == "string" and hint.theme ~= ""
-			then hint.theme
-			else nil
-		local hint_light = if hint ~= nil and type(hint.light) == "string" and hint.light ~= ""
-			then hint.light
-			else nil
-		local hint_dark = if hint ~= nil and type(hint.dark) == "string" and hint.dark ~= ""
-			then hint.dark
-			else nil
-
-		local light_theme = if t.is_light
-			then (hint_theme or hint_light or "One Light")
-			else (hint_light or "One Light")
-		local dark_theme = if not t.is_light
-			then (hint_theme or hint_dark or "One Dark")
-			else (hint_dark or "One Dark")
-
-		patch.theme = {
-			mode = if t.is_light then "light" else "dark",
-			light = light_theme,
-			dark = dark_theme,
-		}
-
-		patch["experimental.theme_overrides"] = {
-			background = hex6(t.surface.base),
-			["surface.background"] = hex6(t.surface.raised),
-			["elevated_surface.background"] = hex6(t.surface.elevated),
-			["status_bar.background"] = hex6(t.surface.bar),
-			["title_bar.background"] = hex6(t.surface.bar),
-			["panel.background"] = hex6(t.surface.bar),
-			["editor.background"] = hex6(t.surface.base),
-			["editor.foreground"] = hex6(t.text.base),
-			border = hex6(t.border.base),
-			["border.variant"] = hex6(t.border.subtle),
-			["border.focused"] = hex6(t.border.accent),
-			text = hex6(t.text.strong),
-			["text.muted"] = hex6(t.text.muted),
-			["text.accent"] = hex6(t.text.accent),
-			["terminal.background"] = hex6(t.surface.base),
-			["terminal.foreground"] = hex6(t.text.strong),
-			["terminal.ansi.black"] = hex6(t.ansi.black),
-			["terminal.ansi.red"] = hex6(t.ansi.red),
-			["terminal.ansi.green"] = hex6(t.ansi.green),
-			["terminal.ansi.yellow"] = hex6(t.ansi.yellow),
-			["terminal.ansi.blue"] = hex6(t.ansi.blue),
-			["terminal.ansi.magenta"] = hex6(t.ansi.magenta),
-			["terminal.ansi.cyan"] = hex6(t.ansi.cyan),
-			["terminal.ansi.white"] = hex6(t.ansi.white),
-			["terminal.ansi.bright_black"] = hex6(t.ansi.bright_black),
-			["terminal.ansi.bright_red"] = hex6(t.ansi.bright_red),
-			["terminal.ansi.bright_green"] = hex6(t.ansi.bright_green),
-			["terminal.ansi.bright_yellow"] = hex6(t.ansi.bright_yellow),
-			["terminal.ansi.bright_blue"] = hex6(t.ansi.bright_blue),
-			["terminal.ansi.bright_magenta"] = hex6(t.ansi.bright_magenta),
-			["terminal.ansi.bright_cyan"] = hex6(t.ansi.bright_cyan),
-			["terminal.ansi.bright_white"] = hex6(t.ansi.bright_white),
-		}
-	end
-
-	if sync_fonts then
-		patch.ui_font_family = t.typography.sans
-		patch.buffer_font_family = t.typography.mono
-		patch.ui_font_size = t.typography.base_size
-		patch.buffer_font_size = t.typography.base_size
-	end
 
 	local ops: { SyncOp } = {}
-	if sync_theme or sync_fonts then
+
+	if sync_theme then
+		local bg = hex6(t.surface.base)
+		local chrome_bg = hex6(t.surface.bar)
+		local elevated_bg = hex6(t.surface.elevated)
+		local fg = hex6(t.text.base)
+		local fg_strong = hex6(t.text.strong)
+		local muted = hex6(t.text.muted)
+		local accent = hex6(t.text.accent)
+
+		local hover_bg = hex6(t.surface.raised)
+		if hover_bg == bg then
+			hover_bg = kylver.color.blend(bg, fg, 0.08)
+		end
+
+		local red = hex6(t.ansi.red)
+		local green = hex6(t.ansi.green)
+		local yellow = hex6(t.ansi.yellow)
+		local blue = hex6(t.ansi.blue)
+		local magenta = hex6(t.ansi.magenta)
+		local cyan = hex6(t.ansi.cyan)
+
+		local vars: { [string]: any } = {
+			appearance = if t.is_light then "light" else "dark",
+			bg = bg,
+			chrome_bg = chrome_bg,
+			elevated_bg = elevated_bg,
+			hover_bg = hover_bg,
+			fg = fg,
+			fg_strong = fg_strong,
+			muted = muted,
+			accent = accent,
+			border = alpha(fg, 0.12),
+			border_variant = alpha(fg, 0.08),
+			accent_20 = alpha(accent, 0.20),
+			accent_40 = alpha(accent, 0.40),
+			scroll_thumb = alpha(fg, 0.18),
+			scroll_thumb_hover = alpha(fg, 0.25),
+			scroll_thumb_active = alpha(fg, 0.35),
+			red = red,
+			red_20 = alpha(red, 0.20),
+			red_40 = alpha(red, 0.40),
+			green = green,
+			green_20 = alpha(green, 0.20),
+			green_40 = alpha(green, 0.40),
+			yellow = yellow,
+			yellow_20 = alpha(yellow, 0.20),
+			yellow_40 = alpha(yellow, 0.40),
+			blue = blue,
+			blue_20 = alpha(blue, 0.20),
+			magenta = magenta,
+			magenta_20 = alpha(magenta, 0.20),
+			cyan = cyan,
+			cyan_20 = alpha(cyan, 0.20),
+			ansi_black = hex6(t.ansi.black),
+			ansi_bright_black = hex6(t.ansi.bright_black),
+			ansi_dim_black = dim(t.ansi.black, bg),
+			ansi_red = red,
+			ansi_bright_red = hex6(t.ansi.bright_red),
+			ansi_dim_red = dim(t.ansi.red, bg),
+			ansi_green = green,
+			ansi_bright_green = hex6(t.ansi.bright_green),
+			ansi_dim_green = dim(t.ansi.green, bg),
+			ansi_yellow = yellow,
+			ansi_bright_yellow = hex6(t.ansi.bright_yellow),
+			ansi_dim_yellow = dim(t.ansi.yellow, bg),
+			ansi_blue = blue,
+			ansi_bright_blue = hex6(t.ansi.bright_blue),
+			ansi_dim_blue = dim(t.ansi.blue, bg),
+			ansi_magenta = magenta,
+			ansi_bright_magenta = hex6(t.ansi.bright_magenta),
+			ansi_dim_magenta = dim(t.ansi.magenta, bg),
+			ansi_cyan = cyan,
+			ansi_bright_cyan = hex6(t.ansi.bright_cyan),
+			ansi_dim_cyan = dim(t.ansi.cyan, bg),
+			ansi_white = hex6(t.ansi.white),
+			ansi_bright_white = hex6(t.ansi.bright_white),
+			ansi_dim_white = dim(t.ansi.white, bg),
+		}
+
+		local rendered = kylver.template.render(ctx.templates["templates/kylver.json.tmpl"], vars)
+		table.insert(ops, {
+			kind = "write",
+			path = "$XDG_CONFIG_HOME/zed/themes/kylver.json",
+			content = rendered,
+		})
+
 		table.insert(ops, {
 			kind = "merge_json",
 			path = "$XDG_CONFIG_HOME/zed/settings.json",
-			patch = patch,
+			patch = {
+				theme = {
+					mode = if t.is_light then "light" else "dark",
+					light = "Kylver",
+					dark = "Kylver",
+				},
+			},
 			create_if_missing = false,
 		})
 	end

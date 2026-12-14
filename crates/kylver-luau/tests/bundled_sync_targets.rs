@@ -365,33 +365,110 @@ fn alacritty_foot_zed_tmux_and_vscode_preserve_user_configs_and_cover_variants()
         "kylver.foot must place [main]\\ninclude=... at placement = Top in foot.ini"
     );
 
-    // Zed always populates both light and dark fields in patch.theme for ThemeSelection::Dynamic.
+    // Zed writes a complete native color theme file (`themes/kylver.json`) and keeps
+    // `settings.json` strictly color-only: only `theme` (light + dark = "Kylver"), with no
+    // `experimental.theme_overrides`, font, or other editor settings.
     let zed = &plugins["kylver.zed"];
-    for theme_slug in ["tokyo-night", "kylver-light"] {
+    assert!(
+        !zed.manifest().defaults.contains_key("sync_fonts"),
+        "kylver.zed must not expose font sync defaults"
+    );
+    assert!(
+        zed.manifest()
+            .settings_schema
+            .iter()
+            .all(|field| field.key != "sync_fonts"),
+        "kylver.zed must not expose font sync settings"
+    );
+    for (theme_slug, expected_appearance) in [("tokyo-night", "dark"), ("kylver-light", "light")] {
         let zed_plan = zed
             .reduce(&build_context(theme_slug, ThemeTone::Default))
             .expect("zed reduce");
-        let patch = match &zed_plan.ops[0] {
-            SyncOp::MergeJson { patch, .. } => patch,
-            other => panic!("expected MergeJson op for zed, got {other:?}"),
+        assert_eq!(
+            zed_plan.ops.len(),
+            2,
+            "zed ({theme_slug}) must emit write + merge_json"
+        );
+
+        let theme_json_str = match &zed_plan.ops[0] {
+            SyncOp::Write { path, content, .. } => {
+                assert_eq!(path, "$XDG_CONFIG_HOME/zed/themes/kylver.json");
+                content
+            }
+            other => panic!("expected Write op for zed theme file, got {other:?}"),
         };
+        let theme_doc: serde_json::Value = serde_json::from_str(theme_json_str)
+            .expect("zed themes/kylver.json must be valid JSON");
+        assert_eq!(
+            theme_doc.get("name").and_then(|v| v.as_str()),
+            Some("Kylver")
+        );
+        let theme_entry = theme_doc
+            .get("themes")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .expect("zed themes[0]");
+        assert_eq!(
+            theme_entry.get("name").and_then(|v| v.as_str()),
+            Some("Kylver")
+        );
+        assert_eq!(
+            theme_entry.get("appearance").and_then(|v| v.as_str()),
+            Some(expected_appearance)
+        );
+        let style = theme_entry
+            .get("style")
+            .and_then(|v| v.as_object())
+            .expect("zed style object");
+        assert!(style.contains_key("editor.background"));
+        assert!(style.contains_key("tab_bar.background"));
+        assert!(style.contains_key("terminal.ansi.blue"));
+        assert!(
+            style
+                .get("syntax")
+                .and_then(|v| v.as_object())
+                .is_some_and(|syn| syn.contains_key("keyword") && syn.contains_key("function")),
+            "zed theme must map syntax highlight colors"
+        );
+        assert!(
+            style
+                .get("players")
+                .and_then(|v| v.as_array())
+                .is_some_and(|p| p.len() >= 4),
+            "zed theme must map player cursor/selection colors"
+        );
+
+        let patch = match &zed_plan.ops[1] {
+            SyncOp::MergeJson {
+                path,
+                patch,
+                create_if_missing: false,
+            } => {
+                assert_eq!(path, "$XDG_CONFIG_HOME/zed/settings.json");
+                patch
+            }
+            other => panic!("expected MergeJson op for zed settings.json, got {other:?}"),
+        };
+        assert_eq!(
+            patch.len(),
+            1,
+            "zed settings.json patch must only touch `theme`, got: {patch:?}"
+        );
         let theme_obj = patch
             .get("theme")
             .and_then(|v| v.as_object())
             .expect("zed theme object");
-        assert!(
-            theme_obj
-                .get("light")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.is_empty()),
-            "zed ({theme_slug}) must populate non-empty theme.light: {theme_obj:?}"
+        assert_eq!(
+            theme_obj.get("mode").and_then(|v| v.as_str()),
+            Some(expected_appearance)
         );
-        assert!(
-            theme_obj
-                .get("dark")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.is_empty()),
-            "zed ({theme_slug}) must populate non-empty theme.dark: {theme_obj:?}"
+        assert_eq!(
+            theme_obj.get("light").and_then(|v| v.as_str()),
+            Some("Kylver")
+        );
+        assert_eq!(
+            theme_obj.get("dark").and_then(|v| v.as_str()),
+            Some("Kylver")
         );
     }
 
