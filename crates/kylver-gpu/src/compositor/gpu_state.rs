@@ -1,0 +1,258 @@
+//! Device resources, indexed texture bindings and per-format scene pipeline caches.
+
+use std::collections::HashMap;
+
+use kylver_core::WindowId;
+
+use super::SceneTextureKey;
+use super::pipelines::{PipelineBindings, PipelineKind, SCENE};
+use crate::{GpuError, VulkanHostContext};
+
+/// Initial number of draw slots pre-allocated in the dynamic uniform slab buffer.
+const INITIAL_UNIFORM_SLAB_CAPACITY: usize = 64;
+
+pub(super) struct TextureBinding<'a> {
+    pub(super) key: BindGroupKey,
+    pub(super) generation: u64,
+    pub(super) view: &'a wgpu::TextureView,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum BindGroupKey {
+    SceneTexture(SceneTextureKey),
+    SsdSurface(WindowId),
+}
+
+pub(super) struct CachedBindGroupEntry {
+    key: BindGroupKey,
+    generation: u64,
+    bind_group: wgpu::BindGroup,
+    pub(super) last_used_frame: u64,
+}
+
+/// Indexed texture bind-group cache enabling O(1) slice indexing during Phase 3 draw encoding
+/// with zero `HashMap` lookups inside the render-pass loop.
+pub(super) struct BindGroupCache {
+    entries: Vec<CachedBindGroupEntry>,
+    index_by_key: HashMap<BindGroupKey, usize>,
+}
+
+impl BindGroupCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index_by_key: HashMap::new(),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn get_by_index(&self, idx: usize) -> Option<&wgpu::BindGroup> {
+        self.entries.get(idx).map(|entry| &entry.bind_group)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.index_by_key.clear();
+    }
+
+    pub(super) fn remove(&mut self, key: &BindGroupKey) -> bool {
+        let Some(idx) = self.index_by_key.remove(key) else {
+            return false;
+        };
+        let _removed = self.entries.swap_remove(idx);
+        if let Some(moved) = self.entries.get(idx) {
+            self.index_by_key.insert(moved.key, idx);
+        }
+        true
+    }
+
+    pub(super) fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&BindGroupKey, &CachedBindGroupEntry) -> bool,
+    {
+        let mut idx = 0_usize;
+        while idx < self.entries.len() {
+            if keep(&self.entries[idx].key, &self.entries[idx]) {
+                idx += 1;
+            } else {
+                let removed = self.entries.swap_remove(idx);
+                self.index_by_key.remove(&removed.key);
+                if let Some(moved) = self.entries.get(idx) {
+                    self.index_by_key.insert(moved.key, idx);
+                }
+            }
+        }
+    }
+}
+
+/// Owned GPU state rebuilt cleanly on initialization and `GPU_LOST` recovery.
+pub(super) struct GpuState {
+    // Field order keeps views/bind groups/pipelines dropped ahead of underlying textures/buffers.
+    pub(super) pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    pub(super) clear_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+
+    bindings: PipelineBindings,
+    pub(super) uniform_bind_group: wgpu::BindGroup,
+    pub(super) uniform_buffer: wgpu::Buffer,
+    pub(super) uniform_capacity: usize,
+    pub(super) solid_bind_group: wgpu::BindGroup,
+    _dummy_view: wgpu::TextureView,
+    _dummy_texture: wgpu::Texture,
+    pub(super) cached_bind_groups: BindGroupCache,
+}
+
+impl GpuState {
+    pub(super) fn new(ctx: &VulkanHostContext) -> Result<Self, GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        let device = ctx.device();
+        let queue = ctx.queue();
+
+        let uniform_capacity = INITIAL_UNIFORM_SLAB_CAPACITY;
+        let bindings = SCENE.bindings(device);
+        let (uniform_buffer, uniform_bind_group) = bindings.uniform_slab(device, uniform_capacity);
+        let dummy_texture = white_texture(device, queue);
+        let dummy_view = dummy_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let solid_bind_group = bindings.texture_group(device, &dummy_view);
+        Ok(Self {
+            pipelines: HashMap::new(),
+            clear_pipelines: HashMap::new(),
+            bindings,
+            uniform_bind_group,
+            uniform_buffer,
+            uniform_capacity,
+            solid_bind_group,
+            _dummy_view: dummy_view,
+            _dummy_texture: dummy_texture,
+            cached_bind_groups: BindGroupCache::new(),
+        })
+    }
+
+    pub(super) fn uniform_stride(&self) -> u64 {
+        self.bindings.stride
+    }
+
+    /// Scissored clears also need a `REPLACE` pipeline so transparent colors
+    /// overwrite damaged pixels exactly as a full `LoadOp::Clear` would.
+    pub(super) fn ensure_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        scissored_clear: bool,
+    ) {
+        self.pipelines.entry(format).or_insert_with(|| {
+            self.bindings
+                .create_pipeline(device, format, PipelineKind::Scene)
+        });
+        if scissored_clear {
+            self.clear_pipelines.entry(format).or_insert_with(|| {
+                self.bindings
+                    .create_pipeline(device, format, PipelineKind::Clear)
+            });
+        }
+    }
+
+    /// Ensures the uniform slab holds at least `required_slots`. Returns `true` if the slab buffer
+    /// was reallocated (grown).
+    pub(super) fn ensure_uniform_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        required_slots: usize,
+    ) -> bool {
+        if required_slots <= self.uniform_capacity {
+            return false;
+        }
+        let next_cap = required_slots
+            .next_power_of_two()
+            .max(INITIAL_UNIFORM_SLAB_CAPACITY);
+
+        let (buffer, bind_group) = self.bindings.uniform_slab(device, next_cap);
+        self.uniform_buffer = buffer;
+        self.uniform_bind_group = bind_group;
+        self.uniform_capacity = next_cap;
+        true
+    }
+
+    /// Ensures a cached `wgpu::BindGroup` exists for `(key, generation)`, returning
+    /// `(slot_index, created)` so Phase 3 can index directly into `entries` with zero hashing.
+    pub(super) fn ensure_texture_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        binding: TextureBinding<'_>,
+        frame_index: u64,
+    ) -> (usize, bool) {
+        let TextureBinding {
+            key,
+            generation,
+            view,
+        } = binding;
+        if let Some(&idx) = self.cached_bind_groups.index_by_key.get(&key) {
+            let entry = &mut self.cached_bind_groups.entries[idx];
+            if entry.generation == generation {
+                entry.last_used_frame = frame_index;
+                return (idx, false);
+            }
+            let bind_group = self.bindings.texture_group(device, view);
+            entry.generation = generation;
+            entry.bind_group = bind_group;
+            entry.last_used_frame = frame_index;
+            return (idx, true);
+        }
+
+        let bind_group = self.bindings.texture_group(device, view);
+        let idx = self.cached_bind_groups.entries.len();
+        self.cached_bind_groups.entries.push(CachedBindGroupEntry {
+            key,
+            generation,
+            bind_group,
+            last_used_frame: frame_index,
+        });
+        self.cached_bind_groups.index_by_key.insert(key, idx);
+        (idx, true)
+    }
+}
+
+// 1x1 opaque white dummy texture bound for `SceneItem::SolidRect` draws so solid and
+// textured items share one pipeline & bind-group layout.
+fn white_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Texture {
+    let dummy_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("kylver-scene-dummy-1x1-white"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &dummy_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &[255_u8, 255, 255, 255],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    dummy_texture
+}

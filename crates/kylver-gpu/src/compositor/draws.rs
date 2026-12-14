@@ -1,0 +1,377 @@
+//! Validate and stage visible quads in scene order before opening a render pass.
+
+use bytemuck::{Pod, Zeroable};
+use kylver_core::WindowPose;
+use tracing::trace;
+
+use super::geometry::{PassGeometry, PhysicalSize, drawable_rect};
+use super::gpu_state::{BindGroupKey, TextureBinding};
+use super::{
+    OutputNdcBasis, PhysicalRect, SceneCompositor, SceneFrame, SceneItem, SceneLoadOp, SceneQuad,
+    SceneQuadFlags, SceneResources, SceneTextureKey,
+};
+use crate::client_import::ImportedClientTexture;
+
+/// Shader flag: draw `solid_color` (straight RGBA premultiplied in fragment shader) instead of
+/// sampling the bound texture.
+const FLAG_SOLID_COLOR: u32 = 1;
+
+/// Shader flag: ignore sampled alpha and force `alpha = 1.0` (`XRGB*` / `XBGR*` formats).
+const FLAG_FORCE_OPAQUE: u32 = 2;
+
+/// Shader flag: swap red and blue channels (`AR30` / `XR30` formats where
+/// `ClientFormatInfo::swaps_red_blue()` is `true`).
+const FLAG_SWAP_RB: u32 = 4;
+
+/// Shader flag: sampled texture holds straight (un-premultiplied) alpha and must be premultiplied.
+const FLAG_TEXTURE_IS_STRAIGHT_ALPHA: u32 = 8;
+
+/// Shader flag: clip fragments against `clip_rect` with corner radius `clip_corner_radius_px`.
+const FLAG_CLIP_RECT: u32 = 16;
+
+/// Uniform payload matching `QuadUniforms` in `crates/kylver-gpu/src/shaders/scene.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub(super) struct QuadUniforms {
+    ndc_x_axis: [f32; 2],
+    ndc_y_axis: [f32; 2],
+    ndc_origin: [f32; 2],
+    rect_origin: [f32; 2],
+    rect_size: [f32; 2],
+    anchor_px: [f32; 2],
+    scale: f32,
+    rotation: f32,
+    corner_radius_px: f32,
+    opacity: f32,
+    uv_origin: [f32; 2],
+    uv_size: [f32; 2],
+    solid_color: [f32; 4],
+    output_scale: f32,
+    flags: u32,
+    clip_corner_radius_px: f32,
+    _pad0: u32,
+    clip_rect: [f32; 4],
+}
+
+const _: () = {
+    assert!(size_of::<QuadUniforms>() == 128);
+    assert!(size_of::<QuadUniforms>().is_multiple_of(16));
+};
+
+impl SceneQuadFlags {
+    const fn to_bitmask(self) -> u32 {
+        let mut bits = 0_u32;
+        if self.force_opaque {
+            bits |= FLAG_FORCE_OPAQUE;
+        }
+        if self.swap_rb {
+            bits |= FLAG_SWAP_RB;
+        }
+        if self.straight_alpha {
+            bits |= FLAG_TEXTURE_IS_STRAIGHT_ALPHA;
+        }
+        bits
+    }
+}
+
+impl QuadUniforms {
+    fn logical(pose: &WindowPose, basis: &OutputNdcBasis) -> Self {
+        Self {
+            ndc_x_axis: basis.ndc_x_axis,
+            ndc_y_axis: basis.ndc_y_axis,
+            ndc_origin: basis.ndc_origin,
+            rect_origin: [pose.rect.x, pose.rect.y],
+            rect_size: [pose.rect.width, pose.rect.height],
+            anchor_px: [
+                pose.rect.width * pose.anchor.x,
+                pose.rect.height * pose.anchor.y,
+            ],
+            scale: pose.scale,
+            rotation: pose.rotation,
+            corner_radius_px: 0.0,
+            opacity: clamp_opacity(pose.opacity),
+            uv_origin: [0.0, 0.0],
+            uv_size: [1.0, 1.0],
+            solid_color: [0.0; 4],
+            output_scale: basis.effective_output_scale,
+            flags: 0,
+            clip_corner_radius_px: 0.0,
+            _pad0: 0,
+            clip_rect: [0.0; 4],
+        }
+    }
+
+    fn textured(quad: &SceneQuad, basis: &OutputNdcBasis) -> Option<Self> {
+        let mut uniforms = Self {
+            corner_radius_px: sanitize_radius(quad.corner_radius_px),
+            opacity: quad.effective_opacity(),
+            uv_origin: [quad.uv_rect.x, quad.uv_rect.y],
+            uv_size: [quad.uv_rect.width, quad.uv_rect.height],
+            flags: quad.flags.to_bitmask(),
+            ..Self::logical(&quad.pose, basis)
+        };
+        if let Some(clip) = quad.clip_rect {
+            if !drawable_rect(&clip.rect) {
+                return None;
+            }
+            uniforms.flags |= FLAG_CLIP_RECT;
+            uniforms.clip_rect = [
+                clip.rect.x - quad.pose.rect.x,
+                clip.rect.y - quad.pose.rect.y,
+                clip.rect.width,
+                clip.rect.height,
+            ];
+            uniforms.clip_corner_radius_px = sanitize_radius(clip.corner_radius_px);
+        }
+        Some(uniforms)
+    }
+
+    fn physical([px, py, pw, ph]: [u32; 4], size: PhysicalSize, fmt_flags: SceneQuadFlags) -> Self {
+        let phys_dx = 2.0 / (size.width.max(1) as f32);
+        let phys_dy = 2.0 / (size.height.max(1) as f32);
+        Self {
+            ndc_x_axis: [phys_dx, 0.0],
+            ndc_y_axis: [0.0, -phys_dy],
+            ndc_origin: [-1.0, 1.0],
+            rect_origin: [px as f32, py as f32],
+            rect_size: [pw as f32, ph as f32],
+            anchor_px: [0.0, 0.0],
+            scale: 1.0,
+            rotation: 0.0,
+            corner_radius_px: 0.0,
+            opacity: 1.0,
+            uv_origin: [0.0, 0.0],
+            uv_size: [1.0, 1.0],
+            solid_color: [0.0; 4],
+            output_scale: 1.0,
+            flags: fmt_flags.to_bitmask(),
+            clip_corner_radius_px: 0.0,
+            _pad0: 0,
+            clip_rect: [0.0; 4],
+        }
+    }
+
+    fn clear(frame: &SceneFrame<'_>, basis: &OutputNdcBasis) -> Self {
+        Self {
+            ndc_x_axis: basis.ndc_x_axis,
+            ndc_y_axis: basis.ndc_y_axis,
+            ndc_origin: basis.ndc_origin,
+            rect_origin: [0.0, 0.0],
+            rect_size: basis.effective_logical_size,
+            anchor_px: [0.0, 0.0],
+            scale: 1.0,
+            rotation: 0.0,
+            corner_radius_px: 0.0,
+            opacity: 1.0,
+            uv_origin: [0.0, 0.0],
+            uv_size: [1.0, 1.0],
+            solid_color: frame.clear_color,
+            output_scale: basis.effective_output_scale,
+            flags: FLAG_SOLID_COLOR,
+            clip_corner_radius_px: 0.0,
+            _pad0: 0,
+            clip_rect: [0.0; 4],
+        }
+    }
+}
+
+impl SceneCompositor {
+    /// Reuse both staging vectors; the optional clear occupies the final slot but is
+    /// emitted separately, before the scene draws in each scissor region.
+    pub(super) fn stage_draws(
+        &mut self,
+        pass: &DrawInputs<'_>,
+        load_op: SceneLoadOp,
+    ) -> Option<usize> {
+        self.uniform_staging.clear();
+        self.prepared_draws.clear();
+        for item in pass.frame.items {
+            self.stage_item(pass, item);
+        }
+        if !pass.geometry.clear_scissors(load_op) {
+            return None;
+        }
+        self.push_uniform(&QuadUniforms::clear(pass.frame, &pass.geometry.basis));
+        Some(self.prepared_draws.len())
+    }
+
+    fn stage_item(&mut self, pass: &DrawInputs<'_>, item: &SceneItem<'_>) {
+        if !item.is_drawable() {
+            return;
+        }
+        let bounds = if pass.geometry.scissors.is_some() {
+            let Some(rect) = pass.geometry.bounds(item) else {
+                return;
+            };
+            Some(rect)
+        } else {
+            None
+        };
+        let Some((uniforms, binding)) = pass.resolve(item, &self.ssd) else {
+            return;
+        };
+        let bind_group_index = binding.map(|binding| {
+            let (index, created) =
+                self.gpu
+                    .ensure_texture_bind_group(pass.device, binding, self.frame_index);
+            if created {
+                self.stats.bind_groups_created_last_frame += 1;
+            }
+            index
+        });
+        self.push_uniform(&uniforms);
+        self.prepared_draws.push(PreparedDraw {
+            slot_index: self.prepared_draws.len(),
+            bind_group_index,
+            bounds,
+        });
+    }
+
+    fn push_uniform(&mut self, uniforms: &QuadUniforms) {
+        let stride = self.gpu.uniform_stride() as usize;
+        let dst = &mut self.uniform_staging;
+        let start = dst.len();
+        dst.resize(start + stride, 0);
+        let bytes = bytemuck::bytes_of(uniforms);
+        dst[start..start + bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+/// Resolved per-draw command queued for emission inside the single render pass.
+pub(super) struct PreparedDraw {
+    pub(super) slot_index: usize,
+    pub(super) bind_group_index: Option<usize>,
+    pub(super) bounds: Option<PhysicalRect>,
+}
+
+pub(super) struct DrawInputs<'a> {
+    pub(super) device: &'a wgpu::Device,
+    pub(super) geometry: &'a PassGeometry,
+    pub(super) frame: &'a SceneFrame<'a>,
+    pub(super) resources: &'a SceneResources<'a>,
+}
+
+impl DrawInputs<'_> {
+    fn resolve<'a>(
+        &'a self,
+        item: &SceneItem<'_>,
+        ssd: &'a super::SsdGpuHost,
+    ) -> Option<(QuadUniforms, Option<TextureBinding<'a>>)> {
+        let basis = &self.geometry.basis;
+        match item {
+            SceneItem::SolidRect {
+                pose,
+                corner_radius_px,
+                color,
+            } => Some((
+                QuadUniforms {
+                    corner_radius_px: sanitize_radius(*corner_radius_px),
+                    solid_color: *color,
+                    flags: FLAG_SOLID_COLOR,
+                    ..QuadUniforms::logical(pose, basis)
+                },
+                None,
+            )),
+            SceneItem::TexturedQuad { texture, quad } => {
+                let mut uniforms = QuadUniforms::textured(quad, basis)?;
+                let Some((binding, flags)) = self.texture(*texture) else {
+                    trace!(
+                        target: "kylver_gpu::compositor",
+                        ?texture,
+                        "skipping TexturedQuad: texture not found in caches"
+                    );
+                    return None;
+                };
+                uniforms.flags |= flags.to_bitmask();
+                Some((uniforms, Some(binding)))
+            }
+            SceneItem::SsdOverlay(item) => {
+                let (view, generation) = ssd.view(item.window_id)?;
+                let binding = TextureBinding {
+                    key: BindGroupKey::SsdSurface(item.window_id),
+                    view,
+                    generation,
+                };
+                Some((QuadUniforms::logical(&item.pose, basis), Some(binding)))
+            }
+            SceneItem::PhysicalTexturedQuad { texture, phys_rect } => {
+                let Some((binding, flags)) = self.texture(*texture) else {
+                    trace!(
+                        target: "kylver_gpu::compositor",
+                        ?texture,
+                        "skipping PhysicalTexturedQuad: texture not found in caches"
+                    );
+                    return None;
+                };
+                Some((
+                    QuadUniforms::physical(*phys_rect, self.geometry.size, flags),
+                    Some(binding),
+                ))
+            }
+        }
+    }
+
+    fn texture(&self, key: SceneTextureKey) -> Option<(TextureBinding<'_>, SceneQuadFlags)> {
+        let (view, generation, flags) = resolve_scene_texture(key, self.resources)?;
+        Some((
+            TextureBinding {
+                key: BindGroupKey::SceneTexture(key),
+                view,
+                generation,
+            },
+            flags,
+        ))
+    }
+}
+
+fn client_texture(tex: &ImportedClientTexture) -> (&wgpu::TextureView, u64, SceneQuadFlags) {
+    (
+        tex.view(),
+        tex.generation(),
+        SceneQuadFlags::from_client_format(tex.format()),
+    )
+}
+
+fn resolve_scene_texture<'a>(
+    key: SceneTextureKey,
+    resources: &'a SceneResources<'_>,
+) -> Option<(&'a wgpu::TextureView, u64, SceneQuadFlags)> {
+    match key {
+        SceneTextureKey::ClientBuffer(id) => Some(client_texture(resources.dmabufs?.get(id)?)),
+        SceneTextureKey::ShmBuffer(id) => Some(client_texture(resources.shm?.get(id)?)),
+        SceneTextureKey::SinglePixel(rgba) => {
+            Some(client_texture(resources.single_pixel?.get(rgba)?))
+        }
+        SceneTextureKey::ShellPanel(panel_id) => {
+            let panel = resources.panels?.panel(panel_id)?;
+            let view = panel.texture_view()?;
+            Some((view, panel.target_generation(), SceneQuadFlags::default()))
+        }
+        SceneTextureKey::ExternalView(ext_id) => resources
+            .external_views
+            .iter()
+            .find(|(id, _)| *id == ext_id)
+            .map(|(_, ext)| (ext.view, ext.generation, SceneQuadFlags::default())),
+        SceneTextureKey::CachedBackdrop(cache_key) => {
+            let blur = resources.backdrop_blur?;
+            let (view, generation) = blur.cached_backdrop_view(cache_key)?;
+            Some((view, generation, SceneQuadFlags::default()))
+        }
+    }
+}
+
+pub(super) fn clamp_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_radius(radius: f32) -> f32 {
+    if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    }
+}
