@@ -39,7 +39,7 @@ use kylver_gpu::{
     SinglePixelTextureCache, SsdDrawItem, VulkanHostContext, encode_composited_acquire_barriers,
     encode_composited_release_barriers, encode_foreign_queue_acquire, encode_foreign_queue_release,
     evaluate_direct_scanout, fourcc_to_client_format, is_identity_color_matrix,
-    select_capture_blit_plan,
+    logical_rect_to_physical_transformed, select_capture_blit_plan,
 };
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_ssd::{
@@ -112,6 +112,10 @@ const WALLPAPER_BUFFER_IDS: [ClientBufferId; 2] =
 /// External texture ID reserved for the intermediate backdrop-blur render target when the output
 /// target texture lacks [`wgpu::TextureUsages::TEXTURE_BINDING`].
 const INTERMEDIATE_SCENE_VIEW_ID: u64 = 1;
+
+/// External texture ID reserved for the frozen-frame screenshot backdrop texture displayed beneath
+/// `capture-overlay` while screenshot capture is active.
+const FROZEN_CAPTURE_VIEW_ID: u64 = 2;
 
 /// Reserved [`BackdropBlurPipeline`] source ID for `StageBSceneHost`'s internal pooled
 /// intermediate blur target. Caller-supplied [`StageBRenderOptions::target_source_key`] values
@@ -499,6 +503,17 @@ impl PooledRenderTarget {
     }
 }
 
+struct FrozenOutputFrame {
+    /// Frozen output snapshot without cursor (used as display backdrop beneath `capture-overlay`
+    /// and for screenshots with `include_cursor == false`).
+    base: PooledRenderTarget,
+    /// Optional frozen output snapshot with the freeze-time cursor baked in (used when the user
+    /// toggles cursor inclusion ON while in frozen screenshot mode).
+    with_cursor: Option<PooledRenderTarget>,
+    /// Output scale factor used when rasterizing `base` / `with_cursor`.
+    scale: f32,
+}
+
 #[derive(Debug, Clone)]
 struct StageBWindowSnapshot {
     commit: Option<CommitCounter>,
@@ -729,9 +744,7 @@ impl GhostIconCache {
                 );
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                 let view_id = *next_view_id;
-                *next_view_id = next_view_id
-                    .wrapping_add(1)
-                    .max(INTERMEDIATE_SCENE_VIEW_ID + 1);
+                *next_view_id = next_view_id.wrapping_add(1).max(FROZEN_CAPTURE_VIEW_ID + 1);
                 let generation = self.next_generation;
                 self.next_generation = self.next_generation.wrapping_add(1).max(1);
 
@@ -958,6 +971,7 @@ pub struct StageBSceneHost {
     pub(crate) wallpaper_sync_runs: u64,
     intermediate_target: Option<PooledRenderTarget>,
     capture_target: Option<PooledRenderTarget>,
+    frozen_outputs: HashMap<OutputId, FrozenOutputFrame>,
     next_target_generation: u64,
     cached_theme: Option<(u64, SemanticTokens, SsdMetrics)>,
     ssd_instance_scratch: Vec<Instance>,
@@ -1018,7 +1032,7 @@ impl StageBSceneHost {
             overview_empty_state: None,
             deco_view_ids: HashMap::new(),
             ghost_icon_cache: GhostIconCache::new(),
-            next_deco_view_id: INTERMEDIATE_SCENE_VIEW_ID + 1,
+            next_deco_view_id: FROZEN_CAPTURE_VIEW_ID + 1,
             deco_ctx_generation: 0,
             last_deco_sync_key: None,
             last_wallpaper_sync_key: None,
@@ -1028,6 +1042,7 @@ impl StageBSceneHost {
             wallpaper_sync_runs: 0,
             intermediate_target: None,
             capture_target: None,
+            frozen_outputs: HashMap::new(),
             next_target_generation: 1,
             cached_theme: None,
             ssd_instance_scratch: Vec::new(),
@@ -2110,7 +2125,7 @@ impl StageBSceneHost {
             .entry(meta.surface_id)
             .or_insert_with(|| {
                 let id = *next_id;
-                *next_id = next_id.wrapping_add(1).max(INTERMEDIATE_SCENE_VIEW_ID + 1);
+                *next_id = next_id.wrapping_add(1).max(FROZEN_CAPTURE_VIEW_ID + 1);
                 (id, meta.target_generation)
             });
         entry.1 = meta.target_generation;
@@ -2788,6 +2803,8 @@ impl StageBSceneHost {
 
         // 1. Capture & global interactive drag/crossfade blockers.
         if state.capture.has_work_due()
+            || state.capture.is_frozen()
+            || self.has_frozen_frames()
             || state.capture.is_recording()
             || state.has_active_image_copy_captures()
             || state.image_capture.has_in_flight_frames()
@@ -3279,7 +3296,30 @@ impl StageBSceneHost {
 
         let _ = state.poll_session_lock();
         if state.core.is_locked() {
+            self.clear_frozen_frames();
             return self.render_locked_output_frame_into_view_inner(
+                state,
+                panel_host,
+                target_view,
+                target_format,
+                spec,
+                options,
+                hooks,
+            );
+        }
+
+        if !state.capture.is_frozen() && !self.frozen_outputs.is_empty() {
+            self.clear_frozen_frames();
+        }
+        let scene_output_id_for_freeze = spec.mirror_source.unwrap_or(spec.output_id);
+        if !options.exclude_capture_ui
+            && options.only_window.is_none()
+            && state.capture.is_frozen()
+            && self
+                .frozen_outputs
+                .contains_key(&scene_output_id_for_freeze)
+        {
+            return self.render_frozen_output_frame_into_view_inner(
                 state,
                 panel_host,
                 target_view,
@@ -5074,6 +5114,539 @@ impl StageBSceneHost {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors render_output_frame_into_view_inner single-submit contract for frozen screenshot frames"
+    )]
+    fn render_frozen_output_frame_into_view_inner(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        spec: OutputRenderTargetSpec,
+        options: StageBRenderOptions,
+        hooks: StageBSubmitHooks<'_>,
+    ) -> Result<StageBFrameReport, GpuError> {
+        const FROZEN_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+        let (out_w, out_h) = spec.physical_size;
+        let effective_scale = spec.effective_scale();
+        let target_logical = spec.effective_logical_size();
+        let scene_output_id = spec.mirror_source.unwrap_or(spec.output_id);
+        let core_output_snap = state.core.output(scene_output_id).cloned();
+        let multi_output = state.core.outputs().len() > 1;
+
+        let source_logical_rect = if spec.mirror_source.is_some() {
+            core_output_snap
+                .as_ref()
+                .map(|o| o.logical_rect)
+                .unwrap_or(Rect::new(
+                    spec.logical_rect.x,
+                    spec.logical_rect.y,
+                    target_logical[0],
+                    target_logical[1],
+                ))
+        } else {
+            Rect::new(
+                spec.logical_rect.x,
+                spec.logical_rect.y,
+                target_logical[0],
+                target_logical[1],
+            )
+        };
+        let src_origin_x = source_logical_rect.x;
+        let src_origin_y = source_logical_rect.y;
+        let src_logical_w = source_logical_rect.width.max(1.0);
+        let src_logical_h = source_logical_rect.height.max(1.0);
+        let src_logical_size = [src_logical_w, src_logical_h];
+
+        let mirror_letterbox = spec
+            .mirror_source
+            .map(|_| compute_mirror_letterbox_viewport(src_logical_size, target_logical));
+        let active_color_matrix = spec
+            .color_matrix
+            .filter(|&matrix| !is_identity_color_matrix(matrix));
+
+        self.compositor.begin_frame();
+        self.backdrop_blur.begin_frame();
+
+        let mut encoder =
+            panel_host
+                .context()
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-stage-b-frozen-frame-encoder"),
+                });
+        let dirty_panels_encoded =
+            self.sync_and_encode_shell_panels(state, panel_host, &mut encoder)?;
+
+        let panel_host_ref: &MemfdPanelHost = &*panel_host;
+        let ctx = panel_host_ref.context();
+
+        let max_tex_dim = ctx.device().limits().max_texture_dimension_2d.max(1);
+        let (scene_phys_size, scene_scale, scene_transform) =
+            if let Some(letterbox) = mirror_letterbox {
+                let mir_w = (letterbox.dst_rect.width * effective_scale)
+                    .ceil()
+                    .clamp(1.0, max_tex_dim as f32) as u32;
+                let mir_h = (letterbox.dst_rect.height * effective_scale)
+                    .ceil()
+                    .clamp(1.0, max_tex_dim as f32) as u32;
+                let mir_scale = ((mir_w as f32) / src_logical_w).clamp(0.5, 4.0);
+                ((mir_w, mir_h), mir_scale, OutputTransform::Normal)
+            } else {
+                ((out_w, out_h), effective_scale, spec.transform)
+            };
+
+        let software_cursor_metrics = if options.include_cursor {
+            let icon = if let CursorImageStatus::Named(named) = state.cursor_status {
+                named
+            } else {
+                CursorIcon::Default
+            };
+            let scale_120 = scale_to_scale_120(scene_scale);
+            Some(self.ensure_software_cursor_uploaded(ctx, state, icon, scale_120)?)
+        } else {
+            None
+        };
+
+        let use_intermediate = mirror_letterbox.is_some() || active_color_matrix.is_some();
+        let taken_intermediate = if use_intermediate {
+            Some(self.take_or_create_intermediate_target(
+                ctx,
+                scene_phys_size.0,
+                scene_phys_size.1,
+                target_format,
+            ))
+        } else {
+            None
+        };
+        let active_view = taken_intermediate
+            .as_ref()
+            .map_or(target_view, |inter| &inter.view);
+
+        let mut pending_items: Vec<SceneItem> = Vec::with_capacity(4);
+
+        // Layer 0..8: Frozen desktop snapshot (windows, popovers, overview, shell panels).
+        pending_items.push(SceneItem::TexturedQuad {
+            texture: SceneTextureKey::ExternalView(FROZEN_CAPTURE_VIEW_ID),
+            quad: SceneQuad::new(screen_pose(
+                Rect::new(0.0, 0.0, src_logical_w, src_logical_h),
+                1.0,
+            )),
+        });
+
+        // Layer 8b: Live interactive capture overlay / HUD stacked above the frozen backdrop.
+        let mut panels_btf = state.shell.visible_panels_front_to_back();
+        panels_btf.reverse();
+        for panel in panels_btf {
+            if !matches!(
+                panel.panel_key.as_str(),
+                CAPTURE_OVERLAY_PANEL_KEY | CAPTURE_HUD_PANEL_KEY
+            ) {
+                continue;
+            }
+            if !panel_belongs_to_output(
+                panel,
+                state,
+                scene_output_id,
+                core_output_snap.as_ref(),
+                multi_output,
+            ) {
+                continue;
+            }
+            if panel_host_ref
+                .panel(panel.id)
+                .and_then(|s| s.texture_view())
+                .is_none()
+            {
+                continue;
+            }
+            pending_items.push(SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ShellPanel(panel.id),
+                quad: SceneQuad::new(screen_pose(panel_geometry_rect(panel), 1.0)),
+            });
+        }
+
+        // Layer 10: Live pointer cursor above capture-overlay.
+        let local_pointer = Point::<f64, Logical>::from((
+            state.pointer_location.x - f64::from(src_origin_x),
+            state.pointer_location.y - f64::from(src_origin_y),
+        ));
+        let pointer_on_output = !multi_output
+            || (local_pointer.x >= -64.0
+                && local_pointer.y >= -64.0
+                && local_pointer.x <= f64::from(src_logical_w) + 64.0
+                && local_pointer.y <= f64::from(src_logical_h) + 64.0);
+        if pointer_on_output
+            && let Some((cursor_w, cursor_h, cursor_hx, cursor_hy)) = software_cursor_metrics
+        {
+            push_software_cursor_item(
+                &mut pending_items,
+                local_pointer,
+                (cursor_w, cursor_h),
+                (cursor_hx, cursor_hy),
+            );
+        }
+
+        let Some(frozen) = self.frozen_outputs.get(&scene_output_id) else {
+            if let Some(inter) = taken_intermediate {
+                self.intermediate_target = Some(inter);
+            }
+            return Err(GpuError::InvalidDimensions {
+                width: out_w,
+                height: out_h,
+            });
+        };
+        let frozen_external = [(
+            FROZEN_CAPTURE_VIEW_ID,
+            ExternalTextureRef {
+                view: &frozen.base.view,
+                generation: frozen.base.generation,
+            },
+        )];
+        let frame = SceneFrame {
+            output_width: scene_phys_size.0,
+            output_height: scene_phys_size.1,
+            logical_size: src_logical_size,
+            output_scale: scene_scale,
+            output_transform: scene_transform,
+            color_matrix: None,
+            clear_color: FROZEN_CLEAR_COLOR,
+            items: &pending_items,
+        };
+        let mut resources = SceneResources {
+            dmabufs: None,
+            shm: Some(&self.shm_cache),
+            single_pixel: None,
+            panels: Some(panel_host_ref),
+            external_views: &frozen_external,
+            ssd_atlas: None,
+        };
+        let pass_res = self.compositor.encode_pass(
+            ctx,
+            &mut encoder,
+            active_view,
+            target_format,
+            &frame,
+            &mut resources,
+            SceneLoadOp::Clear,
+        );
+        if let Err(err) = pass_res {
+            if let Some(inter) = taken_intermediate {
+                self.intermediate_target = Some(inter);
+            }
+            return Err(err);
+        }
+        let mut scene_passes_encoded = 1_usize;
+
+        if let Some(inter) = taken_intermediate {
+            let final_res = if let Some(letterbox) = mirror_letterbox {
+                let blit_item = [SceneItem::TexturedQuad {
+                    texture: SceneTextureKey::ExternalView(INTERMEDIATE_SCENE_VIEW_ID),
+                    quad: SceneQuad::new(screen_pose(letterbox.dst_rect, 1.0)),
+                }];
+                let blit_frame = SceneFrame {
+                    output_width: out_w,
+                    output_height: out_h,
+                    logical_size: target_logical,
+                    output_scale: effective_scale,
+                    output_transform: spec.transform,
+                    color_matrix: active_color_matrix,
+                    clear_color: FROZEN_CLEAR_COLOR,
+                    items: &blit_item,
+                };
+                let external = [(
+                    INTERMEDIATE_SCENE_VIEW_ID,
+                    ExternalTextureRef {
+                        view: &inter.view,
+                        generation: inter.generation,
+                    },
+                )];
+                let mut blit_resources = SceneResources {
+                    external_views: &external,
+                    ..SceneResources::default()
+                };
+                self.compositor.encode_pass(
+                    ctx,
+                    &mut encoder,
+                    target_view,
+                    target_format,
+                    &blit_frame,
+                    &mut blit_resources,
+                    SceneLoadOp::Clear,
+                )
+            } else if let Some(ctm) = active_color_matrix {
+                self.compositor
+                    .encode_color_matrix_pass(
+                        ctx,
+                        &mut encoder,
+                        &inter.view,
+                        target_view,
+                        target_format,
+                        ctm,
+                    )
+                    .map(|_| ())
+            } else {
+                let blit_item = [SceneItem::TexturedQuad {
+                    texture: SceneTextureKey::ExternalView(INTERMEDIATE_SCENE_VIEW_ID),
+                    quad: SceneQuad::new(screen_pose(
+                        Rect::new(0.0, 0.0, out_w as f32, out_h as f32),
+                        1.0,
+                    )),
+                }];
+                let blit_frame = SceneFrame::new(out_w, out_h, FROZEN_CLEAR_COLOR, &blit_item);
+                let external = [(
+                    INTERMEDIATE_SCENE_VIEW_ID,
+                    ExternalTextureRef {
+                        view: &inter.view,
+                        generation: inter.generation,
+                    },
+                )];
+                let mut blit_resources = SceneResources {
+                    external_views: &external,
+                    ..SceneResources::default()
+                };
+                self.compositor.encode_pass(
+                    ctx,
+                    &mut encoder,
+                    target_view,
+                    target_format,
+                    &blit_frame,
+                    &mut blit_resources,
+                    SceneLoadOp::Clear,
+                )
+            };
+            self.intermediate_target = Some(inter);
+            final_res?;
+            scene_passes_encoded += 1;
+        }
+
+        let scene_cmd = encoder.finish();
+        let submitted_command_buffers = submit_stage_b_commands(ctx, scene_cmd, &[], hooks)?;
+
+        Ok(StageBFrameReport {
+            dirty_panels_encoded,
+            scene_passes_encoded,
+            blur_stats: BlurPassStats {
+                output_pixels: u64::from(scene_phys_size.0) * u64::from(scene_phys_size.1),
+                ..BlurPassStats::default()
+            },
+            compositor_stats: self.compositor.stats(),
+            active_dmabuf_count: 0,
+            used_intermediate_blur_target: use_intermediate,
+            submitted_command_buffers,
+        })
+    }
+
+    /// Returns `true` if at least one output currently has a frozen screenshot texture cached.
+    #[must_use]
+    pub(crate) fn has_frozen_frames(&self) -> bool {
+        !self.frozen_outputs.is_empty()
+    }
+
+    /// Releases all frozen screenshot GPU textures and evicts any cached external bind group.
+    /// Returns `true` if any frozen textures were present and cleared.
+    pub(crate) fn clear_frozen_frames(&mut self) -> bool {
+        if self.frozen_outputs.is_empty() {
+            return false;
+        }
+        self.frozen_outputs.clear();
+        let _ = self
+            .compositor
+            .evict_texture(SceneTextureKey::ExternalView(FROZEN_CAPTURE_VIEW_ID));
+        true
+    }
+
+    /// Snapshots all enabled non-mirrored outputs (or the focused output fallback) into dedicated
+    /// `Rgba8Unorm` GPU textures with `exclude_capture_ui: true` before `capture-overlay` takes
+    /// focus. Also captures a freeze-time cursor variant for any output under the pointer so
+    /// toggling "Include cursor" captures the exact pre-overlay cursor.
+    ///
+    /// # Errors
+    /// Returns [`GpuError`] if rendering any output snapshot fails.
+    pub(crate) fn capture_frozen_frames_for_state(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+    ) -> Result<(), GpuError> {
+        if panel_host.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        let max_dim = panel_host
+            .context()
+            .device()
+            .limits()
+            .max_texture_dimension_2d
+            .max(1);
+
+        let mut specs: Vec<OutputRenderTargetSpec> = state
+            .outputs
+            .iter()
+            .filter(|out| out.enabled && out.mirror_of.is_none())
+            .map(|out| {
+                let scale =
+                    f32::from(u16::try_from(out.info.scale_120.clamp(60, 480)).unwrap_or(120))
+                        / 120.0;
+                let log_w = out.logical_rect.width.round().max(1.0);
+                let log_h = out.logical_rect.height.round().max(1.0);
+                let phys_w = (log_w * scale).round().clamp(1.0, max_dim as f32) as u32;
+                let phys_h = (log_h * scale).round().clamp(1.0, max_dim as f32) as u32;
+                OutputRenderTargetSpec {
+                    output_id: out.id,
+                    logical_rect: out.logical_rect,
+                    physical_size: (phys_w, phys_h),
+                    scale,
+                    transform: OutputTransform::Normal,
+                    mirror_source: None,
+                    color_matrix: None,
+                }
+            })
+            .collect();
+
+        if specs.is_empty() {
+            let focused_id = state.core.focused_output();
+            let out_size = state.core.output_size();
+            let w = u32::try_from(out_size.width.max(1)).unwrap_or(1);
+            let h = u32::try_from(out_size.height.max(1)).unwrap_or(1);
+            specs.push(OutputRenderTargetSpec::unscaled(focused_id, (w, h)));
+        }
+
+        let multi_output = state.core.outputs().len() > 1;
+        let pointer_loc = state.pointer_location;
+        let mut captured: HashMap<OutputId, FrozenOutputFrame> =
+            HashMap::with_capacity(specs.len());
+
+        for target_spec in specs {
+            let (phys_w, phys_h) = target_spec.physical_size;
+            let base_gen = self.allocate_target_generation();
+            let base = PooledRenderTarget::new(
+                panel_host.context().device(),
+                "kylver-stage-b-frozen-base",
+                phys_w,
+                phys_h,
+                wgpu::TextureFormat::Rgba8Unorm,
+                base_gen,
+            );
+            self.render_output_frame_into_view(
+                state,
+                panel_host,
+                &base.view,
+                Some(&base.texture),
+                base.format,
+                target_spec,
+                StageBRenderOptions {
+                    include_cursor: false,
+                    exclude_capture_ui: true,
+                    only_window: None,
+                    target_source_key: None,
+                },
+            )?;
+
+            let local_px = pointer_loc.x - f64::from(target_spec.logical_rect.x);
+            let local_py = pointer_loc.y - f64::from(target_spec.logical_rect.y);
+            let pointer_on_output = !multi_output
+                || (local_px >= -64.0
+                    && local_py >= -64.0
+                    && local_px <= f64::from(target_spec.logical_rect.width) + 64.0
+                    && local_py <= f64::from(target_spec.logical_rect.height) + 64.0);
+
+            let with_cursor = if pointer_on_output {
+                let cursor_gen = self.allocate_target_generation();
+                let cursor_target = PooledRenderTarget::new(
+                    panel_host.context().device(),
+                    "kylver-stage-b-frozen-cursor",
+                    phys_w,
+                    phys_h,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    cursor_gen,
+                );
+                self.render_output_frame_into_view(
+                    state,
+                    panel_host,
+                    &cursor_target.view,
+                    Some(&cursor_target.texture),
+                    cursor_target.format,
+                    target_spec,
+                    StageBRenderOptions {
+                        include_cursor: true,
+                        exclude_capture_ui: true,
+                        only_window: None,
+                        target_source_key: None,
+                    },
+                )?;
+                Some(cursor_target)
+            } else {
+                None
+            };
+
+            captured.insert(
+                target_spec.output_id,
+                FrozenOutputFrame {
+                    base,
+                    with_cursor,
+                    scale: target_spec.scale,
+                },
+            );
+        }
+
+        let _ = self
+            .compositor
+            .evict_texture(SceneTextureKey::ExternalView(FROZEN_CAPTURE_VIEW_ID));
+        self.frozen_outputs = captured;
+        Ok(())
+    }
+
+    /// Reads a screenshot crop directly from the focused output's frozen snapshot texture (with
+    /// optional freeze-time cursor) when frozen screenshot mode is active.
+    pub(crate) fn read_frozen_screenshot_sync(
+        &mut self,
+        state: &KylverState,
+        panel_host: &MemfdPanelHost,
+        crop: CaptureCropRect,
+        logical_output_dims: (u32, u32),
+        include_cursor: bool,
+    ) -> Option<Result<CaptureReadbackResult, GpuError>> {
+        let focused_id = state.core.focused_output();
+        let frozen = self.frozen_outputs.get(&focused_id)?;
+        let target = if include_cursor {
+            frozen.with_cursor.as_ref().unwrap_or(&frozen.base)
+        } else {
+            &frozen.base
+        };
+        let phys_crop = if (target.width, target.height) == logical_output_dims {
+            crop
+        } else {
+            let scaled = logical_rect_to_physical_transformed(
+                Rect::new(
+                    crop.x as f32,
+                    crop.y as f32,
+                    crop.width as f32,
+                    crop.height as f32,
+                ),
+                [logical_output_dims.0 as f32, logical_output_dims.1 as f32],
+                (target.width, target.height),
+                frozen.scale,
+                OutputTransform::Normal,
+            );
+            let x = (scaled.x.round().max(0.0) as u32).min(target.width.saturating_sub(1));
+            let y = (scaled.y.round().max(0.0) as u32).min(target.height.saturating_sub(1));
+            let max_w = target.width.saturating_sub(x).max(1);
+            let max_h = target.height.saturating_sub(y).max(1);
+            let w = (scaled.width.round().max(1.0) as u32).min(max_w);
+            let h = (scaled.height.round().max(1.0) as u32).min(max_h);
+            CaptureCropRect::new(x, y, w, h)
+        };
+        Some(self.capture_readback.read_region_sync(
+            panel_host.context(),
+            &target.texture,
+            target.format,
+            (target.width, target.height),
+            phys_crop,
+        ))
+    }
+
     /// Synchronizes and encodes **only** the `kylver_rune_surface_v1` backing `lock_surface_id`
     /// while locked, without touching any desktop `kylver-shell` panels or client Rune windows.
     fn sync_and_encode_lock_rune_surface(
@@ -5336,6 +5909,7 @@ impl StageBSceneHost {
         self.decoration_host.clear();
         self.intermediate_target = None;
         self.capture_target = None;
+        self.frozen_outputs.clear();
 
         panel_host.handle_gpu_reset()?;
         self.compositor.reset_for_gpu_lost(panel_host.context())?;

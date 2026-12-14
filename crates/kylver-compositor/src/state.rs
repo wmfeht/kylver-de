@@ -4316,6 +4316,44 @@ impl KylverState {
         }
     }
 
+    /// Releases any active client pointer/popup/DnD grab, pointer constraint, overview pan drag,
+    /// or multi-finger gesture right before `capture-overlay` takes interactive focus.
+    ///
+    /// In frozen screenshot mode, the GPU snapshot has already been captured prior to opening
+    /// `capture-overlay`, so dismissing grabbed `xdg_popup`s here leaves them visible in the
+    /// frozen backdrop while guaranteeing `capture-overlay` receives clean pointer and keyboard
+    /// input from the very first motion/click (and leaving no orphaned ungrabbed popup behind).
+    pub(crate) fn prepare_seat_for_capture_overlay(&mut self, time_ms: u32) {
+        let serial = SERIAL_COUNTER.next_serial();
+        self.overview_pan_drag = false;
+        self.cancel_active_gestures(serial, time_ms);
+        if self.dnd_active {
+            self.cancel_dnd(serial, time_ms);
+        }
+        if self.pointer.is_grabbed() {
+            let toplevel_surfaces: Vec<WlSurface> = self
+                .windows
+                .values()
+                .filter_map(|win| match win {
+                    ManagedWindow::Wayland(toplevel) => Some(toplevel.wl_surface().clone()),
+                    ManagedWindow::X11(_) => None,
+                })
+                .collect();
+            for root in &toplevel_surfaces {
+                let popups: Vec<_> = PopupManager::popups_for_surface(root)
+                    .map(|(popup, _)| popup)
+                    .collect();
+                for popup in popups {
+                    let _ = PopupManager::dismiss_popup(root, &popup);
+                }
+            }
+            self.popups.cleanup();
+            let pointer = self.pointer.clone();
+            pointer.unset_grab(self, serial, time_ms);
+        }
+        self.deactivate_pointer_constraint();
+    }
+
     /// Synchronizes seat keyboard focus with active `ext-session-lock-v1` lock surfaces while
     /// locked, or visible `kylver-shell` panels requesting [`KeyboardInteractivity::Exclusive`],
     /// restoring managed window focus when none are visible.
@@ -6610,8 +6648,24 @@ impl KylverState {
         {
             Ok(CaptureActionOutcome::OpenOverlay { mode }) => {
                 if self.shell.is_connected() {
-                    let args_json = serde_json::json!({ "mode": mode.as_str() }).to_string();
-                    self.shell.send_capture_command("overlay", &args_json);
+                    if mode == CaptureOverlayMode::Screenshot
+                        && !self.headless_mode
+                        && !self.capture.is_frozen()
+                    {
+                        // Snapshot the live desktop (including any open client popovers, X11
+                        // menus, tooltips, or Overview) into frozen GPU textures BEFORE sending
+                        // `capture_command("overlay")` so focus changes cannot dismiss popovers
+                        // prior to capture.
+                        self.capture.request_frozen_overlay();
+                        self.needs_redraw = true;
+                    } else {
+                        if mode == CaptureOverlayMode::Video {
+                            self.capture.request_unfreeze();
+                            self.needs_redraw = true;
+                        }
+                        let args_json = serde_json::json!({ "mode": mode.as_str() }).to_string();
+                        self.shell.send_capture_command("overlay", &args_json);
+                    }
                     Ok(format!("Capture overlay opened ({})", mode.as_str()))
                 } else {
                     Err("kylver-shell is not connected".to_owned())
@@ -6638,6 +6692,33 @@ impl KylverState {
     /// Decodes and executes a `kylver_shell_manager_v1.capture_request(action, args_json)` wire
     /// message from `kylver-shell`.
     pub fn execute_capture_wire_request(&mut self, action: &str, args_json: &str) {
+        if action == "overlay-mode" {
+            let mode = serde_json::from_str::<serde_json::Value>(args_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("mode")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                });
+            match mode.as_deref() {
+                Some("video") => {
+                    self.capture.request_unfreeze();
+                    self.needs_redraw = true;
+                }
+                Some("screenshot")
+                    if !self.core.is_locked()
+                        && !self.headless_mode
+                        && !self.capture.is_frozen()
+                        && !self.capture.has_pending_freeze() =>
+                {
+                    self.capture.request_freeze_for_visible_overlay();
+                    self.needs_redraw = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+
         let parsed = if let Ok(act) = serde_json::from_str::<CaptureAction>(args_json) {
             Ok(act)
         } else {
@@ -8219,6 +8300,9 @@ impl KylverState {
         self.pointer_location = next;
         self.sync_image_copy_cursors();
         self.needs_redraw = true;
+        if self.shell.is_capture_overlay_visible() {
+            self.overview_pan_drag = false;
+        }
         if self.overview_pan_drag {
             self.sync_cursor_output_membership();
             if !self.core.overview().is_filtered() {
@@ -9417,51 +9501,73 @@ impl KylverState {
                 } else if let Some(vt) = vt_switch_target(mod_sym.raw()) {
                     state.pending_vt_switch = Some(vt);
                     FilterResult::Intercept(Vec::new())
-                } else if state.core.is_overview_active() {
-                    let key_mods = KeyModifiers {
-                        mod_key: modifiers.logo || modifiers.alt,
-                        shift: modifiers.shift,
-                        ctrl: modifiers.ctrl,
-                    };
-                    let typed_char = (!modifiers.ctrl && !modifiers.logo && !modifiers.alt)
-                        .then(|| mod_sym.key_char())
-                        .flatten()
-                        .filter(|ch| !ch.is_control());
-                    let outcome = if typed_char.is_some() {
-                        let key_name = if mod_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
-                            "ISO_Left_Tab".to_owned()
-                        } else {
-                            xkb::keysym_get_name(mod_sym)
-                        };
-                        state.overview_key_outcome(&key_name, key_mods, typed_char)
+                } else if state.core.is_overview_active()
+                    && !state.shell.is_capture_overlay_visible()
+                {
+                    if let Some((chord, _, actions)) = state.dispatch_workflow_key_candidates(
+                        modifiers,
+                        &keysym_handle,
+                        false,
+                        false,
+                        is_repeat,
+                    ) && !actions.is_empty()
+                        && actions.iter().all(|act| {
+                            matches!(
+                                act,
+                                Action::OpenCaptureOverlay { .. } | Action::ToggleScreenRecording
+                            )
+                        })
+                    {
+                        matched_chord = Some(chord);
+                        FilterResult::Intercept(actions)
                     } else {
-                        let (candidate_syms, sym_count) =
-                            Self::keybind_candidate_syms(&keysym_handle);
-                        let mut matched = OverviewKeyOutcome::Swallow;
-                        for &cand_sym in &candidate_syms[..sym_count] {
-                            let key_name = if cand_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
+                        let key_mods = KeyModifiers {
+                            mod_key: modifiers.logo || modifiers.alt,
+                            shift: modifiers.shift,
+                            ctrl: modifiers.ctrl,
+                        };
+                        let typed_char = (!modifiers.ctrl && !modifiers.logo && !modifiers.alt)
+                            .then(|| mod_sym.key_char())
+                            .flatten()
+                            .filter(|ch| !ch.is_control());
+                        let outcome = if typed_char.is_some() {
+                            let key_name = if mod_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
                                 "ISO_Left_Tab".to_owned()
                             } else {
-                                xkb::keysym_get_name(cand_sym)
+                                xkb::keysym_get_name(mod_sym)
                             };
-                            if key_name.is_empty() {
-                                continue;
+                            state.overview_key_outcome(&key_name, key_mods, typed_char)
+                        } else {
+                            let (candidate_syms, sym_count) =
+                                Self::keybind_candidate_syms(&keysym_handle);
+                            let mut matched = OverviewKeyOutcome::Swallow;
+                            for &cand_sym in &candidate_syms[..sym_count] {
+                                let key_name = if cand_sym.raw() == xkb::keysyms::KEY_ISO_Left_Tab {
+                                    "ISO_Left_Tab".to_owned()
+                                } else {
+                                    xkb::keysym_get_name(cand_sym)
+                                };
+                                if key_name.is_empty() {
+                                    continue;
+                                }
+                                let next = state.overview_key_outcome(&key_name, key_mods, None);
+                                if !matches!(next, OverviewKeyOutcome::Swallow) {
+                                    matched = next;
+                                    break;
+                                }
                             }
-                            let next = state.overview_key_outcome(&key_name, key_mods, None);
-                            if !matches!(next, OverviewKeyOutcome::Swallow) {
-                                matched = next;
-                                break;
+                            matched
+                        };
+                        match outcome {
+                            OverviewKeyOutcome::Actions(actions) => {
+                                FilterResult::Intercept(actions)
                             }
+                            OverviewKeyOutcome::CloseWindow(win_id) => {
+                                overview_close_window = Some(win_id);
+                                FilterResult::Intercept(Vec::new())
+                            }
+                            OverviewKeyOutcome::Swallow => FilterResult::Intercept(Vec::new()),
                         }
-                        matched
-                    };
-                    match outcome {
-                        OverviewKeyOutcome::Actions(actions) => FilterResult::Intercept(actions),
-                        OverviewKeyOutcome::CloseWindow(win_id) => {
-                            overview_close_window = Some(win_id);
-                            FilterResult::Intercept(Vec::new())
-                        }
-                        OverviewKeyOutcome::Swallow => FilterResult::Intercept(Vec::new()),
                     }
                 } else if state.dnd_active
                     && (mod_sym.raw() == xkb::keysyms::KEY_Escape
@@ -10306,7 +10412,10 @@ impl KylverState {
                     .or_else(|| vertical_v120.map(|v| v * 15.0 / 120.0))
                     .unwrap_or(0.0);
 
-                if !self.core.is_locked() && self.core.is_overview_active() {
+                if !self.core.is_locked()
+                    && self.core.is_overview_active()
+                    && !self.shell.is_capture_overlay_visible()
+                {
                     self.handle_overview_scroll_axis(horizontal, vertical);
                     return;
                 }
@@ -10393,7 +10502,7 @@ impl KylverState {
             }
             InputEvent::GestureSwipeBegin { event } => {
                 self.notify_user_activity(Instant::now());
-                if self.core.is_locked() {
+                if self.core.is_locked() || self.shell.is_capture_overlay_visible() {
                     self.active_swipe = None;
                     self.active_gesture_owner = None;
                     return;

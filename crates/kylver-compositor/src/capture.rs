@@ -151,6 +151,30 @@ struct ActiveRecording {
     worker: Option<JoinHandle<()>>,
 }
 
+/// Maximum time a frozen screenshot backdrop may remain armed while waiting for `kylver-shell`
+/// to acknowledge `capture_command("overlay")` with `set_visible(true)`. Guards against ever
+/// leaving the desktop stuck frozen if `kylver-shell` drops the command or stalls.
+const FROZEN_OVERLAY_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Lifecycle state of compositor-owned frozen-frame screenshot capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrozenCapturePhase {
+    /// Live compositing; no frozen screenshot snapshot is pending or active.
+    #[default]
+    Inactive,
+    /// Waiting for the Stage B GPU capture pass to snapshot all enabled outputs BEFORE
+    /// `capture-overlay` steals keyboard/pointer focus (so client popovers, menus, tooltips, and
+    /// overview remain intact in the frozen frame).
+    PendingFreeze {
+        /// Whether the compositor should emit `capture_command("overlay", {"mode":"screenshot"})`
+        /// to `kylver-shell` as soon as the frozen snapshot finishes rendering.
+        open_overlay_after_freeze: bool,
+    },
+    /// Frozen output snapshot(s) are held in [`StageBSceneHost`] and composited beneath
+    /// `capture-overlay`; screenshots crop directly from the frozen texture(s).
+    Frozen,
+}
+
 /// Compositor-owned screen/video capture engine and `zwlr_screencopy_manager_v1` coordinator.
 pub struct CaptureManager {
     next_screencopy_id: u64,
@@ -164,6 +188,10 @@ pub struct CaptureManager {
     detected_encoder: Option<String>,
     last_screenshot_path: Option<String>,
     last_recording_path: Option<String>,
+    frozen_phase: FrozenCapturePhase,
+    frozen_started_at: Option<Instant>,
+    frozen_overlay_seen_visible: bool,
+    frozen_release_requested: bool,
 }
 
 impl Default for CaptureManager {
@@ -189,7 +217,135 @@ impl CaptureManager {
             detected_encoder: None,
             last_screenshot_path: None,
             last_recording_path: None,
+            frozen_phase: FrozenCapturePhase::Inactive,
+            frozen_started_at: None,
+            frozen_overlay_seen_visible: false,
+            frozen_release_requested: false,
         }
+    }
+
+    /// Returns the current frozen-frame screenshot lifecycle phase.
+    #[must_use]
+    pub const fn frozen_phase(&self) -> FrozenCapturePhase {
+        self.frozen_phase
+    }
+
+    /// Returns `true` when frozen screenshot textures are actively displayed beneath the capture
+    /// overlay.
+    #[must_use]
+    pub const fn is_frozen(&self) -> bool {
+        matches!(self.frozen_phase, FrozenCapturePhase::Frozen)
+    }
+
+    /// Returns `true` when a frozen-frame snapshot is queued to run on the next GPU capture pass.
+    #[must_use]
+    pub const fn has_pending_freeze(&self) -> bool {
+        matches!(self.frozen_phase, FrozenCapturePhase::PendingFreeze { .. })
+    }
+
+    /// Queues a frozen-frame snapshot that will open `capture-overlay` in screenshot mode as soon
+    /// as the GPU snapshot completes (before stealing seat focus from any open client popover).
+    pub fn request_frozen_overlay(&mut self) {
+        self.frozen_phase = FrozenCapturePhase::PendingFreeze {
+            open_overlay_after_freeze: true,
+        };
+        self.frozen_started_at = None;
+        self.frozen_overlay_seen_visible = false;
+        self.frozen_release_requested = false;
+    }
+
+    /// Queues a frozen-frame snapshot for an already-visible `capture-overlay` (e.g. opened via
+    /// the status bar button or switched from Video back to Screenshot mode).
+    pub fn request_freeze_for_visible_overlay(&mut self) {
+        if matches!(self.frozen_phase, FrozenCapturePhase::Inactive) {
+            self.frozen_phase = FrozenCapturePhase::PendingFreeze {
+                open_overlay_after_freeze: false,
+            };
+            self.frozen_started_at = None;
+            self.frozen_overlay_seen_visible = true;
+            self.frozen_release_requested = false;
+        }
+    }
+
+    /// Transitions `PendingFreeze` -> `Frozen` after GPU snapshot capture succeeds, returning
+    /// whether the caller should now emit `capture_command("overlay", {"mode":"screenshot"})`.
+    pub fn mark_frozen(&mut self, overlay_currently_visible: bool, now: Instant) -> bool {
+        let open_overlay = match self.frozen_phase {
+            FrozenCapturePhase::PendingFreeze {
+                open_overlay_after_freeze,
+            } => open_overlay_after_freeze,
+            FrozenCapturePhase::Inactive | FrozenCapturePhase::Frozen => false,
+        };
+        self.frozen_phase = FrozenCapturePhase::Frozen;
+        self.frozen_started_at = Some(now);
+        self.frozen_overlay_seen_visible = overlay_currently_visible;
+        self.frozen_release_requested = false;
+        open_overlay
+    }
+
+    /// Records that `capture-overlay` became visible while frozen (arming clean release on hide).
+    pub fn on_capture_overlay_shown(&mut self) {
+        if self.is_frozen() {
+            self.frozen_overlay_seen_visible = true;
+            self.frozen_release_requested = false;
+        }
+    }
+
+    /// Marks the frozen backdrop for release once any queued screenshot in the same dispatch
+    /// batch finishes reading from it. If a freeze was still pending (never captured yet), cancels
+    /// it immediately.
+    pub fn request_unfreeze(&mut self) {
+        match self.frozen_phase {
+            FrozenCapturePhase::Inactive => {
+                self.frozen_release_requested = false;
+            }
+            FrozenCapturePhase::PendingFreeze { .. } => {
+                self.clear_freeze_immediately();
+            }
+            FrozenCapturePhase::Frozen => {
+                self.frozen_release_requested = true;
+            }
+        }
+    }
+
+    /// Immediately resets all frozen-frame tracking back to [`FrozenCapturePhase::Inactive`].
+    pub fn clear_freeze_immediately(&mut self) {
+        self.frozen_phase = FrozenCapturePhase::Inactive;
+        self.frozen_started_at = None;
+        self.frozen_overlay_seen_visible = false;
+        self.frozen_release_requested = false;
+    }
+
+    /// Returns `true` when frozen GPU textures should be released right now (never while a
+    /// screenshot queued against the frozen frame is still pending).
+    #[must_use]
+    pub fn should_release_frozen_textures(
+        &self,
+        overlay_visible: bool,
+        shell_connected: bool,
+        now: Instant,
+    ) -> bool {
+        if !self.is_frozen() {
+            return false;
+        }
+        if !self.pending_screenshots.is_empty() {
+            return false;
+        }
+        if self.frozen_release_requested || !shell_connected {
+            return true;
+        }
+        if self.frozen_overlay_seen_visible && !overlay_visible {
+            return true;
+        }
+        if !self.frozen_overlay_seen_visible
+            && !overlay_visible
+            && self.frozen_started_at.is_some_and(|started| {
+                now.saturating_duration_since(started) >= FROZEN_OVERLAY_ACK_TIMEOUT
+            })
+        {
+            return true;
+        }
+        false
     }
 
     /// Returns `true` if a screen recording is currently active.
@@ -216,10 +372,13 @@ impl CaptureManager {
             .and_then(|rec| rec.only_window)
     }
 
-    /// Returns `true` if any screenshot or `zwlr_screencopy` frame is queued for the next pass.
+    /// Returns `true` if any screenshot, `zwlr_screencopy` frame, or frozen-frame transition is
+    /// queued for the next pass.
     #[must_use]
     pub fn has_pending_one_shot(&self) -> bool {
         !self.pending_screenshots.is_empty()
+            || self.has_pending_freeze()
+            || self.frozen_release_requested
             || self
                 .screencopy_frames
                 .values()
@@ -603,9 +762,10 @@ impl CaptureManager {
     }
 
     /// Immediately aborts all capture activity when the session locks: fails every pending
-    /// `zwlr_screencopy_frame_v1`, drops queued screenshots, and stops any active screen recording
-    /// so locked credentials can never be captured or recorded.
+    /// `zwlr_screencopy_frame_v1`, drops queued screenshots and frozen screenshot frames, and
+    /// stops any active screen recording so locked credentials can never be captured or recorded.
     pub fn abort_all_for_session_lock(&mut self) -> Option<CaptureEventPayload> {
+        self.clear_freeze_immediately();
         self.pending_screenshots.clear();
         self.pending_async_recording_sessions.clear();
         let frames: Vec<ScreencopyFrameSpec> = self
@@ -964,6 +1124,11 @@ impl KylverState {
             process_primary_work && scene.capture_readback.in_flight_count() > 0;
         let has_due = if process_primary_work {
             self.capture.has_work_due()
+                || self.capture.should_release_frozen_textures(
+                    self.shell.is_capture_overlay_visible(),
+                    self.shell.is_connected(),
+                    Instant::now(),
+                )
         } else {
             rendered_output_id
                 .is_some_and(|oid| self.capture.has_pending_screencopy_for_output(oid))
@@ -1017,10 +1182,52 @@ impl CaptureManager {
         }
 
         if state.core.is_locked() {
+            scene.clear_frozen_frames();
             if let Some(ev) = self.abort_all_for_session_lock() {
                 state.shell.send_capture_event(&ev);
             }
             return;
+        }
+
+        // 0b. Snapshot live output(s) BEFORE opening `capture-overlay` (so client popovers,
+        //     `xdg_popup`s, X11 override-redirect menus, and Overview stay intact in the frozen
+        //     frame even if toolkits dismiss on subsequent focus loss).
+        if process_primary_work && self.has_pending_freeze() {
+            let open_overlay_on_fallback = matches!(
+                self.frozen_phase,
+                FrozenCapturePhase::PendingFreeze {
+                    open_overlay_after_freeze: true,
+                }
+            );
+            match scene.capture_frozen_frames_for_state(state, panel_host) {
+                Ok(()) => {
+                    let open_overlay =
+                        self.mark_frozen(state.shell.is_capture_overlay_visible(), Instant::now());
+                    if open_overlay && state.shell.is_connected() {
+                        let args_json = serde_json::json!({
+                            "mode": CaptureOverlayMode::Screenshot.as_str()
+                        })
+                        .to_string();
+                        state.shell.send_capture_command("overlay", &args_json);
+                    }
+                    state.needs_redraw = true;
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "failed to snapshot frozen screenshot frame; falling back to live overlay"
+                    );
+                    self.clear_freeze_immediately();
+                    scene.clear_frozen_frames();
+                    if open_overlay_on_fallback && state.shell.is_connected() {
+                        let args_json = serde_json::json!({
+                            "mode": CaptureOverlayMode::Screenshot.as_str()
+                        })
+                        .to_string();
+                        state.shell.send_capture_command("overlay", &args_json);
+                    }
+                }
+            }
         }
 
         let out_size = state.core.output_size();
@@ -1028,26 +1235,44 @@ impl CaptureManager {
         let out_h = u32::try_from(out_size.height.max(1)).unwrap_or(1);
         let output_dims = (out_w, out_h);
 
-        // 1. Drain pending instant screenshots synchronously via `read_region_sync`.
+        // 1. Drain pending instant screenshots synchronously via frozen snapshot (when active for
+        //    Region/FullScreen) or live `read_region_sync`.
         if process_primary_work {
             let screenshots = std::mem::take(&mut self.pending_screenshots);
             for req in screenshots {
                 let crop = clamp_region_to_crop(req.region, out_w, out_h);
-                let opts = StageBRenderOptions {
-                    include_cursor: req.include_cursor,
-                    exclude_capture_ui: true,
-                    only_window: req.only_window,
-                    target_source_key: None,
+                let frozen_res = if req.only_window.is_none() && self.is_frozen() {
+                    scene.read_frozen_screenshot_sync(
+                        state,
+                        panel_host,
+                        crop,
+                        output_dims,
+                        req.include_cursor,
+                    )
+                } else {
+                    None
                 };
-                match scene.capture_region_sync_for_state(
-                    state,
-                    panel_host,
-                    rendered_output,
-                    output_dims,
-                    crop,
-                    opts,
-                    include_software_cursor,
-                ) {
+                let capture_res = match frozen_res {
+                    Some(res) => res,
+                    None => {
+                        let opts = StageBRenderOptions {
+                            include_cursor: req.include_cursor,
+                            exclude_capture_ui: true,
+                            only_window: req.only_window,
+                            target_source_key: None,
+                        };
+                        scene.capture_region_sync_for_state(
+                            state,
+                            panel_host,
+                            rendered_output,
+                            output_dims,
+                            crop,
+                            opts,
+                            include_software_cursor,
+                        )
+                    }
+                };
+                match capture_res {
                     Ok(result) => {
                         spawn_png_encoder_worker(
                             result.rgba,
@@ -1063,6 +1288,17 @@ impl CaptureManager {
                             message: format!("wgpu screenshot capture failed: {err}"),
                         });
                     }
+                }
+            }
+
+            if self.should_release_frozen_textures(
+                state.shell.is_capture_overlay_visible(),
+                state.shell.is_connected(),
+                Instant::now(),
+            ) {
+                self.clear_freeze_immediately();
+                if scene.clear_frozen_frames() {
+                    state.needs_redraw = true;
                 }
             }
         }
