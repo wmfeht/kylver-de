@@ -2457,6 +2457,27 @@ impl KylverState {
                 let ws = self.core.active_workspace();
                 self.sync_workspace_size_hints_into_core(ws, None);
             }
+            Action::ToggleFloating { id } => {
+                if self
+                    .core
+                    .window(*id)
+                    .is_some_and(|w| !w.stashed && !w.floating)
+                {
+                    let hints = self.compute_window_size_hints(*id, Some(true));
+                    let _ = self.core.set_window_size_hints(*id, hints);
+                }
+            }
+            Action::ToggleFocusedFloating => {
+                if let Some(id) = self.core.focused_window()
+                    && self
+                        .core
+                        .window(id)
+                        .is_some_and(|w| !w.stashed && !w.floating)
+                {
+                    let hints = self.compute_window_size_hints(id, Some(true));
+                    let _ = self.core.set_window_size_hints(id, hints);
+                }
+            }
             _ => {}
         }
         let prev_workspace_layouts =
@@ -2479,10 +2500,32 @@ impl KylverState {
                 _ => None,
             })
             .flatten();
-        let clear_anchor_for = match action {
-            Action::BeginMove { window, .. } => Some(window),
-            Action::SetFullscreen { id, .. } | Action::SetMaximized { id, .. } => Some(id),
-            _ => None,
+        enum ClearResizeAnchor {
+            None,
+            Window(WindowId),
+            Workspace(u32),
+            All,
+        }
+        let clear_anchor = match &action {
+            Action::BeginMove { window, .. } => ClearResizeAnchor::Window(*window),
+            Action::SetFullscreen { id, .. }
+            | Action::SetMaximized { id, .. }
+            | Action::ToggleFloating { id }
+            | Action::SetFloatingRect { id, .. }
+            | Action::StashWindow(id) => ClearResizeAnchor::Window(*id),
+            Action::ToggleFullscreen
+            | Action::ToggleMaximize
+            | Action::ToggleFocusedFloating
+            | Action::ResizeFocused { .. }
+            | Action::StashFocused => self
+                .core
+                .focused_window()
+                .map_or(ClearResizeAnchor::None, ClearResizeAnchor::Window),
+            Action::SetWorkspaceLayout(_) | Action::CycleWorkspaceLayout => {
+                ClearResizeAnchor::Workspace(self.core.active_workspace())
+            }
+            Action::SetWorkspaceLayouts(_) => ClearResizeAnchor::All,
+            _ => ClearResizeAnchor::None,
         };
         let removed_window_id = match action {
             Action::WindowRemoved { id } => Some(id),
@@ -2499,8 +2542,18 @@ impl KylverState {
             self.persist_workspace_layouts();
         }
         self.execute_effects(effects);
-        if let Some(win_id) = clear_anchor_for {
-            self.pending_resize_anchors.remove(&win_id);
+        match clear_anchor {
+            ClearResizeAnchor::None => {}
+            ClearResizeAnchor::Window(win_id) => {
+                self.pending_resize_anchors.remove(&win_id);
+            }
+            ClearResizeAnchor::Workspace(ws) => {
+                self.pending_resize_anchors
+                    .retain(|wid, _| self.core.window(*wid).is_some_and(|w| w.workspace != ws));
+            }
+            ClearResizeAnchor::All => {
+                self.pending_resize_anchors.clear();
+            }
         }
         if let Some((win_id, anchor)) = ending_resize_grab {
             if anchor.is_anchored()
@@ -14009,6 +14062,12 @@ fn surface_local_logical_size(
                 | wl_output::Transform::Flipped90
                 | wl_output::Transform::Flipped270
         );
+        let cached_buf_size = || {
+            states
+                .data_map
+                .get::<CachedSurfaceBufferSize>()
+                .and_then(|c| c.logical_buffer_size.lock().ok().and_then(|g| *g))
+        };
         match attrs.buffer.as_ref() {
             Some(BufferAssignment::NewBuffer(buf)) => {
                 let sz = if buf.is_alive() {
@@ -14022,15 +14081,13 @@ fn surface_local_logical_size(
                     })
                 } else {
                     None
-                };
+                }
+                .or_else(cached_buf_size);
                 (true, sz)
             }
             Some(BufferAssignment::Removed) => (false, None),
             None => {
-                let cached = states
-                    .data_map
-                    .get::<CachedSurfaceBufferSize>()
-                    .and_then(|c| c.logical_buffer_size.lock().ok().and_then(|g| *g));
+                let cached = cached_buf_size();
                 (cached.is_some(), cached)
             }
         }

@@ -3577,14 +3577,10 @@ fn xdg_window_geometry_clamps_to_surface_tree_bounds_preserving_csd_and_subsurfa
         );
 
         if !float_before_commit {
+            // Toggling floating AFTER commit must immediately pre-sync floating SSD insets and
+            // frame/configure at the clamped 300x200 content size without requiring a second
+            // client buffer commit.
             state.dispatch(Action::ToggleFloating { id: win_id });
-            pump_desktop(
-                &mut display,
-                &mut state,
-                &mut [(&conn, &mut queue, &mut client)],
-            );
-            // Re-commit in response to floating configure.
-            let _buf2 = attach_solid_shm(&shm, &qh, &surf, 300, 200);
             pump_desktop(
                 &mut display,
                 &mut state,
@@ -3696,9 +3692,9 @@ fn xdg_window_geometry_clamps_to_surface_tree_bounds_preserving_csd_and_subsurfa
     let child_surf = comp.create_surface(&qh, ());
     let child_sub = subcomp.get_subsurface(&child_surf, &sub_root, &qh, ());
     child_sub.set_position(0, -30);
-    let _child_buf = attach_solid_shm(&shm, &qh, &child_surf, 300, 30);
+    let child_buf = attach_solid_shm(&shm, &qh, &child_surf, 300, 30);
     sub_xdg.set_window_geometry(0, -50, 300, 250);
-    let _root_buf = attach_solid_shm(&shm, &qh, &sub_root, 300, 200);
+    let root_buf = attach_solid_shm(&shm, &qh, &sub_root, 300, 200);
     pump_desktop(
         &mut display,
         &mut state,
@@ -3721,7 +3717,38 @@ fn xdg_window_geometry_clamps_to_surface_tree_bounds_preserving_csd_and_subsurfa
         state.core.window(sub_id).expect("sub win").committed_size,
         Size::new(300, 230)
     );
-    let _ = (csd_tl, sub_tl, child_sub);
+
+    // Destroying already-committed `wl_buffer` objects under `track_renderer_buffers == false`
+    // must keep both the root surface and subsurface mapped via `CachedSurfaceBufferSize`.
+    child_buf.2.destroy();
+    root_buf.2.destroy();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let sub_geo_after_destroy =
+        effective_window_geometry(&sub_wl, None).expect("effective geo after wl_buffer.destroy");
+    assert_eq!(
+        (
+            sub_geo_after_destroy.loc.x,
+            sub_geo_after_destroy.loc.y,
+            sub_geo_after_destroy.size.w,
+            sub_geo_after_destroy.size.h
+        ),
+        (0, -30, 300, 230),
+        "destroying committed wl_buffers in headless mode must not drop mapped surface bounds"
+    );
+    assert_eq!(window_geometry_offset(&sub_wl), (0, -30).into());
+    let _ = (
+        csd_tl,
+        sub_tl,
+        child_sub,
+        child_buf.0,
+        child_buf.1,
+        root_buf.0,
+        root_buf.1,
+    );
 }
 
 /// Regression test for issue #138: floating Wayland windows (both in `kylver.floating` and
@@ -4187,6 +4214,108 @@ fn floating_top_and_left_resize_anchors_stale_content_to_fixed_edges_until_commi
         assert_eq!(
             state.resize_anchor_offset_for_window(win_id, mid_content),
             (0.0, 0.0)
+        );
+        let _ = tl;
+    }
+
+    // Verify that a post-EndGrab pending TOP_LEFT anchor is cleared immediately across ALL
+    // transitions out of floating resize (toggle fullscreen/maximize/floating, keyboard resize,
+    // explicit SetFloatingRect, stash, and workspace layout switches).
+    type AnchorTransition = (&'static str, fn(&mut KylverState, kylver_core::WindowId));
+    let transition_cases: &[AnchorTransition] = &[
+        ("ToggleMaximize", |s, _| s.dispatch(Action::ToggleMaximize)),
+        ("ToggleFullscreen", |s, _| {
+            s.dispatch(Action::ToggleFullscreen);
+        }),
+        ("ToggleFloating", |s, id| {
+            s.dispatch(Action::ToggleFloating { id });
+        }),
+        ("ToggleFocusedFloating", |s, _| {
+            s.dispatch(Action::ToggleFocusedFloating);
+        }),
+        ("ResizeFocused", |s, _| {
+            s.dispatch(Action::ResizeFocused { dx: 40.0, dy: 20.0 });
+        }),
+        ("SetFloatingRect", |s, id| {
+            s.dispatch(Action::SetFloatingRect {
+                id,
+                rect: Rect::new(100.0, 100.0, 600.0, 400.0),
+            });
+        }),
+        ("StashFocused", |s, _| s.dispatch(Action::StashFocused)),
+        ("StashWindow", |s, id| s.dispatch(Action::StashWindow(id))),
+        ("SetWorkspaceLayout", |s, _| {
+            s.dispatch(Action::SetWorkspaceLayout("kylver.dwindle".to_owned()));
+        }),
+        ("CycleWorkspaceLayout", |s, _| {
+            s.dispatch(Action::CycleWorkspaceLayout);
+        }),
+    ];
+
+    for (label, transition) in transition_cases {
+        let (mut display, mut state, conn, mut queue, mut client) =
+            setup_inproc_client(Size::new(1600, 900));
+        state.dispatch(Action::SetWorkspaceLayout("kylver.floating".to_owned()));
+        let qh = queue.handle();
+        let comp = client.compositor.clone().expect("wl_compositor");
+        let shm = client.shm.clone().expect("wl_shm");
+        let wm = client.wm_base.clone().expect("xdg_wm_base");
+
+        let surf = comp.create_surface(&qh, ());
+        let xdg = wm.get_xdg_surface(&surf, &qh, ());
+        let tl = xdg.get_toplevel(&qh, ());
+        tl.set_title(format!("clear-anchor-{label}"));
+        surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let win_id = find_window_by_title(&state, &format!("clear-anchor-{label}"));
+        let tl_obj = Proxy::id(&tl);
+        let init_cfg = *client
+            .configure_sizes_by_toplevel
+            .get(&tl_obj)
+            .and_then(|v| v.last())
+            .expect("initial configure");
+        let _init_buf = attach_solid_shm(&shm, &qh, &surf, init_cfg.0, init_cfg.1);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+
+        let start_frame = state.core.window(win_id).expect("start").desired_pose.rect;
+        client.defer_ack = true;
+        let start_ptr = (start_frame.x + 2.0, start_frame.y + 2.0);
+        state.dispatch(Action::BeginResize {
+            window: win_id,
+            pointer: start_ptr,
+            edges: Some(ResizeEdges::TOP_LEFT),
+        });
+        state.dispatch(Action::UpdateGrab {
+            pointer: (start_ptr.0 - 120.0, start_ptr.1 - 80.0),
+        });
+        state.dispatch(Action::EndGrab);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(
+            state.content_resize_anchor(win_id),
+            ContentResizeAnchor {
+                anchor_right: true,
+                anchor_bottom: true,
+            },
+            "{label}: expected retained TOP_LEFT anchor before transition"
+        );
+
+        transition(&mut state, win_id);
+        assert_eq!(
+            state.content_resize_anchor(win_id),
+            ContentResizeAnchor::default(),
+            "{label}: transition must clear stale pending resize anchor"
         );
         let _ = tl;
     }
