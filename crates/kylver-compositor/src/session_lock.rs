@@ -1273,7 +1273,7 @@ impl KylverState {
 
         // Reset cursor image so a pre-lock background client's custom cursor bitmap or hidden
         // cursor never persists onto the lock screen.
-        self.cursor_status = CursorImageStatus::default_named();
+        self.set_cursor_status(CursorImageStatus::default_named());
 
         set_data_device_focus(&self.display_handle, &self.seat, None);
         set_primary_focus(&self.display_handle, &self.seat, None);
