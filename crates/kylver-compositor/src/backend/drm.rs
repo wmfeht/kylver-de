@@ -3782,7 +3782,9 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
             let mut schedule_decisions: Vec<RenderScheduleDecision> =
                 Vec::with_capacity(rt.outputs.len());
 
-            for slot in rt.outputs.values() {
+            let async_flip_caps = rt.async_flip_caps;
+            let state_ref = &rt.state;
+            for slot in rt.outputs.values_mut() {
                 if !slot.is_active() {
                     continue;
                 }
@@ -3792,8 +3794,13 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                 }
                 let slot_panel_work = shell_has_commits
                     && (!slot.last_frame_direct_scanout || !slot.active_overlay_planes.is_empty());
-                let slot_work =
-                    slot.needs_redraw || slot.first_frame || global_scene_work || slot_panel_work;
+                let slot_work = slot.needs_redraw
+                    || slot.first_frame
+                    || global_scene_work
+                    || slot_panel_work
+                    || state_ref
+                        .session_lock
+                        .is_output_pending_locked(slot.output_id);
                 if slot_work {
                     any_render_work = true;
                     if !slot.vblank_pending {
@@ -3805,9 +3812,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                                 Some(next_busy_retry.map_or(remaining, |prev| prev.min(remaining)));
                         } else {
                             let frame_interval = slot_frame_interval(slot);
-                            let bypass =
-                                slot_bypass_late_latch(&rt.state, slot, rt.async_flip_caps);
-                            schedule_decisions.push(slot.scheduler.plan_render(
+                            let bypass = slot_bypass_late_latch(state_ref, slot, async_flip_caps);
+                            schedule_decisions.push(slot.scheduler.plan_render_tracked(
                                 loop_now,
                                 frame_interval,
                                 sched_cfg,
@@ -3815,6 +3821,8 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                             ));
                         }
                     }
+                } else {
+                    slot.scheduler.clear_deferred_target();
                 }
             }
 
@@ -4053,8 +4061,10 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
                     .values()
                     .any(|s| s.is_active() && !s.vblank_pending);
                 if any_slot_not_pending {
+                    let was_animating = animating;
                     animating = rt.state.tick_animations();
-                    if rt.state.take_needs_redraw() {
+                    let state_needs_redraw = rt.state.take_needs_redraw();
+                    if state_needs_redraw || (was_animating && !animating) {
                         rt.mark_all_enabled_outputs_dirty();
                     }
                     let deco_updated = rt.scene.sync_window_decorations(

@@ -405,6 +405,7 @@ pub struct OutputFrameScheduler {
     has_render_sample: bool,
     consecutive_clean_vblanks: u32,
     missed_vblanks: u64,
+    deferred_target_vblank: Option<Instant>,
     pending_submission: Option<PendingSubmission>,
 }
 
@@ -428,6 +429,7 @@ impl OutputFrameScheduler {
             has_render_sample: false,
             consecutive_clean_vblanks: 0,
             missed_vblanks: 0,
+            deferred_target_vblank: None,
             pending_submission: None,
         }
     }
@@ -456,11 +458,17 @@ impl OutputFrameScheduler {
         self.missed_vblanks
     }
 
+    /// Clears any recorded deferred target VBlank (e.g. when an output has no pending render work).
+    pub fn clear_deferred_target(&mut self) {
+        self.deferred_target_vblank = None;
+    }
+
     /// Clears the VBlank phase anchor and any pending submission metadata (called after modeset,
     /// DPMS off/on, VT pause/resume, output disable/enable, or `GPU_LOST` recovery so the next
     /// frame submits immediately and re-anchors cleanly).
     pub fn reset_vblank_phase(&mut self) {
         self.last_vblank_at = None;
+        self.deferred_target_vblank = None;
         self.pending_submission = None;
     }
 
@@ -531,6 +539,40 @@ impl OutputFrameScheduler {
     }
 
     /// Evaluates whether an output with pending redraw work should render immediately or defer
+    /// until `next_vblank - render_margin`, recording the deferred target VBlank whenever
+    /// [`RenderScheduleDecision::WaitUntil`] is returned so subsequent wakeup jitter past
+    /// `target_render_at` is still recognized as a late-latched frame in
+    /// [`Self::record_frame_submitted`].
+    #[must_use]
+    pub fn plan_render_tracked(
+        &mut self,
+        now: Instant,
+        frame_interval: Duration,
+        config: FrameSchedulingConfig,
+        bypass_late_latch: bool,
+    ) -> RenderScheduleDecision {
+        if config.frame_scheduling == FrameSchedulingMode::Immediate
+            || bypass_late_latch
+            || frame_interval.is_zero()
+        {
+            return RenderScheduleDecision::Immediate;
+        }
+        let Some(next_vblank) = self.predict_next_vblank(now, frame_interval) else {
+            return RenderScheduleDecision::Immediate;
+        };
+        let margin = self.effective_margin(frame_interval, config);
+        let Some(target_render_at) = next_vblank.checked_sub(margin) else {
+            return RenderScheduleDecision::Immediate;
+        };
+        if now >= target_render_at {
+            RenderScheduleDecision::Immediate
+        } else {
+            self.deferred_target_vblank = Some(next_vblank);
+            RenderScheduleDecision::WaitUntil(target_render_at)
+        }
+    }
+
+    /// Evaluates whether an output with pending redraw work should render immediately or defer
     /// until `next_vblank - render_margin`.
     #[must_use]
     pub fn plan_render(
@@ -561,8 +603,16 @@ impl OutputFrameScheduler {
     }
 
     /// Records a submitted KMS frame, updating the rolling render-time EMA, bumping headroom
-    /// immediately on CPU deadline overrun, and storing the expected VBlank target for subsequent
-    /// missed-VBlank detection in [`Self::on_vblank`].
+    /// immediately on CPU deadline overrun in [`FrameSchedulingMode::Adaptive`], and storing the
+    /// expected VBlank target for subsequent missed-VBlank detection in [`Self::on_vblank`].
+    ///
+    /// To prevent false positive-feedback headroom ratcheting when an idle output receives a fresh
+    /// late commit inside `(target_render_at, next_vblank)` (or while running in
+    /// [`FrameSchedulingMode::Immediate`]), `expected_vblank` is only armed when:
+    /// - `config.frame_scheduling == FrameSchedulingMode::Adaptive` and `!non_vsync_or_vrr`, AND
+    /// - either the scheduler previously deferred a render targeting that VBlank (catching timer
+    ///   wakeup jitter past `target_render_at`), OR `next_vblank - render_started_at` was at least
+    ///   the active `effective_margin`.
     ///
     /// When `was_direct_scanout` is `true`, downward EMA updates are skipped so near-zero-CPU
     /// direct-scanout frames do not deflate the composited render margin when returning to
@@ -576,6 +626,9 @@ impl OutputFrameScheduler {
         non_vsync_or_vrr: bool,
         was_direct_scanout: bool,
     ) {
+        let pre_submit_margin = self.effective_margin(frame_interval, config);
+        let deferred_vblank = self.deferred_target_vblank.take();
+
         let render_dur = submitted_at.saturating_duration_since(render_started_at);
         let raw_sample_us = (render_dur.as_nanos() as f64) / 1_000.0;
         let capped_sample_us = raw_sample_us.min(f64::from(MAX_RENDER_MARGIN_US) * 4.0);
@@ -602,27 +655,50 @@ impl OutputFrameScheduler {
                 .clamp(0.0, f64::from(MAX_RENDER_MARGIN_US));
         }
 
-        // If observed CPU render+submit time alone exceeded the estimated margin, bump headroom
-        // immediately so the next frame starts earlier.
-        let prev_margin_us = self.estimated_margin_us(FrameSchedulingConfig {
-            frame_scheduling: config.frame_scheduling,
-            render_margin_us: None,
-        });
-        if raw_sample_us > f64::from(prev_margin_us) {
-            self.ema_render_us = self
-                .ema_render_us
-                .max(raw_sample_us.min(f64::from(MAX_RENDER_MARGIN_US)));
-            self.safety_headroom_us = self
-                .safety_headroom_us
-                .saturating_add(MISSED_VBLANK_HEADROOM_BUMP_US)
-                .min(MAX_RENDER_MARGIN_US);
-            self.consecutive_clean_vblanks = 0;
+        // If observed CPU render+submit time alone exceeded the estimated margin while adaptive
+        // late-latching is active, bump headroom immediately so the next frame starts earlier.
+        if config.frame_scheduling == FrameSchedulingMode::Adaptive {
+            let prev_margin_us = self.estimated_margin_us(FrameSchedulingConfig {
+                frame_scheduling: config.frame_scheduling,
+                render_margin_us: None,
+            });
+            if raw_sample_us > f64::from(prev_margin_us) {
+                self.ema_render_us = self
+                    .ema_render_us
+                    .max(raw_sample_us.min(f64::from(MAX_RENDER_MARGIN_US)));
+                self.safety_headroom_us = self
+                    .safety_headroom_us
+                    .saturating_add(MISSED_VBLANK_HEADROOM_BUMP_US)
+                    .min(MAX_RENDER_MARGIN_US);
+                self.consecutive_clean_vblanks = 0;
+            }
         }
 
-        let expected_vblank = if non_vsync_or_vrr || frame_interval.is_zero() {
+        let expected_vblank = if config.frame_scheduling != FrameSchedulingMode::Adaptive
+            || non_vsync_or_vrr
+            || frame_interval.is_zero()
+        {
             None
-        } else {
+        } else if let Some(dv) = deferred_vblank
+            && dv <= render_started_at
+            && render_started_at.saturating_duration_since(dv) < frame_interval
+        {
+            // Deferred timer overshot the target VBlank itself due to wakeup/scheduler stall:
+            // preserve `dv` so `on_vblank` records the missed VBlank and widens headroom.
+            Some(dv)
+        } else if let Some(next_vblank) =
             self.predict_next_vblank(render_started_at, frame_interval)
+        {
+            let was_deferred_for_vblank = deferred_vblank == Some(next_vblank);
+            let started_with_full_margin =
+                next_vblank.saturating_duration_since(render_started_at) >= pre_submit_margin;
+            if was_deferred_for_vblank || started_with_full_margin {
+                Some(next_vblank)
+            } else {
+                None
+            }
+        } else {
+            None
         };
         self.pending_submission = Some(PendingSubmission {
             expected_vblank,
@@ -637,6 +713,7 @@ impl OutputFrameScheduler {
     /// is bumped immediately to prevent recurring frame drops.
     pub fn on_vblank(&mut self, vblank_at: Instant, frame_interval: Duration) -> bool {
         let mut missed = false;
+        self.deferred_target_vblank = None;
         if let Some(pending) = self.pending_submission.take()
             && !pending.non_vsync_or_vrr
             && !frame_interval.is_zero()
@@ -1287,6 +1364,146 @@ render_margin_us = 99999
                 frame_scheduling: FrameSchedulingMode::Adaptive,
                 render_margin_us: Some(MIN_RENDER_MARGIN_US),
             }
+        );
+    }
+
+    #[test]
+    fn late_arriving_non_deferred_commits_and_immediate_mode_do_not_ratchet_headroom() {
+        let t0 = Instant::now();
+        let interval_144 = mode_frame_interval(144_000); // ~6944 us
+        let adaptive_cfg = FrameSchedulingConfig::default();
+        let mut sched = OutputFrameScheduler::new();
+        sched.on_vblank(t0, interval_144);
+
+        let initial_headroom = sched.safety_headroom_us();
+
+        // Repeatedly simulate an idle output receiving a fresh late commit inside
+        // `(target_render_at, next_vblank)` (only 400 us before VBlank, < 1500 us margin).
+        // `plan_render_tracked` returns Immediate without deferring, KMS flips on the following
+        // VBlank, and safety headroom must NOT ratchet upward!
+        let mut anchor = t0;
+        for _ in 0..20 {
+            let next_vblank = anchor + interval_144;
+            let late_arrival = next_vblank - Duration::from_micros(400);
+            assert_eq!(
+                sched.plan_render_tracked(late_arrival, interval_144, adaptive_cfg, false),
+                RenderScheduleDecision::Immediate
+            );
+            sched.record_frame_submitted(
+                late_arrival,
+                late_arrival + Duration::from_micros(300),
+                interval_144,
+                adaptive_cfg,
+                false,
+                false,
+            );
+            let presented_vblank = anchor + interval_144 * 2;
+            assert!(
+                !sched.on_vblank(presented_vblank, interval_144),
+                "non-deferred late commit must not count as a missed VBlank"
+            );
+            anchor = presented_vblank;
+        }
+        assert_eq!(sched.missed_vblanks(), 0);
+        assert_eq!(sched.safety_headroom_us(), initial_headroom);
+
+        // Immediate mode must likewise never bump headroom or count missed VBlanks.
+        let imm_cfg = FrameSchedulingConfig {
+            frame_scheduling: FrameSchedulingMode::Immediate,
+            render_margin_us: None,
+        };
+        let imm_start = anchor + Duration::from_millis(2);
+        assert_eq!(
+            sched.plan_render_tracked(imm_start, interval_144, imm_cfg, false),
+            RenderScheduleDecision::Immediate
+        );
+        sched.record_frame_submitted(
+            imm_start,
+            imm_start + Duration::from_micros(2_500),
+            interval_144,
+            imm_cfg,
+            false,
+            false,
+        );
+        assert!(!sched.on_vblank(anchor + interval_144 * 2, interval_144));
+        assert_eq!(sched.missed_vblanks(), 0);
+        assert_eq!(sched.safety_headroom_us(), initial_headroom);
+    }
+
+    #[test]
+    fn deferred_frames_catching_wakeup_jitter_past_target_or_vblank_still_bump_headroom() {
+        let t0 = Instant::now();
+        let interval_144 = mode_frame_interval(144_000);
+        let cfg = FrameSchedulingConfig::default();
+        let mut sched = OutputFrameScheduler::new();
+        sched.on_vblank(t0, interval_144);
+
+        let initial_headroom = sched.safety_headroom_us();
+        let next_vblank = t0 + interval_144;
+        let expected_target = next_vblank - sched.effective_margin(interval_144, cfg);
+
+        // Case 1: Deferred early in period, then timer wakes with +400 us jitter past
+        // `target_render_at` (inside `(target_render_at, next_vblank)`), and frame misses
+        // `next_vblank`. Must STILL detect the miss and bump headroom!
+        assert_eq!(
+            sched.plan_render_tracked(t0 + Duration::from_millis(1), interval_144, cfg, false),
+            RenderScheduleDecision::WaitUntil(expected_target)
+        );
+        let jittered_start = expected_target + Duration::from_micros(400);
+        assert_eq!(
+            sched.plan_render_tracked(jittered_start, interval_144, cfg, false),
+            RenderScheduleDecision::Immediate
+        );
+        sched.record_frame_submitted(
+            jittered_start,
+            jittered_start + Duration::from_micros(300),
+            interval_144,
+            cfg,
+            false,
+            false,
+        );
+        let missed_vblank_1 = t0 + interval_144 * 2;
+        assert!(
+            sched.on_vblank(missed_vblank_1, interval_144),
+            "deferred frame with wakeup jitter past target_render_at must detect missed VBlank"
+        );
+        assert_eq!(sched.missed_vblanks(), 1);
+        assert_eq!(
+            sched.safety_headroom_us(),
+            initial_headroom + MISSED_VBLANK_HEADROOM_BUMP_US
+        );
+
+        // Case 2: Deferred early in period, then severe scheduler stall delays wakeup slightly
+        // past `next_vblank` itself (`dv <= render_started_at`). Must ALSO detect the miss!
+        let next_vblank_2 = missed_vblank_1 + interval_144;
+        let expected_target_2 = next_vblank_2 - sched.effective_margin(interval_144, cfg);
+        assert_eq!(
+            sched.plan_render_tracked(
+                missed_vblank_1 + Duration::from_millis(1),
+                interval_144,
+                cfg,
+                false
+            ),
+            RenderScheduleDecision::WaitUntil(expected_target_2)
+        );
+        let stalled_start = next_vblank_2 + Duration::from_micros(250);
+        sched.record_frame_submitted(
+            stalled_start,
+            stalled_start + Duration::from_micros(200),
+            interval_144,
+            cfg,
+            false,
+            false,
+        );
+        let missed_vblank_2 = missed_vblank_1 + interval_144 * 2;
+        assert!(
+            sched.on_vblank(missed_vblank_2, interval_144),
+            "deferred frame that overshot target VBlank due to wakeup stall must detect miss"
+        );
+        assert_eq!(sched.missed_vblanks(), 2);
+        assert_eq!(
+            sched.safety_headroom_us(),
+            initial_headroom + MISSED_VBLANK_HEADROOM_BUMP_US * 2
         );
     }
 }
