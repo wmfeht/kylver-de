@@ -60,12 +60,11 @@ use smithay::{
             utils::{on_commit_buffer_handler, with_renderer_surface_state},
         },
     },
-    delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_data_device,
-    delegate_dmabuf, delegate_drm_syncobj, delegate_foreign_toplevel_list,
-    delegate_fractional_scale, delegate_idle_inhibit, delegate_output,
-    delegate_pointer_constraints, delegate_pointer_gestures, delegate_presentation,
-    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
-    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
+    delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_dmabuf,
+    delegate_drm_syncobj, delegate_foreign_toplevel_list, delegate_fractional_scale,
+    delegate_idle_inhibit, delegate_output, delegate_pointer_constraints,
+    delegate_pointer_gestures, delegate_presentation, delegate_relative_pointer, delegate_seat,
+    delegate_shm, delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
     delegate_xdg_decoration, delegate_xdg_dialog, delegate_xdg_shell, delegate_xdg_system_bell,
     delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
     desktop::{
@@ -10797,8 +10796,8 @@ delegate_xdg_dialog!(KylverState);
 delegate_xdg_system_bell!(KylverState);
 delegate_foreign_toplevel_list!(KylverState);
 delegate_seat!(KylverState);
-delegate_data_device!(KylverState);
-delegate_primary_selection!(KylverState);
+// `wl_data_device` and `zwp_primary_selection_v1` are delegated in `crate::data_control` so
+// `WlDataDevice` and `ZwpPrimarySelectionDeviceV1` can record exact owner & source liveness.
 delegate_viewporter!(KylverState);
 delegate_single_pixel_buffer!(KylverState);
 delegate_fractional_scale!(KylverState);

@@ -34,6 +34,10 @@ use wayland_protocols::{
         pointer_constraints::zv1::client::{
             zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
         },
+        primary_selection::zv1::client::{
+            zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
+            zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
+        },
     },
     xdg::{
         decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
@@ -124,10 +128,19 @@ struct TestClient {
     pointer_unconfine_count: usize,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keyboard_entered: bool,
+    last_keyboard_enter_serial: Option<u32>,
     keyboard_enter_keys: Vec<Vec<u32>>,
     keyboard_events: Vec<(u32, wl_keyboard::KeyState)>,
     keyboard_modifiers: Vec<(u32, u32, u32, u32)>,
     data_device: Option<wl_data_device::WlDataDevice>,
+    clipboard_selection_events: Vec<bool>,
+    clipboard_selection_offer: Option<wl_data_offer::WlDataOffer>,
+    primary_selection_manager:
+        Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
+    primary_selection_device: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+    primary_selection_events: Vec<bool>,
+    primary_selection_offer: Option<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1>,
+    primary_selection_mimes: Vec<String>,
     last_button_press_serial: Option<u32>,
     pointer_motion_count: usize,
     pointer_entered_surface: Option<ObjectId>,
@@ -310,6 +323,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
                         ),
                     );
                 }
+                "zwp_primary_selection_device_manager_v1" => {
+                    state.primary_selection_manager = Some(
+                        registry.bind::<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
                 _ => {}
             }
         }
@@ -415,6 +438,7 @@ wayland_client::delegate_noop!(TestClient: ignore wl_output::WlOutput);
 wayland_client::delegate_noop!(TestClient: ignore wl_data_device_manager::WlDataDeviceManager);
 wayland_client::delegate_noop!(TestClient: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 wayland_client::delegate_noop!(TestClient: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
+wayland_client::delegate_noop!(TestClient: ignore zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1);
 
 impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for TestClient {
     fn event(
@@ -519,8 +543,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for TestClient {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { keys, .. } => {
+            wl_keyboard::Event::Enter { serial, keys, .. } => {
                 state.keyboard_entered = true;
+                state.last_keyboard_enter_serial = Some(serial);
                 let parsed: Vec<u32> = keys
                     .as_chunks::<4>()
                     .0
@@ -587,6 +612,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for TestClient {
             wl_data_device::Event::Drop => {
                 state.dnd_dropped = true;
             }
+            wl_data_device::Event::Selection { id } => {
+                state.clipboard_selection_events.push(id.is_some());
+                state.clipboard_selection_offer = id;
+            }
             _ => {}
         }
     }
@@ -634,6 +663,76 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for TestClient {
                 state.dnd_finished = true;
             }
             wl_data_source::Event::Cancelled => {
+                state.dnd_cancelled = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+        event: zwp_primary_selection_device_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_device_v1::Event::DataOffer { .. } => {}
+            zwp_primary_selection_device_v1::Event::Selection { id } => {
+                state.primary_selection_events.push(id.is_some());
+                state.primary_selection_offer = id;
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(
+        TestClient,
+        zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+        [
+            zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (
+                zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
+                ()
+            ),
+        ]
+    );
+}
+
+impl Dispatch<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
+        event: zwp_primary_selection_offer_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_primary_selection_offer_v1::Event::Offer { mime_type } = event {
+            state.primary_selection_mimes.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()> for TestClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+        event: zwp_primary_selection_source_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_source_v1::Event::Send { fd, .. } => {
+                if let Some(ref payload) = state.dnd_payload_to_send {
+                    let mut file = File::from(fd);
+                    let _ = file.write_all(payload.as_bytes());
+                }
+            }
+            zwp_primary_selection_source_v1::Event::Cancelled => {
                 state.dnd_cancelled = true;
             }
             _ => {}
@@ -5840,4 +5939,559 @@ fn cursor_surface_updates_preferred_scale_and_transform_on_live_output_reconfigu
         .handle
         .stop()
         .expect("clean live reconfigure cursor shutdown");
+}
+
+#[test]
+fn clipboard_selection_cleared_when_owner_disconnects() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (conn_a, mut queue_a, mut state_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut state_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    state_a.keyboard = Some(
+        state_a
+            .seat
+            .as_ref()
+            .expect("seat A")
+            .get_keyboard(&qh_a, ()),
+    );
+    state_a.data_device = Some(
+        state_a
+            .data_device_manager
+            .as_ref()
+            .expect("ddm A")
+            .get_data_device(state_a.seat.as_ref().expect("seat A"), &qh_a, ()),
+    );
+    state_b.keyboard = Some(
+        state_b
+            .seat
+            .as_ref()
+            .expect("seat B")
+            .get_keyboard(&qh_b, ()),
+    );
+    state_b.data_device = Some(
+        state_b
+            .data_device_manager
+            .as_ref()
+            .expect("ddm B")
+            .get_data_device(state_b.seat.as_ref().expect("seat B"), &qh_b, ()),
+    );
+
+    // 1. Client A maps a window, takes keyboard focus, and sets clipboard selection.
+    let win_a = ManagedTestWindow::create(1, &mut state_a, &qh_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut state_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_a = state_a.last_keyboard_enter_serial.expect("serial A");
+
+    let source_a = state_a
+        .data_device_manager
+        .as_ref()
+        .expect("ddm A")
+        .create_data_source(&qh_a, ());
+    source_a.offer("text/plain".to_owned());
+    state_a
+        .data_device
+        .as_ref()
+        .expect("dd A")
+        .set_selection(Some(&source_a), serial_a);
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A set_selection");
+
+    // 2. Client B maps a window, takes focus, and receives the selection offer.
+    let win_b = ManagedTestWindow::create(2, &mut state_b, &qh_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut state_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.clipboard_selection_events.last() == Some(&true)
+    });
+    assert!(state_b.clipboard_selection_offer.is_some());
+
+    // 3. Client A disconnects abruptly (socket shut down & resources dropped).
+    drop(source_a);
+    drop(win_a);
+    drop(queue_a);
+    drop(state_a);
+    drop(conn_a);
+
+    // 4. Client B must promptly receive wl_data_device.selection(None).
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.clipboard_selection_events.last() == Some(&false)
+    });
+    assert!(
+        state_b.clipboard_selection_offer.is_none(),
+        "Client B must receive wl_data_device.selection(None) when owner disconnects; events={:?}",
+        state_b.clipboard_selection_events
+    );
+
+    win_b.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn clipboard_selection_cleared_when_live_owner_destroys_data_source() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (_conn_a, mut queue_a, mut state_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut state_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    // Even when Client A answers eager snapshot sends with a non-empty payload,
+    // explicitly destroying wl_data_source while still connected must clear the selection
+    // rather than leaving a dead offer or resurrecting a destroyed source.
+    state_a.dnd_payload_to_send = Some("live-client-copied".to_owned());
+    state_a.keyboard = Some(
+        state_a
+            .seat
+            .as_ref()
+            .expect("seat A")
+            .get_keyboard(&qh_a, ()),
+    );
+    state_a.data_device = Some(
+        state_a
+            .data_device_manager
+            .as_ref()
+            .expect("ddm A")
+            .get_data_device(state_a.seat.as_ref().expect("seat A"), &qh_a, ()),
+    );
+    state_b.keyboard = Some(
+        state_b
+            .seat
+            .as_ref()
+            .expect("seat B")
+            .get_keyboard(&qh_b, ()),
+    );
+    state_b.data_device = Some(
+        state_b
+            .data_device_manager
+            .as_ref()
+            .expect("ddm B")
+            .get_data_device(state_b.seat.as_ref().expect("seat B"), &qh_b, ()),
+    );
+
+    let win_a = ManagedTestWindow::create(1, &mut state_a, &qh_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut state_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_a = state_a.last_keyboard_enter_serial.expect("serial A");
+
+    let source_a = state_a
+        .data_device_manager
+        .as_ref()
+        .expect("ddm A")
+        .create_data_source(&qh_a, ());
+    source_a.offer("text/plain".to_owned());
+    state_a
+        .data_device
+        .as_ref()
+        .expect("dd A")
+        .set_selection(Some(&source_a), serial_a);
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A set_selection");
+
+    // Pump A once more so it handles any eager snapshot `send` event.
+    std::thread::sleep(Duration::from_millis(25));
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A snapshot");
+
+    let win_b = ManagedTestWindow::create(2, &mut state_b, &qh_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut state_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.clipboard_selection_events.last() == Some(&true)
+    });
+
+    // Client A stays connected, but explicitly destroys its wl_data_source.
+    source_a.destroy();
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A destroy source");
+
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.clipboard_selection_events.last() == Some(&false)
+    });
+    assert!(
+        state_b.clipboard_selection_offer.is_none(),
+        "Client B must receive wl_data_device.selection(None) when owner destroys wl_data_source; events={:?}",
+        state_b.clipboard_selection_events
+    );
+
+    win_a.destroy();
+    win_b.destroy();
+    let _ = w1_cleanup_noop(&mut queue_a, &mut state_a);
+    let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn clipboard_selection_not_cleared_when_superseded_owner_disconnects() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (conn_a, mut queue_a, mut state_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut state_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    state_a.keyboard = Some(
+        state_a
+            .seat
+            .as_ref()
+            .expect("seat A")
+            .get_keyboard(&qh_a, ()),
+    );
+    state_a.data_device = Some(
+        state_a
+            .data_device_manager
+            .as_ref()
+            .expect("ddm A")
+            .get_data_device(state_a.seat.as_ref().expect("seat A"), &qh_a, ()),
+    );
+    state_b.keyboard = Some(
+        state_b
+            .seat
+            .as_ref()
+            .expect("seat B")
+            .get_keyboard(&qh_b, ()),
+    );
+    state_b.data_device = Some(
+        state_b
+            .data_device_manager
+            .as_ref()
+            .expect("ddm B")
+            .get_data_device(state_b.seat.as_ref().expect("seat B"), &qh_b, ()),
+    );
+
+    let win_a = ManagedTestWindow::create(1, &mut state_a, &qh_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut state_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_a = state_a.last_keyboard_enter_serial.expect("serial A");
+
+    let source_a = state_a
+        .data_device_manager
+        .as_ref()
+        .expect("ddm A")
+        .create_data_source(&qh_a, ());
+    source_a.offer("text/plain".to_owned());
+    state_a
+        .data_device
+        .as_ref()
+        .expect("dd A")
+        .set_selection(Some(&source_a), serial_a);
+    queue_a.roundtrip(&mut state_a).expect("roundtrip A");
+
+    // Client B maps, takes focus, and takes over clipboard ownership.
+    let win_b = ManagedTestWindow::create(2, &mut state_b, &qh_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut state_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_b = state_b.last_keyboard_enter_serial.expect("serial B");
+
+    let source_b = state_b
+        .data_device_manager
+        .as_ref()
+        .expect("ddm B")
+        .create_data_source(&qh_b, ());
+    source_b.offer("text/plain".to_owned());
+    state_b
+        .data_device
+        .as_ref()
+        .expect("dd B")
+        .set_selection(Some(&source_b), serial_b);
+    queue_b
+        .roundtrip(&mut state_b)
+        .expect("roundtrip B takeover");
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.clipboard_selection_events.last() == Some(&true)
+    });
+    let events_before_a_exit = state_b.clipboard_selection_events.len();
+
+    // Previous owner A disconnects.
+    drop(source_a);
+    drop(win_a);
+    drop(queue_a);
+    drop(state_a);
+    drop(conn_a);
+
+    // Wait a few event-loop ticks and verify Client B's clipboard was NOT cleared.
+    std::thread::sleep(Duration::from_millis(80));
+    queue_b
+        .roundtrip(&mut state_b)
+        .expect("roundtrip B after A exit");
+    assert_eq!(
+        state_b.clipboard_selection_events.len(),
+        events_before_a_exit,
+        "disconnecting superseded owner A must not emit selection(None) to B; events={:?}",
+        state_b.clipboard_selection_events
+    );
+    assert!(state_b.clipboard_selection_offer.is_some());
+
+    source_b.destroy();
+    win_b.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
+    harness.handle.stop().expect("clean shutdown");
+}
+
+#[test]
+fn primary_selection_cleared_on_owner_disconnect_and_source_destroy_but_not_after_takeover() {
+    let harness = TestHarness::start(Size::new(1000, 600));
+    let (conn_a, mut queue_a, mut state_a) = harness.connect();
+    let qh_a = queue_a.handle();
+    let (_conn_b, mut queue_b, mut state_b) = harness.connect();
+    let qh_b = queue_b.handle();
+
+    state_a.keyboard = Some(
+        state_a
+            .seat
+            .as_ref()
+            .expect("seat A")
+            .get_keyboard(&qh_a, ()),
+    );
+    state_a.primary_selection_device = Some(
+        state_a
+            .primary_selection_manager
+            .as_ref()
+            .expect("psm A")
+            .get_device(state_a.seat.as_ref().expect("seat A"), &qh_a, ()),
+    );
+    state_b.keyboard = Some(
+        state_b
+            .seat
+            .as_ref()
+            .expect("seat B")
+            .get_keyboard(&qh_b, ()),
+    );
+    state_b.primary_selection_device = Some(
+        state_b
+            .primary_selection_manager
+            .as_ref()
+            .expect("psm B")
+            .get_device(state_b.seat.as_ref().expect("seat B"), &qh_b, ()),
+    );
+
+    // 1. Client A maps, takes focus, sets primary selection source_a1.
+    let win_a = ManagedTestWindow::create(1, &mut state_a, &qh_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.windows.get(&1).is_some_and(|w| w.last_size.is_some())
+    });
+    win_a.ack_and_attach(&mut state_a);
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_a = state_a.last_keyboard_enter_serial.expect("serial A");
+
+    let source_a1 = state_a
+        .primary_selection_manager
+        .as_ref()
+        .expect("psm A")
+        .create_source(&qh_a, ());
+    source_a1.offer("text/plain".to_owned());
+    state_a
+        .primary_selection_device
+        .as_ref()
+        .expect("psd A")
+        .set_selection(Some(&source_a1), serial_a);
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A primary1");
+
+    // 2. Client B maps, takes focus, receives primary selection offer.
+    let win_b = ManagedTestWindow::create(2, &mut state_b, &qh_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.windows.get(&2).is_some_and(|w| w.last_size.is_some())
+    });
+    win_b.ack_and_attach(&mut state_b);
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.primary_selection_events.last() == Some(&true)
+    });
+
+    // 3. Client A explicitly destroys source_a1 while still connected -> B receives selection(None).
+    source_a1.destroy();
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A destroy primary1");
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.primary_selection_events.last() == Some(&false)
+    });
+    assert!(
+        state_b.primary_selection_offer.is_none(),
+        "Client B must receive primary selection(None) when owner destroys source; events={:?}",
+        state_b.primary_selection_events
+    );
+
+    // 4. Focus back to A via Mod+Tab, set source_a2, then focus B via Mod+Tab
+    //    and disconnect A -> B receives primary selection(None).
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Tab").expect("parse Mod+Tab"))
+        .expect("focus A via Mod+Tab");
+    pump_until(&mut queue_a, &mut state_a, Duration::from_secs(2), |s| {
+        s.keyboard_entered
+    });
+    // Drain Client B's keyboard Leave before focusing back onto B.
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        !s.keyboard_entered
+    });
+    let serial_a2 = state_a.last_keyboard_enter_serial.expect("serial A2");
+
+    let source_a2 = state_a
+        .primary_selection_manager
+        .as_ref()
+        .expect("psm A")
+        .create_source(&qh_a, ());
+    source_a2.offer("text/plain".to_owned());
+    state_a
+        .primary_selection_device
+        .as_ref()
+        .expect("psd A")
+        .set_selection(Some(&source_a2), serial_a2);
+    queue_a
+        .roundtrip(&mut state_a)
+        .expect("roundtrip A primary2");
+
+    // Focus B via Mod+Tab.
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Tab").expect("parse Mod+Tab"))
+        .expect("focus B via Mod+Tab");
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.primary_selection_events.last() == Some(&true)
+    });
+
+    // Disconnect A -> B must receive primary selection(None).
+    drop(source_a2);
+    drop(win_a);
+    drop(queue_a);
+    drop(state_a);
+    drop(conn_a);
+
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.primary_selection_events.last() == Some(&false)
+    });
+    assert!(
+        state_b.primary_selection_offer.is_none(),
+        "Client B must receive primary selection(None) when owner disconnects; events={:?}",
+        state_b.primary_selection_events
+    );
+
+    // 5. Connect Client C, C takes primary, then B takes over primary, then C disconnects ->
+    //    B's primary selection must NOT be cleared.
+    let (conn_c, mut queue_c, mut state_c) = harness.connect();
+    let qh_c = queue_c.handle();
+    state_c.keyboard = Some(
+        state_c
+            .seat
+            .as_ref()
+            .expect("seat C")
+            .get_keyboard(&qh_c, ()),
+    );
+    state_c.primary_selection_device = Some(
+        state_c
+            .primary_selection_manager
+            .as_ref()
+            .expect("psm C")
+            .get_device(state_c.seat.as_ref().expect("seat C"), &qh_c, ()),
+    );
+    let win_c = ManagedTestWindow::create(3, &mut state_c, &qh_c);
+    pump_until(&mut queue_c, &mut state_c, Duration::from_secs(2), |s| {
+        s.windows.get(&3).is_some_and(|w| w.last_size.is_some())
+    });
+    win_c.ack_and_attach(&mut state_c);
+    pump_until(&mut queue_c, &mut state_c, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_c = state_c.last_keyboard_enter_serial.expect("serial C");
+    let source_c = state_c
+        .primary_selection_manager
+        .as_ref()
+        .expect("psm C")
+        .create_source(&qh_c, ());
+    source_c.offer("text/plain".to_owned());
+    state_c
+        .primary_selection_device
+        .as_ref()
+        .expect("psd C")
+        .set_selection(Some(&source_c), serial_c);
+    queue_c
+        .roundtrip(&mut state_c)
+        .expect("roundtrip C primary");
+    // Drain Client B's keyboard Leave (from C mapping and taking focus) before focusing B.
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        !s.keyboard_entered
+    });
+
+    // Focus B via Mod+Tab (toggles focus from C back to B).
+    harness
+        .handle
+        .send_key_chord(KeyChord::parse("Mod+Tab").expect("parse Mod+Tab"))
+        .expect("focus B via Mod+Tab");
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.keyboard_entered && s.last_keyboard_enter_serial.is_some()
+    });
+    let serial_b = state_b.last_keyboard_enter_serial.expect("serial B");
+    let source_b = state_b
+        .primary_selection_manager
+        .as_ref()
+        .expect("psm B")
+        .create_source(&qh_b, ());
+    source_b.offer("text/plain".to_owned());
+    state_b
+        .primary_selection_device
+        .as_ref()
+        .expect("psd B")
+        .set_selection(Some(&source_b), serial_b);
+    queue_b
+        .roundtrip(&mut state_b)
+        .expect("roundtrip B primary takeover");
+    pump_until(&mut queue_b, &mut state_b, Duration::from_secs(2), |s| {
+        s.primary_selection_events.last() == Some(&true)
+    });
+    let primary_events_before_c_exit = state_b.primary_selection_events.len();
+
+    drop(source_c);
+    drop(win_c);
+    drop(queue_c);
+    drop(state_c);
+    drop(conn_c);
+
+    std::thread::sleep(Duration::from_millis(80));
+    queue_b
+        .roundtrip(&mut state_b)
+        .expect("roundtrip B after C exit");
+    assert_eq!(
+        state_b.primary_selection_events.len(),
+        primary_events_before_c_exit,
+        "disconnecting superseded primary owner C must not clear B's primary selection; events={:?}",
+        state_b.primary_selection_events
+    );
+    assert!(state_b.primary_selection_offer.is_some());
+
+    source_b.destroy();
+    win_b.destroy();
+    let _ = w1_cleanup_noop(&mut queue_b, &mut state_b);
+    harness.handle.stop().expect("clean shutdown");
 }
