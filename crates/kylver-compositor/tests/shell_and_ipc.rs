@@ -2064,3 +2064,261 @@ fn notification_toast_input_region_passes_pointer_through_to_windows_and_bar() {
     win_surface.destroy();
     harness.handle.stop().expect("clean shutdown");
 }
+
+#[test]
+fn luau_panel_empty_input_region_passes_clicks_and_dismiss_restores_window_and_bar_input() {
+    let harness = Harness::start(Size::new(1280, 720));
+
+    // 1. Open a normal tiled application window with pointer bound.
+    let untrusted_stream =
+        UnixStream::connect(harness.handle.socket_path()).expect("connect untrusted");
+    let untrusted_conn = Connection::from_socket(untrusted_stream).expect("untrusted conn");
+    let mut untrusted_queue = untrusted_conn.new_event_queue::<UntrustedClient>();
+    let u_qh = untrusted_queue.handle();
+    let _u_reg = untrusted_conn.display().get_registry(&u_qh, ());
+    let mut untrusted = UntrustedClient::default();
+    untrusted_queue
+        .roundtrip(&mut untrusted)
+        .expect("untrusted roundtrip");
+    untrusted.pointer = Some(
+        untrusted
+            .seat
+            .as_ref()
+            .expect("seat")
+            .get_pointer(&u_qh, ()),
+    );
+    untrusted.keyboard = Some(
+        untrusted
+            .seat
+            .as_ref()
+            .expect("seat")
+            .get_keyboard(&u_qh, ()),
+    );
+    let win_surface = untrusted
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&u_qh, ());
+    let win_xdg = untrusted
+        .wm_base
+        .as_ref()
+        .expect("wm_base")
+        .get_xdg_surface(&win_surface, &u_qh, ());
+    let win_toplevel = win_xdg.get_toplevel(&u_qh, ());
+    win_surface.commit();
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.last_configure_size.is_some() && u.keyboard_focused,
+    );
+
+    // 2. Connect trusted shell and mount top bar + fullscreen Top-layer `luau-panel` with empty
+    //    `wl_surface` input region.
+    let trusted_stream = harness
+        .handle
+        .connect_trusted_shell()
+        .expect("connect trusted shell");
+    let trusted_conn = Connection::from_socket(trusted_stream).expect("trusted conn");
+    let mut trusted_queue = trusted_conn.new_event_queue::<TrustedShellClient>();
+    let t_qh = trusted_queue.handle();
+    let _t_reg = trusted_conn.display().get_registry(&t_qh, ());
+    let mut shell = TrustedShellClient::default();
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("trusted roundtrip");
+    shell.pointer = Some(shell.seat.as_ref().expect("seat").get_pointer(&t_qh, ()));
+    let manager = shell
+        .manager
+        .as_ref()
+        .expect("kylver_shell_manager_v1")
+        .clone();
+    let compositor = shell.compositor.as_ref().expect("wl_compositor").clone();
+
+    let bar_surface = compositor.create_surface(&t_qh, ());
+    let bar_panel = manager.create_panel(
+        &bar_surface,
+        None,
+        PanelRole::Bar,
+        PanelLayer::Bar,
+        "bar:HEADLESS-1".to_owned(),
+        &t_qh,
+        210,
+    );
+    bar_panel.set_geometry(0, 0, 1280, 32);
+    bar_panel.set_exclusive_zone(Edge::Top, 32);
+    bar_panel.set_visible(1);
+
+    let popup_surface = compositor.create_surface(&t_qh, ());
+    let popup_panel = manager.create_panel(
+        &popup_surface,
+        None,
+        PanelRole::Panel,
+        PanelLayer::Top,
+        "luau-panel".to_owned(),
+        &t_qh,
+        211,
+    );
+    popup_panel.set_geometry(0, 0, 1280, 720);
+    popup_panel.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+    let empty_region = compositor.create_region(&t_qh, ());
+    popup_surface.set_input_region(Some(&empty_region));
+    popup_surface.commit();
+    empty_region.destroy();
+    // Even if `luau-panel` is momentarily visible with an empty input region, it must NOT block
+    // clicks to the underlying app window or top bar.
+    popup_panel.set_visible(1);
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("flush bar + click-through luau-panel setup");
+
+    // 3. Clicking the app window and top bar passes through the empty-input-region `luau-panel`.
+    harness
+        .handle
+        .send_pointer_motion(320.0, 320.0)
+        .expect("move over app window");
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.current_pointer_surface.as_ref() == Some(&win_surface.id()),
+    );
+    let clicks_before = untrusted.pointer_button_count;
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("press on app window");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release on app window");
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.pointer_button_count > clicks_before,
+    );
+
+    harness
+        .handle
+        .send_pointer_motion(1200.0, 16.0)
+        .expect("move over tray chevron on top bar");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.current_pointer_surface.as_ref() == Some(&bar_surface.id()),
+    );
+    shell.pointer_button_surfaces.clear();
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("click bar");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release bar");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| !s.pointer_button_surfaces.is_empty(),
+    );
+    assert_eq!(shell.pointer_button_surfaces, vec![Some(bar_surface.id())]);
+
+    // 4. Open an active tray popup on `luau-panel`: restore full-surface input region (`None`)
+    //    so clicking outside on the backdrop hits `luau-panel` and triggers dismissal.
+    popup_surface.set_input_region(None);
+    popup_surface.commit();
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("activate full-surface popup input region");
+
+    shell.pointer_button_surfaces.clear();
+    harness
+        .handle
+        .send_pointer_motion(200.0, 200.0)
+        .expect("move to popup backdrop");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.current_pointer_surface.as_ref() == Some(&popup_surface.id()),
+    );
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("click popup backdrop");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release popup backdrop");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| !s.pointer_button_surfaces.is_empty(),
+    );
+    assert_eq!(
+        shell.pointer_button_surfaces,
+        vec![Some(popup_surface.id())],
+        "backdrop click on active tray popup must reach luau-panel for dismissal"
+    );
+
+    // 5. Dismiss `luau-panel` (empty input region + set_visible(0)): pointer focus and clicks
+    //    must immediately return to the underlying app window and top bar.
+    let empty_after = compositor.create_region(&t_qh, ());
+    popup_surface.set_input_region(Some(&empty_after));
+    popup_surface.commit();
+    empty_after.destroy();
+    popup_panel.set_visible(0);
+    trusted_queue
+        .roundtrip(&mut shell)
+        .expect("dismiss luau-panel");
+
+    let clicks_after_dismiss = untrusted.pointer_button_count;
+    harness
+        .handle
+        .send_pointer_motion(205.0, 205.0)
+        .expect("move over window after popup dismiss");
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.current_pointer_surface.as_ref() == Some(&win_surface.id()),
+    );
+    harness
+        .handle
+        .send_pointer_button(0x110, true)
+        .expect("click window after popup dismiss");
+    harness
+        .handle
+        .send_pointer_button(0x110, false)
+        .expect("release window after popup dismiss");
+    pump_until(
+        &mut untrusted_queue,
+        &mut untrusted,
+        Duration::from_secs(2),
+        |u| u.pointer_button_count > clicks_after_dismiss,
+    );
+
+    harness
+        .handle
+        .send_pointer_motion(1200.0, 16.0)
+        .expect("move over top bar after popup dismiss");
+    pump_until(
+        &mut trusted_queue,
+        &mut shell,
+        Duration::from_secs(2),
+        |s| s.current_pointer_surface.as_ref() == Some(&bar_surface.id()),
+    );
+
+    popup_panel.destroy();
+    bar_panel.destroy();
+    popup_surface.destroy();
+    bar_surface.destroy();
+    win_toplevel.destroy();
+    win_xdg.destroy();
+    win_surface.destroy();
+    harness.handle.stop().expect("clean shutdown");
+}

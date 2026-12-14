@@ -4075,3 +4075,212 @@ fn kylver_tray_renders_svg_symbolic_and_pixmap_icons_in_bar_and_manage_panel() {
         );
     }
 }
+
+#[test]
+fn kylver_tray_popup_lifecycle_closes_popups_on_fallback_activation_and_item_removal() {
+    let host = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(host.clone(), Some(bundled_extensions_dir()), None);
+    let errors = mgr.discover_and_load();
+    assert!(
+        errors.is_empty(),
+        "bundled extensions failed to load: {errors:?}"
+    );
+
+    let monitor_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        width: 1920,
+        height: 1080,
+        scale: 1.0,
+        bar_position: "top".to_owned(),
+        bar_thickness: 30.0,
+        font_scale: 1.0,
+        vertical: false,
+        panel_open: false,
+        fullscreen: false,
+        reduce_motion: false,
+    };
+
+    // 1. Hovering the tray drawer on/off must emit zero popup commands.
+    host.lock_state().ui_commands.clear();
+    mgr.dispatch_action("kylver.tray", "hover_change", json!({ "hovered": true }))
+        .expect("hover true");
+    let _ = mgr
+        .render_bar("kylver.tray", &monitor_ctx)
+        .expect("render hovered tray");
+    mgr.dispatch_action("kylver.tray", "hover_change", json!({ "hovered": false }))
+        .expect("hover false");
+    assert!(
+        host.lock_state().ui_commands.is_empty(),
+        "hovering tray drawer must never emit open/close popup commands"
+    );
+
+    // 2. toggle_manage opens with monitor, and toggling again closes cleanly.
+    mgr.dispatch_action("kylver.tray", "toggle_manage", json!({ "monitor": "DP-1" }))
+        .expect("open manage");
+    assert_eq!(
+        host.lock_state().ui_commands.last(),
+        Some(&(
+            "kylver.tray".to_owned(),
+            UiCommand::OpenPopup {
+                popup_id: Some("manage".to_owned()),
+                monitor: Some("DP-1".to_owned()),
+            }
+        ))
+    );
+    mgr.dispatch_action("kylver.tray", "toggle_manage", json!({ "monitor": "DP-1" }))
+        .expect("close manage");
+    assert_eq!(
+        host.lock_state().ui_commands.last(),
+        Some(&(
+            "kylver.tray".to_owned(),
+            UiCommand::ClosePopup {
+                popup_id: Some("manage".to_owned()),
+            }
+        ))
+    );
+
+    // 3. Fallback context menu (has_menu = false) while `manage` is open must close `manage`
+    //    before invoking `context_menu_fallback`.
+    mgr.dispatch_action("kylver.tray", "toggle_manage", json!({ "monitor": "DP-1" }))
+        .expect("re-open manage");
+    host.lock_state().ui_commands.clear();
+    mgr.dispatch_action(
+        "kylver.tray",
+        "item_context_menu",
+        json!({
+            "id": ":1.99/StatusNotifierItem",
+            "item_id": "steam",
+            "title": "Steam",
+            "has_menu": false,
+            "monitor": "DP-1"
+        }),
+    )
+    .expect("fallback context menu");
+    assert_eq!(
+        host.lock_state().ui_commands,
+        vec![(
+            "kylver.tray".to_owned(),
+            UiCommand::ClosePopup {
+                popup_id: Some("manage".to_owned()),
+            }
+        )],
+        "fallback context menu must close any previously open tray popup"
+    );
+
+    // 4. Left-clicking an item (`item_activate` with only_menu=false) while `manage` is open
+    //    must close `manage` before activating the application.
+    mgr.dispatch_action("kylver.tray", "toggle_manage", json!({ "monitor": "DP-1" }))
+        .expect("open manage before activate");
+    host.lock_state().ui_commands.clear();
+    mgr.dispatch_action(
+        "kylver.tray",
+        "item_activate",
+        json!({
+            "id": ":1.42/StatusNotifierItem",
+            "item_id": "discord",
+            "title": "Discord",
+            "only_menu": false,
+            "has_menu": true,
+            "monitor": "DP-1"
+        }),
+    )
+    .expect("activate tray item");
+    assert_eq!(
+        host.lock_state().ui_commands,
+        vec![(
+            "kylver.tray".to_owned(),
+            UiCommand::ClosePopup {
+                popup_id: Some("manage".to_owned()),
+            }
+        )],
+        "activating a tray item must close any open tray popup"
+    );
+
+    // 5. DBusMenu opened for Discord must close automatically if Discord transitions to Passive
+    //    or disappears from tray items.
+    host.lock_state().ui_commands.clear();
+    mgr.dispatch_action(
+        "kylver.tray",
+        "item_context_menu",
+        json!({
+            "id": ":1.42/StatusNotifierItem",
+            "item_id": "discord",
+            "title": "Discord",
+            "has_menu": true,
+            "monitor": "DP-1"
+        }),
+    )
+    .expect("open discord dbusmenu");
+    assert_eq!(
+        host.lock_state().ui_commands.last(),
+        Some(&(
+            "kylver.tray".to_owned(),
+            UiCommand::OpenPopup {
+                popup_id: Some("dbusmenu".to_owned()),
+                monitor: Some("DP-1".to_owned()),
+            }
+        ))
+    );
+
+    host.lock_state().ui_commands.clear();
+    mgr.deliver_event(
+        "tray.changed",
+        json!({
+            "items": [{
+                "service_key": ":1.42/StatusNotifierItem",
+                "id": "discord",
+                "title": "Discord",
+                "status": "Passive",
+                "has_menu": true
+            }]
+        }),
+    );
+    assert_eq!(
+        host.lock_state().ui_commands,
+        vec![(
+            "kylver.tray".to_owned(),
+            UiCommand::ClosePopup {
+                popup_id: Some("dbusmenu".to_owned()),
+            }
+        )],
+        "item transitioning to Passive must close its open DBusMenu popup"
+    );
+
+    // Also verify complete removal closes an open DBusMenu popup.
+    mgr.deliver_event(
+        "tray.changed",
+        json!({
+            "items": [{
+                "service_key": ":1.42/StatusNotifierItem",
+                "id": "discord",
+                "title": "Discord",
+                "status": "Active",
+                "has_menu": true
+            }]
+        }),
+    );
+    mgr.dispatch_action(
+        "kylver.tray",
+        "item_context_menu",
+        json!({
+            "id": ":1.42/StatusNotifierItem",
+            "item_id": "discord",
+            "title": "Discord",
+            "has_menu": true,
+            "monitor": "DP-1"
+        }),
+    )
+    .expect("reopen discord dbusmenu");
+    host.lock_state().ui_commands.clear();
+    mgr.deliver_event("tray.changed", json!({ "items": [] }));
+    assert_eq!(
+        host.lock_state().ui_commands,
+        vec![(
+            "kylver.tray".to_owned(),
+            UiCommand::ClosePopup {
+                popup_id: Some("dbusmenu".to_owned()),
+            }
+        )],
+        "item disappearing while DBusMenu is open must close its popup"
+    );
+}

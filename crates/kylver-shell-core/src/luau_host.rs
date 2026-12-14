@@ -6,7 +6,7 @@
 //! [`ExtensionHotReloadGuard`]) wiring reactive service snapshots and filesystem hot-reloads into
 //! an [`ExtensionManager`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::future::Future;
 use std::io::Read;
@@ -18,9 +18,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kylver_luau::{
-    BUILTIN_KEYBINDS, ExtensionManager, ExtensionStatus, ExtensionWatcher, HostBridge, HostError,
-    HostResult, HttpRequest, HttpResponse, KeybindOverrides, LuauError, MAX_TIMERS_PER_EXT,
-    ModalCtx, ModalSpec, OverlayInputMode, ProcessRunOutput, ProcessRunRequest,
+    BUILTIN_KEYBINDS, ExtensionKind, ExtensionManager, ExtensionStatus, ExtensionWatcher,
+    HostBridge, HostError, HostResult, HttpRequest, HttpResponse, KeybindOverrides, LuauError,
+    MAX_TIMERS_PER_EXT, ModalCtx, ModalSpec, OverlayInputMode, ProcessRunOutput, ProcessRunRequest,
     ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
 };
 use kylver_protocol::ipc::{
@@ -263,13 +263,18 @@ struct VirtualTimer {
 struct ModalRegistryCache {
     specs: HashMap<String, ModalSpec>,
     aliases: HashMap<String, String>,
+    panel_extensions: HashSet<String>,
 }
 
 impl ModalRegistryCache {
     fn rebuild_from(&mut self, mgr: &ExtensionManager) {
         self.specs.clear();
         self.aliases.clear();
+        self.panel_extensions.clear();
         for ext in mgr.list_extensions() {
+            if ext.manifest.has_kind(ExtensionKind::Panel) {
+                self.panel_extensions.insert(ext.id.clone());
+            }
             if let Some(spec) = ext.manifest.effective_modal_spec() {
                 for alias in &spec.commands {
                     let norm = alias.trim().to_ascii_lowercase();
@@ -280,6 +285,10 @@ impl ModalRegistryCache {
                 self.specs.insert(ext.id, spec);
             }
         }
+    }
+
+    fn is_panel_extension(&self, ext_id: &str) -> bool {
+        self.panel_extensions.contains(ext_id)
     }
 
     fn resolve(&self, modal_id_or_alias: &str) -> (String, ModalSpec) {
@@ -706,16 +715,30 @@ impl RealHostBridge {
         }
     }
 
+    fn is_known_panel_extension(&self, id: &str) -> bool {
+        self.modal_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_panel_extension(id)
+    }
+
     fn open_or_toggle_panel(
         &self,
         ext_id: &str,
         panel_id: Option<String>,
         monitor: Option<String>,
         toggle: bool,
+        is_popup: bool,
     ) -> HostResult<Value> {
-        let owner = panel_id
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| ext_id.to_owned());
+        let requested = panel_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        let (owner, content_panel_id) = match requested {
+            None => (ext_id.to_owned(), None),
+            Some(req) if req == ext_id => (ext_id.to_owned(), None),
+            Some(req) if !is_popup && self.is_known_panel_extension(&req) => (req, None),
+            Some(req) => (ext_id.to_owned(), Some(req)),
+        };
 
         let (anchor_rect, monitor_size, monitor_global_id, section, bar_edge, bar_thickness) =
             self.resolve_panel_anchor(&owner, monitor.as_deref());
@@ -740,7 +763,12 @@ impl RealHostBridge {
                 .popups
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            popups.request_popout(PopoutKind::Card(spec), toggle, Instant::now())
+            popups.request_popout_with_content_id(
+                PopoutKind::Card(spec),
+                content_panel_id.clone(),
+                toggle,
+                Instant::now(),
+            )
         };
 
         let visible = !matches!(transition, PopoutTransition::ToggledOff { .. });
@@ -754,7 +782,8 @@ impl RealHostBridge {
         self.dispatcher.dispatch(ShellAction::RequestRedraw);
 
         Ok(json!({
-            "panel_id": owner,
+            "panel_id": content_panel_id.as_deref().unwrap_or(&owner),
+            "owner_id": owner,
             "visible": visible,
         }))
     }
@@ -829,16 +858,13 @@ impl RealHostBridge {
         }
     }
 
-    fn close_panel_cmd(&self, panel_id: Option<&str>) -> HostResult<Value> {
+    fn close_panel_cmd(&self, ext_id: &str, panel_id: Option<&str>) -> HostResult<Value> {
         let closed = {
             let mut popups = self
                 .popups
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match panel_id.filter(|id| !id.trim().is_empty()) {
-                Some(id) => popups.dismiss_if_owner(id),
-                None => popups.dismiss().is_some(),
-            }
+            popups.dismiss_if_owner_or_content(ext_id, panel_id)
         };
         if closed {
             self.dispatcher
@@ -3393,19 +3419,19 @@ impl HostBridge for RealHostBridge {
     fn ui_command(&self, ext_id: &str, command: UiCommand) -> HostResult<Value> {
         match command {
             UiCommand::TogglePanel { panel_id, monitor } => {
-                self.open_or_toggle_panel(ext_id, panel_id, monitor, true)
+                self.open_or_toggle_panel(ext_id, panel_id, monitor, true, false)
             }
             UiCommand::OpenPanel { panel_id, monitor } => {
-                self.open_or_toggle_panel(ext_id, panel_id, monitor, false)
+                self.open_or_toggle_panel(ext_id, panel_id, monitor, false, false)
             }
-            UiCommand::ClosePanel { panel_id } => self.close_panel_cmd(panel_id.as_deref()),
+            UiCommand::ClosePanel { panel_id } => self.close_panel_cmd(ext_id, panel_id.as_deref()),
             UiCommand::TogglePopup { popup_id, monitor } => {
-                self.open_or_toggle_panel(ext_id, popup_id, monitor, true)
+                self.open_or_toggle_panel(ext_id, popup_id, monitor, true, true)
             }
             UiCommand::OpenPopup { popup_id, monitor } => {
-                self.open_or_toggle_panel(ext_id, popup_id, monitor, false)
+                self.open_or_toggle_panel(ext_id, popup_id, monitor, false, true)
             }
-            UiCommand::ClosePopup { popup_id } => self.close_panel_cmd(popup_id.as_deref()),
+            UiCommand::ClosePopup { popup_id } => self.close_panel_cmd(ext_id, popup_id.as_deref()),
             UiCommand::OpenModal {
                 modal_id,
                 args,
@@ -9182,6 +9208,148 @@ Layout=
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(transport.get_calls(), vec![7, 7, 7]);
+
+        hub.stop();
+    }
+
+    #[test]
+    fn sub_popup_commands_preserve_extension_owner_anchor_and_targeted_close() {
+        let hub = ServiceHub::offline();
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let anchors = Arc::new(BarAnchorRegistry::new());
+        let bridge =
+            RealHostBridge::new(hub.clone(), dispatcher, popups).with_bar_anchors(anchors.clone());
+
+        // Register a bar anchor for `kylver.tray` on DP-1.
+        anchors.record(crate::overlay_host::BarWidgetAnchor {
+            owner_id: "kylver.tray".to_owned(),
+            monitor_name: "DP-1".to_owned(),
+            monitor_global_id: Some(7),
+            section: BarSection::Right,
+            order: 2,
+            rect: LogicalRect::from_array([1240.0, 0.0, 48.0, 30.0]),
+            has_panel: true,
+        });
+
+        // 1. Opening `manage` popup from `kylver.tray` keeps owner_id = "kylver.tray" and
+        //    sets content_panel_id = Some("manage") anchored to `kylver.tray`'s bar slot.
+        let manage_res = bridge
+            .ui_command(
+                "kylver.tray",
+                UiCommand::OpenPopup {
+                    popup_id: Some("manage".to_owned()),
+                    monitor: Some("DP-1".to_owned()),
+                },
+            )
+            .expect("open tray manage popup");
+        assert_eq!(manage_res["visible"], json!(true));
+        assert_eq!(manage_res["owner_id"], json!("kylver.tray"));
+        assert_eq!(manage_res["panel_id"], json!("manage"));
+        {
+            let popups = bridge.popups().lock().expect("popups lock");
+            assert_eq!(popups.active_popout_owner(), Some("kylver.tray"));
+            assert_eq!(popups.active_content_panel_id(), Some("manage"));
+            assert_eq!(
+                popups.active().and_then(|a| a.kind.monitor_global_id()),
+                Some(7),
+                "popup must inherit kylver.tray's registered bar anchor on DP-1"
+            );
+        }
+        assert_eq!(
+            rx.try_recv().expect("show luau-panel"),
+            ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned())
+        );
+        assert_eq!(rx.try_recv().expect("redraw"), ShellAction::RequestRedraw);
+
+        // 2. Closing a different sub-popup (`dbusmenu`) must NOT dismiss `manage`.
+        let wrong_close = bridge
+            .ui_command(
+                "kylver.tray",
+                UiCommand::ClosePopup {
+                    popup_id: Some("dbusmenu".to_owned()),
+                },
+            )
+            .expect("close mismatched sub-popup");
+        assert_eq!(wrong_close["closed"], json!(false));
+        assert!(rx.try_recv().is_err());
+
+        // 3. Switching to `dbusmenu` via TogglePopup replaces `manage` instead of toggling off.
+        let dbus_res = bridge
+            .ui_command(
+                "kylver.tray",
+                UiCommand::TogglePopup {
+                    popup_id: Some("dbusmenu".to_owned()),
+                    monitor: Some("DP-1".to_owned()),
+                },
+            )
+            .expect("switch to dbusmenu popup");
+        assert_eq!(dbus_res["visible"], json!(true));
+        {
+            let popups = bridge.popups().lock().expect("popups lock");
+            assert_eq!(popups.active_popout_owner(), Some("kylver.tray"));
+            assert_eq!(popups.active_content_panel_id(), Some("dbusmenu"));
+        }
+        assert_eq!(
+            rx.try_recv().expect("show luau-panel"),
+            ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned())
+        );
+        assert_eq!(rx.try_recv().expect("redraw"), ShellAction::RequestRedraw);
+
+        // 4. Closing `dbusmenu` dismisses the popup and hides LUAU_PANEL_SURFACE_ID.
+        let close_res = bridge
+            .ui_command(
+                "kylver.tray",
+                UiCommand::ClosePopup {
+                    popup_id: Some("dbusmenu".to_owned()),
+                },
+            )
+            .expect("close dbusmenu popup");
+        assert_eq!(close_res["closed"], json!(true));
+        assert!(
+            bridge
+                .popups()
+                .lock()
+                .expect("popups lock")
+                .active()
+                .is_none()
+        );
+        assert_eq!(
+            rx.try_recv().expect("hide luau-panel"),
+            ShellAction::HidePanel(LUAU_PANEL_SURFACE_ID.to_owned())
+        );
+        assert_eq!(rx.try_recv().expect("redraw"), ShellAction::RequestRedraw);
+
+        // 5. Closing `dbusmenu` while another extension owns the active popup must NOT steal it.
+        let _ = bridge
+            .ui_command(
+                "kylver.audio",
+                UiCommand::OpenPanel {
+                    panel_id: Some("kylver.audio".to_owned()),
+                    monitor: None,
+                },
+            )
+            .expect("open audio panel");
+        while rx.try_recv().is_ok() {}
+        let foreign_close = bridge
+            .ui_command(
+                "kylver.tray",
+                UiCommand::ClosePopup {
+                    popup_id: Some("dbusmenu".to_owned()),
+                },
+            )
+            .expect("foreign close_popup");
+        assert_eq!(foreign_close["closed"], json!(false));
+        assert_eq!(
+            bridge
+                .popups()
+                .lock()
+                .expect("popups lock")
+                .active_popout_owner(),
+            Some("kylver.audio")
+        );
+        assert!(rx.try_recv().is_err());
 
         hub.stop();
     }

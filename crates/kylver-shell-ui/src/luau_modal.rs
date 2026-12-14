@@ -2,6 +2,7 @@
 //! dimmed backdrop scrim, outside-click and Escape dismissal, [`ModalPlacement`] geometry, and
 //! [`ModalChrome`] framing.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kylver_kit::panel_ui::{PanelStyle, panel_card_frame_with_effects};
@@ -190,6 +191,7 @@ pub struct LuauModalSurface {
     dispatcher: ShellDispatcher,
     open_generation: u64,
     last_context: Mutex<CachedModalContext>,
+    has_rendered_modal: AtomicBool,
 }
 
 impl std::fmt::Debug for LuauModalSurface {
@@ -216,6 +218,7 @@ impl LuauModalSurface {
             dispatcher,
             open_generation: 0,
             last_context: Mutex::new(CachedModalContext::default()),
+            has_rendered_modal: AtomicBool::new(false),
         }
     }
 
@@ -324,10 +327,12 @@ impl ShellComponent for LuauModalSurface {
     }
 
     fn on_show(&mut self) {
+        self.has_rendered_modal.store(false, Ordering::Release);
         self.open_generation = self.open_generation.saturating_add(1);
     }
 
     fn on_hide(&mut self) {
+        self.has_rendered_modal.store(false, Ordering::Release);
         self.sync_image_pool_for_modal(None);
     }
 
@@ -511,8 +516,13 @@ impl ShellComponent for LuauModalSurface {
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
         self.record_context(ctx);
         let Some(modal) = self.active_modal.get() else {
+            self.has_rendered_modal.store(false, Ordering::Release);
             self.sync_image_pool_for_modal(None);
-            return el().w_full().h_full();
+            if ctx.visible {
+                self.dispatcher
+                    .dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+            }
+            return el().key("luau-modal-empty").w_full().h_full();
         };
         self.sync_image_pool_for_modal(Some(&modal.ext_id));
 
@@ -554,8 +564,13 @@ impl ShellComponent for LuauModalSurface {
         };
 
         let Some(view_node) = maybe_node else {
-            return el().w_full().h_full();
+            self.has_rendered_modal.store(false, Ordering::Release);
+            if ctx.visible {
+                self.dismiss_active("render_empty", &self.dispatcher);
+            }
+            return el().key("luau-modal-empty").w_full().h_full();
         };
+        self.has_rendered_modal.store(true, Ordering::Release);
 
         let action_sink: Arc<dyn LuauActionSink> = Arc::new(ExtensionActionSink::new(
             Arc::clone(&self.extensions),
@@ -721,6 +736,31 @@ impl ShellComponent for LuauModalSurface {
         };
 
         root.child(backdrop).child(pos)
+    }
+
+    fn has_custom_input_region(&self) -> bool {
+        true
+    }
+
+    fn input_region(
+        &self,
+        ctx: &SurfaceContext,
+        elements: &[rune::ElementInfo],
+    ) -> Option<Vec<LogicalRect>> {
+        if !ctx.visible
+            || !self.active_modal.is_open()
+            || !self.has_rendered_modal.load(Ordering::Acquire)
+        {
+            return Some(Vec::new());
+        }
+        let has_rendered_backdrop = elements
+            .iter()
+            .any(|el| el.key.as_deref() == Some("luau-modal-backdrop"));
+        if has_rendered_backdrop {
+            None
+        } else {
+            Some(Vec::new())
+        }
     }
 }
 
@@ -2280,5 +2320,104 @@ return M
         );
 
         hub.stop();
+    }
+
+    #[test]
+    fn luau_modal_empty_or_unrenderable_stays_click_through_and_hides() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ext_dir = tmp.path().join("nil-modal");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "test.nil-modal"
+name = "Nil Modal"
+version = "0.1.0"
+kinds = ["modal"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.render_modal(_state, _ctx)
+    return nil
+end
+return M
+"#,
+        )
+        .expect("script");
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+        let exts = Arc::new(Mutex::new(mgr));
+        let active_modal = ActiveModalState::new();
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let hidden_ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::clone(&snap),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            false,
+        );
+        let surface = LuauModalSurface::new(exts, active_modal.clone(), dispatcher.clone());
+        let mut driver =
+            ComponentPanelDriver::new(Box::new(surface), hidden_ctx, dispatcher.clone())
+                .expect("create modal driver");
+
+        // Hidden -> empty click-through.
+        assert_eq!(driver.input_region(), Some(Vec::new()));
+
+        // Visible with no active modal -> click-through + HidePanel.
+        let visible_ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::clone(&snap),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        driver.set_visible(true);
+        driver.on_context(&visible_ctx);
+        let _ = driver
+            .step_frame(0.0, &dispatcher)
+            .expect("step empty modal");
+        assert_eq!(driver.input_region(), Some(Vec::new()));
+        assert_eq!(
+            rx.try_recv().expect("HidePanel for empty modal"),
+            ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned())
+        );
+
+        // Visible with active modal whose render_modal returns nil -> clears active_modal,
+        // emits HidePanel, and stays click-through.
+        active_modal.set(ActiveModal {
+            ext_id: "test.nil-modal".to_owned(),
+            args: json!({}),
+            monitor: None,
+            spec: ModalSpec::default(),
+        });
+        driver.on_context(&visible_ctx);
+        let _ = driver
+            .step_frame(1.0 / 60.0, &dispatcher)
+            .expect("step nil modal");
+        assert_eq!(driver.input_region(), Some(Vec::new()));
+        assert!(
+            !active_modal.is_open(),
+            "unrenderable modal must clear active_modal"
+        );
+        assert_eq!(
+            rx.try_recv().expect("HidePanel for nil modal"),
+            ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned())
+        );
     }
 }
