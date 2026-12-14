@@ -1,0 +1,147 @@
+//! Manager broadcasts and version-gated events.
+
+use kylver_protocol::ipc::CaptureEventPayload;
+use smithay::reexports::wayland_server::Resource;
+
+use super::{
+    ShellProtocolState,
+    payloads::{send_state_snapshot, send_theme_changed},
+};
+
+pub(super) struct ShellCommand<'a> {
+    pub seq: u32,
+    pub target: &'a str,
+    pub action: &'a str,
+    pub args_json: &'a str,
+}
+
+impl ShellProtocolState {
+    /// Broadcasts `state_snapshot(json)` to all live shell managers if `json` differs from the
+    /// previously pushed snapshot.
+    pub fn broadcast_state_snapshot(&mut self, json: String) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        if self.managers.is_empty() {
+            self.last_snapshot_json = None;
+            return;
+        }
+        if self.last_snapshot_json.as_deref() == Some(json.as_str()) {
+            return;
+        }
+        for (_, manager) in &self.managers {
+            send_state_snapshot(manager, &json);
+        }
+        self.last_snapshot_json = Some(json);
+    }
+
+    /// Broadcasts `theme_changed(toml_payload)` (or `theme_changed_fd` via `memfd` when large) to
+    /// all live shell managers.
+    pub fn broadcast_theme_changed(&mut self, toml_payload: &str) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        for (_, manager) in &self.managers {
+            send_theme_changed(manager, toml_payload);
+        }
+    }
+
+    /// Sends `launcher_command(action, route)` to all live shell managers.
+    pub fn send_launcher_command(&mut self, action: &str, route: &str) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        for (_, manager) in &self.managers {
+            manager.launcher_command(action.to_owned(), route.to_owned());
+        }
+    }
+
+    /// Sends `bar_command(action)` to all live shell managers.
+    pub fn send_bar_command(&mut self, action: &str) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        for (_, manager) in &self.managers {
+            manager.bar_command(action.to_owned());
+        }
+    }
+
+    pub(super) fn broadcast_command(&mut self, command: ShellCommand<'_>) {
+        let ShellCommand {
+            seq,
+            target,
+            action,
+            args_json,
+        } = command;
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        for (_, manager) in &self.managers {
+            manager.shell_command(
+                seq,
+                target.to_owned(),
+                action.to_owned(),
+                args_json.to_owned(),
+            );
+        }
+    }
+
+    /// Sends `gpu_reset()` to all live shell managers after host GPU recovery.
+    pub fn send_gpu_reset(&mut self) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        for (_, manager) in &self.managers {
+            manager.gpu_reset();
+        }
+    }
+
+    /// Sends `capture_command(action, args_json)` to all live shell managers.
+    pub fn send_capture_command(&mut self, action: &str, args_json: &str) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        for (_, manager) in &self.managers {
+            manager.capture_command(action.to_owned(), args_json.to_owned());
+        }
+    }
+
+    /// Sends `capture_event(event_json)` to all live shell managers.
+    pub fn send_capture_event(&mut self, event: &CaptureEventPayload) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        if self.managers.is_empty() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(event) {
+            for (_, manager) in &self.managers {
+                manager.capture_event(json.clone());
+            }
+        }
+    }
+
+    /// Broadcasts `kylver_shell_manager_v1.dpms_changed(output_name, powered)` to all live shell
+    /// managers bound at protocol version `>= 4`.
+    pub fn broadcast_dpms_changed(&mut self, output_name: &str, powered: bool) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        let powered_u32 = u32::from(powered);
+        for (_, manager) in &self.managers {
+            if manager.version() >= 4 {
+                manager.dpms_changed(output_name.to_owned(), powered_u32);
+            }
+        }
+    }
+
+    /// Broadcasts `kylver_shell_manager_v1.lock_state_changed(locked, secure)` to all live shell
+    /// managers bound at protocol version `>= 4`.
+    pub fn broadcast_lock_state_changed(&mut self, locked: bool, secure: bool) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        let locked_u32 = u32::from(locked);
+        let secure_u32 = u32::from(secure);
+        for (_, manager) in &self.managers {
+            if manager.version() >= 4 {
+                manager.lock_state_changed(locked_u32, secure_u32);
+            }
+        }
+    }
+
+    /// Sends `kylver_shell_manager_v1.launch_desktop_app(desktop_id, target_workspace)` to all
+    /// live shell managers bound at protocol version `>= 6`. Returns `true` if delivered to at
+    /// least one manager.
+    pub fn send_launch_desktop_app(&mut self, desktop_id: &str, target_workspace: u32) -> bool {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        let mut sent = false;
+        for (_, manager) in &self.managers {
+            if manager.version() >= 6 {
+                manager.launch_desktop_app(desktop_id.to_owned(), target_workspace.max(1));
+                sent = true;
+            }
+        }
+        sent
+    }
+}
