@@ -3849,6 +3849,23 @@ impl KylverState {
         effective
     }
 
+    /// Mirrors the current acyclic `xdg_dialog_v1` modal parent graph into [`kylver_core::CompositorState`]
+    /// so fullscreen focus checks preserve a fullscreen ancestor while its modal child is focused.
+    fn sync_core_modal_parents(&mut self) {
+        let links: Vec<(WindowId, WindowId)> = self
+            .modal_windows
+            .iter()
+            .filter_map(|&modal_id| {
+                self.modal_parent_window(modal_id)
+                    .map(|parent_id| (modal_id, parent_id))
+            })
+            .collect();
+        self.core.clear_modal_parents();
+        for (modal_id, parent_id) in links {
+            self.core.set_modal_parent(modal_id, Some(parent_id));
+        }
+    }
+
     fn usable_rect_for_window(&self, win_id: WindowId) -> Rect {
         self.core
             .output_for_window(win_id)
@@ -9930,6 +9947,9 @@ impl XdgShellHandler for KylverState {
             };
             self.surface_to_window.remove(&wl_id);
             self.windows.remove(&id);
+            if was_modal || !self.modal_windows.is_empty() {
+                self.sync_core_modal_parents();
+            }
             self.foreign_toplevels
                 .remove(&mut self.foreign_toplevel_list, id);
             info!(?id, "xdg_toplevel destroyed");
@@ -10196,6 +10216,9 @@ impl XdgShellHandler for KylverState {
     }
 
     fn parent_changed(&mut self, surface: ToplevelSurface) {
+        if !self.modal_windows.is_empty() {
+            self.sync_core_modal_parents();
+        }
         if let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id())
             && self.modal_windows.contains(&id)
         {
@@ -10211,11 +10234,13 @@ impl XdgDialogHandler for KylverState {
         };
         if is_modal {
             self.modal_windows.insert(id);
+            self.sync_core_modal_parents();
             self.apply_modal_presentation(id, &toplevel);
         } else {
             let was_focused = self.core.focused_window() == Some(id);
             let parent_id = self.modal_parent_window(id);
             if self.modal_windows.remove(&id) {
+                self.sync_core_modal_parents();
                 self.restore_focus_after_modal(parent_id, was_focused);
             }
         }
@@ -14519,15 +14544,22 @@ mod tests {
         );
         assert!(m1_rect.y >= 36.0 && m1_rect.y + m1_rect.height <= 900.0);
 
-        // Even if parent is fullscreen (z=500), modal effective z-index must strictly exceed it.
+        // Even if parent is fullscreen (z=500), modal effective z-index must strictly exceed it,
+        // and redirecting focus to the modal child must keep the parent fullscreen.
         state.dispatch(Action::SetFullscreen {
             id: parent_id,
             fullscreen: true,
         });
+        assert_eq!(state.core.focused_window(), Some(modal1_id));
+        assert!(
+            state.core.window(parent_id).expect("parent").fullscreen,
+            "fullscreen parent must stay fullscreen while focus redirects to its modal child"
+        );
         let parent_fs_z = state
             .visual_pose(parent_id)
             .expect("fullscreen parent pose")
             .z_index;
+        assert_eq!(parent_fs_z, 500);
         let m1_z = state.visual_pose(modal1_id).expect("modal1 pose").z_index;
         assert!(
             state.effective_modal_z_index(modal1_id, m1_z)
