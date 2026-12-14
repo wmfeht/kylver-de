@@ -761,7 +761,7 @@ pub struct CompositorState {
     top_inset: i32,
     outer_gap: i32,
     inner_gap: i32,
-    master_ratio: f32,
+    workspace_master_ratios: BTreeMap<u32, f32>,
     active_workspace: u32,
     prev_workspace: u32,
     default_layout_id: String,
@@ -802,7 +802,7 @@ impl CompositorState {
             top_inset: 0,
             outer_gap: 12,
             inner_gap: 10,
-            master_ratio: DEFAULT_MASTER_RATIO,
+            workspace_master_ratios: BTreeMap::new(),
             active_workspace: 1,
             prev_workspace: 1,
             default_layout_id: DEFAULT_LAYOUT_ID.to_owned(),
@@ -1139,10 +1139,39 @@ impl CompositorState {
             .collect()
     }
 
-    /// Returns the current master split ratio.
+    /// Returns the master split ratio for `workspace`, defaulting to [`DEFAULT_MASTER_RATIO`]
+    /// when the workspace has not been resized.
     #[must_use]
-    pub const fn master_ratio(&self) -> f32 {
-        self.master_ratio
+    pub fn workspace_master_ratio(&self, workspace: u32) -> f32 {
+        self.workspace_master_ratios
+            .get(&workspace)
+            .copied()
+            .unwrap_or(DEFAULT_MASTER_RATIO)
+    }
+
+    /// Returns the map of explicit per-workspace master split ratios
+    /// (`workspace_id -> master_ratio`).
+    #[must_use]
+    pub const fn workspace_master_ratios(&self) -> &BTreeMap<u32, f32> {
+        &self.workspace_master_ratios
+    }
+
+    /// Returns the current master split ratio for the focused output's active workspace.
+    #[must_use]
+    pub fn master_ratio(&self) -> f32 {
+        self.workspace_master_ratio(self.active_workspace)
+    }
+
+    fn set_workspace_master_ratio(&mut self, workspace: u32, ratio: f32) {
+        if !ratio.is_finite() {
+            return;
+        }
+        let clamped = ratio.clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+        if (clamped - DEFAULT_MASTER_RATIO).abs() <= f32::EPSILON {
+            self.workspace_master_ratios.remove(&workspace);
+        } else {
+            self.workspace_master_ratios.insert(workspace, clamped);
+        }
     }
 
     /// Returns the currently focused window, if any.
@@ -1319,14 +1348,10 @@ impl CompositorState {
             top_inset,
             outer_gap: self.outer_gap,
             inner_gap: self.inner_gap,
-            master_ratio: self.master_ratio,
+            master_ratio: self.workspace_master_ratio(workspace),
             focused,
             windows,
         }
-    }
-
-    fn tiled_window_count(&self) -> usize {
-        self.tiled_window_count_on(self.active_workspace)
     }
 
     fn tiled_window_count_on(&self, workspace: u32) -> usize {
@@ -1618,9 +1643,10 @@ pub enum Action {
         /// Vertical delta in logical pixels (positive moves stack divider down / grows floating height).
         dy: f32,
     },
-    /// Adjust the master column ratio directly by `delta` (e.g. `0.05` or `-0.05`).
+    /// Adjust the active workspace's master column ratio directly by `delta` (e.g. `0.05` or
+    /// `-0.05`).
     ResizeMaster {
-        /// Signed ratio delta added to `master_ratio`.
+        /// Signed ratio delta added to the active workspace's `master_ratio`.
         delta: f32,
     },
     /// Spawn a process inside the compositor's Wayland session.
@@ -2729,10 +2755,14 @@ pub fn reduce_with_layout(
             }
         }
         Action::ResizeMaster { delta } => {
-            let next = (state.master_ratio + delta).clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
-            if (next - state.master_ratio).abs() > f32::EPSILON {
-                state.master_ratio = next;
-                layout_dirty = true;
+            if delta.is_finite() {
+                let ws = state.active_workspace;
+                let cur = state.workspace_master_ratio(ws);
+                let next = (cur + delta).clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                if (next - cur).abs() > f32::EPSILON {
+                    state.set_workspace_master_ratio(ws, next);
+                    layout_dirty = true;
+                }
             }
         }
         Action::Spawn { program, args } => {
@@ -2865,7 +2895,7 @@ pub fn reduce_with_layout(
                         start_pointer: pointer,
                         current_pointer: pointer,
                         start_rect,
-                        start_master_ratio: state.master_ratio,
+                        start_master_ratio: state.workspace_master_ratio(ws),
                         stack_divider: None,
                         edges: resolved_edges,
                         floating_mode: false,
@@ -2898,7 +2928,7 @@ pub fn reduce_with_layout(
                         start_pointer: pointer,
                         current_pointer: pointer,
                         start_rect,
-                        start_master_ratio: state.master_ratio,
+                        start_master_ratio: state.workspace_master_ratio(ws),
                         stack_divider,
                         edges: resolved_edges,
                         floating_mode,
@@ -3077,8 +3107,9 @@ pub fn reduce_with_layout(
                             if edges.left || edges.right {
                                 let usable_w = (out_size.width - state.outer_gap * 2).max(1);
                                 let avail_w = (usable_w - state.inner_gap).max(2) as f32;
-                                state.master_ratio = (start_master_ratio + dx / avail_w)
+                                let next = (start_master_ratio + dx / avail_w)
                                     .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                                state.set_workspace_master_ratio(ws, next);
                             }
 
                             // Tiled vertical resize: transfer weight conservatively between the two
@@ -5243,9 +5274,10 @@ fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy:
     let Some(win) = state.windows.get(&id) else {
         return false;
     };
+    let ws = win.workspace;
     let start_rect = win.desired_pose.rect;
 
-    if win.floating || state.is_floating_layout() {
+    if win.floating || state.is_workspace_floating_layout(ws) {
         let new_rect = Rect::new(
             start_rect.x,
             start_rect.y,
@@ -5259,15 +5291,31 @@ fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy:
         return true;
     }
 
-    if state.tiled_window_count() <= 1 {
+    if state.tiled_window_count_on(ws) <= 1 {
         return false;
     }
 
+    let (out_size, out_top_inset) = state.outputs.get(&state.workspace_output(ws)).map_or(
+        (state.output_size, state.top_inset),
+        |out| {
+            let insets = out.insets.clamped();
+            let logical = out.logical_size();
+            (
+                Size::new(
+                    (logical.width - insets.left - insets.right).max(1),
+                    (logical.height - insets.bottom).max(1),
+                ),
+                insets.top,
+            )
+        },
+    );
+
     if dx.abs() > f32::EPSILON {
-        let usable_w = (state.output_size.width - state.outer_gap * 2).max(1);
+        let usable_w = (out_size.width - state.outer_gap * 2).max(1);
         let avail_w = (usable_w - state.inner_gap).max(2) as f32;
-        state.master_ratio =
-            (state.master_ratio + dx / avail_w).clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+        let cur = state.workspace_master_ratio(ws);
+        let next = (cur + dx / avail_w).clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+        state.set_workspace_master_ratio(ws, next);
     }
 
     if dy.abs() > f32::EPSILON
@@ -5278,7 +5326,7 @@ fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy:
             start_rect.y + start_rect.height * 0.75,
         )
     {
-        let usable_h = (state.output_size.height - state.top_inset - state.outer_gap * 2).max(1);
+        let usable_h = (out_size.height - out_top_inset - state.outer_gap * 2).max(1);
         let stack_count_i32 = i32::try_from(div.stack_count).unwrap_or(2);
         let inner_total = state
             .inner_gap
@@ -9785,5 +9833,183 @@ mod tests {
         // Left from w3 returns to w1.
         let _ = reduce(&mut state, Action::FocusDirection(Direction::Left));
         assert_eq!(state.focused_window(), Some(w1));
+    }
+
+    #[test]
+    fn resize_master_is_isolated_per_workspace() {
+        // Exact repro from issue #93: 1920x1080 with default outer=12, inner=10, ratio=0.55.
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+
+        let default_master_w = state.window(w1).expect("w1").desired_pose.rect.width;
+        assert_eq!(default_master_w, 1037.0);
+
+        // Grow master on workspace 1 twice (+0.10 total -> 0.65 -> 1226 px).
+        let _ = reduce(&mut state, Action::ResizeMaster { delta: 0.05 });
+        let _ = reduce(&mut state, Action::ResizeMaster { delta: 0.05 });
+        let resized_master_w = state.window(w1).expect("w1").desired_pose.rect.width;
+        assert_eq!(resized_master_w, 1226.0);
+        assert!((state.master_ratio() - 0.65).abs() < 1e-5);
+
+        // Switch to workspace 2 and open 2 windows: must use default ratio (1037 px).
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let w4 = state.allocate_window_id();
+        let w5 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w4 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w5 });
+        assert!(
+            (state.master_ratio() - DEFAULT_MASTER_RATIO).abs() < 1e-5,
+            "workspace 2 must start with default master_ratio, got {}",
+            state.master_ratio()
+        );
+        assert_eq!(
+            state.window(w4).expect("w4").desired_pose.rect.width,
+            default_master_w,
+            "workspace 2 master width must not inherit workspace 1's resized ratio"
+        );
+
+        // Shrink workspace 2 and verify switching back to workspace 1 restores 1226 px.
+        let _ = reduce(&mut state, Action::ResizeMaster { delta: -0.10 });
+        let ws2_shrunk_w = state.window(w4).expect("w4").desired_pose.rect.width;
+        assert!(ws2_shrunk_w < default_master_w);
+
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert!((state.master_ratio() - 0.65).abs() < 1e-5);
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.rect.width,
+            resized_master_w
+        );
+    }
+
+    #[test]
+    fn keyboard_and_drag_resize_are_isolated_per_workspace() {
+        let mut state = CompositorState::new(Size::new(1000, 600));
+        let w1 = state.allocate_window_id();
+        let w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let default_w = state.window(w1).expect("w1").desired_pose.rect.width;
+
+        // Keyboard resize (`ResizeFocused`) on workspace 1.
+        let _ = reduce(&mut state, Action::ResizeFocused { dx: 120.0, dy: 0.0 });
+        let ws1_after_kb = state.window(w1).expect("w1").desired_pose.rect.width;
+        assert!(ws1_after_kb > default_w + 100.0);
+
+        // Workspace 2 must remain at default width.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+        let w3 = state.allocate_window_id();
+        let w4 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w4 });
+        assert_eq!(
+            state.window(w3).expect("w3").desired_pose.rect.width,
+            default_w
+        );
+
+        // Drag resize (`BeginResize` + `UpdateGrab` + `EndGrab`) on workspace 2 (shrink by 100 px).
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: w3,
+                pointer: (400.0, 300.0),
+                edges: None,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (300.0, 300.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+        let ws2_after_drag = state.window(w3).expect("w3").desired_pose.rect.width;
+        assert!((ws2_after_drag - (default_w - 100.0)).abs() <= 1.0);
+
+        // Workspace 1 must retain its keyboard-resized width untouched.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.rect.width,
+            ws1_after_kb
+        );
+
+        // Workspace 3 (never resized) still gets the default ratio.
+        let _ = reduce(&mut state, Action::SwitchWorkspace(3));
+        let w5 = state.allocate_window_id();
+        let w6 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w5 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w6 });
+        assert_eq!(
+            state.window(w5).expect("w5").desired_pose.rect.width,
+            default_w
+        );
+    }
+
+    #[test]
+    fn two_outputs_keep_independent_workspace_master_ratios() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let out2 = make_output(2, "DP-2", 1920.0, 0.0, 1920.0, 1080.0, 2);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+
+        // Populate Output 1 (workspace 1) with 2 windows.
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(1) });
+        let o1_w1 = state.allocate_window_id();
+        let o1_w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: o1_w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: o1_w2 });
+
+        // Populate Output 2 (workspace 2) with 2 windows.
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+        let o2_w1 = state.allocate_window_id();
+        let o2_w2 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: o2_w1 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: o2_w2 });
+
+        let default_w = state.window(o1_w1).expect("o1_w1").desired_pose.rect.width;
+        assert_eq!(
+            state.window(o2_w1).expect("o2_w1").desired_pose.rect.width,
+            default_w
+        );
+
+        // Resize master on Output 1 (ws 1) via ResizeMaster -> Output 2 (ws 2) unchanged.
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(1) });
+        let _ = reduce(&mut state, Action::ResizeMaster { delta: 0.10 });
+        let o1_resized_w = state.window(o1_w1).expect("o1_w1").desired_pose.rect.width;
+        assert!(o1_resized_w > default_w + 150.0);
+        assert_eq!(
+            state.window(o2_w1).expect("o2_w1").desired_pose.rect.width,
+            default_w,
+            "resizing workspace 1 on output 1 must not change workspace 2 on output 2"
+        );
+
+        // Drag-resize on Output 2 (ws 2) directly without explicitly focusing Output 2 first.
+        let o2_rect = state.window(o2_w1).expect("o2_w1").desired_pose.rect;
+        let _ = reduce(
+            &mut state,
+            Action::BeginResize {
+                window: o2_w1,
+                pointer: (o2_rect.x + o2_rect.width - 10.0, o2_rect.y + 100.0),
+                edges: None,
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (o2_rect.x + o2_rect.width - 110.0, o2_rect.y + 100.0),
+            },
+        );
+        let _ = reduce(&mut state, Action::EndGrab);
+
+        let o2_shrunk_w = state.window(o2_w1).expect("o2_w1").desired_pose.rect.width;
+        assert!((o2_shrunk_w - (default_w - 100.0)).abs() <= 1.0);
+        assert_eq!(
+            state.window(o1_w1).expect("o1_w1").desired_pose.rect.width,
+            o1_resized_w,
+            "drag-resizing workspace 2 on output 2 must not change workspace 1 on output 1"
+        );
     }
 }

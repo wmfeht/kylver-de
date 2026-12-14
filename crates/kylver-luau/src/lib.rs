@@ -1263,6 +1263,136 @@ return M
         // Returning `{}` explicitly intercepts with zero actions (`Some(vec![])`).
         assert_eq!(registry.dispatch_key(&mod_x, &master_ctx), Some(Vec::new()));
     }
+
+    #[test]
+    fn bundled_master_and_dwindle_isolate_split_ratio_per_workspace_and_output() {
+        use kylver_core::{
+            Action, CompositorState, DEFAULT_MASTER_RATIO, OutputCoreState, OutputId, OutputInsets,
+            Rect, reduce_with_layout,
+        };
+
+        let layouts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+        let mut reg = LayoutPluginRegistry::discover(vec![layouts_root], None);
+        let available = reg.ordered_layout_ids();
+
+        for layout_id in [DEFAULT_MASTER_LAYOUT_ID, DEFAULT_DWINDLE_LAYOUT_ID] {
+            let mut state = CompositorState::new(Size::new(1920, 1080));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::SetAvailableLayouts {
+                    layouts: available.clone(),
+                    default_layout: layout_id.to_owned(),
+                },
+                Some(&mut reg),
+            );
+
+            // Workspace 1: 3 windows -> default primary width 1037 px.
+            let w1 = state.allocate_window_id();
+            let w2 = state.allocate_window_id();
+            let w3 = state.allocate_window_id();
+            for id in [w1, w2, w3] {
+                let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut reg));
+            }
+            let default_w = state.window(w1).expect("w1").desired_pose.rect.width;
+            assert_eq!(default_w, 1037.0, "{layout_id} default width");
+
+            // Grow workspace 1 by +0.10 -> 1226 px.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::ResizeMaster { delta: 0.05 },
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::ResizeMaster { delta: 0.05 },
+                Some(&mut reg),
+            );
+            let ws1_resized_w = state.window(w1).expect("w1").desired_pose.rect.width;
+            assert_eq!(ws1_resized_w, 1226.0, "{layout_id} resized ws1 width");
+
+            // Workspace 2: 2 windows -> must stay at default 1037 px.
+            let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut reg));
+            let w4 = state.allocate_window_id();
+            let w5 = state.allocate_window_id();
+            for id in [w4, w5] {
+                let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut reg));
+            }
+            assert!(
+                (state.master_ratio() - DEFAULT_MASTER_RATIO).abs() < 1e-5,
+                "{layout_id} ws2 must keep default ratio"
+            );
+            assert_eq!(
+                state.window(w4).expect("w4").desired_pose.rect.width,
+                default_w,
+                "{layout_id} ws2 width must stay at default"
+            );
+
+            // Add a second output displaying workspace 3 -> independent split ratio.
+            let out2 = OutputCoreState {
+                id: OutputId(2),
+                name: "DP-2".to_owned(),
+                logical_rect: Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+                scale_120: 120,
+                transform: 0,
+                insets: OutputInsets::default(),
+                active_workspace: 3,
+                prev_workspace: 3,
+                enabled: true,
+                mirror_of: None,
+            };
+            let _ = reduce_with_layout(&mut state, Action::OutputAdded(out2), Some(&mut reg));
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusOutput { id: OutputId(2) },
+                Some(&mut reg),
+            );
+            let w6 = state.allocate_window_id();
+            let w7 = state.allocate_window_id();
+            for id in [w6, w7] {
+                let _ = reduce_with_layout(&mut state, Action::WindowAdded { id }, Some(&mut reg));
+            }
+            assert_eq!(
+                state.window(w6).expect("w6").desired_pose.rect.width,
+                default_w,
+                "{layout_id} output 2 ws3 must start at default width"
+            );
+
+            // Shrink output 2 (ws 3) via keyboard resize -> output 1 (ws 2) unchanged.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::ResizeFocused {
+                    dx: -150.0,
+                    dy: 0.0,
+                },
+                Some(&mut reg),
+            );
+            let ws3_shrunk_w = state.window(w6).expect("w6").desired_pose.rect.width;
+            assert!(ws3_shrunk_w < default_w - 100.0);
+            assert_eq!(
+                state.window(w4).expect("w4").desired_pose.rect.width,
+                default_w,
+                "{layout_id} output 1 ws2 must remain untouched"
+            );
+
+            // Switch output 1 back to workspace 1 -> restores 1226 px while output 2 keeps ws3's shrunk width.
+            let _ = reduce_with_layout(
+                &mut state,
+                Action::FocusOutput { id: OutputId(1) },
+                Some(&mut reg),
+            );
+            let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut reg));
+            assert_eq!(
+                state.window(w1).expect("w1").desired_pose.rect.width,
+                ws1_resized_w,
+                "{layout_id} ws1 must preserve its resized width"
+            );
+            assert_eq!(
+                state.window(w6).expect("w6").desired_pose.rect.width,
+                ws3_shrunk_w,
+                "{layout_id} output 2 ws3 must preserve its shrunk width"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
