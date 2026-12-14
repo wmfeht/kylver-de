@@ -34,7 +34,8 @@ pub struct ManagedOutput {
     pub id: OutputId,
     /// Smithay `wl_output` / `xdg_output` handle.
     pub wl_output: Output,
-    /// Registered Wayland global handle (`None` while the output is disabled).
+    /// Registered Wayland global handle (`None` while the output is disabled or mirroring another
+    /// output).
     pub global: Option<GlobalId>,
     /// Rich output summary synchronized to snapshots, IPC, and protocol clients.
     pub info: OutputSummary,
@@ -109,8 +110,8 @@ impl OutputRegistry {
         }
     }
 
-    /// Registers a new output, publishes its `wl_output` global when enabled, and returns its
-    /// stable [`OutputId`].
+    /// Registers a new output, publishes its `wl_output` global when enabled and independent
+    /// (not mirroring another output), and returns its stable [`OutputId`].
     pub fn register_output(&mut self, dh: &DisplayHandle, info: OutputSummary) -> OutputId {
         self.reap_retired_globals(dh, GLOBAL_REAP_GRACE);
         let id = self.allocate_id();
@@ -121,14 +122,12 @@ impl OutputRegistry {
             .mirror_of
             .as_deref()
             .and_then(|target| self.validate_mirror_target(id, target).ok());
-        if mirror_of.is_none() {
-            normalized.mirror_of = None;
-        }
+        normalized.mirror_of =
+            mirror_of.and_then(|tid| self.outputs.get(&tid).map(|t| t.info.name.clone()));
 
+        let is_independent = normalized.enabled && mirror_of.is_none();
         let wl_output = create_smithay_output(&normalized);
-        let global = normalized
-            .enabled
-            .then(|| wl_output.create_global::<KylverState>(dh));
+        let global = is_independent.then(|| wl_output.create_global::<KylverState>(dh));
         let logical_rect = compute_logical_rect(&normalized);
         let enabled = normalized.enabled;
 
@@ -150,7 +149,8 @@ impl OutputRegistry {
 
     /// Removes output `id`, disables its `wl_output` global (emitting `wl_registry.global_remove`
     /// while safely tolerating in-flight client binds), and clears `mirror_of` on any remaining
-    /// outputs that mirrored `id`.
+    /// outputs that mirrored `id` (publishing their `wl_output` globals when they become
+    /// independent).
     ///
     /// Returns the removed [`ManagedOutput`] alongside the list of [`OutputId`]s whose mirror
     /// target was cleared.
@@ -170,6 +170,9 @@ impl OutputRegistry {
             if other.mirror_of == Some(id) {
                 other.mirror_of = None;
                 other.info.mirror_of = None;
+                if other.is_independent() && other.global.is_none() {
+                    other.global = Some(other.wl_output.create_global::<KylverState>(dh));
+                }
                 unmirrored.push(other.id);
             }
         }
@@ -222,24 +225,24 @@ impl OutputRegistry {
             };
 
             // Recreate the Smithay `Output` global if the connector name changed (e.g. startup
-            // placeholder `"kylver-0"` promoted to real DRM connector `"DP-1"`).
+            // placeholder `"kylver-0"` promoted to real DRM connector `"DP-1"`). Mirrored and
+            // disabled outputs do not publish a separate `wl_output` global so clients never treat
+            // a mirror as extra desktop space.
             name_changed = managed.info.name != normalized.name;
             if name_changed {
                 retired_global = managed.global.take();
                 managed.wl_output = create_smithay_output(&normalized);
-                if normalized.enabled {
+                if will_be_independent {
                     managed.global = Some(managed.wl_output.create_global::<KylverState>(dh));
                 }
             } else {
                 apply_summary_to_smithay_output(&managed.wl_output, &normalized);
-                match (managed.enabled, normalized.enabled) {
-                    (true, false) => {
-                        retired_global = managed.global.take();
-                    }
-                    (false, true) if managed.global.is_none() => {
+                if will_be_independent {
+                    if managed.global.is_none() {
                         managed.global = Some(managed.wl_output.create_global::<KylverState>(dh));
                     }
-                    _ => {}
+                } else {
+                    retired_global = managed.global.take();
                 }
             }
         }
@@ -263,13 +266,17 @@ impl OutputRegistry {
         managed.info = normalized;
 
         // If this output was disabled, clear any mirrors targeting it so they do not point to a
-        // disabled head; otherwise keep mirrored connector names in sync if `id` was renamed.
+        // disabled head (publishing their `wl_output` globals once they become independent);
+        // otherwise keep mirrored connector names in sync if `id` was renamed.
         let mut unmirrored = Vec::new();
         if !new_enabled {
             for other in self.outputs.values_mut() {
                 if other.mirror_of == Some(id) {
                     other.mirror_of = None;
                     other.info.mirror_of = None;
+                    if other.is_independent() && other.global.is_none() {
+                        other.global = Some(other.wl_output.create_global::<KylverState>(dh));
+                    }
                     unmirrored.push(other.id);
                 }
             }
@@ -1160,6 +1167,14 @@ mod tests {
         });
 
         assert_eq!(state.outputs.get(id_b).expect("B").mirror_of, Some(id_a));
+        assert!(
+            state.outputs.get(id_b).expect("B").global.is_none(),
+            "mirrored output B must not publish a wl_output global"
+        );
+        assert!(
+            state.outputs.get(id_a).expect("A").global.is_some(),
+            "independent output A must publish a wl_output global"
+        );
         assert!(!state.core.output(id_b).expect("core B").is_independent());
 
         // Renaming A while enabled keeps B's `info.mirror_of` synchronized.
@@ -1178,9 +1193,14 @@ mod tests {
                 .as_deref(),
             Some("DP-1")
         );
+        assert!(
+            state.outputs.get(id_b).expect("B").global.is_none(),
+            "mirrored output B must keep no wl_output global after target rename"
+        );
 
         // Disable A (C remains independent) -> B must be promoted to independent in BOTH
-        // OutputRegistry and CoreState with a valid non-zero active_workspace distinct from C.
+        // OutputRegistry and CoreState with a valid non-zero active_workspace distinct from C,
+        // and immediately publish its `wl_output` global.
         let mut a_disabled = state.outputs.get(id_a).expect("A").info.clone();
         a_disabled.enabled = false;
         state
@@ -1191,6 +1211,14 @@ mod tests {
         assert!(reg_b.is_independent());
         assert_eq!(reg_b.mirror_of, None);
         assert_eq!(reg_b.info.mirror_of, None);
+        assert!(
+            reg_b.global.is_some(),
+            "promoted output B must immediately publish its wl_output global"
+        );
+        assert!(
+            state.outputs.get(id_a).expect("A").global.is_none(),
+            "disabled output A must withdraw its wl_output global"
+        );
 
         let core_b = state.core.output(id_b).expect("core B");
         let core_c = state.core.output(id_c).expect("core C");
@@ -1206,6 +1234,95 @@ mod tests {
             .expect("snapshot B");
         assert_eq!(snap_b.mirror_of, None);
         assert_eq!(snap_b.active_workspace, core_b.active_workspace);
+    }
+
+    #[test]
+    fn mirrored_output_omits_wl_output_global_and_restores_on_unmirror_or_source_loss() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let dh = display.handle();
+        let mut reg = OutputRegistry::new();
+
+        // 1. Register independent A and initially-mirrored B -> only A publishes a global.
+        let a = reg.register_output(&dh, summary("DP-1", 0, 0, 2560, 1440));
+        let mut b_init = summary("HDMI-A-1", 2560, 0, 1920, 1080);
+        b_init.mirror_of = Some("DP-1".to_owned());
+        let b = reg.register_output(&dh, b_init);
+
+        assert!(reg.get(a).expect("A").global.is_some());
+        assert!(
+            reg.get(b).expect("B").global.is_none(),
+            "registering mirrored output B must omit its wl_output global"
+        );
+        assert_eq!(reg.retired_global_count(), 0);
+
+        // Management/IPC summaries still expose B with its mirror_of metadata.
+        let core = CoreState::new(Size::new(2560, 1440));
+        let summaries = reg.ordered_summaries(a, &core);
+        let b_sum = summaries
+            .iter()
+            .find(|o| o.name == "HDMI-A-1")
+            .expect("B must remain visible in ordered_summaries");
+        assert_eq!(b_sum.mirror_of.as_deref(), Some("DP-1"));
+        assert!(b_sum.enabled);
+
+        // Renaming a mirrored output keeps its global omitted.
+        let mut b_renamed = reg.get(b).expect("B").info.clone();
+        b_renamed.name = "HDMI-A-2".to_owned();
+        reg.update_output(&dh, b, b_renamed)
+            .expect("rename mirrored B");
+        assert!(
+            reg.get(b).expect("B").global.is_none(),
+            "renaming mirrored output B must not publish a wl_output global"
+        );
+
+        // 2. Unmirror B -> immediately publishes its wl_output global.
+        let mut b_unmirrored = reg.get(b).expect("B").info.clone();
+        b_unmirrored.mirror_of = None;
+        reg.update_output(&dh, b, b_unmirrored).expect("unmirror B");
+        assert!(
+            reg.get(b).expect("B").global.is_some(),
+            "unmirroring B must publish its wl_output global"
+        );
+
+        // 3. Re-mirror B onto A -> retires B's wl_output global.
+        let mut b_remirrored = reg.get(b).expect("B").info.clone();
+        b_remirrored.mirror_of = Some("DP-1".to_owned());
+        reg.update_output(&dh, b, b_remirrored)
+            .expect("re-mirror B onto A");
+        assert!(
+            reg.get(b).expect("B").global.is_none(),
+            "transitioning B into mirror mode must withdraw its wl_output global"
+        );
+        assert_eq!(reg.retired_global_count(), 1);
+
+        // Also register C mirroring B (chain C -> B -> A) and disabled D mirroring A.
+        let mut c_init = summary("DP-2", 4480, 0, 1920, 1080);
+        c_init.mirror_of = Some("HDMI-A-2".to_owned());
+        let c = reg.register_output(&dh, c_init);
+        let mut d_init = summary("DP-3", 6400, 0, 1920, 1080);
+        d_init.enabled = false;
+        d_init.mirror_of = Some("DP-1".to_owned());
+        let d = reg.register_output(&dh, d_init);
+        assert!(reg.get(c).expect("C").global.is_none());
+        assert!(reg.get(d).expect("D").global.is_none());
+
+        // 4. Removing mirror source A unmirrors B (restoring B's global) and clears D's mirror_of
+        //    WITHOUT publishing a global for disabled D; C stays mirrored to B with no global.
+        let (_, unmirrored) = reg.remove_output(&dh, a).expect("remove A");
+        assert!(unmirrored.contains(&b));
+        assert!(unmirrored.contains(&d));
+        assert!(
+            reg.get(b).expect("B").global.is_some(),
+            "removing mirror source A must restore B's wl_output global"
+        );
+        assert!(
+            reg.get(c).expect("C").global.is_none(),
+            "second-hop mirror C (still mirroring B) must keep no wl_output global"
+        );
+        assert!(
+            reg.get(d).expect("D").global.is_none(),
+            "disabled output D must not gain a wl_output global when mirror source A is removed"
+        );
     }
 
     #[test]

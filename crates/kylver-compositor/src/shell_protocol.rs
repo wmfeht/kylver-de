@@ -1349,9 +1349,19 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
                 let numeric_id = state.shell.allocate_panel_id();
                 let panel_resource = data_init.init(id, numeric_id);
 
-                let requested_output = output
-                    .as_ref()
-                    .and_then(|res| state.outputs.output_by_resource(res));
+                let requested_output = if let Some(res) = output.as_ref() {
+                    let Some(out) = state
+                        .outputs
+                        .output_by_resource(res)
+                        .filter(|out| out.is_independent())
+                    else {
+                        panel_resource.closed();
+                        return;
+                    };
+                    Some(out)
+                } else {
+                    None
+                };
                 let pinned_output_id = requested_output.map(|out| out.id);
                 let target_output = requested_output
                     .or_else(|| state.focused_output())

@@ -684,7 +684,7 @@ impl KylverState {
         let Some(output_name) = self
             .outputs
             .get(output_id)
-            .filter(|out| out.enabled)
+            .filter(|out| out.is_independent())
             .map(|out| out.info.name.as_str())
         else {
             return false;
@@ -1402,7 +1402,7 @@ fn resolve_target_geometry(
             let managed = state
                 .outputs
                 .output_by_name(name)
-                .filter(|out| out.enabled)?;
+                .filter(|out| out.is_independent())?;
             let target_spec = output_render_target_spec(managed);
             let (phys_w, phys_h) = target_spec.physical_size;
             Some(ResolvedTargetGeometry {
@@ -1421,7 +1421,7 @@ fn resolve_target_geometry(
             let managed = state
                 .outputs
                 .get(output_id)
-                .filter(|out| out.enabled)
+                .filter(|out| out.is_independent())
                 .or_else(|| state.primary_output())?;
             let pose = resolve_isolated_window_pose(state, *win_id, managed.id)?;
             let target_spec = output_render_target_spec(managed);
@@ -1744,7 +1744,7 @@ impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for KylverState {
             let target = state
                 .outputs
                 .output_by_resource(&output)
-                .filter(|out| out.enabled)
+                .filter(|out| out.is_independent())
                 .map_or(CaptureSourceTarget::Invalid, |out| {
                     CaptureSourceTarget::Output(out.info.name.clone())
                 });
@@ -4689,5 +4689,107 @@ mod tests {
         cap.pump(&mut display, &mut state);
         assert!(!state.image_capture.has_in_flight_frames());
         assert!(state.image_capture.sessions.is_empty());
+    }
+
+    #[test]
+    fn stale_output_capture_source_stops_sessions_after_output_enters_mirror_mode() {
+        let (mut display, mut state) = init_test_compositor(160, 120);
+        let primary_name = state
+            .primary_output()
+            .expect("primary output")
+            .info
+            .name
+            .clone();
+        let second_id = state.add_output(kylver_protocol::ipc::OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 128,
+            height: 96,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 160,
+            y: 0,
+            enabled: true,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        });
+
+        let mut cap = ConnectedTestClient::connect(
+            &mut display,
+            &mut state,
+            Arc::new(ClientState::default()),
+        );
+        let cap_qh = cap.queue.handle();
+        let copy_mgr = cap.state.copy_mgr.clone().expect("copy_mgr");
+        let ptr = cap.state.pointer.clone().expect("wl_pointer");
+
+        // Create an `ext_image_capture_source_v1` and an active session for DP-2 BEFORE it
+        // transitions into mirror mode.
+        let second_wl_output = cap.state.outputs[1].clone();
+        let stale_src = cap
+            .state
+            .output_source_mgr
+            .clone()
+            .expect("out_src_mgr")
+            .create_source(&second_wl_output, &cap_qh, ());
+        let active_slot = cap.state.alloc_session_slot();
+        let _active_sess = copy_mgr.create_session(
+            &stale_src,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            &cap_qh,
+            active_slot,
+        );
+        cap.pump(&mut display, &mut state);
+        assert!(
+            !cap.state.sessions[active_slot].stopped,
+            "session on independent DP-2 must be active before mirroring"
+        );
+
+        // Transition DP-2 into mirror mode targeting the primary output.
+        let mut mirrored_dp2 = state.outputs.get(second_id).expect("DP-2").info.clone();
+        mirrored_dp2.mirror_of = Some(primary_name);
+        state
+            .reconfigure_output(second_id, mirrored_dp2)
+            .expect("mirror DP-2 onto primary");
+        cap.pump(&mut display, &mut state);
+
+        assert!(
+            cap.state.sessions[active_slot].stopped,
+            "active capture session on DP-2 must receive stopped() when DP-2 enters mirror mode"
+        );
+        assert!(
+            !state.has_due_image_copy_captures_for_output(second_id),
+            "mirrored output must never report due image-copy captures"
+        );
+
+        // Using the pre-existing `ext_image_capture_source_v1` to create a new capture session
+        // or cursor session after DP-2 entered mirror mode must reject the mirrored target
+        // immediately (`stopped()` on capture sessions and zero active cursor sessions).
+        let stale_sess_slot = cap.state.alloc_session_slot();
+        let _stale_sess = copy_mgr.create_session(
+            &stale_src,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            &cap_qh,
+            stale_sess_slot,
+        );
+        let stale_cursor_slot = cap.state.alloc_cursor_slot();
+        let stale_cursor_sess =
+            copy_mgr.create_pointer_cursor_session(&stale_src, &ptr, &cap_qh, stale_cursor_slot);
+        let stale_cursor_inner_slot = cap.state.alloc_session_slot();
+        let _stale_cursor_inner =
+            stale_cursor_sess.get_capture_session(&cap_qh, stale_cursor_inner_slot);
+        cap.pump(&mut display, &mut state);
+
+        assert!(
+            cap.state.sessions[stale_sess_slot].stopped,
+            "create_session on stale source for mirrored output must immediately emit stopped()"
+        );
+        assert_eq!(
+            state.image_capture.active_cursor_session_count(),
+            0,
+            "create_pointer_cursor_session on stale source for mirrored output must not register an active cursor session"
+        );
+        assert!(
+            cap.state.sessions[stale_cursor_inner_slot].stopped,
+            "cursor session inner capture session on stale source for mirrored output must immediately emit stopped()"
+        );
     }
 }

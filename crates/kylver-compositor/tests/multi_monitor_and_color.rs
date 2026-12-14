@@ -97,10 +97,16 @@ use wayland_protocols::{
         wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
         wp_fractional_scale_v1::{self, WpFractionalScaleV1},
     },
-    xdg::shell::client::{
-        xdg_surface::{self, XdgSurface},
-        xdg_toplevel::{self, XdgToplevel},
-        xdg_wm_base::{self, XdgWmBase},
+    xdg::{
+        shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::{self, XdgToplevel},
+            xdg_wm_base::{self, XdgWmBase},
+        },
+        xdg_output::zv1::client::{
+            zxdg_output_manager_v1::{self, ZxdgOutputManagerV1},
+            zxdg_output_v1::{self, ZxdgOutputV1},
+        },
     },
 };
 
@@ -2095,5 +2101,513 @@ fn stage_b_llvmpipe_rotated_scaled_blur_and_shader_ctm_pixels() {
     assert!(
         top_warm[0] > top_warm[2],
         "cool blue-white window must become warm (R > B) under 3400K shader CTM: warm={top_warm:?}"
+    );
+}
+
+// ============================================================================
+// Test 6: Mirrored Output `wl_output` / `xdg_output` Visibility & Management
+// ============================================================================
+
+#[derive(Default)]
+struct MirrorObserverOutput {
+    proxy: Option<WlOutput>,
+    xdg_output: Option<ZxdgOutputV1>,
+    name: Option<String>,
+    logical_pos: Option<(i32, i32)>,
+    logical_size: Option<(i32, i32)>,
+}
+
+#[derive(Default)]
+struct MirrorObserverClient {
+    compositor: Option<WlCompositor>,
+    shell_manager: Option<KylverShellManagerV1>,
+    xdg_output_mgr: Option<ZxdgOutputManagerV1>,
+    wlr_mgr_global: Option<(u32, u32)>,
+    outputs: HashMap<u32, MirrorObserverOutput>,
+    removed_globals: Vec<u32>,
+    closed_panels: Vec<String>,
+}
+
+impl MirrorObserverClient {
+    fn active_output_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .outputs
+            .values()
+            .filter_map(|o| o.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn find_output(&self, target_name: &str) -> Option<(u32, &MirrorObserverOutput)> {
+        self.outputs
+            .iter()
+            .find(|(_, o)| o.name.as_deref() == Some(target_name))
+            .map(|(&gname, o)| (gname, o))
+    }
+}
+
+impl Dispatch<WlRegistry, ()> for MirrorObserverClient {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "kylver_shell_manager_v1" => {
+                    state.shell_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                }
+                "zxdg_output_manager_v1" => {
+                    let mgr: ZxdgOutputManagerV1 = registry.bind(name, version.min(3), qh, ());
+                    for (&global_name, entry) in &mut state.outputs {
+                        if entry.xdg_output.is_none()
+                            && let Some(ref wl_out) = entry.proxy
+                        {
+                            entry.xdg_output = Some(mgr.get_xdg_output(wl_out, qh, global_name));
+                        }
+                    }
+                    state.xdg_output_mgr = Some(mgr);
+                }
+                "zwlr_output_manager_v1" => {
+                    state.wlr_mgr_global = Some((name, version));
+                }
+                "wl_output" => {
+                    let out: WlOutput = registry.bind(name, version.min(4), qh, name);
+                    let xdg_output = state
+                        .xdg_output_mgr
+                        .as_ref()
+                        .map(|mgr| mgr.get_xdg_output(&out, qh, name));
+                    state.outputs.insert(
+                        name,
+                        MirrorObserverOutput {
+                            proxy: Some(out),
+                            xdg_output,
+                            ..MirrorObserverOutput::default()
+                        },
+                    );
+                }
+                _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                state.removed_globals.push(name);
+                if let Some(removed) = state.outputs.remove(&name) {
+                    if let Some(xdg_out) = removed.xdg_output {
+                        xdg_out.destroy();
+                    }
+                    if let Some(wl_out) = removed.proxy
+                        && wl_out.version() >= 3
+                    {
+                        wl_out.release();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlCompositor, ()> for MirrorObserverClient {
+    fn event(
+        _: &mut Self,
+        _: &WlCompositor,
+        _: wl_compositor::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlSurface, ()> for MirrorObserverClient {
+    fn event(
+        _: &mut Self,
+        _: &WlSurface,
+        _: wl_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<KylverShellManagerV1, ()> for MirrorObserverClient {
+    fn event(
+        _: &mut Self,
+        _: &KylverShellManagerV1,
+        _: kylver_shell_manager_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<KylverShellPanelV1, String> for MirrorObserverClient {
+    fn event(
+        state: &mut Self,
+        _: &KylverShellPanelV1,
+        event: kylver_shell_panel_v1::Event,
+        panel_id: &String,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, kylver_shell_panel_v1::Event::Closed) {
+            state.closed_panels.push(panel_id.clone());
+        }
+    }
+}
+
+impl Dispatch<ZxdgOutputManagerV1, ()> for MirrorObserverClient {
+    fn event(
+        _: &mut Self,
+        _: &ZxdgOutputManagerV1,
+        _: zxdg_output_manager_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlOutput, u32> for MirrorObserverClient {
+    fn event(
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        global_name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event
+            && let Some(entry) = state.outputs.get_mut(global_name)
+        {
+            entry.name = Some(name);
+        }
+    }
+}
+
+impl Dispatch<ZxdgOutputV1, u32> for MirrorObserverClient {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        global_name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(entry) = state.outputs.get_mut(global_name) else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                entry.logical_pos = Some((x, y));
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                entry.logical_size = Some((width, height));
+            }
+            zxdg_output_v1::Event::Name { name } if entry.name.is_none() => {
+                entry.name = Some(name);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn ipc_list_monitors(
+    ipc_server: &mut IpcServer,
+    socket_path: &std::path::Path,
+    state: &mut KylverState,
+) -> Vec<OutputSummary> {
+    let sock_for_thread = socket_path.to_path_buf();
+    let client_thread = thread::spawn(move || {
+        send_request(
+            &sock_for_thread,
+            &ControlRequest::Monitor {
+                command: MonitorCommand::List,
+            },
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !client_thread.is_finished() && Instant::now() < deadline {
+        let _ = ipc_server.poll(state);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let response = client_thread
+        .join()
+        .expect("IPC client thread join")
+        .expect("IPC monitor list response");
+    match response {
+        ControlResponse::Ok {
+            data: Some(data), ..
+        } => serde_json::from_value(data).expect("deserialize monitor list outputs"),
+        other => panic!("unexpected ControlRequest::Monitor List response: {other:?}"),
+    }
+}
+
+#[test]
+fn mirrored_output_hides_wl_output_global_while_preserving_management_and_restores_on_unmirror_or_source_loss()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let monitors_path = tmp.path().join("monitors.toml");
+    let ipc_socket_path = tmp.path().join("kylver-mirror-test.sock");
+
+    let (mut display, mut state) = create_headless_compositor(Size::new(2560, 1440), "mirror");
+    state.monitor_store = MonitorConfigStore::load_from_path(&monitors_path);
+    state.configure_primary_output(dp1_summary());
+    let dp1_id = state.primary_output().expect("DP-1 primary").id;
+
+    // Register HDMI-A-1 already configured to mirror DP-1 at x=2048.
+    let mut hdmi_mirrored = hdmi1_summary();
+    hdmi_mirrored.mirror_of = Some("DP-1".to_owned());
+    let hdmi_id = state.add_output(hdmi_mirrored);
+    let mut ipc_server = IpcServer::bind(ipc_socket_path.clone()).expect("bind IpcServer");
+
+    // Connect a trusted client observing `wl_output`, `zxdg_output_v1`, `kylver_shell_manager_v1`,
+    // and `zwlr_output_manager_v1`.
+    let (server_sock, client_sock) = UnixStream::pair().expect("mirror client socketpair");
+    let _client_handle = display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+        .expect("insert mirror observer client");
+    let conn = Connection::from_socket(client_sock).expect("Wayland connection");
+    let mut queue: EventQueue<MirrorObserverClient> = conn.new_event_queue();
+    let qh = queue.handle();
+    let mut obs = MirrorObserverClient::default();
+    let registry = conn.display().get_registry(&qh, ());
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut obs, 5);
+
+    // Bind `zwlr_output_manager_v1` on the same connection to inspect management heads.
+    let (mgr_name, mgr_ver) = obs
+        .wlr_mgr_global
+        .expect("zwlr_output_manager_v1 must be advertised");
+    let wlr_log = Arc::new(Mutex::new(WlrManagerLog::default()));
+    let _mgr_id = conn
+        .backend()
+        .send_request(
+            Message {
+                sender_id: registry.id(),
+                opcode: 0, // wl_registry::bind
+                args: vec![
+                    Argument::Uint(mgr_name),
+                    Argument::Str(Some(Box::new(
+                        std::ffi::CString::new("zwlr_output_manager_v1").expect("cstring"),
+                    ))),
+                    Argument::Uint(mgr_ver.min(4)),
+                    Argument::NewId(ClientObjectId::null()),
+                ]
+                .into(),
+            },
+            Some(Arc::new(WlrManagerObjData {
+                log: Arc::clone(&wlr_log),
+            })),
+            Some((ServerMgr::interface(), mgr_ver.min(4))),
+        )
+        .expect("bind zwlr_output_manager_v1");
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut obs, 5);
+
+    // 1. Mirrored HDMI-A-1 MUST NOT be advertised as a separate `wl_output` / `zxdg_output_v1`,
+    //    so Wayland clients see ONLY independent DP-1 (2048x1152 at 0,0).
+    assert_eq!(
+        obs.active_output_names(),
+        vec!["DP-1".to_owned()],
+        "clients must only see independent wl_output DP-1 while HDMI-A-1 mirrors DP-1"
+    );
+    let (_, dp1_entry) = obs.find_output("DP-1").expect("DP-1 wl_output");
+    assert_eq!(dp1_entry.logical_pos, Some((0, 0)));
+    assert_eq!(dp1_entry.logical_size, Some((2048, 1152)));
+
+    // Management interfaces (`zwlr_output_management_v1` and IPC `Monitor::List` / Settings)
+    // MUST STILL expose HDMI-A-1 with its `mirror_of` metadata so users can manage/unmirror it!
+    {
+        let log = wlr_log.lock().expect("wlr_log");
+        let mut head_names: Vec<String> = log.heads.values().map(|h| h.name.clone()).collect();
+        head_names.sort();
+        assert_eq!(
+            head_names,
+            vec!["DP-1".to_owned(), "HDMI-A-1".to_owned()],
+            "zwlr_output_management_v1 must still list mirrored HDMI-A-1"
+        );
+    }
+    let ipc_initial = ipc_list_monitors(&mut ipc_server, &ipc_socket_path, &mut state);
+    let hdmi_ipc = ipc_initial
+        .iter()
+        .find(|o| o.name == "HDMI-A-1")
+        .expect("HDMI-A-1 must remain visible in IPC monitor list");
+    assert_eq!(hdmi_ipc.mirror_of.as_deref(), Some("DP-1"));
+    assert!(hdmi_ipc.enabled);
+
+    // 2. Unmirror HDMI-A-1 -> immediately publishes its `wl_output` + `zxdg_output_v1` global.
+    state
+        .apply_monitor_set(
+            "HDMI-A-1",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(String::new()),
+            None,
+        )
+        .expect("unmirror HDMI-A-1");
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut obs, 5);
+
+    assert_eq!(
+        obs.active_output_names(),
+        vec!["DP-1".to_owned(), "HDMI-A-1".to_owned()],
+        "unmirroring HDMI-A-1 must immediately restore its wl_output global"
+    );
+    let (hdmi_global_name, hdmi_entry) = obs.find_output("HDMI-A-1").expect("HDMI-A-1 wl_output");
+    assert_eq!(hdmi_entry.logical_pos, Some((2048, 0)));
+    assert_eq!(hdmi_entry.logical_size, Some((1920, 1080)));
+    let hdmi_wl_out = hdmi_entry.proxy.as_ref().expect("HDMI-A-1 proxy").clone();
+    let dp1_wl_out = obs
+        .find_output("DP-1")
+        .and_then(|(_, e)| e.proxy.clone())
+        .expect("DP-1 proxy");
+
+    // Mount per-output shell bars on both independent outputs.
+    let comp = obs.compositor.as_ref().expect("wl_compositor").clone();
+    let sm = obs.shell_manager.as_ref().expect("shell manager").clone();
+    let bar_dp1_surf = comp.create_surface(&qh, ());
+    let _bar_dp1 = sm.create_panel(
+        &bar_dp1_surf,
+        Some(&dp1_wl_out),
+        PanelRole::Bar,
+        PanelLayer::Bar,
+        "bar:DP-1".to_owned(),
+        &qh,
+        "bar:DP-1".to_owned(),
+    );
+    let bar_hdmi_surf = comp.create_surface(&qh, ());
+    let _bar_hdmi = sm.create_panel(
+        &bar_hdmi_surf,
+        Some(&hdmi_wl_out),
+        PanelRole::Bar,
+        PanelLayer::Bar,
+        "bar:HDMI-A-1".to_owned(),
+        &qh,
+        "bar:HDMI-A-1".to_owned(),
+    );
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut obs, 4);
+
+    // 3. Re-mirror HDMI-A-1 onto DP-1 -> withdraws HDMI-A-1's `wl_output` global, closes
+    //    `bar:HDMI-A-1` while keeping `bar:DP-1` open, and keeps HDMI-A-1 visible in IPC/wlr-mgmt.
+    state
+        .apply_monitor_set(
+            "HDMI-A-1",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("DP-1".to_owned()),
+            None,
+        )
+        .expect("mirror HDMI-A-1 onto DP-1");
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut obs, 5);
+
+    assert!(
+        obs.removed_globals.contains(&hdmi_global_name),
+        "re-mirroring HDMI-A-1 must withdraw its wl_output global ({hdmi_global_name}), removed={:?}",
+        obs.removed_globals
+    );
+    assert_eq!(
+        obs.active_output_names(),
+        vec!["DP-1".to_owned()],
+        "Wayland client must only see DP-1 after HDMI-A-1 enters mirror mode"
+    );
+    assert!(
+        obs.closed_panels.iter().any(|p| p == "bar:HDMI-A-1"),
+        "bar:HDMI-A-1 must close when HDMI-A-1 enters mirror mode: {:?}",
+        obs.closed_panels
+    );
+    assert!(
+        !obs.closed_panels.iter().any(|p| p == "bar:DP-1"),
+        "bar:DP-1 must stay open when HDMI-A-1 enters mirror mode"
+    );
+    let ipc_mirrored = ipc_list_monitors(&mut ipc_server, &ipc_socket_path, &mut state);
+    assert_eq!(
+        ipc_mirrored
+            .iter()
+            .find(|o| o.name == "HDMI-A-1")
+            .and_then(|o| o.mirror_of.as_deref()),
+        Some("DP-1"),
+        "IPC monitor list must still report HDMI-A-1 mirroring DP-1"
+    );
+
+    // 4. Disconnect mirror source DP-1 -> HDMI-A-1 falls back to independent and immediately
+    //    re-publishes its `wl_output` + `zxdg_output_v1` global.
+    assert!(state.remove_output(dp1_id).is_some());
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut obs, 5);
+
+    assert_eq!(
+        obs.active_output_names(),
+        vec!["HDMI-A-1".to_owned()],
+        "disconnecting mirror source DP-1 must restore HDMI-A-1 wl_output global"
+    );
+    let (_, restored_hdmi) = obs.find_output("HDMI-A-1").expect("restored HDMI-A-1");
+    assert_eq!(restored_hdmi.logical_pos, Some((2048, 0)));
+    assert_eq!(restored_hdmi.logical_size, Some((1920, 1080)));
+    assert_eq!(
+        state.outputs.get(hdmi_id).expect("HDMI-A-1").mirror_of,
+        None
+    );
+
+    // 5. Add DP-2 mirroring HDMI-A-1 and independent DP-3, then DISABLE mirror source HDMI-A-1 ->
+    //    DP-2 falls back to independent and immediately publishes its `wl_output` global.
+    let mut dp2 = hdmi1_summary();
+    dp2.name = "DP-2".to_owned();
+    dp2.x = 3968;
+    dp2.mirror_of = Some("HDMI-A-1".to_owned());
+    let _dp2_id = state.add_output(dp2);
+
+    let mut dp3 = hdmi1_summary();
+    dp3.name = "DP-3".to_owned();
+    dp3.x = 5888;
+    dp3.mirror_of = None;
+    let _dp3_id = state.add_output(dp3);
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut obs, 5);
+
+    assert_eq!(
+        obs.active_output_names(),
+        vec!["DP-3".to_owned(), "HDMI-A-1".to_owned()],
+        "DP-2 must not advertise a wl_output global while mirroring HDMI-A-1"
+    );
+
+    state
+        .apply_monitor_set(
+            "HDMI-A-1",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .expect("disable mirror source HDMI-A-1 while DP-3 remains independent");
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut obs, 5);
+
+    assert_eq!(
+        obs.active_output_names(),
+        vec!["DP-2".to_owned(), "DP-3".to_owned()],
+        "disabling mirror source HDMI-A-1 must promote DP-2 and immediately advertise its wl_output global"
     );
 }
