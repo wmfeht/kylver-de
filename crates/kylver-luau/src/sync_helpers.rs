@@ -73,16 +73,12 @@ fn build_color_table(lua: &Lua) -> mlua::Result<Table> {
 
     tbl.set(
         "rgba_css",
-        lua.create_function(|_, (hex, alpha): (String, Option<f64>)| {
-            format_rgba_css(&hex, alpha)
-        })?,
+        lua.create_function(|_, (hex, alpha): (String, Option<f64>)| format_rgba_css(&hex, alpha))?,
     )?;
 
     tbl.set(
         "argb_hex",
-        lua.create_function(|_, (hex, alpha): (String, Option<f64>)| {
-            format_argb_hex(&hex, alpha)
-        })?,
+        lua.create_function(|_, (hex, alpha): (String, Option<f64>)| format_argb_hex(&hex, alpha))?,
     )?;
 
     tbl.set(

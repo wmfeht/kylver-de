@@ -940,7 +940,12 @@ fn transform_text(text: TextTokens, base_bg: Rgba, is_light: bool, tone: ThemeTo
                 strong = oklab_to_srgb(strong_lab, strong.a);
             }
             if strong.contrast_ratio(base_bg) < base.contrast_ratio(base_bg) {
-                strong = ensure_contrast(strong, base_bg, base.contrast_ratio(base_bg), prefer_lighter);
+                strong = ensure_contrast(
+                    strong,
+                    base_bg,
+                    base.contrast_ratio(base_bg),
+                    prefer_lighter,
+                );
             }
             let muted = ensure_contrast(
                 text.muted.shift_oklab_lightness(dir * 0.08),
@@ -1318,7 +1323,10 @@ mod tests {
 
         let mut down = [0.6_f32, 0.7, 0.8];
         enforce_min_step_down(&mut down, 0.02, 0.9, 0.4);
-        assert!(down.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(
+            down.iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
 
         let mut nan_bounds = [0.3_f32, 0.5];
         enforce_min_step_up(&mut nan_bounds, 0.02, f32::NAN, f32::INFINITY);
@@ -1382,8 +1390,16 @@ mod tests {
                 let ansi = toned.resolved_ansi();
                 let bg = toned.surface.base;
                 let colors = ansi.as_array();
-                let chroma_floor = if tone == ThemeTone::Contrast { 4.5 } else { 3.0 };
-                let white_floor = if tone == ThemeTone::Contrast { 7.0 } else { 4.5 };
+                let chroma_floor = if tone == ThemeTone::Contrast {
+                    4.5
+                } else {
+                    3.0
+                };
+                let white_floor = if tone == ThemeTone::Contrast {
+                    7.0
+                } else {
+                    4.5
+                };
                 let bright_white_floor = if tone == ThemeTone::Contrast {
                     10.0
                 } else {
@@ -1573,7 +1589,10 @@ mod tests {
             );
             let hue_diff = (sat_lab.hue_radians() - orig_hue)
                 .rem_euclid(std::f32::consts::TAU)
-                .min(std::f32::consts::TAU - (sat_lab.hue_radians() - orig_hue).rem_euclid(std::f32::consts::TAU));
+                .min(
+                    std::f32::consts::TAU
+                        - (sat_lab.hue_radians() - orig_hue).rem_euclid(std::f32::consts::TAU),
+                );
             assert!(
                 hue_diff < 0.08,
                 "scale_oklab_chroma({factor}) skewed hue by {hue_diff} rad"
@@ -1589,7 +1608,10 @@ mod tests {
         close_dark.text.base = Rgba::from_rgb8(0xcd, 0xd1, 0xd9);
         let toned_dark = close_dark.with_tone(ThemeTone::Contrast);
         assert!(
-            toned_dark.surface.base.contrast_ratio(toned_dark.text.strong)
+            toned_dark
+                .surface
+                .base
+                .contrast_ratio(toned_dark.text.strong)
                 >= toned_dark.surface.base.contrast_ratio(toned_dark.text.base),
             "dark Contrast inverted text.strong contrast behind text.base"
         );
@@ -1604,12 +1626,19 @@ mod tests {
         close_light.text.base = Rgba::from_rgb8(0x27, 0x2b, 0x33);
         let toned_light = close_light.with_tone(ThemeTone::Contrast);
         assert!(
-            toned_light.surface.base.contrast_ratio(toned_light.text.strong)
-                >= toned_light.surface.base.contrast_ratio(toned_light.text.base),
+            toned_light
+                .surface
+                .base
+                .contrast_ratio(toned_light.text.strong)
+                >= toned_light
+                    .surface
+                    .base
+                    .contrast_ratio(toned_light.text.base),
             "light Contrast inverted text.strong contrast behind text.base"
         );
         assert!(
-            srgb_to_oklab(toned_light.text.strong).l <= srgb_to_oklab(toned_light.text.base).l + 1e-5,
+            srgb_to_oklab(toned_light.text.strong).l
+                <= srgb_to_oklab(toned_light.text.base).l + 1e-5,
             "light Contrast inverted text.strong lightness behind text.base"
         );
     }

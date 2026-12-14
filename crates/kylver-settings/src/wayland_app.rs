@@ -119,6 +119,7 @@ pub(crate) const fn adaptive_poll_interval(
             Some(Duration::from_millis(1500))
         }
         SettingsPage::Appearance
+        | SettingsPage::AppSync
         | SettingsPage::Bar
         | SettingsPage::Launcher
         | SettingsPage::Notifications

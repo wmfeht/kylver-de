@@ -8,18 +8,20 @@ use std::time::{Duration, Instant};
 
 use kylver_kit::{IconName, KylverLook, ScrollBar};
 use kylver_luau::{
-    LockscreenKeybindPolicy, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, format_key_chord,
-    validate_chord,
+    LockscreenKeybindPolicy, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, ManifestSource,
+    format_key_chord, validate_chord,
 };
-use kylver_protocol::ipc::OutputSummary;
+use kylver_protocol::ipc::{
+    OutputSummary, SyncPreviewReport, SyncTargetMode, SyncTargetState, SyncToneOverride,
+};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
     AutostartEntry, BarBackgroundMode, BarLayoutConfig, BarPosition, BarZone, BluetoothSnapshot,
     EditorTarget, LauncherLayout, LidCloseAction, NewAutostartSpec, NotificationsConfig,
-    PinnedLayout, PipeWireSnapshot, PowerButtonAction, ShellConfig,
+    PinnedLayout, PipeWireSnapshot, PowerButtonAction, ShellConfig, SyncPluginDescriptor,
 };
 use kylver_tokens::{
-    InputConfig, MotionOverride, SurfaceEffectsOverride, ThemeOverride, ThemeSnapshot,
+    InputConfig, MotionOverride, SurfaceEffectsOverride, ThemeOverride, ThemeSnapshot, ThemeTone,
     TransparencyOverride, TypeOverride, WallpaperFit,
 };
 use rune::{Key, KeyEvent, TextEdit, Tx};
@@ -44,7 +46,7 @@ pub const DISPLAY_REVERT_TIMEOUT_SECS: u8 = 15;
 /// Logical left-rail navigation section grouping related [`SettingsPage`]s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavSection {
-    /// Theme, bar, launcher, and notification personalization.
+    /// Theme, app sync, bar, launcher, and notification personalization.
     Personalization,
     /// Keyboard shortcuts and Luau extensions/scripts.
     Workspace,
@@ -85,6 +87,9 @@ pub enum SettingsPage {
     /// effects & motion.
     #[default]
     Appearance,
+    /// External theme & settings sync, global ThemeTone, per-target overrides, diff preview &
+    /// Luau reducer customization.
+    AppSync,
     /// Bar edge, background, scale, floating margins, behavior toggles, and 5-zone builder.
     Bar,
     /// StartMenu vs Omacast, pinned layout, open windows, recents, top inset, and `pins.toml`.
@@ -116,9 +121,10 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    /// All fifteen settings pages in left-rail declaration order.
-    pub const ALL: [Self; 15] = [
+    /// All sixteen settings pages in left-rail declaration order.
+    pub const ALL: [Self; 16] = [
         Self::Appearance,
+        Self::AppSync,
         Self::Bar,
         Self::Launcher,
         Self::Notifications,
@@ -141,6 +147,7 @@ impl SettingsPage {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "appearance" | "theme" | "style" | "themes" => Some(Self::Appearance),
+            "app-sync" | "appsync" | "sync" | "theme-sync" | "tone" => Some(Self::AppSync),
             "bar" | "panel" | "zones" => Some(Self::Bar),
             "launcher" | "startmenu" | "menu" | "pins" => Some(Self::Launcher),
             "notifications" | "notification" | "notif" | "toasts" | "dnd" => {
@@ -170,7 +177,7 @@ impl SettingsPage {
     #[must_use]
     pub const fn section(self) -> NavSection {
         match self {
-            Self::Appearance | Self::Bar | Self::Launcher | Self::Notifications => {
+            Self::Appearance | Self::AppSync | Self::Bar | Self::Launcher | Self::Notifications => {
                 NavSection::Personalization
             }
             Self::Keybinds | Self::Extensions => NavSection::Workspace,
@@ -186,6 +193,7 @@ impl SettingsPage {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
+            Self::AppSync => "App Sync",
             Self::Bar => "Bar",
             Self::Launcher => "Launcher",
             Self::Notifications => "Notifications",
@@ -208,6 +216,7 @@ impl SettingsPage {
     pub const fn key(self) -> &'static str {
         match self {
             Self::Appearance => "appearance",
+            Self::AppSync => "app-sync",
             Self::Bar => "bar",
             Self::Launcher => "launcher",
             Self::Notifications => "notifications",
@@ -250,12 +259,18 @@ pub struct NavGroup {
     pub entries: &'static [NavEntry],
 }
 
-const PERSONALIZATION_ENTRIES: [NavEntry; 4] = [
+const PERSONALIZATION_ENTRIES: [NavEntry; 5] = [
     NavEntry {
         page: SettingsPage::Appearance,
         label: "Appearance",
         subtitle: "Theme, font, roundness, glow",
         icon: IconName::Palette,
+    },
+    NavEntry {
+        page: SettingsPage::AppSync,
+        label: "App Sync",
+        subtitle: "External themes, tone, reducers",
+        icon: IconName::Refresh,
     },
     NavEntry {
         page: SettingsPage::Bar,
@@ -352,7 +367,7 @@ const SYSTEM_ENTRIES: [NavEntry; 4] = [
     },
 ];
 
-/// Grouped left-rail navigation sections for all 15 Settings pages.
+/// Grouped left-rail navigation sections for all 16 Settings pages.
 pub const NAV_GROUPS: &[NavGroup] = &[
     NavGroup {
         section: NavSection::Personalization,
@@ -376,12 +391,13 @@ pub const NAV_GROUPS: &[NavGroup] = &[
     },
 ];
 
-/// Flat canonical left-rail navigation entries for all 15 pages.
-pub const NAV_ENTRIES: [NavEntry; 15] = [
+/// Flat canonical left-rail navigation entries for all 16 pages.
+pub const NAV_ENTRIES: [NavEntry; 16] = [
     PERSONALIZATION_ENTRIES[0],
     PERSONALIZATION_ENTRIES[1],
     PERSONALIZATION_ENTRIES[2],
     PERSONALIZATION_ENTRIES[3],
+    PERSONALIZATION_ENTRIES[4],
     WORKSPACE_ENTRIES[0],
     WORKSPACE_ENTRIES[1],
     DEVICES_ENTRIES[0],
@@ -461,6 +477,22 @@ pub struct SettingsState {
     pub power_lock: PowerLockSnapshot,
     /// Cached XDG autostart `.desktop` applications.
     pub autostart_entries: Vec<AutostartEntry>,
+    /// Master toggle controlling whether external theme/settings sync is enabled.
+    pub sync_enabled: bool,
+    /// Whether changes to theme, input, wallpaper, or sync config automatically run sync.
+    pub sync_auto: bool,
+    /// Global Strata-style [`ThemeTone`] applied to external sync targets without an override.
+    pub sync_global_tone: ThemeTone,
+    /// Discovered external sync plugin descriptors with RuneShell schemas and live statuses.
+    pub sync_targets: Vec<SyncPluginDescriptor>,
+    /// Currently selected external sync target ID on the App Sync page.
+    pub selected_sync_target: Option<String>,
+    /// Most recent dry-run preview report containing unified diffs, GSettings, and reload hooks.
+    pub sync_preview: Option<SyncPreviewReport>,
+    /// Whether the inline/modal dry-run diff preview panel is currently open.
+    pub sync_preview_modal_open: bool,
+    /// Status toast / banner message shown after Sync Now, Revert, Reset, or Reducer edits.
+    pub sync_feedback: Option<String>,
 
     /// Whether the `xdg_toplevel` window currently has compositor activation.
     pub window_active: bool,
@@ -558,6 +590,8 @@ pub struct SettingsState {
     pub page_bar: ScrollBar,
     /// Theme Library inner viewport scrollbar.
     pub theme_bar: ScrollBar,
+    /// App Sync dry-run diff preview inner viewport scrollbar.
+    pub sync_preview_bar: ScrollBar,
 
     /// Keyed text input state map for dynamic settings rows.
     pub text_edits: HashMap<String, TextEdit>,
@@ -599,6 +633,9 @@ impl SettingsState {
         let audio = host.load_audio();
         let power_lock = host.load_power_lock();
         let autostart_entries = host.list_autostart();
+        let sync_status = host.sync_status();
+        let sync_targets = host.sync_plugin_descriptors();
+        let selected_sync_target = sync_targets.first().map(|t| t.id.clone());
         let selected_extension_id = extensions.first().map(|e| e.id.clone());
         let selected_display_connector = default_selected_display(&displays.outputs);
         let display_draft_outputs = displays.outputs.clone();
@@ -706,6 +743,14 @@ impl SettingsState {
             audio,
             power_lock,
             autostart_entries,
+            sync_enabled: sync_status.enabled,
+            sync_auto: sync_status.auto_sync_on_change,
+            sync_global_tone: sync_status.global_tone,
+            sync_targets,
+            selected_sync_target,
+            sync_preview: None,
+            sync_preview_modal_open: false,
+            sync_feedback: None,
             window_active: true,
             page: initial_page,
             search_query: TextEdit::new(""),
@@ -736,6 +781,7 @@ impl SettingsState {
             rail_bar: settings_bar(),
             page_bar: settings_bar(),
             theme_bar: settings_bar(),
+            sync_preview_bar: settings_bar(),
             text_edits: HashMap::new(),
             draft_edits: HashMap::new(),
             slider_fields: HashMap::new(),
@@ -778,6 +824,7 @@ impl SettingsState {
         self.open_choice = None;
         self.recording_keybind = None;
         self.confirm_reset_all = false;
+        self.sync_preview_modal_open = false;
         self.cancel_wifi_passphrase();
         self.cancel_startup_add_form();
         self.bluetooth_remove_confirm_addr = None;
@@ -786,6 +833,7 @@ impl SettingsState {
         self.close_font_pickers();
         self.page_bar.release();
         self.theme_bar.release();
+        self.sync_preview_bar.release();
     }
 
     /// Jumps directly to the Extensions page with `ext_id` selected (used by Bar zone gear icons).
@@ -840,6 +888,7 @@ impl SettingsState {
         self.refresh_audio();
         self.refresh_power_lock();
         self.refresh_autostart();
+        self.refresh_sync();
 
         if self
             .selected_extension_id
@@ -863,6 +912,11 @@ impl SettingsState {
             ConfigChange::Input => self.refresh_input(),
             ConfigChange::Monitors => self.refresh_displays(),
             ConfigChange::Autostart => self.refresh_autostart(),
+            ConfigChange::SyncConfig => self.refresh_sync(),
+            ConfigChange::Sync => {
+                let _ = self.host.sync_reload_plugins();
+                self.refresh_sync();
+            }
             ConfigChange::Theme
             | ConfigChange::ShellConfig
             | ConfigChange::Keybinds
@@ -959,6 +1013,7 @@ impl SettingsState {
         }
         match page {
             SettingsPage::Appearance => pages::appearance::matches_search(self, &needle),
+            SettingsPage::AppSync => pages::app_sync::matches_search(self, &needle),
             SettingsPage::Bar => pages::bar::matches_search(self, &needle),
             SettingsPage::Launcher => pages::launcher::matches_search(self, &needle),
             SettingsPage::Notifications => pages::notifications::matches_search(self, &needle),
@@ -1173,6 +1228,10 @@ impl SettingsState {
             }
             if self.open_choice.is_some() {
                 self.open_choice = None;
+                return true;
+            }
+            if self.sync_preview_modal_open {
+                self.close_sync_preview();
                 return true;
             }
             if self.confirm_reset_all {
@@ -1907,6 +1966,305 @@ impl SettingsState {
         self.autostart_entries = self.host.list_autostart();
     }
 
+    // ── External App Sync ─────────────────────────────────────────────────────
+
+    /// Refreshes external app sync configuration, tone, and discovered target descriptors from
+    /// [`Self::host`].
+    pub fn refresh_sync(&mut self) {
+        let status = self.host.sync_status();
+        self.sync_enabled = status.enabled;
+        self.sync_auto = status.auto_sync_on_change;
+        self.sync_global_tone = status.global_tone;
+        self.sync_targets = self.host.sync_plugin_descriptors();
+        if self
+            .selected_sync_target
+            .as_deref()
+            .is_none_or(|id| !self.sync_targets.iter().any(|t| t.id == id))
+        {
+            self.selected_sync_target = self.sync_targets.first().map(|t| t.id.clone());
+        }
+    }
+
+    /// Selects sync target `id` to inspect its mode, tone override, actions, and schema settings.
+    pub fn select_sync_target(&mut self, id: &str) {
+        self.selected_sync_target = Some(id.to_owned());
+    }
+
+    fn record_sync_ok(&mut self, feedback: Option<String>) {
+        self.save_error = None;
+        self.status_banner = None;
+        if let Some(msg) = feedback {
+            self.sync_feedback = Some(msg);
+        }
+    }
+
+    fn record_sync_err(&mut self, err: String) {
+        self.save_error = Some(err);
+        self.status_banner = None;
+        self.sync_feedback = None;
+    }
+
+    /// Updates the master external app sync enabled toggle.
+    pub fn set_sync_enabled(&mut self, enabled: bool) {
+        match self.host.sync_set_enabled(enabled) {
+            Ok(()) => self.record_sync_ok(Some(if enabled {
+                "External app sync enabled".to_owned()
+            } else {
+                "External app sync paused".to_owned()
+            })),
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Updates whether theme, wallpaper, input, and setting edits auto-sync external apps.
+    pub fn set_sync_auto(&mut self, auto_sync: bool) {
+        match self.host.sync_set_auto(auto_sync) {
+            Ok(()) => self.record_sync_ok(Some(if auto_sync {
+                "Auto-sync on theme and setting changes enabled".to_owned()
+            } else {
+                "Auto-sync disabled — use Sync Now to apply changes manually".to_owned()
+            })),
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Updates the global Strata-style [`ThemeTone`] applied to synced app palettes.
+    pub fn set_sync_global_tone(&mut self, tone: ThemeTone) {
+        match self.host.sync_set_global_tone(tone) {
+            Ok(()) => {
+                self.record_sync_ok(Some(format!("Global theme tone set to {}", tone.as_str())));
+            }
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Updates the activation mode (`auto`, `enabled`, or `disabled`) for sync target `id`.
+    pub fn set_sync_target_mode(&mut self, id: &str, mode: SyncTargetMode) {
+        match self.host.sync_set_target_mode(id, mode) {
+            Ok(()) => {
+                self.record_sync_ok(Some(format!("Set `{id}` mode to {}", mode.as_str())));
+            }
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Updates or clears (`SyncToneOverride::Inherit`) the tone override for sync target `id`.
+    pub fn set_sync_target_tone(&mut self, id: &str, tone: SyncToneOverride) {
+        match self.host.sync_set_target_tone(id, tone) {
+            Ok(()) => {
+                self.record_sync_ok(Some(format!("Set `{id}` tone to {}", tone.as_str())));
+            }
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Updates a single RuneShell-style setting value for sync target `id`.
+    pub fn update_sync_target_setting(&mut self, id: &str, key: &str, value: Value) {
+        match self.host.sync_set_target_setting(id, key, value) {
+            Ok(()) => self.record_sync_ok(None),
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Appends a non-empty string item to a `StringList` setting on sync target `id`.
+    pub fn add_sync_target_string_list_item(&mut self, id: &str, key: &str, raw_item: &str) {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            return;
+        }
+        let mut list = self
+            .sync_targets
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.resolved_settings.get(key))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        list.push(item.to_owned());
+        let json_list = Value::Array(list.into_iter().map(Value::String).collect());
+        self.update_sync_target_setting(id, key, json_list);
+    }
+
+    /// Removes the element at `index` from a `StringList` setting on sync target `id`.
+    pub fn remove_sync_target_string_list_item(&mut self, id: &str, key: &str, index: usize) {
+        let mut list = self
+            .sync_targets
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.resolved_settings.get(key))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if index < list.len() {
+            list.remove(index);
+            let json_list = Value::Array(list.into_iter().map(Value::String).collect());
+            self.update_sync_target_setting(id, key, json_list);
+        }
+    }
+
+    /// Resets all user setting overrides for sync target `id` back to manifest `[defaults]`.
+    pub fn reset_sync_target_settings(&mut self, id: &str) {
+        match self.host.sync_reset_target_settings(id) {
+            Ok(()) => {
+                self.clear_cached_editors();
+                self.record_sync_ok(Some(format!("Reset settings for `{id}` to defaults")));
+            }
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Executes external app sync immediately for all active targets (`target = None`) or a single
+    /// target (`target = Some(id)`), optionally force-overwriting conflicting files.
+    pub fn run_sync_now(&mut self, target: Option<String>, force: bool) {
+        match self.host.sync_run(target.as_deref(), force) {
+            Ok(report) => {
+                let total = report.targets.len();
+                let written: usize = report.targets.iter().map(|t| t.files_written).sum();
+                let reloads: usize = report.targets.iter().map(|t| t.reloads_fired).sum();
+                let conflicts = report
+                    .targets
+                    .iter()
+                    .filter(|t| t.status == SyncTargetState::Conflict)
+                    .count();
+                let errors = report
+                    .targets
+                    .iter()
+                    .filter(|t| t.status == SyncTargetState::Error)
+                    .count();
+                let summary = if errors > 0 {
+                    format!(
+                        "Sync completed with {errors} error(s) across {total} target(s) ({written} file(s) written)"
+                    )
+                } else if conflicts > 0 {
+                    format!(
+                        "Sync paused on {conflicts} conflict(s) — review Preview Diff or use Force Overwrite"
+                    )
+                } else if total == 0 {
+                    "No active sync targets to update".to_owned()
+                } else if force {
+                    format!(
+                        "Force-synced {total} target(s) ({written} file(s) written, {reloads} reload(s))"
+                    )
+                } else {
+                    format!(
+                        "Synced {total} target(s) ({written} file(s) written, {reloads} reload(s))"
+                    )
+                };
+                self.record_sync_ok(Some(summary));
+            }
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Evaluates dry-run unified diffs, planned GSettings mutations, and reload hooks without
+    /// modifying disk, opening the diff preview panel.
+    pub fn preview_sync_target(&mut self, target: Option<String>) {
+        match self.host.sync_preview(target.as_deref()) {
+            Ok(report) => {
+                self.record_sync_ok(None);
+                self.sync_preview = Some(report);
+                self.sync_preview_modal_open = true;
+                self.sync_preview_bar.release();
+            }
+            Err(err) => self.record_sync_err(err),
+        }
+    }
+
+    /// Closes the dry-run diff preview panel.
+    pub fn close_sync_preview(&mut self) {
+        self.sync_preview_modal_open = false;
+        self.sync_preview_bar.release();
+    }
+
+    /// Cleanly reverts all Kylver-managed files and blocks for sync target `id`.
+    pub fn revert_sync_target(&mut self, id: &str) {
+        match self.host.sync_revert(id) {
+            Ok(outcome) => self.record_sync_ok(Some(format!(
+                "Reverted `{}` ({} file(s) restored or removed)",
+                outcome.target_id, outcome.files_written
+            ))),
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Opens sync target `id`'s `sync.luau` reducer in the native text editor, safely copying a
+    /// bundled plugin directory into `~/.config/kylver/sync/<id>/` on first edit.
+    pub fn customize_sync_reducer(&mut self, id: &str) {
+        if !is_safe_sync_target_id(id) {
+            self.record_sync_err(format!("Invalid sync target ID `{id}`"));
+            return;
+        }
+        let Some(desc) = self.sync_targets.iter().find(|t| t.id == id).cloned() else {
+            self.record_sync_err(format!("Unknown sync target `{id}`"));
+            return;
+        };
+        if !is_safe_sync_target_id(&desc.id) {
+            self.record_sync_err(format!("Invalid sync target ID `{}`", desc.id));
+            return;
+        }
+
+        let entry_file = desc
+            .entry_path
+            .strip_prefix(&desc.plugin_dir)
+            .ok()
+            .and_then(|rel| rel.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("sync.luau")
+            .to_owned();
+
+        let target = if desc.source == ManifestSource::Bundled {
+            EditorTarget::BundledPlugin {
+                bundled_dir: desc.plugin_dir,
+                user_dir: self.diagnostics.sync_dir.join(&desc.id),
+                entry_file,
+            }
+        } else {
+            EditorTarget::File(desc.entry_path)
+        };
+
+        match self.host.open_in_editor(&target) {
+            Ok(msg) => {
+                self.record_sync_ok(Some(msg));
+                let _ = self.host.sync_reload_plugins();
+                self.refresh_sync();
+            }
+            Err(err) => self.record_sync_err(err),
+        }
+    }
+
+    /// Re-discovers sync plugins from disk and refreshes the App Sync page state.
+    pub fn reload_sync_plugins(&mut self) {
+        match self.host.sync_reload_plugins() {
+            Ok(()) => self.record_sync_ok(Some("Reloaded external sync plugins".to_owned())),
+            Err(err) => self.record_sync_err(err),
+        }
+        self.refresh_sync();
+    }
+
+    /// Dismisses any visible App Sync status feedback banner.
+    pub fn dismiss_sync_feedback(&mut self) {
+        self.sync_feedback = None;
+    }
+
     /// Refreshes only the live hardware snapshot backing the currently active [`Self::page`],
     /// returning `true` when the cached snapshot actually changed (for adaptive polling).
     pub fn refresh_active_hardware_page(&mut self) -> bool {
@@ -1970,6 +2328,7 @@ impl SettingsState {
                 }
             }
             SettingsPage::Appearance
+            | SettingsPage::AppSync
             | SettingsPage::Bar
             | SettingsPage::Launcher
             | SettingsPage::Notifications
@@ -2621,6 +2980,26 @@ fn char_to_chord_key(ch: char, shift: bool) -> Option<String> {
     }
 }
 
+/// Validates that a sync target plugin `id` is a single normal path segment safe to join onto
+/// `~/.config/kylver/sync/` (rejecting empty strings, `.`, `..`, path separators, NUL bytes, or
+/// any `..` substring).
+#[must_use]
+pub fn is_safe_sync_target_id(id: &str) -> bool {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('\0')
+    {
+        return false;
+    }
+    let mut components = Path::new(id).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -2815,6 +3194,11 @@ mod tests {
             ("THEME", SettingsPage::Appearance),
             ("style", SettingsPage::Appearance),
             ("themes", SettingsPage::Appearance),
+            ("app-sync", SettingsPage::AppSync),
+            ("appsync", SettingsPage::AppSync),
+            ("sync", SettingsPage::AppSync),
+            ("theme-sync", SettingsPage::AppSync),
+            ("tone", SettingsPage::AppSync),
             ("bar", SettingsPage::Bar),
             ("panel", SettingsPage::Bar),
             ("zones", SettingsPage::Bar),
@@ -2889,9 +3273,9 @@ mod tests {
         }
         assert_eq!(SettingsPage::parse("nonexistent-page"), None);
 
-        // NAV_GROUPS, NAV_ENTRIES, and SettingsPage::ALL stay 1:1 synchronized across all 15 pages.
-        assert_eq!(SettingsPage::ALL.len(), 15);
-        assert_eq!(NAV_ENTRIES.len(), 15);
+        // NAV_GROUPS, NAV_ENTRIES, and SettingsPage::ALL stay 1:1 synchronized across all 16 pages.
+        assert_eq!(SettingsPage::ALL.len(), 16);
+        assert_eq!(NAV_ENTRIES.len(), 16);
         assert_eq!(NAV_GROUPS.len(), 4);
         assert_eq!(NAV_GROUPS[0].section, NavSection::Personalization);
         assert_eq!(NAV_GROUPS[1].section, NavSection::Workspace);

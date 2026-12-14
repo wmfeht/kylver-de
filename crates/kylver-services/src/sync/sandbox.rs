@@ -71,9 +71,10 @@ fn expand_normalized_anchor(normalized: &str, xdg: &XdgEnv) -> Result<PathBuf, S
         })?;
         (base, rest)
     } else if let Some(rest) = normalized.strip_prefix(ANCHOR_HOME) {
-        let base = xdg.home.clone().ok_or_else(|| {
-            ServiceError::Config("cannot expand $HOME: HOME is unset".to_owned())
-        })?;
+        let base = xdg
+            .home
+            .clone()
+            .ok_or_else(|| ServiceError::Config("cannot expand $HOME: HOME is unset".to_owned()))?;
         (base, rest)
     } else {
         return Err(ServiceError::PermissionDenied(format!(
@@ -433,10 +434,7 @@ pub fn resolve_safe_symlink_destination(
 /// each read strictly to [`MAX_SYNC_READ_BYTES`] (512 KiB). Missing, non-regular, oversized, or
 /// forbidden files are omitted cleanly without failing sync execution.
 #[must_use]
-pub fn read_allowed_sync_files(
-    read_patterns: &[String],
-    xdg: &XdgEnv,
-) -> BTreeMap<String, String> {
+pub fn read_allowed_sync_files(read_patterns: &[String], xdg: &XdgEnv) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let Some(home) = xdg.home.as_deref() else {
         return out;

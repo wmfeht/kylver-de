@@ -22,6 +22,7 @@ use thiserror::Error;
 const DEFAULT_SOCKET_NAME: &str = "kylver.sock";
 const SOCKET_ENV: &str = "KYLVER_SOCKET";
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const SYNC_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_IPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 104;
 static BIND_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2134,6 +2135,13 @@ const fn check_peer_uid(peer_uid: u32, expected_uid: u32) -> Result<u32, IpcErro
     }
 }
 
+const fn request_read_timeout(request: &ControlRequest) -> Duration {
+    match request {
+        ControlRequest::Sync { .. } => SYNC_IO_TIMEOUT,
+        _ => IO_TIMEOUT,
+    }
+}
+
 /// Sends a single [`ControlRequest`] to `path` and awaits its [`ControlResponse`].
 ///
 /// # Errors
@@ -2143,7 +2151,7 @@ pub fn send_request(path: &Path, request: &ControlRequest) -> Result<ControlResp
         path: path.to_path_buf(),
         source,
     })?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(request_read_timeout(request)));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
     let mut payload = serde_json::to_string(request)?;
@@ -3532,5 +3540,21 @@ mod tests {
         } else {
             panic!("expected ControlResponse::Ok with data");
         }
+    }
+
+    #[test]
+    fn sync_requests_use_extended_client_read_timeout() {
+        assert_eq!(request_read_timeout(&ControlRequest::Ping), IO_TIMEOUT);
+        assert_eq!(request_read_timeout(&ControlRequest::Status), IO_TIMEOUT);
+        assert_eq!(
+            request_read_timeout(&ControlRequest::Sync {
+                command: SyncCommand::Run {
+                    target: None,
+                    force: false,
+                },
+            }),
+            SYNC_IO_TIMEOUT
+        );
+        assert_eq!(SYNC_IO_TIMEOUT, Duration::from_secs(15));
     }
 }

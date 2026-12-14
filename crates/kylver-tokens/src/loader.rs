@@ -1780,10 +1780,8 @@ fn merge_override_into_toml_table(table: &mut toml::Table, patch: &ThemeOverride
                         }
                         // Persist empty strings verbatim (`""`) so explicitly suppressing an
                         // inherited preset hint survives reload rather than resurrecting it.
-                        target_table.insert(
-                            key.to_owned(),
-                            toml::Value::String(v.trim().to_owned()),
-                        );
+                        target_table
+                            .insert(key.to_owned(), toml::Value::String(v.trim().to_owned()));
                     }
                 });
             }

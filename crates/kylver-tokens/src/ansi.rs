@@ -161,9 +161,8 @@ impl AnsiPalette {
         let accent_hue_deg = accent_lab.hue_radians().to_degrees().rem_euclid(360.0);
         let accent_is_chromatic = accent_lab.chroma() >= 0.05;
 
-        let synth_hue = |deg: f32| {
-            oklab_to_srgb(Oklab::from_lch(synth_l, synth_c, deg.to_radians()), 1.0)
-        };
+        let synth_hue =
+            |deg: f32| oklab_to_srgb(Oklab::from_lch(synth_l, synth_c, deg.to_radians()), 1.0);
 
         let raw_red = tokens.text.danger.with_alpha(1.0);
         let raw_green = tokens.text.success.with_alpha(1.0);
@@ -278,9 +277,7 @@ impl AnsiPalette {
             ThemeTone::Default => {}
             ThemeTone::Darker => {
                 let shift = if is_light { -0.03 } else { -0.02 };
-                colors[0] = colors[0]
-                    .with_alpha(1.0)
-                    .shift_oklab_lightness(-0.04);
+                colors[0] = colors[0].with_alpha(1.0).shift_oklab_lightness(-0.04);
                 for idx in [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14] {
                     colors[idx] = ensure_contrast(
                         colors[idx].with_alpha(1.0).shift_oklab_lightness(shift),
@@ -334,25 +331,19 @@ impl AnsiPalette {
                     );
                 }
                 colors[8] = ensure_contrast(
-                    colors[8]
-                        .with_alpha(1.0)
-                        .shift_oklab_lightness(dir * 0.08),
+                    colors[8].with_alpha(1.0).shift_oklab_lightness(dir * 0.08),
                     bg,
                     3.5,
                     prefer_lighter,
                 );
                 colors[7] = ensure_contrast(
-                    colors[7]
-                        .with_alpha(1.0)
-                        .shift_oklab_lightness(dir * 0.05),
+                    colors[7].with_alpha(1.0).shift_oklab_lightness(dir * 0.05),
                     bg,
                     7.0,
                     prefer_lighter,
                 );
                 colors[15] = ensure_contrast(
-                    colors[15]
-                        .with_alpha(1.0)
-                        .shift_oklab_lightness(dir * 0.05),
+                    colors[15].with_alpha(1.0).shift_oklab_lightness(dir * 0.05),
                     bg,
                     10.0,
                     prefer_lighter,
@@ -423,7 +414,9 @@ mod tests {
     #[test]
     fn ansi_with_tone_enforces_legibility_for_all_presets_and_tones() {
         for preset in bundled_presets() {
-            let explicit = preset.ansi.expect("bundled preset should ship curated ansi");
+            let explicit = preset
+                .ansi
+                .expect("bundled preset should ship curated ansi");
             assert_eq!(preset.resolved_ansi(), explicit);
             assert_eq!(
                 explicit.with_tone(preset.surface.base, preset.is_light, ThemeTone::Default),
@@ -436,9 +429,21 @@ mod tests {
                 let bg = toned.surface.base;
                 let colors = ansi.as_array();
 
-                let chroma_floor = if tone == ThemeTone::Contrast { 4.5 } else { 3.0 };
-                let white_floor = if tone == ThemeTone::Contrast { 7.0 } else { 4.5 };
-                let bright_white_floor = if tone == ThemeTone::Contrast { 10.0 } else { 7.0 };
+                let chroma_floor = if tone == ThemeTone::Contrast {
+                    4.5
+                } else {
+                    3.0
+                };
+                let white_floor = if tone == ThemeTone::Contrast {
+                    7.0
+                } else {
+                    4.5
+                };
+                let bright_white_floor = if tone == ThemeTone::Contrast {
+                    10.0
+                } else {
+                    7.0
+                };
 
                 for idx in [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14] {
                     let cr = bg.contrast_ratio(colors[idx]);

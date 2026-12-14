@@ -1345,10 +1345,9 @@ theme = ""
                 preset.name
             );
             for target in ["neovim", "zed", "vscode"] {
-                let hints = preset
-                    .external
-                    .get(target)
-                    .unwrap_or_else(|| panic!("preset `{}` missing [external.{target}]", preset.name));
+                let hints = preset.external.get(target).unwrap_or_else(|| {
+                    panic!("preset `{}` missing [external.{target}]", preset.name)
+                });
                 assert!(
                     !hints.is_empty(),
                     "preset `{}` [external.{target}] must not be empty",
@@ -1386,8 +1385,9 @@ success = "#6bd490"
         )
         .expect("write standalone custom theme");
 
-        let (slug, tokens) = resolve_theme_in_dirs("obsidian-rose", std::slice::from_ref(&themes_dir))
-            .expect("custom theme must resolve");
+        let (slug, tokens) =
+            resolve_theme_in_dirs("obsidian-rose", std::slice::from_ref(&themes_dir))
+                .expect("custom theme must resolve");
         assert_eq!(slug, "obsidian-rose");
         assert!(
             tokens.ansi.is_none(),
@@ -1409,7 +1409,7 @@ success = "#6bd490"
 
     #[test]
     fn persist_user_override_external_suppression_survives_reload_and_normalized_merges_trimmed_targets()
-    {
+     {
         let dir = TempDir::new().expect("tempdir");
         let user_path = dir.path().join("theme.toml");
         fs::write(&user_path, "preset = \"tokyo-night\"\n").expect("seed tokyo-night theme.toml");

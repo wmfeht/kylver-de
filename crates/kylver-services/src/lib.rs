@@ -1354,7 +1354,12 @@ impl ServiceHub {
             let tagged_dirs: Vec<(PathBuf, kylver_luau::ManifestSource)> = paths
                 .sync_dirs
                 .iter()
-                .map(|dir| (dir.clone(), kylver_luau::classify_sync_dir_source(dir, &xdg)))
+                .map(|dir| {
+                    (
+                        dir.clone(),
+                        kylver_luau::classify_sync_dir_source(dir, &xdg),
+                    )
+                })
                 .collect();
             SyncService::with_env_and_runners(
                 xdg,

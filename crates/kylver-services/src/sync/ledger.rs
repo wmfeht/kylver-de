@@ -136,7 +136,8 @@ impl SyncLedger {
 /// Resolves `$XDG_STATE_HOME/kylver/sync-state.json` for `xdg`.
 #[must_use]
 pub fn sync_ledger_path_with_env(xdg: &XdgEnv) -> Option<PathBuf> {
-    xdg.kylver_state_dir().map(|dir| dir.join("sync-state.json"))
+    xdg.kylver_state_dir()
+        .map(|dir| dir.join("sync-state.json"))
 }
 
 /// Resolves `$XDG_STATE_HOME/kylver/sync-backups` for `xdg`.

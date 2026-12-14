@@ -209,9 +209,7 @@ impl SyncConfig {
     /// Returns `true` if `target_id` is listed in [`Self::trusted_exec_targets`].
     #[must_use]
     pub fn is_trusted_exec_target(&self, target_id: &str) -> bool {
-        self.trusted_exec_targets
-            .iter()
-            .any(|id| id == target_id)
+        self.trusted_exec_targets.iter().any(|id| id == target_id)
     }
 }
 

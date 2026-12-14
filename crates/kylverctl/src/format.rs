@@ -8,7 +8,9 @@ use kylver_protocol::ipc::{
     ControlResponse, DecorationCommand, DpmsAction, InputCommand, InputDeviceSummary,
     InputSnapshot, IpcError, KeyboardLayoutSnapshot, LauncherAction, LockAction, MonitorCommand,
     NightLightCommand, NightLightSnapshot, OutputSummary, OverviewAction, PanelSummary,
-    ThemeCommand, WallpaperCommand, WindowSummary, WorkspaceSnapshot,
+    SyncCommand, SyncPreviewReport, SyncRunReport, SyncStatusSnapshot, SyncTargetMode,
+    SyncTargetRunOutcome, SyncTargetState, SyncTargetSummary, ThemeCommand, WallpaperCommand,
+    WindowSummary, WorkspaceSnapshot,
 };
 use kylver_tokens::SemanticTokens;
 use serde_json::Value;
@@ -92,6 +94,9 @@ pub fn format_response(
             command:
                 InputCommand::LayoutNext | InputCommand::LayoutPrev | InputCommand::LayoutSet { .. },
         } => format_input_layout_change(request, message.as_deref(), data.as_ref()),
+        ControlRequest::Sync { command } => {
+            format_sync_response(command, message.as_deref(), data.as_ref())
+        }
         _ => format_action_confirmation(request, message.as_deref(), data.as_ref()),
     };
 
@@ -929,8 +934,472 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             InputCommand::PointerSet { .. } => "Pointer settings updated".to_owned(),
             InputCommand::CursorSet { .. } => "Cursor settings updated".to_owned(),
         },
+        ControlRequest::Sync { command } => default_sync_confirmation(command),
         ControlRequest::Quit => "Compositor shutdown requested".to_owned(),
     }
+}
+
+fn default_sync_confirmation(command: &SyncCommand) -> String {
+    match command {
+        SyncCommand::List => "No sync targets discovered.".to_owned(),
+        SyncCommand::Status => "Sync status ok".to_owned(),
+        SyncCommand::Preview { .. } => "No active sync targets to preview.".to_owned(),
+        SyncCommand::Run { .. } => "Sync completed.".to_owned(),
+        SyncCommand::SetMode { target, mode } => format!("Set {target} mode to {mode}"),
+        SyncCommand::SetTone {
+            target: Some(id),
+            tone,
+        } => format!("Sync tone for {id} set to {tone}"),
+        SyncCommand::SetTone { target: None, tone } => format!("Global sync tone set to {tone}"),
+        SyncCommand::SetSetting { target, key, .. } => {
+            format!("Updated setting {key} for {target}")
+        }
+        SyncCommand::ResetSettings { target } => {
+            format!("Reset settings for {target} to defaults")
+        }
+        SyncCommand::Revert { target } => format!("Reverted {target}"),
+        SyncCommand::Reload => "Sync plugins reloaded".to_owned(),
+    }
+}
+
+fn format_sync_response(
+    command: &SyncCommand,
+    message: Option<&str>,
+    data: Option<&Value>,
+) -> String {
+    match command {
+        SyncCommand::List => format_sync_list(message, data),
+        SyncCommand::Status => format_sync_status(message, data),
+        SyncCommand::Preview { .. } => format_sync_preview(message, data),
+        SyncCommand::Run { .. }
+        | SyncCommand::SetTone { .. }
+        | SyncCommand::SetSetting { .. }
+        | SyncCommand::ResetSettings { .. } => format_sync_run_report(command, message, data),
+        SyncCommand::SetMode { target, mode } => format_sync_set_mode(target, *mode, message, data),
+        SyncCommand::Revert { target } => format_sync_revert(target, message, data),
+        SyncCommand::Reload => format_sync_reload(message, data),
+    }
+}
+
+fn extract_sync_status_snapshot(data: Option<&Value>) -> Option<SyncStatusSnapshot> {
+    let value = data?;
+    let obj = value.as_object()?;
+    let looks_like_snapshot = ["enabled", "global_tone", "targets"]
+        .iter()
+        .any(|key| obj.contains_key(*key));
+    if !looks_like_snapshot {
+        return None;
+    }
+    serde_json::from_value::<SyncStatusSnapshot>(value.clone()).ok()
+}
+
+fn extract_sync_preview_report(data: Option<&Value>) -> Option<SyncPreviewReport> {
+    let value = data?;
+    let obj = value.as_object()?;
+    if !obj.contains_key("targets") {
+        return None;
+    }
+    serde_json::from_value::<SyncPreviewReport>(value.clone()).ok()
+}
+
+fn extract_sync_run_report(data: Option<&Value>) -> Option<SyncRunReport> {
+    let value = data?;
+    let obj = value.as_object()?;
+    if !obj.contains_key("targets") {
+        return None;
+    }
+    serde_json::from_value::<SyncRunReport>(value.clone()).ok()
+}
+
+fn extract_sync_target_outcome(data: Option<&Value>) -> Option<SyncTargetRunOutcome> {
+    let value = data?;
+    let obj = value.as_object()?;
+    let looks_like_outcome = ["target_id", "files_written", "files_unchanged"]
+        .iter()
+        .any(|key| obj.contains_key(*key));
+    if !looks_like_outcome {
+        return None;
+    }
+    serde_json::from_value::<SyncTargetRunOutcome>(value.clone()).ok()
+}
+
+fn format_sync_list(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(snapshot) = extract_sync_status_snapshot(data) else {
+        return fallback_text(message, data, "No sync targets discovered.");
+    };
+    if snapshot.targets.is_empty() {
+        return "No sync targets discovered.".to_owned();
+    }
+    render_sync_targets_table(&snapshot.targets)
+}
+
+fn format_sync_status(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(snapshot) = extract_sync_status_snapshot(data) else {
+        return fallback_text(message, data, "Sync status ok");
+    };
+
+    let mut out = String::new();
+    let enabled_label = if snapshot.enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let auto_label = if snapshot.auto_sync_on_change {
+        "on"
+    } else {
+        "off"
+    };
+    let _ = writeln!(out, "Sync:       {enabled_label} (auto-sync: {auto_label})");
+    let _ = writeln!(out, "Tone:       {}", snapshot.global_tone.as_str());
+    if let Some(hash) = snapshot
+        .last_context_hash
+        .as_deref()
+        .filter(|h| !h.trim().is_empty())
+    {
+        let _ = writeln!(out, "Context:    {hash}");
+    }
+
+    let total = snapshot.targets.len();
+    let active_count = snapshot.targets.iter().filter(|t| t.active).count();
+    let conflict_count = snapshot
+        .targets
+        .iter()
+        .filter(|t| t.status == SyncTargetState::Conflict || !t.conflict_paths.is_empty())
+        .count();
+    let error_count = snapshot
+        .targets
+        .iter()
+        .filter(|t| t.status == SyncTargetState::Error || t.last_error.is_some())
+        .count();
+
+    let _ = writeln!(
+        out,
+        "Targets:    {total} ({active_count} active, {conflict_count} {}, {error_count} {})",
+        pluralize(conflict_count, "conflict", "conflicts"),
+        pluralize(error_count, "error", "errors"),
+    );
+
+    if snapshot.targets.is_empty() {
+        let _ = writeln!(out, "  No sync targets discovered.");
+    } else {
+        append_indented(&mut out, &render_sync_targets_table(&snapshot.targets));
+    }
+
+    out.trim_end().to_owned()
+}
+
+fn format_sync_reload(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(snapshot) = extract_sync_status_snapshot(data) else {
+        return fallback_text(message, data, "Sync plugins reloaded");
+    };
+    let total = snapshot.targets.len();
+    let active_count = snapshot.targets.iter().filter(|t| t.active).count();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Reloaded sync plugins ({total} {}, {active_count} active, tone: {})",
+        pluralize(total, "target", "targets"),
+        snapshot.global_tone.as_str(),
+    );
+    if !snapshot.targets.is_empty() {
+        append_indented(&mut out, &render_sync_targets_table(&snapshot.targets));
+    }
+    out.trim_end().to_owned()
+}
+
+fn format_sync_set_mode(
+    target: &str,
+    mode: SyncTargetMode,
+    message: Option<&str>,
+    data: Option<&Value>,
+) -> String {
+    let Some(snapshot) = extract_sync_status_snapshot(data) else {
+        return fallback_text(message, data, &format!("Set {target} mode to {mode}"));
+    };
+
+    let Some(summary) = snapshot.targets.iter().find(|t| t.id == target) else {
+        return format!("Set {target} mode to {mode}");
+    };
+
+    let detected_label = if summary.detected { "yes" } else { "no" };
+    let active_label = if summary.active { "yes" } else { "no" };
+    let mut out = format!(
+        "Set {} mode to {} (detected: {detected_label}, active: {active_label}, status: {})",
+        summary.id, summary.mode, summary.status
+    );
+    if !summary.conflict_paths.is_empty() {
+        let _ = write!(out, "\nConflicts: {}", summary.conflict_paths.join(", "));
+    }
+    if let Some(err) = summary
+        .last_error
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+    {
+        let _ = write!(out, "\nError: {}", err.trim());
+    }
+    out
+}
+
+fn format_sync_preview(message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(report) = extract_sync_preview_report(data) else {
+        return fallback_text(message, data, "No active sync targets to preview.");
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Global Tone: {}", report.global_tone.as_str());
+    if report.targets.is_empty() {
+        let _ = writeln!(out, "No active sync targets to preview.");
+        return out.trim_end().to_owned();
+    }
+
+    for target in &report.targets {
+        let _ = writeln!(out);
+        let detected_label = if target.detected { "yes" } else { "no" };
+        let active_label = if target.active { "yes" } else { "no" };
+        let _ = writeln!(
+            out,
+            "[{}] detected: {detected_label}, active: {active_label}, tone: {}",
+            target.target_id,
+            target.effective_tone.as_str(),
+        );
+
+        if let Some(err) = target.error.as_deref().filter(|e| !e.trim().is_empty()) {
+            let _ = writeln!(out, "  error: {}", err.trim());
+        }
+
+        let changed_files: Vec<_> = target.files.iter().filter(|f| f.changed).collect();
+        let unchanged_count = target.files.len().saturating_sub(changed_files.len());
+
+        if changed_files.is_empty()
+            && target.gsettings.is_empty()
+            && target.reloads.is_empty()
+            && target.error.is_none()
+        {
+            let _ = writeln!(out, "  (no changes)");
+            continue;
+        }
+
+        if changed_files.is_empty() && target.error.is_none() {
+            let _ = writeln!(out, "  (no file changes)");
+        } else {
+            for file in &changed_files {
+                if file.conflict {
+                    let _ = writeln!(
+                        out,
+                        "  ! {} ({}, CONFLICT - requires --force)",
+                        file.path, file.op_kind
+                    );
+                } else {
+                    let _ = writeln!(out, "  * {} ({})", file.path, file.op_kind);
+                }
+                if !file.unified_diff.trim().is_empty() {
+                    for diff_line in file.unified_diff.lines() {
+                        let _ = writeln!(out, "    {diff_line}");
+                    }
+                }
+            }
+            if unchanged_count > 0 {
+                let _ = writeln!(
+                    out,
+                    "  ({unchanged_count} unchanged {})",
+                    pluralize(unchanged_count, "file", "files")
+                );
+            }
+        }
+
+        if !target.gsettings.is_empty() {
+            let _ = writeln!(out, "  GSettings:");
+            for entry in &target.gsettings {
+                let _ = writeln!(out, "    - {entry}");
+            }
+        }
+
+        if !target.reloads.is_empty() {
+            let _ = writeln!(out, "  Reloads:");
+            for entry in &target.reloads {
+                let _ = writeln!(out, "    - {entry}");
+            }
+        }
+    }
+
+    out.trim_end().to_owned()
+}
+
+fn format_sync_run_report(
+    command: &SyncCommand,
+    message: Option<&str>,
+    data: Option<&Value>,
+) -> String {
+    let prefix = match command {
+        SyncCommand::SetTone {
+            target: Some(id),
+            tone,
+        } => Some(format!("Sync tone for {id} set to {tone}.")),
+        SyncCommand::SetTone { target: None, tone } => {
+            Some(format!("Global sync tone set to {tone}."))
+        }
+        SyncCommand::SetSetting { target, key, .. } => {
+            Some(format!("Updated setting {key} for {target}."))
+        }
+        SyncCommand::ResetSettings { target } => {
+            Some(format!("Reset settings for {target} to defaults."))
+        }
+        _ => None,
+    };
+
+    let Some(report) = extract_sync_run_report(data) else {
+        if let Some(p) = prefix {
+            return p;
+        }
+        return fallback_text(message, data, &default_sync_confirmation(command));
+    };
+
+    let mut out = String::new();
+    if let Some(p) = prefix {
+        let _ = writeln!(out, "{p}");
+    }
+
+    if report.targets.is_empty() {
+        if out.is_empty() {
+            return "No active sync targets to run.".to_owned();
+        }
+        let _ = writeln!(out, "No active targets reconciled.");
+        return out.trim_end().to_owned();
+    }
+
+    let mut total_written = 0usize;
+    let mut total_unchanged = 0usize;
+    let mut total_gsettings = 0usize;
+    let mut total_reloads = 0usize;
+    let mut total_conflicts = 0usize;
+    let mut total_errors = 0usize;
+
+    let rows: Vec<Vec<String>> = report
+        .targets
+        .iter()
+        .map(|outcome| {
+            total_written += outcome.files_written;
+            total_unchanged += outcome.files_unchanged;
+            total_gsettings += outcome.gsettings_changed;
+            total_reloads += outcome.reloads_fired;
+            total_conflicts += outcome.conflicts.len();
+            if outcome.error.is_some() || outcome.status == SyncTargetState::Error {
+                total_errors += 1;
+            }
+            vec![
+                non_empty_or(&outcome.target_id, "-").to_owned(),
+                outcome.status.as_str().to_owned(),
+                outcome.files_written.to_string(),
+                outcome.files_unchanged.to_string(),
+                outcome.gsettings_changed.to_string(),
+                outcome.reloads_fired.to_string(),
+                format_sync_details(&outcome.conflicts, outcome.error.as_deref()),
+            ]
+        })
+        .collect();
+
+    let count = report.targets.len();
+    let _ = writeln!(
+        out,
+        "Synced {count} {}: {total_written} written, {total_unchanged} unchanged, {total_gsettings} gsettings, {total_reloads} {}, {total_conflicts} {}, {total_errors} {}",
+        pluralize(count, "target", "targets"),
+        pluralize(total_reloads, "reload", "reloads"),
+        pluralize(total_conflicts, "conflict", "conflicts"),
+        pluralize(total_errors, "error", "errors"),
+    );
+    let table = format_table(
+        &[
+            "TARGET",
+            "STATUS",
+            "WRITTEN",
+            "UNCHANGED",
+            "GSETTINGS",
+            "RELOADS",
+            "DETAILS",
+        ],
+        &rows,
+    );
+    let _ = write!(out, "{table}");
+    out.trim_end().to_owned()
+}
+
+fn format_sync_revert(target: &str, message: Option<&str>, data: Option<&Value>) -> String {
+    let Some(outcome) = extract_sync_target_outcome(data) else {
+        return fallback_text(message, data, &format!("Reverted {target}"));
+    };
+    let id = non_empty_or(&outcome.target_id, target);
+    let mut out = if outcome.status == SyncTargetState::Skipped && outcome.files_written == 0 {
+        format!("Nothing to revert for {id} (status: skipped).")
+    } else {
+        format!(
+            "Reverted {id}: status={}, {} restored/removed, {} unchanged",
+            outcome.status, outcome.files_written, outcome.files_unchanged
+        )
+    };
+    if !outcome.conflicts.is_empty() {
+        let _ = write!(out, "\nConflicts: {}", outcome.conflicts.join(", "));
+    }
+    if let Some(err) = outcome.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        let _ = write!(out, "\nError: {}", err.trim());
+    }
+    out
+}
+
+fn render_sync_targets_table(targets: &[SyncTargetSummary]) -> String {
+    let rows: Vec<Vec<String>> = targets
+        .iter()
+        .map(|target| {
+            let tone = if target.tone_override.is_some() {
+                format!("{} (override)", target.effective_tone.as_str())
+            } else {
+                target.effective_tone.as_str().to_owned()
+            };
+            let detected = if target.detected { "yes" } else { "no" };
+            let state = if target.active { "active" } else { "inactive" };
+            vec![
+                non_empty_or(&target.id, "-").to_owned(),
+                non_empty_or(&target.category, "-").to_owned(),
+                non_empty_or(&target.source, "-").to_owned(),
+                target.mode.as_str().to_owned(),
+                tone,
+                detected.to_owned(),
+                state.to_owned(),
+                target.status.as_str().to_owned(),
+                format_sync_details(&target.conflict_paths, target.last_error.as_deref()),
+            ]
+        })
+        .collect();
+
+    format_table(
+        &[
+            "ID", "CATEGORY", "SOURCE", "MODE", "TONE", "DETECTED", "STATE", "STATUS", "DETAILS",
+        ],
+        &rows,
+    )
+}
+
+fn format_sync_details(conflicts: &[String], error: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if !conflicts.is_empty() {
+        parts.push(format!(
+            "{} {}: {}",
+            conflicts.len(),
+            pluralize(conflicts.len(), "conflict", "conflicts"),
+            conflicts.join(", ")
+        ));
+    }
+    if let Some(err) = error.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("error: {err}"));
+    }
+    if parts.is_empty() {
+        "-".to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
+
+const fn pluralize<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == 1 { singular } else { plural }
 }
 
 fn format_night_light_status(message: Option<&str>, data: Option<&Value>) -> String {
@@ -2317,6 +2786,335 @@ mod tests {
             )
             .expect("cursor set"),
             "Cursor settings updated"
+        );
+    }
+
+    #[test]
+    fn formats_sync_list_status_reload_and_set_mode_responses() {
+        use kylver_tokens::ThemeTone;
+
+        let snapshot = SyncStatusSnapshot {
+            enabled: true,
+            auto_sync_on_change: true,
+            global_tone: ThemeTone::Darker,
+            last_context_hash: Some("sha256:deadbeef".to_owned()),
+            targets: vec![
+                SyncTargetSummary {
+                    id: "kylver.kitty".to_owned(),
+                    name: "Kitty Terminal".to_owned(),
+                    category: "terminal".to_owned(),
+                    source: "bundled".to_owned(),
+                    mode: SyncTargetMode::Auto,
+                    tone_override: None,
+                    effective_tone: ThemeTone::Darker,
+                    detected: true,
+                    active: true,
+                    status: SyncTargetState::Ok,
+                    last_run_unix: Some(1_797_200_000),
+                    last_error: None,
+                    conflict_paths: Vec::new(),
+                    owned_file_count: 2,
+                },
+                SyncTargetSummary {
+                    id: "kylver.ghostty".to_owned(),
+                    name: "Ghostty".to_owned(),
+                    category: "terminal".to_owned(),
+                    source: "user".to_owned(),
+                    mode: SyncTargetMode::Enabled,
+                    tone_override: Some(ThemeTone::Contrast),
+                    effective_tone: ThemeTone::Contrast,
+                    detected: true,
+                    active: true,
+                    status: SyncTargetState::Conflict,
+                    last_run_unix: Some(1_797_200_000),
+                    last_error: None,
+                    conflict_paths: vec!["/home/u/.config/ghostty/kylver-theme".to_owned()],
+                    owned_file_count: 1,
+                },
+                SyncTargetSummary {
+                    id: "kylver.zed".to_owned(),
+                    name: "Zed".to_owned(),
+                    category: "editor".to_owned(),
+                    source: "bundled".to_owned(),
+                    mode: SyncTargetMode::Auto,
+                    tone_override: None,
+                    effective_tone: ThemeTone::Darker,
+                    detected: false,
+                    active: false,
+                    status: SyncTargetState::Error,
+                    last_run_unix: None,
+                    last_error: Some("bad json".to_owned()),
+                    conflict_paths: Vec::new(),
+                    owned_file_count: 0,
+                },
+            ],
+        };
+        let resp = ControlResponse::ok_data(
+            "ok",
+            serde_json::to_value(&snapshot).expect("serialize SyncStatusSnapshot"),
+        );
+
+        let list_human = format_response(
+            &ControlRequest::Sync {
+                command: SyncCommand::List,
+            },
+            &resp,
+            false,
+        )
+        .expect("format sync list");
+        assert!(list_human.contains("ID"));
+        assert!(list_human.contains("kylver.kitty"));
+        assert!(list_human.contains("contrast (override)"));
+        assert!(list_human.contains("1 conflict: /home/u/.config/ghostty/kylver-theme"));
+        assert!(list_human.contains("error: bad json"));
+
+        let status_human = format_response(
+            &ControlRequest::Sync {
+                command: SyncCommand::Status,
+            },
+            &resp,
+            false,
+        )
+        .expect("format sync status");
+        assert!(status_human.contains("Sync:       enabled (auto-sync: on)"));
+        assert!(status_human.contains("Tone:       darker"));
+        assert!(status_human.contains("Context:    sha256:deadbeef"));
+        assert!(status_human.contains("Targets:    3 (2 active, 1 conflict, 1 error)"));
+        assert!(status_human.contains("kylver.kitty"));
+
+        let status_json = format_response(
+            &ControlRequest::Sync {
+                command: SyncCommand::Status,
+            },
+            &resp,
+            true,
+        )
+        .expect("format sync status json");
+        let parsed: ControlResponse = serde_json::from_str(&status_json).expect("valid json");
+        assert_eq!(parsed, resp);
+
+        let set_mode_human = format_response(
+            &ControlRequest::Sync {
+                command: SyncCommand::SetMode {
+                    target: "kylver.ghostty".to_owned(),
+                    mode: SyncTargetMode::Enabled,
+                },
+            },
+            &resp,
+            false,
+        )
+        .expect("format set mode");
+        assert!(set_mode_human.contains(
+            "Set kylver.ghostty mode to enabled (detected: yes, active: yes, status: conflict)"
+        ));
+        assert!(set_mode_human.contains("Conflicts: /home/u/.config/ghostty/kylver-theme"));
+
+        let reload_human = format_response(
+            &ControlRequest::Sync {
+                command: SyncCommand::Reload,
+            },
+            &resp,
+            false,
+        )
+        .expect("format reload");
+        assert!(reload_human.contains("Reloaded sync plugins (3 targets, 2 active, tone: darker)"));
+    }
+
+    #[test]
+    fn formats_sync_preview_run_tone_setting_reset_and_revert_responses() {
+        use kylver_protocol::ipc::{SyncFileDiff, SyncTargetPreview, SyncToneOverride};
+        use kylver_tokens::ThemeTone;
+
+        let preview_report = SyncPreviewReport {
+            global_tone: ThemeTone::Contrast,
+            targets: vec![
+                SyncTargetPreview {
+                    target_id: "kylver.kitty".to_owned(),
+                    detected: true,
+                    active: true,
+                    effective_tone: ThemeTone::Contrast,
+                    files: vec![
+                        SyncFileDiff {
+                            path: "/home/u/.config/kitty/kylver-theme.conf".to_owned(),
+                            op_kind: "write".to_owned(),
+                            changed: true,
+                            conflict: true,
+                            unified_diff: "--- a\n+++ b\n@@ -1 +1 @@\n-bg #000\n+bg #111\n"
+                                .to_owned(),
+                        },
+                        SyncFileDiff {
+                            path: "/home/u/.config/kitty/kitty.conf".to_owned(),
+                            op_kind: "managed_block".to_owned(),
+                            changed: false,
+                            conflict: false,
+                            unified_diff: String::new(),
+                        },
+                    ],
+                    gsettings: vec![
+                        "org.gnome.desktop.interface color-scheme = 'prefer-dark'".to_owned(),
+                    ],
+                    reloads: vec!["signal USR1 -> kitty".to_owned()],
+                    error: None,
+                },
+                SyncTargetPreview {
+                    target_id: "kylver.foot".to_owned(),
+                    detected: true,
+                    active: true,
+                    effective_tone: ThemeTone::Contrast,
+                    files: Vec::new(),
+                    gsettings: Vec::new(),
+                    reloads: Vec::new(),
+                    error: None,
+                },
+            ],
+        };
+        let preview_resp = ControlResponse::ok_data(
+            "ok",
+            serde_json::to_value(&preview_report).expect("serialize preview"),
+        );
+        let preview_human = format_response(
+            &ControlRequest::Sync {
+                command: SyncCommand::Preview { target: None },
+            },
+            &preview_resp,
+            false,
+        )
+        .expect("format preview");
+        assert!(preview_human.contains("Global Tone: contrast"));
+        assert!(
+            preview_human.contains("[kylver.kitty] detected: yes, active: yes, tone: contrast")
+        );
+        assert!(preview_human.contains("CONFLICT - requires --force"));
+        assert!(preview_human.contains("+bg #111"));
+        assert!(preview_human.contains("(1 unchanged file)"));
+        assert!(preview_human.contains("GSettings:"));
+        assert!(preview_human.contains("Reloads:"));
+        assert!(preview_human.contains("signal USR1 -> kitty"));
+        assert!(preview_human.contains("[kylver.foot]"));
+        assert!(preview_human.contains("(no changes)"));
+
+        let run_report = SyncRunReport {
+            targets: vec![SyncTargetRunOutcome {
+                target_id: "kylver.kitty".to_owned(),
+                status: SyncTargetState::Ok,
+                files_written: 2,
+                files_unchanged: 1,
+                gsettings_changed: 0,
+                reloads_fired: 1,
+                conflicts: Vec::new(),
+                error: None,
+            }],
+        };
+        let run_resp = ControlResponse::ok_data(
+            "ok",
+            serde_json::to_value(&run_report).expect("serialize run report"),
+        );
+        let run_human = format_response(
+            &ControlRequest::Sync {
+                command: SyncCommand::Run {
+                    target: None,
+                    force: false,
+                },
+            },
+            &run_resp,
+            false,
+        )
+        .expect("format run");
+        assert!(run_human.contains(
+            "Synced 1 target: 2 written, 1 unchanged, 0 gsettings, 1 reload, 0 conflicts, 0 errors"
+        ));
+        assert!(run_human.contains("kylver.kitty"));
+
+        let tone_human = format_response(
+            &ControlRequest::Sync {
+                command: SyncCommand::SetTone {
+                    target: None,
+                    tone: SyncToneOverride::Darker,
+                },
+            },
+            &run_resp,
+            false,
+        )
+        .expect("format set tone");
+        assert!(tone_human.contains("Global sync tone set to darker."));
+        assert!(tone_human.contains("Synced 1 target"));
+
+        let setting_human = format_response(
+            &ControlRequest::Sync {
+                command: SyncCommand::SetSetting {
+                    target: "kylver.kitty".to_owned(),
+                    key: "sync_font".to_owned(),
+                    value: json!(false),
+                },
+            },
+            &ControlResponse::ok_data(
+                "ok",
+                serde_json::to_value(SyncRunReport::default()).expect("empty report"),
+            ),
+            false,
+        )
+        .expect("format set setting");
+        assert!(setting_human.contains("Updated setting sync_font for kylver.kitty."));
+        assert!(setting_human.contains("No active targets reconciled."));
+
+        let reset_human = format_response(
+            &ControlRequest::Sync {
+                command: SyncCommand::ResetSettings {
+                    target: "kylver.kitty".to_owned(),
+                },
+            },
+            &run_resp,
+            false,
+        )
+        .expect("format reset");
+        assert!(reset_human.contains("Reset settings for kylver.kitty to defaults."));
+
+        let revert_outcome = SyncTargetRunOutcome {
+            target_id: "kylver.kitty".to_owned(),
+            status: SyncTargetState::Ok,
+            files_written: 2,
+            files_unchanged: 0,
+            ..SyncTargetRunOutcome::default()
+        };
+        let revert_human = format_response(
+            &ControlRequest::Sync {
+                command: SyncCommand::Revert {
+                    target: "kylver.kitty".to_owned(),
+                },
+            },
+            &ControlResponse::ok_data(
+                "ok",
+                serde_json::to_value(&revert_outcome).expect("serialize revert"),
+            ),
+            false,
+        )
+        .expect("format revert");
+        assert_eq!(
+            revert_human,
+            "Reverted kylver.kitty: status=ok, 2 restored/removed, 0 unchanged"
+        );
+
+        let skipped_revert = SyncTargetRunOutcome {
+            target_id: "kylver.zed".to_owned(),
+            status: SyncTargetState::Skipped,
+            ..SyncTargetRunOutcome::default()
+        };
+        let skipped_human = format_response(
+            &ControlRequest::Sync {
+                command: SyncCommand::Revert {
+                    target: "kylver.zed".to_owned(),
+                },
+            },
+            &ControlResponse::ok_data(
+                "ok",
+                serde_json::to_value(&skipped_revert).expect("serialize skipped revert"),
+            ),
+            false,
+        )
+        .expect("format skipped revert");
+        assert_eq!(
+            skipped_human,
+            "Nothing to revert for kylver.zed (status: skipped)."
         );
     }
 }

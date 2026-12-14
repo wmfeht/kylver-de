@@ -74,8 +74,7 @@ pub fn apply_managed_block(
         .collect();
 
     if let Some((start_idx, end_idx)) = find_managed_block_range(&existing_lines, &begin, &end)? {
-        let mut out_lines: Vec<&str> =
-            Vec::with_capacity(existing_lines.len() + block_lines.len());
+        let mut out_lines: Vec<&str> = Vec::with_capacity(existing_lines.len() + block_lines.len());
         out_lines.extend_from_slice(&existing_lines[..start_idx]);
         out_lines.extend(block_lines);
         out_lines.extend_from_slice(&existing_lines[end_idx + 1..]);
@@ -610,7 +609,9 @@ fn toml_values_semantically_equal(a: &TomlValue, b: &TomlValue) -> bool {
     match (a, b) {
         (TomlValue::String(sa), TomlValue::String(sb)) => sa.value() == sb.value(),
         (TomlValue::Integer(ia), TomlValue::Integer(ib)) => ia.value() == ib.value(),
-        (TomlValue::Float(fa), TomlValue::Float(fb)) => fa.value().to_bits() == fb.value().to_bits(),
+        (TomlValue::Float(fa), TomlValue::Float(fb)) => {
+            fa.value().to_bits() == fb.value().to_bits()
+        }
         (TomlValue::Boolean(ba), TomlValue::Boolean(bb)) => ba.value() == bb.value(),
         (TomlValue::Datetime(da), TomlValue::Datetime(db)) => da.value() == db.value(),
         (TomlValue::Array(aa), TomlValue::Array(ab)) => {
@@ -650,7 +651,9 @@ fn json_to_toml_value(value: &serde_json::Value) -> Result<TomlValue, ServiceErr
                 }
                 Ok(TomlValue::from(f))
             } else {
-                Err(ServiceError::Config(format!("unsupported JSON number: {n}")))
+                Err(ServiceError::Config(format!(
+                    "unsupported JSON number: {n}"
+                )))
             }
         }
         serde_json::Value::String(s) => Ok(TomlValue::from(s.as_str())),

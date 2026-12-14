@@ -574,9 +574,7 @@ fn validate_settings_schema_depth(
     if depth > MAX_SCHEMA_DEPTH {
         return Err(LuauError::ManifestValidation {
             extension_id: plugin_id.to_owned(),
-            message: format!(
-                "settings_schema exceeded maximum nesting depth ({MAX_SCHEMA_DEPTH})"
-            ),
+            message: format!("settings_schema exceeded maximum nesting depth ({MAX_SCHEMA_DEPTH})"),
         });
     }
     let mut seen_keys = HashSet::new();
@@ -846,8 +844,12 @@ fn sanitize_setting_value(
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 let obj = item.as_object()?;
-                let sanitized_obj =
-                    resolve_and_validate_settings_depth(&empty_defaults, item_fields, obj, depth + 1);
+                let sanitized_obj = resolve_and_validate_settings_depth(
+                    &empty_defaults,
+                    item_fields,
+                    obj,
+                    depth + 1,
+                );
                 out.push(serde_json::Value::Object(sanitized_obj));
             }
             Some(serde_json::Value::Array(out))
@@ -914,7 +916,6 @@ fn fallback_value_for_kind(kind: &SettingFieldKind) -> serde_json::Value {
         }
     }
 }
-
 
 fn validate_modal_spec(extension_id: &str, spec: &ModalSpec) -> Result<(), LuauError> {
     if let Some(width) = spec.width

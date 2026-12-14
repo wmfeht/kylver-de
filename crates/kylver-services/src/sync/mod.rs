@@ -421,26 +421,80 @@ impl SyncService {
         state.load_errors = load_errors;
     }
 
-    /// Reloads `sync.toml` from disk when a config path is configured.
+    /// Reloads `sync-state.json` from disk into memory when a ledger path is configured and the
+    /// ledger file exists on disk.
+    ///
+    /// Safe to call across processes (for example between `kylver-shell-core`, `kylver-settings`,
+    /// and `kylverctl`): serialized under `exec_lock` and never holds the in-memory `RwLock`
+    /// across disk I/O. No-op in offline mode or before `sync-state.json` has been created.
     ///
     /// # Errors
-    /// Returns [`ServiceError`] if an existing `sync.toml` cannot be read or parsed.
-    pub fn reload_config(&self) -> Result<SyncConfig, ServiceError> {
-        let _cfg_guard = self
+    /// Returns [`ServiceError`] if an existing `sync-state.json` cannot be read or parsed.
+    pub fn reload_ledger(&self) -> Result<(), ServiceError> {
+        let _exec_guard = self
             .inner
-            .config_lock
+            .exec_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(path) = self.inner.config_path.as_deref() else {
-            return Ok(self.config());
+        self.reload_ledger_from_disk()
+    }
+
+    fn reload_ledger_from_disk(&self) -> Result<(), ServiceError> {
+        if self.inner.offline {
+            return Ok(());
+        }
+        let Some(path) = self.inner.ledger_path.as_deref() else {
+            return Ok(());
         };
-        let loaded = SyncConfig::load_from_path(path)?;
-        let mut state = self
-            .inner
+        if !path.is_file() {
+            return Ok(());
+        }
+        let loaded = SyncLedger::load_from_path(path)?;
+        self.inner
             .state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.config = loaded.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ledger = loaded;
+        Ok(())
+    }
+
+    fn try_reload_ledger(&self) {
+        let _exec_guard = match self.inner.exec_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        if let Err(err) = self.reload_ledger_from_disk() {
+            tracing::warn!(error = %err, "failed to refresh sync ledger from disk");
+        }
+    }
+
+    /// Reloads `sync.toml` and `sync-state.json` from disk when configured.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if an existing `sync.toml` or `sync-state.json` cannot be read or
+    /// parsed.
+    pub fn reload_config(&self) -> Result<SyncConfig, ServiceError> {
+        let loaded = {
+            let _cfg_guard = self
+                .inner
+                .config_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(path) = self.inner.config_path.as_deref() {
+                let loaded = SyncConfig::load_from_path(path)?;
+                let mut state = self
+                    .inner
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.config = loaded.clone();
+                loaded
+            } else {
+                self.config()
+            }
+        };
+        self.reload_ledger()?;
         Ok(loaded)
     }
 
@@ -448,6 +502,7 @@ impl SyncService {
     /// and every discovered sync target.
     #[must_use]
     pub fn status_snapshot(&self) -> SyncStatusSnapshot {
+        self.try_reload_ledger();
         let (config, ledger, plugins) = {
             let state = self
                 .inner
@@ -515,6 +570,7 @@ impl SyncService {
     /// `settings_schema`, `defaults`, resolved user settings, paths, tone, and ledger state.
     #[must_use]
     pub fn plugin_descriptors(&self) -> Vec<SyncPluginDescriptor> {
+        self.try_reload_ledger();
         let (config, ledger, plugins) = {
             let state = self
                 .inner
@@ -548,14 +604,12 @@ impl SyncService {
                 let effective_tone = tone_override.unwrap_or(config.tone);
                 let ledger_entry = ledger.targets.get(id);
                 let status = effective_target_status(mode, detected, ledger_entry);
-                let user_settings = user_cfg
-                    .map(|u| u.settings.clone())
-                    .unwrap_or_default();
+                let user_settings = user_cfg.map(|u| u.settings.clone()).unwrap_or_default();
                 let resolved_settings = manifest.resolve_settings(&user_settings);
                 let uses_commands = !manifest.permissions.commands.is_empty()
                     || !manifest.permissions.dbus.is_empty();
-                let trusted_for_commands = plugin.source() == ManifestSource::Bundled
-                    || config.is_trusted_exec_target(id);
+                let trusted_for_commands =
+                    plugin.source() == ManifestSource::Bundled || config.is_trusted_exec_target(id);
 
                 SyncPluginDescriptor {
                     id: id.clone(),
@@ -602,6 +656,7 @@ impl SyncService {
         target_filter: Option<&str>,
         inputs: &SyncRuntimeInputs,
     ) -> Result<SyncPreviewReport, ServiceError> {
+        self.reload_ledger()?;
         let (config, ledger, selected_plugins) = self.select_plugins(target_filter)?;
         let mut previews = Vec::new();
 
@@ -623,11 +678,11 @@ impl SyncService {
             }
 
             let effective_tone = user_cfg.and_then(|u| u.tone).unwrap_or(config.tone);
-            let user_settings = user_cfg
-                .map(|u| u.settings.clone())
-                .unwrap_or_default();
-            let files = read_allowed_sync_files(&plugin.manifest().permissions.reads, &self.inner.xdg);
-            let ctx = inputs.to_context_input(effective_tone, &self.inner.xdg, files, user_settings);
+            let user_settings = user_cfg.map(|u| u.settings.clone()).unwrap_or_default();
+            let files =
+                read_allowed_sync_files(&plugin.manifest().permissions.reads, &self.inner.xdg);
+            let ctx =
+                inputs.to_context_input(effective_tone, &self.inner.xdg, files, user_settings);
 
             let plan = match plugin.reduce(&ctx) {
                 Ok(plan) => plan,
@@ -646,18 +701,9 @@ impl SyncService {
                 }
             };
 
-            let owned_files = ledger
-                .targets
-                .get(id)
-                .map(|e| &e.owned_files);
-            let preview = self.build_target_preview(
-                id,
-                detected,
-                active,
-                effective_tone,
-                &plan,
-                owned_files,
-            );
+            let owned_files = ledger.targets.get(id).map(|e| &e.owned_files);
+            let preview =
+                self.build_target_preview(id, detected, active, effective_tone, &plan, owned_files);
             previews.push(preview);
         }
 
@@ -687,6 +733,7 @@ impl SyncService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        self.reload_ledger_from_disk()?;
         let (config, mut ledger, selected_plugins) = self.select_plugins(target_filter)?;
         let context_hash = inputs.context_hash(config.tone);
         let now_unix = now_unix_secs();
@@ -711,11 +758,11 @@ impl SyncService {
             }
 
             let effective_tone = user_cfg.and_then(|u| u.tone).unwrap_or(config.tone);
-            let user_settings = user_cfg
-                .map(|u| u.settings.clone())
-                .unwrap_or_default();
-            let files = read_allowed_sync_files(&plugin.manifest().permissions.reads, &self.inner.xdg);
-            let ctx = inputs.to_context_input(effective_tone, &self.inner.xdg, files, user_settings);
+            let user_settings = user_cfg.map(|u| u.settings.clone()).unwrap_or_default();
+            let files =
+                read_allowed_sync_files(&plugin.manifest().permissions.reads, &self.inner.xdg);
+            let ctx =
+                inputs.to_context_input(effective_tone, &self.inner.xdg, files, user_settings);
 
             let entry = ledger.targets.entry(id.clone()).or_default();
             let outcome = match plugin.reduce(&ctx) {
@@ -723,13 +770,8 @@ impl SyncService {
                     let plan_hash = compute_plan_hash(&plan);
                     let trusted_exec = plugin.source() == ManifestSource::Bundled
                         || config.is_trusted_exec_target(id);
-                    let target_outcome = self.execute_target_plan(
-                        id,
-                        &plan,
-                        force,
-                        trusted_exec,
-                        entry,
-                    );
+                    let target_outcome =
+                        self.execute_target_plan(id, &plan, force, trusted_exec, entry);
                     entry.last_run_unix = Some(now_unix);
                     entry.last_plan_hash = Some(plan_hash);
                     entry.last_error = target_outcome.error.clone();
@@ -802,6 +844,7 @@ impl SyncService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        self.reload_ledger_from_disk()?;
         let mut ledger = self
             .inner
             .state
@@ -880,8 +923,7 @@ impl SyncService {
                     .or_else(|| existing_file_mode(&backup_path))
                     .unwrap_or(DEFAULT_SYNC_FILE_MODE);
                 if is_symlink_op
-                    && fs::symlink_metadata(&real_path)
-                        .is_ok_and(|m| m.file_type().is_symlink())
+                    && fs::symlink_metadata(&real_path).is_ok_and(|m| m.file_type().is_symlink())
                 {
                     fs::remove_file(&real_path)?;
                 }
@@ -924,6 +966,17 @@ impl SyncService {
     pub fn set_enabled(&self, enabled: bool) -> Result<SyncConfig, ServiceError> {
         self.mutate_config(|cfg| {
             cfg.enabled = enabled;
+            Ok(())
+        })
+    }
+
+    /// Updates the `auto_sync_on_change` toggle in `sync.toml` and persists atomically.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if persisting `sync.toml` fails.
+    pub fn set_auto_sync(&self, auto_sync_on_change: bool) -> Result<SyncConfig, ServiceError> {
+        self.mutate_config(|cfg| {
+            cfg.auto_sync_on_change = auto_sync_on_change;
             Ok(())
         })
     }
@@ -1001,9 +1054,10 @@ impl SyncService {
                 .state
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let plugin = state.plugins.get(target).ok_or_else(|| {
-                ServiceError::Config(format!("unknown sync target `{target}`"))
-            })?;
+            let plugin = state
+                .plugins
+                .get(target)
+                .ok_or_else(|| ServiceError::Config(format!("unknown sync target `{target}`")))?;
             validate_setting_update(
                 target,
                 key,
@@ -1214,9 +1268,10 @@ impl SyncService {
         let config = state.config.clone();
         let ledger = state.ledger.clone();
         let plugins = if let Some(filter) = target_filter {
-            let plugin = state.plugins.get(filter).ok_or_else(|| {
-                ServiceError::Config(format!("unknown sync target `{filter}`"))
-            })?;
+            let plugin = state
+                .plugins
+                .get(filter)
+                .ok_or_else(|| ServiceError::Config(format!("unknown sync target `{filter}`")))?;
             vec![plugin.clone()]
         } else {
             state.plugins.values().cloned().collect()
@@ -1282,14 +1337,13 @@ impl SyncService {
                 let old_str = existing.as_deref().unwrap_or("");
                 let content_changed = old_str != content;
                 let current_mode = existing_file_mode(&real_path);
-                let mode_needs_tighten = mode.is_some_and(|req| {
-                    current_mode.is_some_and(|cur| (cur & !req) != 0)
-                });
+                let mode_needs_tighten =
+                    mode.is_some_and(|req| current_mode.is_some_and(|cur| (cur & !req) != 0));
                 let changed = content_changed || mode_needs_tighten;
                 let conflict = content_changed
-                    && existing
-                        .as_deref()
-                        .is_some_and(|disk| is_write_conflict(&real_str, disk.as_bytes(), owned_files));
+                    && existing.as_deref().is_some_and(|disk| {
+                        is_write_conflict(&real_str, disk.as_bytes(), owned_files)
+                    });
                 let diff = if content_changed {
                     unified_diff(&real_str, old_str, content)
                 } else if mode_needs_tighten {
@@ -1429,8 +1483,7 @@ impl SyncService {
                 let real_path = expand_sync_path(path, &self.inner.xdg)?;
                 let real_str = real_path.to_string_lossy().into_owned();
                 let owned_record = owned_files.and_then(|m| m.get(&real_str));
-                let is_owned_symlink =
-                    owned_record.is_some_and(|rec| rec.op_kind == "symlink");
+                let is_owned_symlink = owned_record.is_some_and(|rec| rec.op_kind == "symlink");
                 verify_safe_write_target(&real_path, &self.inner.xdg, is_owned_symlink)?;
                 let dest = resolve_safe_symlink_destination(&real_path, target, &self.inner.xdg)?;
                 let meta = match fs::symlink_metadata(&real_path) {
@@ -1617,11 +1670,13 @@ impl SyncService {
                             );
                             continue;
                         }
-                        match self
-                            .inner
-                            .reloader
-                            .invoke_dbus(destination, path, interface, method, args)
-                        {
+                        match self.inner.reloader.invoke_dbus(
+                            destination,
+                            path,
+                            interface,
+                            method,
+                            args,
+                        ) {
                             Ok(()) => reloads_fired += 1,
                             Err(err) => {
                                 tracing::warn!(
@@ -1911,8 +1966,9 @@ impl SyncService {
                 let real_path = expand_sync_path(path, &self.inner.xdg)?;
                 let real_str = real_path.to_string_lossy().into_owned();
                 let owned_record = entry.owned_files.get(&real_str).cloned();
-                let is_owned_symlink =
-                    owned_record.as_ref().is_some_and(|rec| rec.op_kind == "symlink");
+                let is_owned_symlink = owned_record
+                    .as_ref()
+                    .is_some_and(|rec| rec.op_kind == "symlink");
                 verify_safe_write_target(&real_path, &self.inner.xdg, is_owned_symlink)?;
                 let dest = resolve_safe_symlink_destination(&real_path, target, &self.inner.xdg)?;
 
@@ -1937,8 +1993,7 @@ impl SyncService {
                         true
                     } else {
                         let cur_dest = fs::read_link(&real_path)?;
-                        sha256_hex(cur_dest.to_string_lossy().as_bytes())
-                            != rec.last_written_sha256
+                        sha256_hex(cur_dest.to_string_lossy().as_bytes()) != rec.last_written_sha256
                     };
                     if has_conflict {
                         return Ok(ExecOpOutcome::Conflict(real_str));
@@ -2015,8 +2070,10 @@ impl SyncService {
 
                     if record.existed_before {
                         if let Some(backup_path) = verified_backup {
-                            let orig_bytes =
-                                read_regular_file_bounded(&backup_path, MAX_SYNC_TARGET_READ_BYTES)?;
+                            let orig_bytes = read_regular_file_bounded(
+                                &backup_path,
+                                MAX_SYNC_TARGET_READ_BYTES,
+                            )?;
                             let file_mode = existing_file_mode(&real_path)
                                 .or_else(|| existing_file_mode(&backup_path))
                                 .unwrap_or(DEFAULT_SYNC_FILE_MODE);
@@ -2224,11 +2281,12 @@ fn read_optional_utf8(path: &Path) -> Result<Option<String>, ServiceError> {
     let Some(bytes) = read_optional_bytes(path)? else {
         return Ok(None);
     };
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|err| {
-            ServiceError::InvalidArgs(format!("file `{}` is not valid UTF-8: {err}", path.display()))
-        })
+    String::from_utf8(bytes).map(Some).map_err(|err| {
+        ServiceError::InvalidArgs(format!(
+            "file `{}` is not valid UTF-8: {err}",
+            path.display()
+        ))
+    })
 }
 
 #[cfg(unix)]
@@ -2377,7 +2435,8 @@ fn replace_symlink_atomic(link_path: &Path, dest: &Path) -> Result<(), ServiceEr
             .unwrap_or("sync-link");
         let pid = std::process::id();
         let seq = NEXT_LINK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_link = link_path.with_file_name(format!(".{file_name}.{pid}.{seq}.kylver-link.tmp"));
+        let tmp_link =
+            link_path.with_file_name(format!(".{file_name}.{pid}.{seq}.kylver-link.tmp"));
         std::os::unix::fs::symlink(dest, &tmp_link)?;
         if let Err(err) = fs::rename(&tmp_link, link_path) {
             let _ = fs::remove_file(&tmp_link);
@@ -2428,14 +2487,11 @@ fn validate_value_for_field(
     kind: &SettingFieldKind,
 ) -> Result<serde_json::Value, ServiceError> {
     match kind {
-        SettingFieldKind::Bool => value
-            .as_bool()
-            .map(serde_json::Value::Bool)
-            .ok_or_else(|| {
-                ServiceError::InvalidArgs(format!(
-                    "setting `{key}` on `{target_id}` expects a boolean"
-                ))
-            }),
+        SettingFieldKind::Bool => value.as_bool().map(serde_json::Value::Bool).ok_or_else(|| {
+            ServiceError::InvalidArgs(format!(
+                "setting `{key}` on `{target_id}` expects a boolean"
+            ))
+        }),
         SettingFieldKind::Int { min, max, .. } => {
             let raw = value
                 .as_i64()
@@ -2830,7 +2886,10 @@ return Sync
         fs::write(&kitty_conf, "# user kitty config\nfont_size 13\n").expect("write kitty.conf");
 
         let reloader = Arc::new(MockReloadRunner::new());
-        let svc = fx.build_service(MockDetectEnv::default().with_binary("kitty"), Arc::clone(&reloader));
+        let svc = fx.build_service(
+            MockDetectEnv::default().with_binary("kitty"),
+            Arc::clone(&reloader),
+        );
         let inputs = SyncRuntimeInputs::default();
 
         // First run writes both files, creates ledger + backup, fires 1 reload.
@@ -2860,7 +2919,12 @@ return Sync
 
         let theme_rec = kitty_entry
             .owned_files
-            .get(&kitty_dir.join("kylver-theme.conf").to_string_lossy().to_string())
+            .get(
+                &kitty_dir
+                    .join("kylver-theme.conf")
+                    .to_string_lossy()
+                    .to_string(),
+            )
             .expect("kylver-theme.conf record");
         assert!(!theme_rec.existed_before);
         assert!(theme_rec.backup_path.is_none());
@@ -2885,7 +2949,10 @@ return Sync
         let theme_file = kitty_dir.join("kylver-theme.conf");
 
         let reloader = Arc::new(MockReloadRunner::new());
-        let svc = fx.build_service(MockDetectEnv::default().with_binary("kitty"), Arc::clone(&reloader));
+        let svc = fx.build_service(
+            MockDetectEnv::default().with_binary("kitty"),
+            Arc::clone(&reloader),
+        );
         let inputs = SyncRuntimeInputs::default();
 
         // Default tone
@@ -2901,7 +2968,8 @@ return Sync
         assert_ne!(default_content, darker_content);
 
         // Global lighter tone
-        svc.set_global_tone(ThemeTone::Lighter).expect("set lighter");
+        svc.set_global_tone(ThemeTone::Lighter)
+            .expect("set lighter");
         svc.run(None, false, &inputs).expect("lighter sync");
         let lighter_content = fs::read_to_string(&theme_file).expect("read lighter");
         assert!(lighter_content.contains("# tone=lighter"));
@@ -3002,7 +3070,10 @@ return Sync
         let theme_file = kitty_dir.join("kylver-theme.conf");
 
         let reloader = Arc::new(MockReloadRunner::new());
-        let svc = fx.build_service(MockDetectEnv::default().with_binary("kitty"), Arc::clone(&reloader));
+        let svc = fx.build_service(
+            MockDetectEnv::default().with_binary("kitty"),
+            Arc::clone(&reloader),
+        );
         let inputs = SyncRuntimeInputs::default();
 
         svc.run(None, false, &inputs).expect("first sync");
@@ -3100,7 +3171,12 @@ foreground = "#eeeeee"
         let inputs = SyncRuntimeInputs::default();
 
         let report = svc.run(None, false, &inputs).expect("sync");
-        assert!(report.targets.iter().all(|t| t.status == SyncTargetState::Ok));
+        assert!(
+            report
+                .targets
+                .iter()
+                .all(|t| t.status == SyncTargetState::Ok)
+        );
 
         // 1. managed_block preserved user lines
         let kitty_out = fs::read_to_string(&kitty_conf).expect("read kitty.conf");
@@ -3147,14 +3223,21 @@ foreground = "#eeeeee"
         fs::write(&kitty_conf, orig_conf).expect("write kitty.conf");
 
         let reloader = Arc::new(MockReloadRunner::new());
-        let svc = fx.build_service(MockDetectEnv::default().with_binary("kitty"), Arc::clone(&reloader));
+        let svc = fx.build_service(
+            MockDetectEnv::default().with_binary("kitty"),
+            Arc::clone(&reloader),
+        );
         let inputs = SyncRuntimeInputs::default();
 
         let preview = svc.preview(None, &inputs).expect("preview");
         assert_eq!(preview.targets.len(), 1);
         let t = &preview.targets[0];
         assert_eq!(t.files.len(), 2);
-        assert!(t.files.iter().all(|f| f.changed && !f.unified_diff.is_empty()));
+        assert!(
+            t.files
+                .iter()
+                .all(|f| f.changed && !f.unified_diff.is_empty())
+        );
         assert_eq!(t.reloads, vec!["signal kitty USR1".to_owned()]);
 
         // Zero FS mutations, zero ledger created, zero reloads fired
@@ -3242,12 +3325,18 @@ foreground = "#eeeeee"
         std::os::unix::fs::symlink(&outside_file, &theme_link).expect("symlink outside");
 
         let reloader = Arc::new(MockReloadRunner::new());
-        let svc = fx.build_service(MockDetectEnv::default().with_binary("kitty"), Arc::clone(&reloader));
+        let svc = fx.build_service(
+            MockDetectEnv::default().with_binary("kitty"),
+            Arc::clone(&reloader),
+        );
         let inputs = SyncRuntimeInputs::default();
 
         let report = svc.run(None, true, &inputs).expect("run");
         assert_eq!(report.targets[0].status, SyncTargetState::Error);
-        assert_eq!(fs::read_to_string(&outside_file).expect("read outside"), "DO NOT TOUCH");
+        assert_eq!(
+            fs::read_to_string(&outside_file).expect("read outside"),
+            "DO NOT TOUCH"
+        );
         assert!(reloader.recorded_signals().is_empty());
 
         // Case 2: parent directory symlink pointing into ~/.ssh
@@ -3261,7 +3350,10 @@ foreground = "#eeeeee"
         let report2 = svc.run(None, true, &inputs).expect("run 2");
         assert_eq!(report2.targets[0].status, SyncTargetState::Error);
         assert!(!ssh_dir.join("kylver-theme.conf").exists());
-        assert_eq!(fs::read_to_string(&ssh_config).expect("read ssh"), "Host prod\n");
+        assert_eq!(
+            fs::read_to_string(&ssh_config).expect("read ssh"),
+            "Host prod\n"
+        );
     }
 
     #[test]
@@ -3291,13 +3383,20 @@ foreground = "#eeeeee"
         // Matching process (same UID, exact comm)
         fs::create_dir_all(proc_root.join("1001")).expect("mkdir");
         fs::write(proc_root.join("1001/comm"), "kitty\n").expect("write");
-        fs::write(proc_root.join("1001/status"), "Name:\tkitty\nUid:\t1000\t1000\t1000\t1000\n")
-            .expect("write");
+        fs::write(
+            proc_root.join("1001/status"),
+            "Name:\tkitty\nUid:\t1000\t1000\t1000\t1000\n",
+        )
+        .expect("write");
 
         // Self PID (must be excluded)
         fs::create_dir_all(proc_root.join("1002")).expect("mkdir");
         fs::write(proc_root.join("1002/comm"), "kitty\n").expect("write");
-        fs::write(proc_root.join("1002/status"), "Uid:\t1000\t1000\t1000\t1000\n").expect("write");
+        fs::write(
+            proc_root.join("1002/status"),
+            "Uid:\t1000\t1000\t1000\t1000\n",
+        )
+        .expect("write");
 
         // Different UID (must be excluded)
         fs::create_dir_all(proc_root.join("1003")).expect("mkdir");
@@ -3307,7 +3406,11 @@ foreground = "#eeeeee"
         // Prefix-only comm (must NOT match)
         fs::create_dir_all(proc_root.join("1004")).expect("mkdir");
         fs::write(proc_root.join("1004/comm"), "kitty-kitten\n").expect("write");
-        fs::write(proc_root.join("1004/status"), "Uid:\t1000\t1000\t1000\t1000\n").expect("write");
+        fs::write(
+            proc_root.join("1004/status"),
+            "Uid:\t1000\t1000\t1000\t1000\n",
+        )
+        .expect("write");
 
         let pids = find_matching_pids_in(proc_root, "kitty", 1000, 1002).expect("scan");
         assert_eq!(pids, vec![1001]);
@@ -3381,8 +3484,11 @@ return Sync
         fs::write(app_dir.join("a.conf"), "alpha=1\n").expect("write a");
         fs::write(app_dir.join("b.conf"), "beta=2\n").expect("write b");
         fs::write(app_dir.join("ignore.txt"), "nope\n").expect("write txt");
-        fs::write(app_dir.join("huge.conf"), vec![b'x'; MAX_SYNC_READ_BYTES + 64])
-            .expect("write huge");
+        fs::write(
+            app_dir.join("huge.conf"),
+            vec![b'x'; MAX_SYNC_READ_BYTES + 64],
+        )
+        .expect("write huge");
 
         let files = read_allowed_sync_files(
             &[
@@ -3392,11 +3498,15 @@ return Sync
             &fx.xdg,
         );
         assert_eq!(
-            files.get("$XDG_CONFIG_HOME/demoapp/a.conf").map(String::as_str),
+            files
+                .get("$XDG_CONFIG_HOME/demoapp/a.conf")
+                .map(String::as_str),
             Some("alpha=1\n")
         );
         assert_eq!(
-            files.get("$XDG_CONFIG_HOME/demoapp/b.conf").map(String::as_str),
+            files
+                .get("$XDG_CONFIG_HOME/demoapp/b.conf")
+                .map(String::as_str),
             Some("beta=2\n")
         );
         assert!(!files.contains_key("$XDG_CONFIG_HOME/demoapp/ignore.txt"));
@@ -3412,7 +3522,10 @@ return Sync
 
         assert!(gsettings_values_equal("uint32 24\n", &SyncScalar::Int(24)));
         assert!(gsettings_values_equal("24\n", &SyncScalar::Int(24)));
-        assert!(gsettings_values_equal("double 1.25\n", &SyncScalar::Float(1.25)));
+        assert!(gsettings_values_equal(
+            "double 1.25\n",
+            &SyncScalar::Float(1.25)
+        ));
 
         let s = SyncScalar::String("prefer-dark".to_owned());
         assert_eq!(format_gsettings_value(&s), "'prefer-dark'");
@@ -3836,17 +3949,16 @@ import = [\"~/.config/alacritty/custom.toml\", \"~/.config/alacritty/fonts.toml\
 [window]
 opacity = 0.95
 ";
-        let patch: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
-            serde_json::json!({
+        let patch: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
                 "general": {
                     "import": ["~/.config/alacritty/kylver-theme.toml"]
                 },
                 "ghost": {
                     "drop_me": null
                 }
-            }),
-        )
-        .expect("patch map");
+            }))
+            .expect("patch map");
         let append = vec!["general.import".to_owned()];
 
         let merged_once = apply_toml_merge(Some(existing), &patch, &append).expect("merge 1");
@@ -3886,13 +3998,9 @@ opacity = 0.95
         // Timeout with a grandchild inheriting stderr must return promptly without waiting on grandchild!
         let args_grandchild = vec!["-c".to_owned(), "(sleep 10) & sleep 10".to_owned()];
         let start_to = Instant::now();
-        let err = reload::run_direct_command(
-            "sh",
-            &args_grandchild,
-            Duration::from_millis(120),
-            false,
-        )
-        .expect_err("timed out command must error");
+        let err =
+            reload::run_direct_command("sh", &args_grandchild, Duration::from_millis(120), false)
+                .expect_err("timed out command must error");
         assert!(
             start_to.elapsed() < Duration::from_secs(2),
             "timeout must not block on grandchild FD inheritance (took {:?})",
@@ -4035,11 +4143,7 @@ return Sync
         let r1 = svc.run(None, false, &inputs).expect("run 1");
         assert_eq!(r1.targets[0].files_written, 5);
         for p in [&block, &json, &toml, &ini, &secret] {
-            let mode = fs::symlink_metadata(p)
-                .expect("meta")
-                .permissions()
-                .mode()
-                & 0o777;
+            let mode = fs::symlink_metadata(p).expect("meta").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "expected 0o600 on {}", p.display());
         }
 
@@ -4050,11 +4154,7 @@ return Sync
         // Revert must also preserve 0o600 permissions!
         svc.revert("kylver.modes").expect("revert");
         for p in [&block, &json, &toml, &ini, &secret] {
-            let mode = fs::symlink_metadata(p)
-                .expect("meta")
-                .permissions()
-                .mode()
-                & 0o777;
+            let mode = fs::symlink_metadata(p).expect("meta").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "revert widened mode on {}", p.display());
         }
     }
@@ -4182,7 +4282,11 @@ return Sync
             .iter()
             .find(|f| f.path.ends_with("current.conf"))
             .expect("rm link diff");
-        assert!(rm_link_diff.unified_diff.contains("symlink -> theme-b.conf"));
+        assert!(
+            rm_link_diff
+                .unified_diff
+                .contains("symlink -> theme-b.conf")
+        );
         assert!(!rm_link_diff.conflict);
         svc.set_target_setting("kylver.hardened", "drop_link", serde_json::json!(false))
             .expect("keep link");
@@ -4220,13 +4324,17 @@ return Sync
             .get_mut("kylver.hardened")
             .expect("hardened entry");
         let theme_a_key = dir.join("theme-a.conf").to_string_lossy().into_owned();
-        let rec = entry.owned_files.get_mut(&theme_a_key).expect("theme-a rec");
+        let rec = entry
+            .owned_files
+            .get_mut(&theme_a_key)
+            .expect("theme-a rec");
         rec.existed_before = true;
         rec.backup_path = Some(outside_victim.to_string_lossy().into_owned());
         ledger.save_to_path(&fx.ledger_path).expect("save tampered");
 
         // Reload service to load tampered ledger from disk.
-        let svc_tampered = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+        let svc_tampered =
+            fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
         let revert_err = svc_tampered
             .revert("kylver.hardened")
             .expect_err("tampered outside backup_path must be rejected");
@@ -4354,10 +4462,14 @@ return Sync
 
         fs::create_dir_all(proc_root.join("2002")).expect("mkdir 2002");
         fs::write(proc_root.join("2002/comm"), "kitty\n").expect("comm");
-        fs::write(proc_root.join("2002/status"), "Uid:\t1000\t1000\t1000\t1000\n").expect("status");
+        fs::write(
+            proc_root.join("2002/status"),
+            "Uid:\t1000\t1000\t1000\t1000\n",
+        )
+        .expect("status");
 
-        let pids = find_matching_pids_with_uids_in(proc_root, "kitty", 1000, 1000, 9999)
-            .expect("scan");
+        let pids =
+            find_matching_pids_with_uids_in(proc_root, "kitty", 1000, 1000, 9999).expect("scan");
         assert_eq!(pids, vec![2002]);
 
         // EDGE-CASE-20: INI section header with trailing inline comment is updated in place!
@@ -4379,5 +4491,114 @@ return Sync
             .expect_err("unterminated block comment must error");
         assert!(matches!(err, ServiceError::Config(_)));
     }
-}
 
+    // -------------------------------------------------------------------------
+    // Wave 4 Review Regression Tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn wave4_blocker1_cross_process_ledger_stays_in_sync_across_instances() {
+        let fx = TestFixture::new();
+        write_kitty_plugin(&fx);
+
+        let kitty_dir = fx.xdg.config_home().expect("cfg").join("kitty");
+        fs::create_dir_all(&kitty_dir).expect("mkdir kitty");
+        let kitty_conf = kitty_dir.join("kitty.conf");
+        let orig_conf = "font_size 11\n";
+        fs::write(&kitty_conf, orig_conf).expect("write kitty.conf");
+
+        // Two completely separate SyncService instances sharing the same XDG dirs & ledger path
+        // (simulating kylver-shell-core + kylver-settings or kylverctl in separate processes).
+        let svc_a = fx.build_service(
+            MockDetectEnv::default().with_binary("kitty"),
+            Arc::new(MockReloadRunner::new()),
+        );
+        let svc_b = fx.build_service(
+            MockDetectEnv::default().with_binary("kitty"),
+            Arc::new(MockReloadRunner::new()),
+        );
+
+        let inputs = SyncRuntimeInputs::default();
+
+        // Initially both instances see NeverRun.
+        assert_eq!(
+            svc_a.status_snapshot().targets[0].status,
+            SyncTargetState::NeverRun
+        );
+        assert_eq!(
+            svc_b.status_snapshot().targets[0].status,
+            SyncTargetState::NeverRun
+        );
+
+        // Instance A runs sync and writes sync-state.json.
+        let r_a = svc_a.run(None, false, &inputs).expect("run A");
+        assert_eq!(r_a.targets[0].status, SyncTargetState::Ok);
+        assert_eq!(r_a.targets[0].files_written, 2);
+
+        // Instance B immediately sees fresh ledger state in status_snapshot() & plugin_descriptors().
+        let snap_b = svc_b.status_snapshot();
+        assert_eq!(snap_b.targets[0].status, SyncTargetState::Ok);
+        assert_eq!(snap_b.targets[0].owned_file_count, 2);
+        let desc_b = svc_b.plugin_descriptors();
+        assert_eq!(desc_b[0].status, SyncTargetState::Ok);
+        assert_eq!(desc_b[0].owned_file_count, 2);
+
+        // Instance B preview & run with updated tone succeed with ZERO false conflicts
+        // because Instance B reloads Instance A's recorded file hashes before running!
+        svc_b
+            .set_global_tone(ThemeTone::Darker)
+            .expect("set darker");
+        let prev_b = svc_b.preview(None, &inputs).expect("preview B");
+        assert!(prev_b.targets[0].files.iter().any(|f| f.changed));
+        assert!(prev_b.targets[0].files.iter().all(|f| !f.conflict));
+
+        let r_b = svc_b.run(None, false, &inputs).expect("run B");
+        assert_eq!(r_b.targets[0].status, SyncTargetState::Ok);
+        assert_eq!(r_b.targets[0].files_written, 1);
+        assert!(r_b.targets[0].conflicts.is_empty());
+
+        // Instance B reverts cleanly using Instance A's first-touch ownership records.
+        let rev_b = svc_b.revert("kylver.kitty").expect("revert B");
+        assert_eq!(rev_b.status, SyncTargetState::Ok);
+        assert!(!kitty_dir.join("kylver-theme.conf").exists());
+        assert_eq!(
+            fs::read_to_string(&kitty_conf).expect("read conf"),
+            orig_conf
+        );
+
+        // Instance A immediately observes the cleared ledger via status_snapshot() & reload_config().
+        let snap_a_after = svc_a.status_snapshot();
+        assert_eq!(snap_a_after.targets[0].status, SyncTargetState::NeverRun);
+        assert_eq!(snap_a_after.targets[0].owned_file_count, 0);
+        svc_a
+            .reload_config()
+            .expect("reload_config reloads ledger too");
+        assert_eq!(svc_a.status_snapshot().targets[0].owned_file_count, 0);
+    }
+
+    #[test]
+    fn wave4_bug5_set_auto_sync_persists_atomically_and_updates_snapshot() {
+        let fx = TestFixture::new();
+        let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+
+        assert!(svc.status_snapshot().auto_sync_on_change);
+
+        let disabled = svc.set_auto_sync(false).expect("set_auto_sync(false)");
+        assert!(!disabled.auto_sync_on_change);
+        assert!(!svc.status_snapshot().auto_sync_on_change);
+        assert!(
+            !SyncConfig::load_from_path(&fx.config_path)
+                .expect("reload sync.toml")
+                .auto_sync_on_change
+        );
+
+        let enabled = svc.set_auto_sync(true).expect("set_auto_sync(true)");
+        assert!(enabled.auto_sync_on_change);
+        assert!(svc.status_snapshot().auto_sync_on_change);
+        assert!(
+            SyncConfig::load_from_path(&fx.config_path)
+                .expect("reload sync.toml")
+                .auto_sync_on_change
+        );
+    }
+}

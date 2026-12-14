@@ -720,20 +720,15 @@ fn validate_plan_impl(
                     }
                     append_bytes = append_bytes.saturating_add(key_path.len());
                 }
-                let patch_bytes = validate_json_object_budget(
-                    &manifest.id,
-                    &format!("ops[{idx}].patch"),
-                    patch,
-                )?;
+                let patch_bytes =
+                    validate_json_object_budget(&manifest.id, &format!("ops[{idx}].patch"), patch)?;
                 patch_bytes.saturating_add(append_bytes)
             }
             SyncOp::MergeIni { sections, .. } => {
                 let mut entry_count: usize = 0;
                 let mut bytes: usize = 0;
                 for (section, entries) in sections {
-                    if section.trim().is_empty()
-                        || section.contains(['\n', '\r', '\0', '[', ']'])
-                    {
+                    if section.trim().is_empty() || section.contains(['\n', '\r', '\0', '[', ']']) {
                         return Err(LuauError::InvalidOutput {
                             plugin_id: manifest.id.clone(),
                             message: format!(
@@ -752,9 +747,7 @@ fn validate_plan_impl(
                                 ),
                             });
                         }
-                        if k.trim().is_empty()
-                            || k.contains(['\n', '\r', '\0', '=', '[', ']'])
-                        {
+                        if k.trim().is_empty() || k.contains(['\n', '\r', '\0', '=', '[', ']']) {
                             return Err(LuauError::InvalidOutput {
                                 plugin_id: manifest.id.clone(),
                                 message: format!(
@@ -1137,14 +1130,13 @@ fn validate_symlink_target(
             message: format!("ops[{idx}] symlink target is invalid: {reason}"),
         })?
     } else {
-        let parent = logical_parent_dir(normalized_link_path).ok_or_else(|| {
-            LuauError::InvalidOutput {
+        let parent =
+            logical_parent_dir(normalized_link_path).ok_or_else(|| LuauError::InvalidOutput {
                 plugin_id: plugin_id.to_owned(),
                 message: format!(
                     "ops[{idx}] symlink path `{normalized_link_path}` has no valid parent anchor"
                 ),
-            }
-        })?;
+            })?;
         let joined = format!("{parent}/{target}");
         normalize_sync_logical_path(&joined, false).map_err(|reason| LuauError::InvalidOutput {
             plugin_id: plugin_id.to_owned(),

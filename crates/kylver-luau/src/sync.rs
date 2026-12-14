@@ -203,10 +203,7 @@ impl SyncPlugin {
         let chunk_name = format!("@{}/{}", self.manifest.id, self.manifest.entry);
 
         let lowered = run_with_budget(&lua, plugin_id, self.budget, || {
-            let module_val: Value = lua
-                .load(&self.script_source)
-                .set_name(&chunk_name)
-                .eval()?;
+            let module_val: Value = lua.load(&self.script_source).set_name(&chunk_name).eval()?;
             let Value::Table(module_tbl) = module_val else {
                 return Ok(Err(LuauError::InvalidOutput {
                     plugin_id: plugin_id.clone(),
@@ -228,8 +225,7 @@ impl SyncPlugin {
                 }));
             };
 
-            let lua_ctx =
-                build_sync_context_table(&lua, ctx, &resolved_settings, &self.templates)?;
+            let lua_ctx = build_sync_context_table(&lua, ctx, &resolved_settings, &self.templates)?;
             let raw_plan: Value = reduce_fn.call(lua_ctx)?;
             lower_sync_plan(plugin_id, raw_plan)
         })?;
@@ -366,11 +362,7 @@ pub fn classify_sync_dir_source(dir: &Path, xdg: &kylver_tokens::XdgEnv) -> Mani
 }
 
 fn is_under_system_prefix(path: &Path) -> bool {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
     }
     SYSTEM_BUNDLED_PREFIXES
@@ -541,10 +533,7 @@ fn build_sync_context_table(
         "spring_stiffness",
         f64::from(ctx.theme.motion.spring_stiffness),
     )?;
-    motion_tbl.set(
-        "spring_damping",
-        f64::from(ctx.theme.motion.spring_damping),
-    )?;
+    motion_tbl.set("spring_damping", f64::from(ctx.theme.motion.spring_damping))?;
     theme_tbl.set("motion", motion_tbl)?;
 
     let transp_tbl = lua.create_table()?;
@@ -756,10 +745,7 @@ fn lower_sync_plan(plugin_id: &str, value: Value) -> mlua::Result<Result<SyncPla
         let Value::Table(op_tbl) = item else {
             return Ok(Err(invalid_output(
                 plugin_id,
-                format!(
-                    "ops[{idx}] must be a table, got {}",
-                    item.type_name()
-                ),
+                format!("ops[{idx}] must be a table, got {}", item.type_name()),
             )));
         };
         match lower_sync_op(idx, &op_tbl, &mut total_bytes)? {
@@ -772,20 +758,19 @@ fn lower_sync_plan(plugin_id: &str, value: Value) -> mlua::Result<Result<SyncPla
     match tbl.get::<Value>("reload")? {
         Value::Nil => {}
         Value::Table(reload_tbl) => {
-            let reload_values =
-                match extract_strict_sequence(&reload_tbl, "SyncPlan.reload", MAX_RELOAD_ACTIONS)?
-                {
-                    Ok(vals) => vals,
-                    Err(msg) => return Ok(Err(invalid_output(plugin_id, msg))),
-                };
+            let reload_values = match extract_strict_sequence(
+                &reload_tbl,
+                "SyncPlan.reload",
+                MAX_RELOAD_ACTIONS,
+            )? {
+                Ok(vals) => vals,
+                Err(msg) => return Ok(Err(invalid_output(plugin_id, msg))),
+            };
             for (idx, item) in reload_values.into_iter().enumerate() {
                 let Value::Table(action_tbl) = item else {
                     return Ok(Err(invalid_output(
                         plugin_id,
-                        format!(
-                            "reload[{idx}] must be a table, got {}",
-                            item.type_name()
-                        ),
+                        format!("reload[{idx}] must be a table, got {}", item.type_name()),
                     )));
                 };
                 match lower_reload_action(idx, &action_tbl, &mut total_bytes)? {
@@ -1317,10 +1302,7 @@ fn extract_strict_sequence(
         let idx = match k {
             Value::Integer(i) if i >= 1 => i,
             Value::Number(n)
-                if n.is_finite()
-                    && n.fract() == 0.0
-                    && n >= 1.0
-                    && n < (i64::MAX as f64) =>
+                if n.is_finite() && n.fract() == 0.0 && n >= 1.0 && n < (i64::MAX as f64) =>
             {
                 n as i64
             }
@@ -1356,7 +1338,9 @@ fn extract_strict_sequence(
 fn required_string(tbl: &Table, key: &str, loc: &str) -> mlua::Result<Result<String, String>> {
     match tbl.get::<Value>(key)? {
         Value::String(s) => Ok(Ok(s.to_str()?.to_owned())),
-        Value::Nil => Ok(Err(format!("{loc} is missing required string field `{key}`"))),
+        Value::Nil => Ok(Err(format!(
+            "{loc} is missing required string field `{key}`"
+        ))),
         other => Ok(Err(format!(
             "{loc}.{key} must be a string, got {}",
             other.type_name()
@@ -1367,7 +1351,9 @@ fn required_string(tbl: &Table, key: &str, loc: &str) -> mlua::Result<Result<Str
 fn required_table(tbl: &Table, key: &str, loc: &str) -> mlua::Result<Result<Table, String>> {
     match tbl.get::<Value>(key)? {
         Value::Table(t) => Ok(Ok(t)),
-        Value::Nil => Ok(Err(format!("{loc} is missing required table field `{key}`"))),
+        Value::Nil => Ok(Err(format!(
+            "{loc} is missing required table field `{key}`"
+        ))),
         other => Ok(Err(format!(
             "{loc}.{key} must be a table, got {}",
             other.type_name()

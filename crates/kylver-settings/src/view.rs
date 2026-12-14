@@ -262,6 +262,7 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
 
     let mut content = match state.page {
         SettingsPage::Appearance => pages::appearance::build(state, menu_layer),
+        SettingsPage::AppSync => pages::app_sync::build(state, menu_layer),
         SettingsPage::Bar => pages::bar::build(state, menu_layer),
         SettingsPage::Launcher => pages::launcher::build(state),
         SettingsPage::Notifications => pages::notifications::build(state, menu_layer),

@@ -447,9 +447,25 @@ impl SyncManifest {
         {
             return Err(LuauError::InvalidManifest {
                 id: self.id.clone(),
-                message:
-                    "manifest `id` may only contain ASCII letters, digits, '.', '-', and '_'"
-                        .to_owned(),
+                message: "manifest `id` may only contain ASCII letters, digits, '.', '-', and '_'"
+                    .to_owned(),
+            });
+        }
+        let mut id_components = Path::new(id).components();
+        let is_single_normal = matches!(
+            (id_components.next(), id_components.next()),
+            (Some(Component::Normal(_)), None)
+        );
+        if id == "."
+            || id == ".."
+            || id.contains("..")
+            || id.starts_with('.')
+            || id.ends_with('.')
+            || !is_single_normal
+        {
+            return Err(LuauError::InvalidManifest {
+                id: self.id.clone(),
+                message: "manifest `id` must be a single safe path component without leading/trailing dots or `..`".to_owned(),
             });
         }
 
@@ -776,25 +792,25 @@ fn home_relative_segments(raw: &str) -> Option<Vec<String>> {
         return None;
     }
 
-    let (prefix_segments, rest): (Vec<String>, &str) =
-        if let Some((anchor_prefix, home_prefix)) = SYNC_ANCHORS
+    let (prefix_segments, rest): (Vec<String>, &str) = if let Some((anchor_prefix, home_prefix)) =
+        SYNC_ANCHORS
             .iter()
             .find(|(prefix, _)| raw.starts_with(prefix))
             .copied()
-        {
-            let base = if home_prefix.is_empty() {
-                Vec::new()
-            } else {
-                home_prefix.split('/').map(str::to_owned).collect()
-            };
-            (base, &raw[anchor_prefix.len()..])
-        } else if raw.starts_with('$') || raw.starts_with('/') {
-            // Bare anchors (`$HOME`, `$XDG_CONFIG_HOME`), unknown `$VAR/...`, or raw `/` paths
-            // are never valid home-relative paths.
-            return None;
+    {
+        let base = if home_prefix.is_empty() {
+            Vec::new()
         } else {
-            (Vec::new(), raw)
+            home_prefix.split('/').map(str::to_owned).collect()
         };
+        (base, &raw[anchor_prefix.len()..])
+    } else if raw.starts_with('$') || raw.starts_with('/') {
+        // Bare anchors (`$HOME`, `$XDG_CONFIG_HOME`), unknown `$VAR/...`, or raw `/` paths
+        // are never valid home-relative paths.
+        return None;
+    } else {
+        (Vec::new(), raw)
+    };
 
     let rel_segments = normalize_relative_segments(rest)?;
     if raw.starts_with('$') && rel_segments.is_empty() {
@@ -820,11 +836,7 @@ fn normalize_relative_segments(rel: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn validate_relative_plugin_path(
-    plugin_id: &str,
-    field: &str,
-    raw: &str,
-) -> Result<(), LuauError> {
+fn validate_relative_plugin_path(plugin_id: &str, field: &str, raw: &str) -> Result<(), LuauError> {
     if raw.trim().is_empty() || raw.contains('\0') || raw.contains('\\') {
         return Err(LuauError::InvalidManifest {
             id: plugin_id.to_owned(),
@@ -968,9 +980,7 @@ pub(crate) fn validate_dbus_identifiers(
     method: &str,
 ) -> Result<(), String> {
     if is_forbidden_dbus_destination(destination) {
-        return Err(format!(
-            "D-Bus destination `{destination}` is forbidden"
-        ));
+        return Err(format!("D-Bus destination `{destination}` is forbidden"));
     }
     validate_dbus_well_known_name(destination, "destination")?;
     validate_dbus_object_path(path)?;
@@ -1014,16 +1024,10 @@ fn validate_dbus_object_path(path: &str) -> Result<(), String> {
         return Ok(());
     }
     if path.ends_with('/') {
-        return Err(format!(
-            "D-Bus object path `{path}` must not end with `/`"
-        ));
+        return Err(format!("D-Bus object path `{path}` must not end with `/`"));
     }
     for seg in path[1..].split('/') {
-        if seg.is_empty()
-            || !seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(format!(
                 "D-Bus object path `{path}` contains invalid segment `{seg}`"
             ));
@@ -1048,11 +1052,7 @@ fn validate_dbus_interface_name(interface: &str) -> Result<(), String> {
                 "D-Bus interface `{interface}` contains an empty element"
             ));
         };
-        if first.is_ascii_digit()
-            || !elem
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if first.is_ascii_digit() || !elem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(format!(
                 "D-Bus interface `{interface}` contains invalid element `{elem}`"
             ));
@@ -1110,9 +1110,7 @@ fn validate_detect_flatpak(plugin_id: &str, app_id: &str) -> Result<(), LuauErro
     {
         return Err(LuauError::InvalidManifest {
             id: plugin_id.to_owned(),
-            message: format!(
-                "invalid `detect.flatpaks` application ID `{app_id}`"
-            ),
+            message: format!("invalid `detect.flatpaks` application ID `{app_id}`"),
         });
     }
     Ok(())

@@ -557,8 +557,7 @@ impl SemanticTokens {
     /// WCAG-legible 16-color palette via [`AnsiPalette::derive_from`].
     #[must_use]
     pub fn resolved_ansi(&self) -> AnsiPalette {
-        self.ansi
-            .unwrap_or_else(|| AnsiPalette::derive_from(self))
+        self.ansi.unwrap_or_else(|| AnsiPalette::derive_from(self))
     }
 
     /// Returns a normalized copy with all numeric fields safely clamped within valid bounds.

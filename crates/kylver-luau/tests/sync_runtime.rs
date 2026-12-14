@@ -1131,7 +1131,10 @@ commands = [{ program = "xrdb", args_prefix = ["-merge"] }]
         ("-leading-dash", SyncScalar::String("ok".to_owned())),
         ("UpperCase", SyncScalar::String("ok".to_owned())),
         ("has_underscore", SyncScalar::String("ok".to_owned())),
-        ("color-scheme", SyncScalar::String("prefer-dark\0".to_owned())),
+        (
+            "color-scheme",
+            SyncScalar::String("prefer-dark\0".to_owned()),
+        ),
     ] {
         let p = SyncPlan {
             ops: vec![SyncOp::GSettings {
@@ -1801,7 +1804,10 @@ return Sync
     ctx.settings
         .insert("style".to_owned(), json!("invalid-enum"));
 
-    assert_eq!(ctx.appearance.color_scheme, ColorSchemePreference::PreferDark);
+    assert_eq!(
+        ctx.appearance.color_scheme,
+        ColorSchemePreference::PreferDark
+    );
     let plan = plugin.reduce(&ctx).expect("reduce must succeed");
     assert_eq!(plan.ops.len(), 8);
     assert_eq!(plan.reload.len(), 3);
@@ -1817,17 +1823,10 @@ return Sync
             assert_eq!(*mode, Some(0o644));
             assert!(content.contains("tone=darker\n"));
             assert!(content.contains("opacity=1\n"));
-            assert!(content.contains(&format!(
-                "raw_bg={}\n",
-                ctx.raw.surface.base.to_hex_rgb()
-            )));
+            assert!(content.contains(&format!("raw_bg={}\n", ctx.raw.surface.base.to_hex_rgb())));
             assert!(content.contains(&format!(
                 "bg={}\n",
-                ctx.theme
-                    .surface
-                    .base
-                    .to_hex_rgb()
-                    .trim_start_matches('#')
+                ctx.theme.surface.base.to_hex_rgb().trim_start_matches('#')
             )));
         }
         other => panic!("expected Write, got {other:?}"),
@@ -2104,7 +2103,10 @@ fn classify_sync_dir_source_is_fail_closed() {
         ..XdgEnv::default()
     };
     assert_eq!(
-        classify_sync_dir_source(Path::new("/opt/users/alice/.local/share/kylver/sync"), &home_in_opt),
+        classify_sync_dir_source(
+            Path::new("/opt/users/alice/.local/share/kylver/sync"),
+            &home_in_opt
+        ),
         ManifestSource::User
     );
 }
@@ -2143,8 +2145,7 @@ return {
 }
 "#,
     );
-    let plugin =
-        SyncPlugin::load_from_dir(&bad_placement_dir, ManifestSource::User).expect("load");
+    let plugin = SyncPlugin::load_from_dir(&bad_placement_dir, ManifestSource::User).expect("load");
     assert!(matches!(
         plugin.reduce(&sample_ctx(ThemeTone::Default)),
         Err(LuauError::InvalidOutput { .. })
@@ -2176,7 +2177,15 @@ writes = ["$XDG_CONFIG_HOME/alacritty/alacritty.toml"]
         .validate_against(&manifest)
         .expect("valid append_arrays must pass");
 
-    for bad_entry in ["", "   ", "general..import", ".import", "general.", "a\nb", "a\0b"] {
+    for bad_entry in [
+        "",
+        "   ",
+        "general..import",
+        ".import",
+        "general.",
+        "a\nb",
+        "a\0b",
+    ] {
         let p = SyncPlan {
             ops: vec![SyncOp::MergeToml {
                 path: "$XDG_CONFIG_HOME/alacritty/alacritty.toml".to_owned(),
@@ -2246,4 +2255,46 @@ return {
         ))
         .expect_err("undeclared write from Luau must be rejected");
     assert!(matches!(err, LuauError::InvalidOutput { .. }));
+}
+
+#[test]
+fn manifest_id_rejects_dot_traversal_and_unsafe_path_components() {
+    for bad_id in [
+        ".",
+        "..",
+        "foo..bar",
+        ".leading",
+        "trailing.",
+        "../escape",
+        "a/b",
+    ] {
+        let manifest = SyncManifest {
+            id: bad_id.to_owned(),
+            name: "Bad ID".to_owned(),
+            version: "0.1.0".to_owned(),
+            kind: PluginKind::Sync,
+            entry: "sync.luau".to_owned(),
+            category: SyncCategory::Desktop,
+            description: String::new(),
+            default_mode: SyncDefaultMode::Auto,
+            templates: Vec::new(),
+            detect: Default::default(),
+            permissions: SyncPermissions::default(),
+            defaults: Map::new(),
+            settings_schema: Vec::new(),
+        };
+        assert!(
+            matches!(manifest.validate(), Err(LuauError::InvalidManifest { .. })),
+            "manifest id `{bad_id}` must be rejected"
+        );
+    }
+
+    // Valid single-component reverse-DNS ID passes.
+    let valid_toml = r#"
+id = "kylver.safe-plugin_1"
+name = "Safe"
+kind = "sync"
+"#;
+    SyncManifest::from_toml_str(valid_toml, Path::new("manifest.toml"))
+        .expect("valid manifest id must pass");
 }
