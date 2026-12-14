@@ -2694,3 +2694,122 @@ fn capture_overlay_works_over_overview_and_grabbed_xdg_popup() {
     win_surface.destroy();
     harness.handle.stop().expect("clean shutdown");
 }
+
+#[test]
+fn ipc_theme_reload_reflows_tiled_wayland_window_gaps() {
+    let harness = Harness::start(Size::new(1280, 720));
+    let sock = harness.control_socket();
+    let theme_path = harness._tmp.path().join("theme.toml");
+
+    // Open a real tiled Wayland client window.
+    let stream = UnixStream::connect(harness.handle.socket_path()).expect("connect client");
+    let conn = Connection::from_socket(stream).expect("conn");
+    let mut queue = conn.new_event_queue::<UntrustedClient>();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut client = UntrustedClient::default();
+    queue.roundtrip(&mut client).expect("registry roundtrip");
+
+    let wl_surf = client
+        .compositor
+        .as_ref()
+        .expect("wl_compositor")
+        .create_surface(&qh, ());
+    let xdg_surf = client
+        .wm_base
+        .as_ref()
+        .expect("xdg_wm_base")
+        .get_xdg_surface(&wl_surf, &qh, ());
+    let toplevel = xdg_surf.get_toplevel(&qh, ());
+    toplevel.set_app_id("org.kylver.gap-test".to_owned());
+    toplevel.set_title("Gap Test".to_owned());
+    wl_surf.commit();
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.last_configure_size.is_some()
+    });
+    // Default outer_gap = 12 -> 1280 - 24 = 1256, 720 - 24 = 696.
+    assert_eq!(client.last_configure_size, Some((1256, 696)));
+
+    // Persist 0 px gapless config to theme.toml and trigger live IPC ThemeCommand::Reload.
+    std::fs::write(&theme_path, "[space]\ninner_gap = 0\nouter_gap = 0\n")
+        .expect("write gapless theme.toml");
+    let reload_resp = send_request(
+        sock,
+        &ControlRequest::Theme {
+            command: ThemeCommand::Reload,
+        },
+    )
+    .expect("ipc theme reload");
+    assert!(reload_resp.is_ok());
+
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.last_configure_size == Some((1280, 720))
+    });
+
+    // Wait for spring reconciliation to settle visual geometry to [0, 0, 1280, 720].
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let win_list_resp = send_request(sock, &ControlRequest::WindowList).expect("window list");
+        let ControlResponse::Ok {
+            data: Some(win_val),
+            ..
+        } = win_list_resp
+        else {
+            panic!("expected window list");
+        };
+        let windows: Vec<WindowSummary> = serde_json::from_value(win_val).expect("parse windows");
+        assert_eq!(windows.len(), 1);
+        if windows[0].geometry == [0, 0, 1280, 720] {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for gapless visual geometry [0, 0, 1280, 720], got {:?}",
+            windows[0].geometry
+        );
+        thread::sleep(Duration::from_millis(16));
+    }
+
+    // Update to outer_gap = 20 and verify live reflow to [20, 20, 1240, 680].
+    std::fs::write(&theme_path, "[space]\ninner_gap = 8\nouter_gap = 20\n")
+        .expect("write custom gaps theme.toml");
+    let reload_resp2 = send_request(
+        sock,
+        &ControlRequest::Theme {
+            command: ThemeCommand::Reload,
+        },
+    )
+    .expect("ipc theme reload 2");
+    assert!(reload_resp2.is_ok());
+
+    pump_until(&mut queue, &mut client, Duration::from_secs(2), |c| {
+        c.last_configure_size == Some((1240, 680))
+    });
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    loop {
+        let win_list_resp = send_request(sock, &ControlRequest::WindowList).expect("window list 2");
+        let ControlResponse::Ok {
+            data: Some(win_val),
+            ..
+        } = win_list_resp
+        else {
+            panic!("expected window list 2");
+        };
+        let windows: Vec<WindowSummary> = serde_json::from_value(win_val).expect("parse windows 2");
+        assert_eq!(windows.len(), 1);
+        if windows[0].geometry == [20, 20, 1240, 680] {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "timed out waiting for [20, 20, 1240, 680], got {:?}",
+            windows[0].geometry
+        );
+        thread::sleep(Duration::from_millis(16));
+    }
+
+    toplevel.destroy();
+    xdg_surf.destroy();
+    wl_surf.destroy();
+    harness.handle.stop().expect("clean shutdown");
+}

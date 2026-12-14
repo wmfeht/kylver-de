@@ -4415,3 +4415,187 @@ fn live_move_preview_shifts_columns_stacks_freezes_hit_test_and_reverts_on_cance
         "clearing scroll active_drag on mid-drag float toggle must revert tabbed preview"
     );
 }
+
+#[test]
+fn window_gaps_live_relayout_gapless_and_cache_invalidation_across_layouts() {
+    // 1. Dwindle layout: default -> 0 px gapless -> custom (20, 32) gaps.
+    {
+        let mut reg =
+            LayoutPluginRegistry::discover(vec![layouts_dir()], Some(DEFAULT_DWINDLE_LAYOUT_ID));
+        assert!(reg.is_plugin_loaded(), "kylver.dwindle must load cleanly");
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetAvailableLayouts {
+                layouts: vec![DEFAULT_DWINDLE_LAYOUT_ID.to_owned()],
+                default_layout: DEFAULT_DWINDLE_LAYOUT_ID.to_owned(),
+            },
+            Some(&mut reg),
+        );
+        add_win(&mut state, &mut reg, 1);
+        add_win(&mut state, &mut reg, 2);
+        add_win(&mut state, &mut reg, 3);
+
+        // Gapless 0 px tiling.
+        let fx_zero = reduce_with_layout(
+            &mut state,
+            Action::SetWindowGaps {
+                inner_gap: 0,
+                outer_gap: 0,
+            },
+            Some(&mut reg),
+        );
+        assert!(
+            fx_zero
+                .iter()
+                .any(|fx| matches!(fx, Effect::ConfigureWindow { id, .. } if *id == WindowId(1)))
+        );
+        let r1 = pose(&state, 1).rect;
+        let r2 = pose(&state, 2).rect;
+        let r3 = pose(&state, 3).rect;
+        assert_eq!(r1.x, 0.0);
+        assert_eq!(r1.y, 0.0);
+        assert_eq!(r1.height, 900.0);
+        assert_eq!(r2.x, r1.width);
+        assert_eq!(r2.y, 0.0);
+        assert_eq!(r1.width + r2.width, 1600.0);
+        assert_eq!(r3.x, r2.x);
+        assert_eq!(r3.y, r2.height);
+        assert_eq!(r2.height + r3.height, 900.0);
+
+        // Custom gaps (inner=20, outer=32) must invalidate cached Luau ctx and recompute.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetWindowGaps {
+                inner_gap: 20,
+                outer_gap: 32,
+            },
+            Some(&mut reg),
+        );
+        let r1c = pose(&state, 1).rect;
+        let r2c = pose(&state, 2).rect;
+        let r3c = pose(&state, 3).rect;
+        assert_eq!(r1c.x, 32.0);
+        assert_eq!(r1c.y, 32.0);
+        assert_eq!(r1c.height, 900.0 - 64.0);
+        assert_eq!(r2c.x, r1c.x + r1c.width + 20.0);
+        assert_eq!(r2c.x + r2c.width, 1600.0 - 32.0);
+        assert_eq!(r3c.y, r2c.y + r2c.height + 20.0);
+        assert_eq!(r3c.y + r3c.height, 900.0 - 32.0);
+    }
+
+    // 2. Master layout: 0 px gapless -> custom (16, 24) gaps.
+    {
+        let mut reg =
+            LayoutPluginRegistry::discover(vec![layouts_dir()], Some(DEFAULT_MASTER_LAYOUT_ID));
+        assert!(reg.is_plugin_loaded(), "kylver.master must load cleanly");
+        let mut state = CompositorState::new(Size::new(1600, 900));
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetAvailableLayouts {
+                layouts: vec![DEFAULT_MASTER_LAYOUT_ID.to_owned()],
+                default_layout: DEFAULT_MASTER_LAYOUT_ID.to_owned(),
+            },
+            Some(&mut reg),
+        );
+        add_win(&mut state, &mut reg, 1);
+        add_win(&mut state, &mut reg, 2);
+        add_win(&mut state, &mut reg, 3);
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetWindowGaps {
+                inner_gap: 0,
+                outer_gap: 0,
+            },
+            Some(&mut reg),
+        );
+        let r1 = pose(&state, 1).rect;
+        let r2 = pose(&state, 2).rect;
+        let r3 = pose(&state, 3).rect;
+        assert_eq!(r1.x, 0.0);
+        assert_eq!(r1.y, 0.0);
+        assert_eq!(r1.height, 900.0);
+        assert_eq!(r2.x, r1.width);
+        assert_eq!(r1.width + r2.width, 1600.0);
+        assert_eq!(r3.y, r2.height);
+        assert_eq!(r2.height + r3.height, 900.0);
+
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetWindowGaps {
+                inner_gap: 16,
+                outer_gap: 24,
+            },
+            Some(&mut reg),
+        );
+        let r1c = pose(&state, 1).rect;
+        let r2c = pose(&state, 2).rect;
+        let r3c = pose(&state, 3).rect;
+        assert_eq!(r1c.x, 24.0);
+        assert_eq!(r1c.y, 24.0);
+        assert_eq!(r1c.height, 900.0 - 48.0);
+        assert_eq!(r2c.x, r1c.x + r1c.width + 16.0);
+        assert_eq!(r3c.y, r2c.y + r2c.height + 16.0);
+        assert_eq!(r3c.y + r3c.height, 900.0 - 24.0);
+    }
+
+    // 3. Scroll layout: 0 px gapless (2 columns + stacked window) -> custom (20, 30) gaps.
+    {
+        let (mut state, mut reg) = new_scroll_harness(1920, 1080);
+        add_win(&mut state, &mut reg, 1);
+        add_win(&mut state, &mut reg, 2);
+        add_win(&mut state, &mut reg, 3);
+        // Stack window 3 into column 2 (window 2's column).
+        let _ = cmd0(&mut state, &mut reg, "consume_or_expel_left");
+
+        let fx_zero = reduce_with_layout(
+            &mut state,
+            Action::SetWindowGaps {
+                inner_gap: 0,
+                outer_gap: 0,
+            },
+            Some(&mut reg),
+        );
+        assert!(
+            fx_zero
+                .iter()
+                .any(|fx| matches!(fx, Effect::ConfigureWindow { id, .. } if *id == WindowId(1)))
+        );
+        let r1 = pose(&state, 1).rect;
+        let r2 = pose(&state, 2).rect;
+        let r3 = pose(&state, 3).rect;
+        assert_eq!(r1.x, 0.0);
+        assert_eq!(r1.y, 0.0);
+        assert_eq!(r1.width, 960.0);
+        assert_eq!(r1.height, 1080.0);
+        assert_eq!(r2.x, 960.0);
+        assert_eq!(r2.y, 0.0);
+        assert_eq!(r2.width, 960.0);
+        assert_eq!(r3.x, 960.0);
+        assert_eq!(r3.y, r2.height);
+        assert_eq!(r2.height + r3.height, 1080.0);
+
+        // Switch to custom gaps (inner=20, outer=30): viewport_w = 1860, viewport_h = 1020.
+        // 0.5 column width = floor((1860 + 20) * 0.5 - 20 + 1e-6) = 920.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetWindowGaps {
+                inner_gap: 20,
+                outer_gap: 30,
+            },
+            Some(&mut reg),
+        );
+        let r1c = pose(&state, 1).rect;
+        let r2c = pose(&state, 2).rect;
+        let r3c = pose(&state, 3).rect;
+        assert_eq!(r1c.x, 30.0);
+        assert_eq!(r1c.y, 30.0);
+        assert_eq!(r1c.width, 920.0);
+        assert_eq!(r1c.height, 1020.0);
+        assert_eq!(r2c.x, 30.0 + 920.0 + 20.0);
+        assert_eq!(r2c.y, 30.0);
+        assert_eq!(r3c.y, r2c.y + r2c.height + 20.0);
+        assert_eq!(r3c.y + r3c.height, 1080.0 - 30.0);
+    }
+}

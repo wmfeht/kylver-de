@@ -22,6 +22,12 @@ pub const DEFAULT_WORKSPACE_SLIDE_GAP: f32 = 24.0;
 /// Maximum allowed vertical gap in logical pixels between adjacent workspaces during vertical
 /// slide transitions.
 pub const MAX_WORKSPACE_SLIDE_GAP: f32 = 256.0;
+/// Default inner spacing in logical pixels between adjacent tiled windows.
+pub const DEFAULT_WINDOW_INNER_GAP: f32 = 10.0;
+/// Default outer spacing in logical pixels between tiled windows and screen edges.
+pub const DEFAULT_WINDOW_OUTER_GAP: f32 = 12.0;
+/// Maximum allowed inner or outer tiled window spacing in logical pixels (`0..=64`).
+pub const MAX_WINDOW_GAP: f32 = 64.0;
 
 /// Surface background tokens (`surface.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -156,6 +162,11 @@ pub struct SpaceTokens {
     pub xl: f32,
     /// Default horizontal top-bar height (`30.0`).
     pub bar_height: f32,
+    /// Inner spacing in logical pixels between adjacent tiled windows (`0..=64`, default `10.0`).
+    pub inner_gap: f32,
+    /// Outer spacing in logical pixels between tiled windows and screen edges (`0..=64`, default
+    /// `12.0`).
+    pub outer_gap: f32,
 }
 
 impl Default for SpaceTokens {
@@ -175,6 +186,8 @@ impl SpaceTokens {
             lg: 16.0,
             xl: 24.0,
             bar_height: 30.0,
+            inner_gap: DEFAULT_WINDOW_INNER_GAP,
+            outer_gap: DEFAULT_WINDOW_OUTER_GAP,
         }
     }
 
@@ -189,7 +202,36 @@ impl SpaceTokens {
             lg: clamp_finite(self.lg, 0.0, 128.0, defaults.lg),
             xl: clamp_finite(self.xl, 0.0, 160.0, defaults.xl),
             bar_height: clamp_finite(self.bar_height, 16.0, 96.0, defaults.bar_height),
+            inner_gap: clamp_finite(self.inner_gap, 0.0, MAX_WINDOW_GAP, defaults.inner_gap)
+                .round(),
+            outer_gap: clamp_finite(self.outer_gap, 0.0, MAX_WINDOW_GAP, defaults.outer_gap)
+                .round(),
         }
+    }
+
+    /// Returns the normalized integer inner gap between tiled windows (`0..=64` px).
+    #[must_use]
+    pub fn inner_gap_px(self) -> i32 {
+        clamp_finite(
+            self.inner_gap,
+            0.0,
+            MAX_WINDOW_GAP,
+            DEFAULT_WINDOW_INNER_GAP,
+        )
+        .round() as i32
+    }
+
+    /// Returns the normalized integer outer gap between tiled windows and screen edges (`0..=64`
+    /// px).
+    #[must_use]
+    pub fn outer_gap_px(self) -> i32 {
+        clamp_finite(
+            self.outer_gap,
+            0.0,
+            MAX_WINDOW_GAP,
+            DEFAULT_WINDOW_OUTER_GAP,
+        )
+        .round() as i32
     }
 }
 

@@ -2095,4 +2095,77 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn window_gaps_startup_sync_and_live_theme_reload_reflows_tiled_windows() {
+        use crate::state::KylverState;
+        use kylver_core::{Action, Size};
+        use kylver_tokens::ThemeStore;
+        use smithay::reexports::wayland_server::Display;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let theme_path = tmp.path().join("theme.toml");
+        std::fs::write(&theme_path, "[space]\ninner_gap = 4\nouter_gap = 8\n")
+            .expect("write initial theme.toml");
+
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-window-gaps-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+            ThemeStore::load_from_paths(None, Some(theme_path.clone())),
+        )
+        .expect("init KylverState with custom window gaps");
+
+        assert_eq!(state.core.inner_gap(), 4);
+        assert_eq!(state.core.outer_gap(), 8);
+
+        let w1 = state.core.allocate_window_id();
+        let w2 = state.core.allocate_window_id();
+        state.dispatch(Action::WindowAdded { id: w1 });
+        state.dispatch(Action::WindowAdded { id: w2 });
+
+        let r1_init = state.core.window(w1).expect("w1").desired_pose.rect;
+        let r2_init = state.core.window(w2).expect("w2").desired_pose.rect;
+        assert_eq!(r1_init.x, 8.0);
+        assert_eq!(r1_init.y, 8.0);
+        assert_eq!(r1_init.height, 704.0);
+        assert_eq!(r2_init.x, r1_init.x + r1_init.width + 4.0);
+        assert_eq!(r2_init.x + r2_init.width, 1272.0);
+
+        // Live reload (same path as IPC ThemeCommand::Reload) to 0 px gapless tiling.
+        state.needs_redraw = false;
+        std::fs::write(&theme_path, "[space]\ninner_gap = 0\nouter_gap = 0\n")
+            .expect("write gapless theme.toml");
+        let snap = state.reload_theme();
+        assert_eq!(snap.tokens.space.inner_gap_px(), 0);
+        assert_eq!(snap.tokens.space.outer_gap_px(), 0);
+        assert_eq!(state.core.inner_gap(), 0);
+        assert_eq!(state.core.outer_gap(), 0);
+        assert!(state.needs_redraw);
+
+        let r1_zero = state.core.window(w1).expect("w1").desired_pose.rect;
+        let r2_zero = state.core.window(w2).expect("w2").desired_pose.rect;
+        assert_eq!(r1_zero.x, 0.0);
+        assert_eq!(r1_zero.y, 0.0);
+        assert_eq!(r1_zero.height, 720.0);
+        assert_eq!(r2_zero.x, r1_zero.width);
+        assert_eq!(r1_zero.width + r2_zero.width, 1280.0);
+
+        // Out-of-bounds values clamp cleanly to 0..=64 and reflow live.
+        std::fs::write(&theme_path, "[space]\ninner_gap = 200\nouter_gap = -10\n")
+            .expect("write clamped theme.toml");
+        let _ = state.reload_theme();
+        assert_eq!(state.core.inner_gap(), 64);
+        assert_eq!(state.core.outer_gap(), 0);
+        let r1_clamped = state.core.window(w1).expect("w1").desired_pose.rect;
+        let r2_clamped = state.core.window(w2).expect("w2").desired_pose.rect;
+        assert_eq!(r1_clamped.x, 0.0);
+        assert_eq!(r2_clamped.x, r1_clamped.width + 64.0);
+        assert_eq!(r2_clamped.x + r2_clamped.width, 1280.0);
+    }
 }
