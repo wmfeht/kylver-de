@@ -10,7 +10,10 @@ use std::{
 use kylver_core::{Action, Size};
 use kylver_gpu::PanelId;
 use kylver_protocol::{
-    shm_ring::{FrameCommitMeta, PanelGlassSpec, RING_SLOTS, RingLayout, ShmRingReader},
+    shm_ring::{
+        FrameCommitMeta, INSTANCE_BYTE_SIZE, MAX_IMAGE_REGION_BYTES, PanelGlassSpec,
+        RING_HEADER_SIZE, RING_SLOTS, RingLayout, SLOT_ALIGNMENT, ShmRingReader,
+    },
     wayland::server::{
         kylver_rune_surface_manager_v1::{self, KylverRuneSurfaceManagerV1},
         kylver_rune_surface_v1::{self, KylverRuneSurfaceV1},
@@ -34,10 +37,6 @@ pub const RUNE_SURFACE_PANEL_ID_BIT: u64 = 1_u64 << 63;
 /// (within GPU texture limits and `i32::MAX`).
 pub const MAX_RUNE_SURFACE_DIMENSION: u32 = 8192;
 
-/// Maximum `memfd` ring backing store size (64 MiB) accepted from unprivileged
-/// `kylver_rune_surface_v1` clients.
-pub const MAX_RUNE_RING_BYTE_SIZE: usize = 64 * 1024 * 1024;
-
 /// Maximum Rune instance slots per ring buffer accepted from unprivileged
 /// `kylver_rune_surface_v1` clients.
 pub const MAX_RUNE_RING_INSTANCES: u32 = 65_536;
@@ -49,6 +48,21 @@ pub const MAX_RUNE_ATLAS_WIDTH: u32 = 4096;
 /// Maximum R8 glyph atlas height (in texels) accepted from unprivileged
 /// `kylver_rune_surface_v1` clients.
 pub const MAX_RUNE_ATLAS_HEIGHT: u32 = 4096;
+
+/// Maximum aligned per-slot byte stride for a valid v2 `ShmRing` under the unprivileged
+/// instance, `R8` glyph atlas, and RGBA8 image region caps.
+const MAX_RUNE_SLOT_RAW_BYTES: usize = (MAX_RUNE_RING_INSTANCES as usize) * INSTANCE_BYTE_SIZE
+    + (MAX_RUNE_ATLAS_WIDTH as usize) * (MAX_RUNE_ATLAS_HEIGHT as usize)
+    + (MAX_IMAGE_REGION_BYTES as usize);
+
+const MAX_RUNE_SLOT_STRIDE_BYTES: usize =
+    MAX_RUNE_SLOT_RAW_BYTES.div_ceil(SLOT_ALIGNMENT) * SLOT_ALIGNMENT;
+
+/// Maximum `memfd` ring backing store size accepted from unprivileged `kylver_rune_surface_v1`
+/// clients, aligned with `kylver-protocol` v2 `ShmRing` maximums (`RingHeader` + `RING_SLOTS` ×
+/// aligned `(instances + R8 glyph atlas + MAX_IMAGE_REGION_BYTES)`).
+pub const MAX_RUNE_RING_BYTE_SIZE: usize =
+    RING_HEADER_SIZE + RING_SLOTS * MAX_RUNE_SLOT_STRIDE_BYTES;
 
 /// Server-side state tracked for a single `kylver_rune_surface_v1` attachment bound to a
 /// `wl_surface`.
@@ -724,5 +738,33 @@ impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
         {
             state.needs_redraw = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_rune_ring_byte_size_matches_max_valid_v2_ring_layout() {
+        let max_layout = RingLayout::with_image_region(
+            MAX_RUNE_RING_INSTANCES,
+            MAX_RUNE_ATLAS_WIDTH,
+            MAX_RUNE_ATLAS_HEIGHT,
+            MAX_IMAGE_REGION_BYTES,
+        )
+        .expect("max v2 ring layout must be valid");
+        assert_eq!(MAX_RUNE_RING_BYTE_SIZE, max_layout.total_byte_size());
+        assert!(
+            u32::try_from(MAX_RUNE_RING_BYTE_SIZE).is_ok(),
+            "MAX_RUNE_RING_BYTE_SIZE must fit in Wayland u32 byte_size"
+        );
+
+        // A valid 73 MiB double-buffered v2 ring (e.g. 32 MiB per-slot image region) must fit
+        // well within MAX_RUNE_RING_BYTE_SIZE.
+        let v2_73mib = RingLayout::with_image_region(4096, 2048, 2048, 32 * 1024 * 1024)
+            .expect("73 MiB v2 ring layout");
+        assert!(v2_73mib.total_byte_size() > 64 * 1024 * 1024);
+        assert!(v2_73mib.total_byte_size() <= MAX_RUNE_RING_BYTE_SIZE);
     }
 }

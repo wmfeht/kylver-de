@@ -38,6 +38,11 @@ pub const DEFAULT_LOCKER_BACKOFF_SCHEDULE: [Duration; 5] = [
 /// while the session remains locked (`5 s`).
 pub const DEFAULT_LOCKER_HEALTHY_RESET_WINDOW: Duration = Duration::from_secs(5);
 
+/// Default deadline for a newly spawned supervised `kylver-shell --locker` child to commit valid
+/// lock surfaces across all active outputs (`is_session_lock_secure() == true`) before the
+/// supervisor treats it as wedged, terminates it, and respawns with bounded backoff (`10 s`).
+pub const DEFAULT_LOCKER_UNHEALTHY_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Pure backoff and respawn timing policy governing [`LockerSupervisor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockerSupervisorPolicy {
@@ -47,6 +52,9 @@ pub struct LockerSupervisorPolicy {
     /// Minimum continuous duration a live `ext_session_lock_v1` client must remain lock-secure
     /// (`is_lock_secure == true`) while locked before consecutive failure backoff resets to `0`.
     pub healthy_reset_window: Duration,
+    /// Maximum continuous duration a supervised locker child may remain alive while locked
+    /// without achieving `is_lock_secure == true` before being terminated and respawned.
+    pub unhealthy_commit_timeout: Duration,
 }
 
 impl Default for LockerSupervisorPolicy {
@@ -54,6 +62,7 @@ impl Default for LockerSupervisorPolicy {
         Self {
             backoff_schedule: DEFAULT_LOCKER_BACKOFF_SCHEDULE,
             healthy_reset_window: DEFAULT_LOCKER_HEALTHY_RESET_WINDOW,
+            unhealthy_commit_timeout: DEFAULT_LOCKER_UNHEALTHY_COMMIT_TIMEOUT,
         }
     }
 }
@@ -155,6 +164,7 @@ pub struct LockerSupervisorTracker {
     consecutive_failures: u32,
     spawn_count: u32,
     secure_since: Option<Instant>,
+    unsecure_since: Option<Instant>,
     shutting_down: bool,
 }
 
@@ -168,6 +178,7 @@ impl LockerSupervisorTracker {
             consecutive_failures: 0,
             spawn_count: 0,
             secure_since: None,
+            unsecure_since: None,
             shutting_down: false,
         }
     }
@@ -238,6 +249,9 @@ impl LockerSupervisorTracker {
     /// Resets exponential backoff state immediately on [`SessionLockPhase::Unlocked`], or once a
     /// live `ext_session_lock_v1` client has remained lock-secure (`is_lock_secure == true`)
     /// continuously for at least [`LockerSupervisorPolicy::healthy_reset_window`].
+    ///
+    /// Also tracks how long a running supervised locker child has remained locked without
+    /// committing valid lock surfaces (`!is_lock_secure`) so wedged lockers can be recovered.
     pub fn sync_healthy_lock_state(
         &mut self,
         phase: SessionLockPhase,
@@ -252,10 +266,16 @@ impl LockerSupervisorTracker {
         if phase == SessionLockPhase::Unlocked {
             self.consecutive_failures = 0;
             self.secure_since = None;
+            self.unsecure_since = None;
             if !has_running_child {
                 self.status = LockerSupervisorStatus::Idle;
             }
             return;
+        }
+        if has_running_child && !is_lock_secure {
+            let _ = self.unsecure_since.get_or_insert(now);
+        } else {
+            self.unsecure_since = None;
         }
         if phase == SessionLockPhase::Locked && has_live_lock_client && is_lock_secure {
             let since = *self.secure_since.get_or_insert(now);
@@ -270,9 +290,28 @@ impl LockerSupervisorTracker {
         }
     }
 
+    /// Returns `true` when a supervised locker child has remained alive while locked without
+    /// achieving `is_lock_secure == true` for at least
+    /// [`LockerSupervisorPolicy::unhealthy_commit_timeout`].
+    #[must_use]
+    pub fn is_running_child_unhealthy(
+        &self,
+        has_running_child: bool,
+        is_lock_secure: bool,
+        now: Instant,
+    ) -> bool {
+        if self.shutting_down || !has_running_child || is_lock_secure {
+            return false;
+        }
+        self.unsecure_since.is_some_and(|since| {
+            now.saturating_duration_since(since) >= self.policy.unhealthy_commit_timeout
+        })
+    }
+
     /// Records a successfully spawned locker child process.
     pub fn note_spawned(&mut self, pid: u32) -> LockerPollOutcome {
         self.spawn_count = self.spawn_count.saturating_add(1);
+        self.unsecure_since = None;
         self.status = LockerSupervisorStatus::Running { pid };
         LockerPollOutcome::Spawned {
             pid,
@@ -286,10 +325,12 @@ impl LockerSupervisorTracker {
         if self.shutting_down {
             self.status = LockerSupervisorStatus::ShuttingDown;
             self.secure_since = None;
+            self.unsecure_since = None;
             return LockerPollOutcome::ReapedClean;
         }
         self.consecutive_failures = 0;
         self.secure_since = None;
+        self.unsecure_since = None;
         self.status = LockerSupervisorStatus::Idle;
         LockerPollOutcome::ReapedClean
     }
@@ -300,9 +341,11 @@ impl LockerSupervisorTracker {
         if self.shutting_down {
             self.status = LockerSupervisorStatus::ShuttingDown;
             self.secure_since = None;
+            self.unsecure_since = None;
             return LockerPollOutcome::Unchanged;
         }
         self.secure_since = None;
+        self.unsecure_since = None;
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let attempt = self.consecutive_failures;
         let backoff = self.policy.backoff_for_attempt(attempt);
@@ -353,16 +396,20 @@ impl LockerSupervisorTracker {
         }
     }
 
-    /// Returns the remaining duration until a pending backoff retry expires, if any.
+    /// Returns the remaining duration until a pending backoff retry or unhealthy-commit watchdog
+    /// deadline expires, if any.
     #[must_use]
     pub fn next_deadline(&self, now: Instant) -> Option<Duration> {
         match self.status {
             LockerSupervisorStatus::BackoffPending { restart_at, .. } => {
                 Some(restart_at.saturating_duration_since(now))
             }
-            LockerSupervisorStatus::Idle
-            | LockerSupervisorStatus::Running { .. }
-            | LockerSupervisorStatus::ShuttingDown => None,
+            LockerSupervisorStatus::Running { .. } => self.unsecure_since.map(|since| {
+                self.policy
+                    .unhealthy_commit_timeout
+                    .saturating_sub(now.saturating_duration_since(since))
+            }),
+            LockerSupervisorStatus::Idle | LockerSupervisorStatus::ShuttingDown => None,
         }
     }
 
@@ -370,6 +417,7 @@ impl LockerSupervisorTracker {
     pub fn mark_shutdown(&mut self) {
         self.shutting_down = true;
         self.secure_since = None;
+        self.unsecure_since = None;
         self.status = LockerSupervisorStatus::ShuttingDown;
     }
 }
@@ -525,6 +573,30 @@ impl LockerSupervisor {
             now,
         );
 
+        let has_active_outputs = state.outputs.iter().any(|out| out.is_independent());
+        let child_owns_or_no_lock = active_lock_client_pid.is_none()
+            || active_lock_client_pid == self.child.as_ref().map(Child::id);
+        if has_active_outputs
+            && child_owns_or_no_lock
+            && self
+                .tracker
+                .is_running_child_unhealthy(self.child.is_some(), is_lock_secure, now)
+            && let Some(mut child) = self.child.take()
+        {
+            let pid = child.id();
+            warn!(
+                pid,
+                phase = phase.as_str(),
+                timeout_ms = self.tracker.policy().unhealthy_commit_timeout.as_millis(),
+                "supervised kylver-shell --locker failed to commit lock surfaces within timeout; terminating and scheduling respawn"
+            );
+            terminate_child(&mut child, Duration::from_millis(250));
+            let _ = state.poll_session_lock();
+            let outcome = self.tracker.record_failure(now);
+            state.needs_redraw = true;
+            return outcome;
+        }
+
         match self
             .tracker
             .evaluate(phase, has_live_lock_client, self.child.is_some(), now)
@@ -543,6 +615,13 @@ impl LockerSupervisor {
                         let pid = child.id();
                         self.child = Some(child);
                         let outcome = self.tracker.note_spawned(pid);
+                        self.tracker.sync_healthy_lock_state(
+                            phase,
+                            has_live_lock_client,
+                            is_lock_secure,
+                            true,
+                            now,
+                        );
                         state.needs_redraw = true;
                         outcome
                     }
@@ -1090,6 +1169,115 @@ mod tests {
             assert!(
                 saw_retry,
                 "supervisor must reap exited locker child and schedule 200ms backoff"
+            );
+            assert!(supervisor.child_pid().is_none());
+            supervisor.shutdown(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn tracker_flags_unhealthy_child_when_never_becoming_lock_secure() {
+        let policy = LockerSupervisorPolicy {
+            unhealthy_commit_timeout: Duration::from_secs(10),
+            ..LockerSupervisorPolicy::default()
+        };
+        let mut tracker = LockerSupervisorTracker::new(policy);
+        let t0 = Instant::now();
+
+        let _ = tracker.note_spawned(8888);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, t0);
+        assert!(!tracker.is_running_child_unhealthy(true, false, t0));
+        assert_eq!(tracker.next_deadline(t0), Some(Duration::from_secs(10)));
+
+        let t_mid = t0 + Duration::from_secs(9);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, t_mid);
+        assert!(!tracker.is_running_child_unhealthy(true, false, t_mid));
+        assert_eq!(tracker.next_deadline(t_mid), Some(Duration::from_secs(1)));
+
+        let t_expired = t0 + Duration::from_secs(10);
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, false, true, t_expired);
+        assert!(tracker.is_running_child_unhealthy(true, false, t_expired));
+        assert_eq!(tracker.next_deadline(t_expired), Some(Duration::ZERO));
+
+        // Once lock becomes secure, unhealthy watchdog resets cleanly and produces no wakeups.
+        tracker.sync_healthy_lock_state(SessionLockPhase::Locked, true, true, true, t_expired);
+        assert!(!tracker.is_running_child_unhealthy(true, true, t_expired));
+        assert_eq!(tracker.next_deadline(t_expired), None);
+    }
+
+    #[test]
+    fn supervisor_terminates_wedged_child_that_never_commits_lock_surface() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-locker-unhealthy-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+
+        // `/bin/sleep` (or `/usr/bin/sleep`) stays alive without ever connecting or committing.
+        let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file());
+        if let Some(sleep_bin) = sleep_bin {
+            let policy = LockerSupervisorPolicy {
+                unhealthy_commit_timeout: Duration::from_millis(100),
+                ..LockerSupervisorPolicy::default()
+            };
+            // Note: `sleep` rejects `--locker`, so use `/bin/sh -c "sleep 30"` via a wrapper script
+            // in a temp dir so the child stays alive until terminated.
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let hung_locker = tmp.path().join("hung-locker.sh");
+            std::fs::write(
+                &hung_locker,
+                format!("#!/bin/sh\nexec {} 30\n", sleep_bin.display()),
+            )
+            .expect("write hung locker script");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&hung_locker, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod hung locker script");
+            }
+
+            let mut supervisor = LockerSupervisor::new(Some(hung_locker), policy);
+            state.dispatch(Action::LockSession);
+            let t0 = Instant::now();
+            let spawned = supervisor.poll(&mut state, "wayland-locker-unhealthy-test", &[], t0);
+            assert!(matches!(spawned, LockerPollOutcome::Spawned { .. }));
+            assert!(supervisor.child_pid().is_some());
+
+            // Before timeout: child stays running.
+            assert_eq!(
+                supervisor.poll(
+                    &mut state,
+                    "wayland-locker-unhealthy-test",
+                    &[],
+                    t0 + Duration::from_millis(50),
+                ),
+                LockerPollOutcome::Unchanged
+            );
+            assert!(supervisor.child_pid().is_some());
+
+            // At timeout with `is_session_lock_secure() == false`: supervisor terminates wedged
+            // child and schedules 200 ms backoff respawn.
+            let outcome = supervisor.poll(
+                &mut state,
+                "wayland-locker-unhealthy-test",
+                &[],
+                t0 + Duration::from_millis(120),
+            );
+            assert_eq!(
+                outcome,
+                LockerPollOutcome::ScheduledRetry {
+                    attempt: 1,
+                    backoff: Duration::from_millis(200),
+                }
             );
             assert!(supervisor.child_pid().is_none());
             supervisor.shutdown(Duration::from_millis(50));

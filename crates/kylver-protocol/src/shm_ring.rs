@@ -76,7 +76,8 @@ pub const MAX_IMAGE_PAGE_DIMENSION: u32 = 8192;
 /// Maximum cumulative RGBA8 CPU shadow bytes permitted per panel image atlas mirror (`64 MiB`).
 pub const MAX_IMAGE_MIRROR_CPU_BYTES: usize = MAX_IMAGE_REGION_BYTES as usize;
 
-const SLOT_ALIGNMENT: usize = 64;
+/// Byte alignment applied to each ring slot stride (`64` bytes).
+pub const SLOT_ALIGNMENT: usize = 64;
 
 /// Errors produced when validating, creating, writing, or reading a `memfd` ring.
 #[derive(Debug, Error)]
