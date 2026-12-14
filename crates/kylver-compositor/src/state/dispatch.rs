@@ -1,0 +1,700 @@
+//! Pure Elm reducer dispatch orchestration, tab/overview badge caching, and window metadata &
+//! size-hints synchronization on [`KylverState`].
+
+use std::{collections::BTreeMap, time::Instant};
+
+use kylver_core::{Action, GesturePhase, Size, WindowId, WindowSizeHints};
+
+use crate::xwayland::ManagedWindow;
+
+use super::{
+    ContentResizeAnchor, KylverState, PendingResizeAnchor, expand_size_hints_with_insets,
+    managed_window_metadata, raw_managed_window_size_hints,
+};
+
+struct PreDispatchSnapshot {
+    prev_focus: Option<WindowId>,
+    focus_cycle_action: Option<Action>,
+    was_overview: bool,
+    persist_layout_change: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ClearResizeAnchor {
+    None,
+    Window(WindowId),
+    Workspace(u32),
+    All,
+}
+
+struct DispatchContext {
+    prev_focus: Option<WindowId>,
+    focus_cycle_action: Option<Action>,
+    was_overview: bool,
+    skip_tab_badge_refresh: bool,
+    should_broadcast: bool,
+    post_sync_size_hints: bool,
+    prev_workspace_layouts: Option<BTreeMap<u32, String>>,
+    added_window_id: Option<WindowId>,
+    metadata_app_id: Option<(WindowId, String)>,
+    ending_resize_grab: Option<(WindowId, ContentResizeAnchor)>,
+    clear_anchor: ClearResizeAnchor,
+    removed_window_id: Option<WindowId>,
+}
+
+fn action_mutates_metadata_revision(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::WindowMetadataChanged { .. }
+            | Action::WindowAdded { .. }
+            | Action::WindowAddedOnWorkspace { .. }
+            | Action::RelocateWindowToWorkspace { .. }
+            | Action::WindowRemoved { .. }
+            | Action::ToggleFloating { .. }
+            | Action::ToggleFocusedFloating
+            | Action::SetFloatingRect { .. }
+            | Action::UpdateFloatingRect { .. }
+            | Action::SetMaximized { .. }
+            | Action::ToggleMaximize
+            | Action::SetUrgent { .. }
+            | Action::StashFocused
+            | Action::StashWindow(_)
+            | Action::UnstashWindow { .. }
+            | Action::ToggleStashSelectedInOverview
+            | Action::WindowSuspendStateChanged { .. }
+    )
+}
+
+fn action_skips_tab_badge_refresh(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::FocusWindow { .. }
+            | Action::UpdateGrab { .. }
+            | Action::WindowCommittedSize { .. }
+            | Action::SetWindowSizeHints { .. }
+            | Action::OverviewHoverItem(_)
+            | Action::OverviewHoverWindow(_)
+            | Action::OverviewPanCamera(_)
+            | Action::OverviewScrollY(_)
+            | Action::OverviewFilterAppend(_)
+            | Action::OverviewFilterPop
+            | Action::OverviewFilterPopWord
+            | Action::OverviewFilterClear
+            | Action::OverviewSetFilter(_)
+            | Action::LayoutGesture {
+                phase: GesturePhase::Update,
+                ..
+            }
+    )
+}
+
+fn action_should_broadcast(action: &Action) -> bool {
+    !matches!(
+        action,
+        Action::UpdateGrab { .. }
+            | Action::WindowCommittedSize { .. }
+            | Action::SetWindowSizeHints { .. }
+            | Action::OverviewHoverItem(_)
+            | Action::OverviewHoverWindow(_)
+            | Action::OverviewPanCamera(_)
+            | Action::OverviewScrollY(_)
+            | Action::LayoutGesture {
+                phase: GesturePhase::Update,
+                ..
+            }
+    )
+}
+
+fn action_needs_post_size_hints_sync(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::CycleWorkspaceLayout
+            | Action::SetWorkspaceLayout(_)
+            | Action::ToggleFloating { .. }
+            | Action::ToggleFocusedFloating
+            | Action::SetFullscreen { .. }
+            | Action::ToggleFullscreen
+            | Action::EndGrab
+            | Action::CancelGrab
+            | Action::FocusWindow { .. }
+            | Action::FocusNext
+            | Action::FocusPrev
+            | Action::FocusDirection(_)
+    )
+}
+
+impl KylverState {
+    /// Returns a monotonic revision counter bumped whenever managed window membership,
+    /// `app_id`/`title` metadata, or floating state changes.
+    #[must_use]
+    pub(crate) const fn metadata_revision(&self) -> u64 {
+        self.metadata_revision
+    }
+
+    fn cancel_three_finger_layout_swipe(&mut self) {
+        let Some(swipe) = self.active_swipe.take() else {
+            return;
+        };
+        if swipe.fingers != 3 {
+            return;
+        }
+        let cancel_effects = kylver_core::reduce_with_layout(
+            &mut self.core,
+            Action::LayoutGesture {
+                phase: GesturePhase::Cancel,
+                fingers: 3,
+                dx: 0.0,
+                dy: 0.0,
+                vx: 0.0,
+                vy: 0.0,
+            },
+            Some(&mut self.layout_registry),
+        );
+        self.execute_effects(cancel_effects);
+    }
+
+    fn clear_pending_placement_for_move_action(&mut self, action: &Action) {
+        if self.core.is_locked() {
+            return;
+        }
+        match action {
+            Action::MoveFocusedToWorkspace(_) => {
+                if let Some(focused) = self.core.focused_window() {
+                    self.pending_toplevel_placement.remove(&focused);
+                }
+            }
+            Action::MoveWindowsToWorkspace { windows, .. } => {
+                for id in windows {
+                    self.pending_toplevel_placement.remove(id);
+                }
+            }
+            Action::MoveWindowToOutput { window, .. } => {
+                self.pending_toplevel_placement.remove(window);
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_pre_dispatch_floating_hint(&mut self, id: WindowId) {
+        let will_float = self
+            .core
+            .window(id)
+            .is_some_and(|w| !w.stashed && !w.floating);
+        if will_float {
+            let hints = self.compute_window_size_hints(id, Some(true));
+            let _ = self.core.set_window_size_hints(id, hints);
+        }
+    }
+
+    fn sync_pre_dispatch_size_hints(&mut self, action: &Action) {
+        match action {
+            Action::BeginResize { window, .. } => {
+                if let Some(ws) = self.core.window(*window).map(|w| w.workspace) {
+                    self.sync_workspace_size_hints_into_core(ws, Some(*window));
+                }
+            }
+            Action::UpdateGrab { .. } => {
+                if let Some(ws) = self
+                    .core
+                    .grabbed_window()
+                    .and_then(|id| self.core.window(id))
+                    .map(|w| w.workspace)
+                {
+                    self.sync_workspace_size_hints_into_core(ws, None);
+                }
+            }
+            Action::ResizeFocused { .. }
+            | Action::ResizeMaster { .. }
+            | Action::LayoutCommand { .. } => {
+                let ws = self.core.active_workspace();
+                self.sync_workspace_size_hints_into_core(ws, None);
+            }
+            Action::ToggleFloating { id } => self.sync_pre_dispatch_floating_hint(*id),
+            Action::ToggleFocusedFloating => {
+                if let Some(id) = self.core.focused_window() {
+                    self.sync_pre_dispatch_floating_hint(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn classify_clear_resize_anchor(&self, action: &Action) -> ClearResizeAnchor {
+        match action {
+            Action::BeginMove { window, .. } => ClearResizeAnchor::Window(*window),
+            Action::SetFullscreen { id, .. }
+            | Action::SetMaximized { id, .. }
+            | Action::ToggleFloating { id }
+            | Action::SetFloatingRect { id, .. }
+            | Action::StashWindow(id) => ClearResizeAnchor::Window(*id),
+            Action::ToggleFullscreen
+            | Action::ToggleMaximize
+            | Action::ToggleFocusedFloating
+            | Action::ResizeFocused { .. }
+            | Action::StashFocused => self
+                .core
+                .focused_window()
+                .map_or(ClearResizeAnchor::None, ClearResizeAnchor::Window),
+            Action::SetWorkspaceLayout(_) | Action::CycleWorkspaceLayout => {
+                ClearResizeAnchor::Workspace(self.core.active_workspace())
+            }
+            Action::SetWorkspaceLayouts(_) => ClearResizeAnchor::All,
+            _ => ClearResizeAnchor::None,
+        }
+    }
+
+    fn redirect_focus_action_to_modal(&mut self, action: &mut Action) {
+        if self.core.is_locked() {
+            return;
+        }
+        if let Action::FocusWindow { id } = *action
+            && let Some(modal_id) = self.topmost_modal_descendant(id)
+        {
+            *action = Action::FocusWindow { id: modal_id };
+            self.record_visual_bell_pulse(Instant::now());
+        }
+    }
+
+    fn ending_resize_grab_for_action(
+        &self,
+        action: &Action,
+    ) -> Option<(WindowId, ContentResizeAnchor)> {
+        if !matches!(action, Action::EndGrab) {
+            return None;
+        }
+        match self.core.active_grab() {
+            Some(kylver_core::ActiveGrab::Resize { window, edges, .. }) => {
+                Some((*window, ContentResizeAnchor::from_edges(*edges)))
+            }
+            _ => None,
+        }
+    }
+
+    fn prepare_dispatch_context(&mut self, action: &mut Action) -> DispatchContext {
+        let prev_focus = self.core.focused_window();
+        let focus_cycle_action = match action {
+            Action::FocusNext => Some(Action::FocusNext),
+            Action::FocusPrev => Some(Action::FocusPrev),
+            _ => None,
+        };
+        self.redirect_focus_action_to_modal(action);
+        let was_overview = self.core.is_overview_active();
+        if !was_overview && matches!(action, Action::OpenOverview | Action::ToggleOverview) {
+            self.refresh_tab_badge_cache();
+            self.cancel_three_finger_layout_swipe();
+        }
+        self.clear_pending_placement_for_move_action(action);
+        if action_mutates_metadata_revision(action) {
+            self.metadata_revision = self.metadata_revision.wrapping_add(1);
+        }
+        self.sync_pre_dispatch_size_hints(action);
+        let persist_layout_change = matches!(
+            action,
+            Action::CycleWorkspaceLayout | Action::SetWorkspaceLayout(_)
+        );
+        let snap = PreDispatchSnapshot {
+            prev_focus,
+            focus_cycle_action,
+            was_overview,
+            persist_layout_change,
+        };
+        self.build_dispatch_context(action, snap)
+    }
+
+    fn build_dispatch_context(
+        &self,
+        action: &Action,
+        snap: PreDispatchSnapshot,
+    ) -> DispatchContext {
+        DispatchContext {
+            prev_focus: snap.prev_focus,
+            focus_cycle_action: snap.focus_cycle_action,
+            was_overview: snap.was_overview,
+            skip_tab_badge_refresh: action_skips_tab_badge_refresh(action),
+            should_broadcast: action_should_broadcast(action),
+            post_sync_size_hints: action_needs_post_size_hints_sync(action),
+            prev_workspace_layouts: snap
+                .persist_layout_change
+                .then(|| self.core.workspace_layouts().clone()),
+            added_window_id: match *action {
+                Action::WindowAdded { id } => Some(id),
+                _ => None,
+            },
+            metadata_app_id: match action {
+                Action::WindowMetadataChanged { id, app_id, .. } if !app_id.trim().is_empty() => {
+                    Some((*id, app_id.clone()))
+                }
+                _ => None,
+            },
+            ending_resize_grab: self.ending_resize_grab_for_action(action),
+            clear_anchor: self.classify_clear_resize_anchor(action),
+            removed_window_id: match *action {
+                Action::WindowRemoved { id } => Some(id),
+                _ => None,
+            },
+        }
+    }
+
+    fn apply_clear_resize_anchor(&mut self, clear_anchor: ClearResizeAnchor) {
+        match clear_anchor {
+            ClearResizeAnchor::None => {}
+            ClearResizeAnchor::Window(win_id) => {
+                self.pending_resize_anchors.remove(&win_id);
+            }
+            ClearResizeAnchor::Workspace(ws) => {
+                self.pending_resize_anchors
+                    .retain(|wid, _| self.core.window(*wid).is_some_and(|w| w.workspace != ws));
+            }
+            ClearResizeAnchor::All => {
+                self.pending_resize_anchors.clear();
+            }
+        }
+    }
+
+    fn update_ending_resize_anchor(&mut self, win_id: WindowId, anchor: ContentResizeAnchor) {
+        if !anchor.is_anchored() {
+            self.pending_resize_anchors.remove(&win_id);
+            return;
+        }
+        let Some(win) = self.core.window(win_id) else {
+            self.pending_resize_anchors.remove(&win_id);
+            return;
+        };
+        let insets = crate::ssd_input::desired_window_content_insets(
+            self,
+            win_id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let content_rect = insets.content_rect(win.desired_pose.rect);
+        let target_size = Size::new(
+            (content_rect.width.round() as i32).max(1),
+            (content_rect.height.round() as i32).max(1),
+        );
+        let already_matches = (win.committed_size.width - target_size.width).abs() <= 1
+            && (win.committed_size.height - target_size.height).abs() <= 1;
+        if already_matches {
+            self.pending_resize_anchors.remove(&win_id);
+            return;
+        }
+        self.pending_resize_anchors
+            .entry(win_id)
+            .and_modify(|entry| {
+                entry.anchor = anchor;
+                entry.target_content_size = target_size;
+            })
+            .or_insert(PendingResizeAnchor {
+                anchor,
+                serial: self.pending_compositor_resize_serial.get(&win_id).copied(),
+                target_content_size: target_size,
+            });
+    }
+
+    fn cycle_past_current_modal(
+        &mut self,
+        cycle_action: &Action,
+        modal_id: WindowId,
+    ) -> Option<WindowId> {
+        let max_steps = self.core.window_order().len();
+        for _ in 0..max_steps {
+            let step_effects = kylver_core::reduce_with_layout(
+                &mut self.core,
+                cycle_action.clone(),
+                Some(&mut self.layout_registry),
+            );
+            self.execute_effects(step_effects);
+            let cur = self.core.focused_window()?;
+            let Some(next_modal) = self.topmost_modal_descendant(cur) else {
+                return None;
+            };
+            if next_modal != modal_id {
+                return Some(next_modal);
+            }
+        }
+        Some(modal_id)
+    }
+
+    fn enforce_modal_focus_redirect(&mut self, ctx: &DispatchContext) {
+        if self.core.is_locked() || self.core.is_overview_active() {
+            return;
+        }
+        let Some(focused) = self.core.focused_window() else {
+            return;
+        };
+        let Some(modal_id) = self.topmost_modal_descendant(focused) else {
+            return;
+        };
+        let resolved = match (&ctx.focus_cycle_action, ctx.prev_focus == Some(modal_id)) {
+            (Some(cycle_action), true) => self.cycle_past_current_modal(cycle_action, modal_id),
+            _ => Some(modal_id),
+        };
+        if let Some(target_modal) = resolved {
+            let modal_effects = kylver_core::reduce_with_layout(
+                &mut self.core,
+                Action::FocusWindow { id: target_modal },
+                Some(&mut self.layout_registry),
+            );
+            self.execute_effects(modal_effects);
+        }
+    }
+
+    fn handle_post_dispatch_window_lifecycle(&mut self, ctx: &DispatchContext) {
+        if let Some(added_id) = ctx.added_window_id {
+            self.unrouted_new_windows.insert(added_id);
+        }
+        if let Some((meta_id, ref app_id)) = ctx.metadata_app_id
+            && self.unrouted_new_windows.remove(&meta_id)
+        {
+            self.try_apply_ghost_launch_affinity(meta_id, app_id, Instant::now());
+        }
+        if let Some(removed_id) = ctx.removed_window_id {
+            self.unrouted_new_windows.remove(&removed_id);
+            self.pending_compositor_resize_serial.remove(&removed_id);
+            self.pending_resize_anchors.remove(&removed_id);
+            self.image_capture.handle_window_removed(removed_id);
+        }
+        if !self.core.is_locked() && self.image_capture.has_damage_tracking_sessions() {
+            self.image_capture.mark_all_content_dirty();
+            self.sync_image_copy_constraints();
+        }
+    }
+
+    fn finalize_dispatch_overview_and_sync(&mut self, ctx: &DispatchContext) {
+        let now_overview = self.core.is_overview_active();
+        if !ctx.was_overview && now_overview {
+            self.cancel_three_finger_layout_swipe();
+        }
+        if now_overview {
+            self.deactivate_pointer_constraint();
+        } else {
+            self.overview_pan_drag = false;
+            if !ctx.skip_tab_badge_refresh {
+                self.refresh_tab_badge_cache();
+            }
+        }
+        let animations_enabled = self.theme_store.snapshot().tokens.motion.animations_enabled;
+        let _ = self
+            .reconciler
+            .reconcile_with_animations(&self.core, 0.0, animations_enabled);
+        self.sync_x11_geometries();
+        self.sync_pointer_focus_if_changed(self.elapsed_ms());
+        if ctx.should_broadcast {
+            self.sync_all_window_output_memberships();
+            self.push_shell_state_snapshot();
+        }
+        self.sync_lock_state_broadcast();
+        self.recompute_idle_inhibition(Instant::now());
+        self.decorations_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
+    /// layout plugin and executes emitted `Effect`s.
+    pub fn dispatch(&mut self, mut action: Action) {
+        let ctx = self.prepare_dispatch_context(&mut action);
+        let effects = kylver_core::reduce_with_layout(
+            &mut self.core,
+            action,
+            Some(&mut self.layout_registry),
+        );
+        if let Some(ref prev_layouts) = ctx.prev_workspace_layouts
+            && self.core.workspace_layouts() != prev_layouts
+        {
+            self.persist_workspace_layouts();
+        }
+        self.execute_effects(effects);
+        self.apply_clear_resize_anchor(ctx.clear_anchor);
+        if let Some((win_id, anchor)) = ctx.ending_resize_grab {
+            self.update_ending_resize_anchor(win_id, anchor);
+        }
+        if ctx.post_sync_size_hints {
+            let ws = self.core.active_workspace();
+            if self.sync_workspace_size_hints_into_core(ws, None) && !self.core.is_overview_active()
+            {
+                let relayout_effects = kylver_core::reduce_with_layout(
+                    &mut self.core,
+                    Action::Relayout,
+                    Some(&mut self.layout_registry),
+                );
+                self.execute_effects(relayout_effects);
+            }
+        }
+        self.handle_post_dispatch_window_lifecycle(&ctx);
+        self.enforce_modal_focus_redirect(&ctx);
+        self.finalize_dispatch_overview_and_sync(&ctx);
+    }
+
+    fn refresh_tab_badge_cache(&mut self) {
+        #[cfg(test)]
+        {
+            self.tab_badge_refresh_count += 1;
+        }
+        let ws = self.core.active_workspace();
+        self.tab_badge_cache.retain(|&(cached_ws, id), _| {
+            cached_ws != ws
+                && self
+                    .core
+                    .window(id)
+                    .is_some_and(|w| w.workspace == cached_ws)
+        });
+        for &id in self.core.window_order() {
+            let Some(win) = self.core.window(id) else {
+                continue;
+            };
+            if win.workspace != ws {
+                continue;
+            }
+            if let Some(ref strip) = win.desired_pose.tab_strip
+                && strip.tabs.len() > 1
+            {
+                let total = strip.tabs.len();
+                for (idx, entry) in strip.tabs.iter().enumerate() {
+                    self.tab_badge_cache
+                        .insert((ws, entry.id), (idx + 1, total));
+                }
+            }
+        }
+    }
+
+    /// Computes the optional overview label badge text (`"Float"` or `"Tab N/M"`) for `id`.
+    #[must_use]
+    pub(crate) fn overview_badge_for_window(&self, id: WindowId) -> Option<String> {
+        let win = self.core.window(id)?;
+        if win.floating {
+            return Some("Float".to_owned());
+        }
+        if let Some(ref strip) = win.desired_pose.tab_strip
+            && strip.tabs.len() > 1
+        {
+            let pos = strip.tabs.iter().position(|t| t.id == id);
+            if let Some(pos) = pos {
+                return Some(format!("Tab {}/{}", pos + 1, strip.tabs.len()));
+            }
+        }
+        self.tab_badge_cache
+            .get(&(win.workspace, id))
+            .map(|&(idx, total)| format!("Tab {idx}/{total}"))
+    }
+
+    /// Synchronizes Wayland `app_id`/`title` or X11 `class`/`title` into [`Self::core`] whenever
+    /// it differs from the cached `kylver_core::WindowState` metadata.
+    pub(crate) fn sync_window_metadata(&mut self, id: WindowId) -> bool {
+        let Some(managed) = self.windows.get(&id) else {
+            return false;
+        };
+        let (app_id, title) = managed_window_metadata(managed);
+        self.foreign_toplevels.update_metadata(id, &title, &app_id);
+        let changed = self
+            .core
+            .window(id)
+            .is_some_and(|w| w.app_id != app_id || w.title != title);
+        if changed {
+            self.dispatch(Action::WindowMetadataChanged { id, app_id, title });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn scale_x11_hints_to_logical(&self, id: WindowId, raw: WindowSizeHints) -> WindowSizeHints {
+        let preferred_output = self.core.output_for_window(id);
+        let (min_w, min_h) = self.xwayland_output_space.x11_size_to_logical(
+            raw.min_width,
+            raw.min_height,
+            preferred_output,
+            true,
+        );
+        let (max_w, max_h) = self.xwayland_output_space.x11_size_to_logical(
+            raw.max_width,
+            raw.max_height,
+            preferred_output,
+            true,
+        );
+        WindowSizeHints {
+            min_width: min_w,
+            min_height: min_h,
+            max_width: max_w,
+            max_height: max_h,
+        }
+        .normalized()
+    }
+
+    fn size_hints_content_insets(
+        &self,
+        id: WindowId,
+        resize_override: Option<bool>,
+    ) -> kylver_ssd::SsdInsets {
+        let policy = kylver_ssd::SsdNegotiationPolicy::default();
+        if let Some(as_floating) = resize_override {
+            return crate::ssd_input::resize_window_content_insets(self, id, as_floating, policy);
+        }
+        let grabbed_floating = self.core.grabbed_window() == Some(id)
+            && self
+                .core
+                .window(id)
+                .is_some_and(|w| w.floating || self.core.is_workspace_floating_layout(w.workspace));
+        if grabbed_floating {
+            crate::ssd_input::floating_window_ssd_insets(self, id, policy)
+        } else {
+            crate::ssd_input::desired_window_content_insets(self, id, policy)
+        }
+    }
+
+    /// Computes outer-frame [`WindowSizeHints`] for `id` by expanding its client-declared content
+    /// `min_size` / `max_size` with the active SSD chrome insets.
+    fn compute_window_size_hints(
+        &self,
+        id: WindowId,
+        resize_override: Option<bool>,
+    ) -> WindowSizeHints {
+        let Some(managed) = self.windows.get(&id) else {
+            return WindowSizeHints::UNCONSTRAINED;
+        };
+        let mut raw = raw_managed_window_size_hints(managed);
+        if raw == WindowSizeHints::UNCONSTRAINED {
+            return WindowSizeHints::UNCONSTRAINED;
+        }
+        if matches!(managed, ManagedWindow::X11(_)) && self.xwayland_uses_per_output_native_space()
+        {
+            raw = self.scale_x11_hints_to_logical(id, raw);
+        }
+        let insets = self.size_hints_content_insets(id, resize_override);
+        expand_size_hints_with_insets(raw, insets)
+    }
+
+    /// Synchronizes client `min_size` / `max_size` (expanded by active SSD insets) into
+    /// [`Self::core`] via [`Action::SetWindowSizeHints`] whenever they differ from cached hints.
+    pub(crate) fn sync_window_size_hints(&mut self, id: WindowId) -> bool {
+        let hints = self.compute_window_size_hints(id, None);
+        let changed = self.core.window(id).is_some_and(|w| w.size_hints != hints);
+        if changed {
+            self.dispatch(Action::SetWindowSizeHints { id, hints });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Refreshes outer-frame [`WindowSizeHints`] directly in [`Self::core`] for all non-stashed
+    /// windows on `workspace` before or after layout/resize actions. Returns `true` if any window's
+    /// hints changed.
+    fn sync_workspace_size_hints_into_core(
+        &mut self,
+        workspace: u32,
+        resize_begin_target: Option<WindowId>,
+    ) -> bool {
+        let ids: Vec<WindowId> = self.core.workspace_window_order(workspace);
+        let mut any_changed = false;
+        for wid in ids {
+            let resize_override = (resize_begin_target == Some(wid)).then(|| {
+                self.core.window(wid).is_some_and(|w| {
+                    w.floating || self.core.is_workspace_floating_layout(w.workspace)
+                })
+            });
+            let hints = self.compute_window_size_hints(wid, resize_override);
+            if self.core.set_window_size_hints(wid, hints) {
+                any_changed = true;
+            }
+        }
+        any_changed
+    }
+}

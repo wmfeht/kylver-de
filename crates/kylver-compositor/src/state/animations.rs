@@ -1,0 +1,255 @@
+//! Spring pose animation ticks, Luau window decoration synchronization, and visual-pose hit
+//! testing on [`KylverState`].
+
+use std::time::Instant;
+
+use kylver_core::{WindowDecorationContext, WindowId, WindowPose};
+use kylver_tokens::ThemeSnapshot;
+
+use crate::xwayland::ManagedWindow;
+
+use super::KylverState;
+
+struct DecorationSyncPass<'a> {
+    snap: &'a ThemeSnapshot,
+    theme_rev: u64,
+    window_count: usize,
+}
+
+fn visual_pose_rect(pose: &WindowPose) -> kylver_core::Rect {
+    let vis_w = (pose.rect.width * pose.scale).max(1.0);
+    let vis_h = (pose.rect.height * pose.scale).max(1.0);
+    let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
+    let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
+    kylver_core::Rect::new(vis_x, vis_y, vis_w, vis_h)
+}
+
+struct HitPoint {
+    x: f32,
+    y: f32,
+}
+
+impl HitPoint {
+    fn in_rect(&self, rect: kylver_core::Rect) -> bool {
+        let inside_x = self.x >= rect.x && self.x < rect.x + rect.width;
+        let inside_y = self.y >= rect.y && self.y < rect.y + rect.height;
+        inside_x && inside_y
+    }
+}
+
+impl KylverState {
+    fn needs_decoration_resync(
+        &self,
+        scale_was_animating: bool,
+        slide_state_changed: bool,
+    ) -> bool {
+        self.decorations_dirty
+            || scale_was_animating
+            || self.reconciler.is_scale_animating()
+            || slide_state_changed
+    }
+
+    /// Advances critically damped window pose and SSD decoration springs by elapsed frame time.
+    /// Returns `true` if any animation is still in progress.
+    pub fn tick_animations(&mut self) -> bool {
+        let _ = self.poll_session_lock();
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+        let scale_was_animating = self.reconciler.is_scale_animating();
+        let slide_was_active = self.reconciler.is_workspace_sliding();
+        let prev_geom_rev = self.reconciler.geometry_revision();
+        let snap = self.theme_store.snapshot();
+        let pose_anim = self.reconciler.reconcile_with_animations(
+            &self.core,
+            dt,
+            snap.tokens.motion.animations_enabled,
+        );
+        let slide_state_changed = slide_was_active != self.reconciler.is_workspace_sliding();
+        if self.needs_decoration_resync(scale_was_animating, slide_state_changed) {
+            self.sync_window_decorations_state(&snap);
+        }
+        if slide_state_changed {
+            self.sync_x11_hidden_states();
+        }
+        let ssd_anim = self
+            .ssd_engine
+            .tick(dt, snap.tokens.motion.animations_enabled);
+        if self.reconciler.geometry_revision() != prev_geom_rev {
+            self.sync_pointer_focus_if_changed(self.elapsed_ms());
+        }
+        let bell_anim = self.visual_bell_alpha(now) > 0.0;
+        pose_anim || ssd_anim || bell_anim
+    }
+
+    /// Evaluates active `.luau` window decoration rules for every visible window (including
+    /// outgoing workspace windows sliding off-screen), advances decoration springs/clocks by
+    /// `dt_secs`, and prunes closed windows.
+    pub fn update_window_decorations(&mut self, dt_secs: f32) -> bool {
+        let snap = self.theme_store.snapshot();
+        self.sync_window_decorations_state(&snap);
+        self.ssd_engine
+            .tick(dt_secs, snap.tokens.motion.animations_enabled)
+    }
+
+    fn overview_item_flags(&self, entry: &kylver_core::ReconciledWindow) -> (bool, bool) {
+        if !entry.in_overview || entry.outgoing {
+            return (false, false);
+        }
+        let overview = self.core.overview();
+        (
+            overview.selected == Some(entry.id),
+            overview.hovered == Some(entry.id),
+        )
+    }
+
+    fn update_single_window_decoration(
+        &mut self,
+        entry: &kylver_core::ReconciledWindow,
+        pass: &DecorationSyncPass<'_>,
+    ) {
+        let Some(win) = self.core.window(entry.id) else {
+            return;
+        };
+        let active_entry = !entry.outgoing;
+        let (overview_selected, overview_hovered) = self.overview_item_flags(entry);
+        let ctx = WindowDecorationContext {
+            window_id: entry.id,
+            focused: active_entry && self.core.focused_window() == Some(entry.id),
+            grabbed: active_entry && self.core.grabbed_window() == Some(entry.id),
+            drop_target: active_entry && self.core.active_drop_target() == Some(entry.id),
+            floating: win.floating,
+            fullscreen: win.fullscreen,
+            urgent: win.urgent,
+            xwayland: matches!(self.windows.get(&entry.id), Some(ManagedWindow::X11(_))),
+            is_light: pass.snap.tokens.is_light,
+            decoration_style: entry.pose.decorations,
+            layout_id: self.core.workspace_layout_id(entry.workspace),
+            workspace: entry.workspace,
+            window_count: pass.window_count,
+            app_id: &win.app_id,
+            title: &win.title,
+            in_overview: entry.in_overview,
+            overview_selected,
+            overview_hovered,
+            scale: entry.pose.scale,
+            tab_strip: entry.pose.tab_strip.as_ref(),
+        };
+        self.ssd_engine.update_window(
+            &mut self.decoration_registry,
+            &ctx,
+            &pass.snap.tokens,
+            pass.theme_rev,
+        );
+    }
+
+    fn sync_window_decorations_state(&mut self, snap: &ThemeSnapshot) {
+        #[cfg(test)]
+        {
+            self.decoration_sync_count += 1;
+        }
+        let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
+        let visible_windows = self.reconciler.visible_windows(&self.core);
+
+        let windows = &self.windows;
+        let core = &self.core;
+        self.ssd_engine
+            .prune_closed_with(|id| windows.contains_key(&id) || core.window(id).is_some());
+
+        for entry in &visible_windows {
+            let window_count = visible_windows
+                .iter()
+                .filter(|other| other.workspace == entry.workspace)
+                .count();
+            let pass = DecorationSyncPass {
+                snap,
+                theme_rev,
+                window_count,
+            };
+            self.update_single_window_decoration(entry, &pass);
+        }
+
+        self.decorations_dirty = false;
+    }
+
+    /// Returns the reconciled visual [`WindowPose`] for `id`, falling back to its desired pose
+    /// (with live overview scroll offset applied when overview mode is active).
+    #[must_use]
+    pub fn visual_pose(&self, id: WindowId) -> Option<WindowPose> {
+        self.reconciler.visual_pose(id).or_else(|| {
+            let mut pose = self.core.window(id)?.desired_pose.clone();
+            if self.core.is_overview_active() {
+                let (sx, sy) = self.reconciler.overview_scroll_offset();
+                pose.rect.x -= sx;
+                pose.rect.y -= sy;
+            }
+            Some(pose)
+        })
+    }
+
+    fn base_window_at_visual(&self, pt: &HitPoint) -> Option<(WindowId, f32, f32)> {
+        if let Some(hit) = self.reconciler.window_at(pt.x, pt.y) {
+            return Some(hit);
+        }
+        let hit = self.core.window_at(pt.x, pt.y)?;
+        let on_non_focused_ws = self
+            .core
+            .window(hit.0)
+            .is_some_and(|w| w.workspace != self.core.active_workspace());
+        let no_reconciled_windows = !self.reconciler.is_workspace_sliding()
+            && self.reconciler.visible_windows(&self.core).is_empty();
+        if on_non_focused_ws || no_reconciled_windows {
+            Some(hit)
+        } else {
+            None
+        }
+    }
+
+    fn modal_hit_candidate(
+        &self,
+        modal_id: WindowId,
+        pt: &HitPoint,
+    ) -> Option<((i32, WindowId), (WindowId, f32, f32))> {
+        let win = self.core.window(modal_id)?;
+        if !self.core.is_workspace_visible(win.workspace) {
+            return None;
+        }
+        let pose = self.visual_pose(modal_id)?;
+        if pose.hidden || pose.opacity <= 0.01 {
+            return None;
+        }
+        let rect = visual_pose_rect(&pose);
+        if !pt.in_rect(rect) {
+            return None;
+        }
+        let key = (
+            self.effective_modal_z_index(modal_id, pose.z_index),
+            modal_id,
+        );
+        Some((key, (modal_id, rect.x, rect.y)))
+    }
+
+    pub(super) fn window_at_visual(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
+        let pt = HitPoint { x: px, y: py };
+        let mut best = self.base_window_at_visual(&pt);
+        if self.modal_windows.is_empty() || self.reconciler.is_workspace_sliding() {
+            return best;
+        }
+        let mut best_key = best.map(|(id, _, _)| {
+            let z = self
+                .visual_pose(id)
+                .map_or(0, |pose| self.effective_modal_z_index(id, pose.z_index));
+            (z, id)
+        });
+        for &modal_id in &self.modal_windows {
+            let Some((key, hit)) = self.modal_hit_candidate(modal_id, &pt) else {
+                continue;
+            };
+            if best_key.is_none_or(|cur| key > cur) {
+                best_key = Some(key);
+                best = Some(hit);
+            }
+        }
+        best
+    }
+}

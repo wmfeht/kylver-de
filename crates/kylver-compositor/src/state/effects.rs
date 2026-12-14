@@ -1,0 +1,627 @@
+//! Pure reducer [`Effect`] execution and external process spawning on [`KylverState`].
+
+use std::time::Instant;
+
+use kylver_core::{
+    Action, AudioAction, BrightnessAction, BrightnessTarget, Effect, MediaAction,
+    NotificationAction, OutputId, Size, StashSuspendState, WindowId,
+};
+use kylver_protocol::ipc::{CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget};
+use smithay::{
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
+    utils::{SERIAL_COUNTER, Serial},
+    wayland::xdg_activation::XdgActivationToken,
+};
+use tracing::{debug, info, warn};
+
+use crate::{focus::FocusTarget, xwayland::ManagedWindow};
+
+use super::{ContentResizeAnchor, KylverState, PendingResizeAnchor};
+
+struct WindowConfigureSpec {
+    id: WindowId,
+    size: Size,
+    activated: bool,
+    tiled: bool,
+    fullscreen: bool,
+    maximized: bool,
+    suspended: bool,
+}
+
+fn set_xdg_state_flag(
+    states: &mut smithay::wayland::shell::xdg::ToplevelStateSet,
+    flag: xdg_toplevel::State,
+    enabled: bool,
+) {
+    if enabled {
+        states.set(flag);
+    } else {
+        states.unset(flag);
+    }
+}
+
+fn apply_xdg_pending_configure(
+    toplevel: &smithay::wayland::shell::xdg::ToplevelSurface,
+    spec: &WindowConfigureSpec,
+    next_size: Size,
+) -> (
+    Option<smithay::utils::Size<i32, smithay::utils::Logical>>,
+    Serial,
+) {
+    let prev_size = toplevel.with_pending_state(|pending| {
+        let prev = pending.size;
+        pending.size = Some((next_size.width, next_size.height).into());
+        set_xdg_state_flag(
+            &mut pending.states,
+            xdg_toplevel::State::Activated,
+            spec.activated,
+        );
+        set_xdg_state_flag(
+            &mut pending.states,
+            xdg_toplevel::State::Fullscreen,
+            spec.fullscreen,
+        );
+        set_xdg_state_flag(
+            &mut pending.states,
+            xdg_toplevel::State::Maximized,
+            spec.maximized,
+        );
+        set_xdg_state_flag(
+            &mut pending.states,
+            xdg_toplevel::State::Suspended,
+            spec.suspended,
+        );
+        for edge in [
+            xdg_toplevel::State::TiledLeft,
+            xdg_toplevel::State::TiledRight,
+            xdg_toplevel::State::TiledTop,
+            xdg_toplevel::State::TiledBottom,
+        ] {
+            set_xdg_state_flag(&mut pending.states, edge, spec.tiled);
+        }
+        prev
+    });
+    let serial = toplevel.send_configure();
+    (prev_size, serial)
+}
+
+fn build_shell_modal_payload(modal_id: &str, args_json: Option<String>) -> String {
+    match args_json {
+        Some(raw) if !raw.trim().is_empty() => {
+            let parsed = serde_json::from_str::<serde_json::Value>(&raw)
+                .unwrap_or(serde_json::Value::String(raw));
+            serde_json::json!([modal_id, parsed]).to_string()
+        }
+        _ => serde_json::json!([modal_id]).to_string(),
+    }
+}
+
+impl KylverState {
+    pub(super) fn spawn_process_effect(&mut self, program: &str, args: &[String]) {
+        #[cfg(test)]
+        self.spawned_commands
+            .push((program.to_owned(), args.to_vec()));
+        info!(
+            cmd = %program,
+            ?args,
+            wayland_display = %self.socket_name,
+            xwayland_display = ?self.xwayland_display,
+            "executing SpawnProcess effect"
+        );
+        let activation_token = self.mint_external_activation_token(None);
+        let (xcursor_theme, cursor_size_px) = self.effective_cursor_config();
+        let mut cmd = crate::rlimit::command(program);
+        cmd.args(args)
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("XDG_ACTIVATION_TOKEN", &activation_token)
+            .env("XCURSOR_SIZE", cursor_size_px.to_string())
+            .env("XCURSOR_THEME", xcursor_theme)
+            .env_remove("WAYLAND_SOCKET")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if std::env::var("RUST_LOG")
+            .ok()
+            .is_some_and(|v| v.starts_with("kylver="))
+        {
+            cmd.env_remove("RUST_LOG");
+        }
+        if let Some(ref xdisp) = self.xwayland_display {
+            cmd.env("DISPLAY", xdisp);
+        } else {
+            cmd.env_remove("DISPLAY");
+        }
+        if let Err(err) = cmd.spawn() {
+            self.xdg_activation_state
+                .remove_token(&XdgActivationToken::from(activation_token));
+            warn!(cmd = %program, error = %err, "failed to spawn process");
+        }
+    }
+
+    pub(super) fn execute_effects(&mut self, effects: Vec<Effect>) {
+        let configured_ids: Vec<WindowId> = effects
+            .iter()
+            .filter_map(|fx| match fx {
+                Effect::ConfigureWindow { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for effect in effects {
+            let defer_resume_configure = matches!(
+                &effect,
+                Effect::ResumeStashedWindow { id } if configured_ids.contains(id)
+            );
+            self.execute_effect(effect, defer_resume_configure);
+        }
+    }
+
+    fn track_resize_grab_anchor(&mut self, id: WindowId, serial: Serial, next_size: Size) {
+        let Some(kylver_core::ActiveGrab::Resize { window, edges, .. }) = self.core.active_grab()
+        else {
+            return;
+        };
+        if *window != id {
+            return;
+        }
+        let anchor = ContentResizeAnchor::from_edges(*edges);
+        if anchor.is_anchored() {
+            self.pending_resize_anchors.insert(
+                id,
+                PendingResizeAnchor {
+                    anchor,
+                    serial: Some(serial),
+                    target_content_size: next_size,
+                },
+            );
+        } else {
+            self.pending_resize_anchors.remove(&id);
+        }
+    }
+
+    fn execute_configure_window(&mut self, spec: &WindowConfigureSpec) {
+        let insets = crate::ssd_input::desired_window_content_insets(
+            self,
+            spec.id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let content_w = (spec.size.width as f32 - insets.left - insets.right).round() as i32;
+        let content_h = (spec.size.height as f32 - insets.top - insets.bottom).round() as i32;
+        let Some(window) = self.windows.get(&spec.id).cloned() else {
+            return;
+        };
+        match window {
+            ManagedWindow::Wayland(toplevel) => {
+                let next_size = Size::new(content_w.max(1), content_h.max(1));
+                let (prev_size, serial) = apply_xdg_pending_configure(&toplevel, spec, next_size);
+                let size_changed =
+                    prev_size.is_none_or(|p| p.w != next_size.width || p.h != next_size.height);
+                if self.suppress_compositor_resize_serial_for != Some(spec.id) && size_changed {
+                    self.pending_compositor_resize_serial
+                        .insert(spec.id, serial);
+                }
+                self.track_resize_grab_anchor(spec.id, serial, next_size);
+            }
+            ManagedWindow::X11(x11) => {
+                let _ = x11.set_fullscreen(spec.fullscreen);
+                let _ = x11.set_maximized(spec.maximized);
+                let _ = x11.set_activated(spec.activated);
+            }
+        }
+    }
+
+    fn execute_resume_stashed_window(&mut self, id: WindowId, defer_resume_configure: bool) {
+        let _ = self.stash.resume_window(id);
+        if let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) {
+            let was_suspended = toplevel.with_pending_state(|pending| {
+                let had = pending.states.contains(xdg_toplevel::State::Suspended);
+                pending.states.unset(xdg_toplevel::State::Suspended);
+                had
+            });
+            if was_suspended && !defer_resume_configure {
+                toplevel.send_configure();
+            }
+        }
+        let _ = kylver_core::reduce_with_layout(
+            &mut self.core,
+            Action::WindowSuspendStateChanged {
+                id,
+                state: StashSuspendState::Active,
+            },
+            None,
+        );
+    }
+
+    fn execute_launch_desktop_app_fallback(
+        &mut self,
+        desktop_id: &str,
+        target_workspace: u32,
+        target_output: OutputId,
+    ) {
+        let Some(meta) = self.app_catalog_cache.get(desktop_id).cloned() else {
+            warn!(
+                %desktop_id,
+                target_workspace,
+                target_output = ?target_output,
+                "cannot launch overview ghost app: kylver-shell v6 disconnected and no fallback exec_argv cached"
+            );
+            return;
+        };
+        let Some((program, args)) = meta.exec_argv.split_first() else {
+            return;
+        };
+        if program.trim().is_empty() {
+            return;
+        }
+        if meta.terminal {
+            let term = self.terminal_cmd.trim();
+            let term_bin = if term.is_empty() { "foot" } else { term }.to_owned();
+            let mut wrapped_args = Vec::with_capacity(meta.exec_argv.len() + 1);
+            wrapped_args.push("-e".to_owned());
+            wrapped_args.extend(meta.exec_argv.iter().cloned());
+            info!(
+                %desktop_id,
+                target_workspace,
+                target_output = ?target_output,
+                terminal = %term_bin,
+                program = %program,
+                "kylver-shell disconnected; launching Terminal=true ghost app via configured terminal fallback"
+            );
+            self.spawn_process_effect(&term_bin, &wrapped_args);
+            return;
+        }
+        info!(
+            %desktop_id,
+            target_workspace,
+            target_output = ?target_output,
+            program = %program,
+            "kylver-shell disconnected; launching ghost app via cached exec_argv fallback"
+        );
+        self.spawn_process_effect(program, args);
+    }
+
+    fn execute_launch_desktop_app(
+        &mut self,
+        desktop_id: &str,
+        target_workspace: u32,
+        target_output: OutputId,
+    ) {
+        self.record_ghost_launch_affinity(
+            desktop_id,
+            (target_workspace, target_output),
+            Instant::now(),
+        );
+        if self
+            .shell
+            .send_launch_desktop_app(desktop_id, target_workspace)
+        {
+            info!(
+                %desktop_id,
+                target_workspace,
+                target_output = ?target_output,
+                "dispatched overview ghost launch to kylver-shell via kylver_shell_v1 v6"
+            );
+            return;
+        }
+        self.execute_launch_desktop_app_fallback(desktop_id, target_workspace, target_output);
+    }
+
+    fn raise_x11_window_if_present(&mut self, id: Option<WindowId>) {
+        let Some(win_id) = id else {
+            return;
+        };
+        let Some(ManagedWindow::X11(x11)) = self.windows.get(&win_id).cloned() else {
+            return;
+        };
+        if let Some(xwm) = self.xwm.as_mut() {
+            let _ = xwm.raise_window(&x11);
+        }
+    }
+
+    fn focus_target_for_window(&self, id: Option<WindowId>) -> Option<FocusTarget> {
+        let win = self.windows.get(&id?)?;
+        match win {
+            ManagedWindow::Wayland(toplevel) => {
+                Some(FocusTarget::Wayland(toplevel.wl_surface().clone()))
+            }
+            ManagedWindow::X11(x11) => x11.wl_surface().map(|_| FocusTarget::X11(x11.clone())),
+        }
+    }
+
+    fn execute_set_keyboard_focus(&mut self, id: Option<WindowId>) {
+        if self.core.is_locked() {
+            self.sync_lock_keyboard_focus();
+            return;
+        }
+        self.raise_x11_window_if_present(id);
+        if self.shell.exclusive_keyboard_surface().is_some() {
+            self.sync_shell_keyboard_focus();
+            return;
+        }
+        let target = self.focus_target_for_window(id);
+        let keyboard = self.keyboard.clone();
+        if keyboard.is_grabbed() && keyboard.current_focus() != target {
+            keyboard.unset_grab(self);
+        }
+        if self.pointer.current_focus() != target {
+            self.deactivate_pointer_constraint();
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        keyboard.set_focus(self, target, serial);
+    }
+
+    fn execute_close_window_effect(&mut self, id: WindowId) {
+        self.record_overview_close_request(id, Instant::now());
+        self.wake_stashed_toplevel_before_close(id);
+        let Some(window) = self.windows.get(&id) else {
+            return;
+        };
+        match window {
+            ManagedWindow::Wayland(toplevel) => toplevel.send_close(),
+            ManagedWindow::X11(x11) => {
+                let _ = x11.close();
+            }
+        }
+    }
+
+    fn execute_apply_dpms(&mut self, powered: bool) {
+        let target_output = self.pending_dpms_target_output.take();
+        self.pending_dpms_apply = Some((powered, target_output.clone()));
+        if let Some(ref output_name) = target_output {
+            self.broadcast_dpms_if_changed(output_name, powered);
+        } else {
+            let output_names: Vec<String> = self
+                .outputs
+                .iter()
+                .filter(|out| out.enabled)
+                .map(|out| out.info.name.clone())
+                .collect();
+            if output_names.is_empty() {
+                self.broadcast_dpms_if_changed("", powered);
+            } else {
+                for output_name in output_names {
+                    self.broadcast_dpms_if_changed(&output_name, powered);
+                }
+            }
+        }
+        debug!(
+            powered,
+            target_output = ?target_output,
+            "applied Effect::ApplyDpms and synced v4 dpms_changed"
+        );
+        self.needs_redraw = true;
+    }
+
+    fn execute_audio_effect(&mut self, cmd: AudioAction) {
+        if !self.shell.is_connected() {
+            debug!(
+                ?cmd,
+                "ignoring Effect::Audio while kylver-shell is not connected"
+            );
+            return;
+        }
+        match cmd {
+            AudioAction::VolumeStep { delta_pct } => {
+                let args_json = serde_json::json!([delta_pct]).to_string();
+                self.shell
+                    .send_hardware_command("audio", "volume-step", &args_json);
+            }
+            AudioAction::ToggleMute => {
+                self.shell
+                    .send_hardware_command("audio", "toggle-mute", "[]");
+            }
+            AudioAction::ToggleMicMute => {
+                self.shell
+                    .send_hardware_command("audio", "toggle-mic-mute", "[]");
+            }
+        }
+    }
+
+    fn execute_media_effect(&mut self, cmd: MediaAction) {
+        if !self.shell.is_connected() {
+            debug!(
+                ?cmd,
+                "ignoring Effect::Media while kylver-shell is not connected"
+            );
+            return;
+        }
+        let action_tag = match cmd {
+            MediaAction::PlayPause => "play-pause",
+            MediaAction::Play => "play",
+            MediaAction::Pause => "pause",
+            MediaAction::Next => "next",
+            MediaAction::Previous => "previous",
+            MediaAction::Stop => "stop",
+        };
+        self.shell.send_hardware_command("media", action_tag, "[]");
+    }
+
+    fn execute_brightness_effect(&mut self, cmd: BrightnessAction) {
+        if !self.shell.is_connected() {
+            debug!(
+                ?cmd,
+                "ignoring Effect::Brightness while kylver-shell is not connected"
+            );
+            return;
+        }
+        let BrightnessAction::Step { target, delta_pct } = cmd;
+        let action_tag = match target {
+            BrightnessTarget::Display => "display-step",
+            BrightnessTarget::Keyboard => "kbd-step",
+        };
+        let args_json = serde_json::json!([delta_pct]).to_string();
+        self.shell
+            .send_hardware_command("brightness", action_tag, &args_json);
+    }
+
+    fn execute_notifications_effect(&mut self, cmd: NotificationAction) {
+        if !self.shell.is_connected() {
+            debug!(
+                ?cmd,
+                "ignoring Effect::Notifications while kylver-shell is not connected"
+            );
+            return;
+        }
+        let action_tag = match cmd {
+            NotificationAction::ToggleDnd => "toggle-dnd",
+            NotificationAction::DismissLatest => "dismiss-latest",
+            NotificationAction::DismissAll => "dismiss-all",
+        };
+        self.shell
+            .send_hardware_command("notifications", action_tag, "[]");
+    }
+
+    fn execute_shell_ui_effect(&mut self, effect: Effect) {
+        match effect {
+            Effect::ToggleLauncher => {
+                if self.shell.is_connected() {
+                    self.shell.send_launcher_command("toggle", "");
+                } else {
+                    debug!("ignoring ToggleLauncher effect while kylver-shell is not connected");
+                }
+            }
+            Effect::ToggleBar => {
+                if self.shell.is_connected() {
+                    self.shell.send_bar_command("toggle");
+                } else {
+                    debug!("ignoring ToggleBar effect while kylver-shell is not connected");
+                }
+            }
+            Effect::OpenPowerMenu => {
+                if self.shell.is_connected() {
+                    self.shell
+                        .send_hardware_command("luau-modal", "open", r#"["menu.power",{}]"#);
+                } else {
+                    debug!("ignoring OpenPowerMenu effect while kylver-shell is not connected");
+                }
+            }
+            Effect::OpenShellModal {
+                modal_id,
+                args_json,
+            } => {
+                if !self.shell.is_connected() {
+                    debug!(
+                        %modal_id,
+                        "ignoring OpenShellModal effect while kylver-shell is not connected"
+                    );
+                    return;
+                }
+                let payload_json = build_shell_modal_payload(&modal_id, args_json);
+                self.shell
+                    .send_hardware_command("luau-modal", "toggle", &payload_json);
+            }
+            Effect::Audio(cmd) => self.execute_audio_effect(cmd),
+            Effect::Media(cmd) => self.execute_media_effect(cmd),
+            Effect::Brightness(cmd) => self.execute_brightness_effect(cmd),
+            Effect::Notifications(cmd) => self.execute_notifications_effect(cmd),
+            _ => {}
+        }
+    }
+
+    fn execute_session_or_capture_effect(&mut self, effect: Effect) {
+        match effect {
+            Effect::OpenCaptureOverlay { mode } => {
+                let parsed = match mode.as_deref() {
+                    Some("video") => CaptureOverlayMode::Video,
+                    _ => CaptureOverlayMode::Screenshot,
+                };
+                let _ = self.execute_capture_action(CaptureAction::Overlay { mode: Some(parsed) });
+            }
+            Effect::ToggleScreenRecording => {
+                let _ = self.execute_capture_action(CaptureAction::RecordToggle {
+                    target: CaptureTarget::FullScreen,
+                    include_cursor: true,
+                    audio: CaptureAudioMode::None,
+                    fps: 60,
+                });
+            }
+            Effect::OutputFocusChanged { output } => {
+                let _ = self
+                    .reconciler
+                    .reconcile_with_animations(&self.core, 0.0, false);
+                self.reanchor_unpinned_panels_to(output);
+                self.sync_shell_exclusive_zone();
+                self.needs_redraw = true;
+            }
+            Effect::WorkspacesMigrated { .. } => {
+                self.sync_all_window_output_memberships();
+                self.needs_redraw = true;
+            }
+            Effect::LockSession => self.enforce_lock_entry_lockdown(),
+            Effect::RespawnBuiltInLocker => {
+                debug!(
+                    "received Effect::RespawnBuiltInLocker (locker supervisor wired in WP-02-8)"
+                );
+                self.needs_redraw = true;
+            }
+            Effect::ApplyDpms { powered } => self.execute_apply_dpms(powered),
+            Effect::CycleKeyboardLayout { delta } => {
+                let snap = self.cycle_keyboard_layout(delta);
+                debug!(
+                    delta,
+                    active_index = snap.active_index,
+                    active_short_code = %snap.active_short_code,
+                    "cycled active XKB keyboard layout"
+                );
+            }
+            Effect::SetKeyboardLayoutIndex(index) => {
+                if let Err(err) = self.set_keyboard_layout_index(index) {
+                    warn!(index, error = %err, "failed to apply Effect::SetKeyboardLayoutIndex");
+                }
+            }
+            other => self.execute_shell_ui_effect(other),
+        }
+    }
+
+    fn execute_effect(&mut self, effect: Effect, defer_resume_configure: bool) {
+        match effect {
+            Effect::ConfigureWindow {
+                id,
+                size,
+                activated,
+                tiled,
+                fullscreen,
+                maximized,
+                suspended,
+            } => self.execute_configure_window(&WindowConfigureSpec {
+                id,
+                size,
+                activated,
+                tiled,
+                fullscreen,
+                maximized,
+                suspended,
+            }),
+            Effect::EvaluateWindowStashSuspend { id } => {
+                self.evaluate_stash_suspend_for_window(id, Instant::now());
+            }
+            Effect::ResumeStashedWindow { id } => {
+                self.execute_resume_stashed_window(id, defer_resume_configure);
+            }
+            Effect::LaunchDesktopApp {
+                desktop_id,
+                target_workspace,
+                target_output,
+            } => self.execute_launch_desktop_app(&desktop_id, target_workspace, target_output),
+            Effect::SetKeyboardFocus { id } => self.execute_set_keyboard_focus(id),
+            Effect::CloseWindow { id } => self.execute_close_window_effect(id),
+            Effect::SpawnProcess { program, args } => self.spawn_process_effect(&program, &args),
+            Effect::QuitCompositor => {
+                info!("executing QuitCompositor effect");
+                self.should_quit = true;
+            }
+            Effect::OpenSettings { page } => {
+                let _ = self.open_settings(page);
+            }
+            Effect::OpenWallpaperPicker => {
+                let _ = self.open_wallpaper_picker();
+            }
+            Effect::NextWallpaper => {
+                if let Err(err) = self.cycle_wallpaper(1) {
+                    debug!(error = %err, "NextWallpaper skipped");
+                }
+            }
+            other => self.execute_session_or_capture_effect(other),
+        }
+    }
+}
