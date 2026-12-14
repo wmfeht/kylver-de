@@ -228,8 +228,9 @@ pub struct LayoutWindow {
     pub floating: bool,
     /// Whether this window is currently fullscreen.
     pub fullscreen: bool,
-    /// Saved floating bounds when present (for pinned floating windows or moved/resized windows
-    /// in floating layouts).
+    /// Saved floating bounds in output-local coordinates relative to
+    /// [`CompositorState::output_layout_origin`] when present (for pinned floating windows or
+    /// moved/resized windows in floating layouts).
     pub floating_rect: Option<Rect>,
 }
 
@@ -530,6 +531,12 @@ pub const DEFAULT_MASTER_RATIO: f32 = 0.55;
 pub const MIN_WINDOW_WIDTH: f32 = 160.0;
 /// Minimum floating window height in logical pixels.
 pub const MIN_WINDOW_HEIGHT: f32 = 100.0;
+/// Minimum horizontal pixels of a floating window kept inside the owning output's usable area
+/// after interactive moves or explicit rect updates so the window remains reachable.
+const MIN_FLOATING_VISIBLE_X: f32 = 48.0;
+/// Minimum vertical pixels (covering the titlebar strip) of a floating window kept inside the
+/// owning output's usable area so the window remains grabbable.
+const MIN_FLOATING_VISIBLE_Y: f32 = 32.0;
 /// Drag distance threshold (in logical pixels) before a lone tiled window detaches into floating.
 const DETACH_DRAG_THRESHOLD_PX: f32 = 8.0;
 /// Elevated `z_index` for maximized tiled windows (above regular tiled slots, below floating).
@@ -1300,18 +1307,22 @@ impl CompositorState {
     /// output's logical dimensions and insets.
     #[must_use]
     pub fn layout_input_for_workspace(&self, workspace: u32) -> LayoutInput {
+        let (origin_x, origin_y) = self.output_layout_origin(workspace);
         let mut windows = Vec::new();
         for &id in &self.order {
             if let Some(win) = self.windows.get(&id)
                 && win.workspace == workspace
             {
                 let order = windows.len();
-                let floating_rect = win.floating_rect.or_else(|| {
-                    (win.floating
-                        && win.desired_pose.rect.width >= 1.0
-                        && win.desired_pose.rect.height >= 1.0)
-                        .then_some(win.desired_pose.rect)
-                });
+                let floating_rect = win
+                    .floating_rect
+                    .or_else(|| {
+                        (win.floating
+                            && win.desired_pose.rect.width >= 1.0
+                            && win.desired_pose.rect.height >= 1.0)
+                            .then_some(win.desired_pose.rect)
+                    })
+                    .map(|r| Rect::new(r.x - origin_x, r.y - origin_y, r.width, r.height));
                 windows.push(LayoutWindow {
                     id,
                     order,
@@ -2159,6 +2170,7 @@ pub fn reduce_with_layout(
                     out.logical_rect.width = size.width.max(1) as f32;
                     out.logical_rect.height = size.height.max(1) as f32;
                 }
+                reconcile_focused_output_floating_rects(state);
                 layout_dirty = true;
             }
         }
@@ -2169,6 +2181,7 @@ pub fn reduce_with_layout(
                 if let Some(out) = state.outputs.get_mut(&state.focused_output) {
                     out.insets.top = clamped;
                 }
+                reconcile_focused_output_floating_rects(state);
                 layout_dirty = true;
             }
         }
@@ -2208,6 +2221,7 @@ pub fn reduce_with_layout(
                 if output == state.focused_output {
                     state.sync_focused_output_cache();
                 }
+                reconcile_output_floating_rects(state, output, None, None);
                 layout_dirty = true;
             }
         }
@@ -2306,16 +2320,21 @@ pub fn reduce_with_layout(
             }
         }
         Action::SetFloatingRect { id, rect } => {
-            if let Some(win) = state.windows.get_mut(&id) {
-                let on_active_ws = win.workspace == state.active_workspace;
-                win.floating = true;
-                win.maximized = false;
-                win.pre_maximize_floating_rect = None;
-                win.floating_rect = Some(rect);
-                if !state.overview.active {
-                    win.desired_pose.rect = rect;
-                    if on_active_ws {
-                        layout_dirty = true;
+            if let Some(ws) = state.windows.get(&id).map(|w| w.workspace) {
+                let usable = state.usable_rect_for_workspace(ws);
+                let clamped = ensure_floating_rect_visible(rect, usable);
+                let is_visible_ws = state.is_workspace_visible(ws);
+                let in_overview = state.overview.active && state.overview.workspace == ws;
+                if let Some(win) = state.windows.get_mut(&id) {
+                    win.floating = true;
+                    win.maximized = false;
+                    win.pre_maximize_floating_rect = None;
+                    win.floating_rect = Some(clamped);
+                    if !in_overview {
+                        win.desired_pose.rect = clamped;
+                        if is_visible_ws {
+                            layout_dirty = true;
+                        }
                     }
                 }
             }
@@ -2663,7 +2682,7 @@ pub fn reduce_with_layout(
                     &mut effects,
                     &mut layout_dirty,
                 );
-                if ws == state.active_workspace {
+                if state.is_workspace_visible(ws) {
                     layout_dirty = true;
                 }
             }
@@ -3283,8 +3302,10 @@ pub fn reduce_with_layout(
                                     &mut layout_dirty,
                                 );
                                 if was_floating {
+                                    let usable = state.usable_rect_for_workspace(target_ws);
+                                    let clamped = ensure_floating_rect_visible(moved_rect, usable);
                                     if let Some(win) = state.windows.get_mut(&window) {
-                                        win.floating_rect = Some(moved_rect);
+                                        win.floating_rect = Some(clamped);
                                     }
                                 } else if let Some(target_win) = hovered_target {
                                     swap_window_order(&mut state.order, window, target_win);
@@ -3297,8 +3318,14 @@ pub fn reduce_with_layout(
                                 );
                                 state.focused = Some(window);
                             } else if was_floating {
+                                let ws = state
+                                    .windows
+                                    .get(&window)
+                                    .map_or(state.active_workspace, |w| w.workspace);
+                                let usable = state.usable_rect_for_workspace(ws);
+                                let clamped = ensure_floating_rect_visible(moved_rect, usable);
                                 if let Some(win) = state.windows.get_mut(&window) {
-                                    win.floating_rect = Some(moved_rect);
+                                    win.floating_rect = Some(clamped);
                                 }
                             } else if let Some(target) = hovered_target {
                                 swap_window_order(&mut state.order, window, target);
@@ -3309,10 +3336,13 @@ pub fn reduce_with_layout(
                                     .map_or(state.active_workspace, |w| w.workspace);
                                 if state.tiled_window_count_on(ws) <= 1
                                     && dx.hypot(dy) >= DETACH_DRAG_THRESHOLD_PX
-                                    && let Some(win) = state.windows.get_mut(&window)
                                 {
-                                    win.floating = true;
-                                    win.floating_rect = Some(moved_rect);
+                                    let usable = state.usable_rect_for_workspace(ws);
+                                    let clamped = ensure_floating_rect_visible(moved_rect, usable);
+                                    if let Some(win) = state.windows.get_mut(&window) {
+                                        win.floating = true;
+                                        win.floating_rect = Some(clamped);
+                                    }
                                 }
                             }
                             layout_dirty = true;
@@ -3834,17 +3864,21 @@ fn set_window_maximized(
                 *layout_dirty = true;
             }
         }
-    } else if was_maximized && let Some(win) = state.windows.get_mut(&id) {
-        win.maximized = false;
-        if treat_as_floating {
-            if let Some(prev) = win.pre_maximize_floating_rect.take() {
-                win.floating_rect = Some(prev);
-                win.desired_pose.rect = prev;
+    } else if was_maximized {
+        let usable = state.usable_rect_for_workspace(ws);
+        if let Some(win) = state.windows.get_mut(&id) {
+            win.maximized = false;
+            if treat_as_floating {
+                if let Some(prev) = win.pre_maximize_floating_rect.take() {
+                    let restored = clamp_floating_rect_to_usable(prev, usable);
+                    win.floating_rect = Some(restored);
+                    win.desired_pose.rect = restored;
+                }
+            } else {
+                win.pre_maximize_floating_rect = None;
             }
-        } else {
-            win.pre_maximize_floating_rect = None;
+            *layout_dirty = true;
         }
-        *layout_dirty = true;
     }
 }
 
@@ -4072,7 +4106,7 @@ fn apply_layout_effects(
                 &input,
             );
         }
-        if ws == state.active_workspace {
+        if state.is_workspace_visible(ws) {
             *layout_dirty = true;
         }
     }
@@ -4134,17 +4168,190 @@ fn resolve_focus_for_workspace(state: &CompositorState, ws: u32) -> Option<Windo
         .or_else(|| state.workspace_window_order(ws).last().copied())
 }
 
-fn translate_rect_between_outputs(rect: Rect, from: Rect, to: Rect) -> Rect {
-    let rel_x = rect.x - from.x;
-    let rel_y = rect.y - from.y;
-    let max_x = (to.width - rect.width).max(0.0);
-    let max_y = (to.height - rect.height).max(0.0);
-    Rect::new(
-        to.x + rel_x.clamp(0.0, max_x),
-        to.y + rel_y.clamp(0.0, max_y),
+/// Clamps `rect` so it fits completely inside `usable`, shrinking oversized dimensions to
+/// `usable` when the window no longer fits (e.g. after an output shrinks or changes scale).
+fn clamp_floating_rect_to_usable(rect: Rect, usable: Rect) -> Rect {
+    let uw = usable.width.max(1.0);
+    let uh = usable.height.max(1.0);
+    let w = if rect.width.is_finite() {
+        rect.width.clamp(1.0, uw)
+    } else {
+        uw
+    };
+    let h = if rect.height.is_finite() {
+        rect.height.clamp(1.0, uh)
+    } else {
+        uh
+    };
+    let max_x = (usable.x + uw - w).max(usable.x);
+    let max_y = (usable.y + uh - h).max(usable.y);
+    let x = if rect.x.is_finite() {
+        rect.x.clamp(usable.x, max_x)
+    } else {
+        usable.x
+    };
+    let y = if rect.y.is_finite() {
+        rect.y.clamp(usable.y, max_y)
+    } else {
+        usable.y
+    };
+    Rect::new(x, y, w, h)
+}
+
+/// Ensures at least a grabbable portion of `rect` (including its top edge) stays within `usable`
+/// without snapping windows that are only partially near the left, right, or bottom edge.
+fn ensure_floating_rect_visible(rect: Rect, usable: Rect) -> Rect {
+    let uw = usable.width.max(1.0);
+    let uh = usable.height.max(1.0);
+    let w = if rect.width.is_finite() {
+        rect.width.max(1.0)
+    } else {
+        uw
+    };
+    let h = if rect.height.is_finite() {
+        rect.height.max(1.0)
+    } else {
+        uh
+    };
+    let vis_x = MIN_FLOATING_VISIBLE_X.min(w).min(uw);
+    let vis_y = MIN_FLOATING_VISIBLE_Y.min(h).min(uh);
+    let min_x = usable.x + vis_x - w;
+    let max_x = usable.x + uw - vis_x;
+    let min_y = usable.y;
+    let max_y = (usable.y + uh - vis_y).max(min_y);
+    let x = if rect.x.is_finite() {
+        rect.x.clamp(min_x, max_x)
+    } else {
+        usable.x
+    };
+    let y = if rect.y.is_finite() {
+        rect.y.clamp(min_y, max_y)
+    } else {
+        usable.y
+    };
+    Rect::new(x, y, w, h)
+}
+
+fn translate_rect_between_outputs(
+    rect: Rect,
+    from_logical: Rect,
+    to_logical: Rect,
+    to_usable: Rect,
+) -> Rect {
+    let shifted = Rect::new(
+        rect.x + (to_logical.x - from_logical.x),
+        rect.y + (to_logical.y - from_logical.y),
         rect.width,
         rect.height,
-    )
+    );
+    clamp_floating_rect_to_usable(shifted, to_usable)
+}
+
+fn reconcile_window_floating_rects(
+    win: &mut WindowState,
+    is_floating_ws: bool,
+    translation: Option<(Rect, Rect)>,
+    usable: Rect,
+    skip_pose: bool,
+) {
+    let adjust = |rect: Rect| -> Rect {
+        if let Some((from_logical, to_logical)) = translation {
+            translate_rect_between_outputs(rect, from_logical, to_logical, usable)
+        } else {
+            clamp_floating_rect_to_usable(rect, usable)
+        }
+    };
+
+    if let Some(rect) = win.floating_rect {
+        let updated = if win.maximized && (win.floating || is_floating_ws) {
+            usable
+        } else {
+            adjust(rect)
+        };
+        win.floating_rect = Some(updated);
+        if !skip_pose && (win.floating || is_floating_ws) && !win.fullscreen {
+            win.desired_pose.rect = updated;
+        }
+    }
+    if let Some(pre) = win.pre_maximize_floating_rect {
+        win.pre_maximize_floating_rect = Some(adjust(pre));
+    }
+}
+
+fn reconcile_workspace_floating_rects(
+    state: &mut CompositorState,
+    workspace: u32,
+    translation: Option<(Rect, Rect)>,
+    usable: Rect,
+) {
+    let is_floating_ws = state.is_workspace_floating_layout(workspace);
+    let skip_pose = state.overview.active && state.overview.workspace == workspace;
+    for win in state.windows.values_mut() {
+        if win.workspace == workspace {
+            reconcile_window_floating_rects(win, is_floating_ws, translation, usable, skip_pose);
+        }
+    }
+}
+
+fn reconcile_output_floating_rects(
+    state: &mut CompositorState,
+    output_id: OutputId,
+    prev_logical: Option<Rect>,
+    exclude_workspace: Option<u32>,
+) {
+    let Some((new_logical, new_usable)) = state
+        .outputs
+        .get(&output_id)
+        .filter(|o| o.is_independent())
+        .map(|o| (o.logical_rect, o.usable_global_rect()))
+    else {
+        return;
+    };
+    let translation = prev_logical.map(|from| (from, new_logical));
+    let overview_ws = state.overview.active.then_some(state.overview.workspace);
+    let ids: Vec<(WindowId, u32)> = state
+        .windows
+        .values()
+        .filter(|w| {
+            exclude_workspace != Some(w.workspace)
+                && state.workspace_output(w.workspace) == output_id
+        })
+        .map(|w| (w.id, w.workspace))
+        .collect();
+    for (id, ws) in ids {
+        let is_floating_ws = state.is_workspace_floating_layout(ws);
+        let skip_pose = overview_ws == Some(ws);
+        if let Some(win) = state.windows.get_mut(&id) {
+            reconcile_window_floating_rects(
+                win,
+                is_floating_ws,
+                translation,
+                new_usable,
+                skip_pose,
+            );
+        }
+    }
+}
+
+fn reconcile_focused_output_floating_rects(state: &mut CompositorState) {
+    if state.outputs.is_empty() {
+        let usable = state.usable_rect_for_workspace(state.active_workspace);
+        let overview_ws = state.overview.active.then_some(state.overview.workspace);
+        let ids: Vec<(WindowId, u32)> = state
+            .windows
+            .values()
+            .map(|w| (w.id, w.workspace))
+            .collect();
+        for (id, ws) in ids {
+            let is_floating_ws = state.is_workspace_floating_layout(ws);
+            let skip_pose = overview_ws == Some(ws);
+            if let Some(win) = state.windows.get_mut(&id) {
+                reconcile_window_floating_rects(win, is_floating_ws, None, usable, skip_pose);
+            }
+        }
+    } else {
+        reconcile_output_floating_rects(state, state.focused_output, None, None);
+    }
 }
 
 fn close_overview_abruptly(state: &mut CompositorState) {
@@ -4170,6 +4377,7 @@ fn handle_output_added(
     spec.active_workspace = spec.active_workspace.max(1);
     spec.prev_workspace = spec.prev_workspace.max(1);
 
+    let mut adopted_ws_prev_logical: Option<(u32, Rect)> = None;
     if spec.is_independent() {
         let collision = state.outputs.values().any(|other| {
             other.id != spec.id
@@ -4181,6 +4389,13 @@ fn handle_output_added(
             spec.active_workspace = assigned;
             spec.prev_workspace = assigned;
         }
+        let prev_owner = state.workspace_output(spec.active_workspace);
+        if prev_owner != spec.id
+            && let Some(prev_out) = state.outputs.get(&prev_owner)
+            && prev_out.is_independent()
+        {
+            adopted_ws_prev_logical = Some((spec.active_workspace, prev_out.logical_rect));
+        }
         state
             .workspace_output
             .insert(spec.active_workspace, spec.id);
@@ -4188,6 +4403,8 @@ fn handle_output_added(
 
     let added_id = spec.id;
     let is_indep = spec.is_independent();
+    let new_logical = spec.logical_rect;
+    let new_usable = spec.usable_global_rect();
     state.outputs.insert(added_id, spec);
 
     let focused_is_valid = state
@@ -4201,6 +4418,21 @@ fn handle_output_added(
         effects.push(Effect::OutputFocusChanged { output: added_id });
     } else {
         state.sync_focused_output_cache();
+    }
+
+    if is_indep {
+        let excluded_ws = if let Some((adopted_ws, prev_logical)) = adopted_ws_prev_logical {
+            reconcile_workspace_floating_rects(
+                state,
+                adopted_ws,
+                Some((prev_logical, new_logical)),
+                new_usable,
+            );
+            Some(adopted_ws)
+        } else {
+            None
+        };
+        reconcile_output_floating_rects(state, added_id, None, excluded_ws);
     }
     *layout_dirty = true;
 }
@@ -4227,6 +4459,7 @@ fn handle_output_updated(
         spec.prev_workspace = prev.prev_workspace.max(1);
     }
 
+    let mut adopted_ws_prev_logical: Option<(u32, Rect)> = None;
     if now_independent {
         let collision = state.outputs.values().any(|other| {
             other.id != spec.id
@@ -4240,12 +4473,22 @@ fn handle_output_updated(
                 prev.active_workspace.max(1)
             };
         }
+        let prev_owner = state.workspace_output(spec.active_workspace);
+        if prev_owner != spec.id
+            && let Some(prev_out) = state.outputs.get(&prev_owner)
+            && prev_out.is_independent()
+        {
+            adopted_ws_prev_logical = Some((spec.active_workspace, prev_out.logical_rect));
+        }
         state
             .workspace_output
             .insert(spec.active_workspace, spec.id);
     }
 
     let id = spec.id;
+    let new_logical = spec.logical_rect;
+    let new_insets = spec.insets;
+    let new_usable = spec.usable_global_rect();
     state.outputs.insert(id, spec);
 
     if was_independent && !now_independent {
@@ -4263,6 +4506,27 @@ fn handle_output_updated(
         effects.push(Effect::OutputFocusChanged { output: id });
     } else {
         state.sync_focused_output_cache();
+    }
+
+    if now_independent {
+        let excluded_ws = if let Some((adopted_ws, prev_owner_logical)) = adopted_ws_prev_logical {
+            reconcile_workspace_floating_rects(
+                state,
+                adopted_ws,
+                Some((prev_owner_logical, new_logical)),
+                new_usable,
+            );
+            Some(adopted_ws)
+        } else {
+            None
+        };
+        if was_independent {
+            if prev.logical_rect != new_logical || prev.insets != new_insets {
+                reconcile_output_floating_rects(state, id, Some(prev.logical_rect), excluded_ws);
+            }
+        } else {
+            reconcile_output_floating_rects(state, id, None, excluded_ws);
+        }
     }
     *layout_dirty = true;
 }
@@ -4316,26 +4580,16 @@ fn migrate_output_workspaces(
     }
 
     if let Some(to) = fallback_id {
-        let target_rect = state.outputs[&to].logical_rect;
+        let target_logical = state.outputs[&to].logical_rect;
+        let target_usable = state.outputs[&to].usable_global_rect();
         for &ws in &migrated {
             state.workspace_output.insert(ws, to);
-        }
-        for win in state.windows.values_mut() {
-            if migrated.contains(&win.workspace) {
-                if let Some(rect) = win.floating_rect {
-                    let translated =
-                        translate_rect_between_outputs(rect, removed.logical_rect, target_rect);
-                    win.floating_rect = Some(translated);
-                    win.desired_pose.rect = translated;
-                }
-                if let Some(pre) = win.pre_maximize_floating_rect {
-                    win.pre_maximize_floating_rect = Some(translate_rect_between_outputs(
-                        pre,
-                        removed.logical_rect,
-                        target_rect,
-                    ));
-                }
-            }
+            reconcile_workspace_floating_rects(
+                state,
+                ws,
+                Some((removed.logical_rect, target_logical)),
+                target_usable,
+            );
         }
         if !migrated.is_empty() {
             effects.push(Effect::WorkspacesMigrated {
@@ -4423,35 +4677,12 @@ fn handle_move_window_to_output(
         return;
     };
     let target_ws = target_out.active_workspace;
-    let target_rect = target_out.logical_rect;
 
-    let Some((src_ws, src_floating_rect, src_pre_max_rect)) = state
-        .windows
-        .get(&window)
-        .map(|w| (w.workspace, w.floating_rect, w.pre_maximize_floating_rect))
-    else {
+    let Some(src_ws) = state.windows.get(&window).map(|w| w.workspace) else {
         return;
     };
     if src_ws == target_ws {
         return;
-    }
-
-    let src_out_rect = state
-        .outputs
-        .get(&state.workspace_output(src_ws))
-        .map(|o| o.logical_rect);
-    if let Some(src_rect) = src_out_rect
-        && let Some(win) = state.windows.get_mut(&window)
-    {
-        if let Some(float_rect) = src_floating_rect {
-            let translated = translate_rect_between_outputs(float_rect, src_rect, target_rect);
-            win.floating_rect = Some(translated);
-            win.desired_pose.rect = translated;
-        }
-        if let Some(pre) = src_pre_max_rect {
-            win.pre_maximize_floating_rect =
-                Some(translate_rect_between_outputs(pre, src_rect, target_rect));
-        }
     }
 
     move_windows_to_workspace_internal(
@@ -4519,26 +4750,27 @@ fn switch_workspace_on_output_internal(
             let old_input = state.layout_input_for_workspace(old_ws);
             let _ = engine.on_event(old_ws, &LayoutEvent::WorkspaceDeactivated, &old_input);
         }
-        if let Some(&prev_owner) = state.workspace_output.get(&target_ws)
-            && prev_owner != output
-            && let (Some(prev_rect), Some(new_rect)) = (
-                state.outputs.get(&prev_owner).map(|o| o.logical_rect),
-                state.outputs.get(&output).map(|o| o.logical_rect),
+        let prev_owner = state.workspace_output(target_ws);
+        if prev_owner != output
+            && let (Some(prev_logical), Some((new_logical, new_usable))) = (
+                state
+                    .outputs
+                    .get(&prev_owner)
+                    .filter(|o| o.is_independent())
+                    .map(|o| o.logical_rect),
+                state
+                    .outputs
+                    .get(&output)
+                    .filter(|o| o.is_independent())
+                    .map(|o| (o.logical_rect, o.usable_global_rect())),
             )
         {
-            for win in state.windows.values_mut() {
-                if win.workspace == target_ws {
-                    if let Some(rect) = win.floating_rect {
-                        let translated = translate_rect_between_outputs(rect, prev_rect, new_rect);
-                        win.floating_rect = Some(translated);
-                        win.desired_pose.rect = translated;
-                    }
-                    if let Some(pre) = win.pre_maximize_floating_rect {
-                        win.pre_maximize_floating_rect =
-                            Some(translate_rect_between_outputs(pre, prev_rect, new_rect));
-                    }
-                }
-            }
+            reconcile_workspace_floating_rects(
+                state,
+                target_ws,
+                Some((prev_logical, new_logical)),
+                new_usable,
+            );
         }
         if let Some(out) = state.outputs.get_mut(&output) {
             out.prev_workspace = old_ws;
@@ -4608,8 +4840,32 @@ fn move_windows_to_workspace_internal(
             continue;
         };
 
+        let src_out = state.workspace_output(old_ws);
+        let dst_out = state.workspace_output(target_ws);
+        let cross_output_geom = if src_out != dst_out {
+            state
+                .outputs
+                .get(&src_out)
+                .filter(|o| o.is_independent())
+                .zip(state.outputs.get(&dst_out).filter(|o| o.is_independent()))
+                .map(|(src, dst)| (src.logical_rect, dst.logical_rect, dst.usable_global_rect()))
+        } else {
+            None
+        };
+        let is_target_floating_ws = state.is_workspace_floating_layout(target_ws);
+        let skip_pose = state.overview.active && state.overview.workspace == target_ws;
+
         if let Some(win) = state.windows.get_mut(&id) {
             win.workspace = target_ws;
+            if let Some((src_logical, dst_logical, dst_usable)) = cross_output_geom {
+                reconcile_window_floating_rects(
+                    win,
+                    is_target_floating_ws,
+                    Some((src_logical, dst_logical)),
+                    dst_usable,
+                    skip_pose,
+                );
+            }
         }
         if state.grabbed_window() == Some(id) {
             state.active_grab = None;
@@ -5260,6 +5516,8 @@ fn apply_active_move_pose(state: &mut CompositorState) {
 }
 
 fn toggle_window_floating(state: &mut CompositorState, id: WindowId) -> Option<(u32, bool)> {
+    let ws = state.windows.get(&id)?.workspace;
+    let usable = state.usable_rect_for_workspace(ws);
     let win = state.windows.get_mut(&id)?;
     win.floating = !win.floating;
     if win.floating {
@@ -5273,8 +5531,9 @@ fn toggle_window_floating(state: &mut CompositorState, id: WindowId) -> Option<(
             let h = (base.height * 0.75).max(MIN_WINDOW_HEIGHT);
             let x = base.x + (base.width - w) * 0.5;
             let y = base.y + (base.height - h) * 0.5;
-            win.pre_maximize_floating_rect = Some(Rect::new(x, y, w, h));
-            win.floating_rect = Some(win.desired_pose.rect);
+            win.pre_maximize_floating_rect =
+                Some(clamp_floating_rect_to_usable(Rect::new(x, y, w, h), usable));
+            win.floating_rect = Some(clamp_floating_rect_to_usable(win.desired_pose.rect, usable));
         } else {
             let cur = win.desired_pose.rect;
             let rect = win.floating_rect.unwrap_or_else(|| {
@@ -5284,15 +5543,15 @@ fn toggle_window_floating(state: &mut CompositorState, id: WindowId) -> Option<(
                 let y = cur.y + (cur.height - h) * 0.5;
                 Rect::new(x, y, w, h)
             });
-            win.floating_rect = Some(rect);
+            win.floating_rect = Some(clamp_floating_rect_to_usable(rect, usable));
         }
     } else {
         if let Some(prev) = win.pre_maximize_floating_rect.take() {
-            win.floating_rect = Some(prev);
+            win.floating_rect = Some(clamp_floating_rect_to_usable(prev, usable));
         }
         win.maximized = false;
     }
-    Some((win.workspace, win.floating))
+    Some((ws, win.floating))
 }
 
 fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, dx: f32, dy: f32) -> bool {
@@ -10426,5 +10685,374 @@ mod tests {
             o1_resized_w,
             "drag-resizing workspace 2 on output 2 must not change workspace 1 on output 1"
         );
+    }
+
+    #[test]
+    fn floating_rect_on_non_origin_and_left_inset_output_is_output_local_and_never_double_offset() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let _ = reduce(
+            &mut state,
+            Action::SetOutputInsets {
+                output: OutputId(1),
+                insets: OutputInsets::new(32, 0, 50, 0),
+            },
+        );
+        let mut out2 = make_output(2, "DP-2", 1920.0, 100.0, 1280.0, 720.0, 2);
+        out2.insets = OutputInsets::new(30, 0, 40, 0);
+        let _ = reduce(&mut state, Action::OutputAdded(out2));
+
+        // Primary output with left inset=50: SetFloatingRect must not shift right by +50.
+        let w1 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
+        let w1_rect = Rect::new(200.0, 100.0, 400.0, 300.0);
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w1,
+                rect: w1_rect,
+            },
+        );
+        let input1 = state.layout_input_for_workspace(1);
+        assert_eq!(
+            input1.windows[0].floating_rect,
+            Some(Rect::new(150.0, 100.0, 400.0, 300.0)),
+            "layout_input_for_workspace must subtract output_layout_origin (insets.left) from floating_rect"
+        );
+        assert_eq!(state.window(w1).expect("w1").desired_pose.rect, w1_rect);
+
+        // Secondary output at (1920, 100) with left inset=40 -> origin=(1960, 100).
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+        let w2 = state.allocate_window_id();
+        let w3 = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
+        let _ = reduce(&mut state, Action::WindowAdded { id: w3 });
+
+        let w2_rect = Rect::new(2100.0, 160.0, 400.0, 300.0);
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w2,
+                rect: w2_rect,
+            },
+        );
+        let input2 = state.layout_input_for_workspace(2);
+        let lw2 = input2
+            .windows
+            .iter()
+            .find(|w| w.id == w2)
+            .expect("w2 in layout input");
+        assert_eq!(
+            lw2.floating_rect,
+            Some(Rect::new(140.0, 60.0, 400.0, 300.0)),
+            "layout_input_for_workspace must subtract output_layout_origin (1960, 100)"
+        );
+        assert_eq!(
+            state.window(w2).expect("w2").desired_pose.rect,
+            w2_rect,
+            "non-origin output floating window must not be double-offset"
+        );
+
+        // ToggleFloating on tiled window w3 on output 2 must land inside output 2's usable rect.
+        let _ = reduce(&mut state, Action::ToggleFloating { id: w3 });
+        let w3_win = state.window(w3).expect("w3");
+        let usable2 = state
+            .output(OutputId(2))
+            .expect("out2")
+            .usable_global_rect();
+        assert_eq!(Some(w3_win.desired_pose.rect), w3_win.floating_rect);
+        assert!(w3_win.desired_pose.rect.x >= usable2.x);
+        assert!(
+            w3_win.desired_pose.rect.x + w3_win.desired_pose.rect.width
+                <= usable2.x + usable2.width
+        );
+        assert!(w3_win.desired_pose.rect.y >= usable2.y);
+        assert!(
+            w3_win.desired_pose.rect.y + w3_win.desired_pose.rect.height
+                <= usable2.y + usable2.height
+        );
+
+        // SetFloatingRect on a visible unfocused output must also relayout that output.
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(1) });
+        let w2_moved = Rect::new(2200.0, 200.0, 420.0, 310.0);
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w2,
+                rect: w2_moved,
+            },
+        );
+        assert_eq!(state.window(w2).expect("w2").desired_pose.rect, w2_moved);
+    }
+
+    #[test]
+    fn floating_windows_translate_and_clamp_on_output_updates_insets_and_cross_output_moves() {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let _ = reduce(
+            &mut state,
+            Action::SetOutputInsets {
+                output: OutputId(1),
+                insets: OutputInsets::new(36, 0, 0, 0),
+            },
+        );
+        let mut out2 = make_output(2, "DP-2", 1920.0, 0.0, 1920.0, 1080.0, 2);
+        let _ = reduce(&mut state, Action::OutputAdded(out2.clone()));
+        let _ = reduce(&mut state, Action::FocusOutput { id: OutputId(2) });
+
+        let w_norm = state.allocate_window_id();
+        let w_big = state.allocate_window_id();
+        let w_max = state.allocate_window_id();
+        for id in [w_norm, w_big, w_max] {
+            let _ = reduce(&mut state, Action::WindowAdded { id });
+        }
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w_norm,
+                rect: Rect::new(3300.0, 600.0, 400.0, 300.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w_big,
+                rect: Rect::new(2000.0, 50.0, 1200.0, 800.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w_max,
+                rect: Rect::new(3300.0, 600.0, 400.0, 300.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetMaximized {
+                id: w_max,
+                maximized: true,
+            },
+        );
+
+        // Scale 1.0 -> 2.0 on output 2: logical size shrinks 1920x1080 -> 960x540 at x=1920.
+        out2.logical_rect = Rect::new(1920.0, 0.0, 960.0, 540.0);
+        out2.scale_120 = 240;
+        let _ = reduce(&mut state, Action::OutputUpdated(out2.clone()));
+
+        assert_eq!(
+            state.window(w_norm).expect("w_norm").desired_pose.rect,
+            Rect::new(2480.0, 240.0, 400.0, 300.0),
+            "floating window must clamp inside shrunk output 2 usable area"
+        );
+        assert_eq!(
+            state.window(w_big).expect("w_big").desired_pose.rect,
+            Rect::new(1920.0, 0.0, 960.0, 540.0),
+            "oversized floating window must shrink to fit shrunk output 2 usable area"
+        );
+        assert_eq!(
+            state
+                .window(w_max)
+                .expect("w_max")
+                .pre_maximize_floating_rect,
+            Some(Rect::new(2480.0, 240.0, 400.0, 300.0)),
+            "saved pre_maximize_floating_rect must also clamp inside shrunk output 2"
+        );
+
+        // Reposition output 2 to the left of output 1: x=-960, 960x540.
+        out2.logical_rect = Rect::new(-960.0, 0.0, 960.0, 540.0);
+        let _ = reduce(&mut state, Action::OutputUpdated(out2.clone()));
+
+        let moved_norm = state.window(w_norm).expect("w_norm").desired_pose.rect;
+        assert_eq!(
+            moved_norm,
+            Rect::new(-400.0, 240.0, 400.0, 300.0),
+            "floating window must translate with its owning output when repositioned"
+        );
+        assert_eq!(
+            state
+                .window(w_max)
+                .expect("w_max")
+                .pre_maximize_floating_rect,
+            Some(Rect::new(-400.0, 240.0, 400.0, 300.0))
+        );
+
+        // Moving a floating window to a workspace owned by a different output translates & clamps it.
+        let _ = reduce(
+            &mut state,
+            Action::MoveWindowsToWorkspace {
+                windows: vec![w_norm],
+                workspace: 1,
+            },
+        );
+        let on_out1 = state.window(w_norm).expect("w_norm");
+        assert_eq!(on_out1.workspace, 1);
+        assert_eq!(
+            on_out1.floating_rect,
+            Some(Rect::new(560.0, 240.0, 400.0, 300.0))
+        );
+        assert_eq!(
+            on_out1.desired_pose.rect,
+            Rect::new(560.0, 240.0, 400.0, 300.0)
+        );
+
+        // Adding a top inset on output 2 pushes a window overlapping y=0 down below the bar,
+        // without disturbing windows already below the bar.
+        let _ = reduce(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w_big,
+                rect: Rect::new(-900.0, 10.0, 300.0, 200.0),
+            },
+        );
+        let _ = reduce(
+            &mut state,
+            Action::SetOutputInsets {
+                output: OutputId(2),
+                insets: OutputInsets::new(40, 0, 20, 0),
+            },
+        );
+        assert_eq!(
+            state.window(w_big).expect("w_big").desired_pose.rect,
+            Rect::new(-900.0, 40.0, 300.0, 200.0)
+        );
+
+        // OutputRemoved migrates output 2's workspaces to output 1 (with top_inset=36) and clamps.
+        let _ = reduce(&mut state, Action::OutputRemoved { id: OutputId(2) });
+        let migrated_big = state.window(w_big).expect("w_big");
+        assert_eq!(
+            migrated_big.floating_rect,
+            Some(Rect::new(60.0, 40.0, 300.0, 200.0))
+        );
+
+        // Adding a new output 3 adopting existing workspace 2 translates its floating windows onto output 3.
+        let out3 = make_output(3, "HDMI-A-1", 1920.0, 0.0, 1280.0, 720.0, 2);
+        let _ = reduce(&mut state, Action::OutputAdded(out3));
+        let adopted_big = state.window(w_big).expect("w_big");
+        assert_eq!(
+            adopted_big.floating_rect,
+            Some(Rect::new(1980.0, 40.0, 300.0, 200.0))
+        );
+        assert_eq!(
+            adopted_big.desired_pose.rect,
+            Rect::new(1980.0, 40.0, 300.0, 200.0)
+        );
+    }
+
+    #[test]
+    fn toggle_floating_clamps_offscreen_window_and_drag_keeps_grabbable_margin() {
+        struct OffscreenTileLayout;
+        impl LayoutEngine for OffscreenTileLayout {
+            fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+                let mut poses = LayoutOutput::new();
+                for win in &input.windows {
+                    if win.floating {
+                        if let Some(r) = win.floating_rect {
+                            poses.insert(
+                                win.id,
+                                WindowPose {
+                                    rect: r,
+                                    decorations: DecorationStyle::FloatingTitlebar,
+                                    ..WindowPose::default()
+                                },
+                            );
+                        }
+                    } else {
+                        poses.insert(
+                            win.id,
+                            WindowPose {
+                                rect: Rect::new(-1894.0, 12.0, 943.0, 1056.0),
+                                ..WindowPose::default()
+                            },
+                        );
+                    }
+                }
+                Ok(poses)
+            }
+        }
+
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let _ = reduce(&mut state, Action::SetTopInset(36));
+        let w1 = state.allocate_window_id();
+        let mut engine = OffscreenTileLayout;
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::WindowAdded { id: w1 },
+            Some(&mut engine),
+        );
+        assert!(state.window(w1).expect("w1").desired_pose.rect.x < -1000.0);
+
+        // ToggleFloating on an off-screen tiled window must clamp inside usable [0..1920] x [36..1080].
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::ToggleFloating { id: w1 },
+            Some(&mut engine),
+        );
+        let floated = state.window(w1).expect("w1").desired_pose.rect;
+        assert!(floated.x >= 0.0 && floated.x + floated.width <= 1920.0);
+        assert!(floated.y >= 36.0 && floated.y + floated.height <= 1080.0);
+
+        // Dragging partially past the right edge keeps exact coordinates (not snapped back fully).
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w1,
+                rect: Rect::new(1400.0, 200.0, 400.0, 300.0),
+            },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (1500.0, 220.0),
+            },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (1800.0, 220.0),
+            },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::EndGrab, Some(&mut engine));
+        assert_eq!(
+            state.window(w1).expect("w1").desired_pose.rect,
+            Rect::new(1700.0, 200.0, 400.0, 300.0),
+            "partially off-edge drag with >= 48px visible must preserve exact drop position"
+        );
+
+        // Dragging completely off-screen must clamp so a grabbable margin stays visible with y >= top_inset.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::BeginMove {
+                window: w1,
+                pointer: (1720.0, 220.0),
+            },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::UpdateGrab {
+                pointer: (9000.0, -500.0),
+            },
+            Some(&mut engine),
+        );
+        let _ = reduce_with_layout(&mut state, Action::EndGrab, Some(&mut engine));
+        let clamped_drag = state.window(w1).expect("w1").desired_pose.rect;
+        assert!(clamped_drag.x <= 1920.0 - MIN_FLOATING_VISIBLE_X);
+        assert_eq!(clamped_drag.y, 36.0);
+
+        // Programmatic completely off-screen SetFloatingRect must also stay reachable on-screen.
+        let _ = reduce_with_layout(
+            &mut state,
+            Action::SetFloatingRect {
+                id: w1,
+                rect: Rect::new(-5000.0, 9000.0, 400.0, 300.0),
+            },
+            Some(&mut engine),
+        );
+        let clamped_set = state.window(w1).expect("w1").desired_pose.rect;
+        assert!(clamped_set.x + clamped_set.width >= MIN_FLOATING_VISIBLE_X);
+        assert!(clamped_set.y >= 36.0 && clamped_set.y <= 1080.0 - MIN_FLOATING_VISIBLE_Y);
     }
 }
