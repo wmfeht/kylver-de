@@ -670,7 +670,7 @@ impl Dispatch<KylverRuneSurfaceV1, RuneSurfaceResourceData> for KylverState {
                     let committed_size = resolve_committed_surface_size(
                         &surface,
                         state.track_renderer_buffers,
-                        None,
+                        logical_size,
                     )
                     .or(logical_size);
                     if let Some(size) = committed_size

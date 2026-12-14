@@ -2237,6 +2237,16 @@ pub enum Action {
         /// Target floating bounds.
         rect: Rect,
     },
+    /// Update the floating rectangle of a window that is already floating or resides on a
+    /// floating-layout workspace (e.g. client-initiated self-resize or fixed-size framing)
+    /// without forcing `win.floating = true` on floating-layout workspaces or overriding
+    /// fullscreen/maximized state.
+    UpdateFloatingRect {
+        /// Target window ID.
+        id: WindowId,
+        /// Target floating bounds.
+        rect: Rect,
+    },
     /// Update tracked Wayland `app_id` / X11 class and window title metadata.
     WindowMetadataChanged {
         /// Target window ID.
@@ -2719,6 +2729,7 @@ const fn is_blocked_while_locked(action: &Action) -> bool {
         | Action::WindowSuspendStateChanged { .. }
         | Action::SyncAppCatalog(_)
         | Action::SetFloatingRect { .. }
+        | Action::UpdateFloatingRect { .. }
         | Action::SetFullscreen { .. }
         | Action::SetMaximized { .. }
         | Action::SetUrgent { .. }
@@ -2943,6 +2954,36 @@ pub fn reduce_with_layout(
                 }
                 if state.last_maximized_focus.get(&ws) == Some(&id) {
                     state.last_maximized_focus.remove(&ws);
+                }
+            }
+        }
+        Action::UpdateFloatingRect { id, rect } => {
+            if let Some((ws, is_stashed, is_floating, is_fullscreen, is_maximized)) =
+                state.windows.get(&id).map(|w| {
+                    (
+                        w.workspace,
+                        w.stashed,
+                        w.floating,
+                        w.fullscreen,
+                        w.maximized,
+                    )
+                })
+                && !is_fullscreen
+                && !is_maximized
+                && (is_floating || state.is_workspace_floating_layout(ws))
+            {
+                let usable = state.usable_rect_for_workspace(ws);
+                let clamped = ensure_floating_rect_visible(rect, usable);
+                let is_visible_ws = !is_stashed && state.is_workspace_visible(ws);
+                let in_overview = state.overview.active;
+                if let Some(win) = state.windows.get_mut(&id) {
+                    win.floating_rect = Some(clamped);
+                    if !in_overview && !is_stashed {
+                        win.desired_pose.rect = clamped;
+                        if is_visible_ws {
+                            layout_dirty = true;
+                        }
+                    }
                 }
             }
         }
@@ -7873,9 +7914,14 @@ fn toggle_window_floating(state: &mut CompositorState, id: WindowId) -> Option<(
             win.floating_rect = Some(clamp_floating_rect_to_usable(win.desired_pose.rect, usable));
         } else {
             let cur = win.desired_pose.rect;
+            let hints = win.size_hints.normalized();
             let rect = win.floating_rect.unwrap_or_else(|| {
-                let w = (cur.width * 0.75).round().max(MIN_WINDOW_WIDTH);
-                let h = (cur.height * 0.75).round().max(MIN_WINDOW_HEIGHT);
+                let raw_w = (cur.width * 0.75).round().max(MIN_WINDOW_WIDTH);
+                let raw_h = (cur.height * 0.75).round().max(MIN_WINDOW_HEIGHT);
+                let w = hints.clamp_floating_width(raw_w).min(usable.width.max(1.0));
+                let h = hints
+                    .clamp_floating_height(raw_h)
+                    .min(usable.height.max(1.0));
                 let x = (cur.x + (cur.width - w) * 0.5).round();
                 let y = (cur.y + (cur.height - h) * 0.5).round();
                 Rect::new(x, y, w, h)

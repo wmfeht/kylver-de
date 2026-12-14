@@ -870,6 +870,7 @@ fn resolve_non_popup_root_geometry(
             kylver_ssd::SsdNegotiationPolicy::default(),
         );
         let content_rect = insets.content_rect(pose.rect);
+        let (anchor_dx, anchor_dy) = state.resize_anchor_offset_for_window(win_id, content_rect);
         let output_id = state
             .core
             .output_for_window(win_id)
@@ -880,10 +881,10 @@ fn resolve_non_popup_root_geometry(
         } else {
             Point::from((0, 0))
         };
-        let x = (content_rect.x - out_x)
+        let x = (content_rect.x + anchor_dx - out_x)
             .round()
             .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i32;
-        let y = (content_rect.y - out_y)
+        let y = (content_rect.y + anchor_dy - out_y)
             .round()
             .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i32;
         let w = (content_rect.width.round().max(0.0) as i32).max(0);

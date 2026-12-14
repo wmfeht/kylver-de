@@ -48,7 +48,10 @@ use smithay::{
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
-    protocol::{wl_buffer, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+    protocol::{
+        wl_buffer, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
+        wl_subsurface, wl_surface,
+    },
 };
 use wayland_protocols::{
     ext::foreign_toplevel_list::v1::client::{
@@ -93,6 +96,7 @@ struct PresentationRecord {
 #[derive(Default)]
 struct DesktopClient {
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     wm_dialog: Option<XdgWmDialogV1>,
@@ -104,6 +108,7 @@ struct DesktopClient {
     outputs: Vec<wl_output::WlOutput>,
     last_configure_serial: Option<u32>,
     configure_count: usize,
+    defer_ack: bool,
     last_size: (i32, i32),
     last_states: Vec<u32>,
     configure_sizes_by_toplevel:
@@ -128,6 +133,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for DesktopClient {
         {
             match interface.as_str() {
                 "wl_compositor" => state.compositor = Some(reg.bind(name, version.min(5), qh, ())),
+                "wl_subcompositor" => {
+                    state.subcompositor = Some(reg.bind(name, version.min(1), qh, ()));
+                }
                 "wl_shm" => state.shm = Some(reg.bind(name, version.min(1), qh, ())),
                 "xdg_wm_base" => state.wm_base = Some(reg.bind(name, version.min(5), qh, ())),
                 "xdg_wm_dialog_v1" => {
@@ -171,6 +179,30 @@ impl Dispatch<wl_surface::WlSurface, ()> for DesktopClient {
         _: &mut Self,
         _: &wl_surface::WlSurface,
         _: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &wl_subcompositor::WlSubcompositor,
+        _: wl_subcompositor::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_subsurface::WlSubsurface, ()> for DesktopClient {
+    fn event(
+        _: &mut Self,
+        _: &wl_subsurface::WlSubsurface,
+        _: wl_subsurface::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
@@ -253,7 +285,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for DesktopClient {
         if let xdg_surface::Event::Configure { serial } = ev {
             state.last_configure_serial = Some(serial);
             state.configure_count += 1;
-            xdg_surf.ack_configure(serial);
+            if !state.defer_ack {
+                xdg_surf.ack_configure(serial);
+            }
         }
     }
 }
@@ -3489,4 +3523,671 @@ fn xdg_toplevel_unmapped_maximize_and_fullscreen_advertise_state_and_send_config
         !win.maximized,
         "remapped window must honor pre-remap unset_maximized request"
     );
+}
+
+/// Regression test for issue #164: `xdg_surface.set_window_geometry` must be clamped to the
+/// surface-tree bounding box (root + mapped subsurfaces) before computing `window_geometry_offset`,
+/// `committed_size`, fixed-size floating frame bounds, and configures.
+#[test]
+fn xdg_window_geometry_clamps_to_surface_tree_bounds_preserving_csd_and_subsurfaces() {
+    use kylver_compositor::state::{effective_window_geometry, window_geometry_offset};
+
+    // 1. Fixed-size floating window with negative geometry offset above root and no subsurfaces:
+    //    test BOTH floated before commit AND floated after commit.
+    for float_before_commit in [true, false] {
+        let (mut display, mut state, conn, mut queue, mut client) =
+            setup_inproc_client(Size::new(1600, 900));
+        state.dispatch(Action::SetWorkspaceLayout("kylver.dwindle".to_owned()));
+        let qh = queue.handle();
+        let comp = client.compositor.clone().expect("wl_compositor");
+        let shm = client.shm.clone().expect("wl_shm");
+        let wm = client.wm_base.clone().expect("xdg_wm_base");
+
+        let surf = comp.create_surface(&qh, ());
+        let xdg = wm.get_xdg_surface(&surf, &qh, ());
+        let tl = xdg.get_toplevel(&qh, ());
+        tl.set_title("issue-164-clamped".to_owned());
+        surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let win_id = find_window_by_title(&state, "issue-164-clamped");
+        let tl_obj = Proxy::id(&tl);
+
+        if float_before_commit {
+            state.dispatch(Action::ToggleFloating { id: win_id });
+            pump_desktop(
+                &mut display,
+                &mut state,
+                &mut [(&conn, &mut queue, &mut client)],
+            );
+        }
+
+        // Attach 300x200 buffer, declare geometry (0, -50, 300, 250) and min = max = 300x250.
+        xdg.set_window_geometry(0, -50, 300, 250);
+        tl.set_min_size(300, 250);
+        tl.set_max_size(300, 250);
+        let _buf = attach_solid_shm(&shm, &qh, &surf, 300, 200);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+
+        if !float_before_commit {
+            state.dispatch(Action::ToggleFloating { id: win_id });
+            pump_desktop(
+                &mut display,
+                &mut state,
+                &mut [(&conn, &mut queue, &mut client)],
+            );
+            // Re-commit in response to floating configure.
+            let _buf2 = attach_solid_shm(&shm, &qh, &surf, 300, 200);
+            pump_desktop(
+                &mut display,
+                &mut state,
+                &mut [(&conn, &mut queue, &mut client)],
+            );
+        }
+
+        let wl_surface = state
+            .windows
+            .get(&win_id)
+            .and_then(|w| w.wl_surface())
+            .expect("wl_surface");
+        let eff_geo = effective_window_geometry(&wl_surface, None).expect("effective geometry");
+        assert_eq!(
+            (eff_geo.loc.x, eff_geo.loc.y, eff_geo.size.w, eff_geo.size.h),
+            (0, 0, 300, 200),
+            "float_before={float_before_commit}: effective geometry must clamp (0,-50,300,250) to (0,0,300,200)"
+        );
+        assert_eq!(
+            window_geometry_offset(&wl_surface),
+            (0, 0).into(),
+            "float_before={float_before_commit}: clamped window_geometry_offset must be (0, 0)"
+        );
+
+        let win = state.core.window(win_id).expect("win");
+        assert_eq!(win.committed_size, Size::new(300, 200));
+        let insets = desired_window_content_insets(&state, win_id, SsdNegotiationPolicy::default());
+        let expected_w = 300.0 + insets.left + insets.right;
+        let expected_h = 200.0 + insets.top + insets.bottom;
+        assert_eq!(
+            win.desired_pose.rect.width, expected_w,
+            "float_before={float_before_commit}: floating frame width must match clamped 300 + chrome"
+        );
+        assert_eq!(
+            win.desired_pose.rect.height, expected_h,
+            "float_before={float_before_commit}: floating frame height must match clamped 200 + chrome"
+        );
+        let last_cfg = *client
+            .configure_sizes_by_toplevel
+            .get(&tl_obj)
+            .and_then(|v| v.last())
+            .expect("configure");
+        assert_eq!(
+            last_cfg,
+            (300, 200),
+            "float_before={float_before_commit}: configure must match clamped 300x200 content"
+        );
+    }
+
+    // 2. Positive CSD shadow inset (400x300 buffer, set_window_geometry(20, 20, 360, 260)) must
+    //    remain completely unchanged, and a mapped subsurface extending above y=0 at (0, -30) must
+    //    be included in the clamping bounding box.
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_inproc_client(Size::new(1600, 900));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.floating".to_owned()));
+    let qh = queue.handle();
+    let comp = client.compositor.clone().expect("wl_compositor");
+    let subcomp = client.subcompositor.clone().expect("wl_subcompositor");
+    let shm = client.shm.clone().expect("wl_shm");
+    let wm = client.wm_base.clone().expect("xdg_wm_base");
+
+    // 2a. Positive CSD geometry inside 400x300 root buffer.
+    let csd_surf = comp.create_surface(&qh, ());
+    let csd_xdg = wm.get_xdg_surface(&csd_surf, &qh, ());
+    let csd_tl = csd_xdg.get_toplevel(&qh, ());
+    csd_tl.set_title("issue-164-csd".to_owned());
+    csd_surf.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    csd_xdg.set_window_geometry(20, 20, 360, 260);
+    let _csd_buf = attach_solid_shm(&shm, &qh, &csd_surf, 400, 300);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let csd_id = find_window_by_title(&state, "issue-164-csd");
+    let csd_wl = state
+        .windows
+        .get(&csd_id)
+        .and_then(|w| w.wl_surface())
+        .expect("csd wl_surface");
+    let csd_geo = effective_window_geometry(&csd_wl, None).expect("csd effective geo");
+    assert_eq!(
+        (csd_geo.loc.x, csd_geo.loc.y, csd_geo.size.w, csd_geo.size.h),
+        (20, 20, 360, 260)
+    );
+    assert_eq!(window_geometry_offset(&csd_wl), (20, 20).into());
+    assert_eq!(
+        state.core.window(csd_id).expect("csd win").committed_size,
+        Size::new(360, 260)
+    );
+
+    // 2b. Negative-offset subsurface at (0, -30) with size 300x30 above 300x200 root surface:
+    //     set_window_geometry(0, -50, 300, 250) clamps to (0, -30, 300, 230).
+    let sub_root = comp.create_surface(&qh, ());
+    let sub_xdg = wm.get_xdg_surface(&sub_root, &qh, ());
+    let sub_tl = sub_xdg.get_toplevel(&qh, ());
+    sub_tl.set_title("issue-164-subsurface".to_owned());
+    sub_root.commit();
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let child_surf = comp.create_surface(&qh, ());
+    let child_sub = subcomp.get_subsurface(&child_surf, &sub_root, &qh, ());
+    child_sub.set_position(0, -30);
+    let _child_buf = attach_solid_shm(&shm, &qh, &child_surf, 300, 30);
+    sub_xdg.set_window_geometry(0, -50, 300, 250);
+    let _root_buf = attach_solid_shm(&shm, &qh, &sub_root, 300, 200);
+    pump_desktop(
+        &mut display,
+        &mut state,
+        &mut [(&conn, &mut queue, &mut client)],
+    );
+    let sub_id = find_window_by_title(&state, "issue-164-subsurface");
+    let sub_wl = state
+        .windows
+        .get(&sub_id)
+        .and_then(|w| w.wl_surface())
+        .expect("sub wl_surface");
+    let sub_geo = effective_window_geometry(&sub_wl, None).expect("sub effective geo");
+    assert_eq!(
+        (sub_geo.loc.x, sub_geo.loc.y, sub_geo.size.w, sub_geo.size.h),
+        (0, -30, 300, 230),
+        "subsurface extending to y=-30 must be included in surface tree bounding box"
+    );
+    assert_eq!(window_geometry_offset(&sub_wl), (0, -30).into());
+    assert_eq!(
+        state.core.window(sub_id).expect("sub win").committed_size,
+        Size::new(300, 230)
+    );
+    let _ = (csd_tl, sub_tl, child_sub);
+}
+
+/// Regression test for issue #138: floating Wayland windows (both in `kylver.floating` and
+/// toggled floating in `kylver.dwindle`) must re-frame when the client commits a new size on its
+/// own, while never fighting an active interactive grab, unacked compositor resize configure,
+/// fullscreen, or maximized state.
+#[test]
+fn floating_window_reframes_on_client_self_resize_without_fighting_grabs_or_pending_configures() {
+    use kylver_core::ResizeEdges;
+
+    for layout_id in ["kylver.floating", "kylver.dwindle"] {
+        let (mut display, mut state, conn, mut queue, mut client) =
+            setup_inproc_client(Size::new(1600, 900));
+        state.dispatch(Action::SetWorkspaceLayout(layout_id.to_owned()));
+        let qh = queue.handle();
+        let comp = client.compositor.clone().expect("wl_compositor");
+        let shm = client.shm.clone().expect("wl_shm");
+        let wm = client.wm_base.clone().expect("xdg_wm_base");
+
+        let surf = comp.create_surface(&qh, ());
+        let xdg = wm.get_xdg_surface(&surf, &qh, ());
+        let tl = xdg.get_toplevel(&qh, ());
+        tl.set_title("self-resize".to_owned());
+        surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let win_id = find_window_by_title(&state, "self-resize");
+        let tl_obj = Proxy::id(&tl);
+
+        if layout_id == "kylver.dwindle" {
+            state.dispatch(Action::ToggleFloating { id: win_id });
+            pump_desktop(
+                &mut display,
+                &mut state,
+                &mut [(&conn, &mut queue, &mut client)],
+            );
+        }
+
+        let initial_cfg = *client
+            .configure_sizes_by_toplevel
+            .get(&tl_obj)
+            .and_then(|v| v.last())
+            .expect("initial floating configure");
+        let _init_buf = attach_solid_shm(&shm, &qh, &surf, initial_cfg.0, initial_cfg.1);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let insets = desired_window_content_insets(&state, win_id, SsdNegotiationPolicy::default());
+        let extra_w = insets.left + insets.right;
+        let extra_h = insets.top + insets.bottom;
+
+        // 1. Client self-grows to 1368x797 with no new configure.
+        let _grow_buf = attach_solid_shm(&shm, &qh, &surf, 1368, 797);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let grown_win = state.core.window(win_id).expect("grown");
+        assert_eq!(grown_win.committed_size, Size::new(1368, 797));
+        assert_eq!(
+            grown_win.desired_pose.rect.width,
+            1368.0 + extra_w,
+            "{layout_id}: floating frame width must grow to 1368 + chrome"
+        );
+        assert_eq!(
+            grown_win.desired_pose.rect.height,
+            797.0 + extra_h,
+            "{layout_id}: floating frame height must grow to 797 + chrome"
+        );
+        assert!(
+            grown_win.desired_pose.rect.x >= 0.0
+                && grown_win.desired_pose.rect.x + grown_win.desired_pose.rect.width <= 1600.0
+                && grown_win.desired_pose.rect.y >= 0.0
+                && grown_win.desired_pose.rect.y + grown_win.desired_pose.rect.height <= 900.0,
+            "{layout_id}: grown floating frame must stay clamped inside output: {:?}",
+            grown_win.desired_pose.rect
+        );
+        assert_eq!(
+            client
+                .configure_sizes_by_toplevel
+                .get(&tl_obj)
+                .and_then(|v| v.last())
+                .copied(),
+            Some((1368, 797)),
+            "{layout_id}: configure must follow self-grown 1368x797 size"
+        );
+
+        // 2. Client self-shrinks to 300x200.
+        let _shrink_buf = attach_solid_shm(&shm, &qh, &surf, 300, 200);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let shrunk_win = state.core.window(win_id).expect("shrunk");
+        assert_eq!(shrunk_win.committed_size, Size::new(300, 200));
+        assert_eq!(
+            shrunk_win.desired_pose.rect.width,
+            300.0 + extra_w,
+            "{layout_id}: floating frame width must shrink to 300 + chrome"
+        );
+        assert_eq!(
+            shrunk_win.desired_pose.rect.height,
+            200.0 + extra_h,
+            "{layout_id}: floating frame height must shrink to 200 + chrome"
+        );
+        assert_eq!(
+            client
+                .configure_sizes_by_toplevel
+                .get(&tl_obj)
+                .and_then(|v| v.last())
+                .copied(),
+            Some((300, 200)),
+            "{layout_id}: configure must follow self-shrunk 300x200 size"
+        );
+        if layout_id == "kylver.floating" {
+            assert!(
+                !shrunk_win.floating,
+                "self-resize in kylver.floating must not force win.floating = true"
+            );
+        }
+
+        // 3. Stale commit while a compositor-initiated ResizeFocused configure is STILL unacked
+        //    must NOT snap the floating frame back to the old size!
+        client.defer_ack = true;
+        state.dispatch(Action::ResizeFocused {
+            dx: 200.0,
+            dy: 100.0,
+        });
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let kb_rect = state.core.window(win_id).expect("kb").desired_pose.rect;
+        assert_eq!(kb_rect.width, 500.0 + extra_w);
+        assert_eq!(kb_rect.height, 300.0 + extra_h);
+
+        // Client commits stale 300x200 buffer BEFORE acking the ResizeFocused configure.
+        let _stale_buf = attach_solid_shm(&shm, &qh, &surf, 300, 200);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let after_stale = state
+            .core
+            .window(win_id)
+            .expect("after stale")
+            .desired_pose
+            .rect;
+        assert_eq!(
+            after_stale, kb_rect,
+            "{layout_id}: stale unacked commit must not revert compositor ResizeFocused frame"
+        );
+
+        // Now ack the configure and commit the new 500x300 size -> settles cleanly.
+        if let Some(serial) = client.last_configure_serial {
+            xdg.ack_configure(serial);
+        }
+        client.defer_ack = false;
+        let _acked_buf = attach_solid_shm(&shm, &qh, &surf, 500, 300);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(
+            state.core.window(win_id).expect("acked").desired_pose.rect,
+            kb_rect
+        );
+
+        // 4. Active interactive resize grab must NOT be overridden by a client commit!
+        let br_x = kb_rect.x + kb_rect.width;
+        let br_y = kb_rect.y + kb_rect.height;
+        state.dispatch(Action::BeginResize {
+            window: win_id,
+            pointer: (br_x, br_y),
+            edges: Some(ResizeEdges::BOTTOM_RIGHT),
+        });
+        state.dispatch(Action::UpdateGrab {
+            pointer: (br_x + 120.0, br_y + 80.0),
+        });
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let grab_rect = state.core.window(win_id).expect("grab").desired_pose.rect;
+        assert_eq!(grab_rect.width, 620.0 + extra_w);
+        assert_eq!(grab_rect.height, 380.0 + extra_h);
+        let _mid_grab_buf = attach_solid_shm(&shm, &qh, &surf, 500, 300);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(
+            state
+                .core
+                .window(win_id)
+                .expect("still grabbed")
+                .desired_pose
+                .rect,
+            grab_rect,
+            "{layout_id}: active interactive resize grab must win over client commit"
+        );
+        state.dispatch(Action::EndGrab);
+        let _final_buf = attach_solid_shm(&shm, &qh, &surf, 620, 380);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+
+        // 5. Maximized and fullscreen floating windows must NOT re-frame on client commit.
+        state.dispatch(Action::SetMaximized {
+            id: win_id,
+            maximized: true,
+        });
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let max_rect = state.core.window(win_id).expect("max").desired_pose.rect;
+        let _max_commit_buf = attach_solid_shm(&shm, &qh, &surf, 400, 300);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(
+            state
+                .core
+                .window(win_id)
+                .expect("still max")
+                .desired_pose
+                .rect,
+            max_rect,
+            "{layout_id}: maximized floating window must not re-frame on client commit"
+        );
+
+        state.dispatch(Action::SetFullscreen {
+            id: win_id,
+            fullscreen: true,
+        });
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let fs_rect = state.core.window(win_id).expect("fs").desired_pose.rect;
+        let _fs_commit_buf = attach_solid_shm(&shm, &qh, &surf, 400, 300);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(
+            state
+                .core
+                .window(win_id)
+                .expect("still fs")
+                .desired_pose
+                .rect,
+            fs_rect,
+            "{layout_id}: fullscreen floating window must not re-frame on client commit"
+        );
+
+        let _ = tl;
+    }
+}
+
+/// Regression test for issue #143: resizing a floating window from TOP_LEFT, TOP, or LEFT must
+/// anchor stale buffer content to the fixed opposite edge(s) during the grab AND after `EndGrab`
+/// until the client commits the new size, while BOTTOM_RIGHT stays top-left anchored.
+#[test]
+fn floating_top_and_left_resize_anchors_stale_content_to_fixed_edges_until_commit() {
+    use kylver_compositor::state::ContentResizeAnchor;
+    use kylver_core::ResizeEdges;
+
+    let cases = [
+        (
+            "TOP_LEFT",
+            ResizeEdges::TOP_LEFT,
+            (-150.0_f32, -100.0_f32),
+            ContentResizeAnchor {
+                anchor_right: true,
+                anchor_bottom: true,
+            },
+            (150.0_f32, 100.0_f32),
+        ),
+        (
+            "TOP",
+            ResizeEdges::TOP,
+            (0.0, -100.0),
+            ContentResizeAnchor {
+                anchor_right: false,
+                anchor_bottom: true,
+            },
+            (0.0, 100.0),
+        ),
+        (
+            "LEFT",
+            ResizeEdges::LEFT,
+            (-150.0, 0.0),
+            ContentResizeAnchor {
+                anchor_right: true,
+                anchor_bottom: false,
+            },
+            (150.0, 0.0),
+        ),
+        (
+            "BOTTOM_RIGHT",
+            ResizeEdges::BOTTOM_RIGHT,
+            (150.0, 100.0),
+            ContentResizeAnchor {
+                anchor_right: false,
+                anchor_bottom: false,
+            },
+            (0.0, 0.0),
+        ),
+    ];
+
+    for (label, edges, (dx, dy), expected_anchor, (exp_off_x, exp_off_y)) in cases {
+        let (mut display, mut state, conn, mut queue, mut client) =
+            setup_inproc_client(Size::new(1600, 900));
+        state.dispatch(Action::SetWorkspaceLayout("kylver.floating".to_owned()));
+        let qh = queue.handle();
+        let comp = client.compositor.clone().expect("wl_compositor");
+        let shm = client.shm.clone().expect("wl_shm");
+        let wm = client.wm_base.clone().expect("xdg_wm_base");
+
+        let surf = comp.create_surface(&qh, ());
+        let xdg = wm.get_xdg_surface(&surf, &qh, ());
+        let tl = xdg.get_toplevel(&qh, ());
+        tl.set_title(format!("anchor-{label}"));
+        surf.commit();
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        let win_id = find_window_by_title(&state, &format!("anchor-{label}"));
+        let tl_obj = Proxy::id(&tl);
+        let init_cfg = *client
+            .configure_sizes_by_toplevel
+            .get(&tl_obj)
+            .and_then(|v| v.last())
+            .expect("initial configure");
+        let _init_buf = attach_solid_shm(&shm, &qh, &surf, init_cfg.0, init_cfg.1);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+
+        let insets = desired_window_content_insets(&state, win_id, SsdNegotiationPolicy::default());
+        let start_frame = state.core.window(win_id).expect("start").desired_pose.rect;
+        let start_content = insets.content_rect(start_frame);
+        let start_right = start_content.x + start_content.width;
+        let start_bottom = start_content.y + start_content.height;
+
+        // Defer acks to simulate a slow client that hasn't committed the resized buffer yet.
+        client.defer_ack = true;
+        let start_ptr = (start_frame.x + 2.0, start_frame.y + 2.0);
+        state.dispatch(Action::BeginResize {
+            window: win_id,
+            pointer: start_ptr,
+            edges: Some(edges),
+        });
+        state.dispatch(Action::UpdateGrab {
+            pointer: (start_ptr.0 + dx, start_ptr.1 + dy),
+        });
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+
+        let mid_frame = state.core.window(win_id).expect("mid").desired_pose.rect;
+        let mid_content = insets.content_rect(mid_frame);
+        assert_eq!(
+            state.content_resize_anchor(win_id),
+            expected_anchor,
+            "{label}: unexpected ContentResizeAnchor during grab"
+        );
+        let (off_x, off_y) = state.resize_anchor_offset_for_window(win_id, mid_content);
+        assert!(
+            (off_x - exp_off_x).abs() <= 0.5 && (off_y - exp_off_y).abs() <= 0.5,
+            "{label}: expected anchor offset ({exp_off_x}, {exp_off_y}), got ({off_x}, {off_y})"
+        );
+        let placed_left = mid_content.x + off_x;
+        let placed_top = mid_content.y + off_y;
+        let placed_right = placed_left + init_cfg.0 as f32;
+        let placed_bottom = placed_top + init_cfg.1 as f32;
+        if edges.left {
+            assert!(
+                (placed_right - start_right).abs() <= 0.5,
+                "{label}: fixed right edge must stay at {start_right}, got {placed_right}"
+            );
+        } else {
+            assert!(
+                (placed_left - start_content.x).abs() <= 0.5,
+                "{label}: fixed left edge must stay at {}, got {placed_left}",
+                start_content.x
+            );
+        }
+        if edges.top {
+            assert!(
+                (placed_bottom - start_bottom).abs() <= 0.5,
+                "{label}: fixed bottom edge must stay at {start_bottom}, got {placed_bottom}"
+            );
+        } else {
+            assert!(
+                (placed_top - start_content.y).abs() <= 0.5,
+                "{label}: fixed top edge must stay at {}, got {placed_top}",
+                start_content.y
+            );
+        }
+
+        // EndGrab BEFORE client commits must retain anchor until the matching commit arrives.
+        state.dispatch(Action::EndGrab);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(
+            state.content_resize_anchor(win_id),
+            expected_anchor,
+            "{label}: anchor must persist after EndGrab until client commits new size"
+        );
+
+        // Now client acks the configure and commits the new buffer size -> anchor clears cleanly!
+        let new_cfg = *client
+            .configure_sizes_by_toplevel
+            .get(&tl_obj)
+            .and_then(|v| v.last())
+            .expect("resized configure");
+        if let Some(serial) = client.last_configure_serial {
+            xdg.ack_configure(serial);
+        }
+        client.defer_ack = false;
+        let _new_buf = attach_solid_shm(&shm, &qh, &surf, new_cfg.0, new_cfg.1);
+        pump_desktop(
+            &mut display,
+            &mut state,
+            &mut [(&conn, &mut queue, &mut client)],
+        );
+        assert_eq!(
+            state.content_resize_anchor(win_id),
+            ContentResizeAnchor::default(),
+            "{label}: anchor must clear once client commits resized buffer"
+        );
+        assert_eq!(
+            state.resize_anchor_offset_for_window(win_id, mid_content),
+            (0.0, 0.0)
+        );
+        let _ = tl;
+    }
 }
