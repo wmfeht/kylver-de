@@ -14,7 +14,7 @@ use kylver_services::launcher::{
 };
 use kylver_services::{
     BarPosition, LauncherConfig, LauncherLayout, PinnedLayout, ServiceSlice, SessionPowerAction,
-    ShellSnapshot, SliceRevisions,
+    ShellSnapshot, SliceRevisions, ThemePaletteSummary,
 };
 use kylver_shell_core::{
     DEFAULT_LAUNCHER_PANEL_ID, KeyboardMode, ShellAction, ShellDispatcher, SurfaceContext,
@@ -146,6 +146,8 @@ pub struct TreeRow {
     pub pinned: bool,
     /// `true` when this row represents the currently active theme preset.
     pub active_theme: bool,
+    /// Optional 15-color palette preview for `SwitchTheme` rows.
+    pub theme_palette: Option<ThemePaletteSummary>,
 }
 
 /// View-ready tile displayed in the Home right-column pinned quick-launch grid.
@@ -448,9 +450,23 @@ impl StartMenuState {
             snapshot.launcher.clone(),
             snapshot.config.launcher.clone(),
         );
+        state.active_theme_name = active_theme_slug_from_snapshot(snapshot);
         state.bar_top_inset = compute_bar_top_inset(snapshot);
         state.last_slices = Some(snapshot.slices);
+        state.rebuild_tree_rows();
         state
+    }
+
+    /// Returns the [`ThemePaletteSummary`] for a theme `preset` slug when available.
+    #[must_use]
+    pub fn theme_palette_for(&self, preset: &str) -> Option<&ThemePaletteSummary> {
+        self.launcher.theme_palettes.get(preset)
+    }
+
+    /// Returns `true` when `preset` matches the currently active theme slug or name.
+    #[must_use]
+    pub fn is_active_theme(&self, preset: &str) -> bool {
+        preset == self.active_theme_name || preset == self.look.name
     }
 
     /// Synchronizes theme, launcher config, apps, open windows, recent files, pins, and visibility
@@ -489,7 +505,7 @@ impl StartMenuState {
                 changed = true;
             }
             self.look = next_look;
-            self.active_theme_name = snap.theme.tokens.name.clone();
+            self.active_theme_name = active_theme_slug_from_snapshot(snap);
             let next_top_inset = compute_bar_top_inset(snap);
             if (self.bar_top_inset - next_top_inset).abs() > f32::EPSILON {
                 self.bar_top_inset = next_top_inset;
@@ -1459,6 +1475,7 @@ impl StartMenuState {
                     child_count: visible_recent.len(),
                     pinned: false,
                     active_theme: false,
+                    theme_palette: None,
                 });
                 if self.recent_expanded {
                     for file in visible_recent {
@@ -1479,6 +1496,7 @@ impl StartMenuState {
                             child_count: 0,
                             pinned: false,
                             active_theme: false,
+                            theme_palette: None,
                         });
                     }
                 }
@@ -1500,10 +1518,13 @@ impl StartMenuState {
             } else {
                 0
             };
-            let active_theme = matches!(
-                &entry.action_kind,
-                LauncherActionKind::SwitchTheme { preset } if preset == &self.active_theme_name
-            );
+            let (active_theme, theme_palette) = match &entry.action_kind {
+                LauncherActionKind::SwitchTheme { preset } => (
+                    self.is_active_theme(preset),
+                    self.theme_palette_for(preset).cloned(),
+                ),
+                _ => (false, None),
+            };
 
             rows.push(TreeRow {
                 item_id: entry.id.clone(),
@@ -1520,6 +1541,7 @@ impl StartMenuState {
                 child_count,
                 pinned: self.launcher.pins.is_pinned(&entry.id),
                 active_theme,
+                theme_palette,
             });
         }
 
@@ -2683,6 +2705,21 @@ pub fn pinned_tile_key(item_id: &str) -> String {
 #[must_use]
 pub fn row_element_key(index: usize) -> String {
     format!("startmenu-row-{index}")
+}
+
+/// Stable Rune element key for an inline theme palette swatch preview container.
+#[must_use]
+pub fn theme_swatch_key(preset: &str) -> String {
+    format!("startmenu-theme-swatch-{preset}")
+}
+
+fn active_theme_slug_from_snapshot(snap: &ShellSnapshot) -> String {
+    let preset = snap.theme.active_preset.trim();
+    if !preset.is_empty() {
+        preset.to_owned()
+    } else {
+        snap.theme.tokens.name.clone()
+    }
 }
 
 fn wrap_step(current: usize, len: usize, delta: isize) -> usize {
