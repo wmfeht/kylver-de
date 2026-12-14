@@ -8323,6 +8323,7 @@ fn render_composited_dmabuf_frame_for_slot(
                     };
                 }
                 Err(GpuError::DeviceLost) => {
+                    slot.damage_tracker.invalidate_full();
                     signal_all_client_releases(&client_syncs);
                     return Err(CompositedFrameError::DeviceLost);
                 }
@@ -8331,6 +8332,7 @@ fn render_composited_dmabuf_frame_for_slot(
                         error = %err,
                         "post-capture staged release sync submit failed; waiting for GPU before retrying frame"
                     );
+                    slot.damage_tracker.invalidate_full();
                     // `scene_cmd` was already submitted on the GPU and may still be sampling
                     // client DMA-BUFs; wait for GPU completion before signaling client releases.
                     let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
@@ -8758,11 +8760,11 @@ fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
         slot.scanout_swapchain.clear();
         slot.cpu_fallback.clear();
         slot.backdrop_blur.invalidate();
-        // Preserve `slot.active_overlay_planes` so the next atomic commit disables any overlay
-        // planes still active on the CRTC before clearing the tracked list.
+        // Preserve `slot.active_overlay_planes` and `slot.primary_plane_has_damage_clips` so the
+        // next atomic commit disables any overlay planes still active on the CRTC and performs a
+        // synchronous flip that explicitly clears any pre-`GPU_LOST` `FB_DAMAGE_CLIPS` to `0`.
         slot.gbm_swapchain.reset_buffers();
         slot.damage_tracker.invalidate_full();
-        slot.primary_plane_has_damage_clips = false;
         slot.last_frame_direct_scanout = false;
         slot.clear_async_flip_state();
         slot.last_direct_scanout_format = None;
